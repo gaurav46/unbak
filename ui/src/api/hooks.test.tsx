@@ -13,9 +13,13 @@ import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { API_BASE, apiCall, setBearerToken } from './client';
 import {
+  DEFAULT_PROBE_POLL_INTERVAL_MS,
+  DEFAULT_PROBE_POLL_TIMEOUT_MS,
   PRIVACY_SUMMARY_GC_TIME_MS,
   REVIEW_CONCURRENCY_LIMIT,
   SEARCH_QUERY_GC_TIME_MS,
+  setProbePollIntervalMs,
+  setProbePollTimeoutMs,
   setRunPollIntervalMs,
   useAuditLog,
   useCatalog,
@@ -30,6 +34,7 @@ import {
   usePolicyPrivacySummary,
   usePolicyVersions,
   usePolicyVersionSummaries,
+  useProbeJob,
   useReviewClassifications,
   useRun,
   useRunLogs,
@@ -1602,5 +1607,156 @@ describe('usePolicyVersionSummaries and usePolicyVersions', () => {
     } finally {
       server.events.removeListener('request:start', onRequestStart);
     }
+  });
+});
+
+describe('useProbeJob bounded error-aware polling', () => {
+  beforeEach(() => {
+    setProbePollIntervalMs(40);
+    setProbePollTimeoutMs(DEFAULT_PROBE_POLL_TIMEOUT_MS);
+  });
+
+  afterEach(() => {
+    setProbePollIntervalMs(DEFAULT_PROBE_POLL_INTERVAL_MS);
+    setProbePollTimeoutMs(DEFAULT_PROBE_POLL_TIMEOUT_MS);
+  });
+
+  it('stops polling immediately after a single request on 404 and 403 responses', async () => {
+    for (const status of [404, 403] as const) {
+      const jobId = `00000000-0000-4000-8099-000000000${status}`;
+      let requestCount = 0;
+
+      server.use(
+        http.get(`${API_BASE}/probe-jobs/${jobId}`, () => {
+          requestCount += 1;
+          return HttpResponse.json(
+            {
+              error: {
+                code: status === 404 ? 'not_found' : 'forbidden',
+                message: status === 404 ? 'Probe job not found' : 'Forbidden',
+              },
+            },
+            { status },
+          );
+        }),
+      );
+
+      const qc = new QueryClient();
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+
+      const { result, unmount } = renderHook(() => useProbeJob(jobId), { wrapper });
+      await waitFor(() => expect(result.current.isError).toBe(true));
+      expect(requestCount).toBe(1);
+
+      await new Promise((r) => setTimeout(r, 150));
+      expect(requestCount).toBe(1);
+      unmount();
+    }
+  });
+
+  it('stops polling after bounded retries exhaust on 500 and network errors', async () => {
+    for (const mode of ['500', 'network'] as const) {
+      const jobId =
+        mode === '500'
+          ? '00000000-0000-4000-8099-000000000500'
+          : '00000000-0000-4000-8099-000000000999';
+      let requestCount = 0;
+
+      server.use(
+        http.get(`${API_BASE}/probe-jobs/${jobId}`, () => {
+          requestCount += 1;
+          if (mode === 'network') {
+            return HttpResponse.error();
+          }
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Upstream failure' } },
+            { status: 500 },
+          );
+        }),
+      );
+
+      const qc = new QueryClient();
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+
+      const { result, unmount } = renderHook(() => useProbeJob(jobId), { wrapper });
+      await waitFor(() => expect(result.current.isError).toBe(true));
+      // 1 initial attempt + MAX_QUERY_RETRIES (2) = 3 attempts total.
+      expect(requestCount).toBe(3);
+
+      await new Promise((r) => setTimeout(r, 180));
+      expect(requestCount).toBe(3);
+      unmount();
+    }
+  });
+
+  it('enforces a wall-clock timeout for stalled pending/leased jobs and resumes on manual refetch', async () => {
+    setProbePollIntervalMs(30);
+    setProbePollTimeoutMs(90);
+
+    const jobId = '00000000-0000-4000-8099-000000000777';
+    let requestCount = 0;
+    let completeNow = false;
+
+    server.use(
+      http.get(`${API_BASE}/probe-jobs/${jobId}`, () => {
+        requestCount += 1;
+        if (completeNow) {
+          return HttpResponse.json({
+            id: jobId,
+            target_kind: 'connection',
+            connector_kind: 'postgres',
+            status: 'completed',
+            lease_owner: 'worker-01',
+            steps: [],
+            result: {
+              ok: true,
+              status: 'pass',
+              total_latency_ms: 42,
+              job_id: jobId,
+              worker_id: 'worker-01',
+              steps: [
+                { name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 4 },
+              ],
+            },
+            created_at: '2026-12-21T00:00:00Z',
+            finished_at: '2026-12-21T00:00:02Z',
+          });
+        }
+        return HttpResponse.json({
+          id: jobId,
+          target_kind: 'connection',
+          connector_kind: 'postgres',
+          status: 'leased',
+          lease_owner: 'worker-01',
+          steps: [{ name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 4 }],
+          created_at: '2026-12-21T00:00:00Z',
+        });
+      }),
+    );
+
+    const qc = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+
+    const { result, unmount } = renderHook(() => useProbeJob(jobId), { wrapper });
+    await waitFor(() => expect(result.current.isTimedOut).toBe(true));
+
+    const countAtTimeout = requestCount;
+    await new Promise((r) => setTimeout(r, 120));
+    expect(requestCount).toBe(countAtTimeout);
+
+    completeNow = true;
+    await act(async () => {
+      await result.current.refetch();
+    });
+
+    await waitFor(() => expect(result.current.data?.status).toBe('completed'));
+    expect(result.current.isTimedOut).toBe(false);
+    unmount();
   });
 });

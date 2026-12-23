@@ -1,5 +1,6 @@
 import { useId, useState, type RefObject } from 'react';
-import { ChevronDown, ChevronRight, Loader2, X } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ChevronRight, Loader2, X } from 'lucide-react';
+import { ApiClientError } from '../api/client';
 import type {
   Connection,
   ConnectionTestResponse,
@@ -10,7 +11,15 @@ import type {
 } from '../api/types';
 import { useProbeJob } from '../api/hooks';
 import type { SecretPurposeValue } from './CreateSecretDialog';
-import { FieldError, FormField, OutlinedButton, Select, TextArea, TextInput } from './FormControls';
+import {
+  ActionButton,
+  FieldError,
+  FormField,
+  OutlinedButton,
+  Select,
+  TextArea,
+  TextInput,
+} from './FormControls';
 import { StepStatusIndicator } from './StepStatusIndicator';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
@@ -1026,15 +1035,125 @@ function deriveOverallStatus(steps: readonly ProbeStepResult[]): ProbeStepResult
   return status;
 }
 
+type ProbePollIssue =
+  | { kind: 'not_found'; statusLabel: string; message: string }
+  | { kind: 'forbidden'; statusLabel: string; message: string }
+  | { kind: 'network'; statusLabel: string; message: string }
+  | { kind: 'server'; statusLabel: string; message: string }
+  | { kind: 'client'; statusLabel: string; message: string }
+  | { kind: 'timeout'; statusLabel: string; message: string };
+
+function classifyProbePollIssue({
+  isError,
+  error,
+  isTimedOut,
+}: {
+  isError: boolean;
+  error: unknown;
+  isTimedOut: boolean;
+}): ProbePollIssue | null {
+  if (isError) {
+    if (error instanceof ApiClientError) {
+      if (error.status === 404) {
+        return {
+          kind: 'not_found',
+          statusLabel: 'Status check failed',
+          message:
+            'Could not refresh probe status. The verification job expired or the server restarted, so automatic checks stopped.',
+        };
+      }
+      if (error.status === 403 || error.status === 401) {
+        return {
+          kind: 'forbidden',
+          statusLabel: 'Status check failed',
+          message:
+            'Permission is required to check verification status, so automatic checks stopped. Ask an administrator to restore connection management access before retrying.',
+        };
+      }
+      if (error.status === 0) {
+        return {
+          kind: 'network',
+          statusLabel: 'Status check failed',
+          message:
+            'Could not reach the server to refresh probe status after multiple attempts, so automatic checks stopped. Check your network connection and retry.',
+        };
+      }
+      if (error.status === 429 || error.status >= 500) {
+        return {
+          kind: 'server',
+          statusLabel: 'Status check failed',
+          message:
+            'The server could not return probe status after multiple attempts, so automatic checks stopped. Retry the status check or re-run the connection test.',
+        };
+      }
+      return {
+        kind: 'client',
+        statusLabel: 'Status check failed',
+        message:
+          'Could not refresh probe status, so automatic checks stopped. Re-run the connection test to start a fresh check.',
+      };
+    }
+    return {
+      kind: 'network',
+      statusLabel: 'Status check failed',
+      message:
+        'Could not reach the server to refresh probe status after multiple attempts, so automatic checks stopped. Check your network connection and retry.',
+    };
+  }
+  if (isTimedOut) {
+    return {
+      kind: 'timeout',
+      statusLabel: 'Status check timed out',
+      message:
+        'Automatic status checks stopped after waiting for a worker to finish. Retry the status check or re-run the connection test.',
+    };
+  }
+  return null;
+}
+
+function buildPausedWorkerSteps(
+  initial: ConnectionTestResponse,
+  probeJob: ProbeJob | undefined,
+): DisplayProbeStep[] {
+  if (probeJob && probeJob.steps.length > 0) {
+    const baseSteps: DisplayProbeStep[] = [...probeJob.steps];
+    const hasTls = baseSteps.some((step) => step.name === 'TLS & Credentials');
+    if (!hasTls) {
+      baseSteps.push({
+        name: 'TLS & Credentials',
+        status: 'warning',
+        message: 'Last known state before status check stopped',
+      });
+    }
+    const hasStage2 = baseSteps.some((step) => WORKER_STAGE2_NAMES.has(step.name));
+    if (!hasStage2) {
+      const stage2Name =
+        probeJob.target_kind === 'sink' ||
+        initial.steps.some((step) => step.name === 'Write Access')
+          ? 'Write Access'
+          : 'Read Access';
+      baseSteps.push({
+        name: stage2Name,
+        status: 'skipped',
+        message: 'Waiting for verification',
+      });
+    }
+    return baseSteps;
+  }
+  return initial.steps;
+}
+
 function resolveProbeDisplay(
   initial: ConnectionTestResponse,
   probeJob: ProbeJob | undefined,
+  pollIssue: ProbePollIssue | null = null,
 ): {
   effective: ConnectionTestResponse;
   displaySteps: DisplayProbeStep[];
   isRunningOnWorker: boolean;
   isQueuedForWorker: boolean;
   activeWorkerId: string | null;
+  pollIssue: ProbePollIssue | null;
 } {
   if (probeJob?.status === 'completed') {
     if (probeJob.result) {
@@ -1044,6 +1163,7 @@ function resolveProbeDisplay(
         isRunningOnWorker: false,
         isQueuedForWorker: false,
         activeWorkerId: probeJob.result.worker_id ?? probeJob.lease_owner ?? null,
+        pollIssue: null,
       };
     }
     const status = deriveOverallStatus(probeJob.steps);
@@ -1061,6 +1181,7 @@ function resolveProbeDisplay(
       isRunningOnWorker: false,
       isQueuedForWorker: false,
       activeWorkerId: synthesized.worker_id ?? null,
+      pollIssue: null,
     };
   }
 
@@ -1072,6 +1193,7 @@ function resolveProbeDisplay(
         isRunningOnWorker: false,
         isQueuedForWorker: false,
         activeWorkerId: probeJob.result.worker_id ?? probeJob.lease_owner ?? null,
+        pollIssue: null,
       };
     }
     const steps: ProbeStepResult[] = [...probeJob.steps];
@@ -1098,11 +1220,28 @@ function resolveProbeDisplay(
       isRunningOnWorker: false,
       isQueuedForWorker: false,
       activeWorkerId: synthesized.worker_id ?? null,
+      pollIssue: null,
+    };
+  }
+
+  const activeWorkerId = probeJob?.lease_owner ?? initial.worker_id ?? null;
+
+  if (pollIssue) {
+    return {
+      effective: {
+        ...initial,
+        ok: false,
+        worker_id: activeWorkerId,
+      },
+      displaySteps: buildPausedWorkerSteps(initial, probeJob),
+      isRunningOnWorker: false,
+      isQueuedForWorker: false,
+      activeWorkerId,
+      pollIssue,
     };
   }
 
   const inFlight = isProbeStillInFlight(initial);
-  const activeWorkerId = probeJob?.lease_owner ?? initial.worker_id ?? null;
   const isRunningOnWorker =
     probeJob?.status === 'leased' || (inFlight && Boolean(activeWorkerId) && !probeJob);
 
@@ -1158,6 +1297,7 @@ function resolveProbeDisplay(
       isRunningOnWorker: true,
       isQueuedForWorker: false,
       activeWorkerId,
+      pollIssue: null,
     };
   }
 
@@ -1167,6 +1307,7 @@ function resolveProbeDisplay(
     isRunningOnWorker: false,
     isQueuedForWorker: inFlight && !activeWorkerId,
     activeWorkerId,
+    pollIssue: null,
   };
 }
 
@@ -1200,29 +1341,47 @@ export function TestResultBox({
 
   const pollJobId = !retrying && isProbeStillInFlight(result) ? (result.job_id ?? null) : null;
   const probeJobQuery = useProbeJob(pollJobId);
-  const { effective, displaySteps, isRunningOnWorker, isQueuedForWorker, activeWorkerId } =
-    resolveProbeDisplay(result, probeJobQuery.data);
+  const rawPollIssue = pollJobId
+    ? classifyProbePollIssue({
+        isError: probeJobQuery.isError,
+        error: probeJobQuery.error,
+        isTimedOut: probeJobQuery.isTimedOut,
+      })
+    : null;
+  const {
+    effective,
+    displaySteps,
+    isRunningOnWorker,
+    isQueuedForWorker,
+    activeWorkerId,
+    pollIssue,
+  } = resolveProbeDisplay(result, probeJobQuery.data, rawPollIssue);
 
   const isVerifiedPass = effective.ok && effective.status === 'pass';
   const isPartial = !isVerifiedPass && effective.status === 'warning';
+  const isCheckingAgain = Boolean(pollIssue && probeJobQuery.isFetching);
 
-  const statusLabel = isVerifiedPass
-    ? 'Verification passed'
-    : isRunningOnWorker
-      ? 'Partial check · Running on worker'
+  const statusLabel = pollIssue
+    ? pollIssue.statusLabel
+    : isVerifiedPass
+      ? 'Verification passed'
+      : isRunningOnWorker
+        ? 'Partial check · Running on worker'
+        : isPartial
+          ? 'Partial check'
+          : 'Verification failed';
+
+  const pillClass = pollIssue
+    ? 'border-rose-200 bg-rose-50 text-rose-700'
+    : isVerifiedPass
+      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
       : isPartial
-        ? 'Partial check'
-        : 'Verification failed';
-
-  const pillClass = isVerifiedPass
-    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-    : isPartial
-      ? 'border-amber-200 bg-amber-50 text-amber-800'
-      : 'border-rose-200 bg-rose-50 text-rose-700';
+        ? 'border-amber-200 bg-amber-50 text-amber-800'
+        : 'border-rose-200 bg-rose-50 text-rose-700';
 
   return (
     <div
-      role={isVerifiedPass ? 'status' : 'alert'}
+      role={isVerifiedPass && !pollIssue ? 'status' : 'alert'}
       aria-labelledby={headingId}
       className="overflow-hidden rounded-lg border border-slate-200 bg-white shadow-xs"
     >
@@ -1244,7 +1403,7 @@ export function TestResultBox({
               )}
               {activeWorkerId}
             </span>
-          ) : isQueuedForWorker || effective.job_id ? (
+          ) : isQueuedForWorker ? (
             <span className="rounded bg-amber-50 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-800">
               Queued for worker
             </span>
@@ -1264,6 +1423,18 @@ export function TestResultBox({
           </button>
         )}
       </div>
+
+      {pollIssue && (
+        <div className="px-3.5 pt-3">
+          <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+            <AlertTriangle
+              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
+              aria-hidden="true"
+            />
+            <p className="min-w-0">{pollIssue.message}</p>
+          </div>
+        </div>
+      )}
 
       <ul className="space-y-2.5 px-3.5 py-3">
         {displaySteps.map((step, idx) => (
@@ -1318,15 +1489,44 @@ export function TestResultBox({
               {savingWithoutLiveVerification ? 'Saving…' : 'Save without live verification'}
             </OutlinedButton>
           )}
-          {onRetry && (
-            <OutlinedButton
-              onClick={onRetry}
-              disabled={retrying}
-              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold text-slate-800"
-            >
-              {retrying && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
-              Retry on Worker
-            </OutlinedButton>
+          {pollIssue ? (
+            <>
+              {pollJobId && (
+                <OutlinedButton
+                  onClick={() => void probeJobQuery.refetch()}
+                  disabled={retrying || isCheckingAgain}
+                  className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-slate-800"
+                >
+                  {isCheckingAgain && (
+                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                  )}
+                  {isCheckingAgain ? 'Checking…' : 'Retry check'}
+                </OutlinedButton>
+              )}
+              {onRetry && (
+                <ActionButton
+                  tone="primary"
+                  onClick={onRetry}
+                  disabled={isCheckingAgain}
+                  pending={retrying}
+                  pendingLabel="Re-running…"
+                  className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold"
+                >
+                  Re-run connection test
+                </ActionButton>
+              )}
+            </>
+          ) : (
+            onRetry && (
+              <OutlinedButton
+                onClick={onRetry}
+                disabled={retrying}
+                className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold text-slate-800"
+              >
+                {retrying && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
+                Retry on Worker
+              </OutlinedButton>
+            )
           )}
         </div>
       </div>

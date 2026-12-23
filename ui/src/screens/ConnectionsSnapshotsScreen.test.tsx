@@ -2,9 +2,10 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { API_BASE } from '../api/client';
+import { DEFAULT_PROBE_POLL_INTERVAL_MS, setProbePollIntervalMs } from '../api/hooks';
 import type { Connection, RealtimeEventKind } from '../api/types';
 import {
   allowedConnectorSecretPurposes,
@@ -3306,5 +3307,313 @@ describe('ConnectionsSnapshotsScreen', () => {
     renderAppAs('casey.admin', 'connections');
     await screen.findByRole('heading', { name: 'Getting Started', level: 2 });
     expect(screen.queryByTestId('getting-started-ephemeral-note')).not.toBeInTheDocument();
+  });
+
+  describe('probe polling error recovery for Source Connections and Target Sinks', () => {
+    afterEach(() => {
+      setProbePollIntervalMs(DEFAULT_PROBE_POLL_INTERVAL_MS);
+    });
+
+    it('stops polling on 404 for Source Connections and lets operators re-run the connection test', async () => {
+      setProbePollIntervalMs(40);
+      const user = userEvent.setup();
+      const firstJobId = 'dddddddd-dddd-4ddd-8ddd-000000000404';
+      const secondJobId = 'dddddddd-dddd-4ddd-8ddd-000000000200';
+      let testPostCount = 0;
+      let firstJobPollCount = 0;
+
+      server.use(
+        http.post(`${API_BASE}/connections/:id/test`, () => {
+          testPostCount += 1;
+          if (testPostCount === 1) {
+            return HttpResponse.json({
+              ok: false,
+              status: 'warning',
+              total_latency_ms: 42,
+              job_id: firstJobId,
+              worker_id: 'worker-01',
+              steps: [
+                {
+                  name: 'Config Validation',
+                  status: 'pass',
+                  message: 'Endpoint and secret reference verified',
+                  latency_ms: 14,
+                },
+                {
+                  name: 'Worker verification',
+                  status: 'warning',
+                  message: 'Queued for worker execution',
+                  latency_ms: 28,
+                },
+              ],
+            });
+          }
+          return HttpResponse.json({
+            ok: true,
+            status: 'pass',
+            total_latency_ms: 35,
+            job_id: secondJobId,
+            worker_id: 'worker-01',
+            steps: [
+              {
+                name: 'Config Validation',
+                status: 'pass',
+                message: 'Endpoint and secret reference verified',
+                latency_ms: 10,
+              },
+              {
+                name: 'TLS & Credentials',
+                status: 'pass',
+                message: 'Verified TLS and credentials on worker',
+                latency_ms: 12,
+              },
+              {
+                name: 'Read Access',
+                status: 'pass',
+                message: 'Verified read access on worker',
+                latency_ms: 13,
+              },
+            ],
+          });
+        }),
+        http.get(`${API_BASE}/probe-jobs/${firstJobId}`, () => {
+          firstJobPollCount += 1;
+          return HttpResponse.json(
+            { error: { code: 'not_found', message: 'Probe job not found' } },
+            { status: 404 },
+          );
+        }),
+      );
+
+      renderAppAs('riley.operator', 'connections');
+      const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+      await within(sourcesSection).findByText('claims-postgres');
+
+      await user.click(
+        within(sourcesSection).getByRole('button', { name: /^test claims-postgres$/i }),
+      );
+
+      const alert = await within(sourcesSection).findByRole('alert');
+      expect(await within(alert).findByText('Status check failed')).toBeInTheDocument();
+      expect(
+        within(alert).getByText(/verification job expired or the server restarted/i),
+      ).toBeInTheDocument();
+      expect(alert.querySelector('.animate-spin')).toBeNull();
+      expect(firstJobPollCount).toBe(1);
+
+      await new Promise((r) => setTimeout(r, 150));
+      expect(firstJobPollCount).toBe(1);
+
+      await user.click(within(alert).getByRole('button', { name: /re-run connection test/i }));
+      expect(await within(sourcesSection).findByText('Verification passed')).toBeInTheDocument();
+      expect(testPostCount).toBe(2);
+    });
+
+    it('stops polling immediately on 403 for Target Sinks with permission guidance', async () => {
+      setProbePollIntervalMs(40);
+      const user = userEvent.setup();
+      const sinkJobId = 'eeeeeeee-eeee-4eee-8eee-000000000403';
+      let pollCount = 0;
+
+      server.use(
+        http.post(`${API_BASE}/sinks/:id/test`, () =>
+          HttpResponse.json({
+            ok: false,
+            status: 'warning',
+            total_latency_ms: 30,
+            job_id: sinkJobId,
+            steps: [
+              {
+                name: 'Config Validation',
+                status: 'pass',
+                message: 'Sink endpoint verified',
+                latency_ms: 8,
+              },
+              {
+                name: 'Worker verification',
+                status: 'warning',
+                message: 'Queued for worker execution',
+                latency_ms: 22,
+              },
+            ],
+          }),
+        ),
+        http.get(`${API_BASE}/probe-jobs/${sinkJobId}`, () => {
+          pollCount += 1;
+          return HttpResponse.json(
+            { error: { code: 'forbidden', message: 'Permission denied' } },
+            { status: 403 },
+          );
+        }),
+      );
+
+      renderAppAs('riley.operator', 'connections');
+      const sinksSection = screen.getByRole('region', { name: /target sinks/i });
+      await within(sinksSection).findByText('clickhouse-lower-env');
+
+      await user.click(
+        within(sinksSection).getByRole('button', { name: /^test clickhouse-lower-env$/i }),
+      );
+
+      const alert = await within(sinksSection).findByRole('alert');
+      expect(await within(alert).findByText('Status check failed')).toBeInTheDocument();
+      expect(
+        within(alert).getByText(/permission is required to check verification status/i),
+      ).toBeInTheDocument();
+      expect(alert.querySelector('.animate-spin')).toBeNull();
+      expect(pollCount).toBe(1);
+
+      await new Promise((r) => setTimeout(r, 150));
+      expect(pollCount).toBe(1);
+    });
+
+    it('bounds retries on 500 and network errors for Target Sinks and recovers via Retry check', async () => {
+      setProbePollIntervalMs(40);
+      const user = userEvent.setup();
+      const serverErrJobId = 'ffffffff-ffff-4fff-8fff-000000000500';
+      const networkErrJobId = 'ffffffff-ffff-4fff-8fff-000000000999';
+      let serverErrPollCount = 0;
+      let serverErrRecover = false;
+      let networkErrPollCount = 0;
+
+      server.use(
+        http.post(`${API_BASE}/sinks/test`, () =>
+          HttpResponse.json({
+            ok: false,
+            status: 'warning',
+            total_latency_ms: 28,
+            job_id: serverErrJobId,
+            worker_id: 'worker-02',
+            steps: [
+              {
+                name: 'Config Validation',
+                status: 'pass',
+                message: 'ClickHouse endpoint verified',
+                latency_ms: 6,
+              },
+              {
+                name: 'Worker verification',
+                status: 'warning',
+                message: 'Queued for worker execution',
+                latency_ms: 22,
+              },
+            ],
+          }),
+        ),
+        http.get(`${API_BASE}/probe-jobs/${serverErrJobId}`, () => {
+          serverErrPollCount += 1;
+          if (serverErrRecover) {
+            return HttpResponse.json({
+              id: serverErrJobId,
+              target_kind: 'sink',
+              connector_kind: 'clickhouse',
+              status: 'completed',
+              lease_owner: 'worker-02',
+              steps: [],
+              result: {
+                ok: true,
+                status: 'pass',
+                total_latency_ms: 64,
+                job_id: serverErrJobId,
+                worker_id: 'worker-02',
+                steps: [
+                  {
+                    name: 'Config Validation',
+                    status: 'pass',
+                    message: 'ClickHouse endpoint verified',
+                    latency_ms: 6,
+                  },
+                  {
+                    name: 'Write Access',
+                    status: 'pass',
+                    message: 'Verified ClickHouse write access',
+                    latency_ms: 58,
+                  },
+                ],
+              },
+              created_at: '2026-12-21T00:00:00Z',
+              finished_at: '2026-12-21T00:00:01Z',
+            });
+          }
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Temporary outage' } },
+            { status: 500 },
+          );
+        }),
+        http.post(`${API_BASE}/connections/test`, () =>
+          HttpResponse.json({
+            ok: false,
+            status: 'warning',
+            total_latency_ms: 19,
+            job_id: networkErrJobId,
+            steps: [
+              {
+                name: 'Config Validation',
+                status: 'pass',
+                message: 'Local backup path verified',
+                latency_ms: 4,
+              },
+              {
+                name: 'Worker verification',
+                status: 'warning',
+                message: 'Queued for worker execution',
+                latency_ms: 15,
+              },
+            ],
+          }),
+        ),
+        http.get(`${API_BASE}/probe-jobs/${networkErrJobId}`, () => {
+          networkErrPollCount += 1;
+          return HttpResponse.error();
+        }),
+      );
+
+      renderAppAs('riley.operator', 'connections');
+      await screen.findByText('clickhouse-lower-env');
+
+      // Target Sink Add form: 500 error -> exhausts 3 attempts -> Retry check recovers.
+      await user.click(screen.getByRole('button', { name: /add sink/i }));
+      const sinkForm = screen.getByRole('form', { name: /register target sink/i });
+      await user.type(
+        within(sinkForm).getByLabelText(/endpoint url/i),
+        'https://ch.synthetic.example:8443',
+      );
+      await user.type(within(sinkForm).getByLabelText(/^database$/i), 'analytics');
+      await user.click(within(sinkForm).getByRole('button', { name: /test sink/i }));
+
+      const sinkAlert = await within(sinkForm).findByRole('alert');
+      expect(await within(sinkAlert).findByText('Status check failed')).toBeInTheDocument();
+      expect(
+        within(sinkAlert).getByText(
+          /server could not return probe status after multiple attempts/i,
+        ),
+      ).toBeInTheDocument();
+      expect(sinkAlert.querySelector('.animate-spin')).toBeNull();
+      expect(serverErrPollCount).toBe(3);
+
+      await new Promise((r) => setTimeout(r, 150));
+      expect(serverErrPollCount).toBe(3);
+
+      serverErrRecover = true;
+      await user.click(within(sinkAlert).getByRole('button', { name: /retry check/i }));
+      expect(await within(sinkForm).findByText('Verification passed')).toBeInTheDocument();
+
+      // Source Connection Add form: network error -> exhausts 3 attempts -> stops polling.
+      await user.click(screen.getByRole('button', { name: /add source/i }));
+      const connForm = screen.getByRole('form', { name: /register source connection/i });
+      await user.type(within(connForm).getByLabelText(/backup uri/i), 'sample.bak');
+      await user.click(within(connForm).getByRole('button', { name: /test connection/i }));
+
+      const connAlert = await within(connForm).findByRole('alert');
+      expect(await within(connAlert).findByText('Status check failed')).toBeInTheDocument();
+      expect(
+        within(connAlert).getByText(/could not reach the server to refresh probe status/i),
+      ).toBeInTheDocument();
+      expect(connAlert.querySelector('.animate-spin')).toBeNull();
+      expect(networkErrPollCount).toBe(3);
+
+      await new Promise((r) => setTimeout(r, 150));
+      expect(networkErrPollCount).toBe(3);
+    });
   });
 });
