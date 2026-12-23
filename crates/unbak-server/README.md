@@ -91,7 +91,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     (`pipelines:manage`) validate standard 5-field cron expressions
     (`minute hour day-of-month month day-of-week`, evaluated in optional IANA `schedule_timezone`
     with UTC fallback when omitted), rejecting malformed or unreachable schedules
-    with HTTP `400 Bad Request` and computing `next_run_at`. `PATCH /api/pipelines/{id}` also
+    with HTTP `400 Bad Request` and computing `next_run_at`. All three endpoints also accept
+    per-pipeline partition retry backoff settings: `retry_max_attempts` (`1..=20`, default `5`),
+    `retry_initial_delay_secs` (`1..=3600`, default `10`), `retry_max_delay_secs`
+    (`>= retry_initial_delay_secs`, `<= 86_400`, default `300`), and `retry_backoff_multiplier`
+    (`1.0..=10.0`, default `2.0`). `PATCH /api/pipelines/{id}` also
     accepts optional `drift_policy` updates on `UpdatePipelineRequest` (omitted leaves unchanged).
     Operators can also duplicate existing
     pipelines via `POST /api/pipelines/{id}/clone` (`pipelines:manage`, emitting `pipeline_created`)
@@ -144,7 +148,13 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - **Self-service personal API tokens (`GET /api/auth/tokens`, `POST /api/auth/tokens`, `DELETE /api/auth/tokens/{id}`):**
     any authenticated user may mint up to 25 active named `ML-DSA-65` tokens with bounded preset
     lifetimes (`7`, `30`, `90`, `180`, or `365` days), returned in cleartext once on creation.
-    Personal tokens inherit live effective RBAC permissions on every request, record signed
+    `POST /api/auth/tokens` accepts optional immutable `scopes` (`Option<Vec<Permission>>`),
+    validated by `validate_api_token_scopes` (rejecting empty lists or any permission not held by
+    the caller and deduplicating into canonical order; omitting `scopes` / `None` preserves legacy
+    full live-permission inheritance). On every request, `InMemoryStore::authenticate_token`
+    intersects `scopes` with the owner's live effective RBAC permissions and performs best-effort
+    `last_used_at` updates (exposed on `ApiTokenSummary`) throttled by
+    `API_TOKEN_LAST_USED_THROTTLE_SECS` (`300` seconds). Personal tokens record signed
     `auth.token.create` and `auth.token.revoke` audit entries (never logging secrets), support
     isolated single-token revocation (closing matching WebSocket sessions with `4401` while
     preserving browser sessions), and are immediately revoked alongside browser sessions on admin
@@ -267,7 +277,10 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     connector credentials without full `keys:read` visibility into de-identification or signing
     keys.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres
-  `FOR UPDATE SKIP LOCKED`), heartbeat renewal, expired-lease reclaim, and idempotent completion.
+  `FOR UPDATE SKIP LOCKED`), heartbeat renewal, expired-lease reclaim, exponential retry backoff,
+  and idempotent completion. Each `RunPartition` tracks `next_attempt_at` to gate backoff lease
+  eligibility on transient failures, along with `started_at` (first lease timestamp) and
+  `finished_at` (completion or terminal failure timestamp) for per-partition execution timing.
   - `POST /api/worker/work/lease` (`runs:execute`) accepts `LeaseWorkRequest` (`worker_id`,
     optional `run_id`, optional `lease_ttl_secs`) and returns tagged `LeasedWork` in strict
     priority order (`probe` > `discovery` > `partition` > `none`), allowing workers to acquire
