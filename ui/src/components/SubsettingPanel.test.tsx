@@ -855,4 +855,264 @@ describe('SubsettingPanel', () => {
       screen.getByRole('button', { name: 'Remove virtual FK vfk_orders_to_customers' }),
     ).toBeDisabled();
   });
+
+  it('highlights orphaned virtual foreign key rows, renders one-click removal chips in the preview alert, and supports inline repair via invalid table selects', async () => {
+    const user = userEvent.setup();
+    const initialSubsetting: PolicySubsettingConfig = {
+      target_schema: 'dbo',
+      target_table: 'Patients',
+      sample_percent: 10,
+      root_predicate: null,
+      seed_ref: 'lower-env-seed-v1',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+      virtual_foreign_keys: [
+        {
+          name: 'vfk_claims_patients',
+          child_schema: 'dbo',
+          child_table: 'BillingClaims',
+          child_columns: ['patient_id'],
+          parent_schema: 'dbo',
+          parent_table: 'Patients',
+          parent_columns: ['patient_id'],
+        },
+      ],
+    };
+
+    function OrphanVfkHarness({ editable }: { editable: boolean }) {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>(
+        initialSubsetting,
+      );
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <SubsettingPanel
+            tables={TABLES}
+            catalogTables={CATALOG}
+            subsetting={subsetting}
+            editable={editable}
+            onChange={setSubsetting}
+          />
+        </main>
+      );
+    }
+
+    const { rerender } = render(<OrphanVfkHarness editable={false} />);
+
+    // Orphaned row has warning border and "Removed table" badge next to missing table.
+    const row = screen.getByTestId('virtual-fk-row-vfk_claims_patients');
+    expect(row.className).toContain('border-rose-300');
+    expect(within(row).getByText('Removed table')).toBeInTheDocument();
+
+    // Cascade preview shows alert naming the orphaned relation, but hides removal chip when read-only.
+    const previewRegion = screen.getByRole('region', { name: 'Foreign-key cascade preview' });
+    const alert = within(previewRegion).getByRole('alert');
+    expect(alert).toHaveTextContent(/vfk_claims_patients/);
+    expect(alert).toHaveTextContent(/dbo\.BillingClaims/);
+    expect(
+      within(previewRegion).queryByRole('button', {
+        name: /remove virtual fk: dbo\.BillingClaims \(vfk_claims_patients\)/i,
+      }),
+    ).not.toBeInTheDocument();
+
+    // When editable, removal chip renders outside role="alert".
+    rerender(<OrphanVfkHarness editable={true} />);
+    expect(within(alert).queryByRole('button')).not.toBeInTheDocument();
+    expect(
+      within(previewRegion).getByRole('button', {
+        name: /remove virtual fk: dbo\.BillingClaims \(vfk_claims_patients\)/i,
+      }),
+    ).toBeInTheDocument();
+
+    // Open Edit on orphaned VFK: Child table select shows disabled invalid option + FieldError.
+    await user.click(screen.getByRole('button', { name: 'Edit virtual FK vfk_claims_patients' }));
+    const editor = screen.getByTestId('virtual-fk-editor');
+    const childSelect = within(editor).getByRole('combobox', { name: 'Child table' });
+    const parentSelect = within(editor).getByRole('combobox', { name: 'Parent table' });
+
+    expect(childSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(childSelect).toHaveValue('dbo.BillingClaims');
+    expect(childSelect).toHaveAccessibleDescription(
+      'Selected table is no longer in the allow-list. Choose another table.',
+    );
+    expect(
+      within(childSelect).getByRole('option', {
+        name: 'dbo.BillingClaims (removed from allow-list)',
+      }),
+    ).toBeDisabled();
+    expect(parentSelect).not.toHaveAttribute('aria-invalid');
+    expect(parentSelect).toHaveValue('dbo.Patients');
+
+    // Choosing an allow-listed replacement table clears the invalid state and saves cleanly.
+    await user.selectOptions(childSelect, 'dbo.Encounters');
+    expect(childSelect).not.toHaveAttribute('aria-invalid');
+    expect(
+      within(editor).queryByText(
+        'Selected table is no longer in the allow-list. Choose another table.',
+      ),
+    ).not.toBeInTheDocument();
+
+    await user.click(within(editor).getByRole('button', { name: 'Save' }));
+    expect(screen.queryByTestId('virtual-fk-editor')).not.toBeInTheDocument();
+    expect(within(previewRegion).queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByTestId('virtual-fk-row-vfk_claims_patients').className).not.toContain(
+      'border-rose-300',
+    );
+  });
+
+  it('removes an orphaned virtual foreign key in one click from the cascade preview alert and restores focus', async () => {
+    const user = userEvent.setup();
+
+    function OneClickRemoveHarness() {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+        target_schema: 'dbo',
+        target_table: 'Patients',
+        sample_percent: 10,
+        root_predicate: null,
+        seed_ref: 'lower-env-seed-v1',
+        lookup_mode: 'full',
+        cycle_break_edges: [],
+        virtual_foreign_keys: [
+          {
+            name: 'vfk_claims_patients',
+            child_schema: 'dbo',
+            child_table: 'BillingClaims',
+            child_columns: ['patient_id'],
+            parent_schema: 'dbo',
+            parent_table: 'Patients',
+            parent_columns: ['patient_id'],
+          },
+        ],
+      });
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <SubsettingPanel
+            tables={TABLES}
+            catalogTables={CATALOG}
+            subsetting={subsetting}
+            editable={true}
+            onChange={setSubsetting}
+          />
+        </main>
+      );
+    }
+
+    render(<OneClickRemoveHarness />);
+
+    const previewRegion = screen.getByRole('region', { name: 'Foreign-key cascade preview' });
+    const removeChip = within(previewRegion).getByRole('button', {
+      name: /remove virtual fk: dbo\.BillingClaims \(vfk_claims_patients\)/i,
+    });
+    await user.click(removeChip);
+
+    expect(screen.queryByTestId('virtual-fk-row-vfk_claims_patients')).not.toBeInTheDocument();
+    expect(within(previewRegion).queryByRole('alert')).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(screen.getByLabelText('Target root table')).toHaveFocus();
+  });
+
+  it('closes and resets vfkDraft when subsetting is toggled off and back on, and guards against out-of-bounds editingIndex on Save', async () => {
+    const user = userEvent.setup();
+
+    function ToggleAndStaleEditHarness({
+      externalSubsetting,
+    }: {
+      externalSubsetting?: PolicySubsettingConfig | null;
+    }) {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+        target_schema: 'dbo',
+        target_table: 'Patients',
+        sample_percent: 10,
+        root_predicate: null,
+        seed_ref: 'lower-env-seed-v1',
+        lookup_mode: 'full',
+        cycle_break_edges: [],
+        virtual_foreign_keys: [
+          {
+            name: 'vfk_encounters_patients',
+            child_schema: 'dbo',
+            child_table: 'Encounters',
+            child_columns: ['patient_id'],
+            parent_schema: 'dbo',
+            parent_table: 'Patients',
+            parent_columns: ['patient_id'],
+          },
+        ],
+      });
+      const active = externalSubsetting !== undefined ? externalSubsetting : subsetting;
+      return (
+        <SubsettingPanel
+          tables={TABLES}
+          catalogTables={CATALOG}
+          subsetting={active}
+          editable={true}
+          onChange={setSubsetting}
+        />
+      );
+    }
+
+    const { rerender } = render(<ToggleAndStaleEditHarness />);
+
+    // Open Edit on existing virtual FK, then toggle subsetting off and back on.
+    await user.click(
+      screen.getByRole('button', { name: 'Edit virtual FK vfk_encounters_patients' }),
+    );
+    expect(screen.getByTestId('virtual-fk-editor')).toBeInTheDocument();
+
+    const toggle = screen.getByLabelText('Enable percentage subsetting');
+    await user.click(toggle);
+    expect(screen.queryByTestId('virtual-fk-editor')).not.toBeInTheDocument();
+
+    await user.click(toggle);
+    expect(screen.queryByTestId('virtual-fk-editor')).not.toBeInTheDocument();
+
+    // Now test out-of-bounds editingIndex guard: open Edit on index 0, shrink virtual_foreign_keys externally, click Save.
+    rerender(
+      <ToggleAndStaleEditHarness
+        externalSubsetting={{
+          target_schema: 'dbo',
+          target_table: 'Patients',
+          sample_percent: 10,
+          root_predicate: null,
+          seed_ref: 'lower-env-seed-v1',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+          virtual_foreign_keys: [
+            {
+              name: 'vfk_encounters_patients',
+              child_schema: 'dbo',
+              child_table: 'Encounters',
+              child_columns: ['patient_id'],
+              parent_schema: 'dbo',
+              parent_table: 'Patients',
+              parent_columns: ['patient_id'],
+            },
+          ],
+        }}
+      />,
+    );
+    await user.click(
+      screen.getByRole('button', { name: 'Edit virtual FK vfk_encounters_patients' }),
+    );
+    expect(screen.getByTestId('virtual-fk-editor')).toBeInTheDocument();
+
+    // Externally clear virtual_foreign_keys while editor is open with editingIndex === 0.
+    rerender(
+      <ToggleAndStaleEditHarness
+        externalSubsetting={{
+          target_schema: 'dbo',
+          target_table: 'Patients',
+          sample_percent: 10,
+          root_predicate: null,
+          seed_ref: 'lower-env-seed-v1',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+          virtual_foreign_keys: [],
+        }}
+      />,
+    );
+
+    const editor = screen.getByTestId('virtual-fk-editor');
+    await user.click(within(editor).getByRole('button', { name: 'Save' }));
+    expect(within(editor).getByRole('alert')).toHaveTextContent(/no longer exists/i);
+  });
 });
