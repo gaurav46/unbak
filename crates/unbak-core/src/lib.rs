@@ -38,10 +38,13 @@ pub use plan::{
 pub use registry::ConnectorRegistry;
 pub use sensitive::{SecretBytes, Sensitive, secret_bytes};
 pub use sink::{
-    CommitInfo, CommitTally, MAX_IDENT_LEN, MAX_RUN_ID_SEGMENT_LEN, MAX_SANITIZED_SQL_ERROR_LEN,
-    PartitionWrite, PostCommitSqlOutcome, PostCommitSqlRequest, RunIdHyphenPolicy, StageHandle,
-    TargetSchema, ValidatedTargetSchema, WriteMode, sanitize_run_id_segment, sanitize_sql_error,
-    validate_commit_writes, validate_ident, validate_target_schema,
+    CommitInfo, CommitTally, DestinationNamespaceMode, DestinationNamingConfig,
+    DestinationSinkKind, MAX_IDENT_LEN, MAX_RUN_ID_SEGMENT_LEN, MAX_SANITIZED_SQL_ERROR_LEN,
+    PartitionWrite, PostCommitSqlOutcome, PostCommitSqlRequest, ResolvedDestination,
+    RunIdHyphenPolicy, SOURCE_NAMESPACE_TOKEN, StageHandle, TargetSchema, ValidatedTargetSchema,
+    WriteMode, resolve_destination_target, sanitize_run_id_segment, sanitize_sql_error,
+    validate_commit_writes, validate_destination_naming_config, validate_ident,
+    validate_target_schema,
 };
 pub use traits::{SendableBatchStream, Sink, Source, Transform};
 pub use unbak_types::TypeMapper;

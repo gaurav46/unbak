@@ -100,6 +100,10 @@ async fn run_benchmark() {
                 data_committed: true,
                 post_job_results: Vec::new(),
                 partitions: stored_parts,
+                destination_namespace_mode: None,
+                destination_namespace_format: None,
+                destination_table_prefix: None,
+                destination_targets: Vec::new(),
             })
             .expect("seed historical run");
     }
@@ -251,6 +255,10 @@ async fn run_high_history_benchmark() {
                 data_committed: false,
                 post_job_results: Vec::new(),
                 partitions: Vec::new(),
+                destination_namespace_mode: None,
+                destination_namespace_format: None,
+                destination_table_prefix: None,
+                destination_targets: Vec::new(),
             })
             .expect("seed high-history run");
     }

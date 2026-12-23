@@ -23,7 +23,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use unbak_core::{
-    PartitionId, PartitionSpec, Projection, SecretBytes, Selection, Sensitive, TableId, Zeroizing,
+    DestinationNamespaceMode, DestinationNamingConfig, DestinationSinkKind, PartitionId,
+    PartitionSpec, Projection, SecretBytes, Selection, Sensitive, TableId, Zeroizing,
+    resolve_destination_target, validate_destination_naming_config,
 };
 use unbak_keys::{
     EnvelopeCipher, FileKekProvider, KEK_LEN, KekMaterial, KekProvider, KeyError, MlDsa65Keypair,
@@ -82,11 +84,11 @@ use crate::models::{
     RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
     ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
     ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
-    RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TargetMode,
-    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
+    RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome,
+    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SecretUsageRef, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    SuggestionStatus, TargetMode, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
     UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
@@ -636,6 +638,95 @@ fn validate_retry_policy(
         )));
     }
     Ok(())
+}
+
+fn sink_default_namespace(sink: &SinkRecord) -> &str {
+    for key in [
+        "database",
+        "default_database",
+        "namespace",
+        "default_namespace",
+    ] {
+        if let Some(value) = sink
+            .config
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return value;
+        }
+    }
+    "default"
+}
+
+fn normalize_optional_naming_string(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn validate_and_normalize_pipeline_naming(
+    sink: &SinkRecord,
+    pv: &PolicyVersion,
+    mode: Option<DestinationNamespaceMode>,
+    format: Option<String>,
+    prefix: Option<String>,
+) -> Result<DestinationNamingConfig> {
+    let sink_kind = DestinationSinkKind::from_kind_str(&sink.kind);
+    let namespace_mode =
+        mode.unwrap_or_else(|| DestinationNamespaceMode::default_for_sink_kind(&sink.kind));
+    let raw_format = normalize_optional_naming_string(format);
+    let namespace_format = if namespace_mode == DestinationNamespaceMode::Custom {
+        raw_format
+    } else {
+        None
+    };
+    let table_prefix = normalize_optional_naming_string(prefix);
+    let naming = DestinationNamingConfig {
+        namespace_mode,
+        namespace_format,
+        table_prefix,
+    };
+    validate_destination_naming_config(&naming)
+        .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+
+    let default_ns = sink_default_namespace(sink);
+    for table in &pv.definition.tables {
+        let source = TableId::new(table.schema_name.clone(), table.table_name.clone());
+        resolve_destination_target(&source, Some(&naming), default_ns, sink_kind)
+            .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+    }
+
+    Ok(naming)
+}
+
+fn resolve_run_destination_targets(
+    sink: Option<&SinkRecord>,
+    pipeline: &Pipeline,
+    pv: &PolicyVersion,
+) -> Result<Vec<RunDestinationTarget>> {
+    let Some(sink) = sink else {
+        return Ok(Vec::new());
+    };
+    let sink_kind = DestinationSinkKind::from_kind_str(&sink.kind);
+    let default_ns = sink_default_namespace(sink);
+    let naming = DestinationNamingConfig {
+        namespace_mode: pipeline.destination_namespace_mode,
+        namespace_format: pipeline.destination_namespace_format.clone(),
+        table_prefix: pipeline.destination_table_prefix.clone(),
+    };
+    let mut targets = Vec::with_capacity(pv.definition.tables.len());
+    for table in &pv.definition.tables {
+        let source = TableId::new(table.schema_name.clone(), table.table_name.clone());
+        let resolved = resolve_destination_target(&source, Some(&naming), default_ns, sink_kind)
+            .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+        targets.push(RunDestinationTarget {
+            source_schema: table.schema_name.clone(),
+            source_table: table.table_name.clone(),
+            destination_namespace: resolved.namespace,
+            destination_table: resolved.table,
+        });
+    }
+    Ok(targets)
 }
 
 /// Compute capped exponential backoff in seconds with bounded ±15% jitter.
@@ -5020,6 +5111,9 @@ impl InMemoryStore {
                 retry_initial_delay_secs: DEFAULT_RETRY_INITIAL_DELAY_SECS,
                 retry_max_delay_secs: DEFAULT_RETRY_MAX_DELAY_SECS,
                 retry_backoff_multiplier: DEFAULT_RETRY_BACKOFF_MULTIPLIER,
+                destination_namespace_mode: DestinationNamespaceMode::DestinationDefined,
+                destination_namespace_format: None,
+                destination_table_prefix: None,
                 created_by: actor_id,
                 created_at: now,
             };
@@ -5065,6 +5159,10 @@ impl InMemoryStore {
             partitions_completed: 0,
             data_committed: false,
             post_job_results: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            destination_targets: Vec::new(),
             partitions: Vec::new(),
         });
 
@@ -9957,6 +10055,27 @@ impl MetadataStore for InMemoryStore {
                         DriftPolicy::Warn
                     }
                 });
+                let sink = guard
+                    .sinks
+                    .get(&req.sink_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "sink",
+                        id: req.sink_id.to_string(),
+                    })?;
+                let pv = guard
+                    .policy_versions
+                    .get(&(req.policy_id, req.policy_version))
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "policy_version",
+                        id: format!("{}:v{}", req.policy_id, req.policy_version),
+                    })?;
+                let naming = validate_and_normalize_pipeline_naming(
+                    sink,
+                    pv,
+                    req.destination_namespace_mode,
+                    req.destination_namespace_format,
+                    req.destination_table_prefix,
+                )?;
 
                 let retry_max_attempts =
                     req.retry_max_attempts.unwrap_or(DEFAULT_RETRY_MAX_ATTEMPTS);
@@ -10002,6 +10121,9 @@ impl MetadataStore for InMemoryStore {
                     retry_initial_delay_secs,
                     retry_max_delay_secs,
                     retry_backoff_multiplier,
+                    destination_namespace_mode: naming.namespace_mode,
+                    destination_namespace_format: naming.namespace_format,
+                    destination_table_prefix: naming.table_prefix,
                     post_job_scripts: post_job_scripts.clone(),
                     created_by: actor.id(),
                     created_at: now,
@@ -10027,6 +10149,9 @@ impl MetadataStore for InMemoryStore {
                         "retry_initial_delay_secs": pipeline.retry_initial_delay_secs,
                         "retry_max_delay_secs": pipeline.retry_max_delay_secs,
                         "retry_backoff_multiplier": pipeline.retry_backoff_multiplier,
+                        "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
+                        "destination_namespace_format": pipeline.destination_namespace_format,
+                        "destination_table_prefix": pipeline.destination_table_prefix,
                         "post_job_script_count": pipeline.post_job_scripts.len(),
                     }),
                 };
@@ -10087,6 +10212,39 @@ impl MetadataStore for InMemoryStore {
                     "pipeline `{trimmed_name}` already exists"
                 )));
             }
+
+            let sink = guard
+                .sinks
+                .get(&sink_id)
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "sink",
+                    id: sink_id.to_string(),
+                })?;
+            let pv = guard
+                .policy_versions
+                .get(&(policy_id, policy_version))
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "policy_version",
+                    id: format!("{policy_id}:v{policy_version}"),
+                })?;
+            let next_mode = req
+                .destination_namespace_mode
+                .unwrap_or(source.destination_namespace_mode);
+            let next_format = match req.destination_namespace_format {
+                Some(override_val) => override_val,
+                None => source.destination_namespace_format.clone(),
+            };
+            let next_prefix = match req.destination_table_prefix {
+                Some(override_val) => override_val,
+                None => source.destination_table_prefix.clone(),
+            };
+            let naming = validate_and_normalize_pipeline_naming(
+                sink,
+                pv,
+                Some(next_mode),
+                next_format,
+                next_prefix,
+            )?;
 
             // Default schedule_enabled to false on clones unless explicitly enabled.
             let desired_enabled = req.schedule_enabled.unwrap_or(false);
@@ -10184,6 +10342,9 @@ impl MetadataStore for InMemoryStore {
                 retry_initial_delay_secs: source.retry_initial_delay_secs,
                 retry_max_delay_secs: source.retry_max_delay_secs,
                 retry_backoff_multiplier: source.retry_backoff_multiplier,
+                destination_namespace_mode: naming.namespace_mode,
+                destination_namespace_format: naming.namespace_format,
+                destination_table_prefix: naming.table_prefix,
                 created_by: actor.id(),
                 created_at: now,
             };
@@ -10205,6 +10366,9 @@ impl MetadataStore for InMemoryStore {
                     "schedule_timezone": pipeline.schedule_timezone,
                     "schedule_enabled": pipeline.schedule_enabled,
                     "next_run_at": pipeline.next_run_at,
+                    "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
+                    "destination_namespace_format": pipeline.destination_namespace_format,
+                    "destination_table_prefix": pipeline.destination_table_prefix,
                 }),
             };
             Ok((pipeline, audit_event))
@@ -10348,6 +10512,39 @@ impl MetadataStore for InMemoryStore {
                     next_target_mode,
                 )?;
 
+                let sink = guard
+                    .sinks
+                    .get(&next_sink_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "sink",
+                        id: next_sink_id.to_string(),
+                    })?;
+                let pv = guard
+                    .policy_versions
+                    .get(&(next_policy_id, next_policy_version))
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "policy_version",
+                        id: format!("{next_policy_id}:v{next_policy_version}"),
+                    })?;
+                let next_mode = req
+                    .destination_namespace_mode
+                    .unwrap_or(existing.destination_namespace_mode);
+                let next_format = match req.destination_namespace_format {
+                    Some(override_val) => override_val,
+                    None => existing.destination_namespace_format.clone(),
+                };
+                let next_prefix = match req.destination_table_prefix {
+                    Some(override_val) => override_val,
+                    None => existing.destination_table_prefix.clone(),
+                };
+                let naming = validate_and_normalize_pipeline_naming(
+                    sink,
+                    pv,
+                    Some(next_mode),
+                    next_format,
+                    next_prefix,
+                )?;
+
                 let next_retry_max_attempts = req
                     .retry_max_attempts
                     .unwrap_or(existing.retry_max_attempts);
@@ -10416,6 +10613,9 @@ impl MetadataStore for InMemoryStore {
                     retry_initial_delay_secs: next_retry_initial_delay_secs,
                     retry_max_delay_secs: next_retry_max_delay_secs,
                     retry_backoff_multiplier: next_retry_backoff_multiplier,
+                    destination_namespace_mode: naming.namespace_mode,
+                    destination_namespace_format: naming.namespace_format,
+                    destination_table_prefix: naming.table_prefix,
                     post_job_scripts: next_post_job_scripts,
                     created_by: existing.created_by,
                     created_at: existing.created_at,
@@ -11036,6 +11236,9 @@ impl MetadataStore for InMemoryStore {
 
                             let partitions_total =
                                 u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
+                            let sink = guard.sinks.get(&pipeline_snapshot.sink_id);
+                            let destination_targets =
+                                resolve_run_destination_targets(sink, &pipeline_snapshot, &pv)?;
                             let run = Run {
                                 id: run_id,
                                 pipeline_id: Some(pipeline_id),
@@ -11057,6 +11260,16 @@ impl MetadataStore for InMemoryStore {
                                 partitions_completed: 0,
                                 data_committed: false,
                                 post_job_results: Vec::new(),
+                                destination_namespace_mode: Some(
+                                    pipeline_snapshot.destination_namespace_mode,
+                                ),
+                                destination_namespace_format: pipeline_snapshot
+                                    .destination_namespace_format
+                                    .clone(),
+                                destination_table_prefix: pipeline_snapshot
+                                    .destination_table_prefix
+                                    .clone(),
+                                destination_targets,
                                 partitions: planned.partitions,
                             };
                             guard.insert_run(run.clone());
@@ -11231,6 +11444,8 @@ impl MetadataStore for InMemoryStore {
                 )?;
 
                 let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
+                let sink = guard.sinks.get(&pipeline.sink_id);
+                let destination_targets = resolve_run_destination_targets(sink, &pipeline, &pv)?;
                 let mut run = Run {
                     id: run_id,
                     pipeline_id: Some(pipeline_id),
@@ -11252,6 +11467,10 @@ impl MetadataStore for InMemoryStore {
                     partitions_completed: 0,
                     data_committed: false,
                     post_job_results: Vec::new(),
+                    destination_namespace_mode: Some(pipeline.destination_namespace_mode),
+                    destination_namespace_format: pipeline.destination_namespace_format.clone(),
+                    destination_table_prefix: pipeline.destination_table_prefix.clone(),
+                    destination_targets: destination_targets.clone(),
                     partitions: Vec::new(),
                 };
                 guard.insert_run(run.clone());
@@ -11265,7 +11484,11 @@ impl MetadataStore for InMemoryStore {
                     metadata: json!({
                         "pipeline_id": pipeline_id,
                         "policy_version_id": pv.id,
-                        "partition_count": run.partitions.len()
+                        "partition_count": run.partitions.len(),
+                        "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
+                        "destination_namespace_format": pipeline.destination_namespace_format,
+                        "destination_table_prefix": pipeline.destination_table_prefix,
+                        "destination_targets": destination_targets,
                     }),
                 };
                 Ok((run, audit_event))
@@ -15370,6 +15593,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -17135,6 +17361,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -17206,6 +17435,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -18342,6 +18574,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -19494,6 +19729,10 @@ mod tests {
                     data_committed: true,
                     post_job_results: Vec::new(),
                     partitions: Vec::new(),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
                 });
             }
             assert!(guard.partitions.len() >= 10_244);
@@ -20449,6 +20688,10 @@ mod tests {
             data_committed: false,
             post_job_results: Vec::new(),
             partitions: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            destination_targets: Vec::new(),
         };
 
         store
@@ -20813,6 +21056,10 @@ mod tests {
                     data_committed: false,
                     post_job_results: Vec::new(),
                     partitions: vec![part],
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
                 });
             }
             assert!(
@@ -21001,6 +21248,10 @@ mod tests {
                     data_committed: true,
                     post_job_results: Vec::new(),
                     partitions: stale_parts,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
                 });
                 expected_newest_first.push(hist_run_id);
             }
@@ -21087,6 +21338,10 @@ mod tests {
                     data_committed: false,
                     post_job_results: Vec::new(),
                     partitions: Vec::new(),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
                 });
                 expected_all_newest_first.push(run_id);
                 if pipe_id == pipeline.id {
@@ -21225,6 +21480,10 @@ mod tests {
                     data_committed: false,
                     post_job_results: Vec::new(),
                     partitions: Vec::new(),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
                 });
             }
         }
@@ -23266,6 +23525,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -25989,6 +26251,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -28808,6 +29073,10 @@ mod tests {
             data_committed: false,
             post_job_results: Vec::new(),
             partitions: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            destination_targets: Vec::new(),
         };
 
         // Insert active Planned run on (pipe_a, pv_a, t1).
@@ -29290,6 +29559,10 @@ mod tests {
             data_committed: false,
             post_job_results: Vec::new(),
             partitions: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            destination_targets: Vec::new(),
         };
 
         // Seed terminal runs with even smaller UUIDs to confirm they are ignored.
@@ -29832,6 +30105,9 @@ mod tests {
                             on_failure: PostJobFailurePolicy::WarnContinue,
                         },
                     ],
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -29866,6 +30142,9 @@ mod tests {
                         timeout_secs: 180,
                         on_failure: PostJobFailurePolicy::FailRun,
                     }]),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -29949,6 +30228,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await;
@@ -30894,6 +31176,9 @@ mod tests {
                         retry_initial_delay_secs: None,
                         retry_max_delay_secs: None,
                         retry_backoff_multiplier: None,
+                        destination_namespace_mode: None,
+                        destination_namespace_format: None,
+                        destination_table_prefix: None,
                     },
                 )
                 .await
@@ -31010,6 +31295,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -31265,6 +31553,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -31287,6 +31578,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await

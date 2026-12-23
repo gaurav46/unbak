@@ -76,6 +76,7 @@ fn make_target_schema(oracle: &OracleTable) -> TargetSchema {
         table: TableId::new(meta.schema.clone(), meta.table.clone()),
         arrow_schema: oracle.schema(),
         primary_key: meta.order_by.clone(),
+        destination_naming: None,
     }
 }
 
@@ -1221,6 +1222,7 @@ async fn rolling_partition_emits_deterministic_files_metrics_retries_and_distrib
         table: table.clone(),
         arrow_schema: Arc::clone(&schema),
         primary_key: vec!["id".to_owned()],
+        destination_naming: None,
     };
 
     let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
@@ -1418,6 +1420,7 @@ async fn mid_partition_error_after_roll_cleans_tmp_immediately_and_abort_removes
         table: table.clone(),
         arrow_schema: Arc::clone(&schema),
         primary_key: vec!["id".to_owned()],
+        destination_naming: None,
     };
 
     // 1. Commit an initial snapshot that must survive abort untouched.
@@ -1524,6 +1527,7 @@ async fn rolling_writer_reduces_file_count_and_commit_overhead_vs_per_batch_spli
         table: table.clone(),
         arrow_schema: Arc::clone(&schema),
         primary_key: vec!["id".to_owned()],
+        destination_naming: None,
     };
 
     let num_partitions: u64 = 4;
@@ -1666,6 +1670,7 @@ async fn shared_budget_mpsc_channel_backpressure_completes_without_deadlock_or_b
         table: table.clone(),
         arrow_schema: Arc::clone(&schema),
         primary_key: vec!["id".to_owned()],
+        destination_naming: None,
     };
     let part = make_synthetic_partition(&table, 0);
 
@@ -1845,6 +1850,7 @@ async fn concurrent_partitions_sharing_tight_budget_complete_without_abba_deadlo
         table: table.clone(),
         arrow_schema: Arc::clone(&schema),
         primary_key: vec!["id".to_owned()],
+        destination_naming: None,
     };
 
     let num_partitions: usize = 4;
@@ -2029,6 +2035,7 @@ async fn default_config_smaller_shared_budget_mpsc_channel_does_not_deadlock() {
         table: table.clone(),
         arrow_schema: Arc::clone(&schema),
         primary_key: vec!["id".to_owned()],
+        destination_naming: None,
     };
     let part = make_synthetic_partition(&table, 0);
 
@@ -2130,6 +2137,7 @@ async fn default_config_smaller_shared_budget_slow_producer_larger_batch1_does_n
         table: table.clone(),
         arrow_schema: Arc::clone(&schema),
         primary_key: vec!["id".to_owned()],
+        destination_naming: None,
     };
     let part = make_synthetic_partition(&table, 0);
 

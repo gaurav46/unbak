@@ -326,6 +326,7 @@ async fn run_sequential_baseline(
                 table: step.table.clone(),
                 arrow_schema: table_plan.output_schema().unwrap(),
                 primary_key: Vec::new(),
+                destination_naming: None,
             };
             if step.mode == TableMode::Truncate {
                 let stage = sink

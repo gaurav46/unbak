@@ -877,6 +877,21 @@
             "format": "uuid",
             "type": "string"
           },
+          "destination_namespace_format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "destination_namespace_mode": {
+            "$ref": "#/components/schemas/DestinationNamespaceMode"
+          },
+          "destination_table_prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
           },
@@ -1635,6 +1650,21 @@
             "format": "uuid",
             "type": "string"
           },
+          "destination_namespace_format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "destination_namespace_mode": {
+            "$ref": "#/components/schemas/DestinationNamespaceMode"
+          },
+          "destination_table_prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
           },
@@ -2067,6 +2097,14 @@
           "deleted"
         ],
         "type": "object"
+      },
+      "DestinationNamespaceMode": {
+        "enum": [
+          "destination_defined",
+          "source_defined",
+          "custom"
+        ],
+        "type": "string"
       },
       "DiscoveryJob": {
         "properties": {
@@ -3322,6 +3360,21 @@
             "format": "uuid",
             "type": "string"
           },
+          "destination_namespace_format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "destination_namespace_mode": {
+            "$ref": "#/components/schemas/DestinationNamespaceMode"
+          },
+          "destination_table_prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
           },
@@ -3457,6 +3510,7 @@
           "retry_initial_delay_secs",
           "retry_max_delay_secs",
           "retry_backoff_multiplier",
+          "destination_namespace_mode",
           "created_by",
           "created_at"
         ],
@@ -5580,6 +5634,34 @@
           "data_committed": {
             "type": "boolean"
           },
+          "destination_namespace_format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "destination_namespace_mode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DestinationNamespaceMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "destination_table_prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "destination_targets": {
+            "items": {
+              "$ref": "#/components/schemas/RunDestinationTarget"
+            },
+            "type": "array"
+          },
           "finished_at": {
             "format": "date-time",
             "type": [
@@ -5685,7 +5767,31 @@
           "partitions_completed",
           "data_committed",
           "post_job_results",
+          "destination_targets",
           "partitions"
+        ],
+        "type": "object"
+      },
+      "RunDestinationTarget": {
+        "properties": {
+          "destination_namespace": {
+            "type": "string"
+          },
+          "destination_table": {
+            "type": "string"
+          },
+          "source_schema": {
+            "type": "string"
+          },
+          "source_table": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_schema",
+          "source_table",
+          "destination_namespace",
+          "destination_table"
         ],
         "type": "object"
       },
@@ -6954,6 +7060,21 @@
           "connection_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "destination_namespace_format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "destination_namespace_mode": {
+            "$ref": "#/components/schemas/DestinationNamespaceMode"
+          },
+          "destination_table_prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"

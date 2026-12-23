@@ -29,8 +29,9 @@ use sha2::{Digest, Sha256};
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
-    BudgetPermit, ByteBudget, CommitInfo, Ctx, Error, Partition, PartitionWrite, Selection, Sink,
-    Source, StageHandle, TableId, TargetSchema, Transform, WriteMode,
+    BudgetPermit, ByteBudget, CommitInfo, Ctx, DestinationNamingConfig, Error, Partition,
+    PartitionWrite, Selection, Sink, Source, StageHandle, TableId, TargetSchema, Transform,
+    WriteMode, validate_destination_naming_config,
 };
 use unbak_policy::{
     CompiledPolicyPlan, CompiledTablePlan, ForeignKeyFilter, KeySetExport, KeySetId, RowPredicate,
@@ -2230,8 +2231,10 @@ impl Transform for ForeignKeyFilterTransform {
 /// Execution report for one table within a multi-table [`CompiledPolicyPlan`] run.
 #[derive(Debug, Clone)]
 pub struct TableExecutionReport {
-    /// Table identifier.
+    /// Source table identifier.
     pub table: TableId,
+    /// Resolved destination `(namespace, table)` identifier reported by the sink stage handle.
+    pub destination_table: TableId,
     /// Execution mode (`DeIdentify` or `Truncate`).
     pub mode: TableMode,
     /// Wave index in which this table executed.
@@ -2300,7 +2303,11 @@ fn validate_wave_steps(
     wave: &unbak_policy::ExecutionWave,
     table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
     key_store: &Arc<KeptKeyStore>,
+    destination_naming: Option<&DestinationNamingConfig>,
 ) -> Result<Vec<ValidatedWaveStep>> {
+    if let Some(naming) = destination_naming {
+        validate_destination_naming_config(naming).map_err(WorkerError::Core)?;
+    }
     let mut validated = Vec::with_capacity(wave.tables.len());
     for step in &wave.tables {
         let table_plan = plan.tables.get(&step.table).ok_or_else(|| {
@@ -2316,6 +2323,7 @@ fn validate_wave_steps(
             table: step.table.clone(),
             arrow_schema: output_schema,
             primary_key: Vec::new(),
+            destination_naming: destination_naming.cloned(),
         };
 
         if step.mode == TableMode::Truncate {
@@ -2531,6 +2539,7 @@ async fn prepare_wave_steps(
                         target_schema,
                     } => {
                         let stage = sink.prepare(&task_ctx, &target_schema, write_mode).await?;
+                        let destination_table = stage.target_table.clone();
                         record_uncommitted_stage(&uncommitted_stages, &table, &stage)?;
                         if task_ctx.is_cancelled() {
                             return Err(WorkerError::Core(Error::Cancelled));
@@ -2539,6 +2548,7 @@ async fn prepare_wave_steps(
                         remove_uncommitted_stage(&uncommitted_stages, &table)?;
                         outcomes.push(PrepareStepOutcome::Truncated(TableExecutionReport {
                             table,
+                            destination_table,
                             mode: TableMode::Truncate,
                             wave_index,
                             commit_info,
@@ -2784,10 +2794,12 @@ async fn commit_wave_tables(
             while let Some((table, stage, writes, partition_reports)) =
                 pop_wave_queue_item(task_ctx.cancel(), &queue, "wave commit queue lock poisoned")?
             {
+                let destination_table = stage.target_table.clone();
                 let commit_info = sink.commit(&task_ctx, stage, writes).await?;
                 remove_uncommitted_stage(&uncommitted_stages, &table)?;
                 committed.push(TableExecutionReport {
                     table,
+                    destination_table,
                     mode: TableMode::DeIdentify,
                     wave_index,
                     commit_info,
@@ -2925,10 +2937,50 @@ impl WorkerRunner {
         table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
         post_job_scripts: &[PostJobScriptSpec],
     ) -> Result<MultiTableExecutionReport> {
+        Self::run_policy_plan_with_naming(
+            ctx,
+            worker_count,
+            per_worker_budget_bytes,
+            kept_key_memory_budget_bytes,
+            source,
+            sink,
+            plan,
+            write_mode,
+            table_transforms,
+            post_job_scripts,
+            None,
+        )
+        .await
+    }
+
+    /// Execute a compiled multi-table [`CompiledPolicyPlan`] in topological wave order, applying
+    /// an optional per-pipeline [`DestinationNamingConfig`] to every [`TargetSchema`] before
+    /// `sink.prepare`, and running enabled `post_job_scripts` after all wave commits succeed.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError`] on configuration, naming validation, source, transform, spill,
+    /// cancellation, or sink commit failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_policy_plan_with_naming(
+        ctx: &Ctx,
+        worker_count: usize,
+        per_worker_budget_bytes: usize,
+        kept_key_memory_budget_bytes: usize,
+        source: Arc<dyn Source>,
+        sink: Arc<dyn Sink>,
+        plan: &CompiledPolicyPlan,
+        write_mode: WriteMode,
+        table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
+        post_job_scripts: &[PostJobScriptSpec],
+        destination_naming: Option<&DestinationNamingConfig>,
+    ) -> Result<MultiTableExecutionReport> {
         if worker_count == 0 {
             return Err(WorkerError::InvalidConfig(
                 "worker_count must be >= 1".to_owned(),
             ));
+        }
+        if let Some(naming) = destination_naming {
+            validate_destination_naming_config(naming).map_err(WorkerError::Core)?;
         }
 
         let key_store = Arc::new(KeptKeyStore::in_temp_dir(kept_key_memory_budget_bytes)?);
@@ -2942,7 +2994,8 @@ impl WorkerRunner {
 
             let wave_tables: Vec<TableId> =
                 wave.tables.iter().map(|step| step.table.clone()).collect();
-            let validated_steps = validate_wave_steps(plan, wave, table_transforms, &key_store)?;
+            let validated_steps =
+                validate_wave_steps(plan, wave, table_transforms, &key_store, destination_naming)?;
 
             let wave_cancel = ctx.cancel().child_token();
             let wave_ctx = Ctx::new(

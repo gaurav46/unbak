@@ -10,9 +10,10 @@ use arrow_schema::Schema;
 use async_trait::async_trait;
 use futures::StreamExt;
 use unbak_core::{
-    CommitInfo, Ctx, Error, MAX_BUDGET_CAPACITY, Partition, PartitionId, PartitionWrite,
-    PostCommitSqlOutcome, PostCommitSqlRequest, Result, SendableBatchStream, Sink, StageHandle,
-    TableId, TargetSchema, TypeMapper, WriteMode, validate_commit_writes,
+    CommitInfo, Ctx, DestinationNamingConfig, DestinationSinkKind, Error, MAX_BUDGET_CAPACITY,
+    Partition, PartitionId, PartitionWrite, PostCommitSqlOutcome, PostCommitSqlRequest, Result,
+    SendableBatchStream, Sink, StageHandle, TableId, TargetSchema, TypeMapper, WriteMode,
+    resolve_destination_target, validate_commit_writes,
 };
 use unbak_types::LOGICAL_TYPE_METADATA_KEY;
 
@@ -269,19 +270,35 @@ impl IcebergSink {
         &self.catalog
     }
 
-    /// Resolve a [`TableId`] into validated `(namespace, table)` identifiers.
+    /// Resolve a [`TableId`] into validated `(namespace, table)` identifiers using legacy Iceberg
+    /// naming (`source_defined` with no table prefix).
     ///
     /// # Errors
     /// Returns [`Error::InvalidInput`] if either identifier fails strict validation.
     pub fn resolve_namespace_and_table(&self, table: &TableId) -> Result<(String, String)> {
-        let namespace = if table.schema.is_empty() {
-            self.config.default_namespace.clone()
-        } else {
-            table.schema.clone()
-        };
-        validate_ident(&namespace, "namespace")?;
-        validate_ident(&table.name, "table")?;
-        Ok((namespace, table.name.clone()))
+        self.resolve_namespace_and_table_with_naming(table, None)
+    }
+
+    /// Resolve a [`TableId`] and optional [`DestinationNamingConfig`] into validated Iceberg
+    /// `(namespace, table)` identifiers.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] if the naming config or resolved identifiers fail strict
+    /// validation or exceed `MAX_IDENT_LEN`.
+    pub fn resolve_namespace_and_table_with_naming(
+        &self,
+        table: &TableId,
+        naming: Option<&DestinationNamingConfig>,
+    ) -> Result<(String, String)> {
+        let resolved = resolve_destination_target(
+            table,
+            naming,
+            &self.config.default_namespace,
+            DestinationSinkKind::Iceberg,
+        )?;
+        validate_ident(&resolved.namespace, "namespace")?;
+        validate_ident(&resolved.table, "table")?;
+        Ok((resolved.namespace, resolved.table))
     }
 
     /// Return the root filesystem path for `(namespace, table)` inside `warehouse_root` after
@@ -467,7 +484,11 @@ impl Sink for IcebergSink {
         }
 
         let run_segment = sanitize_run_id_segment(ctx.run_id().as_str())?;
-        let (namespace, table) = self.resolve_namespace_and_table(&schema.table)?;
+        let (namespace, table) = self.resolve_namespace_and_table_with_naming(
+            &schema.table,
+            schema.destination_naming.as_ref(),
+        )?;
+        let resolved_table_id = TableId::new(namespace.clone(), table.clone());
         let iceberg_schema = self.type_mapper.build_iceberg_schema(schema, mode)?;
 
         let table_location = self.table_location(&namespace, &table)?;
@@ -505,7 +526,7 @@ impl Sink for IcebergSink {
             meta: Arc::new(StageMeta {
                 namespace: namespace.clone(),
                 table: table.clone(),
-                target_table: schema.table.clone(),
+                target_table: resolved_table_id.clone(),
                 table_location,
                 arrow_schema: Arc::clone(&schema.arrow_schema),
                 iceberg_schema,
@@ -534,7 +555,7 @@ impl Sink for IcebergSink {
 
         Ok(StageHandle {
             stage_id,
-            target_table: schema.table.clone(),
+            target_table: resolved_table_id,
             mode,
         })
     }
@@ -1280,6 +1301,7 @@ mod tests {
             table: TableId::new("dbo", "race_tbl"),
             arrow_schema: Arc::clone(&arrow_schema),
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         let iceberg_schema = IcebergTypeMapper
             .build_iceberg_schema(&target, WriteMode::Raw)
@@ -1380,6 +1402,7 @@ mod tests {
             table: TableId::new("dbo", "edge_tbl"),
             arrow_schema: Arc::clone(&arrow_schema),
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
         let ctx = Ctx::new(RunId::new("edge-run"), budget, CancellationToken::new());
@@ -1492,6 +1515,7 @@ mod tests {
             table: TableId::new("dbo", "escape_tbl"),
             arrow_schema: Arc::clone(&arrow_schema),
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
         let ctx = Ctx::new(RunId::new("escape-run"), budget, CancellationToken::new());
@@ -1573,6 +1597,7 @@ mod tests {
             table: TableId::new("dbo", table_name),
             arrow_schema: Arc::clone(&arrow_schema),
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         (target, arrow_schema)
     }
@@ -1951,6 +1976,7 @@ mod tests {
             table: TableId::new("dbo", "orders"),
             arrow_schema: Arc::clone(&arrow_schema),
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         let budget = Arc::new(ByteBudget::new(4 * 1024 * 1024).expect("budget"));
         let ctx = Ctx::new(
@@ -2038,6 +2064,68 @@ mod tests {
             .await
             .expect_err("cancelled must fail");
         assert!(matches!(cancel_err, Error::Cancelled));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prepare_applies_custom_namespace_template_and_table_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbak_iceberg_custom_naming_{}_{}",
+            std::process::id(),
+            current_timestamp_ms()
+        ));
+        let catalog = Arc::new(InMemorySqlCatalog::new("test_cat").expect("catalog"));
+        let sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "default_ns"),
+            Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+        )
+        .expect("sink");
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            unbak_types::LogicalType::Int64
+                .to_arrow_field("id", false)
+                .expect("id"),
+        ]));
+        let target = TargetSchema::new(
+            TableId::new("public", "orders"),
+            arrow_schema,
+            vec!["id".to_owned()],
+        )
+        .with_destination_naming(DestinationNamingConfig {
+            namespace_mode: unbak_core::DestinationNamespaceMode::Custom,
+            namespace_format: Some("staging_${SOURCE_NAMESPACE}".to_owned()),
+            table_prefix: Some("stg_".to_owned()),
+        });
+
+        let budget = Arc::new(unbak_core::ByteBudget::new(8 * 1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(
+            unbak_core::RunId::new("run-custom-iceberg"),
+            budget,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let handle = sink
+            .prepare(&ctx, &target, WriteMode::Lake)
+            .await
+            .expect("prepare");
+
+        assert_eq!(
+            handle.target_table,
+            TableId::new("staging_public", "stg_orders")
+        );
+        assert!(
+            dir.join("staging_public")
+                .join("stg_orders")
+                .join("metadata")
+                .exists()
+        );
+        assert!(
+            catalog
+                .load_table("staging_public", "stg_orders")
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

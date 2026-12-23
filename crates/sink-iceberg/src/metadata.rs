@@ -787,6 +787,7 @@ mod tests {
             table: TableId::new("dbo", "events"),
             arrow_schema,
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         let iceberg_schema = mapper
             .build_iceberg_schema(&target, WriteMode::Raw)
@@ -910,6 +911,7 @@ mod tests {
             table: TableId::new("dbo", "events"),
             arrow_schema,
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         let iceberg_schema = mapper
             .build_iceberg_schema(&target, WriteMode::Raw)
@@ -953,6 +955,7 @@ mod tests {
             table: TableId::new("dbo", "events"),
             arrow_schema,
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         let valid_schema = mapper
             .build_iceberg_schema(&target, WriteMode::Raw)
@@ -1037,6 +1040,7 @@ mod tests {
             table: TableId::new("dbo", "events"),
             arrow_schema,
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         let valid_schema = mapper
             .build_iceberg_schema(&target, WriteMode::Raw)

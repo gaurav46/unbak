@@ -2052,6 +2052,9 @@ export interface components {
         ClonePipelineRequest: {
             /** Format: uuid */
             connection_id?: string;
+            destination_namespace_format?: string | null;
+            destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
+            destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
             name: string;
             /** Format: uuid */
@@ -2233,6 +2236,9 @@ export interface components {
         CreatePipelineRequest: {
             /** Format: uuid */
             connection_id: string;
+            destination_namespace_format?: string | null;
+            destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
+            destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
             name: string;
             /** Format: uuid */
@@ -2345,6 +2351,8 @@ export interface components {
             /** Format: uuid */
             user_id: string;
         };
+        /** @enum {string} */
+        DestinationNamespaceMode: "destination_defined" | "source_defined" | "custom";
         DiscoveryJob: {
             /** Format: uuid */
             connection_id: string;
@@ -2642,6 +2650,9 @@ export interface components {
             created_at: string;
             /** Format: uuid */
             created_by: string;
+            destination_namespace_format?: string | null;
+            destination_namespace_mode: components["schemas"]["DestinationNamespaceMode"];
+            destination_table_prefix?: string | null;
             drift_policy: components["schemas"]["DriftPolicy"];
             failure_auto_disable_count?: number | null;
             failure_auto_disable_window_hours: number;
@@ -3169,6 +3180,10 @@ export interface components {
             bytes_written: number;
             commit_id?: string | null;
             data_committed: boolean;
+            destination_namespace_format?: string | null;
+            destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"] | null;
+            destination_table_prefix?: string | null;
+            destination_targets: components["schemas"]["RunDestinationTarget"][];
             /** Format: date-time */
             finished_at?: string | null;
             /** Format: uuid */
@@ -3196,6 +3211,12 @@ export interface components {
             status: components["schemas"]["RunStatus"];
             /** Format: uuid */
             triggered_by: string;
+        };
+        RunDestinationTarget: {
+            destination_namespace: string;
+            destination_table: string;
+            source_schema: string;
+            source_table: string;
         };
         RunListResponse: {
             has_more: boolean;
@@ -3495,6 +3516,9 @@ export interface components {
         UpdatePipelineRequest: {
             /** Format: uuid */
             connection_id?: string;
+            destination_namespace_format?: string | null;
+            destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
+            destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
             name?: string;
             /** Format: uuid */
