@@ -11,7 +11,7 @@ use unbak_types::LogicalType;
 use crate::error::{PolicyError, Result};
 use crate::model::{
     ClassificationLabel, ColumnRule, EntityBinding, EntityType, EnvironmentTag, GeneralizeMode,
-    PolicySpec, PolicyState, RowRule, TableMode, TablePolicy,
+    PolicySpec, PolicyState, RowRule, TableMode, TablePolicy, validate_link_group,
 };
 use crate::predicate::RowPredicate;
 use crate::subset::{CompiledPolicyPlan, compile_policy_inner};
@@ -44,6 +44,8 @@ pub struct CompiledColumnPlan {
     pub entity_type: Option<EntityType>,
     /// Source column holding the entity key for `Fake` / `DateShift`.
     pub entity_key_column: Option<String>,
+    /// Optional normalized link group name for [`ColumnRule::Fake`].
+    pub link_group: Option<String>,
 }
 
 /// Compiled conditional column override evaluated per row.
@@ -238,6 +240,7 @@ impl PolicyCompiler {
         let mut output_columns = Vec::new();
         let mut required_key_refs = BTreeSet::new();
         let mut helper_cols = BTreeSet::new();
+        let mut link_groups: BTreeMap<String, (String, String, EntityType)> = BTreeMap::new();
 
         for col_pol in &table_policy.columns {
             if !seen_cols.insert(col_pol.name.as_str()) {
@@ -267,15 +270,29 @@ impl PolicyCompiler {
                 }
             })?;
 
-            let (output_type, nullable, entity_type, entity_key_column) = validate_column_rule(
-                &table_name,
-                col_meta,
-                &col_pol.rule,
-                col_pol.entity_override.as_ref(),
-                table_policy.entity_binding.as_ref(),
-                &entity_keys,
-                &mut required_key_refs,
-            )?;
+            let (output_type, nullable, entity_type, entity_key_column, link_group) =
+                validate_column_rule(
+                    &table_name,
+                    col_meta,
+                    &col_pol.rule,
+                    col_pol.entity_override.as_ref(),
+                    table_policy.entity_binding.as_ref(),
+                    &entity_keys,
+                    &mut required_key_refs,
+                )?;
+
+            if let (Some(group), ColumnRule::Fake { key_ref, .. }, Some(ent)) =
+                (link_group.as_deref(), &col_pol.rule, entity_type.as_ref())
+            {
+                register_link_group(
+                    &mut link_groups,
+                    &table_name,
+                    &col_pol.name,
+                    group,
+                    key_ref,
+                    ent,
+                )?;
+            }
 
             enforce_lower_env_rule(
                 policy.environment,
@@ -289,15 +306,25 @@ impl PolicyCompiler {
                 helper_cols.insert(key_col.clone());
             }
 
+            let compiled_rule = match &col_pol.rule {
+                ColumnRule::Fake { key_ref, kind, .. } => ColumnRule::Fake {
+                    key_ref: key_ref.clone(),
+                    kind: *kind,
+                    link_group: link_group.clone(),
+                },
+                other => other.clone(),
+            };
+
             output_columns.push(CompiledColumnPlan {
                 name: col_pol.name.clone(),
                 source_type: col_meta.logical_type.clone(),
                 output_type,
                 nullable,
                 classification,
-                rule: col_pol.rule.clone(),
+                rule: compiled_rule,
                 entity_type,
                 entity_key_column,
+                link_group,
             });
         }
 
@@ -401,7 +428,7 @@ impl PolicyCompiler {
                         }
                     })?;
 
-                    let (cond_out_type, cond_nullable, entity_type, entity_key_column) =
+                    let (cond_out_type, cond_nullable, entity_type, entity_key_column, link_group) =
                         validate_column_rule(
                             &table_name,
                             col_meta,
@@ -411,6 +438,19 @@ impl PolicyCompiler {
                             &entity_keys,
                             &mut required_key_refs,
                         )?;
+
+                    if let (Some(group), ColumnRule::Fake { key_ref, .. }, Some(ent)) =
+                        (link_group.as_deref(), rule, entity_type.as_ref())
+                    {
+                        register_link_group(
+                            &mut link_groups,
+                            &table_name,
+                            column,
+                            group,
+                            key_ref,
+                            ent,
+                        )?;
+                    }
 
                     enforce_lower_env_rule(
                         policy.environment,
@@ -436,10 +476,19 @@ impl PolicyCompiler {
                         helper_cols.insert(key_col.clone());
                     }
 
+                    let compiled_rule = match rule {
+                        ColumnRule::Fake { key_ref, kind, .. } => ColumnRule::Fake {
+                            key_ref: key_ref.clone(),
+                            kind: *kind,
+                            link_group,
+                        },
+                        other => other.clone(),
+                    };
+
                     conditional_rules.push(CompiledConditionalRule {
                         when: when.clone(),
                         column: column.clone(),
-                        rule: rule.clone(),
+                        rule: compiled_rule,
                         entity_type,
                         entity_key_column,
                     });
@@ -692,6 +741,58 @@ fn validate_date_shift(
     ))
 }
 
+fn register_link_group(
+    link_groups: &mut BTreeMap<String, (String, String, EntityType)>,
+    table_name: &str,
+    column_name: &str,
+    group: &str,
+    key_ref: &str,
+    entity_type: &EntityType,
+) -> Result<()> {
+    if let Some((first_col, expected_key_ref, expected_entity)) = link_groups.get(group) {
+        if key_ref != expected_key_ref {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: column_name.to_owned(),
+                reason: format!(
+                    "link_group `{group}` requires matching `key_ref` across all columns in the group: `{column_name}` uses `{key_ref}`, but `{first_col}` uses `{expected_key_ref}`"
+                ),
+            });
+        }
+        if entity_type != expected_entity {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: column_name.to_owned(),
+                reason: format!(
+                    "link_group `{group}` requires matching `entity_type` across all columns in the group: `{column_name}` uses `{entity_type}`, but `{first_col}` uses `{expected_entity}`"
+                ),
+            });
+        }
+    } else {
+        link_groups.insert(
+            group.to_owned(),
+            (
+                column_name.to_owned(),
+                key_ref.to_owned(),
+                entity_type.clone(),
+            ),
+        );
+    }
+    Ok(())
+}
+
+type ValidatedColumnRule = (
+    LogicalType,
+    bool,
+    Option<EntityType>,
+    Option<String>,
+    Option<String>,
+);
+
+fn plain_rule(ty: LogicalType, nullable: bool) -> ValidatedColumnRule {
+    (ty, nullable, None, None, None)
+}
+
 fn validate_column_rule(
     table_name: &str,
     col_meta: &ColumnMeta,
@@ -700,7 +801,7 @@ fn validate_column_rule(
     primary_binding: Option<&EntityBinding>,
     entity_keys: &BTreeMap<EntityType, String>,
     required_key_refs: &mut BTreeSet<String>,
-) -> Result<(LogicalType, bool, Option<EntityType>, Option<String>)> {
+) -> Result<ValidatedColumnRule> {
     if let Some(ent) = entity_override {
         ent.validate()?;
     }
@@ -709,9 +810,9 @@ fn validate_column_rule(
 
     match rule {
         ColumnRule::Keep | ColumnRule::Drop => {
-            Ok((col_meta.logical_type.clone(), col_meta.nullable, None, None))
+            Ok(plain_rule(col_meta.logical_type.clone(), col_meta.nullable))
         }
-        ColumnRule::Null => Ok((col_meta.logical_type.clone(), true, None, None)),
+        ColumnRule::Null => Ok(plain_rule(col_meta.logical_type.clone(), true)),
         ColumnRule::Redact { keep_last, .. } => {
             require_utf8(table_name, col_meta, "redact")?;
             if *keep_last > MAX_REDACT_KEEP_LAST {
@@ -723,7 +824,7 @@ fn validate_column_rule(
                     ),
                 });
             }
-            Ok((col_meta.logical_type.clone(), col_meta.nullable, None, None))
+            Ok(plain_rule(col_meta.logical_type.clone(), col_meta.nullable))
         }
         ColumnRule::Tokenize {
             key_ref,
@@ -748,55 +849,95 @@ fn validate_column_rule(
                 col_meta.nullable,
                 Some(effective_entity),
                 None,
+                None,
             ))
         }
-        ColumnRule::Fake { key_ref, .. } => {
-            require_key_ref(
-                table_name,
-                &col_meta.name,
-                "fake",
-                key_ref,
-                required_key_refs,
-            )?;
-            require_utf8(table_name, col_meta, "fake")?;
-            let (effective, key_col) = resolve_entity_key(
-                table_name,
-                &col_meta.name,
-                entity_override.cloned().or(default_entity),
-                entity_keys,
-            )?;
-            Ok((
-                col_meta.logical_type.clone(),
-                col_meta.nullable,
-                Some(effective),
-                Some(key_col),
-            ))
-        }
-        ColumnRule::DateShift {
+        ColumnRule::Fake {
             key_ref,
-            max_days,
-            entity_type,
+            link_group,
             ..
-        } => validate_date_shift(
+        } => validate_fake(
             table_name,
             col_meta,
             key_ref,
-            *max_days,
-            entity_type.as_ref(),
+            link_group.as_deref(),
             entity_override,
             default_entity,
             entity_keys,
             required_key_refs,
         ),
+        ColumnRule::DateShift {
+            key_ref,
+            max_days,
+            entity_type,
+            ..
+        } => {
+            let (out_type, nullable, effective, key_col) = validate_date_shift(
+                table_name,
+                col_meta,
+                key_ref,
+                *max_days,
+                entity_type.as_ref(),
+                entity_override,
+                default_entity,
+                entity_keys,
+                required_key_refs,
+            )?;
+            Ok((out_type, nullable, effective, key_col, None))
+        }
         ColumnRule::Generalize { mode } => {
             validate_generalize(table_name, col_meta, *mode)?;
-            Ok((col_meta.logical_type.clone(), col_meta.nullable, None, None))
+            Ok(plain_rule(col_meta.logical_type.clone(), col_meta.nullable))
         }
         ColumnRule::Cast(target) => {
             target.validate()?;
-            Ok((target.clone(), col_meta.nullable, None, None))
+            Ok(plain_rule(target.clone(), col_meta.nullable))
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_fake(
+    table_name: &str,
+    col_meta: &ColumnMeta,
+    key_ref: &str,
+    link_group: Option<&str>,
+    entity_override: Option<&EntityType>,
+    default_entity: Option<EntityType>,
+    entity_keys: &BTreeMap<EntityType, String>,
+    required_key_refs: &mut BTreeSet<String>,
+) -> Result<ValidatedColumnRule> {
+    require_key_ref(
+        table_name,
+        &col_meta.name,
+        "fake",
+        key_ref,
+        required_key_refs,
+    )?;
+    require_utf8(table_name, col_meta, "fake")?;
+    let normalized_group = match link_group {
+        Some(raw) => Some(
+            validate_link_group(raw).map_err(|reason| PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_meta.name.clone(),
+                reason: reason.to_owned(),
+            })?,
+        ),
+        None => None,
+    };
+    let (effective, key_col) = resolve_entity_key(
+        table_name,
+        &col_meta.name,
+        entity_override.cloned().or(default_entity),
+        entity_keys,
+    )?;
+    Ok((
+        col_meta.logical_type.clone(),
+        col_meta.nullable,
+        Some(effective),
+        Some(key_col),
+        normalized_group,
+    ))
 }
 
 fn validate_generalize(

@@ -35,6 +35,7 @@ import {
   formatFakeKind,
   sanitizeTransformParamsForAction,
   SIMPLE_CAST_TYPES,
+  validateLinkGroupName,
 } from '../lib/transformParams';
 import {
   ActionButton,
@@ -125,6 +126,7 @@ export function TransformPresetDrawer({
   const presetSelectId = useId();
   const actionSelectId = useId();
   const keyInputId = useId();
+  const linkGroupDatalistId = useId();
 
   const { hasPermission } = useSession();
   const canReadKeys = hasPermission('keys:read');
@@ -143,6 +145,10 @@ export function TransformPresetDrawer({
   const [presetDescription, setPresetDescription] = useState('');
   const [presetError, setPresetError] = useState<string | null>(null);
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
+  const [invalidLinkGroupDraft, setInvalidLinkGroupDraft] = useState<{
+    column: string;
+    value: string;
+  } | null>(null);
 
   const [bucketWidthDraft, setBucketWidthDraft] = useState<NumericDraft | null>(null);
   const [precisionDraft, setPrecisionDraft] = useState<NumericDraft | null>(null);
@@ -185,7 +191,55 @@ export function TransformPresetDrawer({
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [effectiveConfirmingDelete]);
 
+  const params = columnRule.transform_params ?? null;
+  const activeLinkGroup = columnRule.action === 'fake' ? params?.link_group?.trim() || null : null;
+  const activeInvalidLinkGroup =
+    invalidLinkGroupDraft && invalidLinkGroupDraft.column === columnRule.column
+      ? invalidLinkGroupDraft.value
+      : null;
+  const linkGroupInputValue = activeInvalidLinkGroup ?? params?.link_group ?? '';
+  const linkGroupError =
+    activeInvalidLinkGroup !== null ? validateLinkGroupName(activeInvalidLinkGroup) : null;
+
+  const existingLinkGroups = useMemo(() => {
+    const groups = new Set<string>();
+    for (const col of tableRule.columns) {
+      if (col.action === 'fake') {
+        const group = col.transform_params?.link_group?.trim();
+        if (group) groups.add(group);
+      }
+    }
+    return Array.from(groups).sort();
+  }, [tableRule.columns]);
+
+  const siblingLinkedColumns = useMemo(() => {
+    if (!activeLinkGroup) return [];
+    return tableRule.columns
+      .filter(
+        (col) =>
+          col.column !== columnRule.column &&
+          col.action === 'fake' &&
+          col.transform_params?.link_group?.trim() === activeLinkGroup,
+      )
+      .map((col) => col.column);
+  }, [activeLinkGroup, columnRule.column, tableRule.columns]);
+
+  const linkedPreviewColumns = useMemo(() => {
+    if (!activeLinkGroup) return undefined;
+    const groupCols = tableRule.columns.filter(
+      (col) =>
+        col.column === columnRule.column ||
+        (col.action === 'fake' && col.transform_params?.link_group?.trim() === activeLinkGroup),
+    );
+    const hasActive = groupCols.some((col) => col.column === columnRule.column);
+    const merged = hasActive
+      ? groupCols.map((col) => (col.column === columnRule.column ? columnRule : col))
+      : [...groupCols, columnRule];
+    return merged.length > 1 ? merged : undefined;
+  }, [activeLinkGroup, columnRule, tableRule.columns]);
+
   const {
+    preview: previewResponse,
     columnResult: previewColumnResult,
     error: previewError,
     isLoading: isPreviewLoading,
@@ -194,6 +248,7 @@ export function TransformPresetDrawer({
     snapshotId,
     tableRule,
     columnRule,
+    linkedColumns: linkedPreviewColumns,
     enabled: canPreview,
   });
   const previewStatusMessage = previewError
@@ -203,8 +258,6 @@ export function TransformPresetDrawer({
       : previewColumnResult
         ? `Live preview updated: ${previewColumnResult.samples.length} ${previewColumnResult.samples.length === 1 ? 'sample' : 'samples'} shown.`
         : '';
-
-  const params = columnRule.transform_params ?? null;
   const isLowerEnvPhiDirect =
     environment === 'lower-env' &&
     (columnRule.classification === 'phi.direct' ||
@@ -575,6 +628,61 @@ export function TransformPresetDrawer({
                       </ul>
                     </section>
                   )}
+                  {activeLinkGroup && previewResponse && previewResponse.columns.length > 1 && (
+                    <div
+                      data-testid="transform-preset-linked-preview"
+                      className="mt-3 border-t border-slate-200 pt-2.5"
+                    >
+                      <div className="mb-1.5 text-[11px] font-semibold text-slate-700">
+                        Linked preview ({activeLinkGroup})
+                      </div>
+                      <div className="divide-y divide-slate-100 rounded-md border border-slate-200 bg-slate-50/70">
+                        {Array.from(
+                          {
+                            length: Math.min(3, previewResponse.columns[0]?.samples.length ?? 0),
+                          },
+                          (_, rowIdx) => (
+                            <div
+                              key={rowIdx}
+                              className="flex items-center gap-1.5 px-2 py-1 font-mono text-[11px] text-slate-700"
+                            >
+                              {previewResponse.columns.map((colResult, colIdx) => {
+                                const sample = colResult.samples[rowIdx];
+                                const display = colResult.dropped
+                                  ? 'dropped'
+                                  : sample?.output === null || sample?.output === undefined
+                                    ? 'NULL'
+                                    : sample.output;
+                                const isCurrent = colResult.column === columnRule.column;
+                                return (
+                                  <div
+                                    key={colResult.column}
+                                    className="flex min-w-0 flex-1 items-center gap-1.5"
+                                  >
+                                    {colIdx > 0 && (
+                                      <span className="shrink-0 text-slate-300" aria-hidden="true">
+                                        |
+                                      </span>
+                                    )}
+                                    <span
+                                      className={`truncate ${
+                                        isCurrent
+                                          ? 'font-semibold text-indigo-800'
+                                          : 'text-slate-700'
+                                      }`}
+                                      title={`${colResult.column}: ${display}`}
+                                    >
+                                      {display}
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ),
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <LoadingStatus as="p" className="text-xs text-slate-500">
@@ -878,25 +986,125 @@ export function TransformPresetDrawer({
       )}
 
       {columnRule.action === 'fake' && (
-        <div className="space-y-1.5">
-          <label className="block text-xs font-medium text-slate-700">
-            Synthetic kind
-            <Select
-              disabled={!editable}
-              value={params?.kind ?? ''}
-              onChange={(e) =>
-                updateParams(e.target.value ? { kind: e.target.value as FakeKind } : null)
-              }
-              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-            >
-              <option value="">Auto (infer from column)</option>
-              {FAKE_KINDS.map((k) => (
-                <option key={k} value={k}>
-                  {formatFakeKind(k)}
-                </option>
-              ))}
-            </Select>
-          </label>
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-slate-700">
+              Synthetic kind
+              <Select
+                disabled={!editable}
+                value={params?.kind ?? ''}
+                onChange={(e) =>
+                  updateParams({
+                    ...params,
+                    kind: e.target.value ? (e.target.value as FakeKind) : undefined,
+                  })
+                }
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+              >
+                <option value="">Auto (infer from column)</option>
+                {FAKE_KINDS.map((k) => (
+                  <option key={k} value={k}>
+                    {formatFakeKind(k)}
+                  </option>
+                ))}
+              </Select>
+            </label>
+          </div>
+
+          <div className="space-y-1.5">
+            <FormField label="Link group" error={linkGroupError} className="space-y-1">
+              {(controlProps) => (
+                <div className="relative mt-1">
+                  <TextInput
+                    {...controlProps}
+                    disabled={!editable}
+                    list={linkGroupDatalistId}
+                    value={linkGroupInputValue}
+                    maxLength={64}
+                    placeholder="e.g. patient_identity"
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      const trimmed = raw.trim();
+                      if (!trimmed) {
+                        setInvalidLinkGroupDraft(null);
+                        updateParams({ ...params, link_group: undefined });
+                        return;
+                      }
+                      if (validateLinkGroupName(trimmed) === null) {
+                        setInvalidLinkGroupDraft(null);
+                        updateParams({ ...params, link_group: trimmed });
+                      } else {
+                        setInvalidLinkGroupDraft({
+                          column: columnRule.column,
+                          value: raw,
+                        });
+                      }
+                    }}
+                    className="w-full rounded-md px-2.5 py-1.5 pr-8 font-mono text-xs"
+                  />
+                  {editable && linkGroupInputValue !== '' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInvalidLinkGroupDraft(null);
+                        updateParams({ ...params, link_group: undefined });
+                      }}
+                      aria-label="Clear link group"
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-700"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                  <datalist id={linkGroupDatalistId}>
+                    {existingLinkGroups.map((group) => (
+                      <option key={group} value={group} />
+                    ))}
+                  </datalist>
+                </div>
+              )}
+            </FormField>
+
+            {!linkGroupError && activeLinkGroup && siblingLinkedColumns.length > 0 && (
+              <div className="space-y-1.5" data-testid="link-group-siblings">
+                <p className="text-[11px] text-slate-600">
+                  Shares entity seed with {siblingLinkedColumns.length} other{' '}
+                  {siblingLinkedColumns.length === 1 ? 'column' : 'columns'} in{' '}
+                  <span className="font-mono">
+                    {tableRule.schema_name}.{tableRule.table_name}
+                  </span>
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {siblingLinkedColumns.map((sibling) => (
+                    <span
+                      key={sibling}
+                      className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-700"
+                    >
+                      {sibling}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {!linkGroupError && activeLinkGroup && siblingLinkedColumns.length === 0 && (
+              <p className="text-[11px] text-slate-500">
+                Assign{' '}
+                <code className="font-mono font-medium text-slate-700">{activeLinkGroup}</code> to
+                other fake columns in{' '}
+                <span className="font-mono">
+                  {tableRule.schema_name}.{tableRule.table_name}
+                </span>{' '}
+                to share an entity seed.
+              </p>
+            )}
+
+            {!linkGroupError && !activeLinkGroup && (
+              <p className="text-[11px] text-slate-500">
+                Optional. Columns with the same link group emit coherent synthetic identities per
+                row.
+              </p>
+            )}
+          </div>
         </div>
       )}
 

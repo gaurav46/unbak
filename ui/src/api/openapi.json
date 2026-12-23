@@ -6016,6 +6016,14 @@
               }
             ]
           },
+          "link_group": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "mask_char": {
             "type": [
               "string",

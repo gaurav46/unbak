@@ -1371,7 +1371,7 @@ export function validateTransformParams(
 
   const hasRedact = params.mask_char !== undefined || params.keep_last !== undefined;
   const hasTokenize = params.format_preserving !== undefined;
-  const hasFake = params.kind !== undefined;
+  const hasFake = params.kind !== undefined || params.link_group !== undefined;
   const hasDateShift = params.max_days !== undefined || params.generalize_over_89 !== undefined;
   const hasGeneralize = params.mode !== undefined;
   const hasCast = params.target_type !== undefined;
@@ -1383,7 +1383,7 @@ export function validateTransformParams(
     return `${context}: tokenize parameter (\`format_preserving\`) is only valid for action \`tokenize\`, not \`${action}\``;
   }
   if (hasFake && action !== 'fake') {
-    return `${context}: fake parameter (\`kind\`) is only valid for action \`fake\`, not \`${action}\``;
+    return `${context}: fake parameters (\`kind\`, \`link_group\`) are only valid for action \`fake\`, not \`${action}\``;
   }
   if (hasDateShift && action !== 'date_shift') {
     return `${context}: date_shift parameters (\`max_days\`, \`generalize_over_89\`) are only valid for action \`date_shift\`, not \`${action}\``;
@@ -1412,6 +1412,12 @@ export function validateTransformParams(
       params.keep_last > 4
     ) {
       return `${context}: lower-env policy caps \`keep_last\` at 4 for ${classification} columns`;
+    }
+  }
+  if (params.link_group !== undefined && params.link_group !== null) {
+    const trimmedGroup = params.link_group.trim();
+    if (!trimmedGroup || trimmedGroup.length > 64 || !/^[A-Za-z0-9_-]+$/.test(trimmedGroup)) {
+      return `${context}: \`fake\` link_group must be 1–64 ASCII alphanumeric, underscore, or hyphen characters`;
     }
   }
   if (params.max_days !== undefined && params.max_days !== null) {
@@ -1469,6 +1475,10 @@ export function validatePolicyDefinition(
     }
     const seenCols = new Set<string>();
     const labels = new Map<string, ClassificationLabel | null | undefined>();
+    const linkGroups = new Map<
+      string,
+      { firstCol: string; keyName: string | null; entityType: string }
+    >();
     for (const col of table.columns) {
       if (!col.column.trim()) return `empty column name in table \`${key}\``;
       if (seenCols.has(col.column)) {
@@ -1492,6 +1502,22 @@ export function validatePolicyDefinition(
         `column \`${key}.${col.column}\``,
       );
       if (paramProblem) return paramProblem;
+      if (col.action === 'fake' && col.transform_params?.link_group) {
+        const group = col.transform_params.link_group.trim();
+        const effKey = col.key_name?.trim() || null;
+        const effEntity = col.entity_type?.trim() || table.entity_type?.trim() || 'patient';
+        const existing = linkGroups.get(group);
+        if (existing) {
+          if (existing.keyName !== effKey) {
+            return `link_group \`${group}\` on \`${key}\` requires matching \`key_name\` across all columns in the group`;
+          }
+          if (existing.entityType !== effEntity) {
+            return `link_group \`${group}\` on \`${key}\` requires matching \`entity_type\` across all columns in the group`;
+          }
+        } else {
+          linkGroups.set(group, { firstCol: col.column, keyName: effKey, entityType: effEntity });
+        }
+      }
     }
     if (environment === 'lower-env') {
       for (const rule of table.rows ?? []) {
