@@ -334,4 +334,105 @@ describe('parsePolicyImportJson', () => {
 
     expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
   });
+
+  it('preserves valid virtual_foreign_keys on import and rejects malformed entries', () => {
+    const valid = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          { schema_name: 'dbo', table_name: 'customers', columns: [] },
+          { schema_name: 'dbo', table_name: 'orders', columns: [] },
+        ],
+        subsetting: {
+          target_schema: 'dbo',
+          target_table: 'customers',
+          sample_percent: 10,
+          seed_ref: 'seed-1',
+          lookup_mode: 'referenced_only',
+          cycle_break_edges: [],
+          virtual_foreign_keys: [
+            {
+              name: 'vfk_orders_customers',
+              child_schema: 'dbo',
+              child_table: 'orders',
+              child_columns: ['tenant_id', 'customer_id'],
+              parent_schema: 'dbo',
+              parent_table: 'customers',
+              parent_columns: ['tenant_id', 'id'],
+            },
+          ],
+        },
+      }),
+    );
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.definition.subsetting?.virtual_foreign_keys).toEqual([
+        {
+          name: 'vfk_orders_customers',
+          child_schema: 'dbo',
+          child_table: 'orders',
+          child_columns: ['tenant_id', 'customer_id'],
+          parent_schema: 'dbo',
+          parent_table: 'customers',
+          parent_columns: ['tenant_id', 'id'],
+        },
+      ]);
+    }
+
+    const mismatched = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [{ schema_name: 'dbo', table_name: 'customers', columns: [] }],
+        subsetting: {
+          target_schema: 'dbo',
+          target_table: 'customers',
+          sample_percent: 10,
+          seed_ref: 'seed-1',
+          virtual_foreign_keys: [
+            {
+              name: 'vfk_bad',
+              child_schema: 'dbo',
+              child_table: 'orders',
+              child_columns: ['a', 'b'],
+              parent_schema: 'dbo',
+              parent_table: 'customers',
+              parent_columns: ['id'],
+            },
+          ],
+        },
+      }),
+    );
+    expect(mismatched.ok).toBe(false);
+
+    const dup = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [{ schema_name: 'dbo', table_name: 'customers', columns: [] }],
+        subsetting: {
+          target_schema: 'dbo',
+          target_table: 'customers',
+          sample_percent: 10,
+          seed_ref: 'seed-1',
+          virtual_foreign_keys: [
+            {
+              name: 'vfk_dup',
+              child_schema: 'dbo',
+              child_table: 'orders',
+              child_columns: ['customer_id'],
+              parent_schema: 'dbo',
+              parent_table: 'customers',
+              parent_columns: ['id'],
+            },
+            {
+              name: 'vfk_dup',
+              child_schema: 'dbo',
+              child_table: 'orders',
+              child_columns: ['customer_id'],
+              parent_schema: 'dbo',
+              parent_table: 'customers',
+              parent_columns: ['id'],
+            },
+          ],
+        },
+      }),
+    );
+    expect(dup.ok).toBe(false);
+  });
 });

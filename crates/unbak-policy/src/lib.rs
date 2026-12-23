@@ -18,7 +18,7 @@ pub use error::{PolicyError, Result};
 pub use model::{
     ClassificationLabel, ColumnPolicy, ColumnRule, CycleBreakEdge, EntityBinding, EntityType,
     EnvironmentTag, FakeKind, GeneralizeMode, LookupTableMode, PolicySpec, PolicyState, RowRule,
-    SubsettingConfig, TableMode, TablePolicy,
+    SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
 };
 pub use predicate::{
     CompareOp, CompiledInList, CompiledRegex, Literal, MAX_PREDICATE_BYTES, MAX_PREDICATE_DEPTH,

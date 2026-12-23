@@ -102,4 +102,44 @@ describe('diffPolicyDefinitions', () => {
       },
     ]);
   });
+
+  it('reports subsetting changes when virtual_foreign_keys are added or modified', () => {
+    const v1: PolicyDefinition = {
+      ...base,
+      subsetting: {
+        target_schema: 'dbo',
+        target_table: 'Patients',
+        sample_percent: 10,
+        seed_ref: 'seed-1',
+        lookup_mode: 'full',
+        cycle_break_edges: [],
+        virtual_foreign_keys: [],
+      },
+    };
+    const v2: PolicyDefinition = {
+      ...base,
+      subsetting: {
+        ...v1.subsetting!,
+        virtual_foreign_keys: [
+          {
+            name: 'vfk_encounters_patients',
+            child_schema: 'dbo',
+            child_table: 'Encounters',
+            child_columns: ['patient_id'],
+            parent_schema: 'dbo',
+            parent_table: 'Patients',
+            parent_columns: ['patient_id'],
+          },
+        ],
+      },
+    };
+    const diff = diffPolicyDefinitions(v1, v2);
+    expect(diff).toHaveLength(1);
+    expect(diff[0]).toMatchObject({
+      changeType: 'changed',
+      table: '(policy)',
+      target: 'subsetting',
+    });
+    expect(diff[0]?.after).toContain('virtual_fks=[vfk_encounters_patients:');
+  });
 });

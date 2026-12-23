@@ -2228,6 +2228,26 @@ pub struct PolicyCycleBreakEdge {
     pub constraint_name: String,
 }
 
+/// Policy-scoped virtual foreign-key relationship declared when source schemas omit physical
+/// database foreign-key constraints.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyVirtualForeignKey {
+    /// Unique edge name identifying this virtual foreign key within the policy.
+    pub name: String,
+    /// Referencing (child) schema name.
+    pub child_schema: String,
+    /// Referencing (child) table name.
+    pub child_table: String,
+    /// Ordered referencing column names on `child_schema.child_table`.
+    pub child_columns: Vec<String>,
+    /// Referenced (parent) schema name.
+    pub parent_schema: String,
+    /// Referenced (parent) table name.
+    pub parent_table: String,
+    /// Ordered referenced column names on `parent_schema.parent_table`.
+    pub parent_columns: Vec<String>,
+}
+
 /// Policy-level FK-graph percentage subsetting configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicySubsettingConfig {
@@ -2248,6 +2268,9 @@ pub struct PolicySubsettingConfig {
     /// Steward-confirmed foreign-key edges excluded to break cyclic foreign-key references.
     #[serde(default)]
     pub cycle_break_edges: Vec<PolicyCycleBreakEdge>,
+    /// Policy-scoped virtual foreign-key relationships merged with physical catalog constraints.
+    #[serde(default)]
+    pub virtual_foreign_keys: Vec<PolicyVirtualForeignKey>,
 }
 
 /// Table selection and transformation rules within a policy definition.

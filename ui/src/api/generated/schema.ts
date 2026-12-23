@@ -2712,6 +2712,7 @@ export interface components {
             seed_ref: string;
             target_schema: string;
             target_table: string;
+            virtual_foreign_keys?: components["schemas"]["PolicyVirtualForeignKey"][];
         };
         PolicyTableRule: {
             columns: components["schemas"]["PolicyColumnRule"][];
@@ -2763,6 +2764,15 @@ export interface components {
             /** Format: date-time */
             submitted_at?: string | null;
             version: number;
+        };
+        PolicyVirtualForeignKey: {
+            child_columns: string[];
+            child_schema: string;
+            child_table: string;
+            name: string;
+            parent_columns: string[];
+            parent_schema: string;
+            parent_table: string;
         };
         PqcChallengeResponse: {
             challenge: string;

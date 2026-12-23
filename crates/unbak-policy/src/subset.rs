@@ -8,7 +8,7 @@ use crate::compiler::{CompiledTablePlan, PolicyCompiler};
 use crate::error::{PolicyError, Result};
 use crate::model::{
     ClassificationLabel, CycleBreakEdge, EnvironmentTag, LookupTableMode, PolicySpec, PolicyState,
-    SubsettingConfig, TableMode, TablePolicy,
+    SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
 };
 use crate::predicate::RowPredicate;
 
@@ -209,6 +209,27 @@ pub(crate) fn compile_policy_inner(
         .map(|e| (&e.from_table, e.constraint_name.as_str()))
         .collect();
 
+    // Materialize active policy-scoped virtual foreign keys as ForeignKeyMeta values so they
+    // participate identically alongside physical catalog foreign keys.
+    let virtual_fk_metas: Vec<(&TableId, ForeignKeyMeta)> = subsetting
+        .virtual_foreign_keys
+        .iter()
+        .filter(|vfk| {
+            active_tables.contains(&vfk.child_table) && active_tables.contains(&vfk.parent_table)
+        })
+        .map(|vfk| {
+            (
+                &vfk.child_table,
+                ForeignKeyMeta {
+                    name: vfk.name.clone(),
+                    columns: vfk.child_columns.clone(),
+                    referenced_table: vfk.parent_table.clone(),
+                    referenced_columns: vfk.parent_columns.clone(),
+                },
+            )
+        })
+        .collect();
+
     // Build active FK edges: child -> parent (child has FK referencing parent).
     let mut active_edges: Vec<ActiveFkEdge<'_>> = Vec::new();
     let mut children_of: BTreeMap<&TableId, Vec<&ActiveFkEdge<'_>>> = BTreeMap::new();
@@ -230,6 +251,17 @@ pub(crate) fn compile_policy_inner(
                 fk,
             });
         }
+    }
+
+    for (child_id, fk) in &virtual_fk_metas {
+        let child_meta = catalog_map[*child_id];
+        let parent_meta = catalog_map[&fk.referenced_table];
+        validate_fk_columns(child_meta, parent_meta, fk)?;
+        active_edges.push(ActiveFkEdge {
+            child: &child_meta.id,
+            parent: &fk.referenced_table,
+            fk,
+        });
     }
 
     for edge in &active_edges {
@@ -480,7 +512,80 @@ fn validate_subsetting_config(
     for edge in &subsetting.cycle_break_edges {
         validate_cycle_break_edge(edge, policy_tables, catalog_map)?;
     }
+    let mut seen_vfk_names: BTreeSet<&str> = BTreeSet::new();
+    for vfk in &subsetting.virtual_foreign_keys {
+        validate_virtual_foreign_key(vfk, &mut seen_vfk_names, policy_tables, catalog_map)?;
+    }
     Ok(())
+}
+
+fn validate_virtual_foreign_key<'a>(
+    vfk: &'a VirtualForeignKey,
+    seen_names: &mut BTreeSet<&'a str>,
+    policy_tables: &BTreeMap<TableId, &TablePolicy>,
+    catalog_map: &BTreeMap<TableId, &TableMeta>,
+) -> Result<()> {
+    let trimmed_name = vfk.name.trim();
+    if trimmed_name.is_empty() {
+        return Err(PolicyError::InvalidSubsetting {
+            reason: "virtual_foreign_keys name must be non-empty".to_owned(),
+        });
+    }
+    if !seen_names.insert(trimmed_name) {
+        return Err(PolicyError::InvalidSubsetting {
+            reason: format!("duplicate virtual foreign key name `{trimmed_name}`"),
+        });
+    }
+    if vfk.child_table.schema.trim().is_empty() || vfk.child_table.name.trim().is_empty() {
+        return Err(PolicyError::InvalidSubsetting {
+            reason: format!(
+                "virtual foreign key `{trimmed_name}` must have non-empty child table schema and name"
+            ),
+        });
+    }
+    if vfk.parent_table.schema.trim().is_empty() || vfk.parent_table.name.trim().is_empty() {
+        return Err(PolicyError::InvalidSubsetting {
+            reason: format!(
+                "virtual foreign key `{trimmed_name}` must have non-empty parent table schema and name"
+            ),
+        });
+    }
+    if !policy_tables.contains_key(&vfk.child_table) {
+        return Err(PolicyError::InvalidSubsetting {
+            reason: format!(
+                "virtual foreign key `{trimmed_name}` references child table `{}` which is not allow-listed in the policy",
+                vfk.child_table
+            ),
+        });
+    }
+    if !policy_tables.contains_key(&vfk.parent_table) {
+        return Err(PolicyError::InvalidSubsetting {
+            reason: format!(
+                "virtual foreign key `{trimmed_name}` references parent table `{}` which is not allow-listed in the policy",
+                vfk.parent_table
+            ),
+        });
+    }
+    if vfk.child_columns.iter().any(|c| c.trim().is_empty())
+        || vfk.parent_columns.iter().any(|c| c.trim().is_empty())
+    {
+        return Err(PolicyError::InvalidSubsetting {
+            reason: format!(
+                "virtual foreign key `{trimmed_name}` contains an empty column identifier"
+            ),
+        });
+    }
+    let fk_meta = ForeignKeyMeta {
+        name: vfk.name.clone(),
+        columns: vfk.child_columns.clone(),
+        referenced_table: vfk.parent_table.clone(),
+        referenced_columns: vfk.parent_columns.clone(),
+    };
+    validate_fk_columns(
+        catalog_map[&vfk.child_table],
+        catalog_map[&vfk.parent_table],
+        &fk_meta,
+    )
 }
 
 fn validate_cycle_break_edge(

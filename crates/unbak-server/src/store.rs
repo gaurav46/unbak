@@ -2343,6 +2343,52 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 )));
             }
         }
+        let mut seen_vfk_names: BTreeSet<&str> = BTreeSet::new();
+        for vfk in &sub.virtual_foreign_keys {
+            let trimmed_name = vfk.name.trim();
+            if trimmed_name.is_empty()
+                || vfk.child_schema.trim().is_empty()
+                || vfk.child_table.trim().is_empty()
+                || vfk.parent_schema.trim().is_empty()
+                || vfk.parent_table.trim().is_empty()
+            {
+                return Err(ServerError::Validation(
+                    "subsetting virtual_foreign_keys entries must have non-empty name, child_schema, child_table, parent_schema, and parent_table".to_owned(),
+                ));
+            }
+            if !seen_vfk_names.insert(trimmed_name) {
+                return Err(ServerError::Validation(format!(
+                    "subsetting virtual_foreign_keys contains duplicate edge name `{trimmed_name}`"
+                )));
+            }
+            let child_key = format!("{}.{}", vfk.child_schema, vfk.child_table);
+            if !seen_tables.contains(&child_key) {
+                return Err(ServerError::Validation(format!(
+                    "subsetting virtual foreign key `{trimmed_name}` references unselected child table `{child_key}`"
+                )));
+            }
+            let parent_key = format!("{}.{}", vfk.parent_schema, vfk.parent_table);
+            if !seen_tables.contains(&parent_key) {
+                return Err(ServerError::Validation(format!(
+                    "subsetting virtual foreign key `{trimmed_name}` references unselected parent table `{parent_key}`"
+                )));
+            }
+            if vfk.child_columns.is_empty()
+                || vfk.parent_columns.is_empty()
+                || vfk.child_columns.len() != vfk.parent_columns.len()
+            {
+                return Err(ServerError::Validation(format!(
+                    "subsetting virtual foreign key `{trimmed_name}` must have non-empty child_columns and parent_columns of equal length"
+                )));
+            }
+            if vfk.child_columns.iter().any(|c| c.trim().is_empty())
+                || vfk.parent_columns.iter().any(|c| c.trim().is_empty())
+            {
+                return Err(ServerError::Validation(format!(
+                    "subsetting virtual foreign key `{trimmed_name}` contains an empty column identifier"
+                )));
+            }
+        }
     }
 
     Ok(())
@@ -4764,7 +4810,8 @@ mod tests {
         // Subsetting and table mode validation.
         {
             use crate::models::{
-                LookupTableMode, PolicyCycleBreakEdge, PolicySubsettingConfig, TableMode,
+                LookupTableMode, PolicyCycleBreakEdge, PolicySubsettingConfig,
+                PolicyVirtualForeignKey, TableMode,
             };
             let mut sub_def = PolicyDefinition {
                 tables: vec![
@@ -4811,6 +4858,7 @@ mod tests {
                     seed_ref: "staging-seed".to_owned(),
                     lookup_mode: LookupTableMode::Full,
                     cycle_break_edges: vec![],
+                    virtual_foreign_keys: vec![],
                 }),
             };
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_ok());
@@ -4842,6 +4890,72 @@ mod tests {
                     from_table: "unlisted".to_owned(),
                     constraint_name: "fk_bad".to_owned(),
                 });
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
+
+            // Virtual foreign key validation.
+            sub_def
+                .subsetting
+                .as_mut()
+                .unwrap()
+                .cycle_break_edges
+                .clear();
+            let valid_vfk = PolicyVirtualForeignKey {
+                name: "vfk_audit_customers".to_owned(),
+                child_schema: "dbo".to_owned(),
+                child_table: "audit_logs".to_owned(),
+                child_columns: vec!["log_id".to_owned()],
+                parent_schema: "dbo".to_owned(),
+                parent_table: "customers".to_owned(),
+                parent_columns: vec!["customer_id".to_owned()],
+            };
+            sub_def
+                .subsetting
+                .as_mut()
+                .unwrap()
+                .virtual_foreign_keys
+                .push(valid_vfk.clone());
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_ok());
+
+            // Duplicate edge name rejected.
+            sub_def
+                .subsetting
+                .as_mut()
+                .unwrap()
+                .virtual_foreign_keys
+                .push(valid_vfk.clone());
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
+            sub_def
+                .subsetting
+                .as_mut()
+                .unwrap()
+                .virtual_foreign_keys
+                .pop();
+
+            // Mismatched column lists rejected.
+            sub_def.subsetting.as_mut().unwrap().virtual_foreign_keys[0]
+                .child_columns
+                .push("extra_col".to_owned());
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
+            sub_def.subsetting.as_mut().unwrap().virtual_foreign_keys[0]
+                .child_columns
+                .pop();
+
+            // Empty column name rejected.
+            sub_def.subsetting.as_mut().unwrap().virtual_foreign_keys[0].parent_columns =
+                vec!["  ".to_owned()];
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
+            sub_def.subsetting.as_mut().unwrap().virtual_foreign_keys[0].parent_columns =
+                vec!["customer_id".to_owned()];
+
+            // Unselected table rejected.
+            sub_def.subsetting.as_mut().unwrap().virtual_foreign_keys[0].parent_table =
+                "unlisted".to_owned();
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
+            sub_def.subsetting.as_mut().unwrap().virtual_foreign_keys[0].parent_table =
+                "customers".to_owned();
+
+            // Empty name rejected.
+            sub_def.subsetting.as_mut().unwrap().virtual_foreign_keys[0].name = " ".to_owned();
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
         }
 

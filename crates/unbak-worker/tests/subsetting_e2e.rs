@@ -583,6 +583,7 @@ fn build_policy_and_cls(
             seed_ref: "deterministic-seed-v1".to_owned(),
             lookup_mode,
             cycle_break_edges: vec![],
+            virtual_foreign_keys: vec![],
         }),
     };
 
