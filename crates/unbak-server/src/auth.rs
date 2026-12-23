@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, Semaphore};
 use unbak_core::{Sensitive, Zeroizing};
 use unbak_keys::{MlDsa65Keypair, MlDsa65VerifyingKey, PQC_SIG_ALGORITHM, PQC_TOKEN_SIG_CONTEXT};
 use uuid::Uuid;
@@ -59,14 +59,82 @@ pub fn resolve_effective_permissions(
     allowed.into_iter().collect()
 }
 
+/// Authenticated token metadata returned by [`crate::store::MetadataStore::authenticate_token`].
+#[derive(Debug, Clone)]
+pub struct AuthenticatedToken {
+    /// Authenticated user profile including all assigned roles and resolved effective permissions
+    /// (already intersected with `explicit_scopes` when present).
+    pub profile: UserProfile,
+    /// Personal API token ID when authenticated with a personal API token, or `None` for
+    /// interactive login sessions.
+    pub personal_token_id: Option<Uuid>,
+    /// Explicit permission scopes pinned on the authenticating token, or `None` for unscoped
+    /// tokens and interactive sessions.
+    pub explicit_scopes: Option<Vec<Permission>>,
+    /// Expiration timestamp of the authenticating bearer token.
+    pub expires_at: Timestamp,
+}
+
 /// Authenticated caller extracted from `Authorization: Bearer <token>`.
 #[derive(Debug, Clone)]
 pub struct AuthUser {
     /// Authenticated user profile including all assigned roles and resolved effective permissions.
     pub profile: UserProfile,
+    /// Personal API token ID when authenticated with a personal API token, or `None` for
+    /// interactive login sessions.
+    pub personal_token_id: Option<Uuid>,
+    /// Explicit permission scopes pinned on the authenticating token, or `None` for unscoped
+    /// tokens and interactive sessions.
+    pub explicit_scopes: Option<Vec<Permission>>,
+    /// Expiration timestamp of the authenticating bearer token, when authenticated via a token.
+    pub expires_at: Option<Timestamp>,
 }
 
 impl AuthUser {
+    /// Construct an [`AuthUser`] representing an interactive login session (not a personal API
+    /// token).
+    pub fn interactive(profile: UserProfile) -> Self {
+        Self {
+            profile,
+            personal_token_id: None,
+            explicit_scopes: None,
+            expires_at: None,
+        }
+    }
+
+    /// Construct an [`AuthUser`] from an [`AuthenticatedToken`] returned by
+    /// [`crate::store::MetadataStore::authenticate_token`].
+    pub fn from_authenticated_token(token: AuthenticatedToken) -> Self {
+        Self {
+            profile: token.profile,
+            personal_token_id: token.personal_token_id,
+            explicit_scopes: token.explicit_scopes,
+            expires_at: Some(token.expires_at),
+        }
+    }
+
+    /// Returns `true` when authenticated via a personal API token rather than an interactive login
+    /// session.
+    pub fn is_personal_api_token(&self) -> bool {
+        self.personal_token_id.is_some()
+    }
+
+    /// Enforce that the caller authenticated with an interactive login session rather than a
+    /// personal API token.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Forbidden`] when authenticated via a personal API token.
+    pub fn require_interactive_session(&self) -> Result<()> {
+        if self.personal_token_id.is_some() {
+            Err(ServerError::Forbidden(
+                "personal API tokens cannot manage personal API tokens; use an interactive login session"
+                    .to_owned(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     /// User UUID.
     pub fn id(&self) -> Uuid {
         self.profile.id
@@ -158,13 +226,13 @@ pub async fn authenticate_token_hash(
     store: &dyn crate::store::MetadataStore,
     token_hash: &[u8; 32],
 ) -> Result<AuthUser> {
-    let profile = store.authenticate_token(token_hash).await?;
-    if !profile.active {
+    let token = store.authenticate_token(token_hash).await?;
+    if !token.profile.active {
         return Err(ServerError::Unauthorized(
             "invalid or expired bearer token".to_owned(),
         ));
     }
-    Ok(AuthUser { profile })
+    Ok(AuthUser::from_authenticated_token(token))
 }
 
 /// Verify a raw bearer token (SHA-256 hash revocation state in [`crate::store::MetadataStore`]
@@ -345,8 +413,9 @@ impl Argon2Limiter {
 }
 
 fn default_waiting_argon2_semaphore() -> &'static Arc<Semaphore> {
-    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(argon2_max_concurrency())))
+    static SEMAPHORE: LazyLock<Arc<Semaphore>> =
+        LazyLock::new(|| Arc::new(Semaphore::new(argon2_max_concurrency())));
+    &SEMAPHORE
 }
 
 async fn run_argon2_blocking_try<F, T>(
@@ -429,8 +498,7 @@ pub fn verify_password(password: &ZeroizingSecret, stored_phc_hash: &str) -> Res
         .map_err(|_| ServerError::Unauthorized("invalid credentials".to_owned()))
 }
 
-static DUMMY_PASSWORD_HASH: OnceLock<String> = OnceLock::new();
-static DUMMY_PASSWORD_HASH_ASYNC_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static DUMMY_PASSWORD_HASH: OnceCell<String> = OnceCell::const_new();
 
 /// Return a cached valid Argon2id PHC hash used for dummy verification when a username is missing
 /// or inactive, equalizing login timing against account-enumeration attacks.
@@ -441,17 +509,12 @@ static DUMMY_PASSWORD_HASH_ASYNC_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLo
 /// # Errors
 /// Returns [`ServerError::Crypto`] or [`ServerError::Internal`] on hashing failure.
 pub async fn dummy_password_hash_async() -> Result<ZeroizingSecret> {
-    if let Some(existing) = DUMMY_PASSWORD_HASH.get() {
-        return Ok(secret_string(existing.as_str()));
-    }
-    let lock = DUMMY_PASSWORD_HASH_ASYNC_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
-    let _guard = lock.lock().await;
-    if let Some(existing) = DUMMY_PASSWORD_HASH.get() {
-        return Ok(secret_string(existing.as_str()));
-    }
-    let dummy_secret = secret_string("unbak-dummy-timing-equalization-sentinel");
-    let computed = hash_password_async(dummy_secret).await?;
-    let stored = DUMMY_PASSWORD_HASH.get_or_init(|| computed);
+    let stored = DUMMY_PASSWORD_HASH
+        .get_or_try_init(|| async {
+            let dummy_secret = secret_string("unbak-dummy-timing-equalization-sentinel");
+            hash_password_async(dummy_secret).await
+        })
+        .await?;
     Ok(secret_string(stored.as_str()))
 }
 
@@ -679,19 +742,17 @@ mod tests {
 
     #[test]
     fn primary_role_fallback_permissions_malformed_hash_and_dummy_hash_cache() {
-        let user = AuthUser {
-            profile: UserProfile {
-                id: Uuid::new_v4(),
-                username: "empty_roles".to_owned(),
-                display_name: "Empty".to_owned(),
-                roles: vec![],
-                permissions: vec![Permission::CatalogRead],
-                permission_overrides: vec![],
-                active: true,
-                active_sessions: 0,
-                created_at: Timestamp::now(),
-            },
-        };
+        let user = AuthUser::interactive(UserProfile {
+            id: Uuid::new_v4(),
+            username: "empty_roles".to_owned(),
+            display_name: "Empty".to_owned(),
+            roles: vec![],
+            permissions: vec![Permission::CatalogRead],
+            permission_overrides: vec![],
+            active: true,
+            active_sessions: 0,
+            created_at: Timestamp::now(),
+        });
         assert_eq!(user.primary_role_label(), "viewer");
         assert!(user.require_permission(Permission::CatalogRead).is_ok());
         assert!(matches!(
@@ -784,6 +845,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dummy_password_hash_async_concurrent_callers_share_cached_value() {
+        const CALLERS: usize = 8;
+        let barrier = Arc::new(tokio::sync::Barrier::new(CALLERS));
+        let mut handles = Vec::with_capacity(CALLERS);
+        for _ in 0..CALLERS {
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                dummy_password_hash_async()
+                    .await
+                    .expect("concurrent dummy_password_hash_async must succeed")
+            }));
+        }
+
+        let mut results = Vec::with_capacity(CALLERS);
+        for handle in handles {
+            results.push(handle.await.expect("join dummy hash task"));
+        }
+
+        let first = results[0].expose_secret().as_str();
+        assert!(first.starts_with("$argon2id$"));
+        for result in &results[1..] {
+            assert_eq!(result.expose_secret().as_str(), first);
+        }
+    }
+
+    #[tokio::test]
     async fn authenticate_bearer_token_checks_hash_before_pqc_and_enforces_uid_match() {
         use crate::models::UpdateUserRequest;
         use crate::store::MetadataStore;
@@ -812,9 +900,7 @@ mod tests {
             })
             .await
             .expect("create viewer");
-        let admin_actor = AuthUser {
-            profile: admin.clone(),
-        };
+        let admin_actor = AuthUser::interactive(admin.clone());
 
         // 1. Unknown forged unbak_pqt_ token fails at hash lookup without invoking verify_pqc_token.
         let keys = store.pqc_public_keys().await.expect("pqc keys");
@@ -994,7 +1080,7 @@ mod tests {
             })
             .await
             .expect("create viewer");
-        let admin_actor = AuthUser { profile: admin };
+        let admin_actor = AuthUser::interactive(admin);
         let future = Timestamp::now() + SignedDuration::from_hours(1);
 
         let token = store

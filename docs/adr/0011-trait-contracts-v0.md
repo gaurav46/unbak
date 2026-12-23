@@ -168,3 +168,15 @@ Explicitly unsupported in P0 (`TypeError::Unsupported`): `datetimeoffset`, `xml`
   than `nullable: bool`.
 - **`mlock`ed key buffers:** `unbak-keys` (P1) will back `KeyProvider` with envelope-encrypted
   secrets unwrapped into `mlock`ed zeroizing memory (ADR 0008).
+
+## Implementation Updates
+
+- **Additive `Sink::execute_post_commit_sql` default method (`unbak-core`):** added a
+  backward-compatible default method
+  `execute_post_commit_sql(&self, ctx: &Ctx, request: &PostCommitSqlRequest) -> Result<PostCommitSqlOutcome>`
+  to `unbak_core::Sink` (`crates/unbak-core/src/traits.rs`) that returns an unsupported
+  `Error::Data` by default for sinks that do not implement post-commit SQL. Companion types and
+  sanitization helpers in `crates/unbak-core/src/sink.rs` define `PostCommitSqlRequest`,
+  `PostCommitSqlOutcome`, `MAX_SANITIZED_SQL_ERROR_LEN` (`256` bytes), and `sanitize_sql_error`
+  (scrubbing single-quoted SQL literals, control characters, and credential-bearing tokens before
+  surfacing diagnostics).
