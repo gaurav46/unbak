@@ -338,6 +338,10 @@
     box-shadow: none !important;
   }
 
+  .print-compliance-section.print-compliance-failed {
+    border-color: #ba1a1a !important;
+  }
+
   .print-compliance-section .overflow-x-auto,
   .print-lineage-section .overflow-x-auto {
     overflow: visible !important;

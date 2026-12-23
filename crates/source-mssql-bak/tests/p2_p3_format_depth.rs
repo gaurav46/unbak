@@ -47,10 +47,9 @@ use source_mssql_bak::page_compression::{
     PAGE_SYM_DICT_PREFIX, build_ci_bytes,
 };
 use source_mssql_bak::record_cd::{CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY};
-use source_mssql_bak::source::decode_projected_from_mtf;
 use source_mssql_bak::{
     BakError, CompressionAlgorithm, ContainerFormat, MssqlBakSource, PAGE_SIZE, PageLsn,
-    detect_format, discover_catalog,
+    detect_format,
 };
 use tokio_util::sync::CancellationToken;
 use unbak_core::{ByteBudget, Ctx, Projection, RunId, SecretBytes, Selection, Source, TableId};
@@ -322,8 +321,8 @@ async fn zstd_mssqlbak_v2_end_to_end_source_discover_plan_read() {
     assert_eq!(budget.stats().in_use, 0);
 }
 
-#[test]
-fn differential_overlay_merges_full_and_diff_mtf_streams_and_rejects_mismatched_lsn() {
+#[tokio::test]
+async fn differential_overlay_merges_full_and_diff_mtf_streams_and_rejects_mismatched_lsn() {
     let lsn_full = PageLsn {
         vlf_seq: 12,
         block_offset: 400,
@@ -394,7 +393,6 @@ fn differential_overlay_merges_full_and_diff_mtf_streams_and_rejects_mismatched_
     let overlay =
         DifferentialOverlay::from_mtf_streams(&full_mtf, &diff_mtf).expect("valid overlay");
     let merged_pages = overlay.merged_pages();
-    let discovered = discover_catalog(&merged_pages).expect("discover merged catalog");
 
     let table_id = TableId::new("dbo", "orders");
     let proj = Projection::for_table(&table_id, vec!["id".to_owned()]).expect("proj");
@@ -409,29 +407,39 @@ fn differential_overlay_merges_full_and_diff_mtf_streams_and_rejects_mismatched_
             .collect::<Vec<_>>(),
         32 * 1024,
     );
-    let batches = decode_projected_from_mtf(
-        &merged_mtf,
-        &discovered,
-        &table_id,
-        &proj,
-        64 * 1024,
-        None,
-        &CancellationToken::new(),
-    )
-    .expect("decode overlaid table");
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+    let ctx = Ctx::new(
+        RunId::new("diff-overlay"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let source = MssqlBakSource::from_bytes(merged_mtf);
+    let sel = Selection::new(table_id, proj);
+    let plan = source.plan(&ctx, &sel).await.expect("plan overlaid table");
+    assert!(!plan.partitions.is_empty());
 
     let mut rows = Vec::new();
-    for b in batches {
-        rows.extend(
-            b.column(0)
-                .as_primitive::<Int32Type>()
-                .values()
-                .iter()
-                .copied(),
-        );
+    for part in &plan.partitions {
+        let batches: Vec<RecordBatch> = source
+            .read(&ctx, part)
+            .await
+            .expect("read overlaid table")
+            .try_collect()
+            .await
+            .expect("collect overlaid table");
+        for b in batches {
+            rows.extend(
+                b.column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            );
+        }
     }
     // Page 96 preserved [1, 2]; page 104 overlaid with [30, 40, 50]!
     assert_eq!(rows, vec![1, 2, 30, 40, 50]);
+    assert_eq!(budget.stats().in_use, 0);
 
     // Mismatched diff_base_lsn fails closed!
     let bad_diff_pages = vec![

@@ -44,9 +44,11 @@ import {
   Select,
   TextInput,
 } from './FormControls';
+import { InlineConfirmAction } from './InlineConfirmAction';
 import { LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 import { ClassificationBadge } from './StatusBadge';
+import { TransformPresetOptions } from './TransformPresetOptions';
 import { useColumnPreview } from './useColumnPreview';
 
 export interface TransformPresetDrawerProps {
@@ -68,6 +70,18 @@ export interface TransformPresetDrawerProps {
 type GeneralizeModeKey = '' | 'zip3_safe_harbor' | 'year_only' | 'bucket';
 
 type CastTypeKey = '' | (typeof SIMPLE_CAST_TYPES)[number] | 'decimal' | 'fixed_size_binary';
+
+interface NumericDraft {
+  source: string;
+  value: string;
+}
+
+function parseIntegerDraft(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isNaN(parsed) ? null : parsed;
+}
 
 function generalizeModeKey(mode: GeneralizeMode | null | undefined): GeneralizeModeKey {
   if (!mode) return '';
@@ -105,6 +119,7 @@ export function TransformPresetDrawer({
 }: TransformPresetDrawerProps) {
   const titleId = useId();
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const presetSelectRef = useRef<HTMLSelectElement | null>(null);
   const savePresetButtonRef = useRef<HTMLButtonElement | null>(null);
   const editPresetButtonRef = useRef<HTMLButtonElement | null>(null);
   const presetSelectId = useId();
@@ -127,15 +142,20 @@ export function TransformPresetDrawer({
   const [presetName, setPresetName] = useState('');
   const [presetDescription, setPresetDescription] = useState('');
   const [presetError, setPresetError] = useState<string | null>(null);
+  const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
 
-  const builtInPresets = useMemo(() => presets.filter((p) => p.built_in), [presets]);
-  const customPresets = useMemo(() => presets.filter((p) => !p.built_in), [presets]);
+  const [bucketWidthDraft, setBucketWidthDraft] = useState<NumericDraft | null>(null);
+  const [precisionDraft, setPrecisionDraft] = useState<NumericDraft | null>(null);
+  const [scaleDraft, setScaleDraft] = useState<NumericDraft | null>(null);
+  const [fixedLenDraft, setFixedLenDraft] = useState<NumericDraft | null>(null);
 
   const activePreset = useMemo(
     () =>
       columnRule.preset_id ? (presets.find((p) => p.id === columnRule.preset_id) ?? null) : null,
     [columnRule.preset_id, presets],
   );
+  const effectiveConfirmingDelete =
+    isConfirmingDelete && Boolean(activePreset && !activePreset.built_in && canAuthor && editable);
 
   useEffect(() => {
     if (!presetFormMode) return;
@@ -153,6 +173,17 @@ export function TransformPresetDrawer({
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [presetFormMode]);
+
+  useEffect(() => {
+    if (!effectiveConfirmingDelete) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      setIsConfirmingDelete(false);
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [effectiveConfirmingDelete]);
 
   const {
     columnResult: previewColumnResult,
@@ -180,7 +211,131 @@ export function TransformPresetDrawer({
       columnRule.classification === 'free_text_possible_phi');
   const maxKeepLast = isLowerEnvPhiDirect ? 4 : 8;
 
+  const gModeKey = generalizeModeKey(params?.mode);
+  const cTypeKey = castTypeKey(params?.target_type);
+  const currentBucketWidth =
+    params?.mode && typeof params.mode === 'object' && 'bucket' in params.mode
+      ? params.mode.bucket
+      : 10;
+  const currentDecimal =
+    params?.target_type && typeof params.target_type === 'object' && 'decimal' in params.target_type
+      ? params.target_type.decimal
+      : { precision: 18, scale: 2 };
+  const currentFixedLen =
+    params?.target_type &&
+    typeof params.target_type === 'object' &&
+    'fixed_size_binary' in params.target_type
+      ? params.target_type.fixed_size_binary
+      : 16;
+
+  const draftSourceKey = `${tableRule.schema_name}.${tableRule.table_name}.${columnRule.column}:${columnRule.preset_id ?? ''}:${gModeKey}:${cTypeKey}`;
+  const displayedBucketWidth =
+    bucketWidthDraft && bucketWidthDraft.source === draftSourceKey
+      ? bucketWidthDraft.value
+      : String(currentBucketWidth);
+  const displayedPrecision =
+    precisionDraft && precisionDraft.source === draftSourceKey
+      ? precisionDraft.value
+      : String(currentDecimal.precision);
+  const displayedScale =
+    scaleDraft && scaleDraft.source === draftSourceKey
+      ? scaleDraft.value
+      : String(currentDecimal.scale);
+  const displayedFixedLen =
+    fixedLenDraft && fixedLenDraft.source === draftSourceKey
+      ? fixedLenDraft.value
+      : String(currentFixedLen);
+
+  const clearNumericDrafts = () => {
+    setBucketWidthDraft(null);
+    setPrecisionDraft(null);
+    setScaleDraft(null);
+    setFixedLenDraft(null);
+  };
+
+  const resolvePendingNumericParams = (): TransformParams | null => {
+    let nextParams: TransformParams | null = params;
+
+    if (
+      columnRule.action === 'generalize' &&
+      gModeKey === 'bucket' &&
+      bucketWidthDraft &&
+      bucketWidthDraft.source === draftSourceKey
+    ) {
+      const parsed = parseIntegerDraft(bucketWidthDraft.value);
+      if (parsed !== null) {
+        const clamped = Math.max(2, parsed);
+        if (clamped !== currentBucketWidth) {
+          nextParams = { ...nextParams, mode: { bucket: clamped } };
+        }
+      }
+    }
+
+    if (columnRule.action === 'cast' && cTypeKey === 'decimal') {
+      let nextPrecision = currentDecimal.precision;
+      let nextScale = currentDecimal.scale;
+      let changed = false;
+
+      if (precisionDraft && precisionDraft.source === draftSourceKey) {
+        const parsed = parseIntegerDraft(precisionDraft.value);
+        if (parsed !== null) {
+          const clamped = Math.min(38, Math.max(1, parsed));
+          if (clamped !== nextPrecision) {
+            nextPrecision = clamped;
+            changed = true;
+          }
+        }
+      }
+
+      if (scaleDraft && scaleDraft.source === draftSourceKey) {
+        const parsed = parseIntegerDraft(scaleDraft.value);
+        if (parsed !== null) {
+          const clamped = Math.min(nextPrecision, Math.max(0, parsed));
+          if (clamped !== nextScale) {
+            nextScale = clamped;
+            changed = true;
+          }
+        }
+      }
+
+      if (nextScale > nextPrecision) {
+        nextScale = nextPrecision;
+        changed = true;
+      }
+
+      if (changed) {
+        nextParams = {
+          ...nextParams,
+          target_type: {
+            decimal: {
+              precision: nextPrecision,
+              scale: nextScale,
+            },
+          },
+        };
+      }
+    }
+
+    if (
+      columnRule.action === 'cast' &&
+      cTypeKey === 'fixed_size_binary' &&
+      fixedLenDraft &&
+      fixedLenDraft.source === draftSourceKey
+    ) {
+      const parsed = parseIntegerDraft(fixedLenDraft.value);
+      if (parsed !== null) {
+        const clamped = Math.max(1, parsed);
+        if (clamped !== currentFixedLen) {
+          nextParams = { ...nextParams, target_type: { fixed_size_binary: clamped } };
+        }
+      }
+    }
+
+    return nextParams;
+  };
+
   const updateParams = (nextParams: TransformParams | null) => {
+    setIsConfirmingDelete(false);
     const cleaned = sanitizeTransformParamsForAction(columnRule.action, nextParams);
     onUpdateColumn({ transform_params: cleaned, preset_id: null });
   };
@@ -188,6 +343,8 @@ export function TransformPresetDrawer({
   const handlePresetChange = (presetId: string) => {
     setPresetError(null);
     setPresetFormMode(null);
+    setIsConfirmingDelete(false);
+    clearNumericDrafts();
     if (!presetId) {
       onUpdateColumn({ preset_id: null });
       return;
@@ -209,10 +366,13 @@ export function TransformPresetDrawer({
   };
 
   const handleActionChange = (nextAction: ColumnAction) => {
+    setIsConfirmingDelete(false);
+    clearNumericDrafts();
     onUpdateColumn(applyRuleActionChange(columnRule, nextAction));
   };
 
   const openSavePresetForm = () => {
+    setIsConfirmingDelete(false);
     setPresetName('');
     setPresetDescription('');
     setPresetError(null);
@@ -221,6 +381,7 @@ export function TransformPresetDrawer({
 
   const openEditPresetForm = () => {
     if (!activePreset || activePreset.built_in) return;
+    setIsConfirmingDelete(false);
     setPresetName(activePreset.name);
     setPresetDescription(activePreset.description);
     setPresetError(null);
@@ -229,16 +390,18 @@ export function TransformPresetDrawer({
 
   const handlePresetFormSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
+    const resolvedParams = resolvePendingNumericParams();
+    clearNumericDrafts();
+    const cleanedParams = sanitizeTransformParamsForAction(columnRule.action, resolvedParams);
+    if (resolvedParams !== params) {
+      onUpdateColumn({ transform_params: cleanedParams });
+    }
     const trimmedName = presetName.trim();
     if (!trimmedName) {
       setPresetError('Enter a preset name.');
       return;
     }
     setPresetError(null);
-    const cleanedParams = sanitizeTransformParamsForAction(
-      columnRule.action,
-      columnRule.transform_params,
-    );
     const keyName = actionSupportsKeyName(columnRule.action)
       ? columnRule.key_name?.trim() || null
       : null;
@@ -279,27 +442,12 @@ export function TransformPresetDrawer({
       await deletePreset.mutateAsync(activePreset.id);
       onUpdateColumn({ preset_id: null });
       setPresetFormMode(null);
+      setIsConfirmingDelete(false);
     } catch (err: unknown) {
       setPresetError(errorMessage(err));
+      throw err;
     }
   };
-
-  const gModeKey = generalizeModeKey(params?.mode);
-  const cTypeKey = castTypeKey(params?.target_type);
-  const currentBucketWidth =
-    params?.mode && typeof params.mode === 'object' && 'bucket' in params.mode
-      ? params.mode.bucket
-      : 10;
-  const currentDecimal =
-    params?.target_type && typeof params.target_type === 'object' && 'decimal' in params.target_type
-      ? params.target_type.decimal
-      : { precision: 18, scale: 2 };
-  const currentFixedLen =
-    params?.target_type &&
-    typeof params.target_type === 'object' &&
-    'fixed_size_binary' in params.target_type
-      ? params.target_type.fixed_size_binary
-      : 16;
 
   return (
     <ModalDialog
@@ -308,7 +456,7 @@ export function TransformPresetDrawer({
       labelledBy={titleId}
       initialFocusRef={closeButtonRef}
       returnFocusRef={returnFocusRef}
-      preventClose={Boolean(presetFormMode)}
+      preventClose={Boolean(presetFormMode) || effectiveConfirmingDelete}
       backdropClassName="fixed inset-0 z-50 flex justify-end bg-slate-900/25"
       className="flex h-full w-full max-w-[360px] flex-col border-l border-slate-200 bg-white shadow-2xl"
     >
@@ -353,6 +501,7 @@ export function TransformPresetDrawer({
             </label>
             <div className="flex items-center gap-2">
               <Select
+                ref={presetSelectRef}
                 id={presetSelectId}
                 disabled={!editable}
                 value={columnRule.preset_id ?? ''}
@@ -360,24 +509,7 @@ export function TransformPresetDrawer({
                 className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-xs"
               >
                 <option value="">Custom / no preset</option>
-                {builtInPresets.length > 0 && (
-                  <optgroup label="Built-in presets">
-                    {builtInPresets.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-                {customPresets.length > 0 && (
-                  <optgroup label="Custom presets">
-                    {customPresets.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
+                <TransformPresetOptions presets={presets} />
               </Select>
               {canAuthor && editable && (
                 <OutlinedButton
@@ -393,34 +525,54 @@ export function TransformPresetDrawer({
             </div>
 
             {activePreset && (
-              <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-slate-600">
-                <span className="truncate" title={activePreset.description}>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-slate-600">
+                <span className="min-w-0 flex-1 truncate" title={activePreset.description}>
                   {activePreset.built_in ? 'Built-in preset' : 'Custom preset'}
                   {activePreset.description ? ` · ${activePreset.description}` : ''}
                 </span>
                 {canAuthor && editable && !activePreset.built_in && (
-                  <div className="flex shrink-0 items-center gap-1">
+                  <>
                     <button
                       ref={editPresetButtonRef}
                       type="button"
                       aria-label={`Edit preset ${activePreset.name}`}
+                      disabled={effectiveConfirmingDelete || deletePreset.isPending}
                       onClick={openEditPresetForm}
-                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50"
+                      className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
                     >
                       <Pencil className="h-3 w-3" aria-hidden="true" />
                       Edit
                     </button>
-                    <button
-                      type="button"
-                      aria-label={`Delete preset ${activePreset.name}`}
-                      disabled={deletePreset.isPending}
-                      onClick={() => void handleDeleteActivePreset()}
-                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
-                    >
-                      <Trash2 className="h-3 w-3" aria-hidden="true" />
-                      Delete
-                    </button>
-                  </div>
+                    <InlineConfirmAction
+                      confirming={effectiveConfirmingDelete}
+                      onConfirmingChange={(next) => {
+                        setPresetError(null);
+                        if (next) {
+                          setPresetFormMode(null);
+                        }
+                        setIsConfirmingDelete(next);
+                      }}
+                      triggerLabel="Delete"
+                      triggerIcon={<Trash2 className="h-3 w-3" aria-hidden="true" />}
+                      triggerDisabled={deletePreset.isPending}
+                      confirmLabel="Confirm delete"
+                      confirmPendingLabel="Deleting…"
+                      cancelLabel="Cancel"
+                      confirmGroupLabel={`Confirm delete preset ${activePreset.name}`}
+                      confirmSummary={
+                        <span className="min-w-0 text-[11px] leading-tight text-rose-900">
+                          Removes preset across workspace
+                        </span>
+                      }
+                      pending={deletePreset.isPending}
+                      onConfirm={handleDeleteActivePreset}
+                      fallbackFocusRef={presetSelectRef}
+                      triggerClassName="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                      confirmGroupClassName="order-last basis-full w-full rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                      confirmClassName="rounded-full bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                      cancelClassName="rounded-full border border-outline bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    />
+                  </>
                 )}
               </div>
             )}
@@ -734,12 +886,25 @@ export function TransformPresetDrawer({
                       disabled={!editable}
                       type="number"
                       min={2}
-                      value={currentBucketWidth}
+                      value={displayedBucketWidth}
                       onChange={(e) => {
-                        const parsed = Number.parseInt(e.target.value, 10);
-                        updateParams({
-                          mode: { bucket: Number.isNaN(parsed) ? 2 : parsed },
-                        });
+                        const raw = e.target.value;
+                        setBucketWidthDraft({ source: draftSourceKey, value: raw });
+                        const trimmed = raw.trim();
+                        if (!/^\d+$/.test(trimmed)) return;
+                        const parsed = Number.parseInt(trimmed, 10);
+                        if (parsed >= 2 && parsed !== currentBucketWidth) {
+                          updateParams({ mode: { bucket: parsed } });
+                        }
+                      }}
+                      onBlur={() => {
+                        const parsed = parseIntegerDraft(displayedBucketWidth);
+                        setBucketWidthDraft(null);
+                        if (parsed === null) return;
+                        const clamped = Math.max(2, parsed);
+                        if (clamped !== currentBucketWidth) {
+                          updateParams({ mode: { bucket: clamped } });
+                        }
                       }}
                       className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
                     />
@@ -791,17 +956,50 @@ export function TransformPresetDrawer({
                       type="number"
                       min={1}
                       max={38}
-                      value={currentDecimal.precision}
+                      value={displayedPrecision}
                       onChange={(e) => {
-                        const parsed = Number.parseInt(e.target.value, 10);
-                        updateParams({
-                          target_type: {
-                            decimal: {
-                              precision: Number.isNaN(parsed) ? 18 : parsed,
-                              scale: currentDecimal.scale,
+                        const raw = e.target.value;
+                        setPrecisionDraft({ source: draftSourceKey, value: raw });
+                        const trimmed = raw.trim();
+                        if (!/^\d+$/.test(trimmed)) return;
+                        const parsed = Number.parseInt(trimmed, 10);
+                        if (parsed >= 1 && parsed <= 38 && parsed !== currentDecimal.precision) {
+                          const nextScale = Math.min(currentDecimal.scale, parsed);
+                          if (nextScale !== currentDecimal.scale) {
+                            setScaleDraft(null);
+                          }
+                          updateParams({
+                            target_type: {
+                              decimal: {
+                                precision: parsed,
+                                scale: nextScale,
+                              },
                             },
-                          },
-                        });
+                          });
+                        }
+                      }}
+                      onBlur={() => {
+                        const parsed = parseIntegerDraft(displayedPrecision);
+                        setPrecisionDraft(null);
+                        if (parsed === null) return;
+                        const clamped = Math.min(38, Math.max(1, parsed));
+                        const nextScale = Math.min(currentDecimal.scale, clamped);
+                        if (nextScale !== currentDecimal.scale) {
+                          setScaleDraft(null);
+                        }
+                        if (
+                          clamped !== currentDecimal.precision ||
+                          nextScale !== currentDecimal.scale
+                        ) {
+                          updateParams({
+                            target_type: {
+                              decimal: {
+                                precision: clamped,
+                                scale: nextScale,
+                              },
+                            },
+                          });
+                        }
                       }}
                       className="mt-1 w-full rounded-md px-2 py-1 text-xs"
                     />
@@ -813,17 +1011,43 @@ export function TransformPresetDrawer({
                       type="number"
                       min={0}
                       max={currentDecimal.precision}
-                      value={currentDecimal.scale}
+                      value={displayedScale}
                       onChange={(e) => {
-                        const parsed = Number.parseInt(e.target.value, 10);
-                        updateParams({
-                          target_type: {
-                            decimal: {
-                              precision: currentDecimal.precision,
-                              scale: Number.isNaN(parsed) ? 0 : parsed,
+                        const raw = e.target.value;
+                        setScaleDraft({ source: draftSourceKey, value: raw });
+                        const trimmed = raw.trim();
+                        if (!/^\d+$/.test(trimmed)) return;
+                        const parsed = Number.parseInt(trimmed, 10);
+                        if (
+                          parsed >= 0 &&
+                          parsed <= currentDecimal.precision &&
+                          parsed !== currentDecimal.scale
+                        ) {
+                          updateParams({
+                            target_type: {
+                              decimal: {
+                                precision: currentDecimal.precision,
+                                scale: parsed,
+                              },
                             },
-                          },
-                        });
+                          });
+                        }
+                      }}
+                      onBlur={() => {
+                        const parsed = parseIntegerDraft(displayedScale);
+                        setScaleDraft(null);
+                        if (parsed === null) return;
+                        const clamped = Math.min(currentDecimal.precision, Math.max(0, parsed));
+                        if (clamped !== currentDecimal.scale) {
+                          updateParams({
+                            target_type: {
+                              decimal: {
+                                precision: currentDecimal.precision,
+                                scale: clamped,
+                              },
+                            },
+                          });
+                        }
                       }}
                       className="mt-1 w-full rounded-md px-2 py-1 text-xs"
                     />
@@ -837,14 +1061,33 @@ export function TransformPresetDrawer({
                     disabled={!editable}
                     type="number"
                     min={1}
-                    value={currentFixedLen}
+                    value={displayedFixedLen}
                     onChange={(e) => {
-                      const parsed = Number.parseInt(e.target.value, 10);
-                      updateParams({
-                        target_type: {
-                          fixed_size_binary: Number.isNaN(parsed) ? 16 : parsed,
-                        },
-                      });
+                      const raw = e.target.value;
+                      setFixedLenDraft({ source: draftSourceKey, value: raw });
+                      const trimmed = raw.trim();
+                      if (!/^\d+$/.test(trimmed)) return;
+                      const parsed = Number.parseInt(trimmed, 10);
+                      if (parsed >= 1 && parsed !== currentFixedLen) {
+                        updateParams({
+                          target_type: {
+                            fixed_size_binary: parsed,
+                          },
+                        });
+                      }
+                    }}
+                    onBlur={() => {
+                      const parsed = parseIntegerDraft(displayedFixedLen);
+                      setFixedLenDraft(null);
+                      if (parsed === null) return;
+                      const clamped = Math.max(1, parsed);
+                      if (clamped !== currentFixedLen) {
+                        updateParams({
+                          target_type: {
+                            fixed_size_binary: clamped,
+                          },
+                        });
+                      }
                     }}
                     className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
                   />
@@ -927,10 +1170,24 @@ export function TransformPresetDrawer({
                     </div>
                   ))}
                   {previewColumnResult.warnings.length > 0 && (
-                    <div className="mt-2 flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 text-[11px] text-amber-900">
-                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
-                      <span>{previewColumnResult.warnings[0]}</span>
-                    </div>
+                    <section
+                      aria-label="Policy validation warnings"
+                      data-testid="transform-preset-preview-warnings"
+                      className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
+                    >
+                      <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+                        <AlertTriangle
+                          className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                          aria-hidden="true"
+                        />
+                        <span>Policy validation warnings</span>
+                      </div>
+                      <ul className="list-disc space-y-1 pl-4 leading-relaxed">
+                        {previewColumnResult.warnings.map((warning, idx) => (
+                          <li key={`${idx}-${warning}`}>{warning}</li>
+                        ))}
+                      </ul>
+                    </section>
                   )}
                 </div>
               ) : (

@@ -323,18 +323,26 @@ describe('KeysSecretsScreen', () => {
     await user.click(rotateTrigger);
 
     const dialog = await screen.findByRole('dialog');
+    const usageLinks = within(dialog).getAllByRole('link');
+    expect(usageLinks.length).toBeGreaterThanOrEqual(1);
+    const firstUsageLink = usageLinks[0]!;
     const kekInput = within(dialog).getByLabelText(/target kek id/i);
     const confirmBtn = within(dialog).getByRole('button', { name: /confirm rotation/i });
 
     expect(kekInput).toHaveFocus();
 
-    // Shift+Tab from first control wraps to Confirm Rotation.
+    // Shift+Tab past the clickable dependent resource links to reach the first focusable control, then wrap to Confirm Rotation.
+    for (let i = 0; i < usageLinks.length; i += 1) {
+      await user.keyboard('{Shift>}{Tab}{/Shift}');
+    }
+    expect(firstUsageLink).toHaveFocus();
+
     await user.keyboard('{Shift>}{Tab}{/Shift}');
     expect(confirmBtn).toHaveFocus();
 
-    // Tab from last control wraps back to Target KEK ID.
+    // Tab from last control wraps back to the first focusable control (first dependent resource link).
     await user.keyboard('{Tab}');
-    expect(kekInput).toHaveFocus();
+    expect(firstUsageLink).toHaveFocus();
 
     // Backdrop mousedown closes dialog and restores focus to Rotate button.
     fireEvent.mouseDown(screen.getByRole('presentation'));
@@ -582,5 +590,283 @@ describe('KeysSecretsScreen', () => {
     await waitFor(() => {
       expect(screen.queryByText('scratch-token-key-v2')).not.toBeInTheDocument();
     });
+  });
+
+  it('filters secrets client-side by name, secret ID, KEK ID, purpose, and unused status without extra network calls', async () => {
+    const user = userEvent.setup();
+    let fetchCount = 0;
+    const customSecrets = [
+      {
+        id: '00000000-0000-4000-8014-000000000101',
+        name: 'prod-pii-token-key',
+        purpose: 'tokenization',
+        kek_id: 'kek-alpha-2026',
+        algorithm: 'AES-256-GCM',
+        version: 3,
+        created_by: 'u-admin',
+        created_at: '2026-11-01T09:15:00Z',
+        rotated_at: null,
+        used_by: [
+          {
+            resource_kind: 'policy',
+            resource_id: 'pol-1',
+            resource_name: 'customer-pii-mask',
+          },
+        ],
+      },
+      {
+        id: '00000000-0000-4000-8014-000000000102',
+        name: 'staging-date-shift',
+        purpose: 'date_shift',
+        kek_id: 'kek-beta-2026',
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: 'u-admin',
+        created_at: '2026-11-02T09:15:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+      {
+        id: '00000000-0000-4000-8014-000000000103',
+        name: 'webhook-alert-secret',
+        purpose: 'webhook_signing',
+        kek_id: 'kek-alpha-2026',
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: 'u-admin',
+        created_at: '2026-11-03T09:15:00Z',
+        rotated_at: null,
+        used_by: [
+          {
+            resource_kind: 'notification_channel',
+            resource_id: 'ch-1',
+            resource_name: 'sec-ops-slack',
+          },
+        ],
+      },
+    ];
+    server.use(
+      http.get(`${API_BASE}/keys`, () => {
+        fetchCount += 1;
+        return HttpResponse.json(customSecrets);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'keys');
+    expect(await screen.findByText('prod-pii-token-key')).toBeInTheDocument();
+    expect(screen.getByTestId('keys-filter-count')).toHaveTextContent('Showing 3 of 3 secrets');
+    expect(screen.queryByRole('button', { name: /clear filters/i })).not.toBeInTheDocument();
+    const initialFetches = fetchCount;
+
+    // 1. Search by secret name
+    const searchInput = screen.getByRole('searchbox', { name: /search keys and secrets/i });
+    await user.click(searchInput);
+    await user.paste('staging-date');
+    expect(screen.getByText('staging-date-shift')).toBeInTheDocument();
+    expect(screen.queryByText('prod-pii-token-key')).not.toBeInTheDocument();
+    expect(screen.getByTestId('keys-filter-count')).toHaveTextContent('Showing 1 of 3 secrets');
+
+    // 2. Search by secret ID fragment
+    await user.clear(searchInput);
+    await user.click(searchInput);
+    await user.paste('000000000103');
+    expect(screen.getByText('webhook-alert-secret')).toBeInTheDocument();
+    expect(screen.queryByText('staging-date-shift')).not.toBeInTheDocument();
+
+    // 3. Search by KEK ID
+    await user.clear(searchInput);
+    await user.click(searchInput);
+    await user.paste('kek-beta-2026');
+    expect(screen.getByText('staging-date-shift')).toBeInTheDocument();
+    expect(screen.queryByText('webhook-alert-secret')).not.toBeInTheDocument();
+
+    // 4. Clear filters restores full table
+    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    expect(screen.getByTestId('keys-filter-count')).toHaveTextContent('Showing 3 of 3 secrets');
+
+    // 5. Filter by purpose dropdown (covers all 6 user-creatable purposes)
+    const purposeSelect = screen.getByLabelText(/filter by purpose/i);
+    for (const purpose of [
+      'tokenization',
+      'date_shift',
+      'fake_seed',
+      'connection_credential',
+      'backup_cert',
+      'webhook_signing',
+    ]) {
+      expect(within(purposeSelect).getByRole('option', { name: purpose })).toBeInTheDocument();
+    }
+    await user.selectOptions(purposeSelect, 'webhook_signing');
+    expect(screen.getByText('webhook-alert-secret')).toBeInTheDocument();
+    expect(screen.queryByText('prod-pii-token-key')).not.toBeInTheDocument();
+    expect(window.location.search).toContain('purpose=webhook_signing');
+
+    // 6. Combine with Unused only -> shows filtered empty state with Clear filters action
+    const unusedToggle = screen.getByRole('button', { name: /unused only/i });
+    expect(unusedToggle).toHaveAttribute('aria-pressed', 'false');
+    await user.click(unusedToggle);
+    expect(unusedToggle).toHaveAttribute('aria-pressed', 'true');
+    expect(window.location.search).toContain('unused=true');
+    expect(
+      screen.getByRole('heading', { name: /no keys or secrets match the current filters/i }),
+    ).toBeInTheDocument();
+
+    // Clear filters from the filtered empty state
+    const clearButtons = screen.getAllByRole('button', { name: /clear filters/i });
+    await user.click(clearButtons[clearButtons.length - 1]!);
+    expect(screen.getByTestId('keys-filter-count')).toHaveTextContent('Showing 3 of 3 secrets');
+    expect(unusedToggle).toHaveAttribute('aria-pressed', 'false');
+
+    // 7. Unused only alone shows only unreferenced secret
+    await user.click(unusedToggle);
+    expect(screen.getByText('staging-date-shift')).toBeInTheDocument();
+    expect(screen.queryByText('prod-pii-token-key')).not.toBeInTheDocument();
+    expect(screen.getByTestId('keys-filter-count')).toHaveTextContent('Showing 1 of 3 secrets');
+
+    // Zero extra /keys requests were triggered by filtering
+    expect(fetchCount).toBe(initialFetches);
+  });
+
+  it('highlights and scrolls to deep-linked /keys?secretId=<id> and notifies when hidden by active filters', async () => {
+    const user = userEvent.setup();
+    const scrollIntoViewMock = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+    // 1. Direct deep link with conflicting unused=true filter notifies the user
+    const targetSecretId = '00000000-0000-4000-8014-000000000001'; // patient-token-key (used by policy)
+    window.history.replaceState(null, '', `/keys?secretId=${targetSecretId}&unused=true`);
+
+    renderAppAs('casey.admin', 'keys');
+    expect(await screen.findByText(/deep-linked secret/i)).toBeInTheDocument();
+    expect(screen.getByText(/hidden by active filters/i)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /rotate key patient-token-key/i }),
+    ).not.toBeInTheDocument();
+
+    // Clicking "Show secret" clears conflicting filters, highlights the row, and scrolls it into view
+    await user.click(screen.getByRole('button', { name: /show secret/i }));
+    const row = screen.getByText('patient-token-key').closest('tr');
+    expect(row).not.toBeNull();
+    expect(row).toHaveAttribute('data-selected', 'true');
+    await waitFor(() => {
+      expect(scrollIntoViewMock).toHaveBeenCalled();
+    });
+
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('navigates from clickable usage links in table, Rotate dialog, and Delete blocker while keeping probe_job static', async () => {
+    const user = userEvent.setup();
+    const secretsWithAllUsageKinds = [
+      {
+        id: '00000000-0000-4000-8014-000000000201',
+        name: 'multi-ref-secret',
+        purpose: 'connection_credential',
+        kek_id: 'kek-primary-2026',
+        algorithm: 'AES-256-GCM',
+        version: 2,
+        created_by: 'u-admin',
+        created_at: '2026-11-01T09:15:00Z',
+        rotated_at: null,
+        used_by: [
+          {
+            resource_kind: 'connection',
+            resource_id: '00000000-0000-4000-8002-000000000001',
+            resource_name: 'clinical-backups-s3',
+          },
+          {
+            resource_kind: 'sink',
+            resource_id: '00000000-0000-4000-8015-000000000001',
+            resource_name: 'analytics-clickhouse',
+          },
+          {
+            resource_kind: 'policy',
+            resource_id: '00000000-0000-4000-8008-000000000001',
+            resource_name: 'Lower-Env Clinical De-ID',
+          },
+          {
+            resource_kind: 'notification_channel',
+            resource_id: '00000000-0000-4000-8016-000000000001',
+            resource_name: 'sec-ops-pagerduty',
+          },
+          {
+            resource_kind: 'probe_job',
+            resource_id: 'probe-99',
+            resource_name: 'nightly-probe',
+          },
+        ],
+      },
+    ];
+    server.use(http.get(`${API_BASE}/keys`, () => HttpResponse.json(secretsWithAllUsageKinds)));
+
+    renderAppAs('casey.admin', 'keys');
+    expect(await screen.findByText('multi-ref-secret')).toBeInTheDocument();
+
+    // Verify table links and hrefs
+    const connLink = screen.getByRole('link', { name: /conn: clinical-backups-s3/i });
+    expect(connLink).toHaveAttribute(
+      'href',
+      '/connections?connectionId=00000000-0000-4000-8002-000000000001',
+    );
+    const sinkLink = screen.getByRole('link', { name: /sink: analytics-clickhouse/i });
+    expect(sinkLink).toHaveAttribute('href', '/connections');
+    const policyLink = screen.getByRole('link', { name: /policy: lower-env clinical de-id/i });
+    expect(policyLink).toHaveAttribute(
+      'href',
+      '/policies?policyId=00000000-0000-4000-8008-000000000001',
+    );
+    const alertLink = screen.getByRole('link', { name: /alert: sec-ops-pagerduty/i });
+    expect(alertLink).toHaveAttribute('href', '/security?tab=notifications');
+
+    // Verify probe_job is a static badge with tooltip and NOT a link
+    const probeBadge = screen.getByText('Probe: nightly-probe');
+    expect(probeBadge.tagName).toBe('SPAN');
+    expect(probeBadge).toHaveAttribute('title', expect.stringMatching(/no dedicated screen/i));
+    expect(screen.queryByRole('link', { name: /probe: nightly-probe/i })).not.toBeInTheDocument();
+
+    // Clicking a usage link inside Rotate Key dialog closes the dialog and navigates to /policies?policyId=...
+    await user.click(screen.getByRole('button', { name: /rotate key multi-ref-secret/i }));
+    const rotateDialog = await screen.findByRole('dialog');
+    await user.click(
+      within(rotateDialog).getByRole('link', { name: /policy: lower-env clinical de-id/i }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(window.location.pathname).toBe('/policies');
+      expect(window.location.search).toBe('?policyId=00000000-0000-4000-8008-000000000001');
+    });
+
+    // Navigate back to /keys and test Delete Secret blocker dialog link closes dialog and navigates to /security?tab=notifications
+    await user.click(screen.getByRole('link', { name: /keys & secrets/i }));
+    expect(await screen.findByText('multi-ref-secret')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /delete secret multi-ref-secret/i }));
+    const deleteDialog = await screen.findByRole('dialog');
+    await user.click(within(deleteDialog).getByRole('link', { name: /alert: sec-ops-pagerduty/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(window.location.pathname).toBe('/security');
+      expect(window.location.search).toBe('?tab=notifications');
+    });
+
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('deep-links from Policy Editor Manage keys to /keys?secretId=<id> and highlights the active tokenization key', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'policies');
+
+    // Wait for Policy Editor to load the default policy and its table rules referencing patient-token-key
+    const manageKeysBtn = await screen.findByRole('button', { name: /manage keys/i });
+    await user.click(manageKeysBtn);
+
+    await waitFor(() => {
+      expect(window.location.pathname).toBe('/keys');
+      expect(window.location.search).toBe('?secretId=00000000-0000-4000-8014-000000000001');
+    });
+
+    const row = (await screen.findByText('patient-token-key')).closest('tr');
+    expect(row).toHaveAttribute('data-selected', 'true');
+
+    window.history.replaceState(null, '', '/');
   });
 });

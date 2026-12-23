@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use arrow_array::{Int64Array, RecordBatch};
+use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::Schema;
 use futures::stream;
 use sink_clickhouse::{ClickHouseConfig, ClickHouseSink};
@@ -312,6 +312,119 @@ async fn bench_pipelined_vs_sequential_with_simulated_rtt() {
     assert_eq!(budget.stats().in_use, 0);
 }
 
+fn utf8_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        LogicalType::Int64.to_arrow_field("id", false).unwrap(),
+        LogicalType::Utf8.to_arrow_field("category", false).unwrap(),
+        LogicalType::Utf8.to_arrow_field("payload", true).unwrap(),
+    ]))
+}
+
+fn make_utf8_batch(schema: &Arc<Schema>, batch_idx: usize, rows: usize) -> RecordBatch {
+    let ids: Vec<i64> = (0..rows)
+        .map(|i| i64::try_from(batch_idx * rows + i).expect("i64"))
+        .collect();
+    let categories: Vec<String> = (0..rows)
+        .map(|i| format!("cat_{:02}_{}", (batch_idx + i) % 32, i % 7))
+        .collect();
+    let payloads: Vec<Option<String>> = (0..rows)
+        .map(|i| {
+            if i % 11 == 0 {
+                None
+            } else {
+                let repeat = (i % 6) + 1;
+                Some(format!(
+                    "event-{batch_idx}-{i}-{}",
+                    "abcdefghij".repeat(repeat)
+                ))
+            }
+        })
+        .collect();
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(categories)),
+            Arc::new(StringArray::from(payloads)),
+        ],
+    )
+    .unwrap()
+}
+
+async fn bench_utf8_small_batches_zero_rtt() {
+    let server = MockClickHouseServer::start(Duration::ZERO).await;
+    let schema = utf8_schema();
+    let rows_per_batch = 4_096usize;
+    let num_batches = 2_000usize;
+    let template_pool: Vec<RecordBatch> = (0..8)
+        .map(|i| make_utf8_batch(&schema, i, rows_per_batch))
+        .collect();
+    let batches: Vec<RecordBatch> = (0..num_batches)
+        .map(|i| template_pool[i % template_pool.len()].clone())
+        .collect();
+
+    let table = TableId::new("analytics", "utf8_events");
+    let sel = Selection::new(
+        table.clone(),
+        Projection::new(vec![
+            "id".to_owned(),
+            "category".to_owned(),
+            "payload".to_owned(),
+        ])
+        .unwrap(),
+    );
+    let part = Partition::new(
+        "synthetic-src",
+        sel,
+        PartitionSpec::Range {
+            ordinal: 0,
+            start_offset: 0,
+            end_offset: u64::try_from(num_batches * rows_per_batch).expect("end_offset"),
+        },
+        None,
+    );
+    let handle = StageHandle {
+        stage_id: "__unbak_stage_run_utf8_events".to_owned(),
+        target_table: table,
+        mode: WriteMode::Raw,
+    };
+
+    let budget = Arc::new(ByteBudget::new(64 * 1024 * 1024).unwrap());
+    let ctx = Ctx::new(
+        RunId::new("run-bench-utf8"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+
+    let sink = ClickHouseSink::new(ClickHouseConfig::new(&server.endpoint, "analytics")).unwrap();
+    let t0 = Instant::now();
+    let pw = sink
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(batches.into_iter().map(Ok))),
+        )
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+    let posts = server.request_count();
+    let mib = pw.bytes_written as f64 / (1024.0 * 1024.0);
+    let mib_s = mib / elapsed.as_secs_f64();
+
+    println!(
+        "Utf8 small-batch benchmark ({num_batches} x {rows_per_batch} rows, 0 RTT):\n  {posts} HTTP POSTs, {mib:.1} MiB ({} bytes, {} artifacts) in {elapsed:?} ({mib_s:.1} MiB/s)",
+        pw.bytes_written,
+        pw.artifact_ids.len()
+    );
+    assert_eq!(
+        pw.rows_written,
+        u64::try_from(num_batches * rows_per_batch).unwrap()
+    );
+    assert_eq!(pw.artifact_ids.len(), posts);
+    assert_eq!(budget.stats().in_use, 0);
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -321,5 +434,6 @@ fn main() {
         println!("=== sink-clickhouse coalescing_throughput benchmark ===");
         bench_coalesced_vs_uncoalesced_with_simulated_rtt().await;
         bench_pipelined_vs_sequential_with_simulated_rtt().await;
+        bench_utf8_small_batches_zero_rtt().await;
     });
 }
