@@ -381,6 +381,9 @@ describe('Governance stage handoffs', () => {
 
   it('renders zero completion checkmarks on empty workspaces across downstream governance screens', async () => {
     server.use(
+      http.get(`${API_BASE}/governance/readiness`, () =>
+        HttpResponse.json({ has_connections: false, has_snapshots: false }),
+      ),
       http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
@@ -716,5 +719,100 @@ describe('Governance stage handoffs', () => {
     ).toBeInTheDocument();
     expect(within(bar).getByTestId('stage-handoff-summary')).toHaveTextContent('6 of 6 complete');
     expect(bar.querySelectorAll('svg.lucide-check')).toHaveLength(6);
+  });
+
+  it('calls GET /api/governance/readiness and issues zero GET /api/connections/overview requests on downstream governance screens', async () => {
+    const downstreamScreens = [
+      'catalog',
+      'classifications',
+      'policies',
+      'approvals',
+      'pipelines',
+    ] as const;
+
+    for (const targetScreen of downstreamScreens) {
+      let readinessCalls = 0;
+      let overviewCalls = 0;
+      server.resetHandlers();
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () => {
+          readinessCalls += 1;
+          return HttpResponse.json({ has_connections: true, has_snapshots: true });
+        }),
+        http.get(`${API_BASE}/connections/overview`, () => {
+          overviewCalls += 1;
+          return HttpResponse.json([]);
+        }),
+      );
+
+      window.history.replaceState(null, '', '/');
+      const { unmount } = renderAppAs('casey.admin', targetScreen);
+      const bar = await screen.findByTestId('stage-handoff-bar');
+      await waitFor(() => {
+        expect(readinessCalls).toBeGreaterThanOrEqual(1);
+        expect(bar.querySelector('[data-stage-id="connections"]')).toHaveAttribute(
+          'data-stage-status',
+          'complete',
+        );
+        expect(bar.querySelector('[data-stage-id="catalog"]')).toHaveAttribute(
+          'data-stage-status',
+          'complete',
+        );
+      });
+      expect(overviewCalls).toBe(0);
+      unmount();
+    }
+  });
+
+  it('issues zero GET /api/governance/readiness requests on ConnectionsSnapshotsScreen because it passes both overrides', async () => {
+    let readinessCalls = 0;
+    let overviewCalls = 0;
+    server.use(
+      http.get(`${API_BASE}/governance/readiness`, () => {
+        readinessCalls += 1;
+        return HttpResponse.json({ has_connections: true, has_snapshots: true });
+      }),
+      http.get(`${API_BASE}/connections/overview`, () => {
+        overviewCalls += 1;
+        return HttpResponse.json([
+          {
+            connection: {
+              id: CONN_CLINICAL,
+              name: 'clinical-backups-s3',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/clinical/' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: '2026-12-01T00:00:00Z',
+            },
+            snapshots: [
+              {
+                id: SNAP_CLINICAL_FULL,
+                connection_id: CONN_CLINICAL,
+                snapshot_key: 'ClinicalDW_full_20261201.bak',
+                database_name: 'ClinicalDW',
+                discovered_at: '2026-12-01T01:00:00Z',
+              },
+            ],
+            discovery_jobs: [],
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    const bar = await screen.findByTestId('stage-handoff-bar');
+    await waitFor(() => {
+      expect(overviewCalls).toBeGreaterThanOrEqual(1);
+      expect(bar.querySelector('[data-stage-id="connections"]')).toHaveAttribute(
+        'data-stage-status',
+        'complete',
+      );
+      expect(bar.querySelector('[data-stage-id="catalog"]')).toHaveAttribute(
+        'data-stage-status',
+        'complete',
+      );
+    });
+    expect(readinessCalls).toBe(0);
   });
 });

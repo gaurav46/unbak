@@ -1042,4 +1042,28 @@ describe('canUserReceiveEvent RBAC parity', () => {
       }
     }
   });
+
+  it('invalidates governance readiness on connection_created, connection_deleted, and snapshot_discovered events', () => {
+    for (const kind of ['connection_created', 'connection_deleted'] as const) {
+      const keys = resolveRealtimeInvalidations(
+        makeEvent({ kind, screen: 'connections', resource_kind: 'connection' }),
+      ).map((t) => t.filter.queryKey);
+      expect(keys).toContainEqual(['governance', 'readiness']);
+    }
+
+    const updatedKeys = resolveRealtimeInvalidations(
+      makeEvent({ kind: 'connection_updated', screen: 'connections', resource_kind: 'connection' }),
+    ).map((t) => t.filter.queryKey);
+    expect(updatedKeys).not.toContainEqual(['governance', 'readiness']);
+
+    const snapshotKeys = resolveRealtimeInvalidations(
+      makeEvent({
+        kind: 'snapshot_discovered',
+        screen: 'connections',
+        resource_kind: 'snapshot',
+        parent_id: 'conn-1',
+      }),
+    ).map((t) => t.filter.queryKey);
+    expect(snapshotKeys).toContainEqual(['governance', 'readiness']);
+  });
 });

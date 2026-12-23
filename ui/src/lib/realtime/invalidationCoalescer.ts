@@ -61,8 +61,13 @@ function auditTarget(immediate = false): InvalidationTarget {
 export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly InvalidationTarget[] {
   switch (event.kind) {
     case 'connection_created':
-    case 'connection_updated':
     case 'connection_deleted':
+      return [
+        opTarget(['connections'], { exact: true }),
+        opTarget(['governance', 'readiness'], { exact: true }),
+        auditTarget(),
+      ];
+    case 'connection_updated':
       return [opTarget(['connections'], { exact: true }), auditTarget()];
     case 'sink_created':
     case 'sink_updated':
@@ -89,7 +94,11 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       if (event.resource_id) {
         targets.push(opTarget(['snapshots', event.resource_id]));
       }
-      targets.push(opTarget(['schema-changes']), auditTarget());
+      targets.push(
+        opTarget(['governance', 'readiness'], { exact: true }),
+        opTarget(['schema-changes']),
+        auditTarget(),
+      );
       return targets;
     }
     case 'schema_drift_detected':

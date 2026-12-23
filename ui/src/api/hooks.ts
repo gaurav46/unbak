@@ -93,6 +93,10 @@ function invalidateConnectionsList(queryClient: QueryClient) {
   return queryClient.invalidateQueries({ queryKey: ['connections'], exact: true });
 }
 
+function invalidateGovernanceReadiness(queryClient: QueryClient) {
+  return queryClient.invalidateQueries({ queryKey: ['governance', 'readiness'], exact: true });
+}
+
 export function useConnections(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: ['connections'],
@@ -132,7 +136,12 @@ export function useCreateConnection() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreateConnectionRequest) => apiCall('post', '/connections', { body }),
-    onSuccess: () => invalidateConnectionsList(queryClient),
+    onSuccess: async () => {
+      await Promise.all([
+        invalidateConnectionsList(queryClient),
+        invalidateGovernanceReadiness(queryClient),
+      ]);
+    },
   });
 }
 
@@ -150,7 +159,10 @@ export function useDeleteConnection() {
   return useMutation({
     mutationFn: (id: string) => apiCall('delete', '/connections/{id}', { path: { id } }),
     onSuccess: async (_data, deletedId) => {
-      await invalidateConnectionsList(queryClient);
+      await Promise.all([
+        invalidateConnectionsList(queryClient),
+        invalidateGovernanceReadiness(queryClient),
+      ]);
       queryClient.removeQueries({ queryKey: ['connections', deletedId] });
     },
   });

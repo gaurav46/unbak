@@ -46,8 +46,8 @@ use crate::models::{
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
     DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
     DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
-    FailProbeJobRequest, HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    KeyMetadataResponse, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse,
+    FailProbeJobRequest, GovernanceReadiness, HealthResponse, HeartbeatDiscoveryJobRequest,
+    HeartbeatRequest, KeyMetadataResponse, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse,
     LeasePartitionRequest, LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse,
     LineageEdge, LoginRequest, LoginResponse, LogoutResponse, NotificationChannel,
     NotificationDelivery, PartitionStatus, Permission, PermissionInfo, Pipeline,
@@ -506,6 +506,7 @@ pub fn build_router(mut state: AppState) -> Router {
             get(list_connections).post(create_connection),
         )
         .route("/api/connections/overview", get(list_connections_overview))
+        .route("/api/governance/readiness", get(get_governance_readiness))
         .route(
             "/api/connections/credential-keys",
             get(list_connection_credential_keys),
@@ -1289,6 +1290,14 @@ async fn list_connections_overview(
 ) -> Result<Json<Vec<ConnectionOverview>>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.list_connections_overview().await?))
+}
+
+async fn get_governance_readiness(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<GovernanceReadiness>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.governance_readiness().await?))
 }
 
 async fn create_connection(
