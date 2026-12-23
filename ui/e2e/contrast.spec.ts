@@ -1143,3 +1143,175 @@ test.describe('Dark-aware violet palette and Copy ID focus ring contrast in Ligh
     });
   }
 });
+
+test.describe('/account Personal API Tokens contrast in Light and Dark themes', () => {
+  for (const theme of ['Light', 'Dark'] as const) {
+    test(`/account All permissions badge, Never used cell, and scopesError meet WCAG 2.2 AA contrast in ${theme} theme`, async ({
+      page,
+    }) => {
+      // Strip scopes on our test token creation request so MSW creates a genuine active
+      // unscoped token (`scopes: null`, `last_used_at: null`) without altering shared mock fixtures.
+      await page.addInitScript(() => {
+        const originalFetch = window.fetch.bind(window);
+        window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url =
+            typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          const method = (
+            init?.method ?? (input instanceof Request ? input.method : 'GET')
+          ).toUpperCase();
+          if (method === 'POST' && url.includes('/auth/tokens') && typeof init?.body === 'string') {
+            try {
+              const parsed = JSON.parse(init.body) as Record<string, unknown>;
+              if (parsed.name === 'legacy-unscoped-token') {
+                delete parsed.scopes;
+                return originalFetch(input, { ...init, body: JSON.stringify(parsed) });
+              }
+            } catch {
+              // Fall through to unmodified request.
+            }
+          }
+          return originalFetch(input, init);
+        };
+      });
+
+      await signInAsAdmin(page);
+      await setTheme(page, theme);
+
+      const signedInRegion = page.getByRole('region', { name: /signed-in user/i });
+      await signedInRegion.getByRole('button', { name: /^casey\.admin account menu$/i }).click();
+      await page
+        .getByRole('menu', { name: /^account menu$/i })
+        .getByRole('menuitem', { name: /account & api tokens/i })
+        .click();
+      await expect(page.getByRole('heading', { name: 'Account Settings', level: 1 })).toBeVisible();
+
+      // Open Create Personal API Token modal, trigger scopesError, and verify its contrast.
+      await page
+        .getByRole('button', { name: /create api token/i })
+        .first()
+        .click();
+      const dialog = page.getByRole('dialog', { name: /create personal api token/i });
+      await expect(dialog).toBeVisible();
+      await dialog.getByLabel(/token name/i).fill('legacy-unscoped-token');
+      await dialog.getByRole('button', { name: /^worker$/i }).click();
+      const checkedScopes = dialog.locator('input[type="checkbox"]:checked');
+      while ((await checkedScopes.count()) > 0) {
+        await checkedScopes.first().uncheck();
+      }
+      await dialog.getByRole('button', { name: /^create token$/i }).click();
+
+      const scopesAlert = dialog.getByRole('alert').filter({
+        hasText: /select at least one permission scope/i,
+      });
+      await expect(scopesAlert).toBeVisible();
+      await expect(scopesAlert).toHaveCSS(
+        'color',
+        theme === 'Light' ? 'rgb(147, 0, 10)' : 'rgb(255, 180, 171)',
+      );
+      await expectZeroContrastViolations(page, `/account Create API token scopesError (${theme})`);
+
+      // Select all permissions and submit; initScript omits `scopes` so the created active token
+      // renders both the active `All permissions` badge and active `Never used` cell.
+      await dialog.getByRole('button', { name: /^all my permissions$/i }).click();
+      await dialog.getByRole('button', { name: /^create token$/i }).click();
+      await expect(dialog).toBeHidden();
+
+      const tokenRow = page.locator('tbody tr').filter({ hasText: 'legacy-unscoped-token' });
+      await expect(tokenRow).toBeVisible();
+
+      const allPermsBadge = tokenRow.getByText('All permissions', { exact: true });
+      const neverUsedCell = tokenRow.getByText('Never used', { exact: true });
+      await expect(allPermsBadge).toBeVisible();
+      await expect(neverUsedCell).toBeVisible();
+
+      await expect(allPermsBadge).toHaveCSS(
+        'color',
+        theme === 'Light' ? 'rgb(92, 58, 0)' : 'rgb(255, 221, 179)',
+      );
+      await expect(allPermsBadge).toHaveCSS(
+        'background-color',
+        theme === 'Light' ? 'rgb(255, 221, 179)' : 'rgb(61, 47, 18)',
+      );
+      await expect(neverUsedCell).toHaveCSS(
+        'color',
+        theme === 'Light' ? 'rgb(92, 58, 0)' : 'rgb(255, 221, 179)',
+      );
+
+      async function measureElementContrast(locator: ReturnType<Page['locator']>) {
+        return locator.evaluate((el) => {
+          type Rgba = [number, number, number, number];
+          const parse = (css: string): Rgba => {
+            const m = css.match(
+              /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+))?\s*\)/,
+            );
+            return m
+              ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] !== undefined ? Number(m[4]) : 1]
+              : [0, 0, 0, 0];
+          };
+          const composite = (fg: Rgba, bg: Rgba): Rgba => {
+            const a = fg[3];
+            if (a >= 1) return [fg[0], fg[1], fg[2], 1];
+            return [
+              fg[0] * a + bg[0] * (1 - a),
+              fg[1] * a + bg[1] * (1 - a),
+              fg[2] * a + bg[2] * (1 - a),
+              1,
+            ];
+          };
+          const lum = ([r, g, b]: Rgba) => {
+            const lin = (c: number) => {
+              const s = c / 255;
+              return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+            };
+            return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+          };
+          const stack: Rgba[] = [];
+          let cur: Element | null = el;
+          while (cur) {
+            const bg = parse(getComputedStyle(cur).backgroundColor);
+            if (bg[3] > 0) {
+              stack.push(bg);
+              if (bg[3] >= 1) break;
+            }
+            cur = cur.parentElement;
+          }
+          let effectiveBg: Rgba = [255, 255, 255, 1];
+          for (let i = stack.length - 1; i >= 0; i--) {
+            effectiveBg = composite(stack[i]!, effectiveBg);
+          }
+          const style = getComputedStyle(el);
+          const effectiveFg = composite(parse(style.color), effectiveBg);
+          const l1 = lum(effectiveFg);
+          const l2 = lum(effectiveBg);
+          return {
+            color: style.color,
+            effectiveBg: `rgb(${effectiveBg.slice(0, 3).map(Math.round).join(', ')})`,
+            ratio: Number(((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)).toFixed(2)),
+          };
+        });
+      }
+
+      const restingBadge = await measureElementContrast(allPermsBadge);
+      const restingNeverUsed = await measureElementContrast(neverUsedCell);
+      expect(
+        restingBadge.ratio,
+        `All permissions resting contrast in ${theme} (${restingBadge.color} on ${restingBadge.effectiveBg})`,
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        restingNeverUsed.ratio,
+        `Never used resting contrast in ${theme} (${restingNeverUsed.color} on ${restingNeverUsed.effectiveBg})`,
+      ).toBeGreaterThanOrEqual(4.5);
+
+      // Verify contrast in row-hover state as well.
+      await tokenRow.hover();
+      await waitForTransitionsSettled(page);
+      const hoveredNeverUsed = await measureElementContrast(neverUsedCell);
+      expect(
+        hoveredNeverUsed.ratio,
+        `Never used hovered contrast in ${theme} (${hoveredNeverUsed.color} on ${hoveredNeverUsed.effectiveBg})`,
+      ).toBeGreaterThanOrEqual(4.5);
+
+      await expectZeroContrastViolations(page, `/account Personal API Tokens (${theme})`);
+    });
+  }
+});

@@ -44,6 +44,23 @@ const NO_UNMAPPED_TAILWIND_PALETTE_RULES = [
   },
 ];
 
+const DARK_REMAPPED_PALETTE_REGEX =
+  '\\bdark:(?:[a-z0-9_-]+:)*(?:bg|text|border(?:-[trblxyse])?|ring(?:-offset)?|outline|fill|stroke|from|via|to|divide|accent|caret|decoration|placeholder|shadow|inset-(?:ring|shadow))-(?:(?:slate|indigo|emerald|amber|rose|sky|violet)-(?:50|100|200|300|400|500|600|700|800|900|950)|white)\\b';
+
+const DARK_REMAPPED_PALETTE_MESSAGE =
+  'Do not add dark: variants to remapped Tailwind palettes (slate, indigo, emerald, amber, rose, sky, violet, white); src/index.css already inverts these tokens under data-theme="dark", so dark: overrides double-invert colors and break WCAG contrast.';
+
+const NO_DARK_REMAPPED_PALETTE_RULES = [
+  {
+    selector: `JSXAttribute[name.name="className"] Literal[value=/${DARK_REMAPPED_PALETTE_REGEX}/]`,
+    message: DARK_REMAPPED_PALETTE_MESSAGE,
+  },
+  {
+    selector: `JSXAttribute[name.name="className"] TemplateElement[value.raw=/${DARK_REMAPPED_PALETTE_REGEX}/]`,
+    message: DARK_REMAPPED_PALETTE_MESSAGE,
+  },
+];
+
 const NO_UNCONDITIONAL_ARIA_CONTROLS_RULE = {
   selector:
     'JSXOpeningElement:has(JSXAttribute[name.name=/^(aria-expanded|aria-selected)$/]) > JSXAttribute[name.name="aria-controls"]:matches([value.type="Literal"], [value.expression.type="Identifier"], [value.expression.type="Literal"], [value.expression.type="TemplateLiteral"])',
@@ -104,6 +121,7 @@ export default defineConfig(
         'error',
         ...NO_RAW_OVERFLOW_X_AUTO_RULES,
         ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
+        ...NO_DARK_REMAPPED_PALETTE_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
       ],
@@ -115,6 +133,7 @@ export default defineConfig(
       'no-restricted-syntax': [
         'error',
         ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
+        ...NO_DARK_REMAPPED_PALETTE_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
       ],
@@ -127,6 +146,7 @@ export default defineConfig(
         'error',
         ...NO_RAW_OVERFLOW_X_AUTO_RULES,
         ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
+        ...NO_DARK_REMAPPED_PALETTE_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
       ],
     },
