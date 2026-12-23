@@ -71,6 +71,7 @@ import type {
   UpdateSinkRequest,
   UpdateTransformPresetRequest,
   UpdateUserRequest,
+  UpdateWorkspaceSmtpSettingsRequest,
 } from './types';
 
 // ---------------------------------------------------------------------------------------------
@@ -1795,8 +1796,41 @@ export function useRevokeApiToken() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Outbound notifications (webhook & Slack channels + recent deliveries)
+// Outbound notifications (SMTP relay, webhook, Slack, & email channels + recent deliveries)
 // ---------------------------------------------------------------------------------------------
+
+export function useWorkspaceSmtpSettings(enabled = true) {
+  return useQuery({
+    queryKey: ['notifications', 'smtp'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/notifications/smtp', { signal }),
+  });
+}
+
+export function useUpdateWorkspaceSmtpSettings() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: UpdateWorkspaceSmtpSettingsRequest) =>
+      apiCall('put', '/notifications/smtp', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications', 'smtp'] });
+      void queryClient.invalidateQueries({ queryKey: ['keys'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useClearWorkspaceSmtpSettings() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => apiCall('delete', '/notifications/smtp', {}),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications', 'smtp'] });
+      void queryClient.invalidateQueries({ queryKey: ['keys'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
 
 export function useNotificationChannels(enabled = true) {
   return useQuery({

@@ -90,8 +90,9 @@ use crate::models::{
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
     UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile, WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary,
-    WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
+    WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
+    WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::store::{
@@ -112,16 +113,18 @@ use crate::store::{
     builtin_transform_presets, compute_schema_drift, extract_secret_target_binding,
     format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
     is_allowed_credential_secret_purpose, is_allowed_credential_secret_purpose_for_target,
+    is_allowed_smtp_secret_purpose,
     is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
     is_server_generated_secret_purpose, policy_definition_references_change,
     reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_error_detail,
     sanitize_text_bounded_bytes, target_endpoint_changed, validate_api_token_request,
     validate_api_token_scopes, validate_connection_config, validate_custom_rule_pack,
-    validate_custom_transform_preset, validate_notification_channel_name,
-    validate_notification_environments, validate_notification_events,
-    validate_notification_pipeline_ids, validate_notification_webhook_url,
-    validate_object_store_url, validate_password_strength, validate_policy_definition,
-    validate_policy_definition_with_lookup, validate_role_slug, validate_username,
+    validate_custom_transform_preset, validate_email_address, validate_notification_channel_name,
+    validate_notification_email_recipients, validate_notification_environments,
+    validate_notification_events, validate_notification_pipeline_ids,
+    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
+    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
+    validate_smtp_host, validate_smtp_port, validate_smtp_username, validate_username,
 };
 
 struct CredentialSecretRefCheck<'a> {
@@ -327,7 +330,7 @@ fn validate_notification_secret_reference(
     };
     if channel_kind != NotificationChannelKind::GenericWebhook {
         return Err(ServerError::Validation(
-            "secret_id is only supported for `generic_webhook` notification channels; Slack incoming webhooks do not use HMAC signing"
+            "secret_id is only supported for `generic_webhook` notification channels; Slack and email channels do not use per-channel webhook signing secrets"
                 .to_owned(),
         ));
     }
@@ -356,6 +359,47 @@ fn validate_notification_secret_reference(
     if !is_allowed_webhook_secret_purpose(&stored.meta.purpose) {
         return Err(ServerError::Validation(
             "secret_id references a secret whose purpose is not permitted for webhook signing; use a `webhook_signing` secret"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_smtp_secret_reference(
+    guard: &StoreInner,
+    actor: &AuthUser,
+    next_secret_id: Option<Uuid>,
+    existing_secret_id: Option<Uuid>,
+    endpoint_changed: bool,
+) -> Result<()> {
+    let Some(secret_id) = next_secret_id else {
+        return Ok(());
+    };
+    let secret_changed = existing_secret_id != Some(secret_id);
+    if !actor.has_permission(Permission::KeysManage) {
+        if secret_changed {
+            return Err(ServerError::Forbidden(
+                "attaching or changing the workspace SMTP relay credential secret requires `keys:manage` permission"
+                    .to_owned(),
+            ));
+        }
+        if endpoint_changed {
+            return Err(ServerError::Forbidden(
+                "changing the SMTP relay host or port while a credential secret is bound requires `keys:manage` permission"
+                    .to_owned(),
+            ));
+        }
+    }
+    let stored = guard
+        .secrets
+        .get(&secret_id)
+        .ok_or_else(|| ServerError::NotFound {
+            resource: "secret",
+            id: secret_id.to_string(),
+        })?;
+    if !is_allowed_smtp_secret_purpose(&stored.meta.purpose) {
+        return Err(ServerError::Validation(
+            "secret_id references a secret whose purpose is not permitted for SMTP authentication; use an `smtp_credential` secret"
                 .to_owned(),
         ));
     }
@@ -465,6 +509,24 @@ fn compute_secrets_used_by(
         }
     }
 
+    if let Some(secret_id) = guard.smtp_settings.secret_id
+        && guard.smtp_settings.configured
+        && requested_ids.contains(&secret_id)
+    {
+        usage_by_secret
+            .entry(secret_id)
+            .or_default()
+            .push(SecretUsageRef {
+                resource_kind: "smtp_settings".to_owned(),
+                resource_id: Uuid::nil(),
+                resource_name: guard
+                    .smtp_settings
+                    .host
+                    .clone()
+                    .unwrap_or_else(|| "Workspace SMTP Relay".to_owned()),
+            });
+    }
+
     for entry in guard.probe_jobs.values() {
         if let Some(secret_id) = entry.target.secret_id
             && matches!(
@@ -564,6 +626,23 @@ fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsag
                     resource_kind: "notification_channel".to_owned(),
                     resource_id: ch.id,
                     resource_name: ch.name.clone(),
+                }),
+        )
+        .chain(
+            guard
+                .smtp_settings
+                .configured
+                .then_some(guard.smtp_settings.secret_id)
+                .flatten()
+                .filter(|&id| id == secret_id)
+                .map(|_| SecretUsageRef {
+                    resource_kind: "smtp_settings".to_owned(),
+                    resource_id: Uuid::nil(),
+                    resource_name: guard
+                        .smtp_settings
+                        .host
+                        .clone()
+                        .unwrap_or_else(|| "Workspace SMTP Relay".to_owned()),
                 }),
         )
         .chain(
@@ -1893,6 +1972,7 @@ struct StoreInner {
     lineage: BTreeMap<Uuid, BTreeMap<LineageEdgeKey, LineageEdge>>,
     compliance_reports: BTreeMap<Uuid, ComplianceReport>,
     notification_channels: BTreeMap<Uuid, NotificationChannel>,
+    smtp_settings: WorkspaceSmtpSettings,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -2138,6 +2218,7 @@ impl StoreInner {
             lineage: BTreeMap::new(),
             compliance_reports: BTreeMap::new(),
             notification_channels: BTreeMap::new(),
+            smtp_settings: WorkspaceSmtpSettings::default(),
         }
     }
 
@@ -4834,6 +4915,89 @@ impl InMemoryStore {
     pub fn with_allowed_backup_dir(mut self, dir: PathBuf) -> Self {
         self.allowed_backup_dir = Some(dir);
         self
+    }
+
+    /// Seed the workspace SMTP relay settings during server startup (from CLI flags).
+    ///
+    /// When `password` is supplied, it is immediately envelope-encrypted using the store's
+    /// [`KekProvider`] under the `smtp_credential` secret purpose so plaintext credentials are
+    /// never retained in memory or exposed via the API.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Validation`] if any SMTP setting fails validation, or
+    /// [`ServerError::Internal`] if KEK envelope encryption fails.
+    pub async fn configure_startup_smtp_relay(
+        &self,
+        host: &str,
+        port: u16,
+        tls_mode: crate::models::SmtpTlsMode,
+        from_address: &str,
+        username: Option<&str>,
+        password: Option<SecretBytes>,
+    ) -> Result<WorkspaceSmtpSettings> {
+        let host = validate_smtp_host(host)?;
+        let port = validate_smtp_port(port)?;
+        let from_address = validate_email_address(from_address, "SMTP sender address")?;
+        let username = validate_smtp_username(username)?;
+
+        let wrapped_secret = match password {
+            Some(secret_bytes) => {
+                let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+                let kek_id = self
+                    .kek_provider
+                    .active_kek_id()
+                    .await
+                    .map_err(map_key_error)?;
+                let wrapped = cipher
+                    .wrap_secret(&kek_id, "smtp_credential", secret_bytes.expose_secret())
+                    .await
+                    .map_err(map_key_error)?;
+                Some((kek_id, wrapped))
+            }
+            None => None,
+        };
+
+        let mut guard = self.write()?;
+        let now = Timestamp::now();
+        let secret_id = if let Some((kek_id, wrapped)) = wrapped_secret {
+            let id = Uuid::new_v4();
+            let meta = SecretRef {
+                id,
+                name: "startup-smtp-relay-credential".to_owned(),
+                purpose: "smtp_credential".to_owned(),
+                kek_id,
+                algorithm: "AES-256-GCM".to_owned(),
+                version: 1,
+                created_by: None,
+                created_at: now,
+                rotated_at: None,
+                used_by: Vec::new(),
+            };
+            guard.secrets.insert(
+                id,
+                StoredSecret {
+                    meta,
+                    material: StoredSecretMaterial::Envelope(Sensitive::new(wrapped)),
+                    bound_target: None,
+                },
+            );
+            Some(id)
+        } else {
+            None
+        };
+
+        let settings = WorkspaceSmtpSettings {
+            configured: true,
+            host: Some(host),
+            port: Some(port),
+            tls_mode: Some(tls_mode),
+            from_address: Some(from_address),
+            username,
+            secret_id,
+            updated_at: Some(now),
+        };
+        guard.smtp_settings = settings.clone();
+        Ok(settings)
     }
 
     /// Test helper: unwrap a stored ADR 0008 envelope secret using the store's [`KekProvider`].
@@ -14634,7 +14798,26 @@ impl MetadataStore for InMemoryStore {
         req: CreateNotificationChannelRequest,
     ) -> Result<NotificationChannel> {
         let name = validate_notification_channel_name(&req.name)?;
-        let url = validate_notification_webhook_url(&req.url)?;
+        let (url, recipients) = match req.kind {
+            NotificationChannelKind::Email => {
+                if !req.url.trim().is_empty() {
+                    return Err(ServerError::Validation(
+                        "email notification channels must not specify a webhook URL".to_owned(),
+                    ));
+                }
+                let validated_recipients = validate_notification_email_recipients(&req.recipients)?;
+                (String::new(), validated_recipients)
+            }
+            NotificationChannelKind::GenericWebhook | NotificationChannelKind::SlackWebhook => {
+                if !req.recipients.is_empty() {
+                    return Err(ServerError::Validation(
+                        "recipients are only supported for `email` notification channels"
+                            .to_owned(),
+                    ));
+                }
+                (validate_notification_webhook_url(&req.url)?, Vec::new())
+            }
+        };
         let events = validate_notification_events(&req.events)?;
         let pipeline_ids = validate_notification_pipeline_ids(&req.pipeline_ids)?;
         let environments = validate_notification_environments(&req.environments);
@@ -14676,6 +14859,7 @@ impl MetadataStore for InMemoryStore {
                 name,
                 kind: req.kind,
                 url,
+                recipients,
                 events,
                 pipeline_ids,
                 environments,
@@ -14698,6 +14882,7 @@ impl MetadataStore for InMemoryStore {
                     "kind": channel.kind,
                     "enabled": channel.enabled,
                     "events_count": channel.events.len(),
+                    "recipients_count": channel.recipients.len(),
                     "pipeline_ids_count": channel.pipeline_ids.len(),
                     "environments": channel.environments,
                     "signed": channel.secret_id.is_some(),
@@ -14718,10 +14903,6 @@ impl MetadataStore for InMemoryStore {
             Some(ref raw) => Some(validate_notification_channel_name(raw)?),
             None => None,
         };
-        let next_url = match req.url {
-            Some(ref raw) => Some(validate_notification_webhook_url(raw)?),
-            None => None,
-        };
         let next_events = match req.events {
             Some(ref evs) => Some(validate_notification_events(evs)?),
             None => None,
@@ -14736,20 +14917,54 @@ impl MetadataStore for InMemoryStore {
             .map(validate_notification_environments);
 
         self.audited_write(|guard| {
-            let (existing_kind, existing_url, existing_secret_id) = guard
+            let (existing_kind, existing_url, existing_recipients, existing_secret_id) = guard
                 .notification_channels
                 .get(&channel_id)
-                .map(|existing| (existing.kind, existing.url.clone(), existing.secret_id))
+                .map(|existing| {
+                    (
+                        existing.kind,
+                        existing.url.clone(),
+                        existing.recipients.clone(),
+                        existing.secret_id,
+                    )
+                })
                 .ok_or_else(|| ServerError::NotFound {
                     resource: "notification_channel",
                     id: channel_id.to_string(),
                 })?;
             let next_kind = req.kind.unwrap_or(existing_kind);
+            let (validated_url, validated_recipients) = match next_kind {
+                NotificationChannelKind::Email => {
+                    if let Some(ref raw_url) = req.url
+                        && !raw_url.trim().is_empty()
+                    {
+                        return Err(ServerError::Validation(
+                            "email notification channels must not specify a webhook URL".to_owned(),
+                        ));
+                    }
+                    let raw_recipients = req.recipients.as_deref().unwrap_or(&existing_recipients);
+                    let recipients = validate_notification_email_recipients(raw_recipients)?;
+                    (String::new(), recipients)
+                }
+                NotificationChannelKind::GenericWebhook | NotificationChannelKind::SlackWebhook => {
+                    if let Some(ref raw_recipients) = req.recipients
+                        && !raw_recipients.is_empty()
+                    {
+                        return Err(ServerError::Validation(
+                            "recipients are only supported for `email` notification channels"
+                                .to_owned(),
+                        ));
+                    }
+                    let raw_url = req.url.as_deref().unwrap_or(&existing_url);
+                    let url = validate_notification_webhook_url(raw_url)?;
+                    (url, Vec::new())
+                }
+            };
             let next_secret_id = match req.secret_id {
                 Some(opt) => opt,
                 None => existing_secret_id,
             };
-            let url_changed = next_url.as_ref().is_some_and(|u| u != &existing_url);
+            let url_changed = validated_url != existing_url;
             validate_notification_secret_reference(
                 guard,
                 actor,
@@ -14789,12 +15004,9 @@ impl MetadataStore for InMemoryStore {
                 if let Some(name) = next_name {
                     entry.name = name;
                 }
-                if let Some(kind) = req.kind {
-                    entry.kind = kind;
-                }
-                if let Some(url) = next_url {
-                    entry.url = url;
-                }
+                entry.kind = next_kind;
+                entry.url = validated_url;
+                entry.recipients = validated_recipients;
                 if let Some(events) = next_events {
                     entry.events = events;
                 }
@@ -14824,6 +15036,7 @@ impl MetadataStore for InMemoryStore {
                     "kind": updated.kind,
                     "enabled": updated.enabled,
                     "events_count": updated.events.len(),
+                    "recipients_count": updated.recipients.len(),
                     "pipeline_ids_count": updated.pipeline_ids.len(),
                     "environments": updated.environments,
                     "signed": updated.secret_id.is_some(),
@@ -14962,6 +15175,86 @@ impl MetadataStore for InMemoryStore {
         };
         let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
         cipher.unwrap_secret(&wrapped).await.map_err(map_key_error)
+    }
+
+    async fn get_smtp_settings(&self) -> Result<WorkspaceSmtpSettings> {
+        let guard = self.read()?;
+        Ok(guard.smtp_settings.clone())
+    }
+
+    async fn update_smtp_settings(
+        &self,
+        actor: &AuthUser,
+        req: UpdateWorkspaceSmtpSettingsRequest,
+    ) -> Result<WorkspaceSmtpSettings> {
+        let host = validate_smtp_host(&req.host)?;
+        let port = validate_smtp_port(req.port)?;
+        let from_address = validate_email_address(&req.from_address, "SMTP sender address")?;
+        let username = validate_smtp_username(req.username.as_deref())?;
+
+        self.audited_write(|guard| {
+            let existing_secret_id = if guard.smtp_settings.configured {
+                guard.smtp_settings.secret_id
+            } else {
+                None
+            };
+            let endpoint_changed = guard.smtp_settings.configured
+                && (guard.smtp_settings.host.as_deref() != Some(host.as_str())
+                    || guard.smtp_settings.port != Some(port));
+            validate_smtp_secret_reference(
+                guard,
+                actor,
+                req.secret_id,
+                existing_secret_id,
+                endpoint_changed,
+            )?;
+            let now = Timestamp::now();
+            let updated = WorkspaceSmtpSettings {
+                configured: true,
+                host: Some(host),
+                port: Some(port),
+                tls_mode: Some(req.tls_mode),
+                from_address: Some(from_address),
+                username,
+                secret_id: req.secret_id,
+                updated_at: Some(now),
+            };
+            guard.smtp_settings = updated.clone();
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "notification.smtp.update".to_owned(),
+                resource_kind: "smtp_settings".to_owned(),
+                resource_id: "workspace".to_owned(),
+                metadata: json!({
+                    "host": updated.host,
+                    "port": updated.port,
+                    "tls_mode": updated.tls_mode,
+                    "from_address": updated.from_address,
+                    "has_username": updated.username.is_some(),
+                    "has_secret": updated.secret_id.is_some(),
+                }),
+            };
+            Ok((updated, audit_event))
+        })
+        .await
+    }
+
+    async fn clear_smtp_settings(&self, actor: &AuthUser) -> Result<WorkspaceSmtpSettings> {
+        self.audited_write(|guard| {
+            let cleared = WorkspaceSmtpSettings::default();
+            guard.smtp_settings = cleared.clone();
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "notification.smtp.clear".to_owned(),
+                resource_kind: "smtp_settings".to_owned(),
+                resource_id: "workspace".to_owned(),
+                metadata: json!({ "configured": false }),
+            };
+            Ok((cleared, audit_event))
+        })
+        .await
     }
 }
 
@@ -26542,6 +26835,7 @@ mod tests {
                     name: "Signed Webhook".to_owned(),
                     kind: crate::models::NotificationChannelKind::GenericWebhook,
                     url: "https://hooks.example.com/signed".to_owned(),
+                    recipients: Vec::new(),
                     events: vec![crate::events::RealtimeEventKind::RunFailed],
                     pipeline_ids: Vec::new(),
                     environments: Vec::new(),
@@ -26940,6 +27234,7 @@ mod tests {
                     name: "ops-webhook".to_owned(),
                     kind: NotificationChannelKind::GenericWebhook,
                     url: "https://hooks.example.com/ops".to_owned(),
+                    recipients: Vec::new(),
                     events: vec![crate::events::RealtimeEventKind::RunFailed],
                     pipeline_ids: Vec::new(),
                     environments: Vec::new(),

@@ -38,6 +38,7 @@ import type {
   TransformParams,
   TransformPresetRecord,
   UserProfile,
+  WorkspaceSmtpSettings,
 } from '../api/types';
 import { PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM, sha256Hex } from '../lib/pqcCommon';
 import {
@@ -1108,6 +1109,7 @@ export interface MockState {
   lineage: LineageEdge[];
   notificationChannels: NotificationChannel[];
   notificationDeliveries: NotificationDelivery[];
+  smtpSettings: WorkspaceSmtpSettings;
   auditCount: number;
 }
 
@@ -2268,12 +2270,24 @@ export function createInitialMockState(): MockState {
   const seededSecrets = initialSecrets();
   const slackChannelId = mockId(ID.notificationChannel, 1);
   const webhookChannelId = mockId(ID.notificationChannel, 2);
+  const emailChannelId = mockId(ID.notificationChannel, 3);
+  const smtpSettings: WorkspaceSmtpSettings = {
+    configured: true,
+    host: 'smtp.corp.example.com',
+    port: 587,
+    tls_mode: 'starttls',
+    from_address: 'alerts@unbak.example.com',
+    username: 'alerts-relay',
+    secret_id: null,
+    updated_at: '2026-12-01T09:30:00Z',
+  };
   const notificationChannels: NotificationChannel[] = [
     {
       id: slackChannelId,
       name: 'Slack #data-platform-ops',
       kind: 'slack_webhook',
       url: 'https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXX',
+      recipients: [],
       events: ['run_failed', 'schema_drift_detected'],
       pipeline_ids: [],
       environments: [],
@@ -2287,6 +2301,7 @@ export function createInitialMockState(): MockState {
       name: 'PagerDuty Security Webhook',
       kind: 'generic_webhook',
       url: 'https://events.pagerduty.example.com/v2/enqueue',
+      recipients: [],
       events: ['run_failed', 'run_aborted', 'policy_version_submitted'],
       pipeline_ids: [],
       environments: ['prod-analytics'],
@@ -2295,8 +2310,49 @@ export function createInitialMockState(): MockState {
       created_at: '2026-12-02T11:30:00Z',
       updated_at: '2026-12-02T11:30:00Z',
     },
+    {
+      id: emailChannelId,
+      name: 'On-Call Data Ops Email',
+      kind: 'email',
+      url: '',
+      recipients: ['data-oncall@example.com', 'sre-alerts@example.com'],
+      events: ['run_failed', 'pipeline_auto_disabled'],
+      pipeline_ids: [PIPELINE_CLINICAL],
+      environments: [],
+      enabled: true,
+      secret_id: null,
+      created_at: '2026-12-03T08:15:00Z',
+      updated_at: '2026-12-03T08:15:00Z',
+    },
   ];
   const notificationDeliveries: NotificationDelivery[] = [
+    {
+      id: mockId(ID.notificationDelivery, 4),
+      channel_id: emailChannelId,
+      channel_name: 'On-Call Data Ops Email',
+      channel_kind: 'email',
+      event_id: '00000000-0000-4000-80ff-000000000004',
+      event_kind: 'pipeline_auto_disabled',
+      status: 'delivered',
+      http_status: 250,
+      attempts: 1,
+      error_detail: null,
+      request_payload_preview: JSON.stringify({
+        delivery_id: mockId(ID.notificationDelivery, 4),
+        event_id: '00000000-0000-4000-80ff-000000000004',
+        event_kind: 'pipeline_auto_disabled',
+        subject: '[unbak] [WARNING] pipeline_auto_disabled: Clinical De-ID pipeline paused',
+        severity: 'warning',
+        console_path: '/pipelines?runId=8f12ab01',
+        resource_kind: 'pipeline',
+        summary: 'Pipeline clinical-deid auto-disabled after consecutive run failures',
+        is_test: false,
+      }),
+      response_body_snippet: '250 2.0.0 OK queued',
+      replayed_from_delivery_id: null,
+      is_test: false,
+      attempted_at: '2026-12-08T14:22:09Z',
+    },
     {
       id: mockId(ID.notificationDelivery, 1),
       channel_id: slackChannelId,
@@ -2412,6 +2468,7 @@ export function createInitialMockState(): MockState {
     lineage: [],
     notificationChannels,
     notificationDeliveries,
+    smtpSettings,
     auditCount: 0,
   };
 }

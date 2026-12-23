@@ -161,6 +161,9 @@ export type RotateSecretRequest = Schemas['RotateSecretRequest'];
 
 export type AuditEntry = Schemas['AuditEntry'];
 
+export type SmtpTlsMode = Schemas['SmtpTlsMode'];
+export type WorkspaceSmtpSettings = Schemas['WorkspaceSmtpSettings'];
+export type UpdateWorkspaceSmtpSettingsRequest = Schemas['UpdateWorkspaceSmtpSettingsRequest'];
 export type NotificationChannelKind = Schemas['NotificationChannelKind'];
 export type NotificationChannel = Schemas['NotificationChannel'];
 export type CreateNotificationChannelRequest = Schemas['CreateNotificationChannelRequest'];

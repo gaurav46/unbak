@@ -15,8 +15,8 @@ use hyper_util::service::TowerToHyperService;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 use tracing_subscriber::EnvFilter;
-use unbak_core::Zeroizing;
-use unbak_server::models::{Role, SystemStatusResponse};
+use unbak_core::{SecretBytes, Zeroizing};
+use unbak_server::models::{Role, SmtpTlsMode, SystemStatusResponse};
 use unbak_server::notifications::{NotificationDispatcherConfig, spawn_notification_dispatcher};
 use unbak_server::{
     AppState, DEFAULT_SCHEDULER_TICK_INTERVAL, DEFAULT_WORKER_SWEEP_INTERVAL, EventHub,
@@ -26,6 +26,24 @@ use unbak_server::{
 
 /// Default timeout for reading HTTP/1 request headers before closing stalled connections.
 const DEFAULT_HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// CLI value enum for workspace SMTP relay transport encryption mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CliSmtpTlsMode {
+    /// Opportunistic/explicit upgrade via STARTTLS (typically port 587).
+    Starttls,
+    /// Implicit TLS from connection start (typically port 465).
+    Tls,
+}
+
+impl From<CliSmtpTlsMode> for SmtpTlsMode {
+    fn from(mode: CliSmtpTlsMode) -> Self {
+        match mode {
+            CliSmtpTlsMode::Starttls => Self::StartTls,
+            CliSmtpTlsMode::Tls => Self::Tls,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -91,6 +109,32 @@ struct ServerArgs {
     /// data-plane probes are governed independently by `unbak-worker --allow-loopback-probes`.
     #[arg(long, default_value_t = false)]
     probe_allow_loopback: bool,
+
+    /// Optional workspace SMTP relay hostname for outbound `email` notification channels.
+    /// Requires `--smtp-from`.
+    #[arg(long, requires = "smtp_from")]
+    smtp_host: Option<String>,
+
+    /// TCP port for the workspace SMTP relay (default: 587 for STARTTLS; use 465 for implicit TLS).
+    #[arg(long, default_value_t = 587)]
+    smtp_port: u16,
+
+    /// Transport encryption mode for the workspace SMTP relay (`starttls` or `tls`).
+    #[arg(long, value_enum, default_value_t = CliSmtpTlsMode::Starttls)]
+    smtp_tls_mode: CliSmtpTlsMode,
+
+    /// Verified sender (`From:`) email address for outbound alert emails. Requires `--smtp-host`.
+    #[arg(long, requires = "smtp_host")]
+    smtp_from: Option<String>,
+
+    /// Optional SMTP authentication username for the workspace SMTP relay. Requires `--smtp-host`.
+    #[arg(long, requires = "smtp_host")]
+    smtp_username: Option<String>,
+
+    /// Optional path to a file containing the SMTP relay password; encrypted at rest in
+    /// `unbak-keys` under purpose `smtp_credential`. Requires `--smtp-host`.
+    #[arg(long, requires = "smtp_host")]
+    smtp_password_file: Option<std::path::PathBuf>,
 }
 
 async fn bootstrap_account(
@@ -300,6 +344,54 @@ where
         tracing::warn!(
             "unbak-server started with zero users in InMemoryStore; pass --bootstrap-admin-user and --bootstrap-admin-password-file together to provision an initial login account"
         );
+    }
+
+    match (args.smtp_host.as_ref(), args.smtp_from.as_ref()) {
+        (Some(host), Some(from_address)) => {
+            let password = if let Some(pw_path) = args.smtp_password_file.as_ref() {
+                let raw_pw =
+                    Zeroizing::new(std::fs::read_to_string(pw_path).with_context(|| {
+                        format!("failed to read SMTP password file `{}`", pw_path.display())
+                    })?);
+                let trimmed_pw = raw_pw.trim_end_matches(&['\r', '\n'][..]);
+                if trimmed_pw.trim().is_empty() {
+                    anyhow::bail!(
+                        "SMTP password file `{}` must not be empty or whitespace-only",
+                        pw_path.display()
+                    );
+                }
+                Some(SecretBytes::new(trimmed_pw.as_bytes().to_vec()))
+            } else {
+                None
+            };
+            let settings = store
+                .configure_startup_smtp_relay(
+                    host,
+                    args.smtp_port,
+                    args.smtp_tls_mode.into(),
+                    from_address,
+                    args.smtp_username.as_deref(),
+                    password,
+                )
+                .await?;
+            tracing::info!(
+                host = settings.host.as_deref().unwrap_or(""),
+                port = settings.port.unwrap_or(0),
+                tls_mode = ?settings.tls_mode,
+                has_auth = settings.secret_id.is_some(),
+                "configured startup workspace SMTP relay"
+            );
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("--smtp-host and --smtp-from must be provided together");
+        }
+        (None, None) => {
+            if args.smtp_username.is_some() || args.smtp_password_file.is_some() {
+                anyhow::bail!(
+                    "--smtp-username and --smtp-password-file require --smtp-host and --smtp-from"
+                );
+            }
+        }
     }
 
     let events = EventHub::new().with_shutdown_token(shutdown);
@@ -642,7 +734,7 @@ mod tests {
 
     #[tokio::test]
     async fn build_app_rejects_programmatic_partial_bootstrap_args() {
-        let base = ServerArgs {
+        let make_base = || ServerArgs {
             bind: "127.0.0.1:0".parse().expect("addr"),
             cors_origins: Vec::new(),
             bootstrap_admin_user: None,
@@ -654,106 +746,40 @@ mod tests {
             allowed_backup_dir: None,
             probe_allow_private_networks: false,
             probe_allow_loopback: false,
+            smtp_host: None,
+            smtp_port: 587,
+            smtp_tls_mode: CliSmtpTlsMode::Starttls,
+            smtp_from: None,
+            smtp_username: None,
+            smtp_password_file: None,
         };
 
         let cases = [
             ServerArgs {
                 bootstrap_admin_user: Some("bootadmin".to_owned()),
-                ..ServerArgs {
-                    bind: base.bind,
-                    cors_origins: Vec::new(),
-                    bootstrap_admin_user: None,
-                    bootstrap_admin_password_file: None,
-                    bootstrap_approver_user: None,
-                    bootstrap_approver_password_file: None,
-                    bootstrap_worker_user: None,
-                    bootstrap_worker_password_file: None,
-                    allowed_backup_dir: None,
-                    probe_allow_private_networks: false,
-                    probe_allow_loopback: false,
-                }
+                ..make_base()
             },
             ServerArgs {
                 bootstrap_admin_password_file: Some(std::path::PathBuf::from("/tmp/admin.pw")),
-                ..ServerArgs {
-                    bind: base.bind,
-                    cors_origins: Vec::new(),
-                    bootstrap_admin_user: None,
-                    bootstrap_admin_password_file: None,
-                    bootstrap_approver_user: None,
-                    bootstrap_approver_password_file: None,
-                    bootstrap_worker_user: None,
-                    bootstrap_worker_password_file: None,
-                    allowed_backup_dir: None,
-                    probe_allow_private_networks: false,
-                    probe_allow_loopback: false,
-                }
+                ..make_base()
             },
             ServerArgs {
                 bootstrap_approver_user: Some("bootapprover".to_owned()),
-                ..ServerArgs {
-                    bind: base.bind,
-                    cors_origins: Vec::new(),
-                    bootstrap_admin_user: None,
-                    bootstrap_admin_password_file: None,
-                    bootstrap_approver_user: None,
-                    bootstrap_approver_password_file: None,
-                    bootstrap_worker_user: None,
-                    bootstrap_worker_password_file: None,
-                    allowed_backup_dir: None,
-                    probe_allow_private_networks: false,
-                    probe_allow_loopback: false,
-                }
+                ..make_base()
             },
             ServerArgs {
                 bootstrap_approver_password_file: Some(std::path::PathBuf::from(
                     "/tmp/approver.pw",
                 )),
-                ..ServerArgs {
-                    bind: base.bind,
-                    cors_origins: Vec::new(),
-                    bootstrap_admin_user: None,
-                    bootstrap_admin_password_file: None,
-                    bootstrap_approver_user: None,
-                    bootstrap_approver_password_file: None,
-                    bootstrap_worker_user: None,
-                    bootstrap_worker_password_file: None,
-                    allowed_backup_dir: None,
-                    probe_allow_private_networks: false,
-                    probe_allow_loopback: false,
-                }
+                ..make_base()
             },
             ServerArgs {
                 bootstrap_worker_user: Some("bootworker".to_owned()),
-                ..ServerArgs {
-                    bind: base.bind,
-                    cors_origins: Vec::new(),
-                    bootstrap_admin_user: None,
-                    bootstrap_admin_password_file: None,
-                    bootstrap_approver_user: None,
-                    bootstrap_approver_password_file: None,
-                    bootstrap_worker_user: None,
-                    bootstrap_worker_password_file: None,
-                    allowed_backup_dir: None,
-                    probe_allow_private_networks: false,
-                    probe_allow_loopback: false,
-                }
+                ..make_base()
             },
             ServerArgs {
                 bootstrap_worker_password_file: Some(std::path::PathBuf::from("/tmp/worker.pw")),
-                ..ServerArgs {
-                    bind: base.bind,
-                    cors_origins: Vec::new(),
-                    bootstrap_admin_user: None,
-                    bootstrap_admin_password_file: None,
-                    bootstrap_approver_user: None,
-                    bootstrap_approver_password_file: None,
-                    bootstrap_worker_user: None,
-                    bootstrap_worker_password_file: None,
-                    allowed_backup_dir: None,
-                    probe_allow_private_networks: false,
-                    probe_allow_loopback: false,
-                }
+                ..make_base()
             },
         ];
 
@@ -1523,6 +1549,63 @@ mod tests {
         assert_eq!(status_json["storage_mode"], "in_memory");
         assert_eq!(status_json["ephemeral"], true);
         assert_eq!(status_json["ignored_database_url"], true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn startup_smtp_flags_configure_workspace_relay_and_wrap_password() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbak-server-smtp-startup-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create tmp dir");
+        let pw_path = tmp.join("smtp.pw");
+        std::fs::write(&pw_path, "startup-relay-secret\n").expect("write smtp pw");
+
+        let args = ServerArgs::try_parse_from([
+            "unbak-server",
+            "--bind",
+            "127.0.0.1:0",
+            "--smtp-host",
+            "smtp.example.org",
+            "--smtp-port",
+            "465",
+            "--smtp-tls-mode",
+            "tls",
+            "--smtp-from",
+            "alerts@example.org",
+            "--smtp-username",
+            "relay-bot",
+            "--smtp-password-file",
+            pw_path.to_str().expect("utf8 path"),
+        ])
+        .expect("parse smtp args");
+
+        let built = build_app_components_with_store_init(&args, CancellationToken::new(), || {
+            Ok(InMemoryStore::new())
+        })
+        .await
+        .expect("build app with startup smtp");
+
+        let settings = built
+            .store
+            .get_smtp_settings()
+            .await
+            .expect("get smtp settings");
+        assert!(settings.configured);
+        assert_eq!(settings.host.as_deref(), Some("smtp.example.org"));
+        assert_eq!(settings.port, Some(465));
+        assert_eq!(settings.tls_mode, Some(SmtpTlsMode::Tls));
+        assert_eq!(settings.from_address.as_deref(), Some("alerts@example.org"));
+        assert_eq!(settings.username.as_deref(), Some("relay-bot"));
+        let secret_id = settings.secret_id.expect("wrapped smtp secret_id");
+        let unwrapped = built
+            .store
+            .unwrap_smtp_credential_secret(secret_id)
+            .await
+            .expect("unwrap startup smtp credential");
+        assert_eq!(unwrapped.expose_secret(), b"startup-relay-secret");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1627,12 +1627,47 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/notifications/smtp",
+        json!({
+            "get": op(
+                "getWorkspaceSmtpSettings",
+                "notifications",
+                "Get the workspace-level SMTP relay configuration for outbound email alert channels (notifications:manage)",
+                true,
+                json!([]),
+                None,
+                "200",
+                ref_schema("WorkspaceSmtpSettings")
+            ),
+            "put": op(
+                "updateWorkspaceSmtpSettings",
+                "notifications",
+                "Configure or update the workspace-level SMTP relay for outbound email alert channels (notifications:manage; keys:manage to attach or change an smtp_credential secret)",
+                true,
+                json!([]),
+                Some(json_content(ref_schema("UpdateWorkspaceSmtpSettingsRequest"))),
+                "200",
+                ref_schema("WorkspaceSmtpSettings")
+            ),
+            "delete": op(
+                "clearWorkspaceSmtpSettings",
+                "notifications",
+                "Clear the workspace-level SMTP relay configuration (notifications:manage)",
+                true,
+                json!([]),
+                None,
+                "200",
+                ref_schema("WorkspaceSmtpSettings")
+            )
+        }),
+    );
+    add(
         "/api/notifications/channels",
         json!({
             "get": op(
                 "listNotificationChannels",
                 "notifications",
-                "List configured outbound Slack and HTTPS webhook alert channels (notifications:manage)",
+                "List configured outbound Slack, HTTPS webhook, and email alert channels (notifications:manage)",
                 true,
                 json!([]),
                 None,
@@ -1642,7 +1677,7 @@ fn build_paths() -> Value {
             "post": op(
                 "createNotificationChannel",
                 "notifications",
-                "Create an outbound Slack or signed HTTPS webhook alert channel (notifications:manage)",
+                "Create an outbound Slack, signed HTTPS webhook, or email alert channel (notifications:manage)",
                 true,
                 json!([]),
                 Some(json_content(ref_schema("CreateNotificationChannelRequest"))),
@@ -4723,22 +4758,62 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "SmtpTlsMode",
+        json!({
+            "type": "string",
+            "enum": ["starttls", "tls"]
+        }),
+    );
+    add(
+        "WorkspaceSmtpSettings",
+        json!({
+            "type": "object",
+            "required": ["configured"],
+            "properties": {
+                "configured": { "type": "boolean" },
+                "host": { "type": ["string", "null"] },
+                "port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
+                "tls_mode": { "oneOf": [ref_schema("SmtpTlsMode"), { "type": "null" }] },
+                "from_address": { "type": ["string", "null"], "format": "email" },
+                "username": { "type": ["string", "null"] },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "updated_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "UpdateWorkspaceSmtpSettingsRequest",
+        json!({
+            "type": "object",
+            "required": ["host", "port", "tls_mode", "from_address"],
+            "properties": {
+                "host": { "type": "string" },
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                "tls_mode": ref_schema("SmtpTlsMode"),
+                "from_address": { "type": "string", "format": "email" },
+                "username": { "type": ["string", "null"] },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
         "NotificationChannelKind",
         json!({
             "type": "string",
-            "enum": ["generic_webhook", "slack_webhook"]
+            "enum": ["generic_webhook", "slack_webhook", "email"]
         }),
     );
     add(
         "NotificationChannel",
         json!({
             "type": "object",
-            "required": ["id", "name", "kind", "url", "events", "pipeline_ids", "environments", "enabled", "created_at", "updated_at"],
+            "required": ["id", "name", "kind", "url", "recipients", "events", "pipeline_ids", "environments", "enabled", "created_at", "updated_at"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "name": { "type": "string" },
                 "kind": ref_schema("NotificationChannelKind"),
                 "url": { "type": "string", "format": "uri" },
+                "recipients": { "type": "array", "items": { "type": "string", "format": "email" }, "maxItems": 20 },
                 "events": { "type": "array", "items": ref_schema("RealtimeEventKind") },
                 "pipeline_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } },
                 "environments": { "type": "array", "items": ref_schema("PolicyEnvironment") },
@@ -4753,11 +4828,12 @@ fn build_schemas() -> Value {
         "CreateNotificationChannelRequest",
         json!({
             "type": "object",
-            "required": ["name", "kind", "url", "events"],
+            "required": ["name", "kind", "events"],
             "properties": {
                 "name": { "type": "string" },
                 "kind": ref_schema("NotificationChannelKind"),
-                "url": { "type": "string", "format": "uri" },
+                "url": { "type": "string", "format": "uri", "default": "" },
+                "recipients": { "type": "array", "items": { "type": "string", "format": "email" }, "maxItems": 20, "default": [] },
                 "events": { "type": "array", "items": ref_schema("RealtimeEventKind"), "minItems": 1 },
                 "pipeline_ids": { "type": "array", "items": { "type": "string", "format": "uuid" }, "default": [] },
                 "environments": { "type": "array", "items": ref_schema("PolicyEnvironment"), "default": [] },
@@ -4774,6 +4850,7 @@ fn build_schemas() -> Value {
                 "name": { "type": ["string", "null"] },
                 "kind": { "oneOf": [ref_schema("NotificationChannelKind"), { "type": "null" }] },
                 "url": { "type": ["string", "null"], "format": "uri" },
+                "recipients": { "type": ["array", "null"], "items": { "type": "string", "format": "email" }, "maxItems": 20 },
                 "events": { "type": ["array", "null"], "items": ref_schema("RealtimeEventKind") },
                 "pipeline_ids": { "type": ["array", "null"], "items": { "type": "string", "format": "uuid" } },
                 "environments": { "type": ["array", "null"], "items": ref_schema("PolicyEnvironment") },

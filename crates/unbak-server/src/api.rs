@@ -65,8 +65,8 @@ use crate::models::{
     UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
     UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
     UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
-    WorkerActivityKind, WorkerStatus,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest, UserProfile, WorkerActivityKind, WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, publish_delivery_recorded_event, replay_notification_delivery,
@@ -687,6 +687,12 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/audit", get(list_audit))
         .route("/api/audit/export", get(export_audit))
         .route("/api/audit/verify", get(verify_audit))
+        .route(
+            "/api/notifications/smtp",
+            get(get_workspace_smtp_settings)
+                .put(update_workspace_smtp_settings)
+                .delete(clear_workspace_smtp_settings),
+        )
         .route(
             "/api/notifications/channels",
             get(list_notification_channels).post(create_notification_channel),
@@ -4459,6 +4465,33 @@ async fn verify_audit(
 struct NotificationDeliveriesQuery {
     channel_id: Option<Uuid>,
     limit: Option<usize>,
+}
+
+async fn get_workspace_smtp_settings(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<WorkspaceSmtpSettings>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    Ok(Json(state.store.get_smtp_settings().await?))
+}
+
+async fn update_workspace_smtp_settings(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<UpdateWorkspaceSmtpSettingsRequest>,
+) -> Result<Json<WorkspaceSmtpSettings>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let updated = state.store.update_smtp_settings(&user, req).await?;
+    Ok(Json(updated))
+}
+
+async fn clear_workspace_smtp_settings(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<WorkspaceSmtpSettings>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let cleared = state.store.clear_smtp_settings(&user).await?;
+    Ok(Json(cleared))
 }
 
 async fn list_notification_channels(
