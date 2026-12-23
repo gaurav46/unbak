@@ -240,6 +240,78 @@ fn record_secret_target_binding(
     }
 }
 
+struct CredentialSecretTarget<'a> {
+    target_kind: ProbeJobTargetKind,
+    connector_kind: &'a str,
+    object_store_url: Option<&'a str>,
+    config: &'a serde_json::Value,
+}
+
+enum ExistingCredentialTarget<'a> {
+    Connection(&'a Connection),
+    Sink(&'a SinkRecord),
+}
+
+fn validate_and_record_credential_secret_binding(
+    guard: &mut StoreInner,
+    actor: &AuthUser,
+    next_secret_id: Option<Uuid>,
+    target: CredentialSecretTarget<'_>,
+    existing: Option<ExistingCredentialTarget<'_>>,
+) -> Result<()> {
+    let Some(secret_id) = next_secret_id else {
+        return Ok(());
+    };
+    let (existing_resource, existing_secret_id, target_changed) = match existing {
+        Some(prev) => {
+            let (id, kind, url, cfg, secret_id) = match prev {
+                ExistingCredentialTarget::Connection(c) => {
+                    (c.id, c.kind.as_str(), None, &c.config, c.secret_id)
+                }
+                ExistingCredentialTarget::Sink(s) => (
+                    s.id,
+                    s.kind.as_str(),
+                    s.object_store_url.as_deref(),
+                    &s.config,
+                    s.secret_id,
+                ),
+            };
+            let changed = target_endpoint_changed(
+                target.target_kind,
+                kind,
+                url,
+                cfg,
+                target.connector_kind,
+                target.object_store_url,
+                target.config,
+            );
+            (Some((target.target_kind, id)), secret_id, changed)
+        }
+        None => (None, None, false),
+    };
+    let target_binding = extract_secret_target_binding(
+        target.target_kind,
+        target.connector_kind,
+        target.object_store_url,
+        target.config,
+    );
+    validate_credential_secret_reference(
+        guard,
+        actor,
+        secret_id,
+        CredentialSecretRefCheck {
+            target_kind: target.target_kind,
+            connector_kind: target.connector_kind,
+            target_binding: target_binding.as_ref(),
+            existing_resource,
+            existing_secret_id,
+            target_changed,
+        },
+    )?;
+    record_secret_target_binding(guard, secret_id, target_binding);
+    Ok(())
+}
+
 fn validate_notification_secret_reference(
     guard: &StoreInner,
     actor: &AuthUser,
@@ -5744,28 +5816,18 @@ impl MetadataStore for InMemoryStore {
                     req.name
                 )));
             }
-            if let Some(secret_id) = req.secret_id {
-                let target_binding = extract_secret_target_binding(
-                    ProbeJobTargetKind::Connection,
-                    &req.kind,
-                    None,
-                    &req.config,
-                );
-                validate_credential_secret_reference(
-                    guard,
-                    actor,
-                    secret_id,
-                    CredentialSecretRefCheck {
-                        target_kind: ProbeJobTargetKind::Connection,
-                        connector_kind: &req.kind,
-                        target_binding: target_binding.as_ref(),
-                        existing_resource: None,
-                        existing_secret_id: None,
-                        target_changed: false,
-                    },
-                )?;
-                record_secret_target_binding(guard, secret_id, target_binding);
-            }
+            validate_and_record_credential_secret_binding(
+                guard,
+                actor,
+                req.secret_id,
+                CredentialSecretTarget {
+                    target_kind: ProbeJobTargetKind::Connection,
+                    connector_kind: &req.kind,
+                    object_store_url: None,
+                    config: &req.config,
+                },
+                None,
+            )?;
             let conn = Connection {
                 id: Uuid::new_v4(),
                 name: req.name,
@@ -5853,37 +5915,18 @@ impl MetadataStore for InMemoryStore {
                     "connection `{next_name}` already exists"
                 )));
             }
-            if let Some(secret_id) = next_secret_id {
-                let target_changed = target_endpoint_changed(
-                    ProbeJobTargetKind::Connection,
-                    &existing.kind,
-                    None,
-                    &existing.config,
-                    &next_kind,
-                    None,
-                    &next_config,
-                );
-                let target_binding = extract_secret_target_binding(
-                    ProbeJobTargetKind::Connection,
-                    &next_kind,
-                    None,
-                    &next_config,
-                );
-                validate_credential_secret_reference(
-                    guard,
-                    actor,
-                    secret_id,
-                    CredentialSecretRefCheck {
-                        target_kind: ProbeJobTargetKind::Connection,
-                        connector_kind: &next_kind,
-                        target_binding: target_binding.as_ref(),
-                        existing_resource: Some((ProbeJobTargetKind::Connection, connection_id)),
-                        existing_secret_id: existing.secret_id,
-                        target_changed,
-                    },
-                )?;
-                record_secret_target_binding(guard, secret_id, target_binding);
-            }
+            validate_and_record_credential_secret_binding(
+                guard,
+                actor,
+                next_secret_id,
+                CredentialSecretTarget {
+                    target_kind: ProbeJobTargetKind::Connection,
+                    connector_kind: &next_kind,
+                    object_store_url: None,
+                    config: &next_config,
+                },
+                Some(ExistingCredentialTarget::Connection(&existing)),
+            )?;
             let updated = Connection {
                 id: existing.id,
                 name: next_name,
@@ -6043,28 +6086,18 @@ impl MetadataStore for InMemoryStore {
                     req.name
                 )));
             }
-            if let Some(secret_id) = req.secret_id {
-                let target_binding = extract_secret_target_binding(
-                    ProbeJobTargetKind::Sink,
-                    &req.kind,
-                    req.object_store_url.as_deref(),
-                    &req.config,
-                );
-                validate_credential_secret_reference(
-                    guard,
-                    actor,
-                    secret_id,
-                    CredentialSecretRefCheck {
-                        target_kind: ProbeJobTargetKind::Sink,
-                        connector_kind: &req.kind,
-                        target_binding: target_binding.as_ref(),
-                        existing_resource: None,
-                        existing_secret_id: None,
-                        target_changed: false,
-                    },
-                )?;
-                record_secret_target_binding(guard, secret_id, target_binding);
-            }
+            validate_and_record_credential_secret_binding(
+                guard,
+                actor,
+                req.secret_id,
+                CredentialSecretTarget {
+                    target_kind: ProbeJobTargetKind::Sink,
+                    connector_kind: &req.kind,
+                    object_store_url: req.object_store_url.as_deref(),
+                    config: &req.config,
+                },
+                None,
+            )?;
             let sink = SinkRecord {
                 id: Uuid::new_v4(),
                 name: req.name,
@@ -6155,37 +6188,18 @@ impl MetadataStore for InMemoryStore {
                     "sink `{next_name}` already exists"
                 )));
             }
-            if let Some(secret_id) = next_secret_id {
-                let target_changed = target_endpoint_changed(
-                    ProbeJobTargetKind::Sink,
-                    &existing.kind,
-                    existing.object_store_url.as_deref(),
-                    &existing.config,
-                    &next_kind,
-                    next_object_store_url.as_deref(),
-                    &next_config,
-                );
-                let target_binding = extract_secret_target_binding(
-                    ProbeJobTargetKind::Sink,
-                    &next_kind,
-                    next_object_store_url.as_deref(),
-                    &next_config,
-                );
-                validate_credential_secret_reference(
-                    guard,
-                    actor,
-                    secret_id,
-                    CredentialSecretRefCheck {
-                        target_kind: ProbeJobTargetKind::Sink,
-                        connector_kind: &next_kind,
-                        target_binding: target_binding.as_ref(),
-                        existing_resource: Some((ProbeJobTargetKind::Sink, sink_id)),
-                        existing_secret_id: existing.secret_id,
-                        target_changed,
-                    },
-                )?;
-                record_secret_target_binding(guard, secret_id, target_binding);
-            }
+            validate_and_record_credential_secret_binding(
+                guard,
+                actor,
+                next_secret_id,
+                CredentialSecretTarget {
+                    target_kind: ProbeJobTargetKind::Sink,
+                    connector_kind: &next_kind,
+                    object_store_url: next_object_store_url.as_deref(),
+                    config: &next_config,
+                },
+                Some(ExistingCredentialTarget::Sink(&existing)),
+            )?;
             let updated = SinkRecord {
                 id: existing.id,
                 name: next_name,
