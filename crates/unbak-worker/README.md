@@ -104,7 +104,8 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   sinks: `SshTunnelCredentials` wraps zeroizing PEM private-key, passphrase, and password buffers
   unwrapped strictly inside `unbak-worker` from `ssh_tunnel_credential` secrets; `SshTunnelSession`
   enforces strict constant-time SHA-256 bastion host-key verification (no TOFU and no implicit
-  `~/.ssh/known_hosts` trust) and opens `direct-tcpip` channels; and `SshLoopbackForwarder` exposes
+  `~/.ssh/known_hosts` trust) and opens `direct-tcpip` channels with inactivity and keepalive
+  timeouts; and `SshLoopbackForwarder` exposes
   an ephemeral `127.0.0.1:0` loopback listener backed by SSH `direct-tcpip` channels (for HTTP(S)
   clients such as ClickHouse probes and `ClickHouseSink`) with automatic teardown on drop or
   [`tokio_util::sync::CancellationToken`] cancellation.

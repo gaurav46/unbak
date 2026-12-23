@@ -75,8 +75,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     (`tokio::sync::broadcast`) filters all 55 event kinds per subscriber's effective permissions
     (including `discovery_job_updated`, `probe_job_updated`, `schema_drift_detected`,
     `policy_updated`, `policy_archived`, `policy_restored`, `pipeline_updated`,
-    `pipeline_deleted`, `classification_rule_pack_{created,updated,deleted}`, and
-    `worker_fleet_updated`, carrying typed
+    `pipeline_deleted`, `classification_rule_pack_{created,updated,deleted}`,
+    `notification_channel_{created,updated,deleted}`, `notification_delivery_recorded` gated on
+    `notifications:manage`, and `worker_fleet_updated` broadcast to all authenticated users, carrying typed
     `route_context` deep-link metadata and routing `key_created` / `key_updated` / `key_deleted` /
     `key_rotated` to `"keys"` and `pqc_keys_rotated` to `"security"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
     initial auth and in-band `Auth` rotations, and re-validates steady-state sessions in O(1) via
@@ -366,6 +367,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `cancelled`, and returns HTTP `409 Conflict` only for `leased` discovery jobs. `Connection`
     responses hydrate `Connection.latest_snapshot_id` with the most recently discovered snapshot ID
     for the connection (when present) to support one-hop snapshot selection.
+  - **Sample dataset onboarding (`POST /api/onboarding/sample-dataset`, `DELETE /api/onboarding/sample-dataset`):**
+    requires `connections:manage` and idempotently seeds or removes the built-in synthetic
+    healthcare sample dataset (source connection, target sink, discovered snapshot, 4 catalog
+    tables, and 5 masked classification suggestions; also seedable at startup via
+    `--seed-sample-dataset`), emitting connection, sink, and snapshot realtime events.
   - `POST /api/connections/test`, `POST /api/connections/{id}/test`, `POST /api/sinks/test`, and
     `POST /api/sinks/{id}/test` (`connections:manage`) run control-plane-only pre-flight validation
     (`preflight_connection_probe_for_user` and `preflight_sink_probe_for_user`: configuration
@@ -415,14 +421,18 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
       targeting a ClusterIP Service / VPC address in Helm.
     - `AlwaysBlocked`: explains that probing link-local, cloud metadata, and reserved addresses is
       unconditionally blocked by control-plane security policy.
-- **Outbound notification channels, workspace SMTP settings & delivery retry (`notifications:manage`):**
-  - `GET` / `PUT` / `DELETE /api/notifications/smtp` manage workspace SMTP relay settings
-    (`WorkspaceSmtpSettings`) for outbound `NotificationChannelKind::Email` (`email`) alert
-    channels, alongside `generic_webhook` and `slack_webhook` channels.
+- **Outbound notification channels, SMTP relay & delivery retry (`notifications:manage`):**
+  - `GET` / `PUT` / `DELETE /api/notifications/smtp` (`notifications:manage`) inspect, configure,
+    and clear workspace SMTP relay settings (`WorkspaceSmtpSettings`), storing SMTP passwords
+    envelope-encrypted at rest under purpose `smtp_credential`, for outbound
+    `NotificationChannelKind::Email` (`email`) alert channels alongside `generic_webhook` and
+    `slack_webhook` channels.
   - `GET` / `POST /api/notifications/channels`, `PATCH` / `DELETE /api/notifications/channels/{id}`,
     `POST /api/notifications/channels/{id}/test`, `GET /api/notifications/deliveries`, and
-    `POST /api/notifications/deliveries/{id}/retry` manage scoped webhook and Email alert channels,
-    test delivery, inspect delivery history, and replay failed deliveries.
+    `POST /api/notifications/deliveries/{id}/retry` manage scoped alert channels across
+    `NotificationChannelKind` (`generic_webhook`, `slack_webhook`, and `email` for metadata-only
+    email alerts delivered via the workspace SMTP relay), test delivery, inspect delivery history,
+    and replay failed deliveries.
   - Outbound test and retry requests (`POST /api/notifications/channels/{id}/test` and
     `POST /api/notifications/deliveries/{id}/retry`) are bounded by `probe_semaphore` (returning
     HTTP `429 Too Many Requests` when saturated), SSRF-checked against `ProbePolicy`, and recorded
@@ -432,11 +442,10 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `ALLOWED_WEBHOOK_SECRET_PURPOSES` (`webhook_signing`). Attaching or changing a signing secret,
     or changing the destination URL of a signed notification channel, additionally requires
     `keys:manage` (returning HTTP `403 Forbidden` otherwise).
-- **Health, runtime system status & startup storage warnings:**
+- **Health, runtime system status, worker fleet tracking & startup storage warnings:**
   - `GET /healthz` is unauthenticated and returns `HealthResponse` (`{ status, version, storage_mode }`, with `storage_mode: "in_memory"`), intentionally omitting environment configuration flags.
   - `GET /api/system/status` requires `AuthUser` (returning HTTP `401 Unauthorized` when unauthenticated and allowing any authenticated role, including `viewer`) and returns `SystemStatusResponse` (`{ storage_mode, ephemeral, ignored_database_url, active_workers_count, stale_workers_count, fleet_status, last_worker_seen_at }`).
-  - `GET /api/system/workers` requires `AuthUser` (returning HTTP `401 Unauthorized` when unauthenticated and allowing any authenticated role) and returns `Vec<WorkerStatus>` listing passively tracked `unbak-worker` instances and their health/activity state.
-  - `POST` and `DELETE /api/onboarding/sample-dataset` (`connections:manage`) seed or delete the built-in synthetic healthcare sample dataset (source connection, target sink, discovered snapshot, 4 catalog tables, and 5 masked classification suggestions) and broadcast the corresponding connection, sink, and snapshot realtime events.
+  - `GET /api/system/workers` requires `AuthUser` (returning HTTP `401 Unauthorized` when unauthenticated and allowing any authenticated role, including `viewer`) and returns `Vec<WorkerStatus>` listing passively tracked `unbak-worker` instances with health status, activity, uptime, and last-seen timestamps.
   - `GET /api/governance/readiness` (`catalog:read`) returns lightweight O(1) `GovernanceReadiness` flags (`{ has_connections, has_snapshots, has_approver }`, where `has_approver` is `true` when at least one active user holds `policies:approve`) for the governance workflow bar without loading full connection or snapshot lists.
   - On startup, `log_in_memory_storage_warnings` (`crates/unbak-server/src/main.rs`) emits a `WARN` log noting that `unbak-server` runs with ephemeral `InMemoryStore` (state resets on restart) and emits a second `WARN` log listing `ignored_env_vars` whenever `DATABASE_URL` or `UNBAK_DB_MAX_CONNECTIONS` is set to a non-empty value.
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
