@@ -1,14 +1,5 @@
 import { useId, useState, type RefObject } from 'react';
-import {
-  AlertTriangle,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Loader2,
-  Minus,
-  X,
-  XCircle,
-} from 'lucide-react';
+import { ChevronDown, ChevronRight, Loader2, X } from 'lucide-react';
 import type {
   Connection,
   ConnectionTestResponse,
@@ -19,6 +10,7 @@ import type {
 } from '../api/types';
 import { useProbeJob } from '../api/hooks';
 import { FieldError, FormField, OutlinedButton, Select, TextArea, TextInput } from './FormControls';
+import { StepStatusIndicator } from './StepStatusIndicator';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 const SOURCE_KINDS = [
@@ -1267,27 +1259,7 @@ export function TestResultBox({
             className="flex items-start justify-between gap-3 text-xs"
           >
             <div className="flex items-start gap-2.5 min-w-0">
-              {step.status === 'pass' && (
-                <Check className="h-4 w-4 shrink-0 text-emerald-700 mt-0.5" aria-hidden="true" />
-              )}
-              {step.status === 'warning' && (
-                <AlertTriangle
-                  className="h-4 w-4 shrink-0 text-amber-600 mt-0.5"
-                  aria-hidden="true"
-                />
-              )}
-              {step.status === 'fatal' && (
-                <XCircle className="h-4 w-4 shrink-0 text-rose-600 mt-0.5" aria-hidden="true" />
-              )}
-              {step.status === 'running' && (
-                <Loader2
-                  className="h-4 w-4 shrink-0 animate-spin text-indigo-600 mt-0.5"
-                  aria-hidden="true"
-                />
-              )}
-              {step.status === 'skipped' && (
-                <Minus className="h-4 w-4 shrink-0 text-slate-400 mt-0.5" aria-hidden="true" />
-              )}
+              <StepStatusIndicator status={step.status} visualClassName="mt-0.5" suffix=" " />
               <div className="min-w-0">
                 <div
                   className={

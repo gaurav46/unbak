@@ -5,6 +5,7 @@ import {
   type GovernanceStageId,
 } from '../lib/governanceStages';
 import { ScrollableRegion } from './ScrollableRegion';
+import { StepStatusIndicator } from './StepStatusIndicator';
 
 interface StageHandoffAction {
   label: string;
@@ -80,6 +81,12 @@ export function StageHandoffBar({
                       />
                     )}
                     {stage.label}
+                    <StepStatusIndicator
+                      status={stageStatus}
+                      label={stageStatus}
+                      prefix=", "
+                      showVisual={false}
+                    />
                   </span>
                 ) : onSelectStage ? (
                   <button
@@ -102,6 +109,12 @@ export function StageHandoffBar({
                       </span>
                     )}
                     <span>{stage.label}</span>
+                    <StepStatusIndicator
+                      status={stageStatus}
+                      label={stageStatus}
+                      prefix=", "
+                      showVisual={false}
+                    />
                   </button>
                 ) : (
                   <span
@@ -122,6 +135,12 @@ export function StageHandoffBar({
                       </span>
                     )}
                     <span>{stage.label}</span>
+                    <StepStatusIndicator
+                      status={stageStatus}
+                      label={stageStatus}
+                      prefix=", "
+                      showVisual={false}
+                    />
                   </span>
                 )}
               </li>

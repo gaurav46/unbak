@@ -1026,6 +1026,19 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(within(onboarding).getByText('3. Discover snapshots')).toBeInTheDocument();
     expect(within(onboarding).getByText('4. Create policy & pipeline')).toBeInTheDocument();
 
+    const onboardingSteps = within(onboarding).getAllByRole('listitem');
+    expect(onboardingSteps).toHaveLength(4);
+    const [firstStep, ...pendingSteps] = onboardingSteps;
+    expect(firstStep).toBeDefined();
+    if (firstStep) {
+      expect(firstStep).toHaveAttribute('aria-current', 'step');
+      expect(within(firstStep).getByText('Current step')).toHaveClass('sr-only');
+    }
+    for (const pendingStep of pendingSteps) {
+      expect(pendingStep).not.toHaveAttribute('aria-current');
+      expect(within(pendingStep).getByText('Not started')).toHaveClass('sr-only');
+    }
+
     const sourcesSection = screen.getByRole('region', { name: /source connections/i });
     expect(within(sourcesSection).getByText('No source connections yet')).toBeInTheDocument();
     await user.click(
@@ -1051,6 +1064,54 @@ describe('ConnectionsSnapshotsScreen', () => {
     // Dismissing Getting Started hides the checklist.
     await user.click(within(onboarding).getByRole('button', { name: /dismiss getting started/i }));
     expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
+  });
+
+  it('exposes Complete, Current step, Not started, and aria-current="step" on Getting Started items as onboarding progresses', async () => {
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: '00000000-0000-4000-8002-000000000901',
+              name: 'onboarding-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/onboarding.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: '2026-12-01T00:00:00Z',
+            },
+            snapshots: [],
+            discovery_jobs: [],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+
+    const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    const [step1, step2, step3, step4] = within(onboarding).getAllByRole('listitem');
+    expect(step1).toBeDefined();
+    expect(step2).toBeDefined();
+    expect(step3).toBeDefined();
+    expect(step4).toBeDefined();
+    if (!step1 || !step2 || !step3 || !step4) return;
+
+    expect(step1).not.toHaveAttribute('aria-current');
+    expect(within(step1).getByText('Complete')).toHaveClass('sr-only');
+    expect(step1.querySelector('svg[aria-hidden="true"]')).toBeInTheDocument();
+
+    expect(step2).toHaveAttribute('aria-current', 'step');
+    expect(within(step2).getByText('Current step')).toHaveClass('sr-only');
+    expect(step2.querySelector('[aria-hidden="true"]')).toBeInTheDocument();
+
+    expect(step3).not.toHaveAttribute('aria-current');
+    expect(within(step3).getByText('Not started')).toHaveClass('sr-only');
+
+    expect(step4).not.toHaveAttribute('aria-current');
+    expect(within(step4).getByText('Not started')).toHaveClass('sr-only');
   });
 
   it('hides onboarding and empty-state registration actions for viewers without connections:manage', async () => {
