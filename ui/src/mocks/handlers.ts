@@ -104,6 +104,7 @@ import type {
   UpdateSinkRequest,
   UpdateTransformPresetRequest,
   UpdateUserRequest,
+  UpdateWorkspaceSmtpSettingsRequest,
   UserProfile,
 } from '../api/types';
 import { isValidTimeZone, validateCronExpression } from '../lib/cron';
@@ -173,6 +174,7 @@ interface MockStateSyncSnapshot {
   lineage: MockState['lineage'];
   notificationChannels: MockState['notificationChannels'];
   notificationDeliveries: MockState['notificationDeliveries'];
+  smtpSettings: MockState['smtpSettings'];
 }
 
 function serializeStateSync(): MockStateSyncSnapshot {
@@ -246,11 +248,13 @@ function serializeStateSync(): MockStateSyncSnapshot {
     lineage: state.lineage.map((l) => ({ ...l })),
     notificationChannels: state.notificationChannels.map((c) => ({
       ...c,
+      recipients: [...(c.recipients ?? [])],
       events: [...c.events],
       pipeline_ids: [...(c.pipeline_ids ?? [])],
       environments: [...(c.environments ?? [])],
     })),
     notificationDeliveries: state.notificationDeliveries.map((d) => ({ ...d })),
+    smtpSettings: { ...state.smtpSettings },
   };
 }
 
@@ -300,6 +304,9 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
   }
   if (Array.isArray(snap.notificationDeliveries)) {
     state.notificationDeliveries = snap.notificationDeliveries;
+  }
+  if (snap.smtpSettings) {
+    state.smtpSettings = { ...snap.smtpSettings };
   }
   for (const uid of revokedUserIds) {
     revokeUserTokens(uid);
@@ -389,6 +396,15 @@ function computeMockSecretUsedBy(secretId: string): SecretUsageRef[] {
         resource_id: ch.id,
         resource_name: ch.name,
       })),
+    ...(state.smtpSettings.configured && state.smtpSettings.secret_id === secretId
+      ? [
+          {
+            resource_kind: 'smtp_settings',
+            resource_id: 'workspace',
+            resource_name: `Workspace SMTP Relay (${state.smtpSettings.host ?? 'smtp'})`,
+          },
+        ]
+      : []),
   ];
   if (secret) {
     const seenPolicies = new Set<string>();
@@ -6613,6 +6629,68 @@ export const handlers: HttpHandler[] = [
       throw err;
     }
   }),
+  route('get', '/notifications/smtp', ({ caller }) => {
+    requirePermission(caller, 'notifications:manage');
+    return { ...state.smtpSettings };
+  }),
+  route('put', '/notifications/smtp', async ({ request, caller }) => {
+    requirePermission(caller, 'notifications:manage');
+    const body = await jsonBody<UpdateWorkspaceSmtpSettingsRequest>(request);
+    const host = body.host?.trim() ?? '';
+    const fromAddress = body.from_address?.trim() ?? '';
+    const username = body.username?.trim() || null;
+    if (!host) throw validation('SMTP relay host must not be empty');
+    if (!Number.isInteger(body.port) || body.port < 1 || body.port > 65535) {
+      throw validation('SMTP relay port must be between 1 and 65535');
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fromAddress)) {
+      throw validation('SMTP sender address must be a valid RFC 5322 email address');
+    }
+    const nextSecretId = body.secret_id ?? null;
+    const secretChanged = nextSecretId !== (state.smtpSettings.secret_id ?? null);
+    const endpointChangedWithSecret =
+      nextSecretId !== null &&
+      (host !== state.smtpSettings.host || body.port !== state.smtpSettings.port);
+    if ((secretChanged && nextSecretId !== null) || endpointChangedWithSecret) {
+      requirePermission(caller, 'keys:manage');
+    }
+    if (nextSecretId) {
+      const secret = state.secrets.find((s) => s.id === nextSecretId);
+      if (!secret) throw notFound('secret', nextSecretId);
+      if (secret.purpose !== 'smtp_credential') {
+        throw validation(
+          caller.permissions.includes('keys:read')
+            ? `SMTP relay authentication requires an \`smtp_credential\` secret (secret \`${secret.id}\` has purpose \`${secret.purpose}\`)`
+            : 'SMTP relay authentication requires an `smtp_credential` secret',
+        );
+      }
+    }
+    state.smtpSettings = {
+      configured: true,
+      host,
+      port: body.port,
+      tls_mode: body.tls_mode ?? 'starttls',
+      from_address: fromAddress,
+      username,
+      secret_id: nextSecretId,
+      updated_at: new Date().toISOString(),
+    };
+    return { ...state.smtpSettings };
+  }),
+  route('delete', '/notifications/smtp', ({ caller }) => {
+    requirePermission(caller, 'notifications:manage');
+    state.smtpSettings = {
+      configured: false,
+      host: null,
+      port: null,
+      tls_mode: null,
+      from_address: null,
+      username: null,
+      secret_id: null,
+      updated_at: null,
+    };
+    return { ...state.smtpSettings };
+  }),
   route('get', '/notifications/channels', ({ caller }) => {
     requirePermission(caller, 'notifications:manage');
     return [...state.notificationChannels];
@@ -6625,27 +6703,61 @@ export const handlers: HttpHandler[] = [
       const body = await jsonBody<CreateNotificationChannelRequest>(request);
       const name = body.name?.trim() ?? '';
       const url = body.url?.trim() ?? '';
+      const rawRecipients = body.recipients ?? [];
       if (!name) throw validation('notification channel name must not be empty');
-      if (!url.startsWith('https://')) {
-        throw validation('notification webhook URL must use https://');
-      }
       if (!body.events || body.events.length === 0) {
         throw validation('notification channel must subscribe to at least one event');
       }
       if (state.notificationChannels.some((c) => c.name.toLowerCase() === name.toLowerCase())) {
         throw conflict(`notification channel named \`${name}\` already exists`);
       }
-      if (body.secret_id) {
-        const secret = state.secrets.find((s) => s.id === body.secret_id);
-        if (!secret) {
-          throw notFound('secret', body.secret_id);
+      const recipients: string[] = [];
+      if (body.kind === 'email') {
+        if (url) {
+          throw validation('email notification channels must not specify a webhook URL');
         }
-        if (secret.purpose !== 'webhook_signing') {
+        if (body.secret_id) {
           throw validation(
-            caller.permissions.includes('keys:read')
-              ? `webhook signing requires a \`webhook_signing\` secret (secret \`${secret.id}\` has purpose \`${secret.purpose}\`)`
-              : 'webhook signing requires a `webhook_signing` secret',
+            'email notification channels use workspace SMTP relay credentials and must not attach a webhook signing secret',
           );
+        }
+        const seen = new Set<string>();
+        for (const raw of rawRecipients) {
+          const email = raw.trim();
+          if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            throw validation(`recipient "${email}" must be a valid RFC 5322 email address`);
+          }
+          const lower = email.toLowerCase();
+          if (!seen.has(lower)) {
+            seen.add(lower);
+            recipients.push(email);
+          }
+        }
+        if (recipients.length === 0) {
+          throw validation('email notification channel must include at least one recipient');
+        }
+        if (recipients.length > 20) {
+          throw validation('email notification channel supports at most 20 recipients');
+        }
+      } else {
+        if (!url.startsWith('https://')) {
+          throw validation('notification webhook URL must use https://');
+        }
+        if (rawRecipients.length > 0) {
+          throw validation('recipients are only supported for email notification channels');
+        }
+        if (body.secret_id) {
+          const secret = state.secrets.find((s) => s.id === body.secret_id);
+          if (!secret) {
+            throw notFound('secret', body.secret_id);
+          }
+          if (secret.purpose !== 'webhook_signing') {
+            throw validation(
+              caller.permissions.includes('keys:read')
+                ? `webhook signing requires a \`webhook_signing\` secret (secret \`${secret.id}\` has purpose \`${secret.purpose}\`)`
+                : 'webhook signing requires a `webhook_signing` secret',
+            );
+          }
         }
       }
       const pipelineIds = [...new Set(body.pipeline_ids ?? [])];
@@ -6660,12 +6772,13 @@ export const handlers: HttpHandler[] = [
         id: nextMockId(MOCK_ID_KIND.notificationChannel),
         name,
         kind: body.kind,
-        url,
+        url: body.kind === 'email' ? '' : url,
+        recipients,
         events: [...new Set(body.events)],
         pipeline_ids: pipelineIds,
         environments,
         enabled: body.enabled ?? true,
-        secret_id: body.secret_id ?? null,
+        secret_id: body.kind === 'generic_webhook' ? (body.secret_id ?? null) : null,
         created_at: now,
         updated_at: now,
       };
@@ -6698,15 +6811,48 @@ export const handlers: HttpHandler[] = [
       }
       channel.name = nextName;
     }
-    if (body.kind !== undefined && body.kind !== null) {
-      channel.kind = body.kind;
-    }
-    if (body.url !== undefined && body.url !== null) {
-      const nextUrl = body.url.trim();
-      if (!nextUrl.startsWith('https://')) {
-        throw validation('notification webhook URL must use https://');
+    const nextKind = body.kind ?? channel.kind;
+    channel.kind = nextKind;
+    if (nextKind === 'email') {
+      if (body.url !== undefined && body.url !== null && body.url.trim() !== '') {
+        throw validation('email notification channels must not specify a webhook URL');
       }
-      channel.url = nextUrl;
+      channel.url = '';
+      if (body.recipients !== undefined && body.recipients !== null) {
+        const seen = new Set<string>();
+        const normalized: string[] = [];
+        for (const raw of body.recipients) {
+          const email = raw.trim();
+          if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            throw validation(`recipient "${email}" must be a valid RFC 5322 email address`);
+          }
+          const lower = email.toLowerCase();
+          if (!seen.has(lower)) {
+            seen.add(lower);
+            normalized.push(email);
+          }
+        }
+        if (normalized.length === 0) {
+          throw validation('email notification channel must include at least one recipient');
+        }
+        if (normalized.length > 20) {
+          throw validation('email notification channel supports at most 20 recipients');
+        }
+        channel.recipients = normalized;
+      }
+      channel.secret_id = null;
+    } else {
+      if (body.url !== undefined && body.url !== null) {
+        const nextUrl = body.url.trim();
+        if (!nextUrl.startsWith('https://')) {
+          throw validation('notification webhook URL must use https://');
+        }
+        channel.url = nextUrl;
+      }
+      if (body.recipients !== undefined && body.recipients !== null && body.recipients.length > 0) {
+        throw validation('recipients are only supported for email notification channels');
+      }
+      channel.recipients = [];
     }
     if (body.events !== undefined && body.events !== null) {
       if (body.events.length === 0) {
@@ -6729,7 +6875,7 @@ export const handlers: HttpHandler[] = [
     if (body.enabled !== undefined && body.enabled !== null) {
       channel.enabled = body.enabled;
     }
-    if (body.secret_id !== undefined) {
+    if (nextKind !== 'email' && body.secret_id !== undefined) {
       if (body.secret_id !== null) {
         const secret = state.secrets.find((s) => s.id === body.secret_id);
         if (!secret) {
@@ -6776,6 +6922,8 @@ export const handlers: HttpHandler[] = [
     const deliveryId = nextMockId(MOCK_ID_KIND.notificationDelivery);
     const eventId = nextMockId(MOCK_ID_KIND.audit);
     const eventKind = channel.events[0] ?? 'run_failed';
+    const isEmail = channel.kind === 'email';
+    const smtpUnconfigured = isEmail && !state.smtpSettings.configured;
     const delivery: NotificationDelivery = {
       id: deliveryId,
       channel_id: channel.id,
@@ -6783,10 +6931,10 @@ export const handlers: HttpHandler[] = [
       channel_kind: channel.kind,
       event_id: eventId,
       event_kind: eventKind,
-      status: 'delivered',
-      http_status: 200,
+      status: smtpUnconfigured ? 'failed' : 'delivered',
+      http_status: smtpUnconfigured ? null : isEmail ? 250 : 200,
       attempts: 1,
-      error_detail: null,
+      error_detail: smtpUnconfigured ? 'workspace SMTP relay is not configured' : null,
       request_payload_preview: JSON.stringify({
         delivery_id: deliveryId,
         event_id: eventId,
@@ -6796,7 +6944,11 @@ export const handlers: HttpHandler[] = [
         summary: `Test notification for channel "${channel.name}" from unbak Governance Console`,
         is_test: true,
       }),
-      response_body_snippet: '{"ok":true}',
+      response_body_snippet: smtpUnconfigured
+        ? null
+        : isEmail
+          ? '250 2.0.0 OK queued'
+          : '{"ok":true}',
       replayed_from_delivery_id: null,
       is_test: true,
       attempted_at: new Date().toISOString(),
@@ -6807,8 +6959,8 @@ export const handlers: HttpHandler[] = [
       resourceKind: 'notification_delivery',
       resourceId: delivery.id,
       parentId: channel.id,
-      summary: `Notification delivery ${delivery.id} (delivered) recorded for channel ${channel.id}`,
-      severity: 'success',
+      summary: `Notification delivery ${delivery.id} (${delivery.status}) recorded for channel ${channel.id}`,
+      severity: smtpUnconfigured ? 'warning' : 'success',
     });
     return delivery;
   }),
@@ -6830,6 +6982,8 @@ export const handlers: HttpHandler[] = [
     const channel = state.notificationChannels.find((c) => c.id === original.channel_id);
     if (!channel) throw notFound('notification_channel', original.channel_id);
     const deliveryId = nextMockId(MOCK_ID_KIND.notificationDelivery);
+    const isEmail = channel.kind === 'email';
+    const smtpUnconfigured = isEmail && !state.smtpSettings.configured;
     const replayed: NotificationDelivery = {
       id: deliveryId,
       channel_id: channel.id,
@@ -6837,12 +6991,16 @@ export const handlers: HttpHandler[] = [
       channel_kind: channel.kind,
       event_id: original.event_id,
       event_kind: original.event_kind,
-      status: 'delivered',
-      http_status: 200,
+      status: smtpUnconfigured ? 'failed' : 'delivered',
+      http_status: smtpUnconfigured ? null : isEmail ? 250 : 200,
       attempts: 1,
-      error_detail: null,
+      error_detail: smtpUnconfigured ? 'workspace SMTP relay is not configured' : null,
       request_payload_preview: original.request_payload_preview ?? null,
-      response_body_snippet: '{"status":"accepted","replayed":true}',
+      response_body_snippet: smtpUnconfigured
+        ? null
+        : isEmail
+          ? '250 2.0.0 OK replayed'
+          : '{"status":"accepted","replayed":true}',
       replayed_from_delivery_id: original.id,
       is_test: original.is_test,
       attempted_at: new Date().toISOString(),
@@ -6853,8 +7011,8 @@ export const handlers: HttpHandler[] = [
       resourceKind: 'notification_delivery',
       resourceId: replayed.id,
       parentId: channel.id,
-      summary: `Notification delivery ${replayed.id} (delivered) recorded for channel ${channel.id}`,
-      severity: 'success',
+      summary: `Notification delivery ${replayed.id} (${replayed.status}) recorded for channel ${channel.id}`,
+      severity: smtpUnconfigured ? 'warning' : 'success',
     });
     return replayed;
   }),

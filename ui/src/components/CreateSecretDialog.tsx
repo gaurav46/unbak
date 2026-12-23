@@ -47,6 +47,11 @@ const SECRET_PURPOSES = [
     label: 'Webhook signing secret (envelope-encrypted)',
     serverGenerated: false,
   },
+  {
+    value: 'smtp_credential',
+    label: 'SMTP relay credential (envelope-encrypted)',
+    serverGenerated: false,
+  },
 ] as const;
 
 export type SecretPurposeValue = (typeof SECRET_PURPOSES)[number]['value'];
@@ -258,7 +263,9 @@ export function CreateSecretDialog({
                 ? 'e.g. clinical-token-key'
                 : purpose === 'webhook_signing'
                   ? 'e.g. pagerduty-hmac-secret'
-                  : 'e.g. s3-clinical-backups-cred'
+                  : purpose === 'smtp_credential'
+                    ? 'e.g. workspace-smtp-relay-pass'
+                    : 'e.g. s3-clinical-backups-cred'
             }
             className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
           />
@@ -367,7 +374,9 @@ export function CreateSecretDialog({
                 placeholder={
                   purpose === 'webhook_signing'
                     ? 'Shared HMAC-SHA256 signing secret'
-                    : 'Password, access key, or certificate secret'
+                    : purpose === 'smtp_credential'
+                      ? 'SMTP relay authentication password or app token'
+                      : 'Password, access key, or certificate secret'
                 }
                 className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
               />

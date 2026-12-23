@@ -50,6 +50,7 @@ const KNOWN_SECRET_PURPOSES: readonly SecretPurposeValue[] = [
   'connection_credential',
   'backup_cert',
   'webhook_signing',
+  'smtp_credential',
 ];
 
 function usageTargetRoute(usage: SecretUsageRef): { route: AppRoute; screenLabel: string } | null {
@@ -70,6 +71,7 @@ function usageTargetRoute(usage: SecretUsageRef): { route: AppRoute; screenLabel
         screenLabel: 'Policy Editor',
       };
     case 'notification_channel':
+    case 'smtp_settings':
       return {
         route: { screen: 'security', params: { tab: 'notifications' } },
         screenLabel: 'Security & Alerts',
@@ -152,6 +154,7 @@ function purposeBadgeClass(purpose: string): string {
     case 'connection_credential':
       return 'bg-emerald-50 text-emerald-800 border-emerald-200';
     case 'webhook_signing':
+    case 'smtp_credential':
       return 'bg-violet-50 text-violet-800 border-violet-200';
     case 'date_shift':
     case 'fake_seed':

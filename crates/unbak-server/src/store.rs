@@ -52,7 +52,7 @@ use crate::models::{
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
     UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -113,6 +113,22 @@ pub const ALLOWED_WEBHOOK_SECRET_PURPOSES: &[&str] = &["webhook_signing"];
 pub fn is_allowed_webhook_secret_purpose(purpose: &str) -> bool {
     let trimmed = purpose.trim();
     ALLOWED_WEBHOOK_SECRET_PURPOSES.contains(&trimmed)
+}
+
+/// Explicit allow-list of secret `purpose` tags permitted for workspace SMTP relay authentication
+/// credentials (ADR 0008).
+///
+/// Non-SMTP purposes (such as `"connection_credential"`, `"sink_credential"`, `"backup_cert"`,
+/// `"webhook_signing"`, `"tokenization"`, `"date_shift"`, `"fake_seed"`, `"audit_signing"`,
+/// `"token_signing"`, and `"credential_kem"`) are strictly rejected so callers cannot bind
+/// connector, webhook, or de-identification keys to the outbound SMTP relay.
+pub const ALLOWED_SMTP_SECRET_PURPOSES: &[&str] = &["smtp_credential"];
+
+/// Returns `true` if `purpose` is in [`ALLOWED_SMTP_SECRET_PURPOSES`].
+#[must_use]
+pub fn is_allowed_smtp_secret_purpose(purpose: &str) -> bool {
+    let trimmed = purpose.trim();
+    ALLOWED_SMTP_SECRET_PURPOSES.contains(&trimmed)
 }
 
 /// Returns the explicit allow-list of credential secret `purpose` tags permitted for a given
@@ -638,6 +654,18 @@ pub const MAX_NOTIFICATION_URL_LEN: usize = 2048;
 /// Maximum number of explicit pipeline IDs allowed in a notification channel scope filter.
 pub const MAX_NOTIFICATION_SCOPE_PIPELINES: usize = 200;
 
+/// Maximum number of validated RFC 5322 email recipients permitted per `email` notification channel.
+pub const MAX_NOTIFICATION_EMAIL_RECIPIENTS: usize = 20;
+
+/// Maximum byte length of a single RFC 5322 email address (RFC 5321 path limit).
+pub const MAX_EMAIL_ADDRESS_LEN: usize = 254;
+
+/// Maximum character length of a workspace SMTP relay hostname.
+pub const MAX_SMTP_HOST_LEN: usize = 255;
+
+/// Maximum character length of a workspace SMTP relay authentication username.
+pub const MAX_SMTP_USERNAME_LEN: usize = 256;
+
 /// Maximum UTF-8 byte length persisted for a redacted notification request payload preview (4 KiB).
 pub const MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES: usize = 4096;
 
@@ -771,6 +799,135 @@ pub fn validate_notification_environments(
         }
     }
     deduped
+}
+
+/// Validate a single RFC 5322 email address (addr-spec) for use as a notification recipient or
+/// workspace SMTP sender, rejecting control characters and header-injection characters.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the address is empty, exceeds [`MAX_EMAIL_ADDRESS_LEN`],
+/// contains control/whitespace characters, or fails RFC 5322 parsing via `lettre::Address`.
+pub fn validate_email_address(raw: &str, field_label: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(format!(
+            "{field_label} must be non-empty"
+        )));
+    }
+    if trimmed.len() > MAX_EMAIL_ADDRESS_LEN {
+        return Err(ServerError::Validation(format!(
+            "{field_label} must be at most {MAX_EMAIL_ADDRESS_LEN} bytes"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ServerError::Validation(format!(
+            "{field_label} must not contain whitespace or control characters"
+        )));
+    }
+    let parsed: lettre::Address = trimmed.parse().map_err(|_| {
+        ServerError::Validation(format!(
+            "{field_label} `{trimmed}` is not a valid RFC 5322 email address"
+        ))
+    })?;
+    Ok(parsed.to_string())
+}
+
+/// Validate and case-insensitively deduplicate an `email` notification channel's recipient list.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the list is empty, exceeds
+/// [`MAX_NOTIFICATION_EMAIL_RECIPIENTS`] (20), or contains any invalid RFC 5322 email address.
+pub fn validate_notification_email_recipients(recipients: &[String]) -> Result<Vec<String>> {
+    if recipients.is_empty() {
+        return Err(ServerError::Validation(
+            "email notification channel must include at least one recipient email address"
+                .to_owned(),
+        ));
+    }
+    let mut deduped = Vec::with_capacity(recipients.len().min(MAX_NOTIFICATION_EMAIL_RECIPIENTS));
+    for raw in recipients {
+        let normalized = validate_email_address(raw, "recipient email address")?;
+        if !deduped
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&normalized))
+        {
+            if deduped.len() >= MAX_NOTIFICATION_EMAIL_RECIPIENTS {
+                return Err(ServerError::Validation(format!(
+                    "email notification channel may have at most {MAX_NOTIFICATION_EMAIL_RECIPIENTS} recipients"
+                )));
+            }
+            deduped.push(normalized);
+        }
+    }
+    Ok(deduped)
+}
+
+/// Validate a workspace SMTP relay hostname.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if empty, longer than [`MAX_SMTP_HOST_LEN`], or containing
+/// whitespace, control characters, scheme prefixes, or path/authority delimiters.
+pub fn validate_smtp_host(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(
+            "SMTP relay host must be non-empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_SMTP_HOST_LEN {
+        return Err(ServerError::Validation(format!(
+            "SMTP relay host must be at most {MAX_SMTP_HOST_LEN} characters"
+        )));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#'))
+    {
+        return Err(ServerError::Validation(
+            "SMTP relay host must be a bare hostname or IP address without scheme, path, or credentials"
+                .to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate a workspace SMTP relay TCP port (`1..=65535`).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if `port == 0`.
+pub fn validate_smtp_port(port: u16) -> Result<u16> {
+    if port == 0 {
+        return Err(ServerError::Validation(
+            "SMTP relay port must be between 1 and 65535".to_owned(),
+        ));
+    }
+    Ok(port)
+}
+
+/// Validate an optional workspace SMTP relay username.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if longer than [`MAX_SMTP_USERNAME_LEN`] or containing
+/// control characters.
+pub fn validate_smtp_username(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_SMTP_USERNAME_LEN {
+        return Err(ServerError::Validation(format!(
+            "SMTP username must be at most {MAX_SMTP_USERNAME_LEN} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ServerError::Validation(
+            "SMTP username must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 /// Minimum interval (in seconds) between consecutive `last_used_at` updates for the same
@@ -2094,6 +2251,29 @@ pub trait MetadataStore: Send + Sync {
         self.unwrap_secret_bytes(secret_id, is_allowed_webhook_secret_purpose)
             .await
     }
+
+    /// Server-internal helper to unwrap a stored workspace SMTP relay credential into a zeroizing
+    /// [`SecretBytes`] buffer, rejecting any secret whose `purpose` is not permitted by
+    /// [`is_allowed_smtp_secret_purpose`].
+    async fn unwrap_smtp_credential_secret(&self, secret_id: Uuid) -> Result<SecretBytes> {
+        self.unwrap_secret_bytes(secret_id, is_allowed_smtp_secret_purpose)
+            .await
+    }
+
+    /// Fetch the current workspace-level SMTP relay configuration (never returns raw passwords).
+    async fn get_smtp_settings(&self) -> Result<WorkspaceSmtpSettings>;
+
+    /// Create or update the workspace-level SMTP relay configuration and append an
+    /// `ML-DSA-65`-signed audit entry.
+    async fn update_smtp_settings(
+        &self,
+        actor: &AuthUser,
+        req: UpdateWorkspaceSmtpSettingsRequest,
+    ) -> Result<WorkspaceSmtpSettings>;
+
+    /// Clear the workspace-level SMTP relay configuration and append an `ML-DSA-65`-signed audit
+    /// entry.
+    async fn clear_smtp_settings(&self, actor: &AuthUser) -> Result<WorkspaceSmtpSettings>;
 }
 
 /// Validate a local login username (`^[A-Za-z0-9._-]{2,64}$`).

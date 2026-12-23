@@ -4457,6 +4457,8 @@ pub enum NotificationChannelKind {
     GenericWebhook,
     /// Native Slack Incoming Webhook formatted with Slack Block Kit payloads.
     SlackWebhook,
+    /// Native metadata-only email alert delivered via the workspace SMTP relay.
+    Email,
 }
 
 impl NotificationChannelKind {
@@ -4465,6 +4467,7 @@ impl NotificationChannelKind {
         match self {
             Self::GenericWebhook => "generic_webhook",
             Self::SlackWebhook => "slack_webhook",
+            Self::Email => "email",
         }
     }
 }
@@ -4475,11 +4478,95 @@ impl fmt::Display for NotificationChannelKind {
     }
 }
 
+/// TLS transport security mode for the workspace SMTP relay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmtpTlsMode {
+    /// Upgrade plaintext connection via STARTTLS (typically port 587).
+    #[default]
+    #[serde(rename = "starttls")]
+    StartTls,
+    /// Implicit TLS / SMTPS from connection open (typically port 465).
+    Tls,
+}
+
+impl SmtpTlsMode {
+    /// Canonical lowercase representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StartTls => "starttls",
+            Self::Tls => "tls",
+        }
+    }
+}
+
+impl fmt::Display for SmtpTlsMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Workspace-level SMTP relay configuration returned by `GET /api/notifications/smtp`,
+/// `PUT /api/notifications/smtp`, and `DELETE /api/notifications/smtp`.
+///
+/// Never contains raw SMTP passwords; credentials are stored envelope-encrypted in `unbak-keys`
+/// under the `smtp_credential` purpose and referenced via `secret_id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSmtpSettings {
+    /// Whether a workspace SMTP relay is currently configured.
+    pub configured: bool,
+    /// SMTP relay hostname (never an unverified SSRF-blocked target).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// SMTP relay TCP port (typically `587` for STARTTLS or `465` for implicit TLS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// TLS transport security mode (`starttls` or `tls`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_mode: Option<SmtpTlsMode>,
+    /// Validated RFC 5322 sender email address used in the `From:` header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_address: Option<String>,
+    /// Optional SMTP AUTH username.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Optional envelope-encrypted `smtp_credential` secret reference ID in `unbak-keys`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Uuid>,
+    /// UTC timestamp when the workspace SMTP relay settings were last updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Timestamp>,
+}
+
+/// Request body for `PUT /api/notifications/smtp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateWorkspaceSmtpSettingsRequest {
+    /// SMTP relay hostname (validated against `ProbePolicy` before any outbound connection).
+    pub host: String,
+    /// SMTP relay TCP port (`1..=65535`, typically `587` or `465`).
+    pub port: u16,
+    /// TLS transport security mode (`starttls` or `tls`).
+    #[serde(default)]
+    pub tls_mode: SmtpTlsMode,
+    /// Validated RFC 5322 sender email address used in the `From:` header.
+    pub from_address: String,
+    /// Optional SMTP AUTH username.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Optional envelope-encrypted `smtp_credential` secret reference ID (`keys:manage` required to
+    /// attach or change, or to redirect host/port while a secret is bound).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Uuid>,
+}
+
 fn default_notification_enabled() -> bool {
     true
 }
 
 fn redact_webhook_url_for_debug(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
     match reqwest::Url::parse(raw.trim()) {
         Ok(parsed) => match parsed.host_str() {
             Some(host) => match parsed.port() {
@@ -4499,10 +4586,16 @@ pub struct NotificationChannel {
     pub id: Uuid,
     /// Operator-chosen display name (for example `"Prod Ops Slack"`).
     pub name: String,
-    /// Outbound payload/transport format (`generic_webhook` or `slack_webhook`).
+    /// Outbound payload/transport format (`generic_webhook`, `slack_webhook`, or `email`).
     pub kind: NotificationChannelKind,
-    /// Target HTTPS webhook URL (never contains embedded credentials).
+    /// Target HTTPS webhook URL for webhook channels (empty string for `email` channels; never
+    /// contains embedded credentials).
+    #[serde(default)]
     pub url: String,
+    /// Validated RFC 5322 recipient email addresses for `email` channels (1..=20; empty for
+    /// webhook channels).
+    #[serde(default)]
+    pub recipients: Vec<String>,
     /// Subscribed real-time event kinds that trigger outbound delivery on this channel.
     pub events: Vec<crate::events::RealtimeEventKind>,
     /// Optional pipeline ID scope filter (empty means all pipelines).
@@ -4529,6 +4622,7 @@ impl fmt::Debug for NotificationChannel {
             .field("name", &self.name)
             .field("kind", &self.kind)
             .field("url", &redact_webhook_url_for_debug(&self.url))
+            .field("recipients", &self.recipients)
             .field("events", &self.events)
             .field("pipeline_ids", &self.pipeline_ids)
             .field("environments", &self.environments)
@@ -4545,10 +4639,14 @@ impl fmt::Debug for NotificationChannel {
 pub struct CreateNotificationChannelRequest {
     /// Operator-chosen display name.
     pub name: String,
-    /// Target format (`generic_webhook` or `slack_webhook`).
+    /// Target format (`generic_webhook`, `slack_webhook`, or `email`).
     pub kind: NotificationChannelKind,
-    /// Target HTTPS endpoint URL.
+    /// Target HTTPS endpoint URL (required for webhook channels; omit or leave empty for `email`).
+    #[serde(default)]
     pub url: String,
+    /// Validated RFC 5322 recipient email addresses (required 1..=20 for `email`; omit for webhooks).
+    #[serde(default)]
+    pub recipients: Vec<String>,
     /// Subscribed real-time event kinds (must be non-empty).
     pub events: Vec<crate::events::RealtimeEventKind>,
     /// Optional pipeline ID scope filter (empty means all pipelines).
@@ -4571,6 +4669,7 @@ impl fmt::Debug for CreateNotificationChannelRequest {
             .field("name", &self.name)
             .field("kind", &self.kind)
             .field("url", &redact_webhook_url_for_debug(&self.url))
+            .field("recipients", &self.recipients)
             .field("events", &self.events)
             .field("pipeline_ids", &self.pipeline_ids)
             .field("environments", &self.environments)
@@ -4592,6 +4691,9 @@ pub struct UpdateNotificationChannelRequest {
     /// Optional updated target HTTPS URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Optional replacement list of validated RFC 5322 recipient email addresses (for `email` channels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipients: Option<Vec<String>>,
     /// Optional replacement list of subscribed event kinds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<crate::events::RealtimeEventKind>>,
@@ -4620,6 +4722,7 @@ impl fmt::Debug for UpdateNotificationChannelRequest {
             .field("name", &self.name)
             .field("kind", &self.kind)
             .field("url", &redacted_url)
+            .field("recipients", &self.recipients)
             .field("events", &self.events)
             .field("pipeline_ids", &self.pipeline_ids)
             .field("environments", &self.environments)
