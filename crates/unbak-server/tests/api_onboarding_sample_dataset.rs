@@ -50,7 +50,7 @@ async fn login(app: &Router, username: &str, password: &str) -> String {
 
 async fn setup() -> TestHarness {
     let store = Arc::new(InMemoryStore::new());
-    let test_password = format!("pw-{}", Uuid::new_v4());
+    let test_password = format!("pw-{}", uuid::Uuid::new_v4());
     for (username, role) in [
         ("sample-admin", Role::Admin),
         ("sample-operator", Role::Operator),

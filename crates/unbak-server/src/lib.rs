@@ -77,12 +77,11 @@ pub use store::{
     is_allowed_credential_secret_purpose, is_allowed_credential_secret_purpose_for_target,
     is_allowed_smtp_secret_purpose, is_allowed_ssh_tunnel_secret_purpose,
     is_allowed_webhook_secret_purpose, is_valid_object_store_bucket,
-    parse_ssh_host_key_fingerprint, parse_ssh_tunnel_config,
-    reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_error_detail,
-    target_endpoint_changed, validate_connection_config, validate_object_store_url,
-    validate_password_strength, validate_policy_definition,
-    validate_policy_definition_with_catalog, validate_role_slug, validate_sql_ident,
-    validate_username,
+    parse_ssh_host_key_fingerprint, parse_ssh_tunnel_config, reject_credential_keys_in_config,
+    render_duckdb_views_sql, sanitize_error_detail, target_endpoint_changed,
+    validate_connection_config, validate_object_store_url, validate_password_strength,
+    validate_policy_definition, validate_policy_definition_with_catalog, validate_role_slug,
+    validate_sql_ident, validate_username,
 };
 pub use store_memory::InMemoryStore;
 #[cfg(any(test, feature = "test-support"))]

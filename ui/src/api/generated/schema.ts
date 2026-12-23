@@ -596,10 +596,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List configured outbound Slack and HTTPS webhook alert channels (notifications:manage) */
+        /** List configured outbound Slack, HTTPS webhook, and email alert channels (notifications:manage) */
         get: operations["listNotificationChannels"];
         put?: never;
-        /** Create an outbound Slack or signed HTTPS webhook alert channel (notifications:manage) */
+        /** Create an outbound Slack, signed HTTPS webhook, or email alert channel (notifications:manage) */
         post: operations["createNotificationChannel"];
         delete?: never;
         options?: never;
@@ -671,6 +671,25 @@ export interface paths {
         /** Manually replay a stored notification delivery against its target channel with fresh SSRF validation and record a new linked delivery (notifications:manage) */
         post: operations["retryNotificationDelivery"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/notifications/smtp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get the workspace-level SMTP relay configuration for outbound email alert channels (notifications:manage) */
+        get: operations["getWorkspaceSmtpSettings"];
+        /** Configure or update the workspace-level SMTP relay for outbound email alert channels (notifications:manage; keys:manage to attach or change an smtp_credential secret) */
+        put: operations["updateWorkspaceSmtpSettings"];
+        post?: never;
+        /** Clear the workspace-level SMTP relay configuration (notifications:manage) */
+        delete: operations["clearWorkspaceSmtpSettings"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2265,9 +2284,14 @@ export interface components {
             name: string;
             /** @default [] */
             pipeline_ids: string[];
+            /** @default [] */
+            recipients: string[];
             /** Format: uuid */
             secret_id?: string | null;
-            /** Format: uri */
+            /**
+             * Format: uri
+             * @default
+             */
             url: string;
         };
         CreatePipelineRequest: {
@@ -2616,6 +2640,7 @@ export interface components {
             kind: components["schemas"]["NotificationChannelKind"];
             name: string;
             pipeline_ids: string[];
+            recipients: string[];
             /** Format: uuid */
             secret_id?: string | null;
             /** Format: date-time */
@@ -2624,7 +2649,7 @@ export interface components {
             url: string;
         };
         /** @enum {string} */
-        NotificationChannelKind: "generic_webhook" | "slack_webhook";
+        NotificationChannelKind: "generic_webhook" | "slack_webhook" | "email";
         NotificationDelivery: {
             /** Format: date-time */
             attempted_at: string;
@@ -3421,6 +3446,8 @@ export interface components {
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
         };
+        /** @enum {string} */
+        SmtpTlsMode: "starttls" | "tls";
         SourceSnapshot: {
             backup_lsn?: string | null;
             /** Format: uuid */
@@ -3572,6 +3599,7 @@ export interface components {
             kind?: components["schemas"]["NotificationChannelKind"] | null;
             name?: string | null;
             pipeline_ids?: string[] | null;
+            recipients?: string[] | null;
             /** Format: uuid */
             secret_id?: string | null;
             /** Format: uri */
@@ -3653,6 +3681,16 @@ export interface components {
             permission_overrides?: components["schemas"]["PermissionOverride"][] | null;
             roles?: string[] | null;
         };
+        UpdateWorkspaceSmtpSettingsRequest: {
+            /** Format: email */
+            from_address: string;
+            host: string;
+            port: number;
+            /** Format: uuid */
+            secret_id?: string | null;
+            tls_mode: components["schemas"]["SmtpTlsMode"];
+            username?: string | null;
+        };
         UpsertDocRequest: {
             description: string;
             object_kind: components["schemas"]["DocObjectKind"];
@@ -3689,6 +3727,19 @@ export interface components {
             status: components["schemas"]["WorkerHealthStatus"];
             uptime_secs: number;
             worker_id: string;
+        };
+        WorkspaceSmtpSettings: {
+            configured: boolean;
+            /** Format: email */
+            from_address?: string | null;
+            host?: string | null;
+            port?: number | null;
+            /** Format: uuid */
+            secret_id?: string | null;
+            tls_mode?: components["schemas"]["SmtpTlsMode"] | null;
+            /** Format: date-time */
+            updated_at?: string | null;
+            username?: string | null;
         };
     };
     responses: never;
@@ -7403,6 +7454,226 @@ export interface operations {
             };
             /** @description Too many concurrent audit verifications; retry shortly */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getWorkspaceSmtpSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceSmtpSettings"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    updateWorkspaceSmtpSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["UpdateWorkspaceSmtpSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceSmtpSettings"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    clearWorkspaceSmtpSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceSmtpSettings"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -203,7 +203,7 @@ async fn spawn_test_bastion(
 // Minimal Mock PostgreSQL Server (plaintext cleartext auth + SELECT 1)
 // ---------------------------------------------------------------------------
 
-async fn spawn_mock_postgres(expected_password: &'static str) -> SocketAddr {
+async fn spawn_mock_postgres(expected_password: String) -> SocketAddr {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind mock pg");
@@ -211,6 +211,7 @@ async fn spawn_mock_postgres(expected_password: &'static str) -> SocketAddr {
 
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            let expected_password = expected_password.clone();
             tokio::spawn(async move {
                 let mut len_buf = [0u8; 4];
                 if stream.read_exact(&mut len_buf).await.is_err() {
@@ -293,7 +294,7 @@ async fn spawn_mock_postgres(expected_password: &'static str) -> SocketAddr {
 
 async fn spawn_mock_clickhouse(
     expected_user: &'static str,
-    expected_password: &'static str,
+    expected_password: String,
     recorded_hosts: Arc<Mutex<Vec<String>>>,
 ) -> SocketAddr {
     let app = Router::new()
@@ -314,7 +315,9 @@ async fn spawn_mock_clickhouse(
                         .get("x-clickhouse-key")
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("");
-                    if !expected_user.is_empty() && (u != expected_user || k != expected_password) {
+                    if !expected_user.is_empty()
+                        && (u != expected_user || k != expected_password.as_str())
+                    {
                         return (StatusCode::UNAUTHORIZED, "unauthorized".to_owned());
                     }
                     if body.contains("SELECT 1") {
@@ -398,7 +401,7 @@ fn make_probe_lease(
 #[tokio::test]
 async fn postgres_probe_over_ssh_key_bastion_emits_ssh_step_before_tls() {
     let pg_password = format!("pg-{}", Uuid::new_v4());
-    let pg_addr = spawn_mock_postgres(&pg_password).await;
+    let pg_addr = spawn_mock_postgres(pg_password.clone()).await;
 
     let client_key = generate_ed25519_key();
     let client_pem = client_key
@@ -481,8 +484,12 @@ async fn clickhouse_probe_and_sink_over_ssh_password_bastion() {
     let recorded_hosts = Arc::new(Mutex::new(Vec::new()));
     let ch_password = format!("ch-{}", Uuid::new_v4());
     let bastion_password = format!("bastion-{}", Uuid::new_v4());
-    let ch_addr =
-        spawn_mock_clickhouse("ch_writer", &ch_password, Arc::clone(&recorded_hosts)).await;
+    let ch_addr = spawn_mock_clickhouse(
+        "ch_writer",
+        ch_password.clone(),
+        Arc::clone(&recorded_hosts),
+    )
+    .await;
 
     let mut target_map = HashMap::new();
     target_map.insert(("10.42.9.20".to_owned(), 8123), ch_addr);

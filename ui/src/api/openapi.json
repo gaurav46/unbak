@@ -1626,6 +1626,15 @@
             },
             "type": "array"
           },
+          "recipients": {
+            "default": [],
+            "items": {
+              "format": "email",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
           "secret_id": {
             "format": "uuid",
             "type": [
@@ -1634,6 +1643,7 @@
             ]
           },
           "url": {
+            "default": "",
             "format": "uri",
             "type": "string"
           }
@@ -1641,7 +1651,6 @@
         "required": [
           "name",
           "kind",
-          "url",
           "events"
         ],
         "type": "object"
@@ -3058,6 +3067,14 @@
             },
             "type": "array"
           },
+          "recipients": {
+            "items": {
+              "format": "email",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
           "secret_id": {
             "format": "uuid",
             "type": [
@@ -3079,6 +3096,7 @@
           "name",
           "kind",
           "url",
+          "recipients",
           "events",
           "pipeline_ids",
           "environments",
@@ -3091,7 +3109,8 @@
       "NotificationChannelKind": {
         "enum": [
           "generic_webhook",
-          "slack_webhook"
+          "slack_webhook",
+          "email"
         ],
         "type": "string"
       },
@@ -6447,6 +6466,13 @@
         ],
         "type": "object"
       },
+      "SmtpTlsMode": {
+        "enum": [
+          "starttls",
+          "tls"
+        ],
+        "type": "string"
+      },
       "SourceSnapshot": {
         "properties": {
           "backup_lsn": {
@@ -7137,6 +7163,17 @@
               "null"
             ]
           },
+          "recipients": {
+            "items": {
+              "format": "email",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "secret_id": {
             "format": "uuid",
             "type": [
@@ -7510,6 +7547,45 @@
         },
         "type": "object"
       },
+      "UpdateWorkspaceSmtpSettingsRequest": {
+        "properties": {
+          "from_address": {
+            "format": "email",
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "port": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tls_mode": {
+            "$ref": "#/components/schemas/SmtpTlsMode"
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "host",
+          "port",
+          "tls_mode",
+          "from_address"
+        ],
+        "type": "object"
+      },
       "UpsertDocRequest": {
         "properties": {
           "description": {
@@ -7658,6 +7734,68 @@
           "last_seen_at",
           "uptime_secs",
           "activity_kind"
+        ],
+        "type": "object"
+      },
+      "WorkspaceSmtpSettings": {
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "from_address": {
+            "format": "email",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "port": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tls_mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SmtpTlsMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "configured"
         ],
         "type": "object"
       }
@@ -11647,7 +11785,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List configured outbound Slack and HTTPS webhook alert channels (notifications:manage)",
+        "summary": "List configured outbound Slack, HTTPS webhook, and email alert channels (notifications:manage)",
         "tags": [
           "notifications"
         ]
@@ -11733,7 +11871,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Create an outbound Slack or signed HTTPS webhook alert channel (notifications:manage)",
+        "summary": "Create an outbound Slack, signed HTTPS webhook, or email alert channel (notifications:manage)",
         "tags": [
           "notifications"
         ]
@@ -12224,6 +12362,248 @@
           }
         ],
         "summary": "Manually replay a stored notification delivery against its target channel with fresh SSRF validation and record a new linked delivery (notifications:manage)",
+        "tags": [
+          "notifications"
+        ]
+      }
+    },
+    "/api/notifications/smtp": {
+      "delete": {
+        "operationId": "clearWorkspaceSmtpSettings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSmtpSettings"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Clear the workspace-level SMTP relay configuration (notifications:manage)",
+        "tags": [
+          "notifications"
+        ]
+      },
+      "get": {
+        "operationId": "getWorkspaceSmtpSettings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSmtpSettings"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get the workspace-level SMTP relay configuration for outbound email alert channels (notifications:manage)",
+        "tags": [
+          "notifications"
+        ]
+      },
+      "put": {
+        "operationId": "updateWorkspaceSmtpSettings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateWorkspaceSmtpSettingsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSmtpSettings"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Configure or update the workspace-level SMTP relay for outbound email alert channels (notifications:manage; keys:manage to attach or change an smtp_credential secret)",
         "tags": [
           "notifications"
         ]

@@ -396,6 +396,8 @@ where
                 );
             }
         }
+    }
+
     if args.seed_sample_dataset {
         let seeded = store
             .seed_sample_dataset(None)
