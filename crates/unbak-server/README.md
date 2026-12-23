@@ -217,7 +217,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     resolution.
 - **Append-only PQC-signed hash-chained audit log:** every mutating endpoint appends a SHA-256
   hash-chained entry with a detached FIPS 204 `ML-DSA-65` signature verifiable via
-  [`audit::verify_chain_with_pqc`] and `GET /api/audit/verify`.
+  [`audit::verify_chain_with_pqc_decoded`] and `GET /api/audit/verify`.
   - `GET /api/audit` supports pagination (`limit` default `100` / max `500`, `offset` default `0`,
     returning `total`, `limit`, `offset`, and `has_more`), `order` sorting (`AuditSortOrder`: `Asc`
     oldest-first default or `Desc` newest-first), optional server-side filters
