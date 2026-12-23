@@ -2903,6 +2903,9 @@ pub struct UpdatePipelineRequest {
     /// Optional updated target write mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_mode: Option<TargetMode>,
+    /// Optional updated schema-drift gate policy (omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_policy: Option<DriftPolicy>,
     /// Optional updated 5-field cron schedule (`null` clears; omitted leaves unchanged).
     #[serde(
         default,

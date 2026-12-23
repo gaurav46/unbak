@@ -50,10 +50,10 @@ describe('PipelinesRunsScreen', () => {
     ).toBeInTheDocument();
     expect(within(form).getByRole('button', { name: /^create pipeline$/i })).toBeDisabled();
 
-    // Switch back to Lower-Env Clinical De-ID -> v2 preselected and submit succeeds without typing version.
+    // Switch back to Lower-Env Clinical De-ID -> v2 preselected and target mode inherited as raw.
     await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
     await waitFor(() => expect(versionSelect).toHaveValue('2'));
-    await user.selectOptions(within(form).getByLabelText(/target mode/i), 'lake');
+    expect(within(form).getByTestId('readonly-target-mode')).toHaveTextContent('raw');
     await user.click(within(form).getByRole('tab', { name: /^cron$/i }));
     await user.type(within(form).getByLabelText(/cron expression/i), '0 3 * * *');
     await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
@@ -3433,5 +3433,121 @@ describe('PipelinesRunsScreen', () => {
     );
     const inlinePanelIds = inlineTabs.map((tab) => tab.getAttribute('aria-controls'));
     expect(new Set([...createPanelIds, ...inlinePanelIds]).size).toBe(6);
+  });
+
+  it('shows read-only target mode and updates Schema-drift gate in place from EditPipelineForm', async () => {
+    const user = userEvent.setup();
+    let capturedPatchBody: Record<string, unknown> | null = null;
+    server.use(
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}`, async ({ request }) => {
+        capturedPatchBody = (await request.clone().json()) as Record<string, unknown>;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const editBtn = await screen.findByRole('button', {
+      name: /edit clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(screen.getByTestId(`pipeline-drift-policy-${PIPELINE_CLINICAL}`)).toHaveTextContent(
+      'Drift gate: Warn only',
+    );
+    await user.click(editBtn);
+
+    const form = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(within(form).queryByLabelText(/target mode/i)).not.toBeInTheDocument();
+    const targetModeBox = within(form).getByTestId('readonly-target-mode');
+    expect(targetModeBox).toHaveTextContent('raw');
+    expect(targetModeBox).toHaveTextContent(/inherited from policy/i);
+
+    const driftSelect = within(form).getByLabelText(/schema-drift gate/i);
+    expect(driftSelect).toHaveValue('warn');
+    expect(driftSelect).toHaveTextContent('Warn only');
+    expect(driftSelect).toHaveTextContent('Block breaking');
+    expect(driftSelect).toHaveTextContent('Block all');
+    expect(driftSelect).not.toHaveTextContent(/block_breaking|block_all/i);
+
+    await user.selectOptions(driftSelect, 'block_breaking');
+    await user.click(within(form).getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`pipeline-drift-policy-${PIPELINE_CLINICAL}`)).toHaveTextContent(
+        'Drift gate: Block breaking',
+      );
+    });
+    expect(capturedPatchBody).not.toBeNull();
+    expect(capturedPatchBody).not.toHaveProperty('target_mode');
+    expect(capturedPatchBody).toHaveProperty('drift_policy', 'block_breaking');
+  });
+
+  it('derives read-only target mode from the selected policy in CreatePipelineForm and ClonePipelineModal', async () => {
+    const user = userEvent.setup();
+    let capturedCreateBody: Record<string, unknown> | null = null;
+    let capturedCloneBody: Record<string, unknown> | null = null;
+    server.use(
+      http.post(`${API_BASE}/pipelines`, async ({ request }) => {
+        capturedCreateBody = (await request.clone().json()) as Record<string, unknown>;
+        return undefined;
+      }),
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLAIMS}/clone`, async ({ request }) => {
+        capturedCloneBody = (await request.clone().json()) as Record<string, unknown>;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+
+    const createForm = screen.getByRole('form', { name: /create pipeline/i });
+    await within(createForm).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    expect(within(createForm).queryByLabelText(/target mode/i)).not.toBeInTheDocument();
+    expect(
+      within(createForm).getByText(
+        /the source connection, sink, and target mode come from the selected policy/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Selecting POLICY_CLINICAL (raw) updates the read-only target mode badge.
+    await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+    expect(within(createForm).getByTestId('readonly-target-mode')).toHaveTextContent('raw');
+
+    // Switching to Claims Sandbox Subset (lake, lower-env) updates the read-only target mode badge automatically.
+    const claimsOption = within(createForm).getByRole('option', { name: 'Claims Sandbox Subset' });
+    await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), claimsOption);
+    expect(within(createForm).getByTestId('readonly-target-mode')).toHaveTextContent('lake');
+
+    const createDriftSelect = within(createForm).getByLabelText(/schema-drift gate/i);
+    expect(createDriftSelect).toHaveTextContent('Environment default (Block breaking)');
+    expect(createDriftSelect).toHaveTextContent('Warn only');
+    expect(createDriftSelect).toHaveTextContent('Block breaking');
+    expect(createDriftSelect).toHaveTextContent('Block all');
+    expect(createDriftSelect).not.toHaveTextContent(/block_breaking|block_all/i);
+
+    await user.type(within(createForm).getByLabelText(/pipeline name/i), 'prod-lake-derived');
+    await user.selectOptions(createDriftSelect, 'block_all');
+    await user.click(within(createForm).getByRole('button', { name: /^create pipeline$/i }));
+
+    expect(await screen.findByRole('heading', { name: 'prod-lake-derived' })).toBeInTheDocument();
+    expect(capturedCreateBody).toHaveProperty('target_mode', 'lake');
+    expect(capturedCreateBody).toHaveProperty('drift_policy', 'block_all');
+
+    // ClonePipelineModal also renders read-only target mode that tracks the selected policy.
+    await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).queryByLabelText(/target mode/i)).not.toBeInTheDocument();
+    expect(within(dialog).getByTestId('readonly-target-mode')).toHaveTextContent('lake');
+
+    await user.selectOptions(within(dialog).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+    expect(within(dialog).getByTestId('readonly-target-mode')).toHaveTextContent('raw');
+    await waitFor(() => expect(within(dialog).getByLabelText(/policy version/i)).toHaveValue('2'));
+
+    await user.click(within(dialog).getByRole('button', { name: /^clone pipeline$/i }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(capturedCloneBody).toHaveProperty('target_mode', 'raw');
   });
 });

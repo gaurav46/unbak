@@ -19,7 +19,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use unbak_server::models::{
-    AuditListResponse, BulkPipelineScheduleResponse, LoginResponse, Pipeline, Role,
+    AuditListResponse, BulkPipelineScheduleResponse, DriftPolicy, LoginResponse, Pipeline, Role,
 };
 use unbak_server::{
     AppState, EventHub, InMemoryStore, MetadataStore, NewUser, RealtimeEventKind, build_router,
@@ -644,4 +644,86 @@ async fn list_pipelines_filters_by_name_and_schedule_status() {
     let combined: Vec<Pipeline> = serde_json::from_value(body).expect("combined pipelines");
     assert_eq!(combined.len(), 1);
     assert_eq!(combined[0].id, paused.id);
+}
+
+#[tokio::test]
+async fn update_pipeline_supports_optional_drift_policy_and_audits_it() {
+    let fx = setup_fixture().await;
+    let pipe = create_test_pipeline(&fx, "drift-edit-pipe", None).await;
+    // Lower-env policy defaults to block_breaking.
+    assert_eq!(pipe.drift_policy, DriftPolicy::BlockBreaking);
+
+    // 1. Omitting drift_policy preserves the existing drift_policy.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "name": "drift-edit-pipe-renamed" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "omitted drift_policy patch: {body}");
+    let preserved: Pipeline = serde_json::from_value(body).expect("preserved pipeline");
+    assert_eq!(preserved.name, "drift-edit-pipe-renamed");
+    assert_eq!(preserved.drift_policy, DriftPolicy::BlockBreaking);
+
+    // 2. Providing drift_policy updates it in place and records it in audit metadata.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "drift_policy": "block_all" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "drift_policy update patch: {body}");
+    let updated: Pipeline = serde_json::from_value(body).expect("updated pipeline");
+    assert_eq!(updated.drift_policy, DriftPolicy::BlockAll);
+
+    let (st, audit_body) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/audit?action=pipeline.update&resource_id={}", pipe.id),
+        Some(&fx.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "audit query: {audit_body}");
+    let audit: AuditListResponse = serde_json::from_value(audit_body).expect("audit list");
+    assert!(
+        audit
+            .entries
+            .iter()
+            .any(|e| e.metadata.get("drift_policy").and_then(Value::as_str) == Some("block_all")),
+        "expected pipeline.update audit entry with drift_policy=block_all, got: {:?}",
+        audit.entries
+    );
+
+    // 3. Updating drift_policy back to warn also succeeds.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "drift_policy": "warn" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "drift_policy warn patch: {body}");
+    let warned: Pipeline = serde_json::from_value(body).expect("warned pipeline");
+    assert_eq!(warned.drift_policy, DriftPolicy::Warn);
+
+    // 4. Mismatched target_mode still fails with 422 Unprocessable Entity.
+    let (st, err_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "target_mode": "lake" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "mismatched target_mode should fail with 422: {err_body}"
+    );
 }
