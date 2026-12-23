@@ -12,6 +12,7 @@ export type CreateApiTokenRequest = Schemas['CreateApiTokenRequest'];
 export type CreateApiTokenResponse = Schemas['CreateApiTokenResponse'];
 export type ChangePasswordRequest = Schemas['ChangePasswordRequest'];
 export type ChangePasswordResponse = Schemas['ChangePasswordResponse'];
+export type ActiveSessionSummary = Schemas['ActiveSessionSummary'];
 
 export type Connection = Schemas['Connection'];
 export type CreateConnectionRequest = Schemas['CreateConnectionRequest'];

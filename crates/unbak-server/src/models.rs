@@ -981,6 +981,41 @@ pub struct LogoutResponse {
     pub logged_out: bool,
 }
 
+/// Metadata summary for an active interactive browser/CLI session (never contains raw tokens or hashes).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveSessionSummary {
+    /// Unique interactive session identifier.
+    pub id: Uuid,
+    /// Sanitized browser/device summary derived from the `User-Agent` header.
+    pub device: String,
+    /// Sanitized client IP address recorded at sign-in, if available.
+    pub client_ip: Option<String>,
+    /// UTC timestamp when the session was created.
+    pub created_at: Timestamp,
+    /// Last UTC timestamp when this session authenticated a request (throttled updates).
+    pub last_seen_at: Timestamp,
+    /// UTC timestamp when this 12-hour interactive session expires.
+    pub expires_at: Timestamp,
+    /// `true` when this session corresponds to the caller's current bearer token.
+    pub is_current: bool,
+}
+
+/// Response returned by `DELETE /api/auth/sessions/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokeSessionResponse {
+    /// Revoked interactive session ID.
+    pub id: Uuid,
+    /// Always `true` once the interactive session has been revoked.
+    pub revoked: bool,
+}
+
+/// Response returned by `POST /api/auth/logout-all`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LogoutOtherSessionsResponse {
+    /// Number of other active interactive sessions revoked (excludes current session and personal API tokens).
+    pub revoked_count: u32,
+}
+
 /// Resource referencing an envelope-encrypted secret (computed on read; never contains plaintext).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SecretUsageRef {

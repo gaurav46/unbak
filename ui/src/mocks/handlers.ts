@@ -538,12 +538,49 @@ export function resetMockState(): void {
   mockEventSeq = 0;
 }
 
+function registerMockInteractiveSession(
+  rawToken: string,
+  userId: string,
+  options?: {
+    device?: string;
+    clientIp?: string | null;
+    createdAt?: string;
+    lastSeenAt?: string;
+    expiresAt?: string;
+  },
+): void {
+  const nowMs = Date.now();
+  const createdAt = options?.createdAt ?? new Date(nowMs).toISOString();
+  const lastSeenAt = options?.lastSeenAt ?? createdAt;
+  const expiresAt = options?.expiresAt ?? new Date(nowMs + 12 * 3600 * 1000).toISOString();
+  state.sessions.set(rawToken, {
+    id: nextMockId(MOCK_ID_KIND.session),
+    user_id: userId,
+    raw_token: rawToken,
+    device: options?.device ?? 'Chrome 134 on macOS',
+    client_ip: options?.clientIp === undefined ? '127.0.0.1' : options.clientIp,
+    created_at: createdAt,
+    last_seen_at: lastSeenAt,
+    expires_at: expiresAt,
+  });
+}
+
 /** Issue a mock bearer token without going through the login form (tests only). */
-export function issueMockSession(username: string): { accessToken: string; user: UserProfile } {
+export function issueMockSession(
+  username: string,
+  options?: {
+    device?: string;
+    clientIp?: string | null;
+    createdAt?: string;
+    lastSeenAt?: string;
+    expiresAt?: string;
+  },
+): { accessToken: string; user: UserProfile } {
   const u = state.users.find((candidate) => candidate.username === username);
   if (!u) throw new Error(`unknown mock user ${username}`);
   const token = `unbak_pqt_mock_${username}_${state.tokens.size + 1}`;
   state.tokens.set(token, u.id);
+  registerMockInteractiveSession(token, u.id, options);
   return { accessToken: token, user: toProfile(u, state) };
 }
 
@@ -735,6 +772,7 @@ function revokeUserTokens(
       continue;
     }
     state.tokens.delete(token);
+    state.sessions.delete(token);
     revokedSessions += 1;
   }
   let revokedApiTokens = 0;
@@ -2394,6 +2432,12 @@ export const handlers: HttpHandler[] = [
       }
       const token = `unbak_pqt_mock_${u.username}_${state.tokens.size + 1}`;
       state.tokens.set(token, u.id);
+      const expiresAt = new Date(Date.now() + 12 * 3600 * 1000).toISOString();
+      registerMockInteractiveSession(token, u.id, {
+        device: 'Chrome 134 on macOS',
+        clientIp: '10.24.8.14',
+        expiresAt,
+      });
       const profile = toProfile(u, state);
       await appendMockAuditEntry(state, {
         actor_id: profile.id,
@@ -2410,7 +2454,7 @@ export const handlers: HttpHandler[] = [
       return {
         access_token: token,
         token_type: 'Bearer',
-        expires_at: new Date(Date.now() + 12 * 3600 * 1000).toISOString(),
+        expires_at: expiresAt,
         pqc_transport: transport,
         token_signature_algorithm: PQC_SIG_ALGORITHM,
         user: profile,
@@ -2604,6 +2648,7 @@ export const handlers: HttpHandler[] = [
     const { revokedSessions, revokedApiTokens } = revokeUserTokens(u.id, revokeApiTokens);
     const token = `unbak_pqt_mock_${u.username}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     state.tokens.set(token, u.id);
+    registerMockInteractiveSession(token, u.id);
     const profile = toProfile(u, state);
 
     await appendMockAuditEntry(state, {
@@ -2646,7 +2691,9 @@ export const handlers: HttpHandler[] = [
   route('post', '/auth/logout', async ({ request, caller }) => {
     const header = request.headers.get('Authorization');
     if (header?.startsWith('Bearer ')) {
-      state.tokens.delete(header.slice('Bearer '.length));
+      const rawToken = header.slice('Bearer '.length);
+      state.tokens.delete(rawToken);
+      state.sessions.delete(rawToken);
     }
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -2659,6 +2706,111 @@ export const handlers: HttpHandler[] = [
       },
     });
     return { logged_out: true };
+  }),
+  route('get', '/auth/sessions', ({ request, caller }) => {
+    const header = request.headers.get('Authorization');
+    const currentRaw = header?.startsWith('Bearer ') ? header.slice('Bearer '.length) : '';
+    const nowMs = Date.now();
+    return [...state.sessions.values()]
+      .filter((sess) => sess.user_id === caller.id && Date.parse(sess.expires_at) > nowMs)
+      .map((sess) => ({
+        id: sess.id,
+        device: sess.device,
+        client_ip: sess.client_ip,
+        created_at: sess.created_at,
+        last_seen_at: sess.last_seen_at,
+        expires_at: sess.expires_at,
+        is_current: sess.raw_token === currentRaw,
+      }))
+      .sort((a, b) => {
+        if (a.is_current !== b.is_current) return a.is_current ? -1 : 1;
+        return Date.parse(b.last_seen_at) - Date.parse(a.last_seen_at);
+      });
+  }),
+  route('delete', '/auth/sessions/{id}', async ({ params, caller }) => {
+    const sessionId = params.id ?? '';
+    const nowMs = Date.now();
+    let matchedToken: string | null = null;
+    let matchedDevice = 'Unknown browser';
+    for (const [rawToken, sess] of state.sessions.entries()) {
+      if (
+        sess.id === sessionId &&
+        sess.user_id === caller.id &&
+        Date.parse(sess.expires_at) > nowMs
+      ) {
+        matchedToken = rawToken;
+        matchedDevice = sess.device;
+        break;
+      }
+    }
+    if (!matchedToken) {
+      throw notFound('session', sessionId);
+    }
+    state.tokens.delete(matchedToken);
+    state.sessions.delete(matchedToken);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'auth.session_revoked',
+      resource_kind: 'session',
+      resource_id: sessionId,
+      metadata: {
+        username: caller.username,
+        session_id: sessionId,
+        device: matchedDevice,
+      },
+    });
+    emitMockEvent(caller, {
+      kind: 'user_sessions_revoked',
+      resourceKind: 'session',
+      resourceId: sessionId,
+      parentId: caller.id,
+      summary: `${caller.username} revoked an active session`,
+      severity: 'warning',
+      affectedUserIds: [caller.id],
+    });
+    return { id: sessionId, revoked: true };
+  }),
+  route('post', '/auth/logout-all', async ({ request, caller }) => {
+    const header = request.headers.get('Authorization');
+    const currentRaw = header?.startsWith('Bearer ') ? header.slice('Bearer '.length) : '';
+    const nowMs = Date.now();
+    const toRevoke: string[] = [];
+    for (const [rawToken, sess] of state.sessions.entries()) {
+      if (
+        sess.user_id === caller.id &&
+        rawToken !== currentRaw &&
+        Date.parse(sess.expires_at) > nowMs
+      ) {
+        toRevoke.push(rawToken);
+      }
+    }
+    for (const rawToken of toRevoke) {
+      state.tokens.delete(rawToken);
+      state.sessions.delete(rawToken);
+    }
+    const revokedCount = toRevoke.length;
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'auth.sessions_revoked_other',
+      resource_kind: 'user',
+      resource_id: caller.id,
+      metadata: {
+        username: caller.username,
+        revoked_count: revokedCount,
+      },
+    });
+    emitMockEvent(caller, {
+      kind: 'user_sessions_revoked',
+      resourceKind: 'user',
+      resourceId: caller.id,
+      summary: `${caller.username} signed out ${revokedCount} other active session(s)`,
+      severity: 'warning',
+      affectedUserIds: [caller.id],
+      excludeOriginTabFromRevocation: true,
+    });
+    return { revoked_count: revokedCount };
   }),
 
   // --- permissions, users & roles (Admin RBAC) ------------------------------------------------

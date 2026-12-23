@@ -409,7 +409,11 @@ where
                 let io = TokioIo::new(stream);
                 let tower_service = app
                     .clone()
-                    .map_request(|req: http::Request<Incoming>| req.map(axum::body::Body::new));
+                    .map_request(move |mut req: http::Request<Incoming>| {
+                        req.extensions_mut()
+                            .insert(axum::extract::ConnectInfo(peer_addr));
+                        req.map(axum::body::Body::new)
+                    });
                 let hyper_service = TowerToHyperService::new(tower_service);
 
                 let conn_shutdown = shutdown_token.clone();

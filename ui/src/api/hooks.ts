@@ -1744,6 +1744,42 @@ export function useVerifyAuditLog() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Active interactive sessions (Account Settings)
+// ---------------------------------------------------------------------------------------------
+
+export function useActiveSessions() {
+  return useQuery({
+    queryKey: ['auth', 'sessions'],
+    queryFn: ({ signal }) => apiCall('get', '/auth/sessions', { signal }),
+  });
+}
+
+export function useRevokeSession() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (sessionId: string) =>
+      apiCall('delete', '/auth/sessions/{id}', { path: { id: sessionId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'sessions'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useLogoutOtherSessions() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => apiCall('post', '/auth/logout-all', {}),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'sessions'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
 // Personal API tokens (Account Settings)
 // ---------------------------------------------------------------------------------------------
 

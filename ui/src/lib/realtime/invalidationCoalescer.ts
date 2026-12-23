@@ -228,6 +228,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       return [
         opTarget(['users']),
         opTarget(['roles']),
+        opTarget(['auth', 'sessions']),
         opTarget(['auth', 'tokens']),
         auditTarget(),
       ];

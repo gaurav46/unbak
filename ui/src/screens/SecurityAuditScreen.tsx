@@ -86,6 +86,8 @@ const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'auth.login',
   'auth.logout',
   'auth.password_changed',
+  'auth.session_revoked',
+  'auth.sessions_revoked_other',
   'auth.token.create',
   'auth.token.revoke',
   'catalog.doc.upsert',

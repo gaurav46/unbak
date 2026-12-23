@@ -401,6 +401,18 @@ fn build_paths() -> Value {
         json!({ "post": op("logout", "auth", "Revoke the caller's current bearer token hash and record an auth.logout audit event", true, json!([]), None, "200", ref_schema("LogoutResponse")) }),
     );
     add(
+        "/api/auth/logout-all",
+        json!({ "post": op("logoutOtherSessions", "auth", "Revoke all active interactive sessions owned by the caller except the current bearer token while preserving personal API tokens, and record an auth.sessions_revoked_other audit event", true, json!([]), None, "200", ref_schema("LogoutOtherSessionsResponse")) }),
+    );
+    add(
+        "/api/auth/sessions",
+        json!({ "get": op("listSessions", "auth", "List active interactive sessions owned by the authenticated user (excluding personal API tokens; raw tokens and hashes are never returned)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("ActiveSessionSummary") })) }),
+    );
+    add(
+        "/api/auth/sessions/{id}",
+        json!({ "delete": op("revokeSession", "auth", "Revoke a single active interactive session owned by the authenticated user without affecting other sessions or personal API tokens, and record an auth.session_revoked audit event", true, json!([id_param.clone()]), None, "200", ref_schema("RevokeSessionResponse")) }),
+    );
+    add(
         "/api/auth/tokens",
         json!({
             "get": op("listApiTokens", "auth", "List the authenticated user's personal API token metadata ordered newest first (secrets and hashes are never returned)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("ApiTokenSummary") })),
@@ -2175,6 +2187,43 @@ fn build_schemas() -> Value {
             "required": ["logged_out"],
             "properties": {
                 "logged_out": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "ActiveSessionSummary",
+        json!({
+            "type": "object",
+            "required": ["id", "device", "client_ip", "created_at", "last_seen_at", "expires_at", "is_current"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "device": { "type": "string", "description": "Sanitized browser/device summary derived from the User-Agent header" },
+                "client_ip": { "type": ["string", "null"], "description": "Sanitized client IP address recorded at sign-in, if available" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "last_seen_at": { "type": "string", "format": "date-time" },
+                "expires_at": { "type": "string", "format": "date-time" },
+                "is_current": { "type": "boolean", "description": "True when this session corresponds to the caller's current bearer token" }
+            }
+        }),
+    );
+    add(
+        "RevokeSessionResponse",
+        json!({
+            "type": "object",
+            "required": ["id", "revoked"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "revoked": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "LogoutOtherSessionsResponse",
+        json!({
+            "type": "object",
+            "required": ["revoked_count"],
+            "properties": {
+                "revoked_count": { "type": "integer", "minimum": 0 }
             }
         }),
     );

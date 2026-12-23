@@ -84,6 +84,7 @@ const ID = {
   notificationChannel: 24,
   notificationDelivery: 25,
   transformPreset: 26,
+  session: 27,
 } as const;
 export { ID as MOCK_ID_KIND };
 
@@ -1070,10 +1071,22 @@ interface MockPersonalApiToken {
   revoked_at: string | null;
 }
 
+export interface MockInteractiveSession {
+  id: string;
+  user_id: string;
+  raw_token: string;
+  device: string;
+  client_ip: string | null;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+}
+
 export interface MockState {
   users: MockUser[];
   roles: RoleRecord[];
   tokens: Map<string, string>;
+  sessions: Map<string, MockInteractiveSession>;
   personalTokens: MockPersonalApiToken[];
   pqc: MockPqcKeyRuntime | null;
   pqcInit: Promise<MockPqcKeyRuntime> | null;
@@ -2371,6 +2384,7 @@ export function createInitialMockState(): MockState {
     })),
     roles: createInitialRoles(),
     tokens: initialTokens,
+    sessions: new Map(),
     personalTokens: seededPersonalTokens,
     pqc: null,
     pqcInit: null,

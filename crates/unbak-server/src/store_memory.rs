@@ -44,15 +44,15 @@ use crate::cron::{CronSchedule, parse_timezone};
 use crate::error::{Result, ServerError};
 use crate::events::RealtimeEventRouteContext;
 use crate::models::{
-    AbortRunRequest, ApiTokenStatus, ApiTokenSummary, ApprovalDecision, ApprovalDecisionRequest,
-    ApprovalQueueEntry, ApprovalRecord, AuditEntry, AuditListResponse, AuditVerifyResponse,
-    BulkPipelineScheduleError, BulkPipelineScheduleRequest, BulkPipelineScheduleResponse,
-    BulkPipelineScheduleSkipped, CatalogResponse, CatalogTableDto, ClassificationLabel,
-    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion,
-    ClonePipelineRequest, ClonePolicyRequest, ColumnAction, CommitRunRequest,
-    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
-    CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport, Connection,
-    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
+    AbortRunRequest, ActiveSessionSummary, ApiTokenStatus, ApiTokenSummary, ApprovalDecision,
+    ApprovalDecisionRequest, ApprovalQueueEntry, ApprovalRecord, AuditEntry, AuditListResponse,
+    AuditVerifyResponse, BulkPipelineScheduleError, BulkPipelineScheduleRequest,
+    BulkPipelineScheduleResponse, BulkPipelineScheduleSkipped, CatalogResponse, CatalogTableDto,
+    ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
+    ClassificationSuggestion, ClonePipelineRequest, ClonePolicyRequest, ColumnAction,
+    CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
+    CompletePartitionRequest, CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport,
+    Connection, ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
     CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
     CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
@@ -66,8 +66,8 @@ use crate::models::{
     EntityType, FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest,
     FailProbeJobRequest, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
     LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
-    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse,
-    MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
+    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutOtherSessionsResponse,
+    LogoutResponse, MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
     MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS,
     MAX_RETRY_MAX_ATTEMPTS, MAX_RETRY_MAX_DELAY_SECS, MIN_RETRY_BACKOFF_MULTIPLIER,
     MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS, NotificationChannel,
@@ -81,11 +81,11 @@ use crate::models::{
     PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
     RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
     ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
-    RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TargetMode,
+    ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
+    RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse,
+    RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
+    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef,
+    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TargetMode,
     TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
@@ -104,17 +104,18 @@ use crate::store::{
     MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, MAX_RUN_LOG_BYTES_PER_RUN,
     MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
     MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewUser, PasswordChangeRevocations,
-    PipelineListParams, RunListParams, RunLogListParams, SchemaChangeListParams,
-    SecretTargetBinding, allowed_credential_secret_purposes_for_target,
-    builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
-    extract_secret_target_binding, format_schema_drift_warning, has_full_admin_permissions,
-    hash_policy_definition, is_allowed_credential_secret_purpose,
-    is_allowed_credential_secret_purpose_for_target, is_allowed_webhook_secret_purpose,
-    is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_server_generated_secret_purpose,
-    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, sanitize_text_bounded_bytes, target_endpoint_changed,
-    validate_api_token_request, validate_api_token_scopes, validate_connection_config,
-    validate_custom_rule_pack, validate_custom_transform_preset,
+    PipelineListParams, RunListParams, RunLogListParams, SESSION_LAST_SEEN_THROTTLE_SECS,
+    SchemaChangeListParams, SecretTargetBinding, SessionClientMetadata,
+    allowed_credential_secret_purposes_for_target, builtin_classification_rule_packs,
+    builtin_transform_presets, compute_schema_drift, extract_secret_target_binding,
+    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
+    is_allowed_credential_secret_purpose, is_allowed_credential_secret_purpose_for_target,
+    is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
+    is_server_generated_secret_purpose, policy_definition_references_change,
+    reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_client_ip,
+    sanitize_error_detail, sanitize_text_bounded_bytes, summarize_user_agent,
+    target_endpoint_changed, validate_api_token_request, validate_api_token_scopes,
+    validate_connection_config, validate_custom_rule_pack, validate_custom_transform_preset,
     validate_notification_channel_name, validate_notification_environments,
     validate_notification_events, validate_notification_pipeline_ids,
     validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
@@ -910,11 +911,60 @@ impl Hash for TokenHashKey {
 }
 
 struct StoredToken {
+    /// Unique identifier for interactive login sessions (`None` for personal API tokens).
+    session_id: Option<Uuid>,
     user_id: Uuid,
+    created_at: Timestamp,
+    last_seen_at: Timestamp,
     expires_at: Timestamp,
+    /// Sanitized browser/device summary for interactive sessions.
+    device: String,
+    /// Sanitized client IP address for interactive sessions, if available.
+    client_ip: Option<String>,
     personal_token_id: Option<Uuid>,
     /// Optional immutable permission subset enforced on every authentication (`None` = inherit all).
     scopes: Option<Vec<Permission>>,
+}
+
+impl StoredToken {
+    fn new_interactive(
+        user_id: Uuid,
+        now: Timestamp,
+        expires_at: Timestamp,
+        metadata: &SessionClientMetadata,
+    ) -> Self {
+        Self {
+            session_id: Some(Uuid::new_v4()),
+            user_id,
+            created_at: now,
+            last_seen_at: now,
+            expires_at,
+            device: summarize_user_agent(metadata.user_agent.as_deref()),
+            client_ip: sanitize_client_ip(metadata.client_ip.as_deref()),
+            personal_token_id: None,
+            scopes: None,
+        }
+    }
+
+    fn new_personal(
+        user_id: Uuid,
+        created_at: Timestamp,
+        expires_at: Timestamp,
+        personal_token_id: Uuid,
+        scopes: Option<Vec<Permission>>,
+    ) -> Self {
+        Self {
+            session_id: None,
+            user_id,
+            created_at,
+            last_seen_at: created_at,
+            expires_at,
+            device: String::new(),
+            client_ip: None,
+            personal_token_id: Some(personal_token_id),
+            scopes,
+        }
+    }
 }
 
 struct StoredPersonalToken {
@@ -4768,14 +4818,15 @@ impl InMemoryStore {
                 id: user_id.to_string(),
             });
         }
+        let now = Timestamp::now();
         guard.insert_token_locked(
             token_hash,
-            StoredToken {
+            StoredToken::new_interactive(
                 user_id,
+                now,
                 expires_at,
-                personal_token_id: None,
-                scopes: None,
-            },
+                &SessionClientMetadata::default(),
+            ),
         );
         Ok(())
     }
@@ -5947,9 +5998,9 @@ impl MetadataStore for InMemoryStore {
     async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<UserProfile> {
         self.token_auth_count.fetch_add(1, Ordering::Relaxed);
         let now = Timestamp::now();
-        let (profile, should_touch) = {
+        let key = TokenHashKey(*token_hash);
+        let (profile, should_touch_personal, should_touch_session) = {
             let guard = self.read()?;
-            let key = TokenHashKey(*token_hash);
             let tok = guard
                 .tokens_by_hash
                 .get(&key)
@@ -5965,7 +6016,7 @@ impl MetadataStore for InMemoryStore {
             if let Some(scopes) = &tok.scopes {
                 profile.permissions.retain(|p| scopes.contains(p));
             }
-            let should_touch = tok.personal_token_id.and_then(|pid| {
+            let should_touch_personal = tok.personal_token_id.and_then(|pid| {
                 let rec = guard.personal_tokens.get(&pid)?;
                 let needs_update = match rec.last_used_at {
                     None => true,
@@ -5975,11 +6026,14 @@ impl MetadataStore for InMemoryStore {
                 };
                 needs_update.then_some(pid)
             });
-            (profile, should_touch)
+            let should_touch_session = tok.personal_token_id.is_none()
+                && (now.as_second() - tok.last_seen_at.as_second()
+                    >= SESSION_LAST_SEEN_THROTTLE_SECS);
+            (profile, should_touch_personal, should_touch_session)
         };
 
         // Best-effort, non-blocking throttled timestamp update: never block or fail auth.
-        if let Some(pid) = should_touch
+        if let Some(pid) = should_touch_personal
             && let Ok(mut wguard) = self.inner.try_write()
             && let Some(rec) = wguard.personal_tokens.get_mut(&pid)
         {
@@ -5994,6 +6048,15 @@ impl MetadataStore for InMemoryStore {
                 self.token_last_used_write_count
                     .fetch_add(1, Ordering::Relaxed);
             }
+        } else if should_touch_session
+            && let Ok(mut wguard) = self.inner.try_write()
+            && let Some(tok) = wguard.tokens_by_hash.get_mut(&key)
+            && tok.personal_token_id.is_none()
+            && now.as_second() - tok.last_seen_at.as_second() >= SESSION_LAST_SEEN_THROTTLE_SECS
+        {
+            tok.last_seen_at = now;
+            self.token_last_used_write_count
+                .fetch_add(1, Ordering::Relaxed);
         }
 
         Ok(profile)
@@ -13094,11 +13157,12 @@ impl MetadataStore for InMemoryStore {
         Ok(secret)
     }
 
-    async fn mint_pqc_session_token(
+    async fn mint_pqc_session_token_with_metadata(
         &self,
         user_id: Uuid,
         _name: &str,
         expires_at: Timestamp,
+        metadata: SessionClientMetadata,
     ) -> Result<ZeroizingSecret> {
         {
             let guard = self.read()?;
@@ -13125,6 +13189,7 @@ impl MetadataStore for InMemoryStore {
         .map_err(|e| ServerError::Internal(format!("PQC token signing task failed: {e}")))??;
 
         let token_hash = hash_bearer_token(&token);
+        let now = Timestamp::now();
         {
             let mut guard = self.write()?;
             let user = guard.users.get(&user_id).ok_or(ServerError::NotFound {
@@ -13138,15 +13203,156 @@ impl MetadataStore for InMemoryStore {
             }
             guard.insert_token_locked(
                 token_hash,
-                StoredToken {
-                    user_id,
-                    expires_at,
-                    personal_token_id: None,
-                    scopes: None,
-                },
+                StoredToken::new_interactive(user_id, now, expires_at, &metadata),
             );
         }
         Ok(token)
+    }
+
+    async fn list_user_sessions(
+        &self,
+        user_id: Uuid,
+        current_token_hash: &[u8; 32],
+    ) -> Result<Vec<ActiveSessionSummary>> {
+        let now = Timestamp::now();
+        let guard = self.read()?;
+        let mut sessions = Vec::new();
+        if let Some(hashes) = guard.user_tokens.get(&user_id) {
+            for key in hashes {
+                let Some(tok) = guard.tokens_by_hash.get(key) else {
+                    continue;
+                };
+                if tok.personal_token_id.is_some() || tok.expires_at <= now {
+                    continue;
+                }
+                let Some(session_id) = tok.session_id else {
+                    continue;
+                };
+                sessions.push(ActiveSessionSummary {
+                    id: session_id,
+                    device: tok.device.clone(),
+                    client_ip: tok.client_ip.clone(),
+                    created_at: tok.created_at,
+                    last_seen_at: tok.last_seen_at,
+                    expires_at: tok.expires_at,
+                    is_current: token_hashes_equal(&key.0, current_token_hash),
+                });
+            }
+        }
+        sessions.sort_by(|a, b| {
+            b.is_current
+                .cmp(&a.is_current)
+                .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(sessions)
+    }
+
+    async fn revoke_user_session(
+        &self,
+        actor: &AuthUser,
+        session_id: Uuid,
+    ) -> Result<RevokeSessionResponse> {
+        let user_id = actor.id();
+        self.audited_write(|guard| {
+            let now = Timestamp::now();
+            guard.prune_expired_tokens_locked(now);
+
+            let matched = guard.user_tokens.get(&user_id).and_then(|hashes| {
+                hashes.iter().find_map(|key| {
+                    let tok = guard.tokens_by_hash.get(key)?;
+                    if tok.personal_token_id.is_none()
+                        && tok.expires_at > now
+                        && tok.session_id == Some(session_id)
+                    {
+                        Some((key.0, tok.device.clone()))
+                    } else {
+                        None
+                    }
+                })
+            });
+
+            let Some((token_hash, device)) = matched else {
+                return Err(ServerError::NotFound {
+                    resource: "session",
+                    id: session_id.to_string(),
+                });
+            };
+
+            guard.revoke_single_token_locked(token_hash);
+            let audit_event = AuditEvent {
+                actor_id: Some(user_id),
+                actor_role: actor.primary_role_label(),
+                action: "auth.session_revoked".to_owned(),
+                resource_kind: "session".to_owned(),
+                resource_id: session_id.to_string(),
+                metadata: json!({
+                    "username": actor.profile.username,
+                    "session_id": session_id,
+                    "device": device
+                }),
+            };
+            Ok((
+                RevokeSessionResponse {
+                    id: session_id,
+                    revoked: true,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn logout_other_sessions(
+        &self,
+        actor: &AuthUser,
+        current_token_hash: &[u8; 32],
+    ) -> Result<LogoutOtherSessionsResponse> {
+        let user_id = actor.id();
+        self.audited_write(|guard| {
+            let now = Timestamp::now();
+            guard.prune_expired_tokens_locked(now);
+
+            let mut to_revoke: Vec<[u8; 32]> = Vec::new();
+            if let Some(hashes) = guard.user_tokens.get(&user_id) {
+                for key in hashes {
+                    let Some(tok) = guard.tokens_by_hash.get(key) else {
+                        continue;
+                    };
+                    if tok.personal_token_id.is_some() {
+                        continue;
+                    }
+                    if token_hashes_equal(&key.0, current_token_hash) {
+                        continue;
+                    }
+                    if tok.expires_at > now {
+                        to_revoke.push(key.0);
+                    }
+                }
+            }
+
+            let mut revoked_count: u32 = 0;
+            for hash in to_revoke {
+                if guard.revoke_single_token_locked(hash) {
+                    revoked_count = revoked_count.saturating_add(1);
+                }
+            }
+
+            let audit_event = AuditEvent {
+                actor_id: Some(user_id),
+                actor_role: actor.primary_role_label(),
+                action: "auth.sessions_revoked_other".to_owned(),
+                resource_kind: "user".to_owned(),
+                resource_id: user_id.to_string(),
+                metadata: json!({
+                    "username": actor.profile.username,
+                    "revoked_count": revoked_count
+                }),
+            };
+            Ok((LogoutOtherSessionsResponse { revoked_count }, audit_event))
+        })
+        .await
     }
 
     async fn create_personal_api_token(
@@ -13247,12 +13453,13 @@ impl MetadataStore for InMemoryStore {
 
             guard.insert_token_locked(
                 token_hash,
-                StoredToken {
+                StoredToken::new_personal(
                     user_id,
+                    created_at,
                     expires_at,
-                    personal_token_id: Some(token_id),
-                    scopes: validated_scopes.clone(),
-                },
+                    token_id,
+                    validated_scopes.clone(),
+                ),
             );
             let stored = StoredPersonalToken {
                 id: token_id,
@@ -17819,12 +18026,12 @@ mod tests {
                 let exp = past - SignedDuration::from_secs(i64::try_from(i % 60).unwrap_or(0));
                 guard.tokens_by_hash.insert(
                     key,
-                    StoredToken {
-                        user_id: revoked_user.id(),
-                        expires_at: exp,
-                        personal_token_id: None,
-                        scopes: None,
-                    },
+                    StoredToken::new_interactive(
+                        revoked_user.id(),
+                        exp,
+                        exp,
+                        &SessionClientMetadata::default(),
+                    ),
                 );
                 guard
                     .user_tokens
@@ -17842,12 +18049,12 @@ mod tests {
             let active_key = TokenHashKey(active_hash);
             guard.tokens_by_hash.insert(
                 active_key,
-                StoredToken {
-                    user_id: active_user.id(),
-                    expires_at: future,
-                    personal_token_id: None,
-                    scopes: None,
-                },
+                StoredToken::new_interactive(
+                    active_user.id(),
+                    Timestamp::now(),
+                    future,
+                    &SessionClientMetadata::default(),
+                ),
             );
             guard
                 .user_tokens
@@ -17861,12 +18068,12 @@ mod tests {
                 let k = TokenHashKey(h);
                 guard.tokens_by_hash.insert(
                     k,
-                    StoredToken {
-                        user_id: *uid,
-                        expires_at: future,
-                        personal_token_id: None,
-                        scopes: None,
-                    },
+                    StoredToken::new_interactive(
+                        *uid,
+                        Timestamp::now(),
+                        future,
+                        &SessionClientMetadata::default(),
+                    ),
                 );
                 guard.user_tokens.entry(*uid).or_default().insert(k);
                 guard.token_expiries.insert((future, h));
@@ -31385,6 +31592,82 @@ mod tests {
                     .saturating_mul(10)
                     .max(std::time::Duration::from_millis(5)),
             "expected 50x policy column growth not to cause linear slowdown: small={small_elapsed:?}, large={large_elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_session_last_seen_at_updates_are_throttled() {
+        let store = InMemoryStore::new();
+        let user = mk_fast_user(&store, "session-throttle-user", vec![Role::Viewer]).await;
+        let user_id = user.id();
+
+        let meta = SessionClientMetadata {
+            user_agent: Some(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    .to_owned(),
+            ),
+            client_ip: Some("198.51.100.14".to_owned()),
+        };
+        let expires_at =
+            Timestamp::from_second(Timestamp::now().as_second() + 3600).expect("expires_at");
+        let token = store
+            .mint_pqc_session_token_with_metadata(user_id, "login", expires_at, meta)
+            .await
+            .expect("mint interactive session");
+        let token_hash = crate::auth::hash_bearer_token(&token);
+
+        let initial_sessions = store
+            .list_user_sessions(user_id, &token_hash)
+            .await
+            .expect("list sessions");
+        assert_eq!(initial_sessions.len(), 1);
+        assert_eq!(initial_sessions[0].device, "Chrome 131 on macOS");
+        assert_eq!(
+            initial_sessions[0].client_ip.as_deref(),
+            Some("198.51.100.14")
+        );
+        let initial_last_seen = initial_sessions[0].last_seen_at;
+
+        // Immediately authenticating within the 300s throttle window must not bump last_seen_at.
+        let authed = store
+            .authenticate_token(&token_hash)
+            .await
+            .expect("authenticate within throttle window");
+        assert_eq!(authed.id, user_id);
+        let after_fast_auth = store
+            .list_user_sessions(user_id, &token_hash)
+            .await
+            .expect("list sessions");
+        assert_eq!(after_fast_auth[0].last_seen_at, initial_last_seen);
+
+        // Backdate last_seen_at beyond SESSION_LAST_SEEN_THROTTLE_SECS and re-authenticate.
+        let stale_ts = Timestamp::from_second(
+            initial_last_seen.as_second() - SESSION_LAST_SEEN_THROTTLE_SECS - 10,
+        )
+        .expect("stale timestamp");
+        {
+            let mut guard = store.write().expect("write lock");
+            let stored = guard
+                .tokens_by_hash
+                .get_mut(&TokenHashKey(token_hash))
+                .expect("stored session");
+            stored.last_seen_at = stale_ts;
+        }
+
+        let authed_stale = store
+            .authenticate_token(&token_hash)
+            .await
+            .expect("authenticate after throttle window");
+        assert_eq!(authed_stale.id, user_id);
+        let refreshed = store
+            .list_user_sessions(user_id, &token_hash)
+            .await
+            .expect("list refreshed sessions");
+        assert!(
+            refreshed[0].last_seen_at > stale_ts,
+            "expected last_seen_at ({:?}) to advance past stale timestamp ({:?})",
+            refreshed[0].last_seen_at,
+            stale_ts
         );
     }
 }

@@ -21,36 +21,37 @@ use crate::auth::{Argon2Limiter, AuthUser, ZeroizingSecret};
 use crate::error::{Result, ServerError};
 use crate::events::RealtimeEventRouteContext;
 use crate::models::{
-    AbortRunRequest, AffectedPolicyRef, ApiTokenSummary, ApprovalDecisionRequest,
-    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
-    BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogColumnDto, CatalogResponse,
-    CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ClonePipelineRequest, ClonePolicyRequest, ColumnAction,
-    CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
-    CompletePartitionRequest, CompleteProbeJobRequest, ComplianceReport, Connection,
-    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
-    CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
-    DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    AbortRunRequest, ActiveSessionSummary, AffectedPolicyRef, ApiTokenSummary,
+    ApprovalDecisionRequest, ApprovalQueueEntry, AuditEntry, AuditListResponse,
+    AuditVerifyResponse, BulkPipelineScheduleRequest, BulkPipelineScheduleResponse,
+    CatalogColumnDto, CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
+    ClassificationRulePackRecord, ClassificationSuggestion, ClonePipelineRequest,
+    ClonePolicyRequest, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
+    CompleteDiscoveryJobResponse, CompletePartitionRequest, CompleteProbeJobRequest,
+    ComplianceReport, Connection, ConnectionOverview, CreateApiTokenRequest,
+    CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
+    CreateNotificationChannelRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    CreateTransformPresetRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
     DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
     DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionOutcome,
     FailPartitionRequest, FailProbeJobRequest, FakeKind, GeneralizeMode, GovernanceReadiness,
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
-    LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse, NotificationChannel,
-    NotificationDelivery, Permission, PermissionOverride, Pipeline, PipelineScheduleStatus, Policy,
-    PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion,
-    PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult,
-    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
-    ReportProbeProgressRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
-    RunLogLevel, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
-    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, TransformParams, TransformPresetRecord,
+    LeasedProbeJob, LeasedWork, LineageEdge, LogoutOtherSessionsResponse, LogoutResponse,
+    NotificationChannel, NotificationDelivery, Permission, PermissionOverride, Pipeline,
+    PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
+    PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
+    ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
+    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartPostJobRequest, StartRunRequest, TransformParams, TransformPresetRecord,
     UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
     UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
     UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
@@ -779,6 +780,169 @@ pub fn validate_notification_environments(
 /// Minimum interval (in seconds) between consecutive `last_used_at` updates for the same
 /// personal API token (5 minutes) so read-heavy traffic does not contend on writes.
 pub const API_TOKEN_LAST_USED_THROTTLE_SECS: i64 = 300;
+
+/// Minimum interval (in seconds) between consecutive `last_seen_at` updates for the same
+/// interactive session (5 minutes), matching [`API_TOKEN_LAST_USED_THROTTLE_SECS`].
+pub const SESSION_LAST_SEEN_THROTTLE_SECS: i64 = API_TOKEN_LAST_USED_THROTTLE_SECS;
+
+/// Maximum character length stored for a sanitized interactive session device summary.
+pub const MAX_SESSION_DEVICE_LEN: usize = 128;
+
+/// Maximum character length accepted when parsing an interactive session client IP address.
+pub const MAX_SESSION_CLIENT_IP_LEN: usize = 64;
+
+/// Sanitized client metadata captured when minting an interactive login session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionClientMetadata {
+    /// Raw or pre-sanitized `User-Agent` header value (sanitized before storage).
+    pub user_agent: Option<String>,
+    /// Raw or pre-sanitized client IP address (validated and canonicalized before storage).
+    pub client_ip: Option<String>,
+}
+
+fn sanitize_header_text(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_ws = true;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if count >= max_len {
+            break;
+        }
+        if ch.is_control() || matches!(ch, '<' | '>' | '"' | '\'' | '`' | '\\') {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                count += 1;
+                prev_ws = true;
+            }
+            continue;
+        }
+        out.push(ch);
+        count += 1;
+        prev_ws = false;
+    }
+    out.trim_end().to_owned()
+}
+
+fn extract_product_major(ua: &str, marker: &str) -> Option<String> {
+    let idx = ua.find(marker)?;
+    let rest = &ua[idx + marker.len()..];
+    let digits: String = rest
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .take(8)
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(digits)
+    }
+}
+
+fn extract_product_version(ua: &str, marker: &str) -> Option<String> {
+    let idx = ua.find(marker)?;
+    let rest = &ua[idx + marker.len()..];
+    let ver: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .take(16)
+        .collect();
+    if ver.is_empty() { None } else { Some(ver) }
+}
+
+/// Parse and sanitize a `User-Agent` header into a bounded, human-readable device summary.
+#[must_use]
+pub fn summarize_user_agent(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return "Unknown browser".to_owned();
+    };
+    let cleaned = sanitize_header_text(raw, 512);
+    if cleaned.is_empty() {
+        return "Unknown browser".to_owned();
+    }
+
+    let browser = if let Some(v) = extract_product_major(&cleaned, "Edg/")
+        .or_else(|| extract_product_major(&cleaned, "EdgA/"))
+        .or_else(|| extract_product_major(&cleaned, "EdgiOS/"))
+    {
+        Some(format!("Edge {v}"))
+    } else if let Some(v) = extract_product_major(&cleaned, "OPR/") {
+        Some(format!("Opera {v}"))
+    } else if let Some(v) = extract_product_major(&cleaned, "Firefox/")
+        .or_else(|| extract_product_major(&cleaned, "FxiOS/"))
+    {
+        Some(format!("Firefox {v}"))
+    } else if let Some(v) = extract_product_major(&cleaned, "Chrome/")
+        .or_else(|| extract_product_major(&cleaned, "CriOS/"))
+    {
+        Some(format!("Chrome {v}"))
+    } else if cleaned.contains("Safari/") {
+        if let Some(v) = extract_product_major(&cleaned, "Version/") {
+            Some(format!("Safari {v}"))
+        } else {
+            Some("Safari".to_owned())
+        }
+    } else if let Some(v) = extract_product_version(&cleaned, "curl/") {
+        Some(format!("curl {v}"))
+    } else {
+        extract_product_version(&cleaned, "unbak-cli/").map(|v| format!("unbak-cli {v}"))
+    };
+
+    let os = if cleaned.contains("iPhone") || cleaned.contains("iPad") {
+        Some("iOS")
+    } else if cleaned.contains("Android") {
+        Some("Android")
+    } else if cleaned.contains("Windows") {
+        Some("Windows")
+    } else if cleaned.contains("Macintosh") || cleaned.contains("Mac OS X") {
+        Some("macOS")
+    } else if cleaned.contains("Ubuntu") {
+        Some("Ubuntu Linux")
+    } else if cleaned.contains("Linux") {
+        Some("Linux")
+    } else {
+        None
+    };
+
+    let summary = match (browser, os) {
+        (Some(b), Some(o)) => format!("{b} on {o}"),
+        (Some(b), None) => b,
+        (None, Some(o)) => format!("Browser on {o}"),
+        (None, None) => cleaned,
+    };
+
+    sanitize_header_text(&summary, MAX_SESSION_DEVICE_LEN)
+}
+
+/// Validate, bound, and canonicalize a client IP address string (returns `None` if invalid).
+#[must_use]
+pub fn sanitize_client_ip(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let first_hop = raw.split(',').next()?.trim();
+    if first_hop.is_empty() || first_hop.len() > MAX_SESSION_CLIENT_IP_LEN {
+        return None;
+    }
+    if first_hop.chars().any(char::is_control) {
+        return None;
+    }
+    if let Ok(ip) = first_hop.parse::<std::net::IpAddr>() {
+        return Some(ip.to_string());
+    }
+    if let Ok(sock) = first_hop.parse::<std::net::SocketAddr>() {
+        return Some(sock.ip().to_string());
+    }
+    let unbracketed = first_hop
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'));
+    if let Some(inner) = unbracketed
+        && let Ok(ip) = inner.parse::<std::net::IpAddr>()
+    {
+        return Some(ip.to_string());
+    }
+    None
+}
 
 /// Validate and normalize optional permission-subset `scopes` for a personal API token.
 ///
@@ -1777,7 +1941,55 @@ pub trait MetadataStore: Send + Sync {
         user_id: Uuid,
         name: &str,
         expires_at: Timestamp,
+    ) -> Result<ZeroizingSecret> {
+        self.mint_pqc_session_token_with_metadata(
+            user_id,
+            name,
+            expires_at,
+            SessionClientMetadata::default(),
+        )
+        .await
+    }
+
+    /// Mint and persist an `ML-DSA-65` signed interactive session token (`unbak_pqt_...`) with
+    /// sanitized client device and IP metadata for self-service session inventory.
+    async fn mint_pqc_session_token_with_metadata(
+        &self,
+        user_id: Uuid,
+        name: &str,
+        expires_at: Timestamp,
+        metadata: SessionClientMetadata,
     ) -> Result<ZeroizingSecret>;
+
+    /// List active interactive sessions owned by `user_id` (excluding personal API tokens),
+    /// flagging the session matching `current_token_hash` with `is_current: true`.
+    ///
+    /// Never returns raw bearer tokens or SHA-256 token hashes.
+    async fn list_user_sessions(
+        &self,
+        user_id: Uuid,
+        current_token_hash: &[u8; 32],
+    ) -> Result<Vec<ActiveSessionSummary>>;
+
+    /// Revoke a single active interactive session owned by `actor` without affecting other
+    /// sessions or personal API tokens, appending a signed `auth.session_revoked` audit entry.
+    ///
+    /// Returns [`ServerError::NotFound`] if `session_id` does not exist, has expired, belongs to
+    /// another user, or refers to a personal API token.
+    async fn revoke_user_session(
+        &self,
+        actor: &AuthUser,
+        session_id: Uuid,
+    ) -> Result<RevokeSessionResponse>;
+
+    /// Revoke all active interactive sessions owned by `actor` except `current_token_hash`,
+    /// preserving personal API tokens, and append a signed `auth.sessions_revoked_other` audit
+    /// entry.
+    async fn logout_other_sessions(
+        &self,
+        actor: &AuthUser,
+        current_token_hash: &[u8; 32],
+    ) -> Result<LogoutOtherSessionsResponse>;
 
     /// Mint and persist a named personal `ML-DSA-65` API token (`unbak_pqt_...`) for `actor`,
     /// enforcing the per-user active token cap ([`MAX_ACTIVE_API_TOKENS_PER_USER`]) and recording

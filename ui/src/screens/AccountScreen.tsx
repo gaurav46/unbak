@@ -5,14 +5,23 @@ import {
   ChevronDown,
   Copy,
   KeyRound,
+  Monitor,
   Plus,
   Terminal,
   X,
 } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type SubmitEvent } from 'react';
 import { errorMessage } from '../api/client';
-import { useApiTokens, useCreateApiToken, useRevokeApiToken } from '../api/hooks';
+import {
+  useActiveSessions,
+  useApiTokens,
+  useCreateApiToken,
+  useLogoutOtherSessions,
+  useRevokeApiToken,
+  useRevokeSession,
+} from '../api/hooks';
 import type {
+  ActiveSessionSummary,
   ApiTokenStatus,
   ApiTokenSummary,
   CreateApiTokenResponse,
@@ -235,6 +244,95 @@ export function getExpiryInfo(tok: ApiTokenSummary, nowMs = Date.now()): ExpiryI
     expiringSoon: remainingDays <= EXPIRING_SOON_DAYS,
     expired: false,
   };
+}
+
+function formatUtcDateTime(date: Date): string {
+  return `${date.toLocaleString('en-US', {
+    month: 'short',
+    day: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'UTC',
+  })} UTC`;
+}
+
+function formatSessionSignedIn(
+  iso: string,
+  nowMs = Date.now(),
+): { label: string; exactUtc: string } {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return { label: iso, exactUtc: iso };
+  }
+  const now = new Date(nowMs);
+  const sameUtcDay =
+    date.getUTCFullYear() === now.getUTCFullYear() &&
+    date.getUTCMonth() === now.getUTCMonth() &&
+    date.getUTCDate() === now.getUTCDate();
+  const timePart = date.toLocaleTimeString('en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'UTC',
+  });
+  const exactUtc = formatUtcDateTime(date);
+  if (sameUtcDay) {
+    return { label: `Today, ${timePart} UTC`, exactUtc };
+  }
+  const monthDay = date.toLocaleDateString('en-US', {
+    month: 'short',
+    day: '2-digit',
+    timeZone: 'UTC',
+  });
+  return { label: `${monthDay}, ${timePart} UTC`, exactUtc };
+}
+
+function formatSessionLastSeen(
+  iso: string,
+  nowMs = Date.now(),
+): { label: string; exactUtc: string; isJustNow: boolean } {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return { label: iso, exactUtc: iso, isJustNow: false };
+  }
+  const exactUtc = formatUtcDateTime(date);
+  const diffMs = Math.max(0, nowMs - date.getTime());
+  if (diffMs < MS_PER_MINUTE) {
+    return { label: 'Just now', exactUtc, isJustNow: true };
+  }
+  if (diffMs < MS_PER_HOUR) {
+    const mins = Math.floor(diffMs / MS_PER_MINUTE);
+    return { label: `${mins}m ago`, exactUtc, isJustNow: false };
+  }
+  if (diffMs < MS_PER_DAY) {
+    const hours = Math.floor(diffMs / MS_PER_HOUR);
+    return { label: `${hours}h ago`, exactUtc, isJustNow: false };
+  }
+  return { label: formatDate(iso), exactUtc, isJustNow: false };
+}
+
+function formatSessionExpiry(iso: string, nowMs = Date.now()): { label: string; exactUtc: string } {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return { label: iso, exactUtc: iso };
+  }
+  const exactUtc = formatUtcDateTime(date);
+  const remainingMs = date.getTime() - nowMs;
+  if (remainingMs <= 0) {
+    return { label: 'Expired', exactUtc };
+  }
+  if (remainingMs < MS_PER_MINUTE) {
+    return { label: 'In <1m', exactUtc };
+  }
+  const totalMinutes = Math.floor(remainingMs / MS_PER_MINUTE);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours === 0) {
+    return { label: `In ${minutes}m`, exactUtc };
+  }
+  return { label: `In ${hours}h ${String(minutes).padStart(2, '0')}m`, exactUtc };
 }
 
 function TokenStatusBadge({ status }: { status: ApiTokenStatus }) {
@@ -576,6 +674,9 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
   const tokensQuery = useApiTokens();
   const createToken = useCreateApiToken();
   const revokeToken = useRevokeApiToken();
+  const sessionsQuery = useActiveSessions();
+  const revokeSession = useRevokeSession();
+  const logoutOtherSessions = useLogoutOtherSessions();
 
   const [createOpen, setCreateOpen] = useState(false);
   const [tokenName, setTokenName] = useState('');
@@ -601,6 +702,11 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
   const [revokedConfirmation, setRevokedConfirmation] = useState<string | null>(null);
   const [revokedRevealNotice, setRevokedRevealNotice] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [sessionConfirmation, setSessionConfirmation] = useState<string | null>(null);
+  const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
+  const [signingOutOthers, setSigningOutOthers] = useState(false);
+  const sessionsHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
   const modalTitleId = useId();
   const modalDescId = useId();
@@ -1003,6 +1109,48 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
     }
   }
 
+  const sessions = sessionsQuery.data ?? [];
+  const otherSessionsCount = sessions.filter((s) => !s.is_current).length;
+
+  async function handleRevokeSession(session: ActiveSessionSummary) {
+    setSessionError(null);
+    setRevokingSessionId(session.id);
+    try {
+      await revokeSession.mutateAsync(session.id);
+      if (!mountedRef.current) return;
+      const msg = `Revoked session on ${session.device}.`;
+      setSessionConfirmation(msg);
+      announce(msg);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setSessionError(errorMessage(err));
+    } finally {
+      if (mountedRef.current) {
+        setRevokingSessionId(null);
+      }
+    }
+  }
+
+  async function handleLogoutOtherSessions() {
+    setSessionError(null);
+    setSigningOutOthers(true);
+    try {
+      const res = await logoutOtherSessions.mutateAsync();
+      if (!mountedRef.current) return;
+      const count = res.revoked_count;
+      const msg = count === 1 ? 'Signed out 1 other device.' : `Signed out ${count} other devices.`;
+      setSessionConfirmation(msg);
+      announce(msg);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setSessionError(errorMessage(err));
+    } finally {
+      if (mountedRef.current) {
+        setSigningOutOthers(false);
+      }
+    }
+  }
+
   return (
     <div className="max-w-5xl w-full mx-auto space-y-5">
       {/* User identity card */}
@@ -1087,6 +1235,194 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                 </p>
               )}
             </div>
+          )}
+        </div>
+      </section>
+
+      {/* Active Sessions card */}
+      <section
+        aria-labelledby="active-sessions-heading"
+        className="rounded-2xl border border-outline-variant bg-surface shadow-sm overflow-hidden"
+      >
+        <div className="px-6 py-5 border-b border-outline-variant flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2
+              id="active-sessions-heading"
+              ref={sessionsHeadingRef}
+              tabIndex={-1}
+              className="text-base font-semibold text-on-surface focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+            >
+              Active Sessions
+            </h2>
+            <p className="text-xs text-on-surface-variant mt-0.5">
+              Interactive browser sessions expire after 12 hours. Revoking sessions does not affect
+              personal API tokens.
+            </p>
+          </div>
+          <InlineConfirmAction
+            triggerLabel="Sign out other devices"
+            triggerDisabled={otherSessionsCount === 0 || signingOutOthers}
+            triggerTitle={
+              otherSessionsCount === 0
+                ? 'No other active sessions to sign out'
+                : 'Sign out all other active interactive sessions'
+            }
+            confirmLabel="Confirm sign out"
+            confirmPendingLabel="Signing out…"
+            cancelLabel="Cancel"
+            confirmGroupLabel="Confirm signing out other devices"
+            pending={signingOutOthers}
+            onConfirm={handleLogoutOtherSessions}
+            fallbackFocusRef={sessionsHeadingRef}
+            triggerClassName="inline-flex h-9 items-center justify-center rounded-full border border-rose-600 bg-rose-50/70 dark:bg-rose-950/30 px-4 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-100/80 dark:hover:bg-rose-950/60 transition-colors whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
+          />
+        </div>
+
+        <div className="p-6 space-y-4">
+          {sessionError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-900"
+            >
+              {sessionError}
+            </div>
+          )}
+
+          {sessionConfirmation && (
+            <div
+              role="status"
+              data-testid="session-revoke-confirmation-banner"
+              className="flex items-center justify-between gap-4 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+                <span className="break-words">{sessionConfirmation}</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss session revocation confirmation"
+                onClick={() => {
+                  setSessionConfirmation(null);
+                  restoreFocusOrFallback(sessionsHeadingRef);
+                }}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-emerald-900 hover:bg-emerald-100 transition-colors shrink-0"
+              >
+                <span>Dismiss</span>
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
+          {sessionsQuery.isError ? (
+            <QueryErrorBanner
+              error={sessionsQuery.error}
+              title="Failed to load active sessions"
+              onRetry={() => void sessionsQuery.refetch()}
+              isRetrying={sessionsQuery.isFetching}
+            />
+          ) : sessionsQuery.isLoading ? (
+            <LoadingStatus className="py-8 text-center text-sm text-on-surface-variant">
+              Loading active sessions…
+            </LoadingStatus>
+          ) : sessions.length === 0 ? (
+            <EmptyState
+              icon={Monitor}
+              title="No active interactive sessions"
+              description="Interactive browser sessions appear here when you sign in. Personal API tokens are managed separately below."
+            />
+          ) : (
+            <ScrollableRegion axis="x" ariaLabel="Active sessions table">
+              <table aria-label="Active sessions" className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-outline-variant text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant">
+                    <th scope="col" className="py-3 pr-4">
+                      Device
+                    </th>
+                    <th scope="col" className="py-3 px-4">
+                      IP Address
+                    </th>
+                    <th scope="col" className="py-3 px-4">
+                      Signed In
+                    </th>
+                    <th scope="col" className="py-3 px-4">
+                      Last Seen
+                    </th>
+                    <th scope="col" className="py-3 px-4">
+                      Expires
+                    </th>
+                    <th scope="col" className="py-3 pl-4 text-right">
+                      Actions
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-outline-variant text-sm">
+                  {sessions.map((session) => {
+                    const signedIn = formatSessionSignedIn(session.created_at);
+                    const lastSeen = formatSessionLastSeen(session.last_seen_at);
+                    const expires = formatSessionExpiry(session.expires_at);
+                    const isRevoking = revokingSessionId === session.id;
+                    return (
+                      <tr
+                        key={session.id}
+                        className="hover:bg-surface-container-low/60 transition-colors"
+                      >
+                        <td className="py-4 pr-4">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-medium text-on-surface">{session.device}</span>
+                            {session.is_current && (
+                              <span className="inline-flex items-center rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-900">
+                                Current session
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-4 px-4 font-mono text-xs text-on-surface tabular-nums whitespace-nowrap">
+                          {session.client_ip ?? '—'}
+                        </td>
+                        <td className="py-4 px-4 text-xs text-on-surface-variant whitespace-nowrap">
+                          <time dateTime={session.created_at} title={signedIn.exactUtc}>
+                            {signedIn.label}
+                          </time>
+                        </td>
+                        <td
+                          className={`py-4 px-4 text-xs whitespace-nowrap ${
+                            lastSeen.isJustNow
+                              ? 'font-medium text-on-surface'
+                              : 'text-on-surface-variant'
+                          }`}
+                        >
+                          <time dateTime={session.last_seen_at} title={lastSeen.exactUtc}>
+                            {lastSeen.label}
+                          </time>
+                        </td>
+                        <td className="py-4 px-4 text-xs text-on-surface-variant whitespace-nowrap">
+                          <time dateTime={session.expires_at} title={expires.exactUtc}>
+                            {expires.label}
+                          </time>
+                        </td>
+                        <td className="py-4 pl-4 text-right whitespace-nowrap">
+                          {session.is_current ? (
+                            <span className="text-xs font-medium text-on-surface-variant">
+                              Current
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isRevoking || signingOutOthers}
+                              aria-label={`Revoke session ${session.device}`}
+                              onClick={() => void handleRevokeSession(session)}
+                              className="inline-flex h-8 items-center justify-center rounded-full border border-outline-variant bg-surface px-3.5 text-xs font-medium text-on-surface hover:border-primary hover:text-primary transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                              {isRevoking ? 'Revoking…' : 'Revoke'}
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </ScrollableRegion>
           )}
         </div>
       </section>
@@ -1563,7 +1899,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             />
           ) : (
             <ScrollableRegion axis="x" ariaLabel="Personal API tokens table">
-              <table className="w-full text-left border-collapse">
+              <table aria-label="Personal API tokens" className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-outline-variant text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant">
                     <th scope="col" className="py-3 pr-4">
