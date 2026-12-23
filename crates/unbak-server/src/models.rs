@@ -4901,7 +4901,7 @@ impl fmt::Display for NotificationChannelKind {
 }
 
 /// TLS transport security mode for the workspace SMTP relay.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SmtpTlsMode {
     /// Upgrade plaintext connection via STARTTLS (typically port 587).
