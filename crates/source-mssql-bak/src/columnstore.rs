@@ -284,6 +284,7 @@ impl ColumnstoreDictionary {
     ///
     /// # Errors
     /// Returns [`BakError::Overflow`] if entry count or item length exceeds `u32::MAX`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn to_bytes(&self) -> BakResult<Vec<u8>> {
         let value_kind: u8 = match self {
             Self::Int64(_) => 1,
@@ -1324,6 +1325,7 @@ pub fn plan_rowgroup_partitions(
 /// # Errors
 /// Returns [`BakError::InvalidColumnstore`] or [`BakError::Overflow`] on invalid bit width or
 /// oversized counts.
+#[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::too_many_arguments)]
 pub fn encode_bitpacked_segment(
     segment_id: u32,
@@ -1400,6 +1402,7 @@ pub fn encode_bitpacked_segment(
 /// # Errors
 /// Returns [`BakError::InvalidColumnstore`] or [`BakError::Overflow`] on zero-length runs or
 /// overflow.
+#[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::too_many_arguments)]
 pub fn encode_rle_segment(
     segment_id: u32,
@@ -1463,6 +1466,7 @@ pub fn encode_rle_segment(
     )
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::too_many_arguments)]
 fn assemble_segment_bytes(
     encoding_tag: u8,

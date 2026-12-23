@@ -106,8 +106,14 @@ import { PermissionNotice } from '../components/PermissionNotice';
 import {
   PostJobScriptsEditor,
   draftsToPostJobScriptInputs,
+  getPostJobListErrorId,
+  getPostJobScriptFieldId,
   postJobScriptsToDrafts,
+  refreshPostJobScriptsValidation,
+  validatePostJobScripts,
   type PostJobScriptDraft,
+  type PostJobScriptFocusRequest,
+  type PostJobScriptsValidationResult,
 } from '../components/PostJobScriptsEditor';
 import { ProgressBar, type ProgressBarTone } from '../components/ProgressBar';
 import { ScrollableRegion } from '../components/ScrollableRegion';
@@ -144,10 +150,12 @@ import {
   formatTimestamp,
 } from '../lib/format';
 import {
-  buildTableRollups,
+  buildStaticTableRollups,
   computeElapsedSeconds,
+  evaluateTableRollupMetrics,
   formatElapsedDuration,
   formatRunThroughput,
+  type StaticTableRollup,
   type TableRollupStatus,
 } from '../lib/runMetrics';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
@@ -155,6 +163,7 @@ import { buildAbsoluteRouteUrl, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
+import { useLiveClock } from '../lib/useLiveClock';
 
 const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
   'planned',
@@ -785,6 +794,10 @@ export function PipelinesRunsScreen({
     isVisible: isBulkScheduleBarVisible,
     returnFocusRef: pipelineSearchRef,
   });
+  const armFilterClearFocus = useDismissFocusRestore({
+    isVisible: hasPipelineFilters,
+    returnFocusRef: pipelineSearchRef,
+  });
 
   const handleClearSelection = () => {
     armBulkFocusRestore();
@@ -1129,6 +1142,7 @@ export function PipelinesRunsScreen({
                 action={{
                   label: 'Clear Filters',
                   onClick: () => {
+                    armFilterClearFocus();
                     setPipelineSearch('');
                     setPipelineScheduleFilter('');
                   },
@@ -2830,6 +2844,12 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>(() =>
     postJobScriptsToDrafts(pipeline.post_job_scripts ?? []),
   );
+  const [postJobValidation, setPostJobValidation] = useState<PostJobScriptsValidationResult | null>(
+    null,
+  );
+  const [postJobFocusRequest, setPostJobFocusRequest] = useState<PostJobScriptFocusRequest | null>(
+    null,
+  );
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -2861,6 +2881,26 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
       focusFieldById(`edit-pipeline-schedule-cron-${pipeline.id}`);
       return;
     }
+    const scriptValidation = validatePostJobScripts(postJobScripts);
+    if (!scriptValidation.isValid) {
+      setPostJobValidation(scriptValidation);
+      const idPrefix = `edit-pipeline-${pipeline.id}`;
+      const fieldId =
+        scriptValidation.firstInvalidIndex !== null && scriptValidation.firstInvalidField !== null
+          ? getPostJobScriptFieldId(
+              idPrefix,
+              scriptValidation.firstInvalidIndex,
+              scriptValidation.firstInvalidField,
+            )
+          : getPostJobListErrorId(idPrefix);
+      setPostJobFocusRequest((prev) => ({
+        clientKey: scriptValidation.firstInvalidClientKey,
+        fieldId,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+      return;
+    }
+    setPostJobValidation(null);
     setError(null);
     update.mutate(
       {
@@ -2982,12 +3022,16 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
         <div className="sm:col-span-2">
           <PostJobScriptsEditor
             idPrefix={`edit-pipeline-${pipeline.id}`}
+            headingLevel="h4"
             scripts={postJobScripts}
             onChange={(next) => {
               setPostJobScripts(next);
+              setPostJobValidation((prev) => refreshPostJobScriptsValidation(prev, next));
               setError(null);
             }}
             disabled={update.isPending}
+            validation={postJobValidation}
+            focusRequest={postJobFocusRequest}
           />
         </div>
       </div>
@@ -3486,6 +3530,12 @@ function CreatePipelineForm({
     DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
   );
   const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>([]);
+  const [postJobValidation, setPostJobValidation] = useState<PostJobScriptsValidationResult | null>(
+    null,
+  );
+  const [postJobFocusRequest, setPostJobFocusRequest] = useState<PostJobScriptFocusRequest | null>(
+    null,
+  );
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -3522,6 +3572,26 @@ function CreatePipelineForm({
       focusFieldById('create-pipeline-schedule-cron');
       return;
     }
+    const scriptValidation = validatePostJobScripts(postJobScripts);
+    if (!scriptValidation.isValid) {
+      setPostJobValidation(scriptValidation);
+      const idPrefix = 'create-pipeline';
+      const fieldId =
+        scriptValidation.firstInvalidIndex !== null && scriptValidation.firstInvalidField !== null
+          ? getPostJobScriptFieldId(
+              idPrefix,
+              scriptValidation.firstInvalidIndex,
+              scriptValidation.firstInvalidField,
+            )
+          : getPostJobListErrorId(idPrefix);
+      setPostJobFocusRequest((prev) => ({
+        clientKey: scriptValidation.firstInvalidClientKey,
+        fieldId,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+      return;
+    }
+    setPostJobValidation(null);
     if (!policy || effectiveVersion === null) return;
     setError(null);
     create.mutate(
@@ -3754,12 +3824,16 @@ function CreatePipelineForm({
       <div className="sm:col-span-2">
         <PostJobScriptsEditor
           idPrefix="create-pipeline"
+          headingLevel="h3"
           scripts={postJobScripts}
           onChange={(next) => {
             setPostJobScripts(next);
+            setPostJobValidation((prev) => refreshPostJobScriptsValidation(prev, next));
             setError(null);
           }}
           disabled={create.isPending}
+          validation={postJobValidation}
+          focusRequest={postJobFocusRequest}
         />
       </div>
       <p className="sm:col-span-2 text-slate-500">
@@ -3788,7 +3862,7 @@ function CreatePipelineForm({
 }
 
 const PARTITION_TABLE_GRID_COLS =
-  'grid-cols-[minmax(160px,1.2fr)_minmax(130px,1fr)_84px_minmax(110px,0.9fr)_minmax(170px,1.5fr)_92px_96px]';
+  'grid-cols-[minmax(160px,1.2fr)_minmax(180px,1.2fr)_84px_92px_minmax(110px,0.9fr)_minmax(170px,1.5fr)_92px_108px]';
 const COMPLIANCE_TABLE_GRID_COLS =
   'grid-cols-[minmax(160px,1.2fr)_minmax(160px,1.2fr)_minmax(120px,0.9fr)_minmax(140px,1fr)]';
 const PARTITION_ROW_ESTIMATE_PX = 44;
@@ -3800,6 +3874,8 @@ interface RunPartitionRowProps {
   rowIndex: number;
   start: number;
   size: number;
+  runActive: boolean;
+  runFinishedAt: string | null | undefined;
   canRetryStatus: boolean;
   canExecute: boolean;
   hasActiveStage: boolean;
@@ -3815,6 +3891,8 @@ const RunPartitionRow = memo(function RunPartitionRow({
   rowIndex,
   start,
   size,
+  runActive,
+  runFinishedAt,
   canRetryStatus,
   canExecute,
   hasActiveStage,
@@ -3825,7 +3903,8 @@ const RunPartitionRow = memo(function RunPartitionRow({
   measureRef,
 }: RunPartitionRowProps) {
   const isFailed = p.status === 'failed';
-  const canRetryRow = isFailed && canRetryStatus;
+  const isRetrying = p.status === 'pending' && Boolean(p.next_attempt_at);
+  const canRetryRow = (isFailed || isRetrying) && canRetryStatus;
 
   return (
     <div
@@ -3842,7 +3921,7 @@ const RunPartitionRow = memo(function RunPartitionRow({
         transform: `translateY(${start}px)`,
       }}
       className={`grid ${PARTITION_TABLE_GRID_COLS} items-center border-b border-slate-100 ${
-        isFailed ? 'bg-rose-50/70' : 'bg-white'
+        isFailed ? 'bg-rose-50/70' : isRetrying ? 'bg-amber-50/60' : 'bg-white'
       }`}
     >
       <div role="cell" aria-colindex={1} className="px-3 py-2 font-mono truncate">
@@ -3853,36 +3932,57 @@ const RunPartitionRow = memo(function RunPartitionRow({
           className={
             isFailed
               ? 'inline-flex items-center rounded-lg bg-rose-100 px-2 py-0.5 font-semibold text-rose-900'
-              : p.status === 'completed'
-                ? 'inline-flex items-center rounded-lg bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900'
-                : undefined
+              : isRetrying
+                ? 'inline-flex items-center rounded-lg bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 tabular-nums'
+                : p.status === 'completed'
+                  ? 'inline-flex items-center rounded-lg bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900'
+                  : p.status === 'leased'
+                    ? 'inline-flex items-center rounded-lg bg-indigo-100 px-2 py-0.5 font-semibold text-indigo-900'
+                    : undefined
           }
         >
-          {p.status}
+          {isRetrying && p.next_attempt_at ? (
+            <RetryCountdownLabel nextAttemptAt={p.next_attempt_at} active={runActive} />
+          ) : (
+            p.status
+          )}
           {p.error_kind ? ` (${p.error_kind})` : ''}
         </span>
       </div>
       <div role="cell" aria-colindex={3} className="px-3 py-2 tabular-nums">
         {p.attempts}/{p.max_attempts}
       </div>
-      <div role="cell" aria-colindex={4} className="px-3 py-2 font-mono truncate">
+      <div
+        role="cell"
+        aria-colindex={4}
+        className="px-3 py-2 text-right tabular-nums whitespace-nowrap"
+      >
+        <PartitionDurationValue
+          startedAt={p.started_at}
+          finishedAt={p.finished_at ?? runFinishedAt}
+          runActive={runActive}
+        />
+      </div>
+      <div role="cell" aria-colindex={5} className="px-3 py-2 font-mono truncate">
         {p.lease_owner ?? '—'}
       </div>
       <div
         role="cell"
-        aria-colindex={5}
+        aria-colindex={6}
         className={
           p.error_detail
-            ? 'px-3 py-2 font-mono text-rose-800 break-words'
+            ? isRetrying
+              ? 'px-3 py-2 font-mono text-amber-900 break-words'
+              : 'px-3 py-2 font-mono text-rose-800 break-words'
             : 'px-3 py-2 text-slate-500'
         }
       >
         {p.error_detail ?? '—'}
       </div>
-      <div role="cell" aria-colindex={6} className="px-3 py-2 text-right tabular-nums">
+      <div role="cell" aria-colindex={7} className="px-3 py-2 text-right tabular-nums">
         {p.write_manifest ? formatNumber(p.write_manifest.rows_out) : '—'}
       </div>
-      <div role="cell" aria-colindex={7} className="px-3 py-2 text-right whitespace-nowrap">
+      <div role="cell" aria-colindex={8} className="px-3 py-2 text-right whitespace-nowrap">
         {canRetryRow ? (
           <ActionButton
             tone="outlined-primary"
@@ -3891,10 +3991,14 @@ const RunPartitionRow = memo(function RunPartitionRow({
             pending={isRetryPending && isRetryingThisPartition}
             pendingLabel="Retrying…"
             onClick={() => onRetryPartition(p.partition_id)}
-            aria-label={`Retry partition ${p.partition_id}`}
+            aria-label={
+              isRetrying
+                ? `Retry Now for partition ${p.partition_id}`
+                : `Retry partition ${p.partition_id}`
+            }
             className="rounded-full px-2.5 py-1 text-xs font-semibold"
           >
-            Retry
+            {isRetrying ? 'Retry Now' : 'Retry'}
           </ActionButton>
         ) : (
           <span className="text-slate-400">—</span>
@@ -3907,6 +4011,8 @@ const RunPartitionRow = memo(function RunPartitionRow({
 interface RunPartitionsTableProps {
   partitions: readonly RunPartition[];
   runStatus: RunStatus;
+  runActive: boolean;
+  runFinishedAt: string | null | undefined;
   canExecute: boolean;
   hasActiveStage: boolean;
   isRetryPending: boolean;
@@ -3918,6 +4024,8 @@ interface RunPartitionsTableProps {
 const RunPartitionsTable = memo(function RunPartitionsTable({
   partitions,
   runStatus,
+  runActive,
+  runFinishedAt,
   canExecute,
   hasActiveStage,
   isRetryPending,
@@ -3934,7 +4042,7 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
     getScrollElement: () => scrollContainerRef.current,
     estimateSize: () => PARTITION_ROW_ESTIMATE_PX,
     overscan: 6,
-    initialRect: { width: 920, height: 360 },
+    initialRect: { width: 1000, height: 360 },
     measureElement: (element) => {
       const height = element.getBoundingClientRect().height;
       return height > 0 ? height : PARTITION_ROW_ESTIMATE_PX;
@@ -3957,8 +4065,8 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
         role="table"
         aria-label="Run partitions"
         aria-rowcount={partitions.length + 1}
-        aria-colcount={7}
-        className="min-w-[840px] text-left text-xs"
+        aria-colcount={8}
+        className="min-w-[1000px] text-left text-xs"
       >
         <div role="rowgroup" className="sticky top-0 z-10">
           <div
@@ -3975,16 +4083,19 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
             <div role="columnheader" aria-colindex={3} className="px-3 py-2">
               Attempts
             </div>
-            <div role="columnheader" aria-colindex={4} className="px-3 py-2">
-              Lease owner
+            <div role="columnheader" aria-colindex={4} className="px-3 py-2 text-right">
+              Duration
             </div>
             <div role="columnheader" aria-colindex={5} className="px-3 py-2">
+              Lease owner
+            </div>
+            <div role="columnheader" aria-colindex={6} className="px-3 py-2">
               Error detail
             </div>
-            <div role="columnheader" aria-colindex={6} className="px-3 py-2 text-right">
+            <div role="columnheader" aria-colindex={7} className="px-3 py-2 text-right">
               Rows out
             </div>
-            <div role="columnheader" aria-colindex={7} className="px-3 py-2 text-right">
+            <div role="columnheader" aria-colindex={8} className="px-3 py-2 text-right">
               Actions
             </div>
           </div>
@@ -4000,6 +4111,8 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
                 rowIndex={virtualRow.index}
                 start={virtualRow.start}
                 size={virtualRow.size}
+                runActive={runActive}
+                runFinishedAt={runFinishedAt}
                 canRetryStatus={canRetryStatus}
                 canExecute={canExecute}
                 hasActiveStage={hasActiveStage}
@@ -4025,7 +4138,7 @@ interface RunAbortControlsProps {
   writtenRows: number;
 }
 
-function RunAbortControls({
+const RunAbortControls = memo(function RunAbortControls({
   runId,
   completedPartitions,
   totalPartitions,
@@ -4104,7 +4217,7 @@ function RunAbortControls({
       )}
     </div>
   );
-}
+});
 
 interface ComplianceColumnSummaryTableProps {
   columns: ComplianceReport['column_summary'];
@@ -4317,6 +4430,138 @@ const ColumnLineageList = memo(function ColumnLineageList({
   );
 });
 
+const EMPTY_STATIC_TABLE_ROLLUPS: readonly StaticTableRollup[] = [];
+
+const RunDurationValue = memo(function RunDurationValue({
+  startedAt,
+  finishedAt,
+  active,
+}: {
+  startedAt: Run['started_at'];
+  finishedAt: Run['finished_at'];
+  active: boolean;
+}) {
+  const isLive = active && Boolean(startedAt) && finishedAt == null;
+  const nowMs = useLiveClock(isLive);
+  const elapsed = computeElapsedSeconds(startedAt, finishedAt, isLive ? nowMs : undefined);
+  return <>{formatElapsedDuration(elapsed)}</>;
+});
+
+const RunThroughputSummary = memo(function RunThroughputSummary({
+  startedAt,
+  finishedAt,
+  rowsOut,
+  bytesWritten,
+  active,
+  fallback,
+}: {
+  startedAt: Run['started_at'];
+  finishedAt: Run['finished_at'];
+  rowsOut: number;
+  bytesWritten: number;
+  active: boolean;
+  fallback?: string;
+}) {
+  const isLive =
+    active && Boolean(startedAt) && finishedAt == null && (rowsOut > 0 || bytesWritten > 0);
+  const nowMs = useLiveClock(isLive);
+  const throughput = formatRunThroughput(
+    {
+      started_at: startedAt,
+      finished_at: finishedAt,
+      rows_out: rowsOut,
+      bytes_written: bytesWritten,
+    },
+    isLive ? nowMs : undefined,
+  );
+  if (throughput.rowsPerSec) {
+    return (
+      <>
+        {' · '}
+        {throughput.rowsPerSec}
+        {throughput.mbPerSec ? ` · ${throughput.mbPerSec}` : ''}
+      </>
+    );
+  }
+  return fallback ? <>{fallback}</> : null;
+});
+
+const TableRollupDurationCell = memo(function TableRollupDurationCell({
+  table,
+  runActive,
+}: {
+  table: StaticTableRollup;
+  runActive: boolean;
+}) {
+  const isLive =
+    runActive &&
+    !table.allTerminal &&
+    table.latestFinishMs === null &&
+    table.earliestStartMs !== null;
+  const nowMs = useLiveClock(isLive);
+  const { elapsedSeconds } = evaluateTableRollupMetrics(table, isLive ? nowMs : undefined);
+  return (
+    <td className="px-3 py-2.5 text-right tabular-nums text-slate-800 whitespace-nowrap">
+      {formatElapsedDuration(elapsedSeconds)}
+    </td>
+  );
+});
+
+const TableRollupThroughputCell = memo(function TableRollupThroughputCell({
+  table,
+  runActive,
+}: {
+  table: StaticTableRollup;
+  runActive: boolean;
+}) {
+  const isLive =
+    runActive &&
+    !table.allTerminal &&
+    table.latestFinishMs === null &&
+    table.earliestStartMs !== null &&
+    (table.rowsOut > 0 || table.bytesWritten > 0);
+  const nowMs = useLiveClock(isLive);
+  const { rowsPerSec, mbPerSec } = evaluateTableRollupMetrics(table, isLive ? nowMs : undefined);
+  return (
+    <td className="px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
+      {rowsPerSec ? (
+        <>
+          <div className="text-slate-800">{rowsPerSec}</div>
+          {mbPerSec && <div className="text-[11px] text-slate-500">{mbPerSec}</div>}
+        </>
+      ) : (
+        <span className="text-slate-400">—</span>
+      )}
+    </td>
+  );
+});
+
+const PartitionDurationValue = memo(function PartitionDurationValue({
+  startedAt,
+  finishedAt,
+  runActive,
+}: {
+  startedAt: string | null | undefined;
+  finishedAt: string | null | undefined;
+  runActive: boolean;
+}) {
+  const isLive = runActive && Boolean(startedAt) && finishedAt == null;
+  const nowMs = useLiveClock(isLive);
+  const elapsed = computeElapsedSeconds(startedAt, finishedAt, isLive ? nowMs : undefined);
+  return <>{formatElapsedDuration(elapsed)}</>;
+});
+
+const RetryCountdownLabel = memo(function RetryCountdownLabel({
+  nextAttemptAt,
+  active = true,
+}: {
+  nextAttemptAt: string;
+  active?: boolean;
+}) {
+  const nowMs = useLiveClock(active);
+  return <>retrying · {formatRetryCountdown(nextAttemptAt, nowMs)}</>;
+});
+
 interface RunDetailProps {
   runId: string;
   canExecute: boolean;
@@ -4356,18 +4601,18 @@ function RunDetail({
   );
   const [isPrinting, setIsPrinting] = useState(false);
   const runActive = run ? isRunActive(run) : false;
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    if (!runActive) return;
-    const timer = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1_000);
-    return () => window.clearInterval(timer);
-  }, [runActive, run?.id]);
+  const runPartitions = run?.partitions;
+  const runStatus = run?.status;
+  const runFinishedAt = run?.finished_at;
 
-  const partitionSummary = useMemo(
-    () => summarizeRunPartitions(run?.partitions),
-    [run?.partitions],
+  const partitionSummary = useMemo(() => summarizeRunPartitions(runPartitions), [runPartitions]);
+
+  const tableRollups = useMemo(
+    () =>
+      runPartitions
+        ? buildStaticTableRollups(runPartitions, { runStatus, runFinishedAt })
+        : EMPTY_STATIC_TABLE_ROLLUPS,
+    [runPartitions, runStatus, runFinishedAt],
   );
 
   useEffect(() => {
@@ -4444,18 +4689,6 @@ function RunDetail({
     flushSync(() => setIsPrinting(true));
     window.print();
   }, []);
-  const hasRetryingPartitions = Boolean(
-    run?.partitions.some((p) => p.status === 'pending' && Boolean(p.next_attempt_at)),
-  );
-  const [countdownNowMs, setCountdownNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!hasRetryingPartitions) return;
-    const id = window.setInterval(() => {
-      setCountdownNowMs(Date.now());
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [hasRetryingPartitions]);
 
   if (runQuery.isLoading) {
     return (
@@ -4493,12 +4726,8 @@ function RunDetail({
       : undefined;
   const total = run.partitions.length;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-  const tableRollups = buildTableRollups(run.partitions, nowMs);
   const partitionsViewMode: 'tables' | 'flat' =
     partitionsViewOverride ?? (total >= 100 ? 'flat' : 'tables');
-  const runElapsedSeconds = computeElapsedSeconds(run.started_at, run.finished_at, nowMs);
-  const runDurationLabel = formatElapsedDuration(runElapsedSeconds);
-  const runThroughput = formatRunThroughput(run, nowMs);
   const report = reportQuery.data;
   const leakScanFailed = report?.leak_scan_passed === false;
   const isCopied = copiedId === run.id;
@@ -4650,16 +4879,22 @@ function RunDetail({
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-xs text-slate-600 tabular-nums">
               Read mode <strong>{run.read_mode}</strong>
-              {' · '}Duration <strong>{runDurationLabel}</strong>
-              {runThroughput.rowsPerSec ? (
-                <>
-                  {' · '}
-                  {runThroughput.rowsPerSec}
-                  {runThroughput.mbPerSec ? ` · ${runThroughput.mbPerSec}` : ''}
-                </>
-              ) : (
-                ' · —'
-              )}
+              {' · '}Duration{' '}
+              <strong>
+                <RunDurationValue
+                  startedAt={run.started_at}
+                  finishedAt={run.finished_at}
+                  active={runActive}
+                />
+              </strong>
+              <RunThroughputSummary
+                startedAt={run.started_at}
+                finishedAt={run.finished_at}
+                rowsOut={run.rows_out}
+                bytesWritten={run.bytes_written}
+                active={runActive}
+                fallback=" · —"
+              />
               {run.commit_id && (
                 <>
                   {' '}
@@ -4779,8 +5014,13 @@ function RunDetail({
             <span className="tabular-nums">
               {formatNumber(run.rows_in)} rows in · {formatNumber(run.rows_out)} rows out ·{' '}
               {formatBytes(run.bytes_written)}
-              {runThroughput.rowsPerSec ? ` · ${runThroughput.rowsPerSec}` : ''}
-              {runThroughput.mbPerSec ? ` · ${runThroughput.mbPerSec}` : ''}
+              <RunThroughputSummary
+                startedAt={run.started_at}
+                finishedAt={run.finished_at}
+                rowsOut={run.rows_out}
+                bytesWritten={run.bytes_written}
+                active={runActive}
+              />
             </span>
           </div>
           <ProgressBar
@@ -4838,6 +5078,8 @@ function RunDetail({
                   <RunPartitionsTable
                     partitions={run.partitions}
                     runStatus={run.status}
+                    runActive={runActive}
+                    runFinishedAt={run.finished_at}
                     canExecute={canExecute}
                     hasActiveStage={hasActiveStage}
                     isRetryPending={isRetryFailedPending}
@@ -4889,9 +5131,7 @@ function RunDetail({
                               toggledTables[table.tableKey] ??
                               (table.failedPartitions > 0 ||
                                 table.leasedPartitions > 0 ||
-                                table.partitions.some(
-                                  (p) => p.status === 'pending' && Boolean(p.next_attempt_at),
-                                ));
+                                table.hasRetryingPartitions);
                             const isTableFailed = table.status === 'failed';
                             const tablePct =
                               table.totalPartitions > 0
@@ -4899,9 +5139,7 @@ function RunDetail({
                                     (table.completedPartitions / table.totalPartitions) * 100,
                                   )
                                 : 0;
-                            const tableFailedIds = table.partitions
-                              .filter((p) => p.status === 'failed')
-                              .map((p) => p.partition_id);
+                            const tableFailedIds = table.failedPartitionIds;
                             const canRetryTable =
                               tableFailedIds.length > 0 &&
                               (run.status === 'failed' || run.status === 'running');
@@ -4975,23 +5213,8 @@ function RunDetail({
                                       {formatBytes(table.bytesWritten)}
                                     </div>
                                   </td>
-                                  <td className="px-3 py-2.5 text-right tabular-nums text-slate-800 whitespace-nowrap">
-                                    {formatElapsedDuration(table.elapsedSeconds)}
-                                  </td>
-                                  <td className="px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
-                                    {table.rowsPerSec ? (
-                                      <>
-                                        <div className="text-slate-800">{table.rowsPerSec}</div>
-                                        {table.mbPerSec && (
-                                          <div className="text-[11px] text-slate-500">
-                                            {table.mbPerSec}
-                                          </div>
-                                        )}
-                                      </>
-                                    ) : (
-                                      <span className="text-slate-400">—</span>
-                                    )}
-                                  </td>
+                                  <TableRollupDurationCell table={table} runActive={runActive} />
+                                  <TableRollupThroughputCell table={table} runActive={runActive} />
                                   <td className="px-3 py-2.5 text-right whitespace-nowrap">
                                     {canRetryTable ? (
                                       <ActionButton
@@ -5065,11 +5288,6 @@ function RunDetail({
                                                   (isFailed || isRetrying) &&
                                                   (run.status === 'failed' ||
                                                     run.status === 'running');
-                                                const partElapsed = computeElapsedSeconds(
-                                                  p.started_at,
-                                                  p.finished_at,
-                                                  nowMs,
-                                                );
                                                 return (
                                                   <tr
                                                     key={p.id}
@@ -5108,9 +5326,14 @@ function RunDetail({
                                                                   : undefined
                                                         }
                                                       >
-                                                        {isRetrying && p.next_attempt_at
-                                                          ? `retrying · ${formatRetryCountdown(p.next_attempt_at, countdownNowMs)}`
-                                                          : p.status}
+                                                        {isRetrying && p.next_attempt_at ? (
+                                                          <RetryCountdownLabel
+                                                            nextAttemptAt={p.next_attempt_at}
+                                                            active={runActive}
+                                                          />
+                                                        ) : (
+                                                          p.status
+                                                        )}
                                                         {p.error_kind ? ` (${p.error_kind})` : ''}
                                                       </span>
                                                     </td>
@@ -5118,7 +5341,13 @@ function RunDetail({
                                                       {p.attempts}/{p.max_attempts}
                                                     </td>
                                                     <td className="px-3 py-2 text-right tabular-nums whitespace-nowrap">
-                                                      {formatElapsedDuration(partElapsed)}
+                                                      <PartitionDurationValue
+                                                        startedAt={p.started_at}
+                                                        finishedAt={
+                                                          p.finished_at ?? run.finished_at
+                                                        }
+                                                        runActive={runActive}
+                                                      />
                                                     </td>
                                                     <td className="px-3 py-2 font-mono">
                                                       {p.lease_owner ?? '—'}
@@ -5162,7 +5391,7 @@ function RunDetail({
                                                           }
                                                           aria-label={
                                                             isRetrying
-                                                              ? `Retry partition ${p.partition_id} now`
+                                                              ? `Retry Now for partition ${p.partition_id}`
                                                               : `Retry partition ${p.partition_id}`
                                                           }
                                                           className="rounded-full px-2.5 py-1 text-xs font-semibold"
@@ -5501,11 +5730,146 @@ function RunDetail({
   );
 }
 
+const JOB_LOG_ROW_ESTIMATE_PX = 34;
+const EMPTY_RUN_LOG_ENTRIES: readonly RunLogEntry[] = [];
+
+type JobLogRenderObserver = (component: 'JobLogPanel' | 'JobLogList') => void;
+let jobLogRenderObserver: JobLogRenderObserver | null = null;
+
+/**
+ * Registers a render observer for JobLogPanel and JobLogList performance regression tests.
+ * @testOnly
+ */
+export function setJobLogRenderObserver(observer: JobLogRenderObserver | null): void {
+  jobLogRenderObserver = observer;
+}
+
+interface JobLogRowProps {
+  entry: RunLogEntry;
+  rowIndex: number;
+  start: number;
+  measureRef: (node: HTMLDivElement | null) => void;
+}
+
+const JobLogRow = memo(function JobLogRow({ entry, rowIndex, start, measureRef }: JobLogRowProps) {
+  const isError = entry.level === 'error';
+  const isWarn = entry.level === 'warn';
+  const rowClass = isError
+    ? 'bg-rose-50/90 hover:bg-rose-100/60'
+    : isWarn
+      ? 'bg-amber-50/60 hover:bg-amber-50/90'
+      : 'hover:bg-slate-100/70';
+  const levelBadgeClass = isError
+    ? 'bg-rose-100 border border-rose-200 text-rose-800'
+    : isWarn
+      ? 'bg-amber-100 border border-amber-200 text-amber-900'
+      : 'bg-slate-200/80 text-slate-700';
+  const partitionBadgeClass = isError
+    ? 'bg-white border border-rose-200 text-rose-800'
+    : isWarn
+      ? 'bg-white border border-amber-200 text-slate-700'
+      : 'bg-white border border-slate-200 text-slate-600';
+
+  return (
+    <div
+      ref={measureRef}
+      data-index={rowIndex}
+      data-log-seq={entry.seq}
+      style={{
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        width: '100%',
+        transform: `translateY(${start}px)`,
+      }}
+      className={`flex items-baseline gap-2.5 border-b border-slate-200/70 px-3 py-1.5 ${rowClass}`}
+    >
+      <span className={`shrink-0 tabular-nums ${isError ? 'text-rose-800/80' : 'text-slate-500'}`}>
+        {entry.timestamp}
+      </span>
+      <span
+        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${levelBadgeClass}`}
+      >
+        {entry.level}
+      </span>
+      <span className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] ${partitionBadgeClass}`}>
+        {entry.partition_id} · #{entry.attempt}
+      </span>
+      <span
+        className={
+          isError
+            ? 'min-w-0 text-rose-900 font-medium break-words'
+            : isWarn
+              ? 'min-w-0 text-amber-950 break-words'
+              : 'min-w-0 text-slate-800 break-words'
+        }
+      >
+        {entry.message}
+      </span>
+    </div>
+  );
+});
+
+interface JobLogListProps {
+  entries: readonly RunLogEntry[];
+}
+
+const JobLogList = memo(function JobLogList({ entries }: JobLogListProps) {
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    jobLogRenderObserver?.('JobLogList');
+  });
+
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
+  const rowVirtualizer = useVirtualizer({
+    count: entries.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => JOB_LOG_ROW_ESTIMATE_PX,
+    overscan: 6,
+    initialRect: { width: 760, height: 420 },
+    getItemKey: (index) => entries[index]?.seq ?? index,
+    measureElement: (element) => {
+      const height = element.getBoundingClientRect().height;
+      return height > 0 ? height : JOB_LOG_ROW_ESTIMATE_PX;
+    },
+    observeElementRect: observeElementRectWithFallback,
+  });
+
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const totalHeight = rowVirtualizer.getTotalSize();
+
+  return (
+    <ScrollableRegion
+      ref={scrollContainerRef}
+      axis="both"
+      ariaLabel="Job execution logs"
+      className="max-h-[420px] rounded-lg border border-slate-200 bg-slate-50/80 font-mono text-xs leading-relaxed"
+    >
+      <div className="relative min-w-[640px]" style={{ height: `${totalHeight}px` }}>
+        {virtualRows.map((virtualRow) => {
+          const entry = entries[virtualRow.index];
+          if (!entry) return null;
+          return (
+            <JobLogRow
+              key={entry.seq}
+              entry={entry}
+              rowIndex={virtualRow.index}
+              start={virtualRow.start}
+              measureRef={rowVirtualizer.measureElement}
+            />
+          );
+        })}
+      </div>
+    </ScrollableRegion>
+  );
+});
+
 interface JobLogPanelProps {
   run: Run;
 }
 
-function JobLogPanel({ run }: JobLogPanelProps) {
+const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
   const [partitionFilter, setPartitionFilter] = useState('');
   const [attemptFilter, setAttemptFilter] = useState('');
   const [levelFilter, setLevelFilter] = useState<'' | RunLogLevel>('');
@@ -5528,6 +5892,10 @@ function JobLogPanel({ run }: JobLogPanelProps) {
     filterKey: string;
     message: string;
   } | null>(null);
+
+  useEffect(() => {
+    jobLogRenderObserver?.('JobLogPanel');
+  });
 
   const parsedAttempt = attemptFilter ? Number.parseInt(attemptFilter, 10) : undefined;
   const activeFilters = {
@@ -5563,43 +5931,53 @@ function JobLogPanel({ run }: JobLogPanelProps) {
     setTailStatus(null);
   };
 
-  const partitionOptions = (() => {
-    const set = new Set<string>(data?.available_partitions ?? []);
-    for (const part of run.partitions) {
+  const availablePartitions = data?.available_partitions;
+  const availableAttempts = data?.available_attempts;
+  const runPartitions = run.partitions;
+
+  const partitionOptions = useMemo(() => {
+    const set = new Set<string>(availablePartitions ?? []);
+    for (const part of runPartitions) {
       set.add(part.partition_id);
     }
     return [...set].sort();
-  })();
+  }, [availablePartitions, runPartitions]);
 
-  const attemptOptions = (() => {
-    const set = new Set<number>(data?.available_attempts ?? []);
-    for (const part of run.partitions) {
+  const attemptOptions = useMemo(() => {
+    const set = new Set<number>(availableAttempts ?? []);
+    for (const part of runPartitions) {
       for (let i = 1; i <= part.attempts; i++) {
         set.add(i);
       }
     }
     return [...set].sort((a, b) => a - b);
-  })();
+  }, [availableAttempts, runPartitions]);
 
-  const allEntries = (() => {
-    const firstPage = data?.entries ?? [];
-    if (!activeAppendedPages || activeAppendedPages.entries.length === 0) {
+  const firstPageEntries = data?.entries;
+  const activeAppendedEntries = activeAppendedPages?.entries;
+  const allEntries = useMemo(() => {
+    const firstPage = firstPageEntries ?? EMPTY_RUN_LOG_ENTRIES;
+    if (!activeAppendedEntries || activeAppendedEntries.length === 0) {
       return firstPage;
     }
     const seen = new Set(firstPage.map((e) => e.seq));
     const merged = [...firstPage];
-    for (const entry of activeAppendedPages.entries) {
+    for (const entry of activeAppendedEntries) {
       if (!seen.has(entry.seq)) {
         seen.add(entry.seq);
         merged.push(entry);
       }
     }
     return merged;
-  })();
+  }, [firstPageEntries, activeAppendedEntries]);
 
-  const lastLoadedSeq = allEntries.reduce<number | null>(
-    (max, entry) => (max === null || entry.seq > max ? entry.seq : max),
-    null,
+  const lastLoadedSeq = useMemo(
+    () =>
+      allEntries.reduce<number | null>(
+        (max, entry) => (max === null || entry.seq > max ? entry.seq : max),
+        null,
+      ),
+    [allEntries],
   );
   const nextCursor = activeAppendedPages
     ? activeAppendedPages.nextCursor
@@ -5720,7 +6098,11 @@ function JobLogPanel({ run }: JobLogPanelProps) {
               value={searchInput}
               onChange={(e) => {
                 setSearchInput(e.target.value);
-                resetPagination();
+                if (appendedPages && appendedPages.filterKey !== activeFilterKey) {
+                  setAppendedPages(null);
+                }
+                setLoadMoreError(null);
+                setTailStatus(null);
               }}
               placeholder="Search logs…"
               className="w-52 pl-8 pr-2.5 py-1.5 text-xs"
@@ -5770,68 +6152,7 @@ function JobLogPanel({ run }: JobLogPanelProps) {
         />
       ) : (
         <>
-          <ScrollableRegion
-            axis="both"
-            ariaLabel="Job execution logs"
-            className="max-h-[420px] rounded-lg border border-slate-200 bg-slate-50/80 font-mono text-xs leading-relaxed"
-          >
-            <div className="divide-y divide-slate-200/70 min-w-[640px]">
-              {allEntries.map((entry) => {
-                const isError = entry.level === 'error';
-                const isWarn = entry.level === 'warn';
-                const rowClass = isError
-                  ? 'bg-rose-50/90 hover:bg-rose-100/60'
-                  : isWarn
-                    ? 'bg-amber-50/60 hover:bg-amber-50/90'
-                    : 'hover:bg-slate-100/70';
-                const levelBadgeClass = isError
-                  ? 'bg-rose-100 border border-rose-200 text-rose-800'
-                  : isWarn
-                    ? 'bg-amber-100 border border-amber-200 text-amber-900'
-                    : 'bg-slate-200/80 text-slate-700';
-                const partitionBadgeClass = isError
-                  ? 'bg-white border border-rose-200 text-rose-800'
-                  : isWarn
-                    ? 'bg-white border border-amber-200 text-slate-700'
-                    : 'bg-white border border-slate-200 text-slate-600';
-                return (
-                  <div
-                    key={entry.seq}
-                    className={`flex items-baseline gap-2.5 px-3 py-1.5 ${rowClass}`}
-                  >
-                    <span
-                      className={`shrink-0 tabular-nums ${
-                        isError ? 'text-rose-800/80' : 'text-slate-500'
-                      }`}
-                    >
-                      {entry.timestamp}
-                    </span>
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${levelBadgeClass}`}
-                    >
-                      {entry.level}
-                    </span>
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] ${partitionBadgeClass}`}
-                    >
-                      {entry.partition_id} · #{entry.attempt}
-                    </span>
-                    <span
-                      className={
-                        isError
-                          ? 'text-rose-900 font-medium break-words'
-                          : isWarn
-                            ? 'text-amber-950 break-words'
-                            : 'text-slate-800 break-words'
-                      }
-                    >
-                      {entry.message}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          </ScrollableRegion>
+          <JobLogList entries={allEntries} />
 
           {activeLoadMoreError && (
             <div
@@ -5874,7 +6195,7 @@ function JobLogPanel({ run }: JobLogPanelProps) {
       )}
     </div>
   );
-}
+});
 
 const DRIFT_POLICY_LABELS: Record<DriftPolicy, string> = {
   warn: 'Warn only',

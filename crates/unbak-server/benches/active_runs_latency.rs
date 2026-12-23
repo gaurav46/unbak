@@ -41,7 +41,7 @@ async fn mk_user(store: &InMemoryStore, username: &str, roles: Vec<Role>) -> Aut
         })
         .await
         .expect("create user");
-    AuthUser { profile }
+    AuthUser::interactive(profile)
 }
 
 fn make_run(

@@ -133,7 +133,7 @@ async fn setup_fixture() -> Fixture {
         &app,
         &store,
         "admin-fresh",
-        "AdminFreshPass123!",
+        &format!("{}!", Uuid::new_v4()),
         vec![Role::Admin],
     )
     .await;
@@ -141,7 +141,7 @@ async fn setup_fixture() -> Fixture {
         &app,
         &store,
         "steward-fresh",
-        "StewardFreshPass123!",
+        &format!("{}!", Uuid::new_v4()),
         vec![Role::DataSteward],
     )
     .await;
@@ -149,7 +149,7 @@ async fn setup_fixture() -> Fixture {
         &app,
         &store,
         "approver-fresh",
-        "ApproverFreshPass123!",
+        &format!("{}!", Uuid::new_v4()),
         vec![Role::Approver],
     )
     .await;
@@ -157,7 +157,7 @@ async fn setup_fixture() -> Fixture {
         &app,
         &store,
         "operator-fresh",
-        "OperatorFreshPass123!",
+        &format!("{}!", Uuid::new_v4()),
         vec![Role::Operator],
     )
     .await;
@@ -170,7 +170,7 @@ async fn setup_fixture() -> Fixture {
         Some(json!({
             "name": "ehr-replica-pg",
             "kind": "postgres",
-            "config": { "host": "db.internal", "database": "ehr" }
+            "config": { "host": "db.example.test", "database": "ehr" }
         })),
     )
     .await;

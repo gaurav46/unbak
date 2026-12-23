@@ -80,15 +80,13 @@ function RealtimeTestProviders({
     ...feedOverrides,
   };
   return (
-    <RealtimeActionsContext.Provider value={actionsValue}>
-      <RealtimeConnectionContext.Provider value={{ connectionState, transportKind }}>
-        <RealtimeFeedContext.Provider value={feedValue}>
-          <RealtimeToastsContext.Provider value={{ toasts }}>
-            {children}
-          </RealtimeToastsContext.Provider>
-        </RealtimeFeedContext.Provider>
-      </RealtimeConnectionContext.Provider>
-    </RealtimeActionsContext.Provider>
+    <RealtimeActionsContext value={actionsValue}>
+      <RealtimeConnectionContext value={{ connectionState, transportKind }}>
+        <RealtimeFeedContext value={feedValue}>
+          <RealtimeToastsContext value={{ toasts }}>{children}</RealtimeToastsContext>
+        </RealtimeFeedContext>
+      </RealtimeConnectionContext>
+    </RealtimeActionsContext>
   );
 }
 

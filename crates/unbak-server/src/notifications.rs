@@ -1647,9 +1647,7 @@ mod tests {
             })
             .await
             .expect("create admin");
-        let admin = AuthUser {
-            profile: admin_profile,
-        };
+        let admin = AuthUser::interactive(admin_profile);
         let secret_ref = store
             .create_secret(
                 &admin,
@@ -2202,7 +2200,7 @@ mod tests {
             })
             .await
             .expect("admin");
-        let auth_admin = AuthUser { profile: admin };
+        let auth_admin = AuthUser::interactive(admin);
 
         let prod_ch = store
             .create_notification_channel(
@@ -2344,8 +2342,8 @@ mod tests {
             })
             .await
             .expect("approver");
-        let auth_steward = AuthUser { profile: steward };
-        let auth_approver = AuthUser { profile: approver };
+        let auth_steward = AuthUser::interactive(steward);
+        let auth_approver = AuthUser::interactive(approver);
 
         let conn = store
             .create_connection(
@@ -2676,8 +2674,8 @@ mod tests {
             })
             .await
             .expect("approver");
-        let auth_steward = AuthUser { profile: steward };
-        let auth_approver = AuthUser { profile: approver };
+        let auth_steward = AuthUser::interactive(steward);
+        let auth_approver = AuthUser::interactive(approver);
 
         let conn_a = store
             .create_connection(
@@ -3999,9 +3997,7 @@ mod tests {
             })
             .await
             .expect("operator");
-        let operator = AuthUser {
-            profile: operator_profile,
-        };
+        let operator = AuthUser::interactive(operator_profile);
         assert!(
             store
                 .update_smtp_settings(

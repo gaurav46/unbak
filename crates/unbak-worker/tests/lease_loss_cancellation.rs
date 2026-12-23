@@ -927,9 +927,7 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
         })
         .await
         .expect("create operator");
-    let operator = AuthUser {
-        profile: operator_profile,
-    };
+    let operator = AuthUser::interactive(operator_profile);
 
     let approver_hash = store
         .argon2_limiter()
@@ -945,9 +943,7 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
         })
         .await
         .expect("create approver");
-    let approver = AuthUser {
-        profile: approver_profile,
-    };
+    let approver = AuthUser::interactive(approver_profile);
 
     let conn = store
         .create_connection(
