@@ -126,6 +126,8 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
       : '0 workers online'
     : 'Workers: …';
 
+  const compactCount = status ? String(activeCount) : '…';
+
   const pillClass = isHealthy
     ? 'bg-emerald-50 text-emerald-900 border-emerald-300 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-200 dark:border-emerald-700'
     : isDegraded
@@ -145,6 +147,7 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
         ref={triggerRef}
         type="button"
         data-testid="worker-fleet-header-pill"
+        aria-label={pillLabel}
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-controls={open ? 'system-status-popover' : undefined}
@@ -152,7 +155,7 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
           setNowMs(Date.now());
           setOpen((prev) => !prev);
         }}
-        className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors ${pillClass} ${
+        className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-1.5 sm:px-3 text-xs font-semibold transition-colors ${pillClass} ${
           open ? 'ring-2 ring-primary/30' : ''
         }`}
       >
@@ -167,11 +170,20 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
             aria-hidden="true"
           />
         )}
-        <span className="whitespace-nowrap">{pillLabel}</span>
+        <span className="sm:hidden whitespace-nowrap" aria-hidden="true">
+          {compactCount}
+        </span>
+        <span className="hidden sm:inline whitespace-nowrap">{pillLabel}</span>
         {open ? (
-          <ChevronUp className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
+          <ChevronUp
+            className="hidden sm:inline h-3.5 w-3.5 shrink-0 opacity-80"
+            aria-hidden="true"
+          />
         ) : (
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
+          <ChevronDown
+            className="hidden sm:inline h-3.5 w-3.5 shrink-0 opacity-80"
+            aria-hidden="true"
+          />
         )}
       </button>
 

@@ -502,7 +502,7 @@ export function AppShell({
               </p>
             </div>
 
-            <div className="flex shrink-0 sm:flex-wrap items-center gap-1.5 sm:gap-3">
+            <div className="flex flex-wrap min-w-0 max-w-full items-center gap-1.5 sm:gap-3">
               <WorkerFleetHeaderControl onNavigate={handleRouteNavigate} />
               <RealtimeHeaderControls
                 onNavigate={handleRouteNavigate}

@@ -22,6 +22,7 @@ describe('WorkerFleetStatus and System Status', () => {
     const pill = await screen.findByTestId('worker-fleet-header-pill');
     await screen.findByText(/workers:\s*2 online/i);
     expect(pill).toHaveTextContent(/workers:\s*2 online/i);
+    expect(pill).toHaveAccessibleName('Workers: 2 online');
     expect(pill).toHaveAttribute('aria-expanded', 'false');
 
     const railIndicator = screen.getByTestId('rail-worker-fleet-indicator');
