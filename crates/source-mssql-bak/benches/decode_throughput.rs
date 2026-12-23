@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use source_mssql_bak::{
     BakContainer, CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, CdRecordScratch, PAGE_SYM_ANCHOR_PREFIX,
-    PageCompressionInfo, XpressHuffmanDecoder, discover_catalog, extract_mqda_pages,
+    PageCompressionInfoRef, XpressHuffmanDecoder, discover_catalog, extract_mqda_pages,
     page_compression::build_ci_bytes, parse_cd_record_into, parse_cd_record_page_into,
     resolve_page_cd_column_ref, source::decode_projected_from_mtf,
 };
@@ -222,7 +222,7 @@ fn run_wide_cd_benchmarks() {
 
         // PAGE prefix-compressed wide record: full projection with scratch reuse.
         let (ci_bytes, data_cd, page_bits) = build_wide_page_prefix_cd(num_cols);
-        let ci = PageCompressionInfo::parse_ci_bytes_into(
+        let ci = PageCompressionInfoRef::parse_ci_bytes_into(
             &ci_bytes,
             &page_bits,
             1,
@@ -259,7 +259,7 @@ fn run_wide_cd_benchmarks() {
         );
 
         // PAGE prefix-compressed wide record: narrow projection (2 early columns: 0 symbol + 2 bit).
-        let ci_narrow = PageCompressionInfo::parse_ci_bytes_into(
+        let ci_narrow = PageCompressionInfoRef::parse_ci_bytes_into(
             &ci_bytes,
             &page_bits,
             1,

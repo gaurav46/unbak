@@ -94,9 +94,8 @@ pub use page::{
 pub use page_compression::{
     CI_FLAG_HAS_ANCHOR, CI_FLAG_HAS_DICTIONARY, CI_HEADER_SIZE, CI_TAG, MAX_PAGE_DICT_ENTRIES,
     MAX_PAGE_EXPANDED_COLUMN_BYTES, PAGE_FLAG_HAS_CI, PAGE_SYM_ANCHOR_PREFIX,
-    PAGE_SYM_COMPACT_DICT_BIT, PAGE_SYM_DICT_LITERAL, PAGE_SYM_DICT_PREFIX, PageCompressionInfo,
-    PageCompressionInfoRef, PageDictionary, ResolvedPageColumn, is_page_compressed,
-    parse_page_data_slot, resolve_page_cd_column, resolve_page_cd_column_ref,
+    PAGE_SYM_COMPACT_DICT_BIT, PAGE_SYM_DICT_LITERAL, PAGE_SYM_DICT_PREFIX, PageCompressionInfoRef,
+    PageDictionary, ResolvedPageColumn, is_page_compressed, resolve_page_cd_column_ref,
 };
 pub use reader::{
     BakReadAt, BakReader, CoalescedSpan, ReadRange, SliceReader, coalesce_read_ranges,
@@ -104,8 +103,8 @@ pub use reader::{
 pub use record::{ParsedRecord, RecordType, VarColumnSlice, parse_record};
 pub use record_cd::{
     CD_FLAG_FORWARDED, CD_FLAG_GHOST, CD_FLAG_HAS_LONG_DATA, CD_FLAG_VERSIONING, CD_TAG_PRIMARY,
-    CdColumnValue, CdDescriptor, CdRecordScratch, ParsedCdRecord, ParsedCdRecordRef, is_cd_record,
-    parse_cd_record, parse_cd_record_into, parse_cd_record_page, parse_cd_record_page_into,
+    CdColumnValue, CdDescriptor, CdRecordScratch, ParsedCdRecordRef, is_cd_record,
+    parse_cd_record_into, parse_cd_record_page_into,
 };
 pub use selective::{
     AllocationIndex, AllocationIndexBuilder, DecompressedChunkRun, ExtentRange, IamPage, PageId,
