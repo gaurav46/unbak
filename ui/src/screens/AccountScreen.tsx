@@ -18,6 +18,7 @@ import type {
   CreateApiTokenResponse,
   Permission,
 } from '../api/types';
+import { DetailPopover } from '../components/DetailPopover';
 import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
@@ -144,9 +145,11 @@ export function formatLastUsed(iso: string | null | undefined, nowMs = Date.now(
 function TokenScopesBadge({
   scopes,
   isInactive,
+  tokenName,
 }: {
   scopes: readonly Permission[] | null | undefined;
   isInactive: boolean;
+  tokenName: string;
 }) {
   if (!scopes) {
     return (
@@ -174,13 +177,17 @@ function TokenScopesBadge({
       </span>
     );
   }
+  const scopeList = scopes.join(', ');
   return (
-    <span
-      title={scopes.join(', ')}
-      className="inline-flex items-center rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 font-mono text-xs text-on-surface-variant whitespace-nowrap"
+    <DetailPopover
+      heading="Granted scopes"
+      content={scopeList}
+      ariaLabel={`Granted scopes for ${tokenName}`}
+      resetKey={scopes.join(',')}
+      triggerClassName="inline-flex cursor-pointer items-center rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 font-mono text-xs text-on-surface-variant whitespace-nowrap hover:bg-surface-container hover:text-on-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 transition-colors"
     >
       {scopes.length} scopes
-    </span>
+    </DetailPopover>
   );
 }
 
@@ -604,6 +611,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
 
   const modalTitleId = useId();
   const modalDescId = useId();
+  const scopesErrorId = useId();
   const serverUrlInputId = useId();
   const serverUrlHintId = useId();
   const serverUrlWarningId = useId();
@@ -1611,7 +1619,11 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                           {tok.name}
                         </td>
                         <td className="py-4 px-4">
-                          <TokenScopesBadge scopes={tok.scopes} isInactive={isInactive} />
+                          <TokenScopesBadge
+                            scopes={tok.scopes}
+                            isInactive={isInactive}
+                            tokenName={tok.name}
+                          />
                         </td>
                         <td className="py-4 px-4 whitespace-nowrap text-xs">
                           {lastUsed.exactUtc && tok.last_used_at ? (
@@ -1796,13 +1808,15 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
           </div>
         </div>
 
-        <fieldset className="space-y-3" disabled={createToken.isPending}>
-          <div className="flex items-center justify-between gap-2">
-            <legend className="text-xs font-semibold text-on-surface">Permission scopes</legend>
-            <span className="text-xs text-on-surface-variant">
-              {selectedScopes.length} {selectedScopes.length === 1 ? 'scope' : 'scopes'} selected
-            </span>
-          </div>
+        <fieldset
+          className="space-y-3"
+          disabled={createToken.isPending}
+          aria-describedby={scopesError ? scopesErrorId : undefined}
+        >
+          <legend className="text-xs font-semibold text-on-surface">Permission scopes</legend>
+          <p className="text-xs text-on-surface-variant">
+            {selectedScopes.length} {selectedScopes.length === 1 ? 'scope' : 'scopes'} selected
+          </p>
 
           {user.permissions.length > 0 ? (
             <>
@@ -1863,17 +1877,21 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               </div>
 
               {scopesError && (
-                <p role="alert" className="text-xs font-medium text-rose-700 dark:text-rose-400">
+                <p
+                  id={scopesErrorId}
+                  role="alert"
+                  className="text-xs font-medium text-rose-700 dark:text-rose-400"
+                >
                   {scopesError}
                 </p>
               )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-lg border border-outline-variant bg-surface-container-low/60 p-4">
                 {availableDomainGroups.map((group) => (
-                  <div key={group.label} className="flex flex-col gap-2">
-                    <span className="text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant">
+                  <fieldset key={group.label} className="space-y-2">
+                    <legend className="text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant">
                       {group.label}
-                    </span>
+                    </legend>
                     {group.permissions.map((perm) => {
                       const checked = selectedScopes.includes(perm);
                       return (
@@ -1884,6 +1902,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                           <input
                             type="checkbox"
                             checked={checked}
+                            aria-invalid={scopesError ? true : undefined}
                             onChange={() => toggleScope(perm)}
                             className="h-4 w-4 rounded border-outline-variant text-primary accent-primary focus:ring-primary"
                           />
@@ -1897,7 +1916,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                         </label>
                       );
                     })}
-                  </div>
+                  </fieldset>
                 ))}
               </div>
             </>
