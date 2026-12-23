@@ -498,6 +498,21 @@ export function ConnectionsSnapshotsScreen({
     secretDialogTarget === 'add-sink-ssh' ||
     secretDialogTarget === 'edit-sink-ssh';
 
+  const defaultSshCredentialMode = (() => {
+    switch (secretDialogTarget) {
+      case 'add-connection-ssh':
+        return connCrud.addForm.sshTunnelMethod === 'password' ? 'password' : 'ssh_key';
+      case 'edit-connection-ssh':
+        return connCrud.editForm.sshTunnelMethod === 'password' ? 'password' : 'ssh_key';
+      case 'add-sink-ssh':
+        return sinkCrud.addForm.sshTunnelMethod === 'password' ? 'password' : 'ssh_key';
+      case 'edit-sink-ssh':
+        return sinkCrud.editForm.sshTunnelMethod === 'password' ? 'password' : 'ssh_key';
+      default:
+        return 'ssh_key';
+    }
+  })();
+
   const secretDialogAllowedPurposes = (() => {
     switch (secretDialogTarget) {
       case 'add-connection':
@@ -1074,6 +1089,7 @@ export function ConnectionsSnapshotsScreen({
       <CreateSecretDialog
         open={secretDialogTarget !== null}
         defaultPurpose={isSshSecretDialog ? 'ssh_tunnel_credential' : 'connection_credential'}
+        defaultSshCredentialMode={defaultSshCredentialMode}
         allowedPurposes={secretDialogAllowedPurposes}
         title={isSshSecretDialog ? 'New SSH Tunnel Secret' : 'New Credential Secret'}
         onClose={() => setSecretDialogTarget(null)}

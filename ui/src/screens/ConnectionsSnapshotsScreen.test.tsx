@@ -4187,4 +4187,61 @@ describe('ConnectionsSnapshotsScreen', () => {
       expect(within(onboarding).getByText(/load or remove sample data/i)).toBeInTheDocument();
     });
   });
+
+  describe('guided SSH tunnel setup', () => {
+    it('shows upfront ssh-keyscan helper command with copy button, omits internal jargon, and defaults inline CreateSecretDialog to Bastion Password mode', async () => {
+      const user = userEvent.setup();
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText },
+        configurable: true,
+      });
+
+      renderAppAs('casey.admin', 'connections');
+      const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
+      await within(sourcesSection).findByText('claims-postgres');
+
+      await user.click(within(sourcesSection).getByRole('button', { name: /add source/i }));
+      const addForm = within(sourcesSection).getByRole('form', {
+        name: /register source connection/i,
+      });
+
+      await user.selectOptions(within(addForm).getByLabelText(/source kind/i), 'postgres');
+      await user.selectOptions(within(addForm).getByLabelText(/ssh tunnel method/i), 'password');
+
+      // Upfront ssh-keyscan command updates dynamically with entered host and port before submission.
+      const hostInput = within(addForm).getByLabelText(/tunnel host/i);
+      const portInput = within(addForm).getByLabelText(/tunnel port/i);
+      await user.click(hostInput);
+      await user.paste('bastion.prod.example.com');
+      await user.clear(portInput);
+      await user.paste('2222');
+
+      const expectedCommand = 'ssh-keyscan -p 2222 bastion.prod.example.com | ssh-keygen -lf -';
+      expect(within(addForm).getByText(expectedCommand)).toBeInTheDocument();
+
+      // Copy button writes the dynamic ssh-keyscan command to the clipboard.
+      await user.click(within(addForm).getByRole('button', { name: /copy ssh-keyscan command/i }));
+      expect(writeText).toHaveBeenCalledWith(expectedCommand);
+
+      // SSH tunnel helper text omits internal ADR 0008 and unbak-worker jargon.
+      const sshSection = within(addForm)
+        .getByLabelText(/ssh tunnel method/i)
+        .closest('div.rounded-lg');
+      expect(sshSection).not.toBeNull();
+      expect(sshSection).not.toHaveTextContent(/ADR 0008/i);
+      expect(sshSection).not.toHaveTextContent(/unbak-worker/i);
+
+      // Clicking + New Secret inside SSH Tunnel opens CreateSecretDialog defaulting to Bastion Password mode.
+      const newSecretBtns = within(addForm).getAllByRole('button', { name: /\+ new secret/i });
+      await user.click(newSecretBtns[0]!);
+      const secretDialog = await screen.findByRole('dialog');
+      expect(
+        within(secretDialog).getByRole('button', { name: /bastion password/i }),
+      ).toHaveAttribute('aria-pressed', 'true');
+      expect(
+        within(secretDialog).getByLabelText(/bastion password \(write-only\)/i),
+      ).toHaveAttribute('type', 'password');
+    });
+  });
 });

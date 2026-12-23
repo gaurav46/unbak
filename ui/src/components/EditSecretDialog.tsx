@@ -6,6 +6,13 @@ import type { PqcEncryptedEnvelope, SecretRef, SecretUsageRef } from '../api/typ
 import { sealSecretForUpdate } from '../lib/secretEnvelope';
 import { ActionButton, OutlinedButton, TextArea, TextInput } from './FormControls';
 import { ModalDialog } from './ModalDialog';
+import {
+  SshCredentialFields,
+  createEmptySshCredential,
+  isValidPemBlock,
+  validateAndSerializeSshCredential,
+  type SshCredentialValue,
+} from './SshCredentialFields';
 
 const SERVER_GENERATED_PURPOSES = new Set([
   'tokenization',
@@ -15,27 +22,6 @@ const SERVER_GENERATED_PURPOSES = new Set([
   'token_signing',
   'credential_kem',
 ]);
-
-const PEM_BEGIN_LINE = /^-----BEGIN [A-Za-z0-9][A-Za-z0-9 ._/]*-----$/;
-const PEM_END_LINE = /^-----END [A-Za-z0-9][A-Za-z0-9 ._/]*-----$/;
-
-function isValidPemBlock(value: string): boolean {
-  const normalized = value.replace(/\r\n?/g, '\n').trim();
-  if (!normalized.includes('\n')) {
-    return false;
-  }
-  const lines = normalized.split('\n').map((line) => line.trim());
-  const beginIndex = lines.findIndex((line) => PEM_BEGIN_LINE.test(line));
-  if (beginIndex === -1) {
-    return false;
-  }
-  for (let i = lines.length - 1; i > beginIndex; i -= 1) {
-    if (PEM_END_LINE.test(lines[i] ?? '')) {
-      return true;
-    }
-  }
-  return false;
-}
 
 export function formatUsageChipLabel(usage: SecretUsageRef): string {
   if (usage.resource_kind === 'connection') {
@@ -97,6 +83,9 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
   const updateKey = useUpdateKey();
   const [name, setName] = useState('');
   const [secretValue, setSecretValue] = useState('');
+  const [sshCredential, setSshCredential] = useState<SshCredentialValue>(() =>
+    createEmptySshCredential('ssh_key'),
+  );
   const [reason, setReason] = useState('');
   const [sealing, setSealing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -109,10 +98,12 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
     if (secret) {
       setName(secret.name);
       setSecretValue('');
+      setSshCredential(createEmptySshCredential('ssh_key'));
       setReason('');
       setError(null);
     } else {
       setSecretValue('');
+      setSshCredential(createEmptySshCredential('ssh_key'));
       setReason('');
       setError(null);
     }
@@ -121,10 +112,12 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
   const isSubmitting = updateKey.isPending || sealing;
   const isServerGenerated = secret ? SERVER_GENERATED_PURPOSES.has(secret.purpose) : false;
   const isMultiLineCertificate = secret?.purpose === 'backup_cert';
+  const isSshTunnelCredential = secret?.purpose === 'ssh_tunnel_credential';
   const usageSummary = secret ? summarizeUsageImpact(secret.used_by ?? []) : null;
 
   const handleClose = () => {
     setSecretValue('');
+    setSshCredential(createEmptySshCredential('ssh_key'));
     setReason('');
     setError(null);
     onClose();
@@ -136,7 +129,6 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
 
     const trimmedName = name.trim();
     const trimmedReason = reason.trim();
-    const hasNewValue = !isServerGenerated && secretValue.length > 0;
     const nameChanged = trimmedName !== secret.name;
 
     if (!trimmedName) {
@@ -147,6 +139,26 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
       setError('An audit reason is required.');
       return;
     }
+
+    let secretPayload: string | null = null;
+    if (isSshTunnelCredential) {
+      const sshValidation = validateAndSerializeSshCredential(sshCredential, { required: false });
+      if (sshValidation.error) {
+        setError(sshValidation.error);
+        return;
+      }
+      secretPayload = sshValidation.payload;
+    } else if (!isServerGenerated && secretValue.length > 0) {
+      if (isMultiLineCertificate && !isValidPemBlock(secretValue)) {
+        setError(
+          'Enter a valid multi-line PEM certificate including -----BEGIN and -----END lines.',
+        );
+        return;
+      }
+      secretPayload = secretValue;
+    }
+
+    const hasNewValue = secretPayload !== null;
     if (!nameChanged && !hasNewValue) {
       setError(
         isServerGenerated
@@ -155,15 +167,11 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
       );
       return;
     }
-    if (isMultiLineCertificate && hasNewValue && !isValidPemBlock(secretValue)) {
-      setError('Enter a valid multi-line PEM certificate including -----BEGIN and -----END lines.');
-      return;
-    }
 
     setError(null);
     let pqcEncryptedSecret: PqcEncryptedEnvelope | null = null;
 
-    if (hasNewValue) {
+    if (secretPayload !== null) {
       try {
         setSealing(true);
         let challengeRes = await apiCall('post', '/crypto/pqc-challenge');
@@ -176,7 +184,7 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
           secret.id,
           secret.purpose,
           challengeRes.challenge,
-          secretValue,
+          secretPayload,
         );
       } catch (err) {
         setError(errorMessage(err));
@@ -199,6 +207,7 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
       {
         onSuccess: (updated) => {
           setSecretValue('');
+          setSshCredential(createEmptySshCredential('ssh_key'));
           setReason('');
           setError(null);
           onUpdated(updated, hasNewValue);
@@ -306,6 +315,17 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
               here, or use <span className="font-semibold">Rotate</span> to re-wrap the DEK under a
               target KEK.
             </p>
+          ) : isSshTunnelCredential ? (
+            <SshCredentialFields
+              idPrefix="edit-ssh-credential"
+              variant="edit"
+              value={sshCredential}
+              onChange={(next) => {
+                setSshCredential(next);
+                if (error) setError(null);
+              }}
+              disabled={isSubmitting}
+            />
           ) : (
             <div>
               <label
@@ -362,7 +382,9 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
               placeholder={
                 isMultiLineCertificate
                   ? 'e.g. Annual TDE backup certificate rotation'
-                  : 'e.g. Quarterly database password rotation'
+                  : isSshTunnelCredential
+                    ? 'e.g. Quarterly bastion SSH key rotation'
+                    : 'e.g. Quarterly database password rotation'
               }
               className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
             />

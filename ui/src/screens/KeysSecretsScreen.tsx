@@ -55,6 +55,7 @@ const KNOWN_SECRET_PURPOSES: readonly SecretPurposeValue[] = [
   'backup_cert',
   'webhook_signing',
   'smtp_credential',
+  'ssh_tunnel_credential',
 ];
 
 function usageTargetRoute(usage: SecretUsageRef): { route: AppRoute; screenLabel: string } | null {
@@ -157,6 +158,8 @@ function purposeBadgeClass(purpose: string): string {
       return 'bg-indigo-50 text-indigo-800 border-indigo-200';
     case 'connection_credential':
       return 'bg-emerald-50 text-emerald-800 border-emerald-200';
+    case 'ssh_tunnel_credential':
+      return 'bg-amber-50 text-amber-800 border-amber-200';
     case 'webhook_signing':
     case 'smtp_credential':
       return 'bg-violet-50 text-violet-800 border-violet-200';
