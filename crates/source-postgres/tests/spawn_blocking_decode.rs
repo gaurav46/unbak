@@ -502,3 +502,80 @@ async fn many_small_chunks_exact_output_and_cancellation_cleanup() {
     .expect("cancelled worker must release all ByteBudget permits");
     assert_eq!(cancel_budget.stats().in_use, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_chunks_tight_budget_no_hold_and_wait_deadlock() {
+    const NUM_ROWS: usize = 800;
+    const PAYLOAD_BYTES: usize = 512;
+    const CHUNK_BYTES: usize = 128 * 1024;
+    const BUDGET_BYTES: usize = 160 * 1024;
+    const PARTITIONS: usize = 3;
+
+    let (meta, wire) = synthetic_table_and_wire(NUM_ROWS, PAYLOAD_BYTES);
+    assert!(
+        wire.len() > CHUNK_BYTES * 2,
+        "expected multiple large wire chunks exceeding half the budget"
+    );
+
+    let backend = Arc::new(RawChunkBackend::new(meta.clone(), wire, CHUNK_BYTES));
+    let source = Arc::new(PostgresSource::new(backend).with_config(PostgresConfig {
+        target_partitions: 1,
+        target_batch_bytes: 64 * 1024,
+        channel_capacity: 2,
+        ..PostgresConfig::default()
+    }));
+    let part = streaming_partition(&meta);
+
+    // 1. Single partition where `chunk_bytes + batch_bytes > budget.capacity()` (and
+    //    `chunk_bytes * 2 > budget.capacity()`) must complete without hold-and-wait deadlock.
+    let single_budget = Arc::new(ByteBudget::new(BUDGET_BYTES).expect("budget"));
+    let single_ctx = Ctx::new(
+        RunId::new("pg-large-chunk-tight-single"),
+        Arc::clone(&single_budget),
+        CancellationToken::new(),
+    );
+    let batches: Vec<RecordBatch> = tokio::time::timeout(Duration::from_secs(10), async {
+        let stream = source.read(&single_ctx, &part).await?;
+        stream.try_collect().await
+    })
+    .await
+    .expect("large-chunk tight-budget stream must not deadlock")
+    .expect("large-chunk tight-budget stream must succeed");
+
+    let single_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(single_rows, NUM_ROWS);
+    assert!(single_budget.stats().peak_in_use <= BUDGET_BYTES);
+    assert_eq!(single_budget.stats().in_use, 0);
+
+    // 2. Concurrent partitions sharing the same tight budget (`PARTITIONS * CHUNK_BYTES >
+    //    BUDGET_BYTES`) must also complete cleanly without FIFO deadlock.
+    let shared_budget = Arc::new(ByteBudget::new(BUDGET_BYTES).expect("shared budget"));
+    let shared_ctx = Ctx::new(
+        RunId::new("pg-large-chunk-tight-multi"),
+        Arc::clone(&shared_budget),
+        CancellationToken::new(),
+    );
+    let mut set = JoinSet::new();
+    for _ in 0..PARTITIONS {
+        let src = Arc::clone(&source);
+        let c = shared_ctx.clone();
+        let p = part.clone();
+        set.spawn(async move {
+            let stream = src.read(&c, &p).await?;
+            let batches: Vec<RecordBatch> = stream.try_collect().await?;
+            Ok::<usize, CoreError>(batches.iter().map(RecordBatch::num_rows).sum())
+        });
+    }
+
+    let mut total_rows = 0usize;
+    while let Some(res) = tokio::time::timeout(Duration::from_secs(15), set.join_next())
+        .await
+        .expect("concurrent large-chunk tight-budget streams must not deadlock")
+    {
+        total_rows += res.expect("join").expect("read ok");
+    }
+
+    assert_eq!(total_rows, PARTITIONS * NUM_ROWS);
+    assert!(shared_budget.stats().peak_in_use <= BUDGET_BYTES);
+    assert_eq!(shared_budget.stats().in_use, 0);
+}

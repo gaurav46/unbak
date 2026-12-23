@@ -440,12 +440,10 @@ impl PostgresSource {
             .map_err(CoreError::from)?;
 
         let channel_cap = self.config.channel_capacity.max(1);
-        let chunk_channel_cap = compute_chunk_channel_capacity(channel_cap);
         let effective_batch_bytes = compute_effective_batch_bytes(
             self.config.target_batch_bytes,
             ctx.budget(),
             channel_cap,
-            chunk_channel_cap,
         );
         let cfg = CopyBinaryConfig {
             target_batch_bytes: effective_batch_bytes,
@@ -461,21 +459,21 @@ impl PostgresSource {
         let cancel_for_task = task_cancel.clone();
         let table_id = table_meta.id.clone();
         let projected_cols = selection.projection.len();
+        let handle = tokio::runtime::Handle::current();
 
         let task_guard = AbortOnDrop::with_cancel(
-            tokio::spawn(async move {
-                let res = run_pgcopy_stream_decoder(
+            tokio::task::spawn_blocking(move || {
+                let res = run_blocking_pgcopy_worker(
+                    &handle,
                     wire_stream,
                     decoder,
-                    Arc::clone(&budget),
+                    &budget,
                     &cancel_for_task,
-                    tx.clone(),
-                    chunk_channel_cap,
+                    &tx,
                     (&table_id, projected_cols),
-                )
-                .await;
+                );
                 if let Err(err) = res {
-                    let _ = send_cancellable(&tx, &cancel_for_task, Err(err)).await;
+                    let _ = handle.block_on(send_cancellable(&tx, &cancel_for_task, Err(err)));
                 }
             }),
             task_cancel,
@@ -757,32 +755,16 @@ impl Drop for AbortOnDrop {
     }
 }
 
-fn compute_chunk_channel_capacity(channel_cap: usize) -> usize {
-    channel_cap.clamp(1, 2)
-}
-
 fn compute_effective_batch_bytes(
     target_batch_bytes: usize,
     budget: &ByteBudget,
     channel_cap: usize,
-    chunk_channel_cap: usize,
 ) -> usize {
-    // Reserve headroom for `channel_cap` queued batches + `chunk_channel_cap` queued wire chunks +
-    // 1 batch held by `channel_batch_stream` + 1 batch acquired by `WorkerRunner` +
-    // 1 active decoder working set + 1 batch in handoff.
-    let slots = channel_cap
-        .saturating_add(chunk_channel_cap)
-        .saturating_add(4)
-        .max(1);
+    // Reserve headroom for `channel_cap` queued batches + 1 batch held by `channel_batch_stream` +
+    // 1 batch acquired by `WorkerRunner` + 1 active decoder working set + 1 batch in handoff.
+    let slots = channel_cap.saturating_add(4).max(1);
     let per_slot = (budget.capacity() / slots).max(1);
     target_batch_bytes.clamp(1, per_slot)
-}
-
-fn map_blocking_join_error(_err: tokio::task::JoinError) -> CoreError {
-    CoreError::from(PgSourceError::BackendTransient {
-        context: "copy_binary_decode",
-        detail: "blocking PGCOPY decode task aborted".to_owned(),
-    })
 }
 
 async fn send_decoded_batch(
@@ -852,93 +834,84 @@ async fn reserve_cancellable<'a, T>(
     }
 }
 
-enum RecvOutcome<T> {
-    Item(T),
+enum NextWireChunk {
+    Chunk(CoreResult<Vec<u8>>),
+    Eof,
     Closed,
     Cancelled,
 }
 
-async fn recv_cancellable<T>(
-    rx: &mut mpsc::Receiver<T>,
+async fn next_wire_chunk(
+    wire_stream: &mut PgCopyByteStream,
+    tx: &mpsc::Sender<CoreResult<(RecordBatch, BudgetPermit)>>,
     cancel: &CancellationToken,
-) -> RecvOutcome<T> {
+) -> NextWireChunk {
     if cancel.is_cancelled() {
-        return RecvOutcome::Cancelled;
+        return NextWireChunk::Cancelled;
     }
     tokio::select! {
         biased;
-        () = cancel.cancelled() => RecvOutcome::Cancelled,
-        item = rx.recv() => match item {
-            Some(value) => RecvOutcome::Item(value),
-            None => RecvOutcome::Closed,
+        () = cancel.cancelled() => NextWireChunk::Cancelled,
+        () = tx.closed() => NextWireChunk::Closed,
+        item = wire_stream.next() => match item {
+            Some(res) => NextWireChunk::Chunk(res.map_err(CoreError::from)),
+            None => NextWireChunk::Eof,
         }
     }
-}
-
-struct WorkerSummary {
-    total_rows: usize,
-    batches_sent: usize,
 }
 
 fn adjust_working_permit(
     handle: &tokio::runtime::Handle,
     budget: &ByteBudget,
     cancel: &CancellationToken,
-    working_permit: &mut Option<BudgetPermit>,
-    chunk_permit: Option<BudgetPermit>,
+    held_permit: Option<BudgetPermit>,
     live_after: usize,
-) -> CoreResult<()> {
+) -> CoreResult<Option<BudgetPermit>> {
     if live_after == 0 {
-        *working_permit = None;
-        drop(chunk_permit);
-        return Ok(());
+        drop(held_permit);
+        return Ok(None);
     }
 
-    let combined = match (working_permit.take(), chunk_permit) {
-        (Some(mut wp), Some(cp)) => {
-            wp.merge(cp)?;
-            Some(wp)
-        }
-        (Some(wp), None) => Some(wp),
-        (None, Some(cp)) => Some(cp),
-        (None, None) => None,
-    };
-
-    if let Some(mut permit) = combined {
+    if let Some(mut permit) = held_permit {
         if permit.bytes() >= live_after {
             let excess = permit.bytes() - live_after;
             if excess > 0 {
                 permit.release(excess)?;
             }
-            *working_permit = Some(permit);
-            return Ok(());
+            return Ok(Some(permit));
         }
         // Release before re-acquiring so we never hold-and-wait on the FIFO ByteBudget.
         drop(permit);
     }
 
-    *working_permit = Some(handle.block_on(budget.acquire_cancellable(live_after, cancel))?);
-    Ok(())
+    Ok(Some(handle.block_on(
+        budget.acquire_cancellable(live_after, cancel),
+    )?))
 }
 
 fn run_blocking_pgcopy_worker(
     handle: &tokio::runtime::Handle,
+    mut wire_stream: PgCopyByteStream,
     mut decoder: PgCopyStreamDecoder,
-    mut chunk_rx: mpsc::Receiver<(Vec<u8>, BudgetPermit)>,
     budget: &ByteBudget,
     cancel: &CancellationToken,
     tx: &mpsc::Sender<CoreResult<(RecordBatch, BudgetPermit)>>,
-) -> CoreResult<WorkerSummary> {
+    log_ctx: (&TableId, usize),
+) -> CoreResult<()> {
     let mut working_permit: Option<BudgetPermit> = None;
     let mut batches_sent = 0usize;
     let mut ready_batches = Vec::new();
 
     while !decoder.is_stopped_at_max_rows() {
-        let (chunk, chunk_permit) = match handle.block_on(recv_cancellable(&mut chunk_rx, cancel)) {
-            RecvOutcome::Item(item) => item,
-            RecvOutcome::Closed => break,
-            RecvOutcome::Cancelled => return Err(CoreError::Cancelled),
+        let chunk = match handle.block_on(next_wire_chunk(&mut wire_stream, tx, cancel)) {
+            NextWireChunk::Chunk(res) => res?,
+            NextWireChunk::Eof => break,
+            NextWireChunk::Closed => return Ok(()),
+            NextWireChunk::Cancelled => return Err(CoreError::Cancelled),
         };
+        if chunk.is_empty() {
+            continue;
+        }
 
         let combined_bytes = decoder.live_working_bytes().saturating_add(chunk.len());
         let capacity = budget.capacity();
@@ -948,6 +921,11 @@ fn run_blocking_pgcopy_worker(
                 capacity,
             });
         }
+
+        // Release any held working-set permit so the combined permit is acquired atomically at
+        // zero held bytes, preventing FIFO hold-and-wait deadlocks on a tight shared ByteBudget.
+        working_permit = None;
+        let chunk_permit = handle.block_on(budget.acquire_cancellable(combined_bytes, cancel))?;
 
         ready_batches.clear();
         decoder
@@ -960,39 +938,31 @@ fn run_blocking_pgcopy_worker(
                 drop(chunk_permit);
                 break;
             }
-            adjust_working_permit(
+            working_permit = adjust_working_permit(
                 handle,
                 budget,
                 cancel,
-                &mut working_permit,
                 Some(chunk_permit),
                 decoder.live_working_bytes(),
             )?;
         } else {
-            // Drop both permits before awaiting `batch_permit` to prevent FIFO hold-and-wait
-            // deadlocks across concurrent partitions sharing a tight `ByteBudget`.
+            // Drop `chunk_permit` before awaiting `batch_permit` so zero bytes are held by this
+            // partition during downstream acquires on a tight shared `ByteBudget`.
             drop(chunk_permit);
-            working_permit = None;
 
             for batch in ready_batches.drain(..) {
                 match handle.block_on(send_decoded_batch(batch, budget, cancel, tx))? {
                     SendOutcome::Sent => batches_sent = batches_sent.saturating_add(1),
-                    SendOutcome::Closed => {
-                        return Ok(WorkerSummary {
-                            total_rows: decoder.total_rows(),
-                            batches_sent,
-                        });
-                    }
+                    SendOutcome::Closed => return Ok(()),
                     SendOutcome::Cancelled => return Err(CoreError::Cancelled),
                 }
             }
 
             if !decoder.is_stopped_at_max_rows() {
-                adjust_working_permit(
+                working_permit = adjust_working_permit(
                     handle,
                     budget,
                     cancel,
-                    &mut working_permit,
                     None,
                     decoder.live_working_bytes(),
                 )?;
@@ -1000,7 +970,6 @@ fn run_blocking_pgcopy_worker(
         }
     }
 
-    drop(chunk_rx);
     if cancel.is_cancelled() {
         return Err(CoreError::Cancelled);
     }
@@ -1011,110 +980,17 @@ fn run_blocking_pgcopy_worker(
     if let Some(batch) = final_batch {
         match handle.block_on(send_decoded_batch(batch, budget, cancel, tx))? {
             SendOutcome::Sent => batches_sent = batches_sent.saturating_add(1),
-            SendOutcome::Closed => {}
+            SendOutcome::Closed => return Ok(()),
             SendOutcome::Cancelled => return Err(CoreError::Cancelled),
         }
     }
-
-    Ok(WorkerSummary {
-        total_rows: decoder.total_rows(),
-        batches_sent,
-    })
-}
-
-async fn run_pgcopy_stream_decoder(
-    mut wire_stream: PgCopyByteStream,
-    decoder: PgCopyStreamDecoder,
-    budget: Arc<ByteBudget>,
-    cancel: &CancellationToken,
-    tx: mpsc::Sender<CoreResult<(RecordBatch, BudgetPermit)>>,
-    chunk_channel_cap: usize,
-    log_ctx: (&TableId, usize),
-) -> CoreResult<()> {
-    let (chunk_tx, chunk_rx) = mpsc::channel::<(Vec<u8>, BudgetPermit)>(chunk_channel_cap);
-    let worker_cancel = cancel.child_token();
-    let handle = tokio::runtime::Handle::current();
-
-    let worker_budget = Arc::clone(&budget);
-    let worker_cancel_for_task = worker_cancel.clone();
-    let worker_handle = tokio::task::spawn_blocking(move || {
-        run_blocking_pgcopy_worker(
-            &handle,
-            decoder,
-            chunk_rx,
-            &worker_budget,
-            &worker_cancel_for_task,
-            &tx,
-        )
-    });
-
-    let mut feeder_err: Option<CoreError> = None;
-    loop {
-        let slot = match reserve_cancellable(&chunk_tx, cancel).await {
-            ReserveOutcome::Permit(permit) => permit,
-            ReserveOutcome::Closed => break,
-            ReserveOutcome::Cancelled => {
-                feeder_err = Some(CoreError::Cancelled);
-                break;
-            }
-        };
-
-        let next_chunk = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                drop(slot);
-                feeder_err = Some(CoreError::Cancelled);
-                break;
-            }
-            () = chunk_tx.closed() => {
-                drop(slot);
-                break;
-            }
-            item = wire_stream.next() => item,
-        };
-        let Some(chunk_res) = next_chunk else {
-            drop(slot);
-            break;
-        };
-        let chunk = match chunk_res.map_err(CoreError::from) {
-            Ok(c) => c,
-            Err(err) => {
-                drop(slot);
-                feeder_err = Some(err);
-                break;
-            }
-        };
-        if chunk.is_empty() {
-            drop(slot);
-            continue;
-        }
-
-        match budget.acquire_cancellable(chunk.len(), cancel).await {
-            Ok(chunk_permit) => slot.send((chunk, chunk_permit)),
-            Err(err) => {
-                drop(slot);
-                feeder_err = Some(err);
-                break;
-            }
-        }
-    }
-
-    if let Some(err) = feeder_err {
-        worker_cancel.cancel();
-        drop(chunk_tx);
-        let _ = worker_handle.await;
-        return Err(err);
-    }
-
-    drop(chunk_tx);
-    let summary = worker_handle.await.map_err(map_blocking_join_error)??;
 
     let (table_id, projected_cols) = log_ctx;
     tracing::debug!(
         table = %table_id,
         projected_columns = projected_cols,
-        rows = summary.total_rows,
-        batches = summary.batches_sent,
+        rows = decoder.total_rows(),
+        batches = batches_sent,
         "streamed PostgreSQL COPY binary partition"
     );
     Ok(())
