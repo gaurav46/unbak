@@ -1,5 +1,9 @@
 import type { InvalidateQueryFilters, QueryClient, QueryKey } from '@tanstack/react-query';
 import type { PolicyExport, RealtimeEvent } from '../../api/types';
+import {
+  consumeClassificationReviewEcho,
+  hasClassificationReviewEcho,
+} from './classificationReviewEchoRegistry';
 
 export type CoalesceLane = 'operational' | 'audit';
 
@@ -13,6 +17,7 @@ export interface InvalidationTarget {
   readonly dedupeKey: string;
   readonly filter: InvalidateQueryFilters;
   readonly immediate?: boolean;
+  readonly echoResourceId?: string;
 }
 
 export function serializeInvalidationKey(
@@ -109,8 +114,10 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         },
         auditTarget(),
       ];
-    case 'classification_reviewed':
-      return [opTarget(['snapshots']), auditTarget()];
+    case 'classification_reviewed': {
+      const snapshotId = event.route_context?.snapshot_id;
+      return [opTarget(snapshotId ? ['snapshots', snapshotId] : ['snapshots']), auditTarget()];
+    }
     case 'classification_rule_pack_created':
     case 'classification_rule_pack_updated':
     case 'classification_rule_pack_deleted':
@@ -233,10 +240,15 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
   }
 }
 
+interface PendingInvalidation {
+  readonly filter: InvalidateQueryFilters;
+  echoIds: Set<string> | null;
+}
+
 interface LaneState {
   readonly trailingMs: number;
   readonly maxWaitMs: number;
-  readonly pending: Map<string, InvalidateQueryFilters>;
+  readonly pending: Map<string, PendingInvalidation>;
   trailingTimer: ReturnType<typeof setTimeout> | null;
   maxWaitTimer: ReturnType<typeof setTimeout> | null;
 }
@@ -297,7 +309,19 @@ export class InvalidationCoalescer {
   /** Enqueue a single target into its coalesce lane, resetting its trailing timer. */
   enqueue(target: InvalidationTarget): void {
     const lane = this.lanes[target.lane];
-    lane.pending.set(target.dedupeKey, target.filter);
+    const existing = lane.pending.get(target.dedupeKey);
+    if (existing) {
+      if (target.echoResourceId) {
+        existing.echoIds?.add(target.echoResourceId);
+      } else {
+        existing.echoIds = null;
+      }
+    } else {
+      lane.pending.set(target.dedupeKey, {
+        filter: target.filter,
+        echoIds: target.echoResourceId ? new Set([target.echoResourceId]) : null,
+      });
+    }
 
     if (lane.trailingTimer !== null) {
       clearTimeout(lane.trailingTimer);
@@ -329,8 +353,8 @@ export class InvalidationCoalescer {
       if (target.filter.queryKey && !target.filter.exact && !target.filter.predicate) {
         const prefix = target.filter.queryKey;
         lane.pending.delete(serializeInvalidationKey(prefix, true));
-        for (const [pendingKey, pendingFilter] of lane.pending.entries()) {
-          const candidate = pendingFilter.queryKey;
+        for (const [pendingKey, pendingEntry] of lane.pending.entries()) {
+          const candidate = pendingEntry.filter.queryKey;
           if (
             candidate &&
             candidate.length >= prefix.length &&
@@ -364,10 +388,20 @@ export class InvalidationCoalescer {
     this.clearLaneTimers(lane);
     if (lane.pending.size === 0) return;
 
-    const filters = [...lane.pending.values()];
+    const entries = [...lane.pending.values()];
     lane.pending.clear();
-    for (const filter of filters) {
-      void this.queryClient.invalidateQueries(filter);
+    for (const entry of entries) {
+      if (
+        entry.echoIds !== null &&
+        entry.echoIds.size > 0 &&
+        [...entry.echoIds].every((id) => hasClassificationReviewEcho(id))
+      ) {
+        for (const id of entry.echoIds) {
+          consumeClassificationReviewEcho(id);
+        }
+        continue;
+      }
+      void this.queryClient.invalidateQueries(entry.filter);
     }
   }
 

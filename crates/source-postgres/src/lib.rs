@@ -24,8 +24,8 @@ pub use copy_binary::{
     CopyBinaryConfig, DEFAULT_TARGET_BATCH_BYTES, MAX_FIELD_BYTES, MAX_HEADER_EXTENSION_BYTES,
     MAX_NUMERIC_DIGITS, MAX_PG_TIME_MICROS, MAX_ROWS_PER_STREAM, PG_EPOCH_UNIX_DAYS,
     PG_EPOCH_UNIX_MICROS, PGCOPY_HEADER_LEN, PGCOPY_SIGNATURE, PgCopyStreamDecoder,
-    decode_copy_binary, decode_copy_binary_budgeted, decode_pg_numeric, encode_copy_binary,
-    encode_copy_binary_batch, encode_pg_numeric,
+    decode_copy_binary, decode_pg_numeric, encode_copy_binary, encode_copy_binary_batch,
+    encode_pg_numeric,
 };
 pub use error::{PgResult, PgSourceError};
 pub use query::{

@@ -6,6 +6,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { API_BASE } from '../api/client';
 import type { Connection, RealtimeEventKind } from '../api/types';
+import {
+  allowedConnectorSecretPurposes,
+  creatableConnectorSecretPurposes,
+} from '../components/ConnectorFormFields';
 import { RealtimeConnectionContext, RealtimeProvider } from '../context/RealtimeContext';
 import { SessionProvider } from '../context/SessionContext';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
@@ -679,6 +683,10 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(statusContainer).not.toBeNull();
     expect(statusContainer).toHaveAttribute('aria-live', 'polite');
     expect(statusContainer).toHaveAttribute('aria-atomic', 'true');
+    expect(
+      within(statusContainer as HTMLElement).queryByRole('button', { name: /cancel scan/i }),
+    ).toBeNull();
+    expect(statusContainer?.textContent).not.toMatch(/just now|\d+[smhd] ago/i);
 
     // Server emits snapshot_discovered over WebSocket when the worker completes the job.
     act(() => {
@@ -710,6 +718,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       },
       { timeout: 6000 },
     );
+    expect(statusContainer?.textContent).not.toMatch(/just now|\d+[smhd] ago/i);
   });
 
   it('ticks pending elapsed time every second, shows Queued (no worker) after 15s, cancels scan, and allows Scan Again', async () => {
@@ -828,6 +837,16 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(queuedPill).toBeDisabled();
     expect(queuedPill).toHaveTextContent('Queued (no worker)');
 
+    // Polite status region excludes elapsed timestamp and buttons, and stays constant across 1s ticks.
+    const timeoutMessage = await screen.findByText(/has picked up this scan yet/i);
+    const statusContainer = timeoutMessage.closest('[role="status"]');
+    expect(statusContainer).not.toBeNull();
+    const initialStatusText = statusContainer?.textContent ?? '';
+    expect(initialStatusText).not.toMatch(/queued 4\ds ago/i);
+    expect(
+      within(statusContainer as HTMLElement).queryByRole('button', { name: /cancel scan/i }),
+    ).toBeNull();
+
     // Elapsed timestamp ticks live past its initial value while pending.
     const initialElapsed = await screen.findByText(/queued 4\ds ago/i);
     const initialText = initialElapsed.textContent ?? '';
@@ -837,6 +856,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       },
       { timeout: 3000 },
     );
+    expect(statusContainer?.textContent).toBe(initialStatusText);
 
     // Click Cancel Scan -> calls cancel endpoint, shows neutral cancelled banner & unlocks Scan for Snapshots.
     const cancelBtn = screen.getByRole('button', { name: /cancel scan/i });
@@ -844,6 +864,11 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(cancelCalls).toBe(1);
 
     await screen.findByText(/discovery scan cancelled\./i);
+    expect(statusContainer).toHaveTextContent('Discovery scan cancelled.');
+    expect(
+      within(statusContainer as HTMLElement).queryByRole('button', { name: /scan again/i }),
+    ).toBeNull();
+
     const unlockedScanBtn = await screen.findByRole('button', {
       name: /scan for snapshots on prod-postgres/i,
     });
@@ -851,8 +876,486 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     // Clicking Scan Again triggers a new discovery scan.
     const scanAgainBtn = screen.getByRole('button', { name: /scan again/i });
+    await waitFor(() => {
+      expect(scanAgainBtn).toHaveFocus();
+    });
     await user.click(scanAgainBtn);
     expect(rescanCalls).toBe(1);
+  });
+
+  it('restores keyboard focus from Cancel Scan to Scan for Snapshots on completion', async () => {
+    const connId = '00000000-0000-4000-8002-000000000401';
+    const jobId = '00000000-0000-4000-8013-000000000401';
+    const startedAt = new Date().toISOString();
+    let jobStatus: 'leased' | 'completed' = 'leased';
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'focus-restore-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/focus.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: startedAt,
+            },
+            snapshots: [],
+            discovery_jobs: [
+              {
+                id: jobId,
+                connection_id: connId,
+                status: jobStatus,
+                requested_by: '00000000-0000-4000-8001-000000000001',
+                lease_owner: 'worker-focus-1',
+                lease_expires_at: null,
+                snapshot_id: jobStatus === 'completed' ? 'snap-401' : null,
+                tables_discovered: jobStatus === 'completed' ? 4 : 0,
+                suggestions_registered: jobStatus === 'completed' ? 2 : 0,
+                error_detail: null,
+                created_at: startedAt,
+                started_at: startedAt,
+                finished_at: jobStatus === 'completed' ? new Date().toISOString() : null,
+              },
+            ],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) =>
+        HttpResponse.json([
+          {
+            id: jobId,
+            connection_id: String(params.id),
+            status: jobStatus,
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: 'worker-focus-1',
+            lease_expires_at: null,
+            snapshot_id: jobStatus === 'completed' ? 'snap-401' : null,
+            tables_discovered: jobStatus === 'completed' ? 4 : 0,
+            suggestions_registered: jobStatus === 'completed' ? 2 : 0,
+            error_detail: null,
+            created_at: startedAt,
+            started_at: startedAt,
+            finished_at: jobStatus === 'completed' ? new Date().toISOString() : null,
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    const cancelBtn = await screen.findByRole('button', { name: /cancel scan/i });
+    const heading = screen.getByRole('heading', { level: 3, name: 'focus-restore-source' });
+    expect(heading).toHaveAttribute('tabindex', '-1');
+
+    act(() => {
+      cancelBtn.focus();
+    });
+    expect(cancelBtn).toHaveFocus();
+
+    jobStatus = 'completed';
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000401',
+          seq: 9401,
+          occurred_at: new Date().toISOString(),
+          kind: 'snapshot_discovered',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000001',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'snapshot',
+          resource_id: 'snap-401',
+          parent_id: connId,
+          summary: 'worker-focus-1 discovered snapshot',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    await screen.findByText(/last scan completed by/i);
+    const scanTrigger = screen.getByRole('button', {
+      name: /scan for snapshots on focus-restore-source/i,
+    });
+    await waitFor(() => {
+      expect(scanTrigger).toHaveFocus();
+    });
+  });
+
+  it('restores keyboard focus to Retry Scan on failure and leaves polite role="status" empty', async () => {
+    const connId = '00000000-0000-4000-8002-000000000402';
+    const jobId = '00000000-0000-4000-8013-000000000402';
+    const startedAt = new Date().toISOString();
+    let jobStatus: 'leased' | 'failed' = 'leased';
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'failing-focus-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/fail.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: startedAt,
+            },
+            snapshots: [],
+            discovery_jobs: [
+              {
+                id: jobId,
+                connection_id: connId,
+                status: jobStatus,
+                requested_by: '00000000-0000-4000-8001-000000000001',
+                lease_owner: 'worker-fail-1',
+                lease_expires_at: null,
+                snapshot_id: null,
+                tables_discovered: 0,
+                suggestions_registered: 0,
+                error_detail: jobStatus === 'failed' ? 'Connection refused by source' : null,
+                created_at: startedAt,
+                started_at: startedAt,
+                finished_at: jobStatus === 'failed' ? new Date().toISOString() : null,
+              },
+            ],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) =>
+        HttpResponse.json([
+          {
+            id: jobId,
+            connection_id: String(params.id),
+            status: jobStatus,
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: 'worker-fail-1',
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: jobStatus === 'failed' ? 'Connection refused by source' : null,
+            created_at: startedAt,
+            started_at: startedAt,
+            finished_at: jobStatus === 'failed' ? new Date().toISOString() : null,
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    const leasedText = await screen.findByText(/scanning source via/i);
+    const statusContainer = leasedText.closest('[role="status"]');
+    expect(statusContainer).not.toBeNull();
+
+    const cancelBtn = screen.getByRole('button', { name: /cancel scan/i });
+    act(() => {
+      cancelBtn.focus();
+    });
+    expect(cancelBtn).toHaveFocus();
+
+    jobStatus = 'failed';
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000402',
+          seq: 9402,
+          occurred_at: new Date().toISOString(),
+          kind: 'snapshot_discovered',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000001',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'snapshot',
+          resource_id: jobId,
+          parent_id: connId,
+          summary: 'worker-fail-1 failed discovery',
+          affected_user_ids: null,
+          severity: 'warning',
+        },
+      });
+    });
+
+    const retryBtn = await screen.findByRole('button', { name: /retry scan/i });
+    await waitFor(() => {
+      expect(retryBtn).toHaveFocus();
+    });
+    expect(statusContainer).toHaveTextContent('');
+    const alertNode = screen.getByText(/connection refused by source/i).closest('[role="alert"]');
+    expect(alertNode).not.toBeNull();
+    expect(
+      within(alertNode as HTMLElement).queryByRole('button', { name: /retry scan/i }),
+    ).toBeNull();
+  });
+
+  it('restores keyboard focus to Cancel Scan when Scan Again restarts discovery to pending', async () => {
+    const user = userEvent.setup();
+    const connId = '00000000-0000-4000-8002-000000000403';
+    const createdAt = new Date().toISOString();
+    let activeJob = {
+      id: '00000000-0000-4000-8013-000000000403',
+      connection_id: connId,
+      status: 'cancelled' as 'cancelled' | 'pending',
+      requested_by: '00000000-0000-4000-8001-000000000001',
+      lease_owner: null,
+      lease_expires_at: null,
+      snapshot_id: null,
+      tables_discovered: 0,
+      suggestions_registered: 0,
+      error_detail: null,
+      created_at: createdAt,
+      started_at: null,
+      finished_at: createdAt as string | null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'restart-focus-source',
+              kind: 'postgres',
+              config: { host: 'db.example.com', port: 5432, database: 'restart' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: createdAt,
+            },
+            snapshots: [],
+            discovery_jobs: [activeJob],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, () => HttpResponse.json([activeJob])),
+      http.post(`${API_BASE}/connections/:id/discover`, () => {
+        activeJob = {
+          ...activeJob,
+          id: '00000000-0000-4000-8013-000000000404',
+          status: 'pending',
+          created_at: new Date().toISOString(),
+          finished_at: null,
+        };
+        return HttpResponse.json(activeJob, { status: 202 });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    const scanAgainBtn = await screen.findByRole('button', { name: /scan again/i });
+    await user.click(scanAgainBtn);
+
+    const cancelBtn = await screen.findByRole('button', { name: /cancel scan/i });
+    await waitFor(() => {
+      expect(cancelBtn).toHaveFocus();
+    });
+  });
+
+  it('does not steal focus on completion when the user tabbed away from Cancel Scan', async () => {
+    const connId = '00000000-0000-4000-8002-000000000405';
+    const jobId = '00000000-0000-4000-8013-000000000405';
+    const startedAt = new Date().toISOString();
+    let jobStatus: 'leased' | 'completed' = 'leased';
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'no-steal-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/nosteal.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: startedAt,
+            },
+            snapshots: [],
+            discovery_jobs: [
+              {
+                id: jobId,
+                connection_id: connId,
+                status: jobStatus,
+                requested_by: '00000000-0000-4000-8001-000000000001',
+                lease_owner: 'worker-nosteal-1',
+                lease_expires_at: null,
+                snapshot_id: jobStatus === 'completed' ? 'snap-405' : null,
+                tables_discovered: jobStatus === 'completed' ? 3 : 0,
+                suggestions_registered: jobStatus === 'completed' ? 1 : 0,
+                error_detail: null,
+                created_at: startedAt,
+                started_at: startedAt,
+                finished_at: jobStatus === 'completed' ? new Date().toISOString() : null,
+              },
+            ],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) =>
+        HttpResponse.json([
+          {
+            id: jobId,
+            connection_id: String(params.id),
+            status: jobStatus,
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: 'worker-nosteal-1',
+            lease_expires_at: null,
+            snapshot_id: jobStatus === 'completed' ? 'snap-405' : null,
+            tables_discovered: jobStatus === 'completed' ? 3 : 0,
+            suggestions_registered: jobStatus === 'completed' ? 1 : 0,
+            error_detail: null,
+            created_at: startedAt,
+            started_at: startedAt,
+            finished_at: jobStatus === 'completed' ? new Date().toISOString() : null,
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    const cancelBtn = await screen.findByRole('button', { name: /cancel scan/i });
+    const otherControl = screen.getByRole('button', { name: /add source/i });
+
+    act(() => {
+      cancelBtn.focus();
+    });
+    expect(cancelBtn).toHaveFocus();
+
+    // User tabs away to another control outside the status strip before completion.
+    act(() => {
+      otherControl.focus();
+    });
+    expect(otherControl).toHaveFocus();
+
+    jobStatus = 'completed';
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000405',
+          seq: 9405,
+          occurred_at: new Date().toISOString(),
+          kind: 'snapshot_discovered',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000001',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'snapshot',
+          resource_id: 'snap-405',
+          parent_id: connId,
+          summary: 'worker-nosteal-1 discovered snapshot',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    await screen.findByText(/last scan completed by/i);
+    expect(otherControl).toHaveFocus();
+  });
+
+  it('falls back to the connection heading when Cancel Scan unmounts and Scan for Snapshots is disabled', async () => {
+    const connId = '00000000-0000-4000-8002-000000000406';
+    const jobId = '00000000-0000-4000-8013-000000000406';
+    const startedAt = new Date().toISOString();
+    let jobStatus: 'leased' | 'completed' = 'leased';
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'heading-fallback-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/fallback.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: startedAt,
+            },
+            snapshots: [],
+            discovery_jobs: [
+              {
+                id: jobId,
+                connection_id: connId,
+                status: jobStatus,
+                requested_by: '00000000-0000-4000-8001-000000000001',
+                lease_owner: 'worker-fallback-1',
+                lease_expires_at: null,
+                snapshot_id: jobStatus === 'completed' ? 'snap-406' : null,
+                tables_discovered: jobStatus === 'completed' ? 2 : 0,
+                suggestions_registered: jobStatus === 'completed' ? 1 : 0,
+                error_detail: null,
+                created_at: startedAt,
+                started_at: startedAt,
+                finished_at: jobStatus === 'completed' ? new Date().toISOString() : null,
+              },
+            ],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) =>
+        HttpResponse.json([
+          {
+            id: jobId,
+            connection_id: String(params.id),
+            status: jobStatus,
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: 'worker-fallback-1',
+            lease_expires_at: null,
+            snapshot_id: jobStatus === 'completed' ? 'snap-406' : null,
+            tables_discovered: jobStatus === 'completed' ? 2 : 0,
+            suggestions_registered: jobStatus === 'completed' ? 1 : 0,
+            error_detail: null,
+            created_at: startedAt,
+            started_at: startedAt,
+            finished_at: jobStatus === 'completed' ? new Date().toISOString() : null,
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    const cancelBtn = await screen.findByRole('button', { name: /cancel scan/i });
+    const heading = screen.getByRole('heading', { level: 3, name: 'heading-fallback-source' });
+    const scanTrigger = screen.getByRole('button', {
+      name: /scan for snapshots on heading-fallback-source/i,
+    });
+
+    act(() => {
+      cancelBtn.focus();
+    });
+    expect(cancelBtn).toHaveFocus();
+
+    // Simulate trigger button being unavailable/disabled at completion time.
+    Object.defineProperty(scanTrigger, 'disabled', { configurable: true, value: true });
+
+    jobStatus = 'completed';
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000406',
+          seq: 9406,
+          occurred_at: new Date().toISOString(),
+          kind: 'snapshot_discovered',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000001',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'snapshot',
+          resource_id: 'snap-406',
+          parent_id: connId,
+          summary: 'worker-fallback-1 discovered snapshot',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    await screen.findByText(/last scan completed by/i);
+    await waitFor(() => {
+      expect(heading).toHaveFocus();
+    });
   });
 
   it('exposes LoadingStatus with role="status" while connections, sinks, and snapshots load', async () => {
@@ -1026,6 +1529,19 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(within(onboarding).getByText('3. Discover snapshots')).toBeInTheDocument();
     expect(within(onboarding).getByText('4. Create policy & pipeline')).toBeInTheDocument();
 
+    const onboardingSteps = within(onboarding).getAllByRole('listitem');
+    expect(onboardingSteps).toHaveLength(4);
+    const [firstStep, ...pendingSteps] = onboardingSteps;
+    expect(firstStep).toBeDefined();
+    if (firstStep) {
+      expect(firstStep).toHaveAttribute('aria-current', 'step');
+      expect(within(firstStep).getByText('Current step')).toHaveClass('sr-only');
+    }
+    for (const pendingStep of pendingSteps) {
+      expect(pendingStep).not.toHaveAttribute('aria-current');
+      expect(within(pendingStep).getByText('Not started')).toHaveClass('sr-only');
+    }
+
     const sourcesSection = screen.getByRole('region', { name: /source connections/i });
     expect(within(sourcesSection).getByText('No source connections yet')).toBeInTheDocument();
     await user.click(
@@ -1051,6 +1567,54 @@ describe('ConnectionsSnapshotsScreen', () => {
     // Dismissing Getting Started hides the checklist.
     await user.click(within(onboarding).getByRole('button', { name: /dismiss getting started/i }));
     expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
+  });
+
+  it('exposes Complete, Current step, Not started, and aria-current="step" on Getting Started items as onboarding progresses', async () => {
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: '00000000-0000-4000-8002-000000000901',
+              name: 'onboarding-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/onboarding.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: '2026-12-01T00:00:00Z',
+            },
+            snapshots: [],
+            discovery_jobs: [],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+
+    const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    const [step1, step2, step3, step4] = within(onboarding).getAllByRole('listitem');
+    expect(step1).toBeDefined();
+    expect(step2).toBeDefined();
+    expect(step3).toBeDefined();
+    expect(step4).toBeDefined();
+    if (!step1 || !step2 || !step3 || !step4) return;
+
+    expect(step1).not.toHaveAttribute('aria-current');
+    expect(within(step1).getByText('Complete')).toHaveClass('sr-only');
+    expect(step1.querySelector('svg[aria-hidden="true"]')).toBeInTheDocument();
+
+    expect(step2).toHaveAttribute('aria-current', 'step');
+    expect(within(step2).getByText('Current step')).toHaveClass('sr-only');
+    expect(step2.querySelector('[aria-hidden="true"]')).toBeInTheDocument();
+
+    expect(step3).not.toHaveAttribute('aria-current');
+    expect(within(step3).getByText('Not started')).toHaveClass('sr-only');
+
+    expect(step4).not.toHaveAttribute('aria-current');
+    expect(within(step4).getByText('Not started')).toHaveClass('sr-only');
   });
 
   it('hides onboarding and empty-state registration actions for viewers without connections:manage', async () => {
@@ -2355,46 +2919,161 @@ describe('ConnectionsSnapshotsScreen', () => {
   it('filters SecretKeyField to credential purposes, warns on legacy masking key, and scopes inline CreateSecretDialog', async () => {
     const user = userEvent.setup();
     const legacyMaskingKeyId = '00000000-0000-4000-8014-000000000001'; // patient-token-key (tokenization)
+    const backupCertKeyId = '00000000-0000-4000-8014-000000000099';
     const legacyConnId = '00000000-0000-4000-8002-000000000888';
+    const pgConnId = '00000000-0000-4000-8002-000000000889';
+    const clickhouseSinkId = '00000000-0000-4000-8003-000000000888';
+    const icebergSinkId = '00000000-0000-4000-8003-000000000889';
+
+    expect(allowedConnectorSecretPurposes('connection', 'mssql-bak')).toEqual([
+      'connection_credential',
+      'backup_cert',
+      'connection_auth',
+    ]);
+    expect(allowedConnectorSecretPurposes('connection', 'postgres')).toEqual([
+      'connection_credential',
+      'connection_auth',
+    ]);
+    expect(allowedConnectorSecretPurposes('sink', 'clickhouse')).toEqual([
+      'connection_credential',
+      'sink_credential',
+      'connection_auth',
+    ]);
+    expect(creatableConnectorSecretPurposes('connection', 'mssql-bak')).toEqual([
+      'connection_credential',
+      'backup_cert',
+    ]);
+    expect(creatableConnectorSecretPurposes('connection', 'postgres')).toEqual([
+      'connection_credential',
+    ]);
+    expect(creatableConnectorSecretPurposes('sink', 'clickhouse')).toEqual([
+      'connection_credential',
+    ]);
+    expect(creatableConnectorSecretPurposes('sink', 'iceberg')).toEqual(['connection_credential']);
+
+    const customConnections = [
+      {
+        id: legacyConnId,
+        name: 'legacy-masked-conn',
+        kind: 'mssql-bak',
+        config: { uri: 's3://synthetic-backups/mssql/legacy/' },
+        secret_id: legacyMaskingKeyId,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-12-10T09:00:00Z',
+      },
+      {
+        id: pgConnId,
+        name: 'pg-bad-cert-conn',
+        kind: 'postgres',
+        config: {
+          host: 'pg.synthetic.example',
+          port: 5432,
+          database: 'claims',
+          sslmode: 'require',
+        },
+        secret_id: backupCertKeyId,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-12-10T09:05:00Z',
+      },
+    ];
+
+    const customSinks = [
+      {
+        id: clickhouseSinkId,
+        name: 'clickhouse-bad-cert-sink',
+        kind: 'clickhouse',
+        config: {
+          endpoint: 'http://clickhouse.synthetic.example:8123',
+          database: 'clinical_sandbox',
+        },
+        object_store_url: null,
+        secret_id: backupCertKeyId,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-12-10T09:10:00Z',
+      },
+      {
+        id: icebergSinkId,
+        name: 'iceberg-scoped-sink',
+        kind: 'iceberg',
+        config: { namespace: 'claims_lake' },
+        object_store_url: 's3://synthetic-warehouse/iceberg/',
+        secret_id: null,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-12-10T09:15:00Z',
+      },
+    ];
 
     server.use(
-      http.get(`${API_BASE}/connections/overview`, () =>
+      http.get(`${API_BASE}/keys`, () =>
         HttpResponse.json([
           {
-            connection: {
-              id: legacyConnId,
-              name: 'legacy-masked-conn',
-              kind: 'mssql-bak',
-              config: { uri: 's3://synthetic-backups/mssql/legacy/' },
-              secret_id: legacyMaskingKeyId,
-              created_by: '00000000-0000-4000-8001-000000000005',
-              created_at: '2026-12-10T09:00:00Z',
-            },
+            id: '00000000-0000-4000-8013-000000000001',
+            name: 's3-clinical-backups-cred',
+            purpose: 'connection_credential',
+            kek_id: 'kek-primary-2026',
+            algorithm: 'AES-256-GCM',
+            version: 1,
+            created_by: '00000000-0000-4000-8001-000000000005',
+            created_at: '2026-11-02T09:45:00Z',
+            rotated_at: null,
+            used_by: [],
+          },
+          {
+            id: backupCertKeyId,
+            name: 'mssql-tde-cert',
+            purpose: 'backup_cert',
+            kek_id: 'kek-primary-2026',
+            algorithm: 'AES-256-GCM',
+            version: 1,
+            created_by: '00000000-0000-4000-8001-000000000005',
+            created_at: '2026-11-02T09:46:00Z',
+            rotated_at: null,
+            used_by: [],
+          },
+          {
+            id: legacyMaskingKeyId,
+            name: 'patient-token-key',
+            purpose: 'tokenization',
+            kek_id: 'kek-primary-2026',
+            algorithm: 'AES-256-GCM',
+            version: 1,
+            created_by: '00000000-0000-4000-8001-000000000005',
+            created_at: '2026-11-02T09:47:00Z',
+            rotated_at: null,
+            used_by: [],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json(
+          customConnections.map((connection) => ({
+            connection,
             snapshots: [],
             discovery_jobs: [],
-          },
-        ]),
+          })),
+        ),
       ),
-      http.get(`${API_BASE}/connections`, () =>
-        HttpResponse.json([
-          {
-            id: legacyConnId,
-            name: 'legacy-masked-conn',
-            kind: 'mssql-bak',
-            config: { uri: 's3://synthetic-backups/mssql/legacy/' },
-            secret_id: legacyMaskingKeyId,
-            created_by: '00000000-0000-4000-8001-000000000005',
-            created_at: '2026-12-10T09:00:00Z',
-          },
-        ]),
-      ),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json(customConnections)),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(customSinks)),
     );
+
+    const openAndReadSecretDialogPurposes = async (container: HTMLElement) => {
+      await user.click(within(container).getByRole('button', { name: /\+ new secret/i }));
+      const secretDialog = await screen.findByRole('dialog');
+      const purposeOptions = within(within(secretDialog).getByLabelText(/^purpose$/i))
+        .getAllByRole('option')
+        .map((opt) => (opt as HTMLOptionElement).value);
+      await user.click(within(secretDialog).getByRole('button', { name: /^cancel$/i }));
+      return purposeOptions;
+    };
 
     renderAppAs('casey.admin', 'connections');
     const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+    const sinksSection = screen.getByRole('region', { name: /target sinks/i });
     await within(sourcesSection).findByText('legacy-masked-conn');
+    await within(sinksSection).findByText('clickhouse-bad-cert-sink');
 
-    // 1. Add Source dropdown hides tokenization/date_shift/fake_seed keys.
+    // 1. Add Source (mssql-bak default) hides tokenization keys and permits backup_cert.
     await user.click(within(sourcesSection).getByRole('button', { name: /add source/i }));
     const addForm = within(sourcesSection).getByRole('form', {
       name: /register source connection/i,
@@ -2407,32 +3086,97 @@ describe('ConnectionsSnapshotsScreen', () => {
       within(addSecretSelect).queryByRole('option', { name: /patient-token-key/i }),
     ).not.toBeInTheDocument();
 
-    // 2. "+ New Secret" opened from /connections only lists connection_credential and backup_cert.
-    await user.click(within(addForm).getByRole('button', { name: /\+ new secret/i }));
-    const secretDialog = await screen.findByRole('dialog');
-    const purposeOptions = within(within(secretDialog).getByLabelText(/^purpose$/i))
-      .getAllByRole('option')
-      .map((opt) => (opt as HTMLOptionElement).value);
-    expect(purposeOptions).toEqual(['connection_credential', 'backup_cert']);
-    await user.click(within(secretDialog).getByRole('button', { name: /^cancel$/i }));
+    expect(await openAndReadSecretDialogPurposes(addForm)).toEqual([
+      'connection_credential',
+      'backup_cert',
+    ]);
 
-    // 3. Edit mode on a legacy connection with a bound tokenization key shows a warning option + alert.
+    // 2. Switching Add Source from mssql-bak to postgres while a backup_cert key is selected
+    //    scopes "+ New Secret" to connection_credential and shows a non-contradictory alert.
+    await user.selectOptions(addSecretSelect, backupCertKeyId);
+    expect(within(addForm).queryByRole('alert')).not.toBeInTheDocument();
+    await user.selectOptions(within(addForm).getByLabelText(/source kind/i), 'postgres');
+
+    expect(await openAndReadSecretDialogPurposes(addForm)).toEqual(['connection_credential']);
+    const switchedAlert = within(addForm).getByRole('alert');
+    expect(switchedAlert).toHaveTextContent(
+      /has purpose backup_cert and cannot be used as a connector credential\. Select a Connection credential key\./i,
+    );
+    expect(switchedAlert).not.toHaveTextContent(/backup \/ tde certificate/i);
+    await user.click(within(addForm).getByRole('button', { name: /^cancel$/i }));
+
+    // 3. Edit mode on mssql-bak with a bound tokenization key offers both purposes and suggests both.
     await user.click(
       within(sourcesSection).getByRole('button', { name: /^edit legacy-masked-conn$/i }),
     );
-    const editForm = within(sourcesSection).getByRole('form', {
+    const editMssqlForm = within(sourcesSection).getByRole('form', {
       name: /edit source connection legacy-masked-conn/i,
     });
-    const editSecretSelect = within(editForm).getByLabelText(/^secret key$/i);
+    const editSecretSelect = within(editMssqlForm).getByLabelText(/^secret key$/i);
     expect(editSecretSelect).toHaveValue(legacyMaskingKeyId);
     expect(
       within(editSecretSelect).getByRole('option', {
         name: /patient-token-key \(tokenization · v1 — not allowed for connectors\)/i,
       }),
     ).toBeInTheDocument();
-    expect(within(editForm).getByRole('alert')).toHaveTextContent(
-      /has purpose tokenization and cannot be used as a connector credential/i,
+    expect(within(editMssqlForm).getByRole('alert')).toHaveTextContent(
+      /has purpose tokenization and cannot be used as a connector credential\. Select a Connection credential or Backup \/ TDE certificate key\./i,
     );
+    expect(await openAndReadSecretDialogPurposes(editMssqlForm)).toEqual([
+      'connection_credential',
+      'backup_cert',
+    ]);
+    await user.click(within(editMssqlForm).getByRole('button', { name: /^cancel$/i }));
+
+    // 4. Edit mode on postgres with a bound backup_cert key scopes "+ New Secret" and alert copy.
+    await user.click(
+      within(sourcesSection).getByRole('button', { name: /^edit pg-bad-cert-conn$/i }),
+    );
+    const editPgForm = within(sourcesSection).getByRole('form', {
+      name: /edit source connection pg-bad-cert-conn/i,
+    });
+    const pgAlert = within(editPgForm).getByRole('alert');
+    expect(pgAlert).toHaveTextContent(
+      /has purpose backup_cert and cannot be used as a connector credential\. Select a Connection credential key\./i,
+    );
+    expect(pgAlert).not.toHaveTextContent(/backup \/ tde certificate/i);
+    expect(await openAndReadSecretDialogPurposes(editPgForm)).toEqual(['connection_credential']);
+    await user.click(within(editPgForm).getByRole('button', { name: /^cancel$/i }));
+
+    // 5. Add Sink scopes "+ New Secret" to connection_credential for both ClickHouse and Iceberg.
+    await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
+    const addSinkForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
+    expect(await openAndReadSecretDialogPurposes(addSinkForm)).toEqual(['connection_credential']);
+    await user.selectOptions(within(addSinkForm).getByLabelText(/sink engine/i), 'iceberg');
+    expect(await openAndReadSecretDialogPurposes(addSinkForm)).toEqual(['connection_credential']);
+    await user.click(within(addSinkForm).getByRole('button', { name: /^cancel$/i }));
+
+    // 6. Edit Sink (ClickHouse with bound backup_cert and Iceberg) scopes "+ New Secret" and alert copy.
+    await user.click(
+      within(sinksSection).getByRole('button', { name: /^edit clickhouse-bad-cert-sink$/i }),
+    );
+    const editClickhouseForm = within(sinksSection).getByRole('form', {
+      name: /edit target sink clickhouse-bad-cert-sink/i,
+    });
+    const clickhouseAlert = within(editClickhouseForm).getByRole('alert');
+    expect(clickhouseAlert).toHaveTextContent(
+      /has purpose backup_cert and cannot be used as a connector credential\. Select a Connection credential key\./i,
+    );
+    expect(clickhouseAlert).not.toHaveTextContent(/backup \/ tde certificate/i);
+    expect(await openAndReadSecretDialogPurposes(editClickhouseForm)).toEqual([
+      'connection_credential',
+    ]);
+    await user.click(within(editClickhouseForm).getByRole('button', { name: /^cancel$/i }));
+
+    await user.click(
+      within(sinksSection).getByRole('button', { name: /^edit iceberg-scoped-sink$/i }),
+    );
+    const editIcebergForm = within(sinksSection).getByRole('form', {
+      name: /edit target sink iceberg-scoped-sink/i,
+    });
+    expect(await openAndReadSecretDialogPurposes(editIcebergForm)).toEqual([
+      'connection_credential',
+    ]);
   });
 
   it('guards unsaved connection and sink edits when switching Edit targets and disables Save & continue when required fields are missing', async () => {

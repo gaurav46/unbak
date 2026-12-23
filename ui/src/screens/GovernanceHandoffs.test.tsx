@@ -73,7 +73,10 @@ describe('Governance stage handoffs', () => {
       window.history.replaceState(null, '', '/');
       const { unmount } = renderAppAs('casey.admin', item.screen);
       const bar = await screen.findByTestId('stage-handoff-bar');
-      expect(within(bar).getByText(item.stage)).toHaveAttribute('aria-current', 'step');
+      expect(within(bar).getByText(new RegExp(`^${item.stage}`))).toHaveAttribute(
+        'aria-current',
+        'step',
+      );
       expect(within(bar).getByRole('button', { name: item.action })).toBeInTheDocument();
       unmount();
     }
@@ -397,7 +400,10 @@ describe('Governance stage handoffs', () => {
       window.history.replaceState(null, '', '/');
       const { unmount } = renderAppAs('casey.admin', item.screen);
       const bar = await screen.findByTestId('stage-handoff-bar');
-      expect(within(bar).getByText(item.stage)).toHaveAttribute('aria-current', 'step');
+      expect(within(bar).getByText(new RegExp(`^${item.stage}`))).toHaveAttribute(
+        'aria-current',
+        'step',
+      );
       expect(within(bar).getByTestId('stage-handoff-summary')).toHaveTextContent('0 of 6 complete');
       expect(bar.querySelectorAll('svg.lucide-check')).toHaveLength(0);
       if (item.screen === 'pipelines') {
@@ -414,7 +420,7 @@ describe('Governance stage handoffs', () => {
     renderAppAs('alex.steward', 'pipelines');
 
     const bar = await screen.findByTestId('stage-handoff-bar');
-    await user.click(within(bar).getByRole('button', { name: 'Policy' }));
+    await user.click(within(bar).getByRole('button', { name: /^Policy,/ }));
     expect(
       await screen.findByRole('heading', { level: 1, name: /policy editor/i }),
     ).toBeInTheDocument();
@@ -426,7 +432,7 @@ describe('Governance stage handoffs', () => {
     await user.type(entityInput, 'patient_dirty_stage_nav');
 
     const policyBar = screen.getByTestId('stage-handoff-bar');
-    await user.click(within(policyBar).getByRole('button', { name: 'Connections' }));
+    await user.click(within(policyBar).getByRole('button', { name: /^Connections,/ }));
     const dialog = await screen.findByRole('dialog');
     expect(dialog).toHaveTextContent(/unsaved/i);
 
@@ -517,5 +523,198 @@ describe('Governance stage handoffs', () => {
     );
     expect(readyBar.querySelectorAll('svg.lucide-check')).toHaveLength(2);
     expect(within(readyBar).getByRole('button', { name: /open catalog/i })).toBeEnabled();
+  });
+
+  it('reports 6 of 6 complete on ApprovalsScreen cold mount when all policies are approved, before and after toggling showAll', async () => {
+    const user = userEvent.setup();
+    const approvedPolicy = {
+      id: POLICY_CLAIMS,
+      name: 'Claims Sandbox Subset',
+      description: 'Member-tokenized claims for the analytics lake',
+      environment: 'lower-env' as const,
+      target_mode: 'lake' as const,
+      connection_id: CONN_CLINICAL,
+      sink_id: '00000000-0000-4000-8004-000000000002',
+      latest_version: 2,
+      latest_version_state: 'approved' as const,
+      latest_approved_version: 2,
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-11-12T09:00:00Z',
+    };
+    const approvedEntry = {
+      policy: approvedPolicy,
+      current: {
+        export_version: '1',
+        policy: approvedPolicy,
+        version: {
+          id: '00000000-0000-4000-8009-000000000501',
+          policy_id: POLICY_CLAIMS,
+          version: 2,
+          state: 'approved' as const,
+          author_id: '00000000-0000-4000-8001-000000000002',
+          author_display_name: 'Alex Chen',
+          author_username: 'alex.steward',
+          definition: { tables: [] },
+          definition_hash: 'fnv1a:approved-v2',
+          created_at: '2026-12-04T10:00:00Z',
+          submitted_at: '2026-12-04T10:00:00Z',
+          finalized_at: '2026-12-04T11:00:00Z',
+        },
+        approvals: [],
+      },
+      previous: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([approvedPolicy])),
+      http.get(`${API_BASE}/approvals/queue`, ({ request }) => {
+        const showAll = new URL(request.url).searchParams.get('show_all') === 'true';
+        return HttpResponse.json(showAll ? [approvedEntry] : []);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'approvals');
+    expect(
+      await screen.findByText(/no policy versions are waiting for review/i),
+    ).toBeInTheDocument();
+
+    const bar = screen.getByTestId('stage-handoff-bar');
+    await waitFor(() =>
+      expect(within(bar).getByTestId('stage-handoff-summary')).toHaveTextContent('6 of 6 complete'),
+    );
+    expect(bar.querySelector('[data-stage-id="classifications"]')).toHaveAttribute(
+      'data-stage-status',
+      'complete',
+    );
+    expect(bar.querySelector('[data-stage-id="policies"]')).toHaveAttribute(
+      'data-stage-status',
+      'complete',
+    );
+    expect(bar.querySelector('[data-stage-id="approvals"]')).toHaveAttribute(
+      'data-stage-status',
+      'complete',
+    );
+    expect(bar.querySelectorAll('svg.lucide-check')).toHaveLength(6);
+
+    await user.click(screen.getByLabelText(/show decided and draft versions/i));
+    expect(
+      await screen.findByRole('article', {
+        name: /approval review for Claims Sandbox Subset version 2/i,
+      }),
+    ).toBeInTheDocument();
+    expect(within(bar).getByTestId('stage-handoff-summary')).toHaveTextContent('6 of 6 complete');
+    expect(bar.querySelectorAll('svg.lucide-check')).toHaveLength(6);
+  });
+
+  it('reports 6 of 6 complete on ApprovalsScreen cold mount for mixed approved and v1 in_review policies, before and after toggling showAll', async () => {
+    const user = userEvent.setup();
+    const approvedPolicy = {
+      id: POLICY_CLAIMS,
+      name: 'Claims Sandbox Subset',
+      description: 'Member-tokenized claims for the analytics lake',
+      environment: 'lower-env' as const,
+      target_mode: 'lake' as const,
+      connection_id: CONN_CLINICAL,
+      sink_id: '00000000-0000-4000-8004-000000000002',
+      latest_version: 2,
+      latest_version_state: 'approved' as const,
+      latest_approved_version: 2,
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-11-12T09:00:00Z',
+    };
+    const inReviewV1Policy = {
+      id: POLICY_PROD,
+      name: 'Analytics Prod Export',
+      description: 'First version awaiting dual-control approval',
+      environment: 'prod' as const,
+      target_mode: 'lake' as const,
+      connection_id: CONN_CLINICAL,
+      sink_id: '00000000-0000-4000-8004-000000000002',
+      latest_version: 1,
+      latest_version_state: 'in_review' as const,
+      latest_approved_version: null,
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-12-05T09:00:00Z',
+    };
+    const approvedEntry = {
+      policy: approvedPolicy,
+      current: {
+        export_version: '1',
+        policy: approvedPolicy,
+        version: {
+          id: '00000000-0000-4000-8009-000000000501',
+          policy_id: POLICY_CLAIMS,
+          version: 2,
+          state: 'approved' as const,
+          author_id: '00000000-0000-4000-8001-000000000002',
+          author_display_name: 'Alex Chen',
+          author_username: 'alex.steward',
+          definition: { tables: [] },
+          definition_hash: 'fnv1a:approved-v2',
+          created_at: '2026-12-04T10:00:00Z',
+          submitted_at: '2026-12-04T10:00:00Z',
+          finalized_at: '2026-12-04T11:00:00Z',
+        },
+        approvals: [],
+      },
+      previous: null,
+    };
+    const inReviewV1Entry = {
+      policy: inReviewV1Policy,
+      current: {
+        export_version: '1',
+        policy: inReviewV1Policy,
+        version: {
+          id: '00000000-0000-4000-8009-000000000502',
+          policy_id: POLICY_PROD,
+          version: 1,
+          state: 'in_review' as const,
+          author_id: '00000000-0000-4000-8001-000000000002',
+          author_display_name: 'Alex Chen',
+          author_username: 'alex.steward',
+          definition: { tables: [] },
+          definition_hash: 'fnv1a:in-review-v1',
+          created_at: '2026-12-05T10:00:00Z',
+          submitted_at: '2026-12-05T10:00:00Z',
+          finalized_at: null,
+        },
+        approvals: [],
+      },
+      previous: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([approvedPolicy, inReviewV1Policy])),
+      http.get(`${API_BASE}/approvals/queue`, ({ request }) => {
+        const showAll = new URL(request.url).searchParams.get('show_all') === 'true';
+        return HttpResponse.json(showAll ? [approvedEntry, inReviewV1Entry] : [inReviewV1Entry]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'approvals');
+    expect(
+      await screen.findByRole('article', {
+        name: /approval review for Analytics Prod Export version 1/i,
+      }),
+    ).toBeInTheDocument();
+
+    const bar = screen.getByTestId('stage-handoff-bar');
+    await waitFor(() =>
+      expect(within(bar).getByTestId('stage-handoff-summary')).toHaveTextContent('6 of 6 complete'),
+    );
+    expect(bar.querySelector('[data-stage-id="approvals"]')).toHaveAttribute(
+      'data-stage-status',
+      'complete',
+    );
+    expect(bar.querySelectorAll('svg.lucide-check')).toHaveLength(6);
+
+    await user.click(screen.getByLabelText(/show decided and draft versions/i));
+    expect(
+      await screen.findByRole('article', {
+        name: /approval review for Claims Sandbox Subset version 2/i,
+      }),
+    ).toBeInTheDocument();
+    expect(within(bar).getByTestId('stage-handoff-summary')).toHaveTextContent('6 of 6 complete');
+    expect(bar.querySelectorAll('svg.lucide-check')).toHaveLength(6);
   });
 });

@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ONBOARDING_DISMISSED_STORAGE_PREFIX,
-  clearOnboardingDismissal,
   computeOnboardingState,
   dismissOnboarding,
   isOnboardingDismissed,
@@ -184,7 +183,7 @@ describe('onboarding dismissal storage', () => {
     expect(isOnboardingDismissed('user-a')).toBe(true);
     expect(isOnboardingDismissed('user-b')).toBe(false);
 
-    clearOnboardingDismissal('user-a');
+    window.localStorage.removeItem(`${ONBOARDING_DISMISSED_STORAGE_PREFIX}user-a`);
     expect(isOnboardingDismissed('user-a')).toBe(false);
   });
 

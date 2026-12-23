@@ -9,7 +9,10 @@ use tokio_util::sync::CancellationToken;
 use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 
 use crate::error::{BakError, BakResult};
-use crate::reader::{BakReadAt, SliceReader, read_range_checked};
+use crate::reader::{
+    BakReadAt, ReadRange, SliceReader, max_coalesced_span_len_by, next_coalesced_span_by,
+    read_range_checked,
+};
 use crate::xpress::{MAX_XPRESS_CHUNK_OUTPUT, XpressHuffmanDecoder};
 use crate::zstd_codec::{MAX_ZSTD_CHUNK_OUTPUT, ZstdChunkDecoder};
 
@@ -37,6 +40,42 @@ const TAPE_BLOCK_ALIGN: usize = 4096;
 /// Bounded read-scratch buffer size used by [`BakContainer::parse_from_reader`] for container
 /// headers, seek-index trailer batches, and trailing zero-padding validation (4 KiB).
 pub const CONTAINER_HEADER_READ_BUF_BYTES: usize = TAPE_BLOCK_ALIGN;
+
+/// Maximum inter-chunk byte gap bridged when coalescing consecutive `MSSQLBAK` v2 chunk payload
+/// reads (matches the 28-byte [`CHUNK_HEADER_SIZE`] separating adjacent payloads in a segment).
+pub const MAX_CHUNK_COALESCE_GAP_BYTES: u64 = CHUNK_HEADER_SIZE as u64;
+
+/// Default upper bound on a single coalesced `MSSQLBAK` v2 chunk payload span read (256 KiB).
+pub const DEFAULT_COALESCED_CHUNK_SPAN_BYTES: usize = 256 * 1024;
+
+/// Compute the maximum `comp_scratch` byte length required to coalesce reads across `chunks` when
+/// spans are capped at `max_span_bytes` (bridging gaps up to [`MAX_CHUNK_COALESCE_GAP_BYTES`]).
+///
+/// Always at least the maximum individual `chunk.payload_len` in `chunks`, so single chunks larger
+/// than `max_span_bytes` remain fully accounted for under `ByteBudget`.
+pub(crate) fn coalesced_chunk_scratch_bytes(
+    chunks: &[CompressedChunkDesc],
+    max_span_bytes: usize,
+) -> BakResult<usize> {
+    max_coalesced_span_len_by(
+        chunks.len(),
+        MAX_CHUNK_COALESCE_GAP_BYTES,
+        max_span_bytes,
+        |i| {
+            let chunk = chunks.get(i).ok_or(BakError::InvalidContainer {
+                offset: 0,
+                detail: "coalesced chunk index out of bounds",
+            })?;
+            let offset = u64::try_from(chunk.payload_offset).map_err(|_| BakError::Overflow {
+                context: "mssqlbak_chunk_payload_offset",
+            })?;
+            Ok(ReadRange {
+                offset,
+                len: chunk.payload_len,
+            })
+        },
+    )
+}
 
 /// Supported `MSSQLBAK` container version.
 const MSSQLBAK_VERSION_2: u32 = 2;
@@ -646,8 +685,10 @@ impl BakContainer {
     /// `reader` into `out`, reusing caller-provided `ByteBudget`-accounted `comp_scratch` and
     /// `uncomp_scratch` buffers.
     ///
-    /// Reads ONLY each chunk's exact `[payload_offset .. payload_offset + payload_len)` byte range
-    /// from `reader`.
+    /// Coalesces adjacent chunks separated by at most [`MAX_CHUNK_COALESCE_GAP_BYTES`] (28-byte
+    /// chunk headers) into bounded range reads capped at `comp_scratch.capacity()` (when pre-sized)
+    /// or [`DEFAULT_COALESCED_CHUNK_SPAN_BYTES`], then slices each chunk payload from
+    /// `comp_scratch` for decoding.
     ///
     /// # Errors
     /// Returns [`BakError`] if the range is invalid, reading fails, cancellation triggers, any
@@ -659,6 +700,45 @@ impl BakContainer {
         start_chunk: usize,
         end_chunk: usize,
         max_output_bytes: usize,
+        xpress_decoder: &mut XpressHuffmanDecoder,
+        zstd_decoder: &mut Option<ZstdChunkDecoder>,
+        comp_scratch: &mut Vec<u8>,
+        uncomp_scratch: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+        cancel: Option<&CancellationToken>,
+    ) -> BakResult<()> {
+        let max_span_bytes = if comp_scratch.capacity() > 0 {
+            comp_scratch
+                .capacity()
+                .min(DEFAULT_COALESCED_CHUNK_SPAN_BYTES)
+        } else {
+            DEFAULT_COALESCED_CHUNK_SPAN_BYTES
+        };
+        self.decompress_chunk_range_from_reader_with_cap(
+            reader,
+            start_chunk,
+            end_chunk,
+            max_output_bytes,
+            max_span_bytes,
+            xpress_decoder,
+            zstd_decoder,
+            comp_scratch,
+            uncomp_scratch,
+            out,
+            cancel,
+        )
+    }
+
+    /// Internal range-read and decompress helper with an explicit `ByteBudget`-planned
+    /// `max_span_bytes` cap for coalesced chunk payload reads.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decompress_chunk_range_from_reader_with_cap<R: BakReadAt + ?Sized>(
+        &self,
+        reader: &R,
+        start_chunk: usize,
+        end_chunk: usize,
+        max_output_bytes: usize,
+        max_span_bytes: usize,
         xpress_decoder: &mut XpressHuffmanDecoder,
         zstd_decoder: &mut Option<ZstdChunkDecoder>,
         comp_scratch: &mut Vec<u8>,
@@ -685,29 +765,80 @@ impl BakContainer {
             zstd: zstd_decoder,
         };
 
-        for chunk in validated.chunks {
+        let mut idx = 0usize;
+        while let Some(span) = next_coalesced_span_by(
+            validated.chunks.len(),
+            idx,
+            MAX_CHUNK_COALESCE_GAP_BYTES,
+            max_span_bytes,
+            |i| {
+                let chunk = validated.chunks.get(i).ok_or(BakError::InvalidContainer {
+                    offset: 0,
+                    detail: "coalesced chunk index out of bounds",
+                })?;
+                let offset =
+                    u64::try_from(chunk.payload_offset).map_err(|_| BakError::Overflow {
+                        context: "mssqlbak_chunk_payload_offset",
+                    })?;
+                Ok(ReadRange {
+                    offset,
+                    len: chunk.payload_len,
+                })
+            },
+        )? {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(BakError::Core(CoreError::Cancelled));
             }
-            let payload_off_u64 =
-                u64::try_from(chunk.payload_offset).map_err(|_| BakError::Overflow {
-                    context: "mssqlbak_chunk_payload_offset",
-                })?;
-            comp_scratch.resize(chunk.payload_len, 0);
+            comp_scratch.resize(span.len, 0);
             read_range_checked(
                 reader,
-                payload_off_u64,
+                span.offset,
                 comp_scratch.as_mut_slice(),
                 "mssqlbak_chunk_payload",
             )?;
 
-            decode_chunk_payload(
-                chunk,
-                comp_scratch.as_slice(),
-                &mut decoders,
-                uncomp_scratch,
-                out,
+            let span_chunks = validated.chunks.get(span.first_item..span.end_item).ok_or(
+                BakError::InvalidContainer {
+                    offset: 0,
+                    detail: "coalesced chunk span out of bounds",
+                },
             )?;
+            for chunk in span_chunks {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(BakError::Core(CoreError::Cancelled));
+                }
+                let chunk_off_u64 =
+                    u64::try_from(chunk.payload_offset).map_err(|_| BakError::Overflow {
+                        context: "mssqlbak_chunk_payload_offset",
+                    })?;
+                let rel_start_u64 =
+                    chunk_off_u64
+                        .checked_sub(span.offset)
+                        .ok_or(BakError::Overflow {
+                            context: "mssqlbak_coalesced_chunk_offset",
+                        })?;
+                let rel_start = usize::try_from(rel_start_u64).map_err(|_| BakError::Overflow {
+                    context: "mssqlbak_coalesced_chunk_offset",
+                })?;
+                let rel_end =
+                    rel_start
+                        .checked_add(chunk.payload_len)
+                        .ok_or(BakError::Overflow {
+                            context: "mssqlbak_coalesced_chunk_end",
+                        })?;
+                let payload =
+                    comp_scratch
+                        .get(rel_start..rel_end)
+                        .ok_or(BakError::UnexpectedEof {
+                            context: "mssqlbak_chunk_payload",
+                            offset: chunk.payload_offset,
+                            needed: chunk.payload_len,
+                        })?;
+
+                decode_chunk_payload(chunk, payload, &mut decoders, uncomp_scratch, out)?;
+            }
+
+            idx = span.end_item;
         }
 
         Ok(())
@@ -1579,9 +1710,28 @@ mod tests {
         (buf, expected)
     }
 
+    fn spawn_heartbeat() -> (
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let done = Arc::new(AtomicBool::new(false));
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let done_hb = Arc::clone(&done);
+        let ticks_hb = Arc::clone(&ticks);
+        let handle = tokio::spawn(async move {
+            while !done_hb.load(Ordering::Relaxed) {
+                ticks_hb.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        });
+        (done, ticks, handle)
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn parsed_and_slice_v2_decompress_allow_concurrent_heartbeat_and_cancel_cleanly() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::Ordering;
 
         let fixtures = [
             build_multi_chunk_xpress_bak(32, 16), // 32 * 8 KiB = 256 KiB XPRESS
@@ -1594,28 +1744,29 @@ mod tests {
 
             // 1. Offloaded `decompress_parsed_mssqlbak_v2_budgeted` lets a concurrent heartbeat
             //    task run on the single-threaded runtime while the blocking pool decompresses.
-            let done = Arc::new(AtomicBool::new(false));
-            let ticks = Arc::new(AtomicUsize::new(0));
-            let done_hb = Arc::clone(&done);
-            let ticks_hb = Arc::clone(&ticks);
-            let hb = tokio::spawn(async move {
-                while !done_hb.load(Ordering::Relaxed) {
-                    ticks_hb.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-            });
+            let (done, ticks, hb) = spawn_heartbeat();
 
             let container = BakContainer::parse(&bak).expect("parse container");
             let raw: Arc<[u8]> = Arc::from(bak.as_slice());
-            let (returned_container, decoded, permit) = decompress_parsed_mssqlbak_v2_budgeted(
+            let mut decomp = std::pin::pin!(decompress_parsed_mssqlbak_v2_budgeted(
                 raw,
                 container,
                 8 * 1024 * 1024,
                 &budget,
                 &cancel,
-            )
-            .await
-            .expect("parsed budgeted decompress");
+            ));
+            // Confirm first poll yields Pending, then yield so hb runs even if blocking work finishes fast.
+            let first = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(decomp.as_mut(), cx))
+            })
+            .await;
+            assert!(
+                first.is_pending(),
+                "offloaded decompress must yield Pending"
+            );
+            tokio::task::yield_now().await;
+            let (returned_container, decoded, permit) =
+                decomp.await.expect("parsed budgeted decompress");
             done.store(true, Ordering::Relaxed);
             hb.await.expect("heartbeat task");
 
@@ -1630,16 +1781,7 @@ mod tests {
             assert_eq!(budget.stats().in_use, 0);
 
             // 2. Slice-based `decompress_mssqlbak_v2_budgeted` yields cooperatively per chunk.
-            let done_slice = Arc::new(AtomicBool::new(false));
-            let ticks_slice = Arc::new(AtomicUsize::new(0));
-            let done_hb2 = Arc::clone(&done_slice);
-            let ticks_hb2 = Arc::clone(&ticks_slice);
-            let hb2 = tokio::spawn(async move {
-                while !done_hb2.load(Ordering::Relaxed) {
-                    ticks_hb2.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-            });
+            let (done_slice, ticks_slice, hb2) = spawn_heartbeat();
 
             let (slice_decoded, slice_permit) =
                 decompress_mssqlbak_v2_budgeted(&bak, 8 * 1024 * 1024, &budget, &cancel)
@@ -1872,6 +2014,159 @@ mod tests {
         assert!(
             reader.reads.load(Ordering::SeqCst) < 16,
             "parser should stop promptly after cancellation"
+        );
+    }
+
+    #[test]
+    fn decompress_chunk_range_from_reader_coalesces_spans_with_identical_output() {
+        use std::sync::Mutex;
+
+        #[derive(Debug)]
+        struct RecordingReader {
+            data: Vec<u8>,
+            ranges: Mutex<Vec<(u64, usize)>>,
+        }
+
+        impl BakReadAt for RecordingReader {
+            fn len(&self) -> u64 {
+                u64::try_from(self.data.len()).unwrap_or(u64::MAX)
+            }
+
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                self.ranges.lock().expect("lock").push((offset, buf.len()));
+                let start = usize::try_from(offset)
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset"))?;
+                let end = start.checked_add(buf.len()).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "overflow")
+                })?;
+                let slice = self
+                    .data
+                    .get(start..end)
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"))?;
+                buf.copy_from_slice(slice);
+                Ok(())
+            }
+        }
+
+        let (bak, expected_plain) = build_multi_chunk_xpress_bak(12, 16);
+        let container = BakContainer::parse(&bak).expect("parse container");
+        assert!(container.chunks.len() >= 12);
+
+        let reader = RecordingReader {
+            data: bak.clone(),
+            ranges: Mutex::new(Vec::new()),
+        };
+        let mut xpress = XpressHuffmanDecoder::new();
+        let mut zstd = None;
+        let mut comp_scratch = Vec::new();
+        let mut uncomp_scratch = Vec::new();
+        let mut out = Vec::new();
+
+        let max_out = usize::try_from(container.total_uncompressed_bytes).expect("usize");
+        container
+            .decompress_chunk_range_from_reader(
+                &reader,
+                0,
+                container.chunks.len(),
+                max_out,
+                &mut xpress,
+                &mut zstd,
+                &mut comp_scratch,
+                &mut uncomp_scratch,
+                &mut out,
+                None,
+            )
+            .expect("coalesced decompress");
+
+        assert_eq!(out, expected_plain);
+        let recorded = reader.ranges.lock().expect("lock").clone();
+        assert!(
+            recorded.len() < container.chunks.len(),
+            "expected coalesced reads ({}) < chunk count ({})",
+            recorded.len(),
+            container.chunks.len()
+        );
+        assert!(
+            recorded
+                .iter()
+                .all(|&(_, len)| len <= DEFAULT_COALESCED_CHUNK_SPAN_BYTES),
+            "every coalesced read must respect DEFAULT_COALESCED_CHUNK_SPAN_BYTES: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn decompress_chunk_range_from_reader_observes_cancellation_mid_span_loop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CancellingReader {
+            data: Vec<u8>,
+            cancel: CancellationToken,
+            reads: AtomicUsize,
+            cancel_on_read: usize,
+        }
+
+        impl BakReadAt for CancellingReader {
+            fn len(&self) -> u64 {
+                u64::try_from(self.data.len()).unwrap_or(u64::MAX)
+            }
+
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let n = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == self.cancel_on_read {
+                    self.cancel.cancel();
+                }
+                let start = usize::try_from(offset)
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset"))?;
+                let end = start.checked_add(buf.len()).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "overflow")
+                })?;
+                let slice = self
+                    .data
+                    .get(start..end)
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"))?;
+                buf.copy_from_slice(slice);
+                Ok(())
+            }
+        }
+
+        let (bak, _) = build_multi_chunk_xpress_bak(12, 16);
+        let container = BakContainer::parse(&bak).expect("parse container");
+        let cancel = CancellationToken::new();
+        let reader = CancellingReader {
+            data: bak,
+            cancel: cancel.clone(),
+            reads: AtomicUsize::new(0),
+            cancel_on_read: 1,
+        };
+        let mut xpress = XpressHuffmanDecoder::new();
+        let mut zstd = None;
+        let mut comp_scratch = Vec::with_capacity(128);
+        let mut uncomp_scratch = Vec::new();
+        let mut out = Vec::new();
+
+        let max_out = usize::try_from(container.total_uncompressed_bytes).expect("usize");
+        let err = container.decompress_chunk_range_from_reader_with_cap(
+            &reader,
+            0,
+            container.chunks.len(),
+            max_out,
+            128,
+            &mut xpress,
+            &mut zstd,
+            &mut comp_scratch,
+            &mut uncomp_scratch,
+            &mut out,
+            Some(&cancel),
+        );
+        assert!(
+            matches!(err, Err(BakError::Core(CoreError::Cancelled))),
+            "expected Cancelled, got {err:?}"
+        );
+        assert_eq!(
+            reader.reads.load(Ordering::SeqCst),
+            1,
+            "must stop immediately after first span triggers cancellation"
         );
     }
 }
