@@ -47,6 +47,8 @@ pub enum SubsetTableRole {
     Full,
     /// Skip source scanning and emit an empty table matching the compiled Arrow schema.
     Truncate,
+    /// Skip source scanning and sink writes, leaving existing destination rows untouched.
+    PreserveDestination,
     /// Target root table sampled deterministically by percentage and optional root predicate.
     Root {
         /// Deterministic sample percentage (`1..=100`).
@@ -75,7 +77,7 @@ pub enum SubsetTableRole {
 pub struct TableExecutionStep {
     /// Target table identifier.
     pub table: TableId,
-    /// Table execution mode (`DeIdentify` or `Truncate`).
+    /// Table execution mode (`DeIdentify`, `Truncate`, or `PreserveDestination`).
     pub mode: TableMode,
     /// Subsetting role for this table.
     pub role: SubsetTableRole,
@@ -168,6 +170,7 @@ pub(crate) fn compile_policy_inner(
             let role = match table_policy.mode {
                 TableMode::DeIdentify => SubsetTableRole::Full,
                 TableMode::Truncate => SubsetTableRole::Truncate,
+                TableMode::PreserveDestination => SubsetTableRole::PreserveDestination,
             };
             wave_steps.push(TableExecutionStep {
                 table: table_id.clone(),
@@ -196,10 +199,16 @@ pub(crate) fn compile_policy_inner(
 
     validate_subsetting_config(subsetting, &policy_tables, &catalog_map)?;
 
-    // Active (non-Truncate) tables participate in the FK dependency graph.
+    // Active (`DeIdentify`) tables participate in the FK dependency graph; `Truncate` and
+    // `PreserveDestination` tables are excluded.
     let active_tables: BTreeSet<TableId> = policy_tables
         .iter()
-        .filter(|(_, tp)| tp.mode != TableMode::Truncate)
+        .filter(|(_, tp)| {
+            !matches!(
+                tp.mode,
+                TableMode::Truncate | TableMode::PreserveDestination
+            )
+        })
         .map(|(id, _)| id.clone())
         .collect();
 
@@ -396,6 +405,8 @@ pub(crate) fn compile_policy_inner(
 
         let role = if table_policy.mode == TableMode::Truncate {
             SubsetTableRole::Truncate
+        } else if table_policy.mode == TableMode::PreserveDestination {
+            SubsetTableRole::PreserveDestination
         } else if table_id == root_id {
             for col in &root_key_columns {
                 helpers.insert(col.clone());
@@ -485,11 +496,14 @@ fn validate_subsetting_config(
             ),
         });
     };
-    if target_policy.mode == TableMode::Truncate {
+    if matches!(
+        target_policy.mode,
+        TableMode::Truncate | TableMode::PreserveDestination
+    ) {
         return Err(PolicyError::InvalidSubsetting {
             reason: format!(
-                "target table `{}` cannot be in `truncate` mode",
-                subsetting.target_table
+                "target table `{}` cannot be in `{}` mode",
+                subsetting.target_table, target_policy.mode
             ),
         });
     }

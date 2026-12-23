@@ -2248,7 +2248,7 @@ function computeMockSubsetEstimate(
     table_name: string;
     table_ref: string;
     wave_index: number;
-    mode: 'de_identify' | 'truncate';
+    mode: 'de_identify' | 'truncate' | 'preserve_destination';
     role: SubsetEstimateRole;
   }
 
@@ -2289,7 +2289,12 @@ function computeMockSubsetEstimate(
         table_ref: `${tbl.schema_name}.${tbl.table_name}`,
         wave_index: 0,
         mode,
-        role: mode === 'truncate' ? 'truncate' : 'full',
+        role:
+          mode === 'truncate'
+            ? 'truncate'
+            : mode === 'preserve_destination'
+              ? 'preserve_destination'
+              : 'full',
       });
     }
   }
@@ -2319,7 +2324,7 @@ function computeMockSubsetEstimate(
 
     let ratio: number;
     let calibrated = false;
-    if (step.role === 'truncate') {
+    if (step.role === 'truncate' || step.role === 'preserve_destination') {
       ratio = 0.0;
     } else if (step.role === 'full') {
       ratio = 1.0;
@@ -2343,9 +2348,17 @@ function computeMockSubsetEstimate(
     }
 
     const estRows =
-      step.role === 'truncate' ? 0 : sourceRows != null ? scaleCount(sourceRows, ratio) : null;
+      step.role === 'truncate' || step.role === 'preserve_destination'
+        ? 0
+        : sourceRows != null
+          ? scaleCount(sourceRows, ratio)
+          : null;
     const estBytes =
-      step.role === 'truncate' ? 0 : sourceBytes != null ? scaleCount(sourceBytes, ratio) : null;
+      step.role === 'truncate' || step.role === 'preserve_destination'
+        ? 0
+        : sourceBytes != null
+          ? scaleCount(sourceBytes, ratio)
+          : null;
 
     if (sourceRows != null) {
       sumSourceRows += sourceRows;

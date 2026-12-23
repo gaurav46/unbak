@@ -399,6 +399,8 @@ pub enum TableMode {
     DeIdentify,
     /// Skip source row scanning and emit an empty output table with the compiled Arrow schema.
     Truncate,
+    /// Skip source row scanning and sink writes, leaving existing destination rows untouched.
+    PreserveDestination,
 }
 
 impl fmt::Display for TableMode {
@@ -406,6 +408,7 @@ impl fmt::Display for TableMode {
         match self {
             Self::DeIdentify => f.write_str("de_identify"),
             Self::Truncate => f.write_str("truncate"),
+            Self::PreserveDestination => f.write_str("preserve_destination"),
         }
     }
 }

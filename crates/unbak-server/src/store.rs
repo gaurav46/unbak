@@ -2927,6 +2927,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 "subsetting target table `{target_key}` cannot use `truncate` mode"
             )));
         }
+        if target_rule.mode == crate::models::TableMode::PreserveDestination {
+            return Err(ServerError::Validation(format!(
+                "subsetting target table `{target_key}` cannot use `preserve_destination` mode"
+            )));
+        }
         for edge in &sub.cycle_break_edges {
             if edge.from_schema.trim().is_empty()
                 || edge.from_table.trim().is_empty()
@@ -5630,6 +5635,19 @@ mod tests {
 
             sub_def.subsetting.as_mut().unwrap().target_table = "audit_logs".to_owned();
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
+
+            // PreserveDestination is valid on non-root tables and rejected as the subsetting root.
+            sub_def.tables[1].mode = TableMode::PreserveDestination;
+            sub_def.subsetting.as_mut().unwrap().target_table = "customers".to_owned();
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_ok());
+
+            sub_def.subsetting.as_mut().unwrap().target_table = "audit_logs".to_owned();
+            let err = validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def)
+                .expect_err("preserve_destination root must fail validation");
+            assert!(
+                err.to_string().contains("preserve_destination"),
+                "unexpected error: {err}"
+            );
 
             sub_def.subsetting.as_mut().unwrap().target_table = "missing".to_owned();
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());

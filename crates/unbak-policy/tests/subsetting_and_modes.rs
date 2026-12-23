@@ -783,3 +783,67 @@ fn composite_virtual_foreign_keys_and_validation_errors() {
         Err(PolicyError::ForeignKeyCycle { .. })
     ));
 }
+
+#[test]
+fn preserve_destination_table_compiles_without_helpers_excludes_fk_graph_and_rejects_root() {
+    let catalog = ecommerce_catalog();
+    let cls = ecommerce_classifications();
+    let mut policy = ecommerce_policy(LookupTableMode::ReferencedOnly);
+
+    // Switch audit_logs to PreserveDestination and add a row rule to verify compilation skips it.
+    let audit = policy
+        .tables
+        .iter_mut()
+        .find(|t| t.table == TableId::new("dbo", "audit_logs"))
+        .unwrap();
+    audit.mode = TableMode::PreserveDestination;
+    audit.row_rules.push(unbak_policy::RowRule::ExcludeWhen(
+        RowPredicate::parse("message = 'ignore'").expect("pred"),
+    ));
+
+    // Single-table compile skips row-rule/FK helpers and preserves mode.
+    let audit_meta = catalog
+        .tables
+        .iter()
+        .find(|t| t.id == TableId::new("dbo", "audit_logs"))
+        .unwrap();
+    let single =
+        PolicyCompiler::compile(&policy, audit_meta, &cls[&audit_meta.id]).expect("compile");
+    assert_eq!(single.mode, TableMode::PreserveDestination);
+    assert!(single.hidden_columns.is_empty());
+    assert!(single.exclude_predicates.is_empty());
+    assert_eq!(single.mode.to_string(), "preserve_destination");
+
+    // Multi-table compile assigns SubsetTableRole::PreserveDestination in Wave 0.
+    let compiled = PolicyCompiler::compile_policy(&policy, &catalog, &cls).expect("compile_policy");
+    let audit_step = compiled.waves[0]
+        .tables
+        .iter()
+        .find(|s| s.table == TableId::new("dbo", "audit_logs"))
+        .expect("audit_logs in wave 0");
+    assert_eq!(audit_step.mode, TableMode::PreserveDestination);
+    assert_eq!(audit_step.role, SubsetTableRole::PreserveDestination);
+    assert!(audit_step.emit_key_sets.is_empty());
+
+    // Setting a PreserveDestination table as the subsetting root is rejected.
+    let mut bad_root = policy.clone();
+    bad_root.subsetting.as_mut().unwrap().target_table = TableId::new("dbo", "audit_logs");
+    let err = PolicyCompiler::compile_policy(&bad_root, &catalog, &cls)
+        .expect_err("preserve_destination root must fail");
+    assert!(
+        matches!(err, PolicyError::InvalidSubsetting { ref reason } if reason.contains("preserve_destination")),
+        "unexpected error: {err:?}"
+    );
+
+    // Without subsetting, PreserveDestination also maps to SubsetTableRole::PreserveDestination.
+    let mut no_sub = policy;
+    no_sub.subsetting = None;
+    let compiled_no_sub =
+        PolicyCompiler::compile_policy(&no_sub, &catalog, &cls).expect("compile without subset");
+    let step_no_sub = compiled_no_sub.waves[0]
+        .tables
+        .iter()
+        .find(|s| s.table == TableId::new("dbo", "audit_logs"))
+        .expect("audit_logs step");
+    assert_eq!(step_no_sub.role, SubsetTableRole::PreserveDestination);
+}

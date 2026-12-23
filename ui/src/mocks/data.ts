@@ -1616,6 +1616,9 @@ export function validatePolicyDefinition(
     if ((targetRule.mode ?? 'de_identify') === 'truncate') {
       return `subsetting target table \`${targetKey}\` cannot use \`truncate\` mode`;
     }
+    if ((targetRule.mode ?? 'de_identify') === 'preserve_destination') {
+      return `subsetting target table \`${targetKey}\` cannot use \`preserve_destination\` mode`;
+    }
   }
   return null;
 }

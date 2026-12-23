@@ -711,13 +711,13 @@ function validateTableRule(
   const mode =
     raw.mode === undefined
       ? undefined
-      : raw.mode === 'de_identify' || raw.mode === 'truncate'
+      : raw.mode === 'de_identify' || raw.mode === 'truncate' || raw.mode === 'preserve_destination'
         ? raw.mode
         : null;
   if (mode === null) {
     return {
       ok: false,
-      error: `Invalid mode for table ${key}: expected "de_identify" or "truncate".`,
+      error: `Invalid mode for table ${key}: expected "de_identify", "truncate", or "preserve_destination".`,
     };
   }
 

@@ -1457,4 +1457,34 @@ describe('SubsettingPanel', () => {
     await user.click(within(table).getByRole('button', { name: /source bytes/i }));
     expect(getRowOrder()).toEqual(['dbo.Encounters', 'dbo.Patients', 'dbo.AuditLogs']);
   });
+
+  it('renders a Preserved badge and excludes preserve_destination tables from eligible subsetting targets', () => {
+    const tablesWithPreserved: PolicyTableRule[] = TABLES.map((t) =>
+      t.table_name === 'AuditLogs' ? { ...t, mode: 'preserve_destination' } : t,
+    );
+    const subsetting: PolicySubsettingConfig = {
+      target_schema: 'dbo',
+      target_table: 'Patients',
+      sample_percent: 10,
+      seed_ref: 'seed-preserve',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    };
+
+    render(
+      <SubsettingPanel
+        tables={tablesWithPreserved}
+        catalogTables={CATALOG}
+        subsetting={subsetting}
+        editable
+        onChange={vi.fn()}
+      />,
+    );
+
+    const targetSelect = screen.getByLabelText(/target root table/i);
+    expect(within(targetSelect).queryByRole('option', { name: 'dbo.AuditLogs' })).toBeNull();
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+    expect(within(preview).getByText('Preserved')).toBeInTheDocument();
+  });
 });

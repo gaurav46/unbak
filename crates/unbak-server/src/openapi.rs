@@ -3397,7 +3397,7 @@ fn build_schemas() -> Value {
     );
     add(
         "TableMode",
-        json!({ "type": "string", "enum": ["de_identify", "truncate"] }),
+        json!({ "type": "string", "enum": ["de_identify", "truncate", "preserve_destination"] }),
     );
     add(
         "LookupTableMode",
@@ -3766,7 +3766,7 @@ fn build_schemas() -> Value {
     );
     add(
         "SubsetEstimateRole",
-        json!({ "type": "string", "enum": ["root", "downstream", "upstream_lookup", "full", "truncate"] }),
+        json!({ "type": "string", "enum": ["root", "downstream", "upstream_lookup", "full", "truncate", "preserve_destination"] }),
     );
     add(
         "PolicySubsetEstimateRequest",

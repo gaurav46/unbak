@@ -618,4 +618,41 @@ describe('buildSubsetGraphPreview', () => {
     expect(preview.error).toBeNull();
     expect(preview.orphanedVirtualFks).toEqual([]);
   });
+
+  it('assigns preserve_destination role, round-trips key encoding, excludes from FK graph, and rejects as target', () => {
+    const summaries: SubsetTableSummary[] = [
+      { schema_name: 'dbo', table_name: 'customers', mode: 'de_identify' },
+      { schema_name: 'dbo', table_name: 'orders', mode: 'de_identify' },
+      { schema_name: 'dbo', table_name: 'audit_logs', mode: 'preserve_destination' },
+    ];
+    const encoded = encodeSubsettingTablesKey(summaries);
+    expect(decodeSubsettingTablesKey(encoded)).toEqual(summaries);
+
+    const preview = buildSubsetGraphPreview(summaries, catalog, {
+      target_schema: 'dbo',
+      target_table: 'customers',
+      sample_percent: 10,
+      seed_ref: 'seed-preserve',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    });
+    expect(preview.valid).toBe(true);
+    const auditStep = preview.waves[0]?.steps.find((s) => s.table === 'dbo.audit_logs');
+    expect(auditStep).toMatchObject({
+      table: 'dbo.audit_logs',
+      mode: 'preserve_destination',
+      role: 'preserve_destination',
+    });
+
+    const badRoot = buildSubsetGraphPreview(summaries, catalog, {
+      target_schema: 'dbo',
+      target_table: 'audit_logs',
+      sample_percent: 10,
+      seed_ref: 'seed-preserve',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    });
+    expect(badRoot.valid).toBe(false);
+    expect(badRoot.error).toContain('Preserve destination');
+  });
 });

@@ -158,6 +158,7 @@ const fn map_table_mode(mode: ServerTableMode) -> PolicyTableMode {
     match mode {
         ServerTableMode::DeIdentify => PolicyTableMode::DeIdentify,
         ServerTableMode::Truncate => PolicyTableMode::Truncate,
+        ServerTableMode::PreserveDestination => PolicyTableMode::PreserveDestination,
     }
 }
 
@@ -166,6 +167,7 @@ const fn unmap_table_mode(mode: PolicyTableMode) -> ServerTableMode {
     match mode {
         PolicyTableMode::DeIdentify => ServerTableMode::DeIdentify,
         PolicyTableMode::Truncate => ServerTableMode::Truncate,
+        PolicyTableMode::PreserveDestination => ServerTableMode::PreserveDestination,
     }
 }
 
@@ -465,6 +467,9 @@ pub fn compute_policy_subset_estimate(
 
             let (role, ratio, calibrated) = match &step.role {
                 SubsetTableRole::Truncate => (SubsetEstimateRole::Truncate, 0.0, false),
+                SubsetTableRole::PreserveDestination => {
+                    (SubsetEstimateRole::PreserveDestination, 0.0, false)
+                }
                 SubsetTableRole::Full => (SubsetEstimateRole::Full, 1.0, false),
                 SubsetTableRole::Root {
                     sample_percent: root_pct,
@@ -500,15 +505,17 @@ pub fn compute_policy_subset_estimate(
                 }
             };
 
-            let (estimated_output_rows, estimated_output_bytes) =
-                if matches!(role, SubsetEstimateRole::Truncate) {
-                    (Some(0), Some(0))
-                } else {
-                    (
-                        source_rows.map(|r| scale_count(r, ratio)),
-                        source_bytes.map(|b| scale_count(b, ratio)),
-                    )
-                };
+            let (estimated_output_rows, estimated_output_bytes) = if matches!(
+                role,
+                SubsetEstimateRole::Truncate | SubsetEstimateRole::PreserveDestination
+            ) {
+                (Some(0), Some(0))
+            } else {
+                (
+                    source_rows.map(|r| scale_count(r, ratio)),
+                    source_bytes.map(|b| scale_count(b, ratio)),
+                )
+            };
 
             if let Some(r) = source_rows {
                 sum_source_rows = sum_source_rows.saturating_add(r);
@@ -828,6 +835,49 @@ mod tests {
 
         assert_eq!(est.total_source_rows, Some(2_700_100));
         assert_eq!(est.total_estimated_output_rows, Some(335_010));
+    }
+
+    #[test]
+    fn preserve_destination_table_reports_preserved_role_and_zero_output() {
+        let catalog = sample_catalog();
+        let def = PolicyDefinition {
+            tables: vec![
+                rule("Patients", "patient_id", ServerTableMode::DeIdentify),
+                rule("AuditLogs", "log_id", ServerTableMode::PreserveDestination),
+            ],
+            subsetting: Some(PolicySubsettingConfig {
+                target_schema: "dbo".to_owned(),
+                target_table: "Patients".to_owned(),
+                sample_percent: 10,
+                root_predicate: None,
+                seed_ref: "lower-env-seed-v1".to_owned(),
+                lookup_mode: ServerLookupTableMode::Full,
+                cycle_break_edges: Vec::new(),
+                virtual_foreign_keys: Vec::new(),
+            }),
+        };
+
+        let est = compute_policy_subset_estimate(&PolicySubsetEstimateInput {
+            policy_id: Uuid::new_v4(),
+            policy_version: 1,
+            snapshot_id: Some(Uuid::new_v4()),
+            environment: PolicyEnvironment::LowerEnv,
+            definition: &def,
+            catalog_tables: &catalog,
+            run_calibration: None,
+        })
+        .expect("estimate succeeds");
+
+        let audit = est
+            .tables
+            .iter()
+            .find(|t| t.table_ref == "dbo.AuditLogs")
+            .expect("AuditLogs estimate");
+        assert_eq!(audit.mode, ServerTableMode::PreserveDestination);
+        assert_eq!(audit.role, SubsetEstimateRole::PreserveDestination);
+        assert_eq!(audit.estimated_output_rows, Some(0));
+        assert_eq!(audit.estimated_output_bytes, Some(0));
+        assert!((audit.row_retention_pct - 0.0).abs() < f64::EPSILON);
     }
 
     #[test]

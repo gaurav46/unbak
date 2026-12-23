@@ -561,4 +561,42 @@ describe('parsePolicyImportJson', () => {
       expect(bareJsonMask.error).toMatch(/path_rules/i);
     }
   });
+
+  it('accepts preserve_destination table mode and rejects unknown modes with an updated error message', () => {
+    const valid = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'billing_archive',
+            mode: 'preserve_destination',
+            columns: [{ column: 'invoice_id', action: 'keep' }],
+          },
+        ],
+      }),
+    );
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.definition.tables[0]?.mode).toBe('preserve_destination');
+    }
+
+    const invalid = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'billing_archive',
+            mode: 'skip_all',
+            columns: [{ column: 'invoice_id', action: 'keep' }],
+          },
+        ],
+      }),
+    );
+    expect(invalid.ok).toBe(false);
+    if (!invalid.ok) {
+      expect(invalid.error).toBe(
+        'Invalid mode for table dbo.billing_archive: expected "de_identify", "truncate", or "preserve_destination".',
+      );
+    }
+  });
 });

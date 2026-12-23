@@ -8,7 +8,8 @@ import type {
   TableMode,
 } from '../api/types';
 
-export type SubsetPreviewRole = 'root' | 'downstream' | 'upstream_lookup' | 'full' | 'truncate';
+export type SubsetPreviewRole =
+  'root' | 'downstream' | 'upstream_lookup' | 'full' | 'truncate' | 'preserve_destination';
 
 export type SubsetEdgeOrigin = 'physical' | 'virtual';
 
@@ -116,7 +117,12 @@ export function decodeSubsettingTablesKey(key: string): SubsetTableSummary[] {
     const modeStart = tableStart + tableLen + 1; // skip '|'
     const entryEnd = key.indexOf(';', modeStart);
     const rawMode = key.slice(modeStart, entryEnd);
-    const mode: TableMode = rawMode === 'truncate' ? 'truncate' : 'de_identify';
+    const mode: TableMode =
+      rawMode === 'truncate'
+        ? 'truncate'
+        : rawMode === 'preserve_destination'
+          ? 'preserve_destination'
+          : 'de_identify';
 
     result.push({ schema_name, table_name, mode });
     pos = entryEnd + 1;
@@ -179,10 +185,21 @@ export function buildSubsetGraphPreview(
       waves: [],
     };
   }
-  if ((targetRule.mode ?? 'de_identify') === 'truncate') {
+  const targetMode = targetRule.mode ?? 'de_identify';
+  if (targetMode === 'truncate') {
     return {
       valid: false,
       error: `Target table "${targetKey}" cannot use Truncate mode.`,
+      cycle: null,
+      cycleEdgeCandidates: [],
+      orphanedVirtualFks,
+      waves: [],
+    };
+  }
+  if (targetMode === 'preserve_destination') {
+    return {
+      valid: false,
+      error: `Target table "${targetKey}" cannot use Preserve destination mode.`,
       cycle: null,
       cycleEdgeCandidates: [],
       orphanedVirtualFks,
@@ -229,7 +246,8 @@ export function buildSubsetGraphPreview(
 
   const activeTables = new Set<string>();
   for (const [k, t] of policyMap) {
-    if ((t.mode ?? 'de_identify') !== 'truncate') {
+    const mode = t.mode ?? 'de_identify';
+    if (mode !== 'truncate' && mode !== 'preserve_destination') {
       activeTables.add(k);
     }
   }
@@ -455,6 +473,8 @@ export function buildSubsetGraphPreview(
       let role: SubsetPreviewRole = 'full';
       if (mode === 'truncate') {
         role = 'truncate';
+      } else if (mode === 'preserve_destination') {
+        role = 'preserve_destination';
       } else if (k === targetKey) {
         role = 'root';
       } else if (downstream.has(k)) {
