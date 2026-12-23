@@ -137,6 +137,10 @@ pub async fn setup_bench_pipeline(
                 schedule_cron: None,
                 schedule_timezone: None,
                 post_job_scripts: Vec::new(),
+                retry_max_attempts: None,
+                retry_initial_delay_secs: None,
+                retry_max_delay_secs: None,
+                retry_backoff_multiplier: None,
             },
         )
         .await

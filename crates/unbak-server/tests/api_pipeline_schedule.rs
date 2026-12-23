@@ -1316,3 +1316,91 @@ async fn pipeline_schedule_supports_iana_timezones_and_clears_on_manual() {
     assert!(!manual.schedule_enabled);
     assert_eq!(manual.next_run_at, None);
 }
+
+#[tokio::test]
+async fn pipeline_retry_policy_crud_validation_and_run_propagation() {
+    let fx = setup_fixture().await;
+
+    // 1. Creating a pipeline with explicit retry policy persists it; omitting uses defaults.
+    let (status, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "retry-policy-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "retry_max_attempts": 7,
+            "retry_initial_delay_secs": 15,
+            "retry_max_delay_secs": 600,
+            "retry_backoff_multiplier": 2.5
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    let pipe: Pipeline = serde_json::from_value(body).expect("pipeline");
+    assert_eq!(pipe.retry_max_attempts, 7);
+    assert_eq!(pipe.retry_initial_delay_secs, 15);
+    assert_eq!(pipe.retry_max_delay_secs, 600);
+    assert!((pipe.retry_backoff_multiplier - 2.5).abs() < 1e-9);
+
+    // 2. Starting a run copies pipeline.retry_max_attempts onto planned partitions.
+    let (status, run_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "partition_count": 2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "run: {run_body}");
+    let run: Run = serde_json::from_value(run_body).expect("run");
+    assert!(!run.partitions.is_empty());
+    for part in &run.partitions {
+        assert_eq!(part.max_attempts, 7);
+        assert!(part.next_attempt_at.is_none());
+    }
+
+    // 3. Invalid retry policy bounds via PATCH /api/pipelines/{id}/schedule return 422.
+    for invalid in [
+        json!({ "retry_max_attempts": 0 }),
+        json!({ "retry_max_attempts": 21 }),
+        json!({ "retry_initial_delay_secs": 0 }),
+        json!({ "retry_initial_delay_secs": 500, "retry_max_delay_secs": 100 }),
+        json!({ "retry_backoff_multiplier": 0.5 }),
+        json!({ "retry_backoff_multiplier": 11.0 }),
+    ] {
+        let (st, err) = send_json(
+            &fx.app,
+            Method::PATCH,
+            &format!("/api/pipelines/{}/schedule", pipe.id),
+            Some(&fx.operator_tok),
+            Some(invalid),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "err: {err}");
+    }
+
+    // 4. Updating retry policy via PATCH /api/pipelines/{id}/schedule persists and preserves omitted fields.
+    let (st, updated_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "retry_max_attempts": 9,
+            "retry_initial_delay_secs": 20
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "updated: {updated_body}");
+    let updated: Pipeline = serde_json::from_value(updated_body).expect("updated");
+    assert_eq!(updated.retry_max_attempts, 9);
+    assert_eq!(updated.retry_initial_delay_secs, 20);
+    assert_eq!(updated.retry_max_delay_secs, 600);
+    assert!((updated.retry_backoff_multiplier - 2.5).abs() < 1e-9);
+}

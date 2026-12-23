@@ -2186,6 +2186,10 @@ export interface components {
             /** Format: uuid */
             policy_id: string;
             policy_version: number;
+            retry_backoff_multiplier?: number;
+            retry_initial_delay_secs?: number;
+            retry_max_attempts?: number;
+            retry_max_delay_secs?: number;
             schedule_cron?: string | null;
             schedule_timezone?: string | null;
             /** Format: uuid */
@@ -2602,6 +2606,10 @@ export interface components {
             /** Format: uuid */
             policy_id: string;
             policy_version: number;
+            retry_backoff_multiplier: number;
+            retry_initial_delay_secs: number;
+            retry_max_attempts: number;
+            retry_max_delay_secs: number;
             schedule_cron?: string | null;
             schedule_enabled: boolean;
             schedule_timezone?: string | null;
@@ -3109,6 +3117,8 @@ export interface components {
             lease_expires_at?: string | null;
             lease_owner?: string | null;
             max_attempts: number;
+            /** Format: date-time */
+            next_attempt_at?: string | null;
             partition_id: string;
             /** Format: uuid */
             run_id: string;
@@ -3336,6 +3346,10 @@ export interface components {
             /** Format: uuid */
             policy_id?: string;
             policy_version?: number;
+            retry_backoff_multiplier?: number;
+            retry_initial_delay_secs?: number;
+            retry_max_attempts?: number;
+            retry_max_delay_secs?: number;
             schedule_cron?: string | null;
             schedule_timezone?: string | null;
             /** Format: uuid */
@@ -3347,6 +3361,10 @@ export interface components {
             failure_auto_disable_window_hours?: number;
             failure_warning_count?: number | null;
             failure_warning_window_hours?: number;
+            retry_backoff_multiplier?: number;
+            retry_initial_delay_secs?: number;
+            retry_max_attempts?: number;
+            retry_max_delay_secs?: number;
             schedule_cron?: string | null;
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;

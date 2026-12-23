@@ -2892,6 +2892,39 @@ pub const DEFAULT_FAILURE_AUTO_DISABLE_COUNT: u32 = 30;
 /// Default minimum streak window (in hours) before auto-pausing a scheduled pipeline (7 days).
 pub const DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS: u32 = 168;
 
+/// Default maximum partition attempts per run (initial attempt + 4 retries).
+pub const DEFAULT_RETRY_MAX_ATTEMPTS: u32 = 5;
+
+/// Minimum allowed `retry_max_attempts`.
+pub const MIN_RETRY_MAX_ATTEMPTS: u32 = 1;
+
+/// Maximum allowed `retry_max_attempts`.
+pub const MAX_RETRY_MAX_ATTEMPTS: u32 = 20;
+
+/// Default initial exponential backoff delay in seconds before the first retry.
+pub const DEFAULT_RETRY_INITIAL_DELAY_SECS: u32 = 10;
+
+/// Minimum allowed `retry_initial_delay_secs`.
+pub const MIN_RETRY_INITIAL_DELAY_SECS: u32 = 1;
+
+/// Maximum allowed `retry_initial_delay_secs`.
+pub const MAX_RETRY_INITIAL_DELAY_SECS: u32 = 3600;
+
+/// Default maximum exponential backoff cap in seconds.
+pub const DEFAULT_RETRY_MAX_DELAY_SECS: u32 = 300;
+
+/// Maximum allowed `retry_max_delay_secs` (24 hours).
+pub const MAX_RETRY_MAX_DELAY_SECS: u32 = 86_400;
+
+/// Default exponential backoff multiplier.
+pub const DEFAULT_RETRY_BACKOFF_MULTIPLIER: f64 = 2.0;
+
+/// Minimum allowed `retry_backoff_multiplier`.
+pub const MIN_RETRY_BACKOFF_MULTIPLIER: f64 = 1.0;
+
+/// Maximum allowed `retry_backoff_multiplier`.
+pub const MAX_RETRY_BACKOFF_MULTIPLIER: f64 = 10.0;
+
 const fn default_failure_warning_count() -> Option<u32> {
     Some(DEFAULT_FAILURE_WARNING_COUNT)
 }
@@ -3048,10 +3081,25 @@ pub struct PostJobScriptExecution {
     /// Optional execution completion timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<Timestamp>,
+
+const fn default_retry_max_attempts() -> u32 {
+    DEFAULT_RETRY_MAX_ATTEMPTS
+}
+
+const fn default_retry_initial_delay_secs() -> u32 {
+    DEFAULT_RETRY_INITIAL_DELAY_SECS
+}
+
+const fn default_retry_max_delay_secs() -> u32 {
+    DEFAULT_RETRY_MAX_DELAY_SECS
+}
+
+const fn default_retry_backoff_multiplier() -> f64 {
+    DEFAULT_RETRY_BACKOFF_MULTIPLIER
 }
 
 /// Pipeline binding a connection, sink, and approved policy version.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Pipeline {
     /// Unique pipeline ID.
     pub id: Uuid,
@@ -3113,6 +3161,18 @@ pub struct Pipeline {
     /// Ordered post-commit SQL scripts executed sequentially after `sink.commit` succeeds.
     #[serde(default)]
     pub post_job_scripts: Vec<PostJobScript>,
+    /// Maximum execution attempts per partition for transient failures (`1..=20`, default: `5`).
+    #[serde(default = "default_retry_max_attempts")]
+    pub retry_max_attempts: u32,
+    /// Initial exponential backoff delay in seconds before the first retry (`1..=3600`, default: `10`).
+    #[serde(default = "default_retry_initial_delay_secs")]
+    pub retry_initial_delay_secs: u32,
+    /// Maximum exponential backoff cap in seconds (`>= retry_initial_delay_secs`, default: `300`).
+    #[serde(default = "default_retry_max_delay_secs")]
+    pub retry_max_delay_secs: u32,
+    /// Exponential backoff multiplier (`1.0..=10.0`, default: `2.0`).
+    #[serde(default = "default_retry_backoff_multiplier")]
+    pub retry_backoff_multiplier: f64,
     /// Creator user ID.
     pub created_by: Uuid,
     /// Creation timestamp.
@@ -3146,6 +3206,18 @@ pub struct CreatePipelineRequest {
     /// Optional ordered post-commit SQL scripts to attach to this pipeline.
     #[serde(default)]
     pub post_job_scripts: Vec<PostJobScriptInput>,
+    /// Optional maximum partition attempts (`1..=20`, defaults to `5`).
+    #[serde(default)]
+    pub retry_max_attempts: Option<u32>,
+    /// Optional initial backoff delay in seconds (`1..=3600`, defaults to `10`).
+    #[serde(default)]
+    pub retry_initial_delay_secs: Option<u32>,
+    /// Optional maximum backoff cap in seconds (`>= retry_initial_delay_secs`, defaults to `300`).
+    #[serde(default)]
+    pub retry_max_delay_secs: Option<u32>,
+    /// Optional exponential backoff multiplier (`1.0..=10.0`, defaults to `2.0`).
+    #[serde(default)]
+    pub retry_backoff_multiplier: Option<f64>,
 }
 
 /// Request body for `PATCH /api/pipelines/{id}`.
@@ -3189,6 +3261,18 @@ pub struct UpdatePipelineRequest {
     /// Optional updated ordered list of post-commit SQL scripts (omitted leaves unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_job_scripts: Option<Vec<PostJobScriptInput>>,
+    /// Optional updated maximum partition attempts (`1..=20`, omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_max_attempts: Option<u32>,
+    /// Optional updated initial backoff delay in seconds (`1..=3600`, omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_initial_delay_secs: Option<u32>,
+    /// Optional updated maximum backoff cap in seconds (`>= retry_initial_delay_secs`, omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_max_delay_secs: Option<u32>,
+    /// Optional updated exponential backoff multiplier (`1.0..=10.0`, omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_backoff_multiplier: Option<f64>,
 }
 
 /// Response returned by `DELETE /api/pipelines/{id}`.
@@ -3201,7 +3285,7 @@ pub struct DeletePipelineResponse {
 }
 
 /// Request body for `PATCH /api/pipelines/{id}/schedule`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UpdatePipelineScheduleRequest {
     /// Optional 5-field cron expression.
     ///
@@ -3252,10 +3336,22 @@ pub struct UpdatePipelineScheduleRequest {
     /// Optional auto-disable window duration in hours (`>= 1`). Omitted preserves the existing value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_auto_disable_window_hours: Option<u32>,
+    /// Optional maximum partition attempts (`1..=20`). Omitted preserves the existing value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_max_attempts: Option<u32>,
+    /// Optional initial backoff delay in seconds (`1..=3600`). Omitted preserves the existing value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_initial_delay_secs: Option<u32>,
+    /// Optional maximum backoff cap in seconds (`>= retry_initial_delay_secs`). Omitted preserves the existing value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_max_delay_secs: Option<u32>,
+    /// Optional exponential backoff multiplier (`1.0..=10.0`). Omitted preserves the existing value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_backoff_multiplier: Option<f64>,
 }
 
 /// Repeated-failure alert triggered on a pipeline when a partition fails terminally.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PipelineFailureAlert {
     /// The pipeline reached its consecutive failure warning threshold for the first time in this streak.
     Warning {
@@ -3362,7 +3458,7 @@ pub struct BulkPipelineScheduleError {
 }
 
 /// Response returned by `POST /api/pipelines/bulk-schedule`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BulkPipelineScheduleResponse {
     /// Pipelines whose schedule state was updated.
     pub updated: Vec<Pipeline>,
@@ -3494,6 +3590,9 @@ pub struct RunPartition {
     pub lease_owner: Option<String>,
     /// Lease expiration timestamp in UTC.
     pub lease_expires_at: Option<Timestamp>,
+    /// Scheduled UTC timestamp when a backed-off pending partition becomes eligible for re-lease.
+    #[serde(default)]
+    pub next_attempt_at: Option<Timestamp>,
     /// Number of execution attempts so far.
     pub attempts: u32,
     /// Maximum allowed attempts for transient failures.

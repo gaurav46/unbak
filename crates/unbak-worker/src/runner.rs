@@ -1957,6 +1957,7 @@ mod tests {
             status: unbak_server::models::PartitionStatus::Leased,
             lease_owner: Some("w-unified".to_owned()),
             lease_expires_at: None,
+            next_attempt_at: None,
             attempts: 1,
             max_attempts: 3,
             checkpoint: None,

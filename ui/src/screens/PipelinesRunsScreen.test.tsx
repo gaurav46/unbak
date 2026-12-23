@@ -5775,4 +5775,180 @@ describe('PipelinesRunsScreen', () => {
     ).toBeInTheDocument();
   });
 }
+}
+
+  it('edits and validates per-pipeline Retry Policy in InlineScheduleEditor with live backoff preview', async () => {
+    const user = userEvent.setup();
+    const capturedBodies: Array<Record<string, unknown>> = [];
+
+    server.use(
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLAIMS}/schedule`, async ({ request }) => {
+        capturedBodies.push((await request.clone().json()) as Record<string, unknown>);
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    await user.click(
+      screen.getByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+
+    const form = await screen.findByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    expect(within(form).getByText('Retry Policy')).toBeInTheDocument();
+    expect(
+      within(form).getByText(/exponential backoff with jitter: 10s, 20s, 40s, 1m 20s/i),
+    ).toBeInTheDocument();
+
+    const maxAttempts = within(form).getByLabelText(/max attempts/i);
+    const initialDelay = within(form).getByLabelText(/initial delay \(sec\)/i);
+    const multiplier = within(form).getByLabelText(/backoff multiplier/i);
+    const maxBackoff = within(form).getByLabelText(/max backoff \(sec\)/i);
+
+    // Invalid max backoff (< initial delay) disables Save and shows validation error.
+    await user.clear(initialDelay);
+    await user.type(initialDelay, '60');
+    await user.clear(maxBackoff);
+    await user.type(maxBackoff, '30');
+    expect(
+      within(form).getByText(/max backoff must be at least the initial delay/i),
+    ).toBeInTheDocument();
+    expect(within(form).getByRole('button', { name: /save schedule/i })).toBeDisabled();
+
+    // Valid custom retry policy updates preview and submits to PATCH /schedule.
+    await user.clear(maxAttempts);
+    await user.type(maxAttempts, '6');
+    await user.clear(initialDelay);
+    await user.type(initialDelay, '15');
+    await user.clear(multiplier);
+    await user.type(multiplier, '2');
+    await user.clear(maxBackoff);
+    await user.type(maxBackoff, '120');
+
+    expect(
+      within(form).getByText(/exponential backoff with jitter: 15s, 30s, 1m, 2m, 2m/i),
+    ).toBeInTheDocument();
+
+    await user.click(within(form).getByRole('button', { name: /save schedule/i }));
+
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('form', { name: /edit schedule for claims-to-iceberg-lake/i }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(capturedBodies).toHaveLength(1);
+    expect(capturedBodies[0]).toMatchObject({
+      retry_max_attempts: 6,
+      retry_initial_delay_secs: 15,
+      retry_max_delay_secs: 120,
+      retry_backoff_multiplier: 2,
+    });
+  });
+
+  it('shows retrying backoff countdown badge and allows immediate Retry Now in Run detail Partitions table', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-8007-000000000901';
+    const nextAttemptIso = new Date(Date.now() + 25_000).toISOString();
+    const retryPayloads: Array<Record<string, unknown>> = [];
+
+    let currentRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLAIMS,
+      pipeline_name: 'claims-to-iceberg-lake',
+      policy_version_id: '00000000-0000-4000-8004-000000000001',
+      snapshot_id: null,
+      status: 'running',
+      read_mode: 'selective',
+      partitions_total: 2,
+      partitions_completed: 1,
+      rows_in: 12_500,
+      rows_out: 12_500,
+      bytes_written: 1_200_000,
+      key_versions: {},
+      stage_id: 'stage-retry-now-1',
+      commit_id: null,
+      triggered_by: '00000000-0000-4000-8001-000000000002',
+      started_at: '2026-12-22T10:00:00Z',
+      finished_at: null,
+      partitions: [
+        {
+          id: '00000000-0000-4000-8008-000000000901',
+          run_id: runId,
+          partition_id: 'dbo.Claims#0',
+          table_schema: 'dbo',
+          table_name: 'Claims',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'dbo.Claims#0',
+            rows_in: 12_500,
+            rows_out: 12_500,
+            bytes_written: 1_200_000,
+            artifact_ids: ['part-0.parquet'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-8008-000000000902',
+          run_id: runId,
+          partition_id: 'dbo.Claims#1',
+          table_schema: 'dbo',
+          table_name: 'Claims',
+          spec: {},
+          status: 'pending',
+          attempts: 2,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: nextAttemptIso,
+          checkpoint: null,
+          error_kind: 'transient',
+          error_detail: 'S3 503 SlowDown on chunk upload',
+          write_manifest: null,
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([currentRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(currentRun)),
+      http.post(`${API_BASE}/runs/${runId}/retry-failed`, async ({ request }) => {
+        const payload = (await request.json()) as Record<string, unknown>;
+        retryPayloads.push(payload);
+        currentRun = {
+          ...currentRun,
+          partitions: currentRun.partitions.map((p) =>
+            p.partition_id === 'dbo.Claims#1'
+              ? { ...p, next_attempt_at: null, error_kind: null, error_detail: null }
+              : p,
+          ),
+        };
+        return HttpResponse.json(currentRun);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByText('dbo.Claims#1');
+    expect(screen.getByText(/retrying · in \d+s \(transient\)/i)).toBeInTheDocument();
+    expect(screen.getByText('S3 503 SlowDown on chunk upload')).toBeInTheDocument();
+
+    const retryNowBtn = screen.getByRole('button', { name: /retry partition dbo\.Claims#1 now/i });
+    expect(retryNowBtn).toHaveTextContent('Retry Now');
+    await user.click(retryNowBtn);
+
+    await waitFor(() => expect(screen.queryByText(/retrying · in \d+s/i)).not.toBeInTheDocument());
+    expect(retryPayloads).toEqual([{ partition_ids: ['dbo.Claims#1'] }]);
+  });
+}
 });

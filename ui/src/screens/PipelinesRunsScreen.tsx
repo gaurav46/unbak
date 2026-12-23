@@ -2828,6 +2828,70 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   );
 }
 
+function formatBackoffDuration(secs: number): string {
+  const rounded = Math.max(1, Math.round(secs));
+  if (rounded < 60) return `${rounded}s`;
+  const mins = Math.floor(rounded / 60);
+  const remSecs = rounded % 60;
+  if (mins < 60) return remSecs === 0 ? `${mins}m` : `${mins}m ${remSecs}s`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins === 0 ? `${hours}h` : `${hours}h ${remMins}m`;
+}
+
+function formatBackoffSchedulePreview(
+  maxAttempts: number,
+  initialDelaySecs: number,
+  maxDelaySecs: number,
+  multiplier: number,
+): string | null {
+  if (
+    !Number.isInteger(maxAttempts) ||
+    maxAttempts < 1 ||
+    maxAttempts > 20 ||
+    !Number.isInteger(initialDelaySecs) ||
+    initialDelaySecs < 1 ||
+    initialDelaySecs > 3600 ||
+    !Number.isInteger(maxDelaySecs) ||
+    maxDelaySecs < initialDelaySecs ||
+    maxDelaySecs > 86400 ||
+    !Number.isFinite(multiplier) ||
+    multiplier < 1 ||
+    multiplier > 10
+  ) {
+    return null;
+  }
+  if (maxAttempts === 1) {
+    return 'No automatic retries (single attempt).';
+  }
+  const retryCount = maxAttempts - 1;
+  const shown = Math.min(retryCount, 5);
+  const delays: string[] = [];
+  for (let i = 0; i < shown; i += 1) {
+    const raw = initialDelaySecs * multiplier ** i;
+    const capped = Math.min(maxDelaySecs, raw);
+    delays.push(formatBackoffDuration(capped));
+  }
+  const suffix = retryCount > shown ? ', …' : '';
+  return `Exponential backoff with jitter: ${delays.join(', ')}${suffix}`;
+}
+
+function formatRetryCountdown(nextAttemptAt: string, nowMs: number): string {
+  const targetMs = Date.parse(nextAttemptAt);
+  if (!Number.isFinite(targetMs)) return 'scheduled';
+  const remainingSecs = Math.ceil((targetMs - nowMs) / 1000);
+  if (remainingSecs <= 0) return 'due now';
+  if (remainingSecs < 60) return `in ${remainingSecs}s`;
+  if (remainingSecs < 3600) {
+    const mins = Math.floor(remainingSecs / 60);
+    const secs = remainingSecs % 60;
+    return `in ${mins}m ${secs}s`;
+  }
+  const hours = Math.floor(remainingSecs / 3600);
+  const mins = Math.floor((remainingSecs % 3600) / 60);
+  return `in ${hours}h ${mins}m`;
+}
+
 function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClose: () => void }) {
   const updateSchedule = useUpdatePipelineSchedule();
   const [mode, setMode] = useState<ScheduleMode>(() =>
@@ -2852,6 +2916,18 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const [pauseDaysInput, setPauseDaysInput] = useState(
     String(Math.max(1, Math.round((pipeline.failure_auto_disable_window_hours ?? 168) / 24))),
   );
+  const [retryMaxAttemptsInput, setRetryMaxAttemptsInput] = useState(
+    String(pipeline.retry_max_attempts ?? 5),
+  );
+  const [retryInitialDelayInput, setRetryInitialDelayInput] = useState(
+    String(pipeline.retry_initial_delay_secs ?? 10),
+  );
+  const [retryMultiplierInput, setRetryMultiplierInput] = useState(
+    String(pipeline.retry_backoff_multiplier ?? 2),
+  );
+  const [retryMaxDelayInput, setRetryMaxDelayInput] = useState(
+    String(pipeline.retry_max_delay_secs ?? 300),
+  );
   const [error, setError] = useState<string | null>(null);
 
   const { trimmedCron, isCronInvalid } = validateScheduleCron(mode, cronInput, timezone);
@@ -2862,6 +2938,10 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const parsedWarnDays = Number.parseInt(warnDaysInput, 10);
   const parsedPauseCount = Number.parseInt(pauseCountInput, 10);
   const parsedPauseDays = Number.parseInt(pauseDaysInput, 10);
+  const parsedRetryMaxAttempts = Number.parseInt(retryMaxAttemptsInput, 10);
+  const parsedRetryInitialDelay = Number.parseInt(retryInitialDelayInput, 10);
+  const parsedRetryMaxDelay = Number.parseInt(retryMaxDelayInput, 10);
+  const parsedRetryMultiplier = Number.parseFloat(retryMultiplierInput);
 
   let guardrailError: string | null = null;
   if (!Number.isInteger(parsedWarnCount) || parsedWarnCount < 1) {
@@ -2878,7 +2958,42 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     }
   }
 
-  const canSave = !isCronInvalid && guardrailError === null;
+  let retryPolicyError: string | null = null;
+  if (
+    !Number.isInteger(parsedRetryMaxAttempts) ||
+    parsedRetryMaxAttempts < 1 ||
+    parsedRetryMaxAttempts > 20
+  ) {
+    retryPolicyError = 'Max attempts must be an integer between 1 and 20.';
+  } else if (
+    !Number.isInteger(parsedRetryInitialDelay) ||
+    parsedRetryInitialDelay < 1 ||
+    parsedRetryInitialDelay > 3600
+  ) {
+    retryPolicyError = 'Initial delay must be between 1 and 3600 seconds.';
+  } else if (
+    !Number.isFinite(parsedRetryMultiplier) ||
+    parsedRetryMultiplier < 1 ||
+    parsedRetryMultiplier > 10
+  ) {
+    retryPolicyError = 'Backoff multiplier must be between 1.0 and 10.0.';
+  } else if (
+    !Number.isInteger(parsedRetryMaxDelay) ||
+    parsedRetryMaxDelay < parsedRetryInitialDelay ||
+    parsedRetryMaxDelay > 86400
+  ) {
+    retryPolicyError = 'Max backoff must be at least the initial delay and at most 86400 seconds.';
+  }
+
+  const backoffPreview = formatBackoffSchedulePreview(
+    parsedRetryMaxAttempts,
+    parsedRetryInitialDelay,
+    parsedRetryMaxDelay,
+    parsedRetryMultiplier,
+  );
+
+  const validationError = guardrailError ?? retryPolicyError;
+  const canSave = !isCronInvalid && validationError === null;
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -2900,6 +3015,10 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
           failure_warning_window_hours: parsedWarnDays * 24,
           failure_auto_disable_count: autoPauseEnabled ? parsedPauseCount : null,
           failure_auto_disable_window_hours: parsedPauseDays * 24,
+          retry_max_attempts: parsedRetryMaxAttempts,
+          retry_initial_delay_secs: parsedRetryInitialDelay,
+          retry_max_delay_secs: parsedRetryMaxDelay,
+          retry_backoff_multiplier: parsedRetryMultiplier,
         },
       },
       {
@@ -2948,84 +3067,161 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         />
       </div>
 
-      <div className="space-y-2.5 pt-2 border-t border-slate-200">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
-            Failure Guardrails
-          </span>
-          <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={autoPauseEnabled}
-              onChange={(e) => {
-                setAutoPauseEnabled(e.target.checked);
-                setError(null);
-              }}
-              className="h-3.5 w-3.5 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-            />
-            Auto-pause enabled
-          </label>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-slate-200">
+        <div className="rounded-md border border-slate-200 bg-white p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+              Failure Guardrails
+            </span>
+            <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoPauseEnabled}
+                onChange={(e) => {
+                  setAutoPauseEnabled(e.target.checked);
+                  setError(null);
+                }}
+                className="h-3.5 w-3.5 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+              />
+              Auto-pause enabled
+            </label>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Warn after failures</span>
+              <TextInput
+                type="number"
+                min={1}
+                value={warnCountInput}
+                onChange={(e) => {
+                  setWarnCountInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            </label>
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Within days (warning)</span>
+              <TextInput
+                type="number"
+                min={1}
+                value={warnDaysInput}
+                onChange={(e) => {
+                  setWarnDaysInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            </label>
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Auto-pause after failures</span>
+              <TextInput
+                type="number"
+                min={2}
+                disabled={!autoPauseEnabled}
+                value={pauseCountInput}
+                onChange={(e) => {
+                  setPauseCountInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-50"
+              />
+            </label>
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Within days (auto-pause)</span>
+              <TextInput
+                type="number"
+                min={1}
+                disabled={!autoPauseEnabled}
+                value={pauseDaysInput}
+                onChange={(e) => {
+                  setPauseDaysInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-50"
+              />
+            </label>
+          </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-2.5">
-          <label className="block space-y-1">
-            <span className="text-slate-600 font-medium">Warn after failures</span>
-            <TextInput
-              type="number"
-              min={1}
-              value={warnCountInput}
-              onChange={(e) => {
-                setWarnCountInput(e.target.value);
-                setError(null);
-              }}
-              className="w-full rounded-md px-2.5 py-1.5 text-xs"
-            />
-          </label>
-          <label className="block space-y-1">
-            <span className="text-slate-600 font-medium">Within days (warning)</span>
-            <TextInput
-              type="number"
-              min={1}
-              value={warnDaysInput}
-              onChange={(e) => {
-                setWarnDaysInput(e.target.value);
-                setError(null);
-              }}
-              className="w-full rounded-md px-2.5 py-1.5 text-xs"
-            />
-          </label>
-          <label className="block space-y-1">
-            <span className="text-slate-600 font-medium">Auto-pause after failures</span>
-            <TextInput
-              type="number"
-              min={2}
-              disabled={!autoPauseEnabled}
-              value={pauseCountInput}
-              onChange={(e) => {
-                setPauseCountInput(e.target.value);
-                setError(null);
-              }}
-              className="w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-50"
-            />
-          </label>
-          <label className="block space-y-1">
-            <span className="text-slate-600 font-medium">Within days (auto-pause)</span>
-            <TextInput
-              type="number"
-              min={1}
-              disabled={!autoPauseEnabled}
-              value={pauseDaysInput}
-              onChange={(e) => {
-                setPauseDaysInput(e.target.value);
-                setError(null);
-              }}
-              className="w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-50"
-            />
-          </label>
+        <div className="rounded-md border border-slate-200 bg-white p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+              Retry Policy
+            </span>
+            <span className="text-[11px] text-slate-500">Per-partition backoff</span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Max attempts</span>
+              <TextInput
+                type="number"
+                min={1}
+                max={20}
+                value={retryMaxAttemptsInput}
+                onChange={(e) => {
+                  setRetryMaxAttemptsInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            </label>
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Initial delay (sec)</span>
+              <TextInput
+                type="number"
+                min={1}
+                max={3600}
+                value={retryInitialDelayInput}
+                onChange={(e) => {
+                  setRetryInitialDelayInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            </label>
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Backoff multiplier</span>
+              <TextInput
+                type="number"
+                min={1}
+                max={10}
+                step={0.5}
+                value={retryMultiplierInput}
+                onChange={(e) => {
+                  setRetryMultiplierInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            </label>
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Max backoff (sec)</span>
+              <TextInput
+                type="number"
+                min={1}
+                max={86400}
+                value={retryMaxDelayInput}
+                onChange={(e) => {
+                  setRetryMaxDelayInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            </label>
+          </div>
+
+          {backoffPreview && (
+            <p className="text-[11px] font-mono text-slate-600 bg-slate-50 rounded px-2 py-1 border border-slate-200">
+              {backoffPreview}
+            </p>
+          )}
         </div>
       </div>
 
-      <FormErrorSummary error={guardrailError ?? error} />
+      <FormErrorSummary error={validationError ?? error} />
 
       <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-slate-200">
         <OutlinedButton
@@ -4075,6 +4271,18 @@ function RunDetail({
     flushSync(() => setIsPrinting(true));
     window.print();
   }, []);
+  const hasRetryingPartitions = Boolean(
+    run?.partitions.some((p) => p.status === 'pending' && Boolean(p.next_attempt_at)),
+  );
+  const [countdownNowMs, setCountdownNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!hasRetryingPartitions) return;
+    const id = window.setInterval(() => {
+      setCountdownNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [hasRetryingPartitions]);
 
   if (runQuery.isLoading) {
     return (
@@ -4507,7 +4715,7 @@ function RunDetail({
                       tableRollups.map((table) => {
                         const isExpanded =
                           toggledTables[table.tableKey] ??
-                          (table.failedPartitions > 0 || table.leasedPartitions > 0);
+                          (table.failedPartitions > 0 || table.leasedPartitions > 0 || table.partitions.some((p) => p.status === 'pending' && Boolean(p.next_attempt_at)));
                         const isTableFailed = table.status === 'failed';
                         const tablePct =
                           table.totalPartitions > 0
@@ -4669,8 +4877,10 @@ function RunDetail({
                                         <tbody className="divide-y divide-slate-100">
                                           {table.partitions.map((p) => {
                                             const isFailed = p.status === 'failed';
+                                            const isRetrying =
+                                              p.status === 'pending' && Boolean(p.next_attempt_at);
                                             const canRetryRow =
-                                              isFailed &&
+                                              (isFailed || isRetrying) &&
                                               (run.status === 'failed' || run.status === 'running');
                                             const partElapsed = computeElapsedSeconds(
                                               p.started_at,
@@ -4680,7 +4890,7 @@ function RunDetail({
                                             return (
                                               <tr
                                                 key={p.id}
-                                                className={isFailed ? 'bg-rose-50/70' : undefined}
+                                                className={isFailed ? 'bg-rose-50/70' : isRetrying ? 'bg-amber-50/60' : undefined}
                                               >
                                                 <td className="px-3 py-2 whitespace-nowrap">
                                                   <div
@@ -4698,14 +4908,16 @@ function RunDetail({
                                                     className={
                                                       isFailed
                                                         ? 'inline-flex items-center rounded-lg bg-rose-100 px-2 py-0.5 font-semibold text-rose-900'
-                                                        : p.status === 'completed'
+                                                        : isRetrying
+                                                          ? 'inline-flex items-center rounded-lg bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 tabular-nums'
+                                                          : p.status === 'completed'
                                                           ? 'inline-flex items-center rounded-lg bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900'
                                                           : p.status === 'leased'
                                                             ? 'inline-flex items-center rounded-lg bg-indigo-100 px-2 py-0.5 font-semibold text-indigo-900'
                                                             : undefined
                                                     }
                                                   >
-                                                    {p.status}
+                                                    {isRetrying && p.next_attempt_at ? `retrying · ${formatRetryCountdown(p.next_attempt_at, countdownNowMs)}` : p.status}
                                                     {p.error_kind ? ` (${p.error_kind})` : ''}
                                                   </span>
                                                 </td>
@@ -4721,7 +4933,9 @@ function RunDetail({
                                                 <td
                                                   className={
                                                     p.error_detail
-                                                      ? 'px-3 py-2 font-mono text-rose-800 break-words max-w-md'
+                                                      ? isRetrying
+                                                        ? 'px-3 py-2 font-mono text-amber-900 break-words max-w-md'
+                                                        : 'px-3 py-2 font-mono text-rose-800 break-words max-w-md'
                                                       : 'px-3 py-2 text-slate-500'
                                                   }
                                                 >
@@ -4753,10 +4967,10 @@ function RunDetail({
                                                           table.tableKey,
                                                         )
                                                       }
-                                                      aria-label={`Retry partition ${p.partition_id}`}
+                                                      aria-label={isRetrying ? `Retry partition ${p.partition_id} now` : `Retry partition ${p.partition_id}`}
                                                       className="rounded-full px-2.5 py-1 text-xs font-semibold"
                                                     >
-                                                      Retry
+                                                      {isRetrying ? 'Retry Now' : 'Retry'}
                                                     </ActionButton>
                                                   ) : (
                                                     <span className="text-slate-400">—</span>

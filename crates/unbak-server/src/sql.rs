@@ -223,6 +223,14 @@ pub const MIGRATION_0020_UP: &str =
 pub const MIGRATION_0020_DOWN: &str =
     include_str!("../../../migrations/0020_pipeline_post_job_scripts.down.sql");
 
+/// Embedded SQL for `migrations/0021_partition_retry_backoff.up.sql`.
+pub const MIGRATION_0021_UP: &str =
+    include_str!("../../../migrations/0021_partition_retry_backoff.up.sql");
+
+/// Embedded SQL for `migrations/0021_partition_retry_backoff.down.sql`.
+pub const MIGRATION_0021_DOWN: &str =
+    include_str!("../../../migrations/0021_partition_retry_backoff.down.sql");
+
 /// List all persisted custom workspace transform presets in deterministic creation order.
 pub const LIST_TRANSFORM_PRESETS_SQL: &str = r#"
 SELECT id, name, description, action, key_name, transform_params,
@@ -344,7 +352,7 @@ WITH candidate AS (
     FROM run_partitions
     WHERE ($3::uuid IS NULL OR run_id = $3)
       AND (
-          status = 'pending'
+          (status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= now()))
           OR (status = 'leased' AND lease_expires_at <= now())
       )
       AND attempts < max_attempts
@@ -356,6 +364,7 @@ UPDATE run_partitions rp
 SET status = 'leased',
     lease_owner = $1,
     lease_expires_at = now() + make_interval(secs => $2),
+    next_attempt_at = NULL,
     attempts = rp.attempts + 1,
     started_at = COALESCE(rp.started_at, now()),
     finished_at = NULL,
@@ -397,6 +406,7 @@ SET status = 'completed',
     lease_owner = NULL,
     lease_expires_at = NULL,
     finished_at = COALESCE(finished_at, now()),
+    next_attempt_at = NULL,
     updated_at = now()
 WHERE id = $1
   AND (
@@ -406,8 +416,9 @@ WHERE id = $1
 RETURNING *;
 "#;
 
-/// Record a partition failure, returning it to `pending` when `retryable` and retries remain, or
-/// marking it permanently `failed`.
+/// Record a partition failure, returning it to `pending` with capped exponential backoff and
+/// bounded jitter (`next_attempt_at`) when `retryable` and retries remain, or marking it
+/// permanently `failed`.
 ///
 /// Parameters:
 /// - `$1`: `partition_row_id` (`UUID`)
@@ -416,13 +427,39 @@ RETURNING *;
 /// - `$4`: `error_kind` (`TEXT`)
 /// - `$5`: `error_detail` (`TEXT`)
 pub const FAIL_PARTITION_SQL: &str = r#"
-UPDATE run_partitions
+WITH policy AS (
+    SELECT
+        COALESCE(p.retry_initial_delay_secs, 10)::double precision AS initial_delay_secs,
+        COALESCE(p.retry_max_delay_secs, 300)::double precision AS max_delay_secs,
+        COALESCE(p.retry_backoff_multiplier, 2.0)::double precision AS multiplier
+    FROM run_partitions rp
+    JOIN runs r ON r.id = rp.run_id
+    LEFT JOIN pipelines p ON p.id = r.pipeline_id
+    WHERE rp.id = $1
+)
+UPDATE run_partitions rp
 SET status = CASE
-        WHEN $3 AND attempts < max_attempts THEN 'pending'
+        WHEN $3 AND rp.attempts < rp.max_attempts THEN 'pending'
         ELSE 'failed'
     END,
     lease_owner = NULL,
     lease_expires_at = NULL,
+    next_attempt_at = CASE
+        WHEN $3 AND rp.attempts < rp.max_attempts THEN
+            now() + make_interval(
+                secs => LEAST(
+                    policy.max_delay_secs,
+                    GREATEST(
+                        1.0,
+                        LEAST(
+                            policy.max_delay_secs,
+                            policy.initial_delay_secs * POWER(policy.multiplier, GREATEST(rp.attempts - 1, 0))
+                        ) * (0.85 + random() * 0.30)
+                    )
+                )
+            )
+        ELSE NULL
+    END,
     error_kind = $4,
     error_detail = $5,
     finished_at = CASE
@@ -430,10 +467,11 @@ SET status = CASE
         ELSE COALESCE(finished_at, now())
     END,
     updated_at = now()
-WHERE id = $1
-  AND status = 'leased'
-  AND lease_owner = $2
-RETURNING *;
+FROM policy
+WHERE rp.id = $1
+  AND rp.status = 'leased'
+  AND rp.lease_owner = $2
+RETURNING rp.*;
 "#;
 
 /// Append an entry with optional NIST FIPS 204 `ML-DSA-65` detached signature to `audit_log`.
@@ -1107,6 +1145,27 @@ mod tests {
         assert!(LEASE_NEXT_PARTITION_SQL.contains("started_at = COALESCE(rp.started_at, now())"));
         assert!(COMPLETE_PARTITION_SQL.contains("finished_at = COALESCE(finished_at, now())"));
         assert!(FAIL_PARTITION_SQL.contains("finished_at = CASE"));
+
+        // Migration 0021: partition retry backoff timestamp & per-pipeline retry policy.
+        assert!(MIGRATION_0021_UP.contains("ADD COLUMN retry_max_attempts"));
+        assert!(MIGRATION_0021_UP.contains("ADD COLUMN retry_initial_delay_secs"));
+        assert!(MIGRATION_0021_UP.contains("ADD COLUMN retry_max_delay_secs"));
+        assert!(MIGRATION_0021_UP.contains("ADD COLUMN retry_backoff_multiplier"));
+        assert!(MIGRATION_0021_UP.contains("chk_pipelines_retry_delay_bounds"));
+        assert!(MIGRATION_0021_UP.contains("ADD COLUMN next_attempt_at TIMESTAMPTZ"));
+        assert!(MIGRATION_0021_UP.contains("idx_run_partitions_leaseable"));
+        assert!(MIGRATION_0021_DOWN.contains("DROP COLUMN IF EXISTS next_attempt_at;"));
+        assert!(
+            MIGRATION_0021_DOWN
+                .contains("DROP CONSTRAINT IF EXISTS chk_pipelines_retry_delay_bounds")
+        );
+        assert!(
+            LEASE_NEXT_PARTITION_SQL
+                .contains("next_attempt_at IS NULL OR next_attempt_at <= now()")
+        );
+        assert!(LEASE_NEXT_PARTITION_SQL.contains("next_attempt_at = NULL"));
+        assert!(FAIL_PARTITION_SQL.contains("next_attempt_at = CASE"));
+        assert!(FAIL_PARTITION_SQL.contains("POWER(policy.multiplier"));
     }
 
     #[test]

@@ -1867,7 +1867,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
 
-    // Retryable failure returns partition to pending.
+    // Retryable failure returns partition to pending with exponential backoff next_attempt_at.
     let (st, retry_part) = send_json(
         &app,
         Method::POST,
@@ -1878,9 +1878,47 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(retry_part["status"], "pending");
+    assert!(retry_part["next_attempt_at"].is_string());
+
+    // While backed off, an immediate worker lease poll must skip part_id (either returning another
+    // pending partition from run_b, or null if no other partitions remain).
+    loop {
+        let (st, next_lease) = send_json(
+            &app,
+            Method::POST,
+            "/api/worker/lease",
+            Some(&op_tok),
+            Some(json!({ "worker_id": "w-other", "run_id": run_b_id })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        if next_lease["partition"].is_null() {
+            break;
+        }
+        assert_ne!(
+            next_lease["partition"]["id"],
+            part_id.to_string(),
+            "backed-off partition must not be leased before next_attempt_at"
+        );
+    }
+
+    // Operator triggers immediate Retry Now on the backed-off partition to clear next_attempt_at.
+    let part_logical_id = retry_part["partition_id"]
+        .as_str()
+        .expect("partition_id string");
+    let (st, retry_now_run) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/runs/{run_b_id}/retry-failed"),
+        Some(&op_tok),
+        Some(json!({ "partition_ids": [part_logical_id] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(retry_now_run["partitions"][0]["next_attempt_at"].is_null());
 
     // Re-lease and report non-retryable failure -> partition & run become failed.
-    let (st, _) = send_json(
+    let (st, re_leased) = send_json(
         &app,
         Method::POST,
         "/api/worker/lease",
@@ -1889,6 +1927,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(re_leased["partition"]["id"], part_id.to_string());
     let (st, term_part) = send_json(
         &app,
         Method::POST,
@@ -1899,6 +1938,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(term_part["status"], "failed");
+    assert!(term_part["next_attempt_at"].is_null());
 
     let (st, failed_run) = send_json(
         &app,
@@ -1946,8 +1986,9 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
     assert_eq!(retried_b["status"], "running");
     assert!(retried_b["finished_at"].is_null());
     assert_eq!(retried_b["partitions"][0]["status"], "pending");
+    assert!(retried_b["partitions"][0]["next_attempt_at"].is_null());
     assert_eq!(retried_b["partitions"][0]["attempts"], 2);
-    assert_eq!(retried_b["partitions"][0]["max_attempts"], 6);
+    assert_eq!(retried_b["partitions"][0]["max_attempts"], 10);
     assert!(retried_b["partitions"][0]["error_kind"].is_null());
     assert!(retried_b["partitions"][0]["error_detail"].is_null());
 
