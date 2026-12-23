@@ -35,11 +35,11 @@ const UNMAPPED_TAILWIND_PALETTE_MESSAGE =
 
 const NO_UNMAPPED_TAILWIND_PALETTE_RULES = [
   {
-    selector: `JSXAttribute[name.name="className"] Literal[value=/${UNMAPPED_TAILWIND_PALETTE_REGEX}/]`,
+    selector: `Literal[value=/${UNMAPPED_TAILWIND_PALETTE_REGEX}/]`,
     message: UNMAPPED_TAILWIND_PALETTE_MESSAGE,
   },
   {
-    selector: `JSXAttribute[name.name="className"] TemplateElement[value.raw=/${UNMAPPED_TAILWIND_PALETTE_REGEX}/]`,
+    selector: `TemplateElement[value.raw=/${UNMAPPED_TAILWIND_PALETTE_REGEX}/]`,
     message: UNMAPPED_TAILWIND_PALETTE_MESSAGE,
   },
 ];
