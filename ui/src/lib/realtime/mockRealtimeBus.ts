@@ -51,6 +51,7 @@ export function canUserReceiveEvent(
 
   switch (event.kind) {
     case 'pqc_keys_rotated':
+    case 'worker_fleet_updated':
       return true;
     case 'sample_unmasked':
       return hasAny('audit:read', 'samples:unmask');

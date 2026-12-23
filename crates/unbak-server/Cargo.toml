@@ -31,6 +31,7 @@ http.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 jiff.workspace = true
+lettre.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

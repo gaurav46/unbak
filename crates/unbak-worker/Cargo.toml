@@ -24,11 +24,13 @@ hex.workspace = true
 hmac.workspace = true
 jiff.workspace = true
 reqwest.workspace = true
+russh.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, features = ["zeroize"] }
 source-mssql-bak.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "rt-multi-thread", "signal", "time"] }
 tokio-rustls.workspace = true

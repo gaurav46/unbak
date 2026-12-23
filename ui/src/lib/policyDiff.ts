@@ -8,7 +8,11 @@ import type {
   TransformParams,
 } from '../api/types';
 import { formatClassificationLabel, formatColumnAction } from './presentation';
-import { formatPathRuleActionForDiff, formatTransformParamsForDiff } from './transformParams';
+import {
+  formatPathRuleActionForDiff,
+  formatRowOverrideSummary,
+  formatTransformParamsForDiff,
+} from './transformParams';
 
 export type ChangeType = 'added' | 'removed' | 'changed';
 
@@ -148,7 +152,7 @@ export function describeRowRule(r: PolicyRowRule): string {
   if (r.exclude_when) return `exclude when ${r.exclude_when}`;
   const overrides = Object.entries(r.column_overrides ?? {})
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([c, a]) => `${c} → ${a}`)
+    .map(([c, ov]) => `${c} → ${formatRowOverrideSummary(ov)}`)
     .join(', ');
   return `when ${r.when ?? '?'}: ${overrides || '(no column overrides)'}`;
 }

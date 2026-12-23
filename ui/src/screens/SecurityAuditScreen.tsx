@@ -22,6 +22,7 @@ import {
   Download,
   RefreshCw,
   Search,
+  Server,
   ShieldCheck,
   X,
 } from 'lucide-react';
@@ -57,6 +58,7 @@ import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { restoreFocusOrFallback } from '../lib/useDismissFocusRestore';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
+import { SystemStatusPanel } from '../components/SystemStatusPanel';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
@@ -105,6 +107,8 @@ const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'notification.channel.delete',
   'notification.channel.update',
   'notification.delivery.retry',
+  'notification.smtp.clear',
+  'notification.smtp.update',
   'pipeline.create',
   'pipeline.delete',
   'pipeline.schedule.skipped',
@@ -156,6 +160,7 @@ const AUDIT_RESOURCE_OPTIONS: readonly string[] = [
   'schema_change',
   'secret',
   'sink',
+  'smtp_settings',
   'system',
   'table',
   'user',
@@ -259,8 +264,15 @@ export function SecurityAuditScreen({
         icon: <Bell className="h-3.5 w-3.5" aria-hidden="true" />,
       });
     }
+    if (tabs.length > 0 || routeTab === 'system') {
+      tabs.push({
+        id: 'system',
+        label: 'System Status',
+        icon: <Server className="h-3.5 w-3.5" aria-hidden="true" />,
+      });
+    }
     return tabs;
-  }, [canReadAudit, canManageKeys, canManageNotifications]);
+  }, [canReadAudit, canManageKeys, canManageNotifications, routeTab]);
 
   const [localTab, setLocalTab] = useState<SecurityTab | null>(routeTab);
   const requestedTab = onSelectTab ? (routeTab ?? localTab) : localTab;
@@ -749,6 +761,9 @@ export function SecurityAuditScreen({
             ariaLabel="Security and audit sections"
             className="space-y-4"
             renderPanel={(tabId) => {
+              if (tabId === 'system') {
+                return <SystemStatusPanel />;
+              }
               if (tabId === 'notifications') {
                 return (
                   <NotificationChannelsPanel

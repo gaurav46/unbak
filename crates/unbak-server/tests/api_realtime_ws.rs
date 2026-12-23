@@ -1633,6 +1633,7 @@ async fn catalog_doc_classification_review_and_sample_unmask_emit_typed_route_co
                 kind: "mssql-bak".to_owned(),
                 config: json!({ "bucket": "s3://synthetic-route-ctx" }),
                 secret_id: None,
+                ssh_tunnel_secret_id: None,
             },
         )
         .await

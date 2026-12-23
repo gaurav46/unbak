@@ -47,6 +47,7 @@ pub async fn setup_bench_pipeline(
                 kind: "mssql-bak".to_owned(),
                 config: json!({}),
                 secret_id: None,
+                ssh_tunnel_secret_id: None,
             },
         )
         .await
@@ -59,6 +60,7 @@ pub async fn setup_bench_pipeline(
                 kind: "iceberg".to_owned(),
                 config: json!({}),
                 secret_id: None,
+                ssh_tunnel_secret_id: None,
                 object_store_url: Some(object_store_url.to_owned()),
             },
         )
