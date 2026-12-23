@@ -3095,6 +3095,29 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "RowColumnOverrideSpec",
+        json!({
+            "type": "object",
+            "required": ["action"],
+            "additionalProperties": false,
+            "properties": {
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] },
+                "preset_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "RowColumnOverride",
+        json!({
+            "oneOf": [
+                ref_schema("ColumnAction"),
+                ref_schema("RowColumnOverrideSpec")
+            ]
+        }),
+    );
+    add(
         "PolicyRowRule",
         json!({
             "type": "object",
@@ -3103,7 +3126,7 @@ fn build_schemas() -> Value {
                 "when": { "type": ["string", "null"] },
                 "column_overrides": {
                     "type": "object",
-                    "additionalProperties": ref_schema("ColumnAction")
+                    "additionalProperties": ref_schema("RowColumnOverride")
                 }
             }
         }),
@@ -3395,6 +3418,7 @@ fn build_schemas() -> Value {
                 "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
                 "table_rule": ref_schema("PolicyTableRule"),
                 "column": { "type": ["string", "null"] },
+                "row_rule_index": { "type": ["integer", "null"], "minimum": 0 },
                 "use_unmasked": { "type": "boolean" },
                 "reason": { "type": ["string", "null"] }
             }

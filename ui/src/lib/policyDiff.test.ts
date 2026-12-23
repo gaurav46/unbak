@@ -142,4 +142,41 @@ describe('diffPolicyDefinitions', () => {
     });
     expect(diff[0]?.after).toContain('virtual_fks=[vfk_encounters_patients:');
   });
+
+  it('describes parameterized row overrides with keys and transform parameters in diffs', () => {
+    const withParamOverride: PolicyDefinition = {
+      tables: [
+        {
+          ...base.tables[0]!,
+          rows: [
+            {
+              when: "region = 'EU'",
+              column_overrides: {
+                patient_id: {
+                  action: 'tokenize',
+                  key_name: 'eu-key',
+                  transform_params: { format_preserving: true },
+                },
+                zip_code: {
+                  action: 'redact',
+                  transform_params: { mask_char: '#', keep_last: 2 },
+                },
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const diff = diffPolicyDefinitions(base, withParamOverride);
+    expect(diff).toEqual([
+      {
+        changeType: 'added',
+        table: 'dbo.Patients',
+        target: 'row rule',
+        before: null,
+        after:
+          "when region = 'EU': patient_id → tokenize (key=eu-key, fpe=true), zip_code → redact (mask_char=#, keep_last=2)",
+      },
+    ]);
+  });
 });

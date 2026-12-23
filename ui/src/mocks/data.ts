@@ -45,6 +45,7 @@ import {
   generateMlKem768Keypair,
   signAuditEntryHash,
 } from '../lib/pqcMock';
+import { normalizeRowOverride } from '../lib/transformParams';
 
 /** Deterministic UUID-shaped ids so tests and screenshots are stable. */
 function mockId(kind: number, n: number): string {
@@ -1564,14 +1565,29 @@ export function validatePolicyDefinition(
         }
       }
     }
-    if (environment === 'lower-env') {
-      for (const rule of table.rows ?? []) {
-        for (const [colName, action] of Object.entries(rule.column_overrides ?? {})) {
-          const label = labels.get(colName);
-          if (action === 'keep' && label && LOWER_ENV_KEEP_FORBIDDEN.includes(label)) {
-            return `lower-env row rule forbids \`keep\` override on ${label} column \`${key}.${colName}\``;
-          }
+    for (const rule of table.rows ?? []) {
+      for (const [colName, rawOverride] of Object.entries(rule.column_overrides ?? {})) {
+        const ov = normalizeRowOverride(rawOverride);
+        if (ov.action === 'drop') {
+          return `row rule override on \`${key}.${colName}\` cannot use \`drop\``;
         }
+        const label = labels.get(colName);
+        if (
+          environment === 'lower-env' &&
+          ov.action === 'keep' &&
+          label &&
+          LOWER_ENV_KEEP_FORBIDDEN.includes(label)
+        ) {
+          return `lower-env row rule forbids \`keep\` override on ${label} column \`${key}.${colName}\``;
+        }
+        const ovParamProblem = validateTransformParams(
+          ov.action,
+          environment,
+          label,
+          ov.transform_params,
+          `row rule override on \`${key}.${colName}\``,
+        );
+        if (ovParamProblem) return ovParamProblem;
       }
     }
   }

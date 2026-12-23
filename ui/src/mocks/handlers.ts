@@ -14,6 +14,7 @@ import {
   type SuccessBody,
 } from '../api/client';
 import { getRunPollIntervalMs } from '../api/hooks';
+import { normalizeRowOverride } from '../lib/transformParams';
 import type {
   AbortRunRequest,
   ApiTokenStatus,
@@ -4770,6 +4771,43 @@ export const handlers: HttpHandler[] = [
       throw validation(`column \`${body.column ?? ''}\` is not in table_rule.columns`);
     }
 
+    const rowRules = tableRule.rows ?? [];
+    for (let rIdx = 0; rIdx < rowRules.length; rIdx += 1) {
+      const rr = rowRules[rIdx];
+      if (!rr) continue;
+      for (const [colName, rawOv] of Object.entries(rr.column_overrides ?? {})) {
+        const ov = normalizeRowOverride(rawOv);
+        if (ov.action === 'drop') {
+          throw validation(`row rule #${rIdx + 1} override on \`${colName}\` cannot use \`drop\``);
+        }
+        const colMeta = tableRule.columns.find((c) => c.column === colName);
+        const paramProblem = validateTransformParams(
+          ov.action,
+          null,
+          colMeta?.classification,
+          ov.transform_params,
+          `row rule #${rIdx + 1} override on \`${colName}\``,
+        );
+        if (paramProblem) {
+          throw validation(paramProblem);
+        }
+      }
+    }
+
+    const selectedRowRuleIndex = body.row_rule_index ?? null;
+    if (
+      selectedRowRuleIndex !== null &&
+      (!Number.isInteger(selectedRowRuleIndex) ||
+        selectedRowRuleIndex < 0 ||
+        selectedRowRuleIndex >= rowRules.length)
+    ) {
+      throw validation(
+        `row_rule_index ${String(selectedRowRuleIndex)} is out of range for table_rule.rows (length ${rowRules.length})`,
+      );
+    }
+    const selectedRowRule =
+      selectedRowRuleIndex !== null ? (rowRules[selectedRowRuleIndex] ?? null) : null;
+
     let snapshotId: string | null = body.snapshot_id ?? null;
     if (snapshotId) {
       const snap = state.snapshots.find((s) => s.id === snapshotId);
@@ -4797,7 +4835,18 @@ export const handlers: HttpHandler[] = [
     const accessedColumns: string[] = [];
     let totalUnmasked = 0;
 
-    const results: ColumnPreviewResult[] = targetColumns.map((colRule) => {
+    const results: ColumnPreviewResult[] = targetColumns.map((baseColRule) => {
+      const rawOverride = selectedRowRule?.column_overrides?.[baseColRule.column];
+      const overrideSpec = rawOverride ? normalizeRowOverride(rawOverride) : null;
+      const colRule: PolicyColumnRule = overrideSpec
+        ? {
+            ...baseColRule,
+            action: overrideSpec.action,
+            key_name: overrideSpec.key_name ?? baseColRule.key_name ?? null,
+            transform_params: overrideSpec.transform_params ?? null,
+          }
+        : baseColRule;
+
       const catCol = catalogTable?.columns.find((c) => c.name === colRule.column);
       const logicalType = catCol?.logical_type ?? 'utf8';
       const catalogLabel = (catCol?.classification_label ?? null) as ClassificationLabel | null;
@@ -4817,6 +4866,14 @@ export const handlers: HttpHandler[] = [
         catalogLabel,
         catCol?.unsupported_reason ?? null,
       );
+      if (selectedRowRule && overrideSpec) {
+        const pred = selectedRowRule.when?.trim() ?? '';
+        if (!pred) {
+          warnings.push('Row rule predicate (`when`) is empty.');
+        } else if ((pred.match(/'/g)?.length ?? 0) % 2 !== 0) {
+          warnings.push(`Invalid row rule predicate \`${pred}\`: unterminated string literal.`);
+        }
+      }
 
       const effectiveKeyName =
         colRule.action === 'tokenize' ||

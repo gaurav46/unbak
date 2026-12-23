@@ -2383,7 +2383,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
         }
 
         for row_rule in &table.rows {
-            for (col_name, override_action) in &row_rule.column_overrides {
+            for (col_name, override_spec) in &row_rule.column_overrides {
                 let Some((label_opt, base_action)) = col_info.get(col_name.as_str()).copied()
                 else {
                     return Err(ServerError::Validation(format!(
@@ -2395,29 +2395,53 @@ pub(crate) fn validate_policy_definition_with_lookup(
                         "row rule override targets dropped column `{table_key}.{col_name}`"
                     )));
                 }
-                if *override_action == ColumnAction::Drop {
+                let override_action = override_spec.action();
+                if override_action == ColumnAction::Drop {
                     return Err(ServerError::Validation(format!(
                         "row rule override on `{table_key}.{col_name}` cannot use `drop`; use `null` instead"
                     )));
                 }
-                if matches!(
-                    *override_action,
-                    ColumnAction::JsonMask | ColumnAction::XmlMask
-                ) {
-                    return Err(ServerError::Validation(format!(
-                        "row rule override on `{table_key}.{col_name}` cannot use `{}`; configure `{}` at the column level with `path_rules`",
-                        override_action.as_str(),
-                        override_action.as_str()
-                    )));
-                }
                 if environment == PolicyEnvironment::LowerEnv
                     && let Some(label) = label_opt
-                    && is_lower_env_action_forbidden(label, *override_action)
+                    && is_lower_env_action_forbidden(label, override_action)
                 {
                     return Err(ServerError::Validation(format!(
                         "lower-env row rule forbids `{}` override on {} column `{table_key}.{col_name}`",
                         override_action.as_str(),
                         label.as_str()
+                    )));
+                }
+                if let Some(key) = override_spec.key_name() {
+                    let trimmed_key = key.trim();
+                    if !trimmed_key.is_empty() {
+                        if !action_supports_key_name(override_action) {
+                            return Err(ServerError::Validation(format!(
+                                "row rule override `{table_key}.{col_name}` `key_name` is only supported for `tokenize`, `fake`, or `date_shift` (got `{}`)",
+                                override_action.as_str()
+                            )));
+                        }
+                        if trimmed_key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
+                            return Err(ServerError::Validation(format!(
+                                "row rule override `{table_key}.{col_name}` `key_name` exceeds maximum of {MAX_TRANSFORM_PRESET_KEY_NAME_LEN} bytes"
+                            )));
+                        }
+                    }
+                }
+                if let Some(params) = override_spec.transform_params() {
+                    validate_transform_params(
+                        override_action,
+                        params,
+                        Some(environment),
+                        label_opt,
+                        &format!("row rule override `{table_key}.{col_name}`"),
+                    )?;
+                } else if matches!(
+                    override_action,
+                    ColumnAction::JsonMask | ColumnAction::XmlMask
+                ) {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override `{table_key}.{col_name}` action `{}` requires `transform_params.path_rules` with at least one path rule",
+                        override_action.as_str()
                     )));
                 }
             }
@@ -4709,7 +4733,10 @@ pub fn validate_custom_rule_pack(pack: &RulePack) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{PolicyColumnRule, PolicyRowRule, PolicyTableRule};
+    use crate::models::{
+        PathRuleParam, PolicyColumnRule, PolicyRowRule, PolicyTableRule, RowColumnOverride,
+        RowColumnOverrideSpec, TransformParams,
+    };
     use serde_json::json;
 
     fn single_col_policy(
@@ -4771,7 +4798,10 @@ mod tests {
             ] {
                 let mut row_override_def = single_col_policy(Some(label), ColumnAction::Null);
                 let mut overrides = BTreeMap::new();
-                overrides.insert("col_a".to_owned(), forbidden_override);
+                overrides.insert(
+                    "col_a".to_owned(),
+                    RowColumnOverride::from(forbidden_override),
+                );
                 row_override_def.tables[0].rows.push(PolicyRowRule {
                     exclude_when: None,
                     when: Some("flag = 1".to_owned()),
@@ -4837,7 +4867,10 @@ mod tests {
         secret_override_redact.tables[0].rows.push(PolicyRowRule {
             exclude_when: None,
             when: Some("flag = 1".to_owned()),
-            column_overrides: BTreeMap::from([("col_a".to_owned(), ColumnAction::Redact)]),
+            column_overrides: BTreeMap::from([(
+                "col_a".to_owned(),
+                RowColumnOverride::from(ColumnAction::Redact),
+            )]),
         });
         assert!(matches!(
             validate_policy_definition(PolicyEnvironment::LowerEnv, &secret_override_redact),
@@ -4863,7 +4896,10 @@ mod tests {
         unlisted_override.tables[0].rows.push(PolicyRowRule {
             exclude_when: None,
             when: Some("status == 'active'".to_owned()),
-            column_overrides: BTreeMap::from([("unlisted_ssn".to_owned(), ColumnAction::Keep)]),
+            column_overrides: BTreeMap::from([(
+                "unlisted_ssn".to_owned(),
+                RowColumnOverride::from(ColumnAction::Keep),
+            )]),
         });
         assert!(matches!(
             validate_policy_definition(PolicyEnvironment::LowerEnv, &unlisted_override),
@@ -4875,7 +4911,10 @@ mod tests {
         dropped_override.tables[0].rows.push(PolicyRowRule {
             exclude_when: None,
             when: Some("status == 'active'".to_owned()),
-            column_overrides: BTreeMap::from([("col_a".to_owned(), ColumnAction::Null)]),
+            column_overrides: BTreeMap::from([(
+                "col_a".to_owned(),
+                RowColumnOverride::from(ColumnAction::Null),
+            )]),
         });
         assert!(matches!(
             validate_policy_definition(PolicyEnvironment::LowerEnv, &dropped_override),
@@ -4888,7 +4927,10 @@ mod tests {
         drop_action_override.tables[0].rows.push(PolicyRowRule {
             exclude_when: None,
             when: Some("status == 'active'".to_owned()),
-            column_overrides: BTreeMap::from([("col_a".to_owned(), ColumnAction::Drop)]),
+            column_overrides: BTreeMap::from([(
+                "col_a".to_owned(),
+                RowColumnOverride::from(ColumnAction::Drop),
+            )]),
         });
         assert!(matches!(
             validate_policy_definition(PolicyEnvironment::LowerEnv, &drop_action_override),
@@ -6556,5 +6598,160 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parameterized_row_overrides_serde_and_validation() {
+        // Mixed bare string and structured override objects deserialize cleanly without migration.
+        let raw_json = json!({
+            "tables": [{
+                "schema_name": "clinical",
+                "table_name": "encounters",
+                "columns": [
+                    {
+                        "column": "notes",
+                        "classification": "free_text_possible_phi",
+                        "action": "redact",
+                        "entity_type": null,
+                        "key_name": null
+                    },
+                    {
+                        "column": "payload",
+                        "classification": "phi.direct",
+                        "action": "null",
+                        "entity_type": null,
+                        "key_name": null
+                    },
+                    {
+                        "column": "mrn",
+                        "classification": "phi.direct",
+                        "action": "tokenize",
+                        "entity_type": null,
+                        "key_name": "base-key"
+                    }
+                ],
+                "rows": [
+                    {
+                        "exclude_when": null,
+                        "when": "diagnosis_code LIKE 'F%'",
+                        "column_overrides": {
+                            "notes": {
+                                "action": "redact",
+                                "transform_params": {
+                                    "mask_char": "*",
+                                    "keep_last": 0
+                                }
+                            },
+                            "payload": {
+                                "action": "json_mask",
+                                "transform_params": {
+                                    "path_rules": [{
+                                        "path": "$.patient.ssn",
+                                        "action": "redact",
+                                        "transform_params": { "mask_char": "*", "keep_last": 4 }
+                                    }],
+                                    "on_parse_error": "null"
+                                }
+                            },
+                            "mrn": "null"
+                        }
+                    }
+                ]
+            }]
+        });
+
+        let def: PolicyDefinition = serde_json::from_value(raw_json)
+            .expect("mixed bare & structured overrides deserialize");
+        validate_policy_definition(PolicyEnvironment::LowerEnv, &def)
+            .expect("valid parameterized row overrides pass lower-env validation");
+
+        // Bare json_mask without transform_params.path_rules is rejected.
+        let mut bare_json_mask =
+            single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        bare_json_mask.tables[0].rows.push(PolicyRowRule {
+            exclude_when: None,
+            when: Some("flag = 1".to_owned()),
+            column_overrides: BTreeMap::from([(
+                "col_a".to_owned(),
+                RowColumnOverride::from(ColumnAction::JsonMask),
+            )]),
+        });
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::ProdAnalytics, &bare_json_mask),
+            Err(ServerError::Validation(_))
+        ));
+
+        // Structured xml_mask with valid path_rules passes validation.
+        let mut xml_override =
+            single_col_policy(Some(ClassificationLabel::PhiDirect), ColumnAction::Null);
+        xml_override.tables[0].rows.push(PolicyRowRule {
+            exclude_when: None,
+            when: Some("flag = 1".to_owned()),
+            column_overrides: BTreeMap::from([(
+                "col_a".to_owned(),
+                RowColumnOverride::from(RowColumnOverrideSpec {
+                    action: ColumnAction::XmlMask,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        path_rules: Some(vec![PathRuleParam {
+                            path: "/record/patient/ssn".to_owned(),
+                            action: ColumnAction::Null,
+                            key_name: None,
+                            transform_params: None,
+                        }]),
+                        on_parse_error: Some(ParseErrorFallback::Null),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                }),
+            )]),
+        });
+        validate_policy_definition(PolicyEnvironment::LowerEnv, &xml_override)
+            .expect("xml_mask override with valid path_rules passes");
+
+        // key_name on non-keyed action (redact) is rejected.
+        let mut bad_key = single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        bad_key.tables[0].rows.push(PolicyRowRule {
+            exclude_when: None,
+            when: Some("flag = 1".to_owned()),
+            column_overrides: BTreeMap::from([(
+                "col_a".to_owned(),
+                RowColumnOverride::from(RowColumnOverrideSpec {
+                    action: ColumnAction::Redact,
+                    key_name: Some("unexpected-key".to_owned()),
+                    transform_params: None,
+                    preset_id: None,
+                }),
+            )]),
+        });
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::ProdAnalytics, &bad_key),
+            Err(ServerError::Validation(_))
+        ));
+
+        // lower-env forbids redact keep_last > 4 on phi.direct in row overrides.
+        let mut bad_keep_last =
+            single_col_policy(Some(ClassificationLabel::PhiDirect), ColumnAction::Null);
+        bad_keep_last.tables[0].rows.push(PolicyRowRule {
+            exclude_when: None,
+            when: Some("flag = 1".to_owned()),
+            column_overrides: BTreeMap::from([(
+                "col_a".to_owned(),
+                RowColumnOverride::from(RowColumnOverrideSpec {
+                    action: ColumnAction::Redact,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        mask_char: Some("*".to_owned()),
+                        keep_last: Some(6),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                }),
+            )]),
+        });
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::LowerEnv, &bad_keep_last),
+            Err(ServerError::Validation(_))
+        ));
     }
 }
