@@ -346,6 +346,8 @@ jobs:
         run: docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet
       - name: Start default infrastructure services and wait for healthy
         run: docker compose -f deploy/docker-compose.yml up -d --wait --wait-timeout 120
+      - name: Verify SQL migrations round-trip (down and re-apply)
+        run: python3 .github/scripts/verify_migrations_roundtrip.py
       - name: Print service logs on failure
         if: failure()
         run: docker compose -f deploy/docker-compose.yml logs --no-color
