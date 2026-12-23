@@ -313,6 +313,7 @@ export function CatalogExplorerScreen({
                 emptyContext={emptyContext}
                 canManageConnections={canManageConnections}
                 onGoToConnections={handleGoToConnections}
+                announceDebounceMs={FILTER_ANNOUNCE_DEBOUNCE_MS}
               />
 
               {/* Virtualized Column Grid */}

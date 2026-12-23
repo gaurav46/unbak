@@ -33,6 +33,7 @@ import { LiveStatusRegion } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { ScrollableRegion } from '../components/ScrollableRegion';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
 import {
@@ -42,6 +43,8 @@ import {
   type KeysUnusedParam,
 } from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
+
+const KEYS_FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
 
 const KNOWN_SECRET_PURPOSES: readonly SecretPurposeValue[] = [
   'tokenization',
@@ -169,6 +172,7 @@ export function KeysSecretsScreen({
   onNavigate,
 }: KeysSecretsScreenProps = {}) {
   const { hasPermission } = useSession();
+  const announce = useLiveAnnounce();
   const canReadKeys = hasPermission('keys:read');
   const canManageKeys = hasPermission('keys:manage');
 
@@ -394,6 +398,28 @@ export function KeysSecretsScreen({
       }),
     [secrets, purposeFilter, unusedOnly, normalizedSearch],
   );
+
+  const hasFilteredRef = useRef(false);
+  const prevFiltersRef = useRef({ searchQuery, purposeFilter, unusedOnly });
+
+  useEffect(() => {
+    const prev = prevFiltersRef.current;
+    if (
+      prev.searchQuery !== searchQuery ||
+      prev.purposeFilter !== purposeFilter ||
+      prev.unusedOnly !== unusedOnly
+    ) {
+      hasFilteredRef.current = true;
+      prevFiltersRef.current = { searchQuery, purposeFilter, unusedOnly };
+    }
+    if (!hasFilteredRef.current) return;
+    const timer = window.setTimeout(() => {
+      announce(
+        `Showing ${filteredSecrets.length} of ${secrets.length} ${secrets.length === 1 ? 'secret' : 'secrets'}`,
+      );
+    }, KEYS_FILTER_ANNOUNCE_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [announce, filteredSecrets.length, secrets.length, searchQuery, purposeFilter, unusedOnly]);
 
   const selectedSecret = useMemo(
     () => (selectedSecretId ? (secrets.find((s) => s.id === selectedSecretId) ?? null) : null),

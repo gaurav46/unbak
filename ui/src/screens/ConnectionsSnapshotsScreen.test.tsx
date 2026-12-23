@@ -206,20 +206,22 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.click(
       within(connectionsSection).getByRole('button', { name: /^test claims-postgres$/i }),
     );
-    const probeAlert = await within(connectionsSection).findByRole('alert');
-    expect(probeAlert).toHaveTextContent(/partial check/i);
-    expect(probeAlert).toHaveTextContent(/worker-local-1/i);
-    expect(probeAlert).toHaveTextContent(/configuration valid/i);
-    expect(probeAlert).toHaveTextContent(/secret reference/i);
-    expect(probeAlert).toHaveTextContent(/tls & credentials/i);
-    expect(probeAlert).toHaveTextContent(/read access/i);
-    expect(probeAlert).toHaveTextContent(/credentials unwrapped on worker only \(adr 0008\)/i);
-    expect(
-      within(probeAlert).getByRole('button', { name: /retry on worker/i }),
-    ).toBeInTheDocument();
+    const probeCard = await within(connectionsSection).findByRole('region', {
+      name: /partial check/i,
+    });
+    expect(probeCard).toHaveTextContent(/partial check/i);
+    expect(probeCard).toHaveTextContent(/worker-local-1/i);
+    expect(probeCard).toHaveTextContent(/configuration valid/i);
+    expect(probeCard).toHaveTextContent(/secret reference/i);
+    expect(probeCard).toHaveTextContent(/tls & credentials/i);
+    expect(probeCard).toHaveTextContent(/read access/i);
+    expect(probeCard).toHaveTextContent(/credentials unwrapped on worker only \(adr 0008\)/i);
+    expect(within(probeCard).getByRole('button', { name: /retry on worker/i })).toBeInTheDocument();
 
-    await user.click(within(probeAlert).getByRole('button', { name: /dismiss test result/i }));
-    expect(within(connectionsSection).queryByRole('alert')).not.toBeInTheDocument();
+    await user.click(within(probeCard).getByRole('button', { name: /dismiss test result/i }));
+    expect(
+      within(connectionsSection).queryByRole('region', { name: /partial check/i }),
+    ).not.toBeInTheDocument();
 
     // Expand inline Edit on claims-postgres -> exposes Cancel, Test Connection, and Save Changes.
     await user.click(
@@ -2820,9 +2822,9 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.click(
       within(connectionsSection).getByRole('button', { name: /^test claims-postgres$/i }),
     );
-    expect(await within(connectionsSection).findByRole('alert')).toHaveTextContent(
-      /partial check/i,
-    );
+    expect(
+      await within(connectionsSection).findByRole('region', { name: /partial check/i }),
+    ).toHaveTextContent(/partial check/i);
 
     // 2. Open Edit mode -> run Test Connection -> edit a field -> form probe clears immediately.
     await user.click(
@@ -2832,20 +2834,22 @@ describe('ConnectionsSnapshotsScreen', () => {
       name: /edit source connection claims-postgres/i,
     });
     await user.click(within(editForm).getByRole('button', { name: /test connection/i }));
-    const editProbeAlert = await within(editForm).findByRole('alert');
-    expect(editProbeAlert).toHaveTextContent(/partial check/i);
+    const editProbeCard = await within(editForm).findByRole('region', { name: /partial check/i });
+    expect(editProbeCard).toHaveTextContent(/partial check/i);
 
     // Dismiss button on form TestResultBox dismisses the probe.
-    await user.click(within(editProbeAlert).getByRole('button', { name: /dismiss test result/i }));
-    expect(within(editForm).queryByRole('alert')).not.toBeInTheDocument();
+    await user.click(within(editProbeCard).getByRole('button', { name: /dismiss test result/i }));
+    expect(within(editForm).queryByTestId('test-result-box')).not.toBeInTheDocument();
 
     // Run Test Connection again, then edit Host -> stale form probe clears on change.
     await user.click(within(editForm).getByRole('button', { name: /test connection/i }));
-    expect(await within(editForm).findByRole('alert')).toHaveTextContent(/partial check/i);
+    expect(
+      await within(editForm).findByRole('region', { name: /partial check/i }),
+    ).toHaveTextContent(/partial check/i);
 
     const hostInput = within(editForm).getByLabelText(/^host$/i);
     await user.type(hostInput, '.updated');
-    expect(within(editForm).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(editForm).queryByTestId('test-result-box')).not.toBeInTheDocument();
 
     // 3. Save Changes closes edit mode and clears the pre-edit row TestResultBox!
     await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
@@ -2856,7 +2860,7 @@ describe('ConnectionsSnapshotsScreen', () => {
         }),
       ).not.toBeInTheDocument();
     });
-    expect(within(connectionsSection).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(connectionsSection).queryByTestId('test-result-box')).not.toBeInTheDocument();
 
     // 4. Same stale-row-probe cleanup for Target Sinks (including row probe error).
     const sinksSection = screen.getByRole('region', { name: /target sinks/i });
@@ -3456,17 +3460,18 @@ describe('ConnectionsSnapshotsScreen', () => {
       );
 
       const alert = await within(sourcesSection).findByRole('alert');
-      expect(await within(alert).findByText('Status check failed')).toBeInTheDocument();
+      const resultBox = within(sourcesSection).getByTestId('test-result-box');
+      expect(await within(resultBox).findByText('Status check failed')).toBeInTheDocument();
       expect(
         within(alert).getByText(/verification job expired or the server restarted/i),
       ).toBeInTheDocument();
-      expect(alert.querySelector('.animate-spin')).toBeNull();
+      expect(resultBox.querySelector('.animate-spin')).toBeNull();
       expect(firstJobPollCount).toBe(1);
 
       await new Promise((r) => setTimeout(r, 150));
       expect(firstJobPollCount).toBe(1);
 
-      await user.click(within(alert).getByRole('button', { name: /re-run connection test/i }));
+      await user.click(within(resultBox).getByRole('button', { name: /re-run connection test/i }));
       expect(await within(sourcesSection).findByText('Verification passed')).toBeInTheDocument();
       expect(testPostCount).toBe(2);
     });
@@ -3518,11 +3523,12 @@ describe('ConnectionsSnapshotsScreen', () => {
       );
 
       const alert = await within(sinksSection).findByRole('alert');
-      expect(await within(alert).findByText('Status check failed')).toBeInTheDocument();
+      const resultBox = within(sinksSection).getByTestId('test-result-box');
+      expect(await within(resultBox).findByText('Status check failed')).toBeInTheDocument();
       expect(
         within(alert).getByText(/permission is required to check verification status/i),
       ).toBeInTheDocument();
-      expect(alert.querySelector('.animate-spin')).toBeNull();
+      expect(resultBox.querySelector('.animate-spin')).toBeNull();
       expect(pollCount).toBe(1);
 
       await new Promise((r) => setTimeout(r, 150));
@@ -3644,20 +3650,21 @@ describe('ConnectionsSnapshotsScreen', () => {
       await user.click(within(sinkForm).getByRole('button', { name: /test sink/i }));
 
       const sinkAlert = await within(sinkForm).findByRole('alert');
-      expect(await within(sinkAlert).findByText('Status check failed')).toBeInTheDocument();
+      const sinkResultBox = within(sinkForm).getByTestId('test-result-box');
+      expect(await within(sinkResultBox).findByText('Status check failed')).toBeInTheDocument();
       expect(
         within(sinkAlert).getByText(
           /server could not return probe status after multiple attempts/i,
         ),
       ).toBeInTheDocument();
-      expect(sinkAlert.querySelector('.animate-spin')).toBeNull();
+      expect(sinkResultBox.querySelector('.animate-spin')).toBeNull();
       expect(serverErrPollCount).toBe(3);
 
       await new Promise((r) => setTimeout(r, 150));
       expect(serverErrPollCount).toBe(3);
 
       serverErrRecover = true;
-      await user.click(within(sinkAlert).getByRole('button', { name: /retry check/i }));
+      await user.click(within(sinkResultBox).getByRole('button', { name: /retry check/i }));
       expect(await within(sinkForm).findByText('Verification passed')).toBeInTheDocument();
 
       // Source Connection Add form: network error -> exhausts 3 attempts -> stops polling.
@@ -3667,11 +3674,12 @@ describe('ConnectionsSnapshotsScreen', () => {
       await user.click(within(connForm).getByRole('button', { name: /test connection/i }));
 
       const connAlert = await within(connForm).findByRole('alert');
-      expect(await within(connAlert).findByText('Status check failed')).toBeInTheDocument();
+      const connResultBox = within(connForm).getByTestId('test-result-box');
+      expect(await within(connResultBox).findByText('Status check failed')).toBeInTheDocument();
       expect(
         within(connAlert).getByText(/could not reach the server to refresh probe status/i),
       ).toBeInTheDocument();
-      expect(connAlert.querySelector('.animate-spin')).toBeNull();
+      expect(connResultBox.querySelector('.animate-spin')).toBeNull();
       expect(networkErrPollCount).toBe(3);
 
       await new Promise((r) => setTimeout(r, 150));

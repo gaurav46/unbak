@@ -39,6 +39,7 @@ import type {
   TransformParams,
   TransformPresetRecord,
 } from '../api/types';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
 import {
@@ -157,6 +158,8 @@ export function TransformPresetDrawer({
   const linkGroupDatalistId = useId();
 
   const { hasPermission } = useSession();
+  const announce = useLiveAnnounce();
+  const lastAnnouncedPreviewRef = useRef('');
   const canReadKeys = hasPermission('keys:read');
   const keysQuery = useKeys(canReadKeys);
   const tokenizationKeys = useMemo(
@@ -280,13 +283,29 @@ export function TransformPresetDrawer({
     linkedColumns: linkedPreviewColumns,
     enabled: canPreview,
   });
-  const previewStatusMessage = previewError
-    ? ''
-    : isPreviewLoading
-      ? 'Updating live preview…'
-      : previewColumnResult
-        ? `Live preview updated: ${previewColumnResult.samples.length} ${previewColumnResult.samples.length === 1 ? 'sample' : 'samples'} shown.`
-        : '';
+  const previewStatusMessage = useMemo(() => {
+    if (previewError) return '';
+    if (isPreviewLoading) return 'Updating live preview…';
+    if (!previewColumnResult) return '';
+    const sampleCount = previewColumnResult.samples.length;
+    const sampleSummary = `Live preview updated: ${sampleCount} ${sampleCount === 1 ? 'sample' : 'samples'} shown.`;
+    const warningCount = previewColumnResult.warnings.length;
+    if (warningCount === 0) return sampleSummary;
+    const warningLabel = warningCount === 1 ? 'warning' : 'warnings';
+    return `${sampleSummary} ${warningCount} policy validation ${warningLabel}: ${previewColumnResult.warnings.join(' ')}`;
+  }, [isPreviewLoading, previewColumnResult, previewError]);
+
+  useEffect(() => {
+    if (!canPreview) return;
+    if (previewError) {
+      lastAnnouncedPreviewRef.current = '';
+      return;
+    }
+    if (!previewStatusMessage) return;
+    if (lastAnnouncedPreviewRef.current === previewStatusMessage) return;
+    lastAnnouncedPreviewRef.current = previewStatusMessage;
+    announce(previewStatusMessage);
+  }, [announce, canPreview, previewError, previewStatusMessage]);
   const isLowerEnvPhiDirect =
     environment === 'lower-env' &&
     (columnRule.classification === 'phi.direct' ||
@@ -677,13 +696,7 @@ export function TransformPresetDrawer({
                   </span>
                 )}
                 <div className="flex items-center gap-1.5">
-                  <span
-                    role="status"
-                    aria-live="polite"
-                    aria-atomic="true"
-                    data-testid="transform-preset-preview-status"
-                    className="sr-only"
-                  >
+                  <span data-testid="transform-preset-preview-status" className="sr-only">
                     {previewStatusMessage}
                   </span>
                   <span
