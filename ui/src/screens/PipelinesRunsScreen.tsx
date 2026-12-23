@@ -271,7 +271,7 @@ export function PipelinesRunsScreen({
   const announce = useLiveAnnounce();
   const { copiedValue: copiedId, copy } = useCopyFeedback();
   const copyRunId = (value: string) => {
-    copy(value);
+    void copy(value);
     announce(`Copied run ID ${value} to clipboard.`);
   };
 
@@ -1575,7 +1575,9 @@ export function PipelinesRunsScreen({
             canExecute={canStart}
             onRunStarted={selectNewRun}
             copiedId={copiedId}
-            onCopyValue={copy}
+            onCopyValue={(value) => {
+              void copy(value);
+            }}
             onCopyId={copyRunId}
           />
         )}
