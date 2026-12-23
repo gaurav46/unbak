@@ -116,7 +116,7 @@ export function SystemStatusPanel() {
           <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-on-surface-variant">Control Plane API</span>
-              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200">
+              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
                 <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
                 Healthy
               </span>
@@ -133,8 +133,8 @@ export function SystemStatusPanel() {
               <span
                 className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
                   isEphemeral
-                    ? 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200'
-                    : 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+                    ? 'border-amber-200 bg-amber-50 text-amber-900'
+                    : 'border-emerald-200 bg-emerald-50 text-emerald-800'
                 }`}
               >
                 <Database className="h-3 w-3" aria-hidden="true" />
@@ -160,10 +160,10 @@ export function SystemStatusPanel() {
                 data-testid="system-status-fleet-badge"
                 className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
                   fleetStatus === 'healthy'
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
                     : fleetStatus === 'degraded'
-                      ? 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200'
-                      : 'border-rose-200 bg-rose-50 text-rose-900 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-200'
+                      ? 'border-amber-200 bg-amber-50 text-amber-900'
+                      : 'border-rose-200 bg-rose-50 text-rose-900'
                 }`}
               >
                 {fleetStatus === 'healthy' ? (
@@ -191,25 +191,22 @@ export function SystemStatusPanel() {
         <section
           aria-labelledby="worker-remediation-heading"
           data-testid="worker-offline-remediation"
-          className="rounded-xl border border-amber-300 bg-amber-50/80 p-4 text-xs text-amber-950 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-100"
+          className="rounded-xl border border-amber-300 bg-amber-50/80 p-4 text-xs text-amber-950"
         >
           <div className="flex items-start gap-3">
-            <Terminal
-              className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300"
-              aria-hidden="true"
-            />
+            <Terminal className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
             <div className="space-y-2">
               <h3 id="worker-remediation-heading" className="text-sm font-semibold">
                 No active unbak-worker instances online
               </h3>
-              <p className="text-amber-900 dark:text-amber-200">
+              <p className="text-amber-900">
                 Connection probes, snapshot discovery scans, and pipeline runs require at least one
                 running <code className="font-mono font-semibold">unbak-worker</code> polling this
                 control plane. Start a worker with an operator API token (from{' '}
                 <span className="font-semibold">Account Settings</span>) and it will register
                 automatically on its first poll:
               </p>
-              <pre className="rounded-lg border border-amber-200 bg-white/90 px-3 py-2 font-mono text-[11px] text-slate-900 dark:border-amber-800 dark:bg-slate-950 dark:text-slate-100 whitespace-pre-wrap break-all">
+              <pre className="rounded-lg border border-amber-200 bg-white/90 px-3 py-2 font-mono text-[11px] text-slate-900 whitespace-pre-wrap break-all">
                 unbak-worker --server-url http://127.0.0.1:8080 --worker-id worker-prod-1
                 --api-token-file /path/to/worker-token
               </pre>

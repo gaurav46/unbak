@@ -61,23 +61,20 @@ export function workerHealthBadgeMeta(status: WorkerHealthStatus): {
     case 'online':
       return {
         label: 'Online',
-        pillClass:
-          'bg-emerald-50 text-emerald-800 border border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-200 dark:border-emerald-800',
-        dotClass: 'bg-emerald-600 dark:bg-emerald-400',
+        pillClass: 'bg-emerald-50 text-emerald-800 border border-emerald-200',
+        dotClass: 'bg-emerald-600',
       };
     case 'stale':
       return {
         label: 'Stale',
-        pillClass:
-          'bg-amber-50 text-amber-900 border border-amber-200 dark:bg-amber-950/60 dark:text-amber-200 dark:border-amber-800',
-        dotClass: 'bg-amber-600 dark:bg-amber-400',
+        pillClass: 'bg-amber-50 text-amber-900 border border-amber-200',
+        dotClass: 'bg-amber-600',
       };
     case 'offline':
       return {
         label: 'Offline',
-        pillClass:
-          'bg-rose-50 text-rose-900 border border-rose-200 dark:bg-rose-950/60 dark:text-rose-200 dark:border-rose-800',
-        dotClass: 'bg-rose-600 dark:bg-rose-400',
+        pillClass: 'bg-rose-50 text-rose-900 border border-rose-200',
+        dotClass: 'bg-rose-600',
       };
   }
 }
@@ -127,10 +124,10 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
     : 'Workers: …';
 
   const pillClass = isHealthy
-    ? 'bg-emerald-50 text-emerald-900 border-emerald-300 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-200 dark:border-emerald-700'
+    ? 'bg-emerald-50 text-emerald-900 border-emerald-300 hover:bg-emerald-100'
     : isDegraded
-      ? 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100 dark:bg-amber-950/60 dark:text-amber-200 dark:border-amber-700'
-      : 'bg-amber-50 text-amber-950 border-amber-300 hover:bg-amber-100 dark:bg-amber-950/60 dark:text-amber-200 dark:border-amber-700';
+      ? 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
+      : 'bg-amber-50 text-amber-950 border-amber-300 hover:bg-amber-100';
 
   const workers = workersQuery.data ?? [];
 
@@ -158,15 +155,9 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
         }`}
       >
         {isHealthy ? (
-          <CheckCircle2
-            className="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-300"
-            aria-hidden="true"
-          />
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-700" aria-hidden="true" />
         ) : (
-          <AlertTriangle
-            className="h-3.5 w-3.5 shrink-0 text-amber-700 dark:text-amber-300"
-            aria-hidden="true"
-          />
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
         )}
         <span className="hidden sm:inline whitespace-nowrap">{pillLabel}</span>
         <span className="sm:hidden whitespace-nowrap" aria-hidden="true">
@@ -210,10 +201,7 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
             <div className="flex items-center gap-2">
               <span className="h-2 w-2 rounded-full bg-emerald-600" aria-hidden="true" />
               <span className="text-on-surface">
-                Control Plane API:{' '}
-                <span className="font-semibold text-emerald-700 dark:text-emerald-300">
-                  Healthy
-                </span>
+                Control Plane API: <span className="font-semibold text-emerald-700">Healthy</span>
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -224,11 +212,7 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
               <span className="text-on-surface">
                 Storage:{' '}
                 <span
-                  className={`font-semibold ${
-                    isEphemeral
-                      ? 'text-rose-700 dark:text-rose-300'
-                      : 'text-emerald-700 dark:text-emerald-300'
-                  }`}
+                  className={`font-semibold ${isEphemeral ? 'text-rose-700' : 'text-emerald-700'}`}
                 >
                   {isEphemeral ? 'In-memory' : (status?.storage_mode ?? 'Unknown')}
                 </span>
@@ -241,12 +225,12 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
               Loading worker fleet status…
             </p>
           ) : workers.length === 0 ? (
-            <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100">
+            <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-950">
               <div className="flex items-start gap-2">
                 <Server className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
                 <div className="space-y-1">
                   <p className="font-semibold">No active unbak-worker instances detected</p>
-                  <p className="text-amber-900 dark:text-amber-200">
+                  <p className="text-amber-900">
                     Start an <code className="font-mono font-semibold">unbak-worker</code> process
                     pointing at this control plane. It will appear here automatically on its first
                     poll.
@@ -301,7 +285,7 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
           )}
 
           {staleCount > 0 && (
-            <p className="mt-2 border-t border-slate-200 pt-2 text-[11px] text-amber-800 dark:text-amber-200">
+            <p className="mt-2 border-t border-slate-200 pt-2 text-[11px] text-amber-800">
               {staleCount} worker{staleCount === 1 ? ' has' : 's have'} not sent a heartbeat in over
               15 seconds.
             </p>
@@ -335,16 +319,13 @@ export function WorkerOfflineBanner({
     <section
       aria-label="No active worker fleet"
       data-testid="worker-offline-preflight-banner"
-      className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-100 print:hidden"
+      className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 print:hidden"
     >
       <div className="flex items-start gap-2.5">
-        <AlertTriangle
-          className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300"
-          aria-hidden="true"
-        />
+        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
         <div className="space-y-0.5">
           <p className="font-semibold">No active unbak-worker instances online</p>
-          <p className="text-amber-900 dark:text-amber-200">
+          <p className="text-amber-900">
             Start <code className="font-mono font-semibold">unbak-worker</code> against this server
             before running {workflowContext}. Queued jobs will wait until a worker polls the control
             plane.
@@ -355,7 +336,7 @@ export function WorkerOfflineBanner({
         <button
           type="button"
           onClick={onOpenSystemStatus}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-amber-400 bg-white px-3 py-1 text-xs font-semibold text-amber-950 hover:bg-amber-100 transition-colors dark:border-amber-600 dark:bg-amber-950 dark:text-amber-100 dark:hover:bg-amber-900"
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-amber-400 bg-white px-3 py-1 text-xs font-semibold text-amber-950 hover:bg-amber-100 transition-colors:bg-amber-900"
         >
           <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
           Open System Status

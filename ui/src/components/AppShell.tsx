@@ -485,8 +485,8 @@ export function AppShell({
                 data-testid="rail-worker-fleet-indicator"
                 className={`flex flex-col items-center gap-1 text-center text-[10px] font-medium leading-tight ${
                   workerFleetStatus === 'healthy' && activeWorkersCount > 0
-                    ? 'text-emerald-700 dark:text-emerald-300'
-                    : 'text-amber-700 dark:text-amber-300'
+                    ? 'text-emerald-700'
+                    : 'text-amber-700'
                 }`}
                 title={
                   activeWorkersCount > 0
@@ -497,8 +497,8 @@ export function AppShell({
                 <Server
                   className={`h-3.5 w-3.5 ${
                     workerFleetStatus === 'healthy' && activeWorkersCount > 0
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-amber-600 dark:text-amber-400'
+                      ? 'text-emerald-600'
+                      : 'text-amber-600'
                   }`}
                   aria-hidden="true"
                 />

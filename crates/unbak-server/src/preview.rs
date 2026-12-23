@@ -888,13 +888,7 @@ fn collect_compiler_warnings(
     };
 
     let mut classifications = BTreeMap::new();
-    const MAX_PREVIEW_POLICY_COLUMNS_PREALLOC: usize = 256;
-    let mut policy_columns = Vec::with_capacity(
-        table_rule
-            .columns
-            .len()
-            .clamp(1, MAX_PREVIEW_POLICY_COLUMNS_PREALLOC),
-    );
+    let mut policy_columns = Vec::new();
     let mut included_policy_cols = BTreeSet::new();
 
     if let Some(label) = effective_classification {
