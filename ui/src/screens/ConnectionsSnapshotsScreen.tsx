@@ -52,6 +52,7 @@ import {
   useUpdateSink,
 } from '../api/hooks';
 import type { Connection, DiscoveryJob, SecretRef } from '../api/types';
+import { useLiveClock } from '../lib/useLiveClock';
 import type { ScreenId } from '../components/AppShell';
 import {
   CONNECTION_FIELD_ID_SUFFIX,
@@ -1132,7 +1133,7 @@ export function ConnectionsSnapshotsScreen({
 
 const WORKER_PENDING_TIMEOUT_MS = 15_000;
 
-function formatRelativeTime(iso: string, nowMs: number): string {
+function formatRelativeTime(iso: string, nowMs: number = Date.now()): string {
   const diffMs = nowMs - Date.parse(iso);
   if (Number.isNaN(diffMs) || diffMs < 1_000) return 'just now';
   const secs = Math.floor(diffMs / 1_000);
@@ -1158,7 +1159,7 @@ function DiscoveryStatusStrip({
   headingRef,
 }: {
   job: DiscoveryJob;
-  nowMs: number;
+  nowMs?: number;
   pendingTimedOut: boolean;
   canScan: boolean;
   isTriggering: boolean;
@@ -1483,20 +1484,14 @@ function ConnectionSnapshots({
     snapshotsQuery.isSuccess,
   ]);
 
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    if (!isActiveJob) return;
-    const timer = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1_000);
-    return () => window.clearInterval(timer);
-  }, [isActiveJob, latestJob?.id]);
+  const liveNowMs = useLiveClock(isActiveJob);
+  const nowMs = isActiveJob ? liveNowMs : undefined;
 
   const pendingTimedOut =
     isActiveJob &&
     latestJob?.status === 'pending' &&
     !Number.isNaN(Date.parse(latestJob.created_at)) &&
-    nowMs - Date.parse(latestJob.created_at) >= WORKER_PENDING_TIMEOUT_MS;
+    liveNowMs - Date.parse(latestJob.created_at) >= WORKER_PENDING_TIMEOUT_MS;
 
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const scanTriggerRef = useRef<HTMLButtonElement | null>(null);

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -11,6 +11,7 @@ import {
 import { useSystemStatus, useSystemWorkers } from '../api/hooks';
 import type { WorkerHealthStatus } from '../api/types';
 import { formatTimestamp } from '../lib/format';
+import { refreshLiveClock, useLiveClock } from '../lib/useLiveClock';
 import { OutlinedButton, Select, TextInput } from './FormControls';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -28,15 +29,10 @@ import {
 export function SystemStatusPanel() {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<WorkerHealthStatus | 'all'>('all');
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const nowMs = useLiveClock(true, 5_000);
 
   const systemStatusQuery = useSystemStatus();
   const workersQuery = useSystemWorkers();
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 5_000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   const status = systemStatusQuery.data;
   const workers = useMemo(() => workersQuery.data ?? [], [workersQuery.data]);
@@ -64,7 +60,7 @@ export function SystemStatusPanel() {
   }, [workers, searchQuery, statusFilter]);
 
   const handleRefresh = () => {
-    setNowMs(Date.now());
+    refreshLiveClock(5_000);
     void systemStatusQuery.refetch();
     void workersQuery.refetch();
   };

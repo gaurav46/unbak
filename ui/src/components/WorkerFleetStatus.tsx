@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -10,6 +10,7 @@ import {
 import { useSystemStatus, useSystemWorkers } from '../api/hooks';
 import type { WorkerHealthStatus, WorkerStatus } from '../api/types';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
+import { refreshLiveClock, useLiveClock } from '../lib/useLiveClock';
 import type { AppRoute } from '../lib/router';
 
 export function formatWorkerUptime(uptimeSecs: number): string {
@@ -89,7 +90,7 @@ export interface WorkerFleetHeaderControlProps {
  */
 export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderControlProps) {
   const [open, setOpen] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const nowMs = useLiveClock(open, 5_000);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
 
@@ -102,12 +103,6 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
     containerRef,
     triggerRef,
   });
-
-  useEffect(() => {
-    if (!open) return;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 5_000);
-    return () => window.clearInterval(timer);
-  }, [open]);
 
   const status = systemStatusQuery.data;
   const activeCount = status?.active_workers_count ?? 0;
@@ -147,7 +142,9 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
         aria-haspopup="dialog"
         aria-controls={open ? 'system-status-popover' : undefined}
         onClick={() => {
-          setNowMs(Date.now());
+          if (!open) {
+            refreshLiveClock(5_000);
+          }
           setOpen((prev) => !prev);
         }}
         className={`inline-flex items-center gap-1 sm:gap-1.5 rounded-full border px-2 py-1 sm:px-3 sm:py-1.5 text-xs font-semibold transition-colors ${pillClass} ${
