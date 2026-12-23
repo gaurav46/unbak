@@ -6186,4 +6186,28 @@ describe('PipelinesRunsScreen', () => {
     expect(screen.queryByText(/searching full run history for/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/multiple runs|no runs match/i)).not.toBeInTheDocument();
   });
+
+  it('restores focus to the Search pipelines input when Clear Filters unmounts the filtered empty state', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    const searchInput = screen.getByLabelText(/search pipelines/i);
+    await user.type(searchInput, 'nonexistent-pipeline-xyz');
+    expect(await screen.findByText(/no matching pipelines/i)).toBeInTheDocument();
+
+    const clearFiltersBtn = screen.getByRole('button', { name: /clear filters/i });
+    clearFiltersBtn.focus();
+    expect(clearFiltersBtn).toHaveFocus();
+
+    await user.click(clearFiltersBtn);
+    await waitFor(() => {
+      expect(searchInput).toHaveFocus();
+    });
+    expect(searchInput).toHaveValue('');
+    expect(
+      await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+    ).toBeInTheDocument();
+  });
 });

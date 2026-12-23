@@ -783,6 +783,10 @@ export function PipelinesRunsScreen({
     isVisible: isBulkScheduleBarVisible,
     returnFocusRef: pipelineSearchRef,
   });
+  const armFilterClearFocus = useDismissFocusRestore({
+    isVisible: hasPipelineFilters,
+    returnFocusRef: pipelineSearchRef,
+  });
 
   const handleClearSelection = () => {
     armBulkFocusRestore();
@@ -1119,6 +1123,7 @@ export function PipelinesRunsScreen({
                 action={{
                   label: 'Clear Filters',
                   onClick: () => {
+                    armFilterClearFocus();
                     setPipelineSearch('');
                     setPipelineScheduleFilter('');
                   },
