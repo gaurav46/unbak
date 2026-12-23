@@ -87,19 +87,21 @@ describe('InlineDisclosure', () => {
 
     const trigger = screen.getByRole('button', { name: /toggle panel/i });
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
-    const panelId = trigger.getAttribute('aria-controls');
-    expect(panelId).toBeTruthy();
+    expect(trigger).not.toHaveAttribute('aria-controls');
 
-    // Opening focuses the first interactive control inside the panel.
+    // Opening focuses the first interactive control inside the panel and exposes aria-controls.
     await user.click(trigger);
     expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    const panelId = trigger.getAttribute('aria-controls');
+    expect(panelId).toBeTruthy();
     const input = screen.getByLabelText(/first field/i);
     expect(document.getElementById(panelId!)).toContainElement(input);
     expect(input).toHaveFocus();
 
-    // Clicking Cancel closes the panel and restores focus to the trigger.
+    // Clicking Cancel closes the panel, omits aria-controls, and restores focus to the trigger.
     await user.click(screen.getByRole('button', { name: /^cancel$/i }));
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).not.toHaveAttribute('aria-controls');
     expect(screen.queryByLabelText(/first field/i)).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
 

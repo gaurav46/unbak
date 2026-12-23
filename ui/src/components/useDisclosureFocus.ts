@@ -23,7 +23,7 @@ export interface UseDisclosureFocusOptions {
 interface DisclosureTriggerProps {
   ref: RefObject<HTMLButtonElement | null>;
   'aria-expanded': boolean;
-  'aria-controls': string;
+  'aria-controls': string | undefined;
   onKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => void;
 }
 
@@ -53,7 +53,7 @@ function focusElement(element: HTMLElement | null | undefined): boolean {
 
 /**
  * Manages accessible inline disclosure focus and keyboard state (WCAG 2.4.3 & 4.1.2):
- * - Exposes `aria-expanded` and `aria-controls` on the trigger button.
+ * - Exposes `aria-expanded` on the trigger button and `aria-controls` while the panel is open.
  * - Moves focus to the first interactive control inside the panel only after user-triggered open.
  * - Dismisses on Escape and restores focus to the trigger (or fallback) when closing would
  *   otherwise drop focus to `<body>`.
@@ -143,7 +143,7 @@ export function useDisclosureFocus({
     triggerProps: {
       ref: triggerRef,
       'aria-expanded': open,
-      'aria-controls': panelId,
+      'aria-controls': open ? panelId : undefined,
       onKeyDown: handleTriggerKeyDown,
     },
     panelProps: {

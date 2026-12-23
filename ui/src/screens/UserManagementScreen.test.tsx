@@ -291,11 +291,12 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     // New user disclosure: aria-expanded, aria-controls, fieldset/legend, Cancel & Escape focus return.
     const newUserBtn = screen.getByRole('button', { name: /new user/i });
     expect(newUserBtn).toHaveAttribute('aria-expanded', 'false');
-    const newUserPanelId = newUserBtn.getAttribute('aria-controls');
-    expect(newUserPanelId).toBeTruthy();
+    expect(newUserBtn).not.toHaveAttribute('aria-controls');
 
     await user.click(newUserBtn);
     expect(newUserBtn).toHaveAttribute('aria-expanded', 'true');
+    const newUserPanelId = newUserBtn.getAttribute('aria-controls');
+    expect(newUserPanelId).toBeTruthy();
     const createUserForm = screen.getByRole('form', { name: /create user/i });
     expect(document.getElementById(newUserPanelId!)).toContainElement(createUserForm);
     expect(within(createUserForm).getByLabelText(/^username$/i)).toHaveFocus();

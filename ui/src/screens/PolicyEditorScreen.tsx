@@ -2075,7 +2075,7 @@ function PolicyVersionEditor({
                 <OutlinedButton
                   tone={showBaselineDiff ? 'primary' : 'neutral'}
                   aria-expanded={showBaselineDiff}
-                  aria-controls={baselineDiffPanelId}
+                  aria-controls={showBaselineDiff ? baselineDiffPanelId : undefined}
                   onClick={() => setShowBaselineDiff((v) => !v)}
                   className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
                 >

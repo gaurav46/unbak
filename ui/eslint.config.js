@@ -6,6 +6,34 @@ import reactHooks from 'eslint-plugin-react-hooks';
 import tseslint from 'typescript-eslint';
 import prettierConfig from 'eslint-config-prettier';
 
+const NO_RAW_OVERFLOW_X_AUTO_RULES = [
+  {
+    selector: 'JSXAttribute[name.name="className"] Literal[value=/\\boverflow-x-auto\\b/]',
+    message:
+      'Use <ScrollableRegion axis="x" ariaLabel="..."> from src/components/ScrollableRegion.tsx instead of raw overflow-x-auto so keyboard users can focus and scroll overflowing content (WCAG 2.2 SC 2.1.1).',
+  },
+  {
+    selector:
+      'JSXAttribute[name.name="className"] TemplateElement[value.raw=/\\boverflow-x-auto\\b/]',
+    message:
+      'Use <ScrollableRegion axis="x" ariaLabel="..."> from src/components/ScrollableRegion.tsx instead of raw overflow-x-auto so keyboard users can focus and scroll overflowing content (WCAG 2.2 SC 2.1.1).',
+  },
+];
+
+const NO_LABEL_ARIA_LABEL_RULE = {
+  selector:
+    'JSXElement[openingElement.name.name="label"] JSXOpeningElement[name.name=/^(TextInput|Select|TextArea|Checkbox)$/] > JSXAttribute[name.name="aria-label"]',
+  message:
+    'Do not set aria-label on TextInput, Select, TextArea, or Checkbox inside <label>; let the visible <label> text compute the accessible name and use FormField/aria-describedby for extra context (WCAG 2.2 SC 2.5.3).',
+};
+
+const NO_UNCONDITIONAL_ARIA_CONTROLS_RULE = {
+  selector:
+    'JSXOpeningElement:has(JSXAttribute[name.name=/^(aria-expanded|aria-selected)$/]) > JSXAttribute[name.name="aria-controls"]:matches([value.type="Literal"], [value.expression.type="Identifier"], [value.expression.type="Literal"], [value.expression.type="TemplateLiteral"])',
+  message:
+    'Omit aria-controls when the controlled panel is unmounted (e.g. aria-controls={open ? panelId : undefined}) or use InlineDisclosure / useDisclosureFocus so assistive technologies never see a dangling ID reference (WCAG 2.2 SC 4.1.2).',
+};
+
 export default defineConfig(
   globalIgnores([
     'dist',
@@ -49,27 +77,37 @@ export default defineConfig(
   },
   {
     files: ['**/*.{ts,tsx}'],
-    ignores: ['src/components/ScrollableRegion.tsx'],
+    ignores: [
+      'src/components/ScrollableRegion.tsx',
+      'src/components/RecommendedRulesDrawer.tsx',
+      'src/components/Tabs.tsx',
+    ],
     rules: {
       'no-restricted-syntax': [
         'error',
-        {
-          selector: 'JSXAttribute[name.name="className"] Literal[value=/\\boverflow-x-auto\\b/]',
-          message:
-            'Use <ScrollableRegion axis="x" ariaLabel="..."> from src/components/ScrollableRegion.tsx instead of raw overflow-x-auto so keyboard users can focus and scroll overflowing content (WCAG 2.2 SC 2.1.1).',
-        },
-        {
-          selector:
-            'JSXAttribute[name.name="className"] TemplateElement[value.raw=/\\boverflow-x-auto\\b/]',
-          message:
-            'Use <ScrollableRegion axis="x" ariaLabel="..."> from src/components/ScrollableRegion.tsx instead of raw overflow-x-auto so keyboard users can focus and scroll overflowing content (WCAG 2.2 SC 2.1.1).',
-        },
-        {
-          selector:
-            'JSXElement[openingElement.name.name="label"] JSXOpeningElement[name.name=/^(TextInput|Select|TextArea|Checkbox)$/] > JSXAttribute[name.name="aria-label"]',
-          message:
-            'Do not set aria-label on TextInput, Select, TextArea, or Checkbox inside <label>; let the visible <label> text compute the accessible name and use FormField/aria-describedby for extra context (WCAG 2.2 SC 2.5.3).',
-        },
+        ...NO_RAW_OVERFLOW_X_AUTO_RULES,
+        NO_LABEL_ARIA_LABEL_RULE,
+        NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
+      ],
+    },
+  },
+  {
+    files: ['src/components/ScrollableRegion.tsx'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        NO_LABEL_ARIA_LABEL_RULE,
+        NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
+      ],
+    },
+  },
+  {
+    files: ['src/components/RecommendedRulesDrawer.tsx', 'src/components/Tabs.tsx'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        ...NO_RAW_OVERFLOW_X_AUTO_RULES,
+        NO_LABEL_ARIA_LABEL_RULE,
       ],
     },
   },

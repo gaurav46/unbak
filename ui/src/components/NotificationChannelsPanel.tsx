@@ -1482,7 +1482,7 @@ export function NotificationChannelsPanel({
                             <button
                               type="button"
                               aria-expanded={isExpanded}
-                              aria-controls={detailRowId}
+                              aria-controls={isExpanded ? detailRowId : undefined}
                               aria-label={
                                 isExpanded
                                   ? `Collapse delivery ${delivery.id.slice(0, 8)} details`
@@ -1554,7 +1554,7 @@ export function NotificationChannelsPanel({
                             <OutlinedButton
                               className="rounded-lg px-2.5 py-1 text-xs"
                               aria-expanded={isExpanded}
-                              aria-controls={detailRowId}
+                              aria-controls={isExpanded ? detailRowId : undefined}
                               onClick={() =>
                                 setExpandedDeliveryId((prev) =>
                                   prev === delivery.id ? null : delivery.id,

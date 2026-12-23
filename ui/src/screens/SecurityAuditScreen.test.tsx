@@ -1175,12 +1175,13 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
 
     const detailButtons = screen.getAllByRole('button', { name: /^details$/i });
     expect(detailButtons[0]).toHaveAttribute('aria-expanded', 'false');
-    const controlsId = detailButtons[0]!.getAttribute('aria-controls');
-    expect(controlsId).toBeTruthy();
+    expect(detailButtons[0]).not.toHaveAttribute('aria-controls');
 
     await user.click(detailButtons[0]!);
     const hideBtn = screen.getByRole('button', { name: /^hide details$/i });
     expect(hideBtn).toHaveAttribute('aria-expanded', 'true');
+    const controlsId = hideBtn.getAttribute('aria-controls');
+    expect(controlsId).toBeTruthy();
 
     const detailsPanel = document.getElementById(controlsId!);
     expect(detailsPanel).not.toBeNull();

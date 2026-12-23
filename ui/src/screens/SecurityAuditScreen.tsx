@@ -1698,7 +1698,7 @@ const AuditEntryRow = memo(function AuditEntryRow({
           <button
             type="button"
             aria-expanded={expanded}
-            aria-controls={detailsId}
+            aria-controls={expanded ? detailsId : undefined}
             onClick={() => setExpanded((prev) => !prev)}
             className="inline-flex items-center gap-1 text-xs font-medium text-indigo-700 hover:text-indigo-900 focus:outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
           >
