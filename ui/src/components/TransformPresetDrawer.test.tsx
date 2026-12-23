@@ -897,10 +897,43 @@ describe('TransformPresetDrawer', () => {
     expect(within(siblings).getByText('first_name')).toBeInTheDocument();
     expect(within(siblings).getByText('last_name')).toBeInTheDocument();
 
-    // Linked preview strip renders coherent row-aligned outputs across linked columns.
+    // Linked preview renders an accessible semantic table inside a focusable ScrollableRegion.
     const linkedPreview = await within(dialog).findByTestId('transform-preset-linked-preview');
     expect(linkedPreview).toHaveTextContent('Linked preview (patient_identity)');
-    expect(linkedPreview).toHaveTextContent('@synthetic.invalid');
+
+    const linkedRegion = within(linkedPreview).getByRole('region', {
+      name: 'Linked preview (patient_identity)',
+    });
+    expect(linkedRegion).toHaveAttribute('tabindex', '0');
+
+    const linkedTable = within(linkedRegion).getByRole('table', {
+      name: 'Linked preview (patient_identity)',
+    });
+    const columnHeaders = within(linkedTable).getAllByRole('columnheader');
+    expect(columnHeaders).toHaveLength(3);
+    const [firstNameHeader, lastNameHeader, emailHeader] = columnHeaders;
+    expect(firstNameHeader).toHaveAccessibleName('first_name');
+    expect(firstNameHeader).toHaveAttribute('scope', 'col');
+    expect(lastNameHeader).toHaveAccessibleName('last_name');
+    expect(lastNameHeader).toHaveAttribute('scope', 'col');
+    expect(emailHeader).toHaveAccessibleName('email (current column)');
+    expect(emailHeader).toHaveAttribute('scope', 'col');
+    if (!emailHeader) {
+      throw new Error('Expected email columnheader to be present');
+    }
+    expect(within(emailHeader).getByText('(current column)')).toHaveClass('sr-only');
+
+    const rows = within(linkedTable).getAllByRole('row');
+    expect(rows.length).toBeGreaterThanOrEqual(2);
+    const dataRows = rows.slice(1);
+    for (const row of dataRows) {
+      const cells = within(row).getAllByRole('cell');
+      expect(cells).toHaveLength(3);
+      const [firstNameCell, lastNameCell, emailCell] = cells;
+      expect(firstNameCell?.textContent?.trim()).not.toBe('');
+      expect(lastNameCell?.textContent?.trim()).not.toBe('');
+      expect(emailCell).toHaveTextContent('@synthetic.invalid');
+    }
 
     // Changing Synthetic kind preserves link_group.
     const kindSelect = within(dialog).getByRole('combobox', { name: 'Synthetic kind' });
