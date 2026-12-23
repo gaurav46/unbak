@@ -13,6 +13,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+HELM_NOTES_REL_PATH = "deploy/helm/unbak/templates/NOTES.txt"
+
 CORE_CLI_DOC_PATHS = (
     "README.md",
     "docs/DEVELOPMENT.md",
@@ -20,6 +22,7 @@ CORE_CLI_DOC_PATHS = (
     "deploy/README.md",
     "crates/unbak-server/README.md",
     "crates/unbak-worker/README.md",
+    HELM_NOTES_REL_PATH,
 )
 
 STANDARD_CLAP_FLAGS = frozenset({"--help", "--version"})
@@ -115,6 +118,16 @@ TRACKED_SERVER_README_ROUTES: tuple[str, ...] = (
 )
 BACKTICK_FLAG_RE = re.compile(r"`(--[a-z][a-z0-9-]*)`")
 RAW_FLAG_RE = re.compile(r"(?:^|\s)(--[a-z][a-z0-9-]*)(?:=|\s|$)")
+GO_TEMPLATE_DIRECTIVE_RE = re.compile(r"\{\{.*?\}\}", re.DOTALL)
+NOTES_FLAG_RE = re.compile(r"(?:^|[\s,(/`])(--[a-z][a-z0-9-]*)(?:=|[,\s).:`]|$)")
+CLI_FLAG_COUNT_RE = re.compile(
+    r"`?(?P<bin>unbak-server|unbak-worker)`?\s*\(\s*(?P<count>\d+)\s+flags?\b",
+    re.IGNORECASE,
+)
+NOTES_FLAG_COUNT_RE = re.compile(
+    r"\bSupported\s+CLI\s+flags\s*\(\s*(?P<count>\d+)\s*\)",
+    re.IGNORECASE,
+)
 CARGO_RUN_BIN_RE = re.compile(
     r"\bcargo\s+run\b[^#\n]*?\s(?:-p|--package)\s+(?P<bin>unbak-server|unbak-worker)\b[^#\n]*?\s--\s+(?P<rest>[^|;&\n]+)"
 )
@@ -1181,17 +1194,124 @@ def _extract_flags_from_rest(rest: str) -> list[str]:
     return [m.group(1) for m in RAW_FLAG_RE.finditer(rest)]
 
 
+def _strip_go_template_directives(text: str) -> str:
+    """Remove Go template directives ({{ ... }}) while preserving line numbers."""
+    return GO_TEMPLATE_DIRECTIVE_RE.sub(
+        lambda match: "\n" * match.group(0).count("\n"),
+        text,
+    )
+
+
+def _check_explicit_cli_flag_counts(
+    rel_path: str,
+    lineno: int,
+    line: str,
+    expected_counts: dict[str, int],
+) -> list[str]:
+    errors: list[str] = []
+    for match in CLI_FLAG_COUNT_RE.finditer(line):
+        binary = match.group("bin").lower()
+        documented = int(match.group("count"))
+        expected = expected_counts[binary]
+        if documented != expected:
+            errors.append(
+                f"{rel_path}:{lineno}: {binary} CLI flag count mismatch "
+                f"(documented {documented}, expected {expected})"
+            )
+    return errors
+
+
+def check_cli_flags_in_helm_notes(
+    rel_path: str,
+    text: str,
+    server_flags: set[str],
+    worker_flags: set[str],
+) -> list[str]:
+    """Validate documented unbak-server and unbak-worker CLI flags and counts in Helm NOTES.txt."""
+    errors: list[str] = []
+    allowed_by_bin = {
+        "unbak-server": server_flags | STANDARD_CLAP_FLAGS,
+        "unbak-worker": worker_flags | STANDARD_CLAP_FLAGS,
+    }
+    expected_counts = {
+        "unbak-server": len(server_flags),
+        "unbak-worker": len(worker_flags),
+    }
+
+    cleaned = _strip_go_template_directives(text)
+    active_bin: str | None = None
+
+    for lineno, line in enumerate(cleaned.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            active_bin = None
+            continue
+
+        if re.match(r"^\d+\.\s+", stripped):
+            active_bin = None
+        elif stripped.startswith("- "):
+            if re.match(r"^-\s+Active\s+worker\s+flags\s*:", stripped, re.IGNORECASE):
+                active_bin = "unbak-worker"
+            elif re.match(
+                r"^-\s+Control\s+plane\s*\(\s*unbak-server\s*\)\s*:",
+                stripped,
+                re.IGNORECASE,
+            ):
+                active_bin = "unbak-server"
+            elif re.match(
+                r"^-\s+Worker\s+pool\s*\(\s*unbak-worker\s*\)\s*:",
+                stripped,
+                re.IGNORECASE,
+            ):
+                active_bin = "unbak-worker"
+            else:
+                active_bin = None
+
+        errors.extend(
+            _check_explicit_cli_flag_counts(rel_path, lineno, line, expected_counts)
+        )
+
+        if active_bin is None:
+            continue
+
+        for match in NOTES_FLAG_COUNT_RE.finditer(line):
+            documented = int(match.group("count"))
+            expected = expected_counts[active_bin]
+            if documented != expected:
+                errors.append(
+                    f"{rel_path}:{lineno}: {active_bin} CLI flag count mismatch "
+                    f"(documented {documented}, expected {expected})"
+                )
+
+        for match in NOTES_FLAG_RE.finditer(line):
+            flag = match.group(1)
+            if flag not in allowed_by_bin[active_bin]:
+                errors.append(
+                    f"{rel_path}:{lineno}: unknown {active_bin} CLI flag '{flag}' "
+                    f"(allowed: {', '.join(sorted(allowed_by_bin[active_bin] - STANDARD_CLAP_FLAGS))})"
+                )
+
+    return errors
+
+
 def check_cli_flags_in_doc(
     rel_path: str,
     text: str,
     server_flags: set[str],
     worker_flags: set[str],
 ) -> list[str]:
-    """Validate documented unbak-server and unbak-worker CLI flags in a single Markdown file."""
+    """Validate documented unbak-server and unbak-worker CLI flags in a single doc or Helm notes file."""
+    if rel_path == HELM_NOTES_REL_PATH:
+        return check_cli_flags_in_helm_notes(rel_path, text, server_flags, worker_flags)
+
     errors: list[str] = []
     allowed_by_bin = {
         "unbak-server": server_flags | STANDARD_CLAP_FLAGS,
         "unbak-worker": worker_flags | STANDARD_CLAP_FLAGS,
+    }
+    expected_counts = {
+        "unbak-server": len(server_flags),
+        "unbak-worker": len(worker_flags),
     }
 
     lines = text.splitlines()
@@ -1215,6 +1335,13 @@ def check_cli_flags_in_doc(
                 active_section_bin = "unbak-worker"
             else:
                 active_section_bin = None
+
+        if not in_code_block:
+            errors.extend(
+                _check_explicit_cli_flag_counts(
+                    rel_path, lineno, line, expected_counts
+                )
+            )
 
         # 1. Check explicit command invocations anywhere (fenced or inline)
         matched_cmd = False

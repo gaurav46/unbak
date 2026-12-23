@@ -29,9 +29,8 @@ use source_mssql_bak::lob::{
 };
 use source_mssql_bak::page::{PAGE_SIZE, Page, PageLsn};
 use source_mssql_bak::selective::{
-    AllocationIndex, ExtentRange, IamPage, PageId, PageSet, PfsMap, PfsPage, SelectiveReadStats,
-    chunks_overlapping_page, decompress_selected_chunks, locate_chunk_via_seek_index,
-    slice_page_from_runs,
+    AllocationIndexBuilder, ExtentRange, IamPage, PageId, PageSet, PfsMap, PfsPage,
+    SelectiveReadStats, chunks_overlapping_page, locate_chunk_via_seek_index,
 };
 use unbak_core::{Catalog, TableId};
 
@@ -425,7 +424,6 @@ fn selective_iam_pfs_page_set_and_chunk_runs_edge_cases() {
         ]
     );
 
-    let zero = [0u8; PAGE_SIZE];
     let mut f1_p8 = [0u8; PAGE_SIZE];
     f1_p8[0] = 1;
     f1_p8[1] = 1;
@@ -433,13 +431,15 @@ fn selective_iam_pfs_page_set_and_chunk_runs_edge_cases() {
     f1_p8[36..38].copy_from_slice(&1i16.to_le_bytes());
     let mut f2_p8 = f1_p8;
     f2_p8[36..38].copy_from_slice(&2i16.to_le_bytes());
-    let idx = AllocationIndex::from_mtf_pages([
-        (0u64, zero.as_slice()),
-        (8192u64, f1_p8.as_slice()),
-        (16384u64, f2_p8.as_slice()),
-    ])
-    .expect("alloc index");
-    // Move AllocationIndex::chunks_for_extent_range checks after container construction below.
+    let mut builder = AllocationIndexBuilder::new();
+    builder
+        .observe_page(8192, &Page::parse(&f1_p8).expect("f1_p8"))
+        .expect("observe f1_p8");
+    builder
+        .observe_page(16384, &Page::parse(&f2_p8).expect("f2_p8"))
+        .expect("observe f2_p8");
+    let idx = builder.finish(None);
+    // Move AllocationIndex::chunks_for_extent_range_cancellable checks after container construction below.
     let _ = idx;
 
     let zero_stats = SelectiveReadStats {
@@ -471,16 +471,11 @@ fn selective_iam_pfs_page_set_and_chunk_runs_edge_cases() {
     assert!(chunks_overlapping_page(&empty_container, 0).is_empty());
 
     // Multi-chunk container with 4 uncompressed 4096-byte chunks so an 8 KiB page spans 2 chunks!
-    let mut bak_bytes = Vec::new();
     let mut chunks = Vec::new();
     let mut seek_index = Vec::new();
     for i in 0..4usize {
-        let payload_offset = bak_bytes.len();
+        let payload_offset = i * 4096;
         let uncomp_off = u64::try_from(i * 4096).expect("u64");
-        bak_bytes.extend(std::iter::repeat_n(
-            u8::try_from(0x10 + i).expect("u8"),
-            4096,
-        ));
         chunks.push(CompressedChunkDesc {
             index: i,
             kind: ChunkKind::Uncompressed,
@@ -507,61 +502,53 @@ fn selective_iam_pfs_page_set_and_chunk_runs_edge_cases() {
     assert_eq!(chunks_overlapping_page(&container, 0), vec![0, 1]);
     assert_eq!(locate_chunk_via_seek_index(&container, 99999), None);
 
-    // Exercise AllocationIndex::chunks_for_extent_range edge cases
-    let idx2 = AllocationIndex::from_mtf_pages([
-        (0u64, zero.as_slice()),
-        (0u64, f1_p8.as_slice()),
-        (8192u64, f2_p8.as_slice()),
-    ])
-    .expect("alloc index 2");
+    // Exercise AllocationIndex::chunks_for_extent_range_cancellable edge cases
+    let mut builder2 = AllocationIndexBuilder::new();
+    builder2
+        .observe_page(0, &Page::parse(&f1_p8).expect("f1_p8"))
+        .expect("observe f1_p8");
+    builder2
+        .observe_page(8192, &Page::parse(&f2_p8).expect("f2_p8"))
+        .expect("observe f2_p8");
+    let idx2 = builder2.finish(None);
     assert!(
-        idx2.chunks_for_extent_range(
+        idx2.chunks_for_extent_range_cancellable(
             &container,
             ExtentRange {
                 file_id: u16::MAX,
                 start_extent: 0,
                 end_extent: 1,
             },
+            None,
         )
+        .expect("file_id overflow")
         .is_empty()
     );
     assert!(
-        idx2.chunks_for_extent_range(
+        idx2.chunks_for_extent_range_cancellable(
             &container,
             ExtentRange {
                 file_id: 1,
                 start_extent: u64::MAX,
                 end_extent: u64::MAX,
             },
+            None,
         )
+        .expect("extent overflow")
         .is_empty()
     );
-    let hits = idx2.chunks_for_extent_range(
-        &container,
-        ExtentRange {
-            file_id: 1,
-            start_extent: 1,
-            end_extent: 10,
-        },
-    );
+    let hits = idx2
+        .chunks_for_extent_range_cancellable(
+            &container,
+            ExtentRange {
+                file_id: 1,
+                start_extent: 1,
+                end_extent: 10,
+            },
+            None,
+        )
+        .expect("hits");
     assert_eq!(hits, vec![0, 1]);
-
-    let (empty_runs, empty_st) =
-        decompress_selected_chunks(&bak_bytes, &container, &[], 65536, None).expect("empty");
-    assert!(empty_runs.is_empty());
-    assert_eq!(empty_st.chunks_decompressed, 0);
-
-    assert!(matches!(
-        decompress_selected_chunks(&bak_bytes, &container, &[0], 1000, None),
-        Err(BakError::DecompressionBomb { .. })
-    ));
-
-    let (runs, st) =
-        decompress_selected_chunks(&bak_bytes, &container, &[0, 1, 3], 65536, None).expect("runs");
-    assert_eq!(runs.len(), 2);
-    assert_eq!(st.chunks_decompressed, 3);
-    assert!(slice_page_from_runs(&runs, 0).is_some());
-    assert!(slice_page_from_runs(&runs, 8192).is_none());
 }
 
 #[test]

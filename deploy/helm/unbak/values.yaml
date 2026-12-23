@@ -347,14 +347,13 @@ worker:
     # Passed to unbak-worker as --poll-interval-ms (round(leasePollIntervalSeconds * 1000)).
     # Must be >= 0.001 so --poll-interval-ms renders >= 1ms (fails closed otherwise).
     leasePollIntervalSeconds: 2
-    # Reserved for upcoming worker CLI/config milestones (not currently passed as CLI flags).
+    # unbak-worker supports --heartbeat-interval-ms, while the chart does not wire
+    # heartbeatIntervalSeconds yet; maxConcurrentPartitions remains reserved for upcoming milestones.
     heartbeatIntervalSeconds: 15
     maxConcurrentPartitions: 1
 
-  # Target grace period for in-flight partition checkpoints and clean lease release.
-  # Current runtime note: unbak-worker handles only SIGINT (tokio::signal::ctrl_c())
-  # and ignores Kubernetes SIGTERM, so graceful shutdown on pod termination is not
-  # yet wired and pods wait the full terminationGracePeriodSeconds before SIGKILL.
+  # Grace period for in-flight partition checkpoints and clean lease release.
+  # unbak-worker handles both SIGINT and Unix SIGTERM for graceful shutdown.
   terminationGracePeriodSeconds: 120
 
   # Bounded ephemeral scratch directory for encrypted LOB spill files (deleted on exit).

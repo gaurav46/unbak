@@ -22,8 +22,8 @@ use unbak_deid::DeidTransform;
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
 use unbak_policy::{
     ClassificationLabel, ColumnPolicy, ColumnRule, EntityBinding, EntityType, EnvironmentTag,
-    FakeKind, GeneralizeMode, PolicyCompiler, PolicySpec, PolicyState, RowPredicate, RowRule,
-    TablePolicy,
+    FakeKind, GeneralizeMode, ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec,
+    PolicyState, RowPredicate, RowRule, TablePolicy,
 };
 use unbak_types::{LogicalType, NativeType};
 
@@ -32,6 +32,7 @@ const KEY_FAKE: &str = "bench-fake";
 const KEY_SHIFT: &str = "bench-shift";
 
 const ROWS_PER_BATCH: usize = 4_096;
+const SEMI_STRUCTURED_ROWS_PER_BATCH: usize = 1_024;
 const WARMUP_ITERS: usize = 3;
 const BENCH_ITERS: usize = 25;
 
@@ -288,6 +289,238 @@ async fn build_transform(
         .expect("build transform")
 }
 
+fn build_semi_structured_batch(rows: usize) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "clinical_semi_structured_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "patient_id", LogicalType::Utf8, false),
+            col_meta(1, "admit_date", LogicalType::Date32, false),
+            col_meta(2, "payload_json", LogicalType::Utf8, false),
+            col_meta(3, "payload_xml", LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("patient_id", DataType::Utf8, false),
+        Field::new("admit_date", DataType::Date32, false),
+        Field::new("payload_json", DataType::Utf8, false),
+        Field::new("payload_xml", DataType::Utf8, false),
+    ]));
+
+    let patient_ids: Vec<String> = (0..rows).map(|i| format!("PAT-{i:08}")).collect();
+    let admit_dates: Vec<i32> = (0..rows)
+        .map(|i| 19_000 + i32::try_from(i % 1_000).expect("i32"))
+        .collect();
+    let json_docs: Vec<String> = (0..rows)
+        .map(|i| {
+            let dob_year = if i % 25 == 0 { 1930 } else { 1950 + (i % 50) };
+            let day = 1 + (i % 28);
+            format!(
+                r#"{{"patient":{{"mrn":"MRN-{i:08}","account":"ACC-{i:08}","full_name":"Synth Person {i}","dob":"{dob_year:04}-03-{day:02}","admit_date":"2024-06-{day:02}","discharge_date":"2024-06-{day:02}T14:30:00Z"}},"diagnosis_code":"J06.9"}}"#
+            )
+        })
+        .collect();
+    let xml_docs: Vec<String> = (0..rows)
+        .map(|i| {
+            let dob_year = if i % 25 == 0 { 1930 } else { 1950 + (i % 50) };
+            let day = 1 + (i % 28);
+            format!(
+                r#"<?xml version="1.0"?><encounter><patient mrn="MRN-{i:08}" account="ACC-{i:08}"><full_name>Synth Person {i}</full_name><dob>{dob_year:04}-03-{day:02}</dob><admit_date>2024-06-{day:02}</admit_date><discharge_date>2024-06-{day:02}T14:30:00Z</discharge_date></patient><diagnosis_code>J06.9</diagnosis_code></encounter>"#
+            )
+        })
+        .collect();
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(patient_ids)),
+            Arc::new(Date32Array::from(admit_dates)),
+            Arc::new(StringArray::from(json_docs)),
+            Arc::new(StringArray::from(xml_docs)),
+        ],
+    )
+    .expect("semi-structured bench batch");
+
+    (meta, batch)
+}
+
+async fn build_semi_structured_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    include_json: bool,
+    include_xml: bool,
+) -> DeidTransform {
+    let table_id = meta.id.clone();
+    let json_rule = if include_json {
+        ColumnRule::JsonMask {
+            path_rules: vec![
+                PathMaskRule {
+                    path: "$.patient.mrn".to_owned(),
+                    rule: Box::new(ColumnRule::Tokenize {
+                        key_ref: KEY_TOKENIZE.to_owned(),
+                        format_preserving: true,
+                    }),
+                },
+                PathMaskRule {
+                    path: "$.patient.account".to_owned(),
+                    rule: Box::new(ColumnRule::Tokenize {
+                        key_ref: KEY_TOKENIZE.to_owned(),
+                        format_preserving: false,
+                    }),
+                },
+                PathMaskRule {
+                    path: "$.patient.full_name".to_owned(),
+                    rule: Box::new(ColumnRule::Fake {
+                        key_ref: KEY_FAKE.to_owned(),
+                        kind: FakeKind::FullName,
+                        link_group: None,
+                    }),
+                },
+                PathMaskRule {
+                    path: "$.patient.dob".to_owned(),
+                    rule: Box::new(ColumnRule::DateShift {
+                        key_ref: KEY_SHIFT.to_owned(),
+                        max_days: 180,
+                        entity_type: None,
+                        generalize_over_89: true,
+                    }),
+                },
+                PathMaskRule {
+                    path: "$.patient.admit_date".to_owned(),
+                    rule: Box::new(ColumnRule::DateShift {
+                        key_ref: KEY_SHIFT.to_owned(),
+                        max_days: 180,
+                        entity_type: None,
+                        generalize_over_89: false,
+                    }),
+                },
+                PathMaskRule {
+                    path: "$.patient.discharge_date".to_owned(),
+                    rule: Box::new(ColumnRule::DateShift {
+                        key_ref: KEY_SHIFT.to_owned(),
+                        max_days: 180,
+                        entity_type: None,
+                        generalize_over_89: false,
+                    }),
+                },
+            ],
+            on_parse_error: ParseErrorFallback::FailRun,
+        }
+    } else {
+        ColumnRule::Drop
+    };
+
+    let xml_rule = if include_xml {
+        ColumnRule::XmlMask {
+            path_rules: vec![
+                PathMaskRule {
+                    path: "//patient/@mrn".to_owned(),
+                    rule: Box::new(ColumnRule::Tokenize {
+                        key_ref: KEY_TOKENIZE.to_owned(),
+                        format_preserving: true,
+                    }),
+                },
+                PathMaskRule {
+                    path: "//patient/@account".to_owned(),
+                    rule: Box::new(ColumnRule::Tokenize {
+                        key_ref: KEY_TOKENIZE.to_owned(),
+                        format_preserving: false,
+                    }),
+                },
+                PathMaskRule {
+                    path: "//patient/full_name".to_owned(),
+                    rule: Box::new(ColumnRule::Fake {
+                        key_ref: KEY_FAKE.to_owned(),
+                        kind: FakeKind::FullName,
+                        link_group: None,
+                    }),
+                },
+                PathMaskRule {
+                    path: "//patient/dob".to_owned(),
+                    rule: Box::new(ColumnRule::DateShift {
+                        key_ref: KEY_SHIFT.to_owned(),
+                        max_days: 180,
+                        entity_type: None,
+                        generalize_over_89: true,
+                    }),
+                },
+                PathMaskRule {
+                    path: "//patient/admit_date".to_owned(),
+                    rule: Box::new(ColumnRule::DateShift {
+                        key_ref: KEY_SHIFT.to_owned(),
+                        max_days: 180,
+                        entity_type: None,
+                        generalize_over_89: false,
+                    }),
+                },
+                PathMaskRule {
+                    path: "//patient/discharge_date".to_owned(),
+                    rule: Box::new(ColumnRule::DateShift {
+                        key_ref: KEY_SHIFT.to_owned(),
+                        max_days: 180,
+                        entity_type: None,
+                        generalize_over_89: false,
+                    }),
+                },
+            ],
+            on_parse_error: ParseErrorFallback::FailRun,
+        }
+    } else {
+        ColumnRule::Drop
+    };
+
+    let policy = PolicySpec {
+        subsetting: None,
+        id: "pol-bench-semi-structured".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: table_id.clone(),
+            columns: vec![
+                ColumnPolicy::new("patient_id", ColumnRule::Drop),
+                ColumnPolicy::new(
+                    "admit_date",
+                    ColumnRule::DateShift {
+                        key_ref: KEY_SHIFT.to_owned(),
+                        max_days: 180,
+                        entity_type: None,
+                        generalize_over_89: false,
+                    },
+                ),
+                ColumnPolicy::new("payload_json", json_rule),
+                ColumnPolicy::new("payload_xml", xml_rule),
+            ],
+            row_rules: vec![],
+            entity_binding: Some(EntityBinding {
+                table: table_id,
+                primary_entity: EntityType::Patient,
+                key_column: "patient_id".to_owned(),
+                link_entity: None,
+            }),
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let classifications = BTreeMap::from([
+        ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
+        ("admit_date".to_owned(), ClassificationLabel::PhiQuasi),
+        ("payload_json".to_owned(), ClassificationLabel::PhiDirect),
+        ("payload_xml".to_owned(), ClassificationLabel::PhiDirect),
+    ]);
+
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications).expect("compile policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build semi-structured transform")
+}
+
 fn bench_scenario(label: &str, transform: &DeidTransform, batch: &RecordBatch) {
     for _ in 0..WARMUP_ITERS {
         let out = transform.apply(batch.clone()).expect("warmup apply");
@@ -300,11 +533,12 @@ fn bench_scenario(label: &str, transform: &DeidTransform, batch: &RecordBatch) {
         black_box(out);
     }
     let elapsed = start.elapsed();
-    let total_rows = (ROWS_PER_BATCH * BENCH_ITERS) as f64;
+    let total_rows = (batch.num_rows() * BENCH_ITERS) as f64;
     let avg_batch_ms = (elapsed.as_secs_f64() * 1000.0) / BENCH_ITERS as f64;
     let rows_per_sec = total_rows / elapsed.as_secs_f64();
+    let us_per_row = (elapsed.as_secs_f64() * 1_000_000.0) / total_rows;
     println!(
-        "{label:<44} avg_batch_ms={avg_batch_ms:>7.3}  throughput_rows_per_sec={rows_per_sec:>10.1}"
+        "{label:<44} avg_batch_ms={avg_batch_ms:>7.3}  us_per_row={us_per_row:>6.2}  throughput_rows_per_sec={rows_per_sec:>10.1}"
     );
 }
 
@@ -318,7 +552,7 @@ fn main() {
         let keys = build_key_provider().await;
 
         println!(
-            "=== unbak-deid deid_batch_throughput benchmark (rows/batch={ROWS_PER_BATCH}, iters={BENCH_ITERS}) ==="
+            "=== unbak-deid deid_batch_throughput benchmark (rows/batch={ROWS_PER_BATCH}, semi_structured_rows/batch={SEMI_STRUCTURED_ROWS_PER_BATCH}, iters={BENCH_ITERS}) ==="
         );
 
         // 1. Multi-date-column clinical batch with Int64 entity keys (no conditional rules).
@@ -353,5 +587,13 @@ fn main() {
         ];
         let t_sparse = build_transform(&meta_i64, &keys, sparse_rules).await;
         bench_scenario("multi_date_int64_sparse_and_zero_cond", &t_sparse, &batch_i64);
+
+        // 4. Multi-batch semi-structured JSON + XML workloads with Tokenize (std + FPE), Fake, and DateShift.
+        let (meta_semi, batch_semi) = build_semi_structured_batch(SEMI_STRUCTURED_ROWS_PER_BATCH);
+        let t_json = build_semi_structured_transform(&meta_semi, &keys, true, false).await;
+        bench_scenario("semi_structured_json_multi_leaf", &t_json, &batch_semi);
+
+        let t_xml = build_semi_structured_transform(&meta_semi, &keys, false, true).await;
+        bench_scenario("semi_structured_xml_multi_leaf", &t_xml, &batch_semi);
     });
 }
