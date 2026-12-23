@@ -774,7 +774,7 @@ fn mask_xml_document(
         }
     }
 
-    Ok(Ok(serialize_xml_document(&doc)))
+    Ok(Ok(serialize_xml_document(&doc, raw.len())))
 }
 
 struct XmlParser<'a> {
@@ -814,7 +814,7 @@ impl<'a> XmlParser<'a> {
         }
     }
 
-    fn parse_name(&mut self) -> std::result::Result<String, ()> {
+    fn parse_name_str(&mut self) -> std::result::Result<&'a str, ()> {
         let bytes = self.input.as_bytes();
         let first = bytes.get(self.pos).copied().ok_or(())?;
         if !(first.is_ascii_alphabetic() || first == b'_') {
@@ -829,7 +829,11 @@ impl<'a> XmlParser<'a> {
                 break;
             }
         }
-        self.input.get(start..self.pos).map(str::to_owned).ok_or(())
+        self.input.get(start..self.pos).ok_or(())
+    }
+
+    fn parse_name(&mut self) -> std::result::Result<String, ()> {
+        self.parse_name_str().map(str::to_owned)
     }
 
     fn parse_until(&mut self, delim: &str) -> std::result::Result<String, ()> {
@@ -898,9 +902,9 @@ impl<'a> XmlParser<'a> {
                 return Err(());
             }
             if self.consume_literal("</") {
-                let close_name = self.parse_name()?;
+                let close_name = self.parse_name_str()?;
                 self.skip_ws();
-                if close_name != name || !self.consume_literal(">") {
+                if close_name != name.as_str() || !self.consume_literal(">") {
                     return Err(());
                 }
                 return Ok(XmlElement {
@@ -1023,8 +1027,8 @@ fn escape_xml_attr(raw: &str, out: &mut String) {
     }
 }
 
-fn serialize_xml_document(doc: &XmlDocument) -> String {
-    let mut out = String::new();
+fn serialize_xml_document(doc: &XmlDocument, capacity_hint: usize) -> String {
+    let mut out = String::with_capacity(capacity_hint);
     for item in &doc.prolog {
         match item {
             XmlPrologItem::ProcessingInstruction(pi) => {
@@ -1189,26 +1193,34 @@ fn apply_xpath_children(
     match first.axis {
         XPathAxis::Child => {
             let mut ordinal = 0_usize;
-            let mut kept = Vec::with_capacity(parent.children.len());
-            for mut child in parent.children.drain(..) {
-                let mut drop_child = false;
-                if let XmlNode::Element(ref mut elem) = child
-                    && element_matches_test(elem, &first.test)
-                {
-                    ordinal += 1;
-                    if element_matches_predicate(elem, first.predicate.as_ref(), ordinal) {
-                        if rest.is_empty() {
-                            drop_child = mutate_xml_element_leaf(elem, rule, ctx)?;
-                        } else {
-                            apply_xpath_children(elem, rest, rule, ctx)?;
+            if rest.is_empty() && matches!(rule, ColumnRule::Drop) {
+                parent.children.retain_mut(|child| {
+                    if let XmlNode::Element(elem) = child
+                        && element_matches_test(elem, &first.test)
+                    {
+                        ordinal += 1;
+                        if element_matches_predicate(elem, first.predicate.as_ref(), ordinal) {
+                            return false;
+                        }
+                    }
+                    true
+                });
+            } else {
+                for child in &mut parent.children {
+                    if let XmlNode::Element(elem) = child
+                        && element_matches_test(elem, &first.test)
+                    {
+                        ordinal += 1;
+                        if element_matches_predicate(elem, first.predicate.as_ref(), ordinal) {
+                            if rest.is_empty() {
+                                let _ = mutate_xml_element_leaf(elem, rule, ctx)?;
+                            } else {
+                                apply_xpath_children(elem, rest, rule, ctx)?;
+                            }
                         }
                     }
                 }
-                if !drop_child {
-                    kept.push(child);
-                }
             }
-            parent.children = kept;
         }
         XPathAxis::Descendant => {
             apply_xpath_descendants(parent, steps, rule, ctx)?;
@@ -1228,29 +1240,45 @@ fn apply_xpath_descendants(
     };
 
     let mut ordinal = 0_usize;
-    let mut kept = Vec::with_capacity(parent.children.len());
-    for mut child in parent.children.drain(..) {
-        let mut drop_child = false;
-        if let XmlNode::Element(ref mut elem) = child {
-            if element_matches_test(elem, &first.test) {
-                ordinal += 1;
-                if element_matches_predicate(elem, first.predicate.as_ref(), ordinal) {
-                    if rest.is_empty() {
-                        drop_child = mutate_xml_element_leaf(elem, rule, ctx)?;
-                    } else {
-                        apply_xpath_children(elem, rest, rule, ctx)?;
+    if rest.is_empty() && matches!(rule, ColumnRule::Drop) {
+        let mut first_err: Option<DeidError> = None;
+        parent.children.retain_mut(|child| {
+            if first_err.is_some() {
+                return true;
+            }
+            if let XmlNode::Element(elem) = child {
+                if element_matches_test(elem, &first.test) {
+                    ordinal += 1;
+                    if element_matches_predicate(elem, first.predicate.as_ref(), ordinal) {
+                        return false;
                     }
                 }
+                if let Err(err) = apply_xpath_descendants(elem, steps, rule, ctx) {
+                    first_err = Some(err);
+                }
             }
-            if !drop_child {
+            true
+        });
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+    } else {
+        for child in &mut parent.children {
+            if let XmlNode::Element(elem) = child {
+                if element_matches_test(elem, &first.test) {
+                    ordinal += 1;
+                    if element_matches_predicate(elem, first.predicate.as_ref(), ordinal) {
+                        if rest.is_empty() {
+                            let _ = mutate_xml_element_leaf(elem, rule, ctx)?;
+                        } else {
+                            apply_xpath_children(elem, rest, rule, ctx)?;
+                        }
+                    }
+                }
                 apply_xpath_descendants(elem, steps, rule, ctx)?;
             }
         }
-        if !drop_child {
-            kept.push(child);
-        }
     }
-    parent.children = kept;
     Ok(())
 }
 
@@ -1260,20 +1288,18 @@ fn mutate_xml_attributes(
     rule: &ColumnRule,
     ctx: &RowTransformCtx<'_>,
 ) -> Result<()> {
-    let mut kept = Vec::with_capacity(elem.attrs.len());
-    for (k, v) in elem.attrs.drain(..) {
-        let matches = target_attr.is_none_or(|t| t == k);
-        if !matches {
-            kept.push((k, v));
-            continue;
-        }
-        match apply_leaf_rule(&v, rule, ctx)? {
-            LeafActionResult::Keep => kept.push((k, v)),
-            LeafActionResult::Remove | LeafActionResult::Null => {}
-            LeafActionResult::Replace(replaced) => kept.push((k, replaced)),
+    if matches!(rule, ColumnRule::Drop | ColumnRule::Null) {
+        elem.attrs
+            .retain(|(k, _)| target_attr.is_some_and(|t| t != k));
+        return Ok(());
+    }
+    for (k, v) in &mut elem.attrs {
+        if target_attr.is_none_or(|t| t == k)
+            && let LeafActionResult::Replace(replaced) = apply_leaf_rule(v, rule, ctx)?
+        {
+            *v = replaced;
         }
     }
-    elem.attrs = kept;
     Ok(())
 }
 
@@ -1525,5 +1551,195 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("clinical_xml"));
         assert!(!msg.contains("84920194"));
+    }
+
+    #[test]
+    fn xml_mask_drop_on_child_and_descendant_axes_and_positional_predicates() {
+        let xml = concat!(
+            "<encounter>",
+            "<items>",
+            "<!-- keep comment -->",
+            "<item>first</item>",
+            "<item>second</item>",
+            "<item>third-secret</item>",
+            "</items>",
+            "<section>",
+            "<note>drop-me-1</note>",
+            "<nested><note>drop-me-2</note><tag>t1</tag><tag>t2</tag><tag>t3</tag></nested>",
+            "<keep>safe</keep>",
+            "</section>",
+            "</encounter>"
+        );
+        let arr = StringArray::from(vec![Some(xml)]);
+        let rules = vec![
+            // Positional predicate with in-place mutation before dropping earlier sibling.
+            PathMaskRule {
+                path: "/encounter/items/item[3]".to_owned(),
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 0,
+                }),
+            },
+            // Child-axis positional drop.
+            PathMaskRule {
+                path: "/encounter/items/item[2]".to_owned(),
+                rule: Box::new(ColumnRule::Drop),
+            },
+            // Descendant-axis drop across multiple depths.
+            PathMaskRule {
+                path: "//note".to_owned(),
+                rule: Box::new(ColumnRule::Drop),
+            },
+            // Descendant-axis positional drop.
+            PathMaskRule {
+                path: "//tag[2]".to_owned(),
+                rule: Box::new(ColumnRule::Drop),
+            },
+        ];
+
+        let out = mask_semi_structured_array(
+            "clinical_xml",
+            &arr,
+            SemiStructuredFormat::Xml,
+            &rules,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("xml drop and positional mask succeeds");
+
+        let rendered = out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8")
+            .value(0);
+        assert_eq!(
+            rendered,
+            concat!(
+                "<encounter>",
+                "<items>",
+                "<!-- keep comment -->",
+                "<item>first</item>",
+                "<item>*****-******</item>",
+                "</items>",
+                "<section>",
+                "<nested><tag>t1</tag><tag>t3</tag></nested>",
+                "<keep>safe</keep>",
+                "</section>",
+                "</encounter>"
+            )
+        );
+    }
+
+    #[test]
+    fn xml_mask_attribute_null_drop_and_in_place_updates() {
+        let xml = concat!(
+            "<encounter>",
+            r#"<patient id="1" mrn="84920194" ssn="123-45-6789" phone="555-0199" region="west">"#,
+            r#"<secret a="x" b="y">ok</secret>"#,
+            "</patient>",
+            "</encounter>"
+        );
+        let arr = StringArray::from(vec![Some(xml)]);
+        let rules = vec![
+            PathMaskRule {
+                path: "//patient/@mrn".to_owned(),
+                rule: Box::new(ColumnRule::Drop),
+            },
+            PathMaskRule {
+                path: "//patient/@ssn".to_owned(),
+                rule: Box::new(ColumnRule::Null),
+            },
+            PathMaskRule {
+                path: "//patient/@phone".to_owned(),
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 4,
+                }),
+            },
+            PathMaskRule {
+                path: "//patient/@region".to_owned(),
+                rule: Box::new(ColumnRule::Keep),
+            },
+            PathMaskRule {
+                path: "//secret/@*".to_owned(),
+                rule: Box::new(ColumnRule::Drop),
+            },
+        ];
+
+        let out = mask_semi_structured_array(
+            "clinical_xml",
+            &arr,
+            SemiStructuredFormat::Xml,
+            &rules,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("xml attribute mask succeeds");
+
+        let rendered = out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8")
+            .value(0);
+        assert_eq!(
+            rendered,
+            concat!(
+                "<encounter>",
+                r#"<patient id="1" phone="***-0199" region="west">"#,
+                "<secret>ok</secret>",
+                "</patient>",
+                "</encounter>"
+            )
+        );
+    }
+
+    #[test]
+    fn xml_parser_validates_closing_tags_without_allocating() {
+        assert!(parse_xml_document("<patient><mrn>123</mrn ></patient>").is_ok());
+        assert!(parse_xml_document("<patient><mrn>123</wrong></patient>").is_err());
+        assert!(parse_xml_document("<patient><mrn>123</></patient>").is_err());
+        assert!(parse_xml_document("<patient><mrn>123</mrn></patient").is_err());
+    }
+
+    #[test]
+    fn xml_mask_propagates_missing_key_error_on_elements_and_attributes() {
+        let xml =
+            r#"<encounter><patient mrn="84920194"><ssn>123-45-6789</ssn></patient></encounter>"#;
+        let arr = StringArray::from(vec![Some(xml)]);
+
+        for path in ["/encounter/patient/ssn", "//ssn", "//patient/@mrn"] {
+            let rules = vec![PathMaskRule {
+                path: path.to_owned(),
+                rule: Box::new(ColumnRule::Tokenize {
+                    key_ref: "missing-key".to_owned(),
+                    format_preserving: true,
+                }),
+            }];
+            let err = mask_semi_structured_array(
+                "clinical_xml",
+                &arr,
+                SemiStructuredFormat::Xml,
+                &rules,
+                ParseErrorFallback::Null,
+                &EntityType::Patient,
+                None,
+                &test_keys(),
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            )
+            .expect_err("missing key must propagate immediately");
+            assert!(
+                matches!(err, DeidError::MissingKey { ref key_ref } if key_ref == "missing-key"),
+                "expected MissingKey for path {path}, got {err:?}"
+            );
+        }
     }
 }
