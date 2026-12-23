@@ -168,7 +168,6 @@ import {
   applyRuleActionChange,
   compactRowOverride,
   defaultPathRulesForAction,
-  formatRowOverrideSummary,
   normalizeRowOverride,
   summarizeColumnParams,
 } from '../lib/transformParams';
@@ -1337,12 +1336,21 @@ function PolicyVersionEditor({
     tableKeyToUpdate: string,
     nextRule: PolicyTableRule,
     ruleLabel: string,
+    deletedRowIndex: number,
   ) => {
     const snapshot = dirty && editState ? structuredClone(editState) : null;
     updateDraftState((current) => ({
       ...current,
       tables: current.tables.map((t) => (tableKey(t) === tableKeyToUpdate ? nextRule : t)),
     }));
+    setOverrideTarget((prev) => {
+      if (!prev || prev.tableKey !== tableKeyToUpdate) return prev;
+      if (prev.rowRuleIndex === deletedRowIndex) return null;
+      if (deletedRowIndex < prev.rowRuleIndex) {
+        return { ...prev, rowRuleIndex: prev.rowRuleIndex - 1 };
+      }
+      return prev;
+    });
     setMessage(null);
     setPendingUndo({
       kind: 'row-rule',
@@ -3016,8 +3024,8 @@ function PolicyVersionEditor({
               onConfigureColumn={handleConfigureColumn}
               onConfigureRowOverride={handleConfigureRowOverride}
               onOpenKeys={onOpenKeys}
-              onDeleteRowRule={(nextRule, ruleLabel) =>
-                deleteRowRule(activeKey, nextRule, ruleLabel)
+              onDeleteRowRule={(nextRule, ruleLabel, deletedRowIndex) =>
+                deleteRowRule(activeKey, nextRule, ruleLabel, deletedRowIndex)
               }
               onChange={(next) =>
                 update((tables) => tables.map((t) => (tableKey(t) === activeKey ? next : t)))
@@ -3099,6 +3107,9 @@ function PolicyVersionEditor({
               rowRuleIndex: overrideTarget.rowRuleIndex,
               predicate: activeOverrideRowRule.when ?? '',
               override: activeOverrideSpec,
+              siblingColumns: Object.keys(activeOverrideRowRule.column_overrides ?? {}).filter(
+                (col) => col !== overrideTarget.column,
+              ),
               onApply: (nextPredicate: string, nextOverride: RowColumnOverrideSpec) => {
                 const targetTableKey = tableKey(overrideRule);
                 const targetRowIdx = overrideTarget.rowRuleIndex;
@@ -3196,7 +3207,7 @@ interface TableRuleEditorProps {
     trigger?: HTMLButtonElement | null,
   ) => void;
   onOpenKeys?: (secretId?: string) => void;
-  onDeleteRowRule?: (next: PolicyTableRule, ruleLabel: string) => void;
+  onDeleteRowRule?: (next: PolicyTableRule, ruleLabel: string, deletedRowIndex: number) => void;
   onChange: (next: PolicyTableRule) => void;
 }
 
@@ -4252,16 +4263,12 @@ function TableRuleEditor({
           )}
           {(rule.rows ?? []).map((rr, idx) => {
             const overrideEntries = Object.entries(rr.column_overrides ?? {});
-            const overridesSummary = overrideEntries
-              .map(([c, ov]) => `${c} → ${formatRowOverrideSummary(ov)}`)
-              .join(', ');
-            const text = rr.exclude_when
-              ? `exclude when ${rr.exclude_when}`
-              : `when ${rr.when ?? '?'}: ${overridesSummary || '(no column overrides)'}`;
+            const predicateLabel = `when ${rr.when ?? '?'}`;
+            const ruleLabel = rr.exclude_when ? `exclude when ${rr.exclude_when}` : predicateLabel;
             const isRuleActive = activeOverrideTarget?.rowRuleIndex === idx;
             return (
               <li
-                key={`${idx}-${text}`}
+                key={`${idx}-${ruleLabel}`}
                 className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors ${
                   isRuleActive
                     ? 'border-indigo-500 bg-indigo-50/40 ring-1 ring-indigo-500/25'
@@ -4284,7 +4291,7 @@ function TableRuleEditor({
                         OVERRIDE
                       </span>
                       <span className="font-mono text-slate-800 break-all sm:break-normal">
-                        {text}
+                        {predicateLabel}: (no column overrides)
                       </span>
                     </>
                   ) : (
@@ -4293,20 +4300,28 @@ function TableRuleEditor({
                         OVERRIDE
                       </span>
                       <span className="font-mono text-slate-800 break-all sm:break-normal">
-                        {text}
+                        {predicateLabel}
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5">
                         {overrideEntries.map(([colName, ov]) => {
                           const isColActive =
                             isRuleActive && activeOverrideTarget?.column === colName;
                           const spec = normalizeRowOverride(ov);
-                          const paramSummary = summarizeColumnParams({
+                          const rawParamSummary = summarizeColumnParams({
                             column: colName,
                             action: spec.action,
                             transform_params: spec.transform_params ?? null,
                           });
+                          const paramSummary =
+                            rawParamSummary && rawParamSummary !== '—' ? rawParamSummary : null;
                           return (
-                            <span key={colName} className="inline-flex items-center gap-1.5">
+                            <span
+                              key={colName}
+                              className="inline-flex flex-wrap items-center gap-1.5"
+                            >
+                              <span className="inline-flex items-center rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-800">
+                                {colName} → {spec.action}
+                              </span>
                               {spec.key_name && (
                                 <span className="inline-flex items-center rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-800">
                                   key: {spec.key_name}
@@ -4350,7 +4365,7 @@ function TableRuleEditor({
                 <button
                   ref={getRowRuleDeleteBtnRef(idx)}
                   type="button"
-                  aria-label={`Delete row rule ${text}`}
+                  aria-label={`Delete row rule ${ruleLabel}`}
                   disabled={!editable}
                   onClick={() => {
                     armRowRuleRemovalFocus(idx);
@@ -4359,7 +4374,7 @@ function TableRuleEditor({
                       rows: (rule.rows ?? []).filter((_, i) => i !== idx),
                     };
                     if (onDeleteRowRule) {
-                      onDeleteRowRule(nextRule, text);
+                      onDeleteRowRule(nextRule, ruleLabel, idx);
                     } else {
                       onChange(nextRule);
                     }

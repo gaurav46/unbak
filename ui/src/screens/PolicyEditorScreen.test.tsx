@@ -224,9 +224,8 @@ describe('PolicyEditorScreen', () => {
     await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
     await user.selectOptions(within(rowRulesSection).getByLabelText(/override action/i), 'redact');
     await user.click(within(rowRulesSection).getByRole('button', { name: /add rule/i }));
-    expect(
-      within(rowRulesSection).getByText(/when region = 'restricted': mrn → redact/i),
-    ).toBeInTheDocument();
+    expect(within(rowRulesSection).getByText("when region = 'restricted'")).toBeInTheDocument();
+    expect(within(rowRulesSection).getByText('mrn → redact')).toBeInTheDocument();
 
     // Delete the exclude_when rule.
     await user.click(
@@ -3226,10 +3225,69 @@ describe('PolicyEditorScreen', () => {
         screen.queryByRole('dialog', { name: /configure conditional override/i }),
       ).not.toBeInTheDocument();
     });
+    expect(within(rowRulesSection).getByText("when region = 'EU'")).toBeInTheDocument();
+    expect(within(rowRulesSection).getByText('mrn → redact')).toBeInTheDocument();
+    expect(within(rowRulesSection).getByText("Mask '#' · Last 4")).toBeInTheDocument();
     expect(
-      within(rowRulesSection).getByText(
-        /when region = 'EU': mrn → redact \(mask_char=#, keep_last=4\)/i,
-      ),
-    ).toBeInTheDocument();
+      within(rowRulesSection).queryByText(/mask_char=#, keep_last=4/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it('omits stray dash badges on parameterless overrides and reconciles overrideTarget when deleting row rules', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+
+    // Rule 1: exclude rule (index 0).
+    await user.click(within(rowRulesSection).getByLabelText(/row rule expression/i));
+    await user.paste("status = 'deleted'");
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+
+    // Rule 2: override rule with `keep` action (index 1).
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/row rule kind/i), 'when');
+    await user.click(within(rowRulesSection).getByLabelText(/row rule expression/i));
+    await user.paste("region = 'EU'");
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/override action/i), 'keep');
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+
+    // No stray dash badge on `keep` override.
+    expect(within(rowRulesSection).getByText("when region = 'EU'")).toBeInTheDocument();
+    expect(within(rowRulesSection).getByText('mrn → keep')).toBeInTheDocument();
+    expect(within(rowRulesSection).queryByText('—')).not.toBeInTheDocument();
+
+    // Open conditional override drawer on rule index 1 (`when region = 'EU'`).
+    await user.click(
+      within(rowRulesSection).getByRole('button', {
+        name: /configure override for mrn in row rule 2/i,
+      }),
+    );
+    const dialog = await screen.findByRole('dialog', { name: /configure conditional override/i });
+    expect(within(dialog).getByLabelText(/when condition/i)).toHaveValue("region = 'EU'");
+
+    // Delete preceding rule (index 0) while drawer is open: drawer stays bound to `when region = 'EU'` (now index 0).
+    fireEvent.click(
+      within(rowRulesSection).getByRole('button', {
+        name: "Delete row rule exclude when status = 'deleted'",
+      }),
+    );
+    const shiftedDialog = await screen.findByRole('dialog', {
+      name: /configure conditional override/i,
+    });
+    expect(within(shiftedDialog).getByLabelText(/when condition/i)).toHaveValue("region = 'EU'");
+
+    // Delete the active rule itself (now index 0): drawer closes cleanly.
+    fireEvent.click(
+      within(rowRulesSection).getByRole('button', {
+        name: "Delete row rule when region = 'EU'",
+      }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /configure conditional override/i }),
+      ).not.toBeInTheDocument();
+    });
   });
 });

@@ -510,4 +510,35 @@ describe('ModalDialog', () => {
     expect(bodyRegion).toHaveAttribute('tabindex', '0');
     expect(bodyRegion).toHaveClass('flex-1', 'min-h-0', 'overflow-y-auto');
   });
+
+  it('invokes onPreventedClose on Escape and backdrop click when preventClose is true', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    const onPreventedClose = vi.fn();
+
+    render(
+      <ModalDialog
+        open
+        onClose={onClose}
+        preventClose
+        onPreventedClose={onPreventedClose}
+        labelledBy="guarded-title"
+      >
+        <h2 id="guarded-title">Guarded Modal</h2>
+        <button type="button">Action</button>
+      </ModalDialog>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /guarded modal/i });
+    const backdrop = dialog.parentElement;
+    expect(backdrop).not.toBeNull();
+
+    await user.keyboard('{Escape}');
+    expect(onPreventedClose).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.mouseDown(backdrop!);
+    expect(onPreventedClose).toHaveBeenCalledTimes(2);
+    expect(onClose).not.toHaveBeenCalled();
+  });
 });
