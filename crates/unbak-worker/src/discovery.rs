@@ -120,19 +120,17 @@ pub async fn discover_and_classify_source(
 
         let (batches, permits) =
             sample_table_batches(ctx, source, table, DEFAULT_DISCOVERY_SAMPLE_ROWS).await?;
-        let table_result = classify_and_mask_table_blocking(
+        let table_suggestions = classify_and_mask_table_blocking(
             Arc::clone(&classifier),
             masker.clone(),
             table.clone(),
             batches,
+            permits,
             ctx.cancel().clone(),
         )
-        .await;
-        // Release ByteBudget permits immediately after the blocking task finishes this table so
-        // peak memory stays bounded to a single table even on cancellation or error.
-        drop(permits);
+        .await?;
 
-        suggestions.extend(table_result?);
+        suggestions.extend(table_suggestions);
     }
 
     let (snapshot_key, backup_lsn) = derive_snapshot_identity(connection, &catalog);
@@ -192,9 +190,14 @@ async fn classify_and_mask_table_blocking(
     masker: SampleMasker,
     table: TableMeta,
     batches: Vec<RecordBatch>,
+    permits: Vec<BudgetPermit>,
     cancel: CancellationToken,
 ) -> Result<Vec<ReportedClassificationSuggestion>> {
     tokio::task::spawn_blocking(move || {
+        // Hold `permits` inside the blocking closure until `batches` are dropped so `ByteBudget`
+        // continues accounting for live sample buffers even if the caller future is dropped
+        // mid-classification.
+        let _permits = permits;
         classify_and_mask_table(&classifier, &masker, table, batches, &cancel)
     })
     .await
