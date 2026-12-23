@@ -11,6 +11,7 @@ import { useSystemStatus, useSystemWorkers } from '../api/hooks';
 import type { WorkerHealthStatus, WorkerStatus } from '../api/types';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import type { AppRoute } from '../lib/router';
+import { LoadingStatus } from './LiveStatusRegion';
 
 export function formatWorkerUptime(uptimeSecs: number): string {
   if (!Number.isFinite(uptimeSecs) || uptimeSecs <= 0) return '0s';
@@ -221,9 +222,9 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
           </div>
 
           {workersQuery.isLoading ? (
-            <p className="py-4 text-center text-xs text-on-surface-variant">
+            <LoadingStatus as="p" className="py-4 text-center text-xs text-on-surface-variant">
               Loading worker fleet status…
-            </p>
+            </LoadingStatus>
           ) : workers.length === 0 ? (
             <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-950">
               <div className="flex items-start gap-2">
