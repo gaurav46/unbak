@@ -398,3 +398,107 @@ async fn framing_and_eof_errors_propagate_unchanged_from_spawn_blocking() {
         assert_eq!(budget.stats().in_use, 0);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn many_small_chunks_exact_output_and_cancellation_cleanup() {
+    const NUM_ROWS: usize = 1_500;
+    const PAYLOAD_BYTES: usize = 256;
+    const CHUNK_BYTES: usize = 4 * 1024;
+    const BUDGET_BYTES: usize = 1024 * 1024;
+
+    let (meta, wire) = synthetic_table_and_wire(NUM_ROWS, PAYLOAD_BYTES);
+    assert!(
+        wire.len() / CHUNK_BYTES > 50,
+        "expected many small 4 KiB wire chunks"
+    );
+
+    let backend = Arc::new(RawChunkBackend::new(meta.clone(), wire, CHUNK_BYTES));
+    let source = PostgresSource::new(backend).with_config(PostgresConfig {
+        target_partitions: 1,
+        target_batch_bytes: 64 * 1024,
+        channel_capacity: 2,
+        ..PostgresConfig::default()
+    });
+    let part = streaming_partition(&meta);
+
+    // 1. Full stream over >100 4 KiB chunks produces exact row count and exact values.
+    let budget = Arc::new(ByteBudget::new(BUDGET_BYTES).expect("budget"));
+    let ctx = Ctx::new(
+        RunId::new("pg-small-chunks-exact"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let batches: Vec<RecordBatch> = tokio::time::timeout(Duration::from_secs(10), async {
+        let stream = source.read(&ctx, &part).await?;
+        stream.try_collect().await
+    })
+    .await
+    .expect("small-chunk stream must not hang")
+    .expect("small-chunk stream must succeed");
+
+    let expected_pad = "p".repeat(PAYLOAD_BYTES);
+    let mut seen_rows = 0usize;
+    for batch in &batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id column");
+        let payloads = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("payload column");
+        for row_idx in 0..batch.num_rows() {
+            let expected_id = i64::try_from(seen_rows + 1).expect("i64");
+            let expected_payload = format!("row-{seen_rows:06}-{expected_pad}");
+            assert_eq!(ids.value(row_idx), expected_id);
+            assert_eq!(payloads.value(row_idx), expected_payload);
+            seen_rows += 1;
+        }
+    }
+    assert_eq!(seen_rows, NUM_ROWS);
+    assert!(budget.stats().peak_in_use <= BUDGET_BYTES);
+    assert_eq!(budget.stats().in_use, 0);
+
+    // 2. Cancelling mid-stream aborts promptly and leaks zero ByteBudget permits.
+    let cancel_budget = Arc::new(ByteBudget::new(BUDGET_BYTES).expect("budget"));
+    let cancel = CancellationToken::new();
+    let cancel_ctx = Ctx::new(
+        RunId::new("pg-small-chunks-cancel"),
+        Arc::clone(&cancel_budget),
+        cancel.clone(),
+    );
+    let mut stream = source.read(&cancel_ctx, &part).await.expect("read");
+    let first = stream
+        .next()
+        .await
+        .expect("first item")
+        .expect("first batch ok");
+    assert!(first.num_rows() > 0);
+    cancel.cancel();
+
+    let err = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(item) = stream.next().await {
+            item?;
+        }
+        Ok::<(), CoreError>(())
+    })
+    .await
+    .expect("cancelled stream must not hang")
+    .expect_err("cancelled stream must return Cancelled");
+    assert!(
+        matches!(err, CoreError::Cancelled),
+        "expected CoreError::Cancelled, got {err:?}"
+    );
+    drop(stream);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cancel_budget.stats().in_use != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancelled worker must release all ByteBudget permits");
+    assert_eq!(cancel_budget.stats().in_use, 0);
+}
