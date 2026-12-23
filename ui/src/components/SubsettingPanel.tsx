@@ -1055,12 +1055,13 @@ export const SubsettingPanel = memo(function SubsettingPanel({
 
   const invalidTargetReason = useMemo<'removed' | 'truncated' | null>(() => {
     if (!subsetting) return null;
-    if (eligibleTargets.some((t) => tableKey(t) === selectedTargetKey)) {
+    const targetKey = `${subsetting.target_schema}.${subsetting.target_table}`;
+    if (eligibleTargets.some((t) => tableKey(t) === targetKey)) {
       return null;
     }
-    const matchingTable = tables.find((t) => tableKey(t) === selectedTargetKey);
+    const matchingTable = tables.find((t) => tableKey(t) === targetKey);
     return (matchingTable?.mode ?? 'de_identify') === 'truncate' ? 'truncated' : 'removed';
-  }, [subsetting, eligibleTargets, tables, selectedTargetKey]);
+  }, [subsetting, eligibleTargets, tables]);
 
   const isDraftChildMissing = Boolean(vfkDraft && !policyTableKeys.has(vfkDraft.childTableKey));
   const isDraftParentMissing = Boolean(vfkDraft && !policyTableKeys.has(vfkDraft.parentTableKey));

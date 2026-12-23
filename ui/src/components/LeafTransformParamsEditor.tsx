@@ -494,12 +494,17 @@ export function LeafTransformParamsEditor({
             <Select
               disabled={!editable}
               value={params?.kind ?? ''}
-              onChange={(e) =>
+              onChange={(e) => {
+                const nextKind = e.target.value ? (e.target.value as FakeKind) : undefined;
+                if (compact && !nextKind && !params?.link_group) {
+                  onChange(null);
+                  return;
+                }
                 onChange({
                   ...params,
-                  kind: e.target.value ? (e.target.value as FakeKind) : undefined,
-                })
-              }
+                  kind: nextKind,
+                });
+              }}
               className={selectClass}
             >
               <option value="">

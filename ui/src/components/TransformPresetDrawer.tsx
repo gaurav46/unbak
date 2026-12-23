@@ -286,7 +286,6 @@ export function TransformPresetDrawer({
       columnRule.classification === 'free_text_possible_phi');
   const maxKeepLast = isLowerEnvPhiDirect ? 4 : 8;
 
-
   const clearNumericDrafts = () => {
     setDraftResetVersion((prev) => prev + 1);
   };
