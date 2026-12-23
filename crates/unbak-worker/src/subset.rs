@@ -1427,9 +1427,6 @@ impl KeptKeyStore {
 
 impl Drop for KeptKeyStore {
     fn drop(&mut self) {
-        if let Ok(scrubbed) = <HmacSha256 as KeyInit>::new_from_slice(&[0_u8; KEY_DIGEST_BYTES]) {
-            self.base_mac = scrubbed;
-        }
         match self.inner.get_mut() {
             Ok(inner) => inner.buckets.clear(),
             Err(poisoned) => poisoned.into_inner().buckets.clear(),
@@ -3858,14 +3855,15 @@ mod tests {
         );
 
         // Verify pre-keyed HmacSha256 midstate matches fresh KeyInit + domain update.
-        let key = [0x5A_u8; KEY_DIGEST_BYTES];
-        let mut base_mac = <HmacSha256 as KeyInit>::new_from_slice(&key).expect("hmac init");
+        let mut key = Zeroizing::new([0_u8; KEY_DIGEST_BYTES]);
+        getrandom::fill(key.as_mut()).expect("csprng test key");
+        let mut base_mac = <HmacSha256 as KeyInit>::new_from_slice(&*key).expect("hmac init");
         base_mac.update(KEPT_KEY_HMAC_DOMAIN);
         let mut cloned_mac = base_mac.clone();
         cloned_mac.update(&expected);
         let digest_from_midstate = cloned_mac.finalize().into_bytes();
 
-        let mut fresh_mac = <HmacSha256 as KeyInit>::new_from_slice(&key).expect("hmac init");
+        let mut fresh_mac = <HmacSha256 as KeyInit>::new_from_slice(&*key).expect("hmac init");
         fresh_mac.update(KEPT_KEY_HMAC_DOMAIN);
         fresh_mac.update(&expected);
         let digest_from_fresh = fresh_mac.finalize().into_bytes();
