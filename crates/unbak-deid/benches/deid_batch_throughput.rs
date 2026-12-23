@@ -33,6 +33,9 @@ const KEY_SHIFT: &str = "bench-shift";
 
 const ROWS_PER_BATCH: usize = 4_096;
 const SEMI_STRUCTURED_ROWS_PER_BATCH: usize = 1_024;
+const WIDE_TABLE_ROWS_PER_BATCH: usize = 256;
+const WIDE_TABLE_COLUMNS: usize = 200;
+const WIDE_TABLE_CONDITIONAL_RULES: usize = 50;
 const WARMUP_ITERS: usize = 3;
 const BENCH_ITERS: usize = 25;
 
@@ -695,6 +698,118 @@ async fn build_linked_fake_transform(
         .expect("build linked fake transform")
 }
 
+fn build_wide_table_batch(rows: usize, num_columns: usize) -> (TableMeta, RecordBatch) {
+    assert!(
+        num_columns >= 3,
+        "wide table benchmark requires at least 3 columns"
+    );
+    let table_id = TableId::new("dbo", "wide_rule_heavy_bench");
+    let mut meta_cols = Vec::with_capacity(num_columns);
+    let mut fields = Vec::with_capacity(num_columns);
+    let mut arrays: Vec<arrow_array::ArrayRef> = Vec::with_capacity(num_columns);
+
+    meta_cols.push(col_meta(0, "patient_id", LogicalType::Int64, false));
+    fields.push(Field::new("patient_id", DataType::Int64, false));
+    let ids: Vec<i64> = (0..rows)
+        .map(|i| i64::try_from(100_000 + i).expect("i64"))
+        .collect();
+    arrays.push(Arc::new(Int64Array::from(ids)));
+
+    meta_cols.push(col_meta(1, "program_flag", LogicalType::Utf8, false));
+    fields.push(Field::new("program_flag", DataType::Utf8, false));
+    let flags: Vec<&str> = (0..rows)
+        .map(|i| if i % 50 == 0 { "VIP" } else { "STD" })
+        .collect();
+    arrays.push(Arc::new(StringArray::from(flags)));
+
+    let base_strings: Vec<String> = (0..rows).map(|i| format!("VAL-{i:06}")).collect();
+    let shared_str_array: arrow_array::ArrayRef = Arc::new(StringArray::from(base_strings));
+    for idx in 2..num_columns {
+        let name = format!("attr_{idx:03}");
+        meta_cols.push(col_meta(
+            u32::try_from(idx).expect("u32"),
+            &name,
+            LogicalType::Utf8,
+            false,
+        ));
+        fields.push(Field::new(name, DataType::Utf8, false));
+        arrays.push(Arc::clone(&shared_str_array));
+    }
+
+    let meta = TableMeta {
+        id: table_id,
+        columns: meta_cols,
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+        .expect("wide table bench batch");
+    (meta, batch)
+}
+
+async fn build_wide_table_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    num_conditional_rules: usize,
+) -> DeidTransform {
+    let table_id = meta.id.clone();
+    let mut columns = Vec::with_capacity(meta.columns.len());
+    let mut classifications = BTreeMap::new();
+
+    for col in &meta.columns {
+        columns.push(ColumnPolicy::new(&col.name, ColumnRule::Keep));
+        classifications.insert(col.name.clone(), ClassificationLabel::Public);
+    }
+
+    let mut row_rules = Vec::with_capacity(num_conditional_rules);
+    let attr_count = meta.columns.len().saturating_sub(2);
+    for rule_idx in 0..num_conditional_rules {
+        let target_col_idx = 2 + (rule_idx % attr_count);
+        let target_col = &meta.columns[target_col_idx].name;
+        let predicate = if rule_idx % 3 == 0 {
+            "program_flag = 'VIP'"
+        } else {
+            "program_flag = 'NEVER_MATCHES'"
+        };
+        row_rules.push(RowRule::ConditionalColumn {
+            when: RowPredicate::parse(predicate).expect("wide rule predicate"),
+            column: target_col.clone(),
+            rule: ColumnRule::Redact {
+                mask_char: '*',
+                keep_last: 2,
+            },
+        });
+    }
+
+    let policy = PolicySpec {
+        subsetting: None,
+        id: "pol-bench-wide-table".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: table_id.clone(),
+            columns,
+            row_rules,
+            entity_binding: Some(EntityBinding {
+                table: table_id,
+                primary_entity: EntityType::Patient,
+                key_column: "patient_id".to_owned(),
+                link_entity: None,
+            }),
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications).expect("compile policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build wide table transform")
+}
+
 fn bench_scenario(label: &str, transform: &DeidTransform, batch: &RecordBatch) {
     for _ in 0..WARMUP_ITERS {
         let out = transform.apply(batch.clone()).expect("warmup apply");
@@ -779,5 +894,12 @@ fn main() {
             build_linked_fake_batch(SEMI_STRUCTURED_ROWS_PER_BATCH, true);
         let t_lf_json = build_linked_fake_transform(&meta_lf_json, &keys, true).await;
         bench_scenario("linked_fake_columnar_and_json_7rules", &t_lf_json, &batch_lf_json);
+
+        // 6. Wide-table, rule-heavy workload (200 columns, 50 conditional rules).
+        let (meta_wide, batch_wide) =
+            build_wide_table_batch(WIDE_TABLE_ROWS_PER_BATCH, WIDE_TABLE_COLUMNS);
+        let t_wide =
+            build_wide_table_transform(&meta_wide, &keys, WIDE_TABLE_CONDITIONAL_RULES).await;
+        bench_scenario("wide_table_200cols_50rules", &t_wide, &batch_wide);
     });
 }

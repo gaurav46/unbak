@@ -1,13 +1,13 @@
 //! [`DeidTransform`] implementing [`unbak_core::Transform`] over Arrow [`RecordBatch`]es.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
 use arrow_array::builder::BooleanBuilder;
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
-use arrow_schema::SchemaRef;
+use arrow_schema::{Schema, SchemaRef};
 use arrow_select::filter::{filter, filter_record_batch};
 use arrow_select::interleave::interleave;
 use arrow_select::zip::zip;
@@ -85,6 +85,7 @@ pub struct DeidTransform {
     keys: BTreeMap<String, SecretBytes>,
     base_semi_structured: Vec<Option<CompiledSemiStructuredPlan>>,
     conditional_semi_structured: Vec<Option<CompiledSemiStructuredPlan>>,
+    conditional_rules_by_column: Vec<Vec<usize>>,
     entity_links: Option<EntityLinkMap>,
     date_ref: DateShiftRef,
 }
@@ -118,8 +119,13 @@ impl DeidTransform {
             let secret = key_provider.get_key(key_ref).await?;
             keys.insert(key_ref.clone(), secret);
         }
+        let mut output_col_indices: HashMap<&str, usize> =
+            HashMap::with_capacity(plan.output_columns.len());
         let mut base_semi_structured = Vec::with_capacity(plan.output_columns.len());
-        for col_plan in &plan.output_columns {
+        for (col_idx, col_plan) in plan.output_columns.iter().enumerate() {
+            output_col_indices
+                .entry(col_plan.name.as_str())
+                .or_insert(col_idx);
             let ent = col_plan
                 .entity_type
                 .as_ref()
@@ -129,13 +135,21 @@ impl DeidTransform {
             base_semi_structured.push(compiled);
         }
 
+        let mut conditional_rules_by_column: Vec<Vec<usize>> =
+            vec![Vec::new(); plan.output_columns.len()];
         let mut conditional_semi_structured = Vec::with_capacity(plan.conditional_rules.len());
-        for cond in &plan.conditional_rules {
-            let base_ent = plan
-                .output_columns
-                .iter()
-                .find(|c| c.name == cond.column)
-                .and_then(|c| c.entity_type.as_ref());
+        for (cond_idx, cond) in plan.conditional_rules.iter().enumerate() {
+            let base_ent = output_col_indices
+                .get(cond.column.as_str())
+                .copied()
+                .and_then(|col_idx| {
+                    if let Some(rules) = conditional_rules_by_column.get_mut(col_idx) {
+                        rules.push(cond_idx);
+                    }
+                    plan.output_columns
+                        .get(col_idx)
+                        .and_then(|c| c.entity_type.as_ref())
+                });
             let ent = cond
                 .entity_type
                 .as_ref()
@@ -151,6 +165,7 @@ impl DeidTransform {
             keys,
             base_semi_structured,
             conditional_semi_structured,
+            conditional_rules_by_column,
             entity_links: None,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
         })
@@ -199,7 +214,8 @@ impl DeidTransform {
         batch: &RecordBatch,
         #[cfg(test)] stats_out: Option<&mut BatchDeidStats>,
     ) -> Result<RecordBatch> {
-        self.validate_input_schema(&batch.schema())?;
+        let schema_index = index_schema_fields(batch.schema_ref().as_ref());
+        self.validate_input_schema_with_index(&schema_index)?;
 
         if matches!(
             self.plan.mode,
@@ -229,31 +245,32 @@ impl DeidTransform {
         // 4. Transform each output column in exact compiled output order (hidden & Drop columns
         //    are never emitted).
         let mut out_arrays: Vec<ArrayRef> = Vec::with_capacity(self.plan.output_columns.len());
+        let mut active_overrides = Vec::new();
         for (col_idx, col_plan) in self.plan.output_columns.iter().enumerate() {
-            let input_idx = filtered.schema().index_of(&col_plan.name).map_err(|_| {
-                DeidError::MissingColumn {
+            let input_idx = schema_index
+                .get(col_plan.name.as_str())
+                .copied()
+                .ok_or_else(|| DeidError::MissingColumn {
                     column: col_plan.name.clone(),
-                }
-            })?;
+                })?;
             let src_arr = filtered.column(input_idx);
 
-            let mut active_overrides = Vec::new();
-            for (cond_idx, (cond, mask)) in self
-                .plan
-                .conditional_rules
-                .iter()
-                .zip(cond_masks.iter())
-                .enumerate()
-            {
-                if cond.column == col_plan.name {
-                    if mask.true_count() == 0 {
-                        #[cfg(test)]
-                        {
-                            ctx.stats.conditional_skipped_zero_match += 1;
+            active_overrides.clear();
+            if let Some(rule_indices) = self.conditional_rules_by_column.get(col_idx) {
+                for &cond_idx in rule_indices {
+                    if let (Some(cond), Some(mask)) = (
+                        self.plan.conditional_rules.get(cond_idx),
+                        cond_masks.get(cond_idx),
+                    ) {
+                        if mask.true_count() == 0 {
+                            #[cfg(test)]
+                            {
+                                ctx.stats.conditional_skipped_zero_match += 1;
+                            }
+                            continue;
                         }
-                        continue;
+                        active_overrides.push((cond_idx, cond, mask));
                     }
-                    active_overrides.push((cond_idx, cond, mask));
                 }
             }
 
@@ -385,8 +402,13 @@ impl DeidTransform {
     }
 
     fn validate_input_schema(&self, input: &SchemaRef) -> Result<()> {
+        let schema_index = index_schema_fields(input.as_ref());
+        self.validate_input_schema_with_index(&schema_index)
+    }
+
+    fn validate_input_schema_with_index(&self, schema_index: &HashMap<&str, usize>) -> Result<()> {
         for col in self.plan.selection.projection.columns() {
-            if input.index_of(col).is_err() {
+            if !schema_index.contains_key(col.as_str()) {
                 return Err(DeidError::MissingColumn {
                     column: col.clone(),
                 });
@@ -680,6 +702,14 @@ impl DeidTransform {
             key_ref: key_ref.to_owned(),
         })
     }
+}
+
+fn index_schema_fields(schema: &Schema) -> HashMap<&str, usize> {
+    let mut index = HashMap::with_capacity(schema.fields().len());
+    for (idx, field) in schema.fields().iter().enumerate() {
+        index.entry(field.name().as_str()).or_insert(idx);
+    }
+    index
 }
 
 fn compile_semi_structured_for_rule(
@@ -2273,6 +2303,423 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reordered_wide_schema_with_extra_columns_preserves_output_order() {
+        let keys = test_keys().await;
+        let table_id = TableId::new("dbo", "wide_reordered");
+        let col_count = 32_usize;
+
+        let mut meta_cols = Vec::with_capacity(col_count);
+        let mut policy_cols = Vec::with_capacity(col_count);
+        let mut classifications = BTreeMap::new();
+        for idx in 0..col_count {
+            let name = format!("col_{idx:02}");
+            meta_cols.push(col_meta(
+                u32::try_from(idx).expect("u32"),
+                &name,
+                LogicalType::Utf8,
+                false,
+            ));
+            let rule = if idx % 5 == 0 {
+                ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 2,
+                }
+            } else {
+                ColumnRule::Keep
+            };
+            policy_cols.push(ColumnPolicy::new(&name, rule));
+            classifications.insert(name, ClassificationLabel::Public);
+        }
+
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: meta_cols,
+            primary_key: vec!["col_00".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let policy = PolicySpec {
+            subsetting: None,
+            id: "pol-wide-reordered".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table: table_id,
+                columns: policy_cols,
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+
+        let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
+        let xform = DeidTransform::from_plan(plan, &keys).await.expect("xform");
+
+        // Batch 1: reversed column order with an extra unprojected column inserted at front and end.
+        let mut fields_rev = vec![Field::new("extra_front", DataType::Utf8, false)];
+        let mut arrays_rev: Vec<ArrayRef> = vec![Arc::new(StringArray::from(vec!["X0", "X1"]))];
+        for idx in (0..col_count).rev() {
+            let name = format!("col_{idx:02}");
+            fields_rev.push(Field::new(name, DataType::Utf8, false));
+            arrays_rev.push(Arc::new(StringArray::from(vec![
+                format!("r0_{idx:02}"),
+                format!("r1_{idx:02}"),
+            ])));
+        }
+        fields_rev.push(Field::new("extra_back", DataType::Utf8, false));
+        arrays_rev.push(Arc::new(StringArray::from(vec!["Y0", "Y1"])));
+
+        let batch_rev =
+            RecordBatch::try_new(Arc::new(Schema::new(fields_rev)), arrays_rev).expect("batch_rev");
+        let out_rev = xform.apply(batch_rev).expect("apply rev");
+
+        // Batch 2: rotated column order (proves schema index is computed per batch, not cached).
+        let mut fields_rot = Vec::with_capacity(col_count);
+        let mut arrays_rot: Vec<ArrayRef> = Vec::with_capacity(col_count);
+        for offset in 0..col_count {
+            let idx = (offset + 7) % col_count;
+            let name = format!("col_{idx:02}");
+            fields_rot.push(Field::new(name, DataType::Utf8, false));
+            arrays_rot.push(Arc::new(StringArray::from(vec![
+                format!("r0_{idx:02}"),
+                format!("r1_{idx:02}"),
+            ])));
+        }
+        let batch_rot =
+            RecordBatch::try_new(Arc::new(Schema::new(fields_rot)), arrays_rot).expect("batch_rot");
+        let out_rot = xform.apply(batch_rot).expect("apply rot");
+
+        assert_eq!(out_rev.num_columns(), col_count);
+        assert_eq!(out_rot.num_columns(), col_count);
+        for idx in 0..col_count {
+            let expected_name = format!("col_{idx:02}");
+            assert_eq!(out_rev.schema().field(idx).name(), &expected_name);
+            assert_eq!(out_rot.schema().field(idx).name(), &expected_name);
+            let col_rev = out_rev
+                .column(idx)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8");
+            let col_rot = out_rot
+                .column(idx)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8");
+            let expected_r0 = if idx % 5 == 0 {
+                format!("**_{idx:02}")
+            } else {
+                format!("r0_{idx:02}")
+            };
+            let expected_r1 = if idx % 5 == 0 {
+                format!("**_{idx:02}")
+            } else {
+                format!("r1_{idx:02}")
+            };
+            assert_eq!(col_rev.value(0), expected_r0);
+            assert_eq!(col_rev.value(1), expected_r1);
+            assert_eq!(col_rot.value(0), expected_r0);
+            assert_eq!(col_rot.value(1), expected_r1);
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn multiple_conditional_rules_per_column_preserve_order_and_stats() {
+        let keys = test_keys().await;
+        let table_id = TableId::new("dbo", "multi_cond");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![
+                col_meta(0, "id", LogicalType::Int64, false),
+                col_meta(1, "tier", LogicalType::Utf8, false),
+                col_meta(2, "col_a", LogicalType::Utf8, true),
+                col_meta(3, "col_b", LogicalType::Utf8, true),
+            ],
+            primary_key: vec!["id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+
+        let policy = PolicySpec {
+            subsetting: None,
+            id: "pol-multi-cond".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table: table_id,
+                columns: vec![
+                    ColumnPolicy::new("id", ColumnRule::Keep),
+                    ColumnPolicy::new("tier", ColumnRule::Keep),
+                    ColumnPolicy::new("col_a", ColumnRule::Keep),
+                    ColumnPolicy::new("col_b", ColumnRule::Keep),
+                ],
+                row_rules: vec![
+                    // col_a rule 0: zero-match
+                    RowRule::ConditionalColumn {
+                        when: RowPredicate::parse("tier = 'NONE'").expect("pred"),
+                        column: "col_a".to_owned(),
+                        rule: ColumnRule::Null,
+                    },
+                    // col_a rule 1: dense partial match (3 of 4 rows -> full path + zip)
+                    RowRule::ConditionalColumn {
+                        when: RowPredicate::parse("tier != 'LOW'").expect("pred"),
+                        column: "col_a".to_owned(),
+                        rule: ColumnRule::Redact {
+                            mask_char: '#',
+                            keep_last: 2,
+                        },
+                    },
+                    // col_a rule 2: sparse partial match (1 of 4 rows -> sparse path + interleave),
+                    // overrides rule 1 on row 0 because it appears later in rule order.
+                    RowRule::ConditionalColumn {
+                        when: RowPredicate::parse("tier = 'VIP'").expect("pred"),
+                        column: "col_a".to_owned(),
+                        rule: ColumnRule::Null,
+                    },
+                    // col_b rule 3: full match (4 of 4 rows -> skips base rule)
+                    RowRule::ConditionalColumn {
+                        when: RowPredicate::parse("id >= 1").expect("pred"),
+                        column: "col_b".to_owned(),
+                        rule: ColumnRule::Redact {
+                            mask_char: '*',
+                            keep_last: 1,
+                        },
+                    },
+                    // col_b rule 4: sparse partial match after full match (1 of 4 rows)
+                    RowRule::ConditionalColumn {
+                        when: RowPredicate::parse("tier = 'VIP'").expect("pred"),
+                        column: "col_b".to_owned(),
+                        rule: ColumnRule::Null,
+                    },
+                    // col_b rule 5: zero-match
+                    RowRule::ConditionalColumn {
+                        when: RowPredicate::parse("tier = 'ABSENT'").expect("pred"),
+                        column: "col_b".to_owned(),
+                        rule: ColumnRule::Null,
+                    },
+                ],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+
+        let classifications = BTreeMap::from([
+            ("id".to_owned(), ClassificationLabel::Public),
+            ("tier".to_owned(), ClassificationLabel::Public),
+            ("col_a".to_owned(), ClassificationLabel::Public),
+            ("col_b".to_owned(), ClassificationLabel::Public),
+        ]);
+
+        let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
+        let xform = DeidTransform::from_plan(plan, &keys).await.expect("xform");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("tier", DataType::Utf8, false),
+            Field::new("col_a", DataType::Utf8, true),
+            Field::new("col_b", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec!["VIP", "MID", "MID", "LOW"])),
+                Arc::new(StringArray::from(vec!["AAAA1", "BBBB2", "CCCC3", "DDDD4"])),
+                Arc::new(StringArray::from(vec!["WXYZ1", "WXYZ2", "WXYZ3", "WXYZ4"])),
+            ],
+        )
+        .expect("batch");
+
+        let (out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
+
+        assert_eq!(stats.conditional_skipped_zero_match, 2);
+        assert_eq!(stats.conditional_skipped_base_full_match, 1);
+        assert_eq!(stats.conditional_sparse_rows_transformed, 2);
+        assert_eq!(stats.conditional_full_rows_transformed, 4);
+
+        let out_a = out
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("col_a");
+        assert!(out_a.is_null(0));
+        assert_eq!(out_a.value(1), "###B2");
+        assert_eq!(out_a.value(2), "###C3");
+        assert_eq!(out_a.value(3), "DDDD4");
+
+        let out_b = out
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("col_b");
+        assert!(out_b.is_null(0));
+        assert_eq!(out_b.value(1), "****2");
+        assert_eq!(out_b.value(2), "****3");
+        assert_eq!(out_b.value(3), "****4");
+    }
+
+    #[tokio::test]
+    async fn duplicate_schema_field_names_preserve_first_match_semantics() {
+        let keys = test_keys().await;
+        let table_id = TableId::new("dbo", "dup_fields");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![
+                col_meta(0, "id", LogicalType::Int64, false),
+                col_meta(1, "note", LogicalType::Utf8, false),
+            ],
+            primary_key: vec!["id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let policy = PolicySpec {
+            subsetting: None,
+            id: "pol-dup-fields".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table: table_id,
+                columns: vec![
+                    ColumnPolicy::new("id", ColumnRule::Keep),
+                    ColumnPolicy::new("note", ColumnRule::Keep),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let classifications = BTreeMap::from([
+            ("id".to_owned(), ClassificationLabel::Public),
+            ("note".to_owned(), ClassificationLabel::Public),
+        ]);
+
+        let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
+        let xform = DeidTransform::from_plan(plan, &keys).await.expect("xform");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("note", DataType::Utf8, false),
+            Field::new("note", DataType::Utf8, false),
+        ]));
+        assert_eq!(schema.index_of("note").expect("first match"), 1);
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20])),
+                Arc::new(StringArray::from(vec!["first_0", "first_1"])),
+                Arc::new(StringArray::from(vec!["second_0", "second_1"])),
+            ],
+        )
+        .expect("batch");
+
+        let out = xform.apply(batch).expect("apply");
+        let out_note = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("note");
+        assert_eq!(out_note.value(0), "first_0");
+        assert_eq!(out_note.value(1), "first_1");
+    }
+
+    #[tokio::test]
+    async fn missing_projected_column_errors_in_output_schema_empty_and_truncate_batches() {
+        let keys = test_keys().await;
+        let table_id = TableId::new("dbo", "missing_col");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![
+                col_meta(0, "id", LogicalType::Int64, false),
+                col_meta(1, "required_col", LogicalType::Utf8, false),
+            ],
+            primary_key: vec!["id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let classifications = BTreeMap::from([
+            ("id".to_owned(), ClassificationLabel::Public),
+            ("required_col".to_owned(), ClassificationLabel::Public),
+        ]);
+
+        let make_policy = |mode: TableMode| PolicySpec {
+            subsetting: None,
+            id: "pol-missing-col".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode,
+                table: table_id.clone(),
+                columns: vec![
+                    ColumnPolicy::new("id", ColumnRule::Keep),
+                    ColumnPolicy::new("required_col", ColumnRule::Keep),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+
+        let deid_plan =
+            PolicyCompiler::compile(&make_policy(TableMode::DeIdentify), &meta, &classifications)
+                .expect("compile deid");
+        let deid_xform = DeidTransform::from_plan(deid_plan, &keys)
+            .await
+            .expect("deid xform");
+
+        let trunc_plan =
+            PolicyCompiler::compile(&make_policy(TableMode::Truncate), &meta, &classifications)
+                .expect("compile trunc");
+        let trunc_xform = DeidTransform::from_plan(trunc_plan, &keys)
+            .await
+            .expect("trunc xform");
+
+        let bad_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+
+        // 1. Transform::output_schema rejects missing projected column.
+        let schema_err = deid_xform
+            .output_schema(&bad_schema)
+            .expect_err("output_schema should fail");
+        assert!(schema_err.to_string().contains("required_col"));
+
+        // 2. Non-empty batch missing projected column returns DeidError::MissingColumn.
+        let non_empty_bad = RecordBatch::try_new(
+            Arc::clone(&bad_schema),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .expect("non-empty bad batch");
+        assert!(matches!(
+            deid_xform.apply_inner(&non_empty_bad),
+            Err(DeidError::MissingColumn { ref column }) if column == "required_col"
+        ));
+
+        // 3. Empty batch still validates schema before early return.
+        let empty_bad = RecordBatch::new_empty(Arc::clone(&bad_schema));
+        assert!(matches!(
+            deid_xform.apply_inner(&empty_bad),
+            Err(DeidError::MissingColumn { ref column }) if column == "required_col"
+        ));
+
+        // 4. TableMode::Truncate still validates schema before early return.
+        assert!(matches!(
+            trunc_xform.apply_inner(&non_empty_bad),
+            Err(DeidError::MissingColumn { ref column }) if column == "required_col"
+        ));
     }
 
     #[tokio::test]
