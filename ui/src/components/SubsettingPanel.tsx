@@ -14,7 +14,7 @@ import {
 } from '../lib/subsetGraph';
 import { Checkbox, FieldError, Select, TextInput } from './FormControls';
 import { restoreFocusOrFallback } from './LiveStatusRegion';
-import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 
 interface VirtualFkColumnPair {
   childColumn: string;
@@ -146,6 +146,8 @@ export const SubsettingPanel = memo(function SubsettingPanel({
   const parentColsListId = `${targetSelectId}-vfk-parent-cols`;
   const targetSelectRef = useRef<HTMLSelectElement | null>(null);
   const firstCycleBreakBtnRef = useRef<HTMLButtonElement | null>(null);
+  const addVirtualFkBtnRef = useRef<HTMLButtonElement | null>(null);
+  const addColumnPairBtnRef = useRef<HTMLButtonElement | null>(null);
   const pendingCycleBreakFocusRef = useRef(false);
 
   const [vfkDraft, setVfkDraft] = useState<VirtualFkDraft | null>(null);
@@ -185,6 +187,23 @@ export const SubsettingPanel = memo(function SubsettingPanel({
       itemCount: cycleBreakCount,
       fallbackRefs: [firstCycleBreakBtnRef, targetSelectRef],
     });
+
+  const { armRemovalFocus: armVirtualFkRemovalFocus, getItemRef: getVirtualFkRemoveBtnRef } =
+    useListRemovalFocus({
+      itemCount: virtualForeignKeys.length,
+      fallbackRefs: [addVirtualFkBtnRef, targetSelectRef],
+    });
+
+  const { armRemovalFocus: armColumnPairRemovalFocus, getItemRef: getColumnPairRemoveBtnRef } =
+    useListRemovalFocus({
+      itemCount: vfkDraft?.pairs.length ?? 0,
+      fallbackRefs: [addColumnPairBtnRef, addVirtualFkBtnRef],
+    });
+
+  const armVfkEditorCloseFocus = useDismissFocusRestore({
+    isVisible: Boolean(editable && vfkDraft),
+    returnFocusRef: addVirtualFkBtnRef,
+  });
 
   useEffect(() => {
     if (!pendingCycleBreakFocusRef.current) return;
@@ -258,8 +277,11 @@ export const SubsettingPanel = memo(function SubsettingPanel({
     });
   };
 
-  const handleRemoveVirtualFk = (idx: number) => {
+  const handleRemoveVirtualFk = (idx: number, armListFocus = true) => {
     if (!editable || !subsetting) return;
+    if (armListFocus) {
+      armVirtualFkRemovalFocus(idx);
+    }
     const next = virtualForeignKeys.filter((_, i) => i !== idx);
     if (vfkDraft) {
       if (vfkDraft.editingIndex === idx) {
@@ -276,7 +298,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
     const idx = virtualForeignKeys.findIndex((v) => v.name === name);
     if (idx === -1) return;
     pendingCycleBreakFocusRef.current = true;
-    handleRemoveVirtualFk(idx);
+    handleRemoveVirtualFk(idx, false);
   };
 
   const handleSaveVirtualFk = () => {
@@ -357,6 +379,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
         ? virtualForeignKeys.map((v, i) => (i === vfkDraft.editingIndex ? saved : v))
         : [...virtualForeignKeys, saved];
 
+    armVfkEditorCloseFocus();
     patch({ virtual_foreign_keys: next });
     setVfkDraft(null);
   };
@@ -550,6 +573,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                 </p>
               </div>
               <button
+                ref={addVirtualFkBtnRef}
                 type="button"
                 disabled={!editable || tables.length === 0}
                 onClick={handleOpenAddVirtualFk}
@@ -597,6 +621,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                         <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
                       <button
+                        ref={getVirtualFkRemoveBtnRef(idx)}
                         type="button"
                         disabled={!editable}
                         aria-label={`Remove virtual FK ${vfk.name}`}
@@ -766,15 +791,17 @@ export const SubsettingPanel = memo(function SubsettingPanel({
 
                       {vfkDraft.pairs.length > 1 ? (
                         <button
+                          ref={getColumnPairRemoveBtnRef(pairIdx)}
                           type="button"
                           aria-label={`Remove column pair ${pairIdx + 1}`}
-                          onClick={() =>
+                          onClick={() => {
+                            armColumnPairRemovalFocus(pairIdx);
                             setVfkDraft({
                               ...vfkDraft,
                               pairs: vfkDraft.pairs.filter((_, i) => i !== pairIdx),
                               error: null,
-                            })
-                          }
+                            });
+                          }}
                           className="mb-1 rounded-md p-1.5 text-slate-500 hover:bg-rose-50 hover:text-rose-700"
                         >
                           <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -794,6 +821,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <button
+                    ref={addColumnPairBtnRef}
                     type="button"
                     onClick={() =>
                       setVfkDraft({
@@ -810,7 +838,10 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => setVfkDraft(null)}
+                      onClick={() => {
+                        armVfkEditorCloseFocus();
+                        setVfkDraft(null);
+                      }}
                       className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
                     >
                       Cancel

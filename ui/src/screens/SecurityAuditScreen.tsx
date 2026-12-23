@@ -53,6 +53,7 @@ import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion'
 import { ModalDialog } from '../components/ModalDialog';
 import { NotificationChannelsPanel } from '../components/NotificationChannelsPanel';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
+import { restoreFocusOrFallback } from '../lib/useDismissFocusRestore';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { Tabs, type TabItem } from '../components/Tabs';
@@ -267,6 +268,9 @@ export function SecurityAuditScreen({
   const [selectedEntry, setSelectedEntry] = useState<AuditEntry | null>(null);
   const lastSelectedTriggerRef = useRef<HTMLButtonElement | null>(null);
   const auditBannersContainerRef = useRef<HTMLDivElement | null>(null);
+  const auditHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const actorFilterRef = useRef<HTMLElement | null>(null);
+  const resourceFilterRef = useRef<HTMLSelectElement | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportTruncatedNotice, setExportTruncatedNotice] = useState<string | null>(null);
   const [exportingFormat, setExportingFormat] = useState<'csv' | 'json' | null>(null);
@@ -419,6 +423,7 @@ export function SecurityAuditScreen({
     setClientVerifyError(null);
     setExportError(null);
     setExportTruncatedNotice(null);
+    restoreFocusOrFallback(actorFilterRef);
   }, []);
 
   const handleFilterByResource = useCallback((resourceKind: string, resourceId: string) => {
@@ -431,6 +436,7 @@ export function SecurityAuditScreen({
     setClientVerifyError(null);
     setExportError(null);
     setExportTruncatedNotice(null);
+    restoreFocusOrFallback(resourceFilterRef);
   }, []);
 
   const handleSelectEntry = useCallback((entry: AuditEntry, trigger: HTMLButtonElement) => {
@@ -443,7 +449,9 @@ export function SecurityAuditScreen({
     const trigger = lastSelectedTriggerRef.current;
     if (trigger?.isConnected) {
       trigger.focus();
+      return;
     }
+    restoreFocusOrFallback(auditHeadingRef);
   }, []);
 
   const handleExportAudit = async (format: 'csv' | 'json') => {
@@ -943,7 +951,11 @@ export function SecurityAuditScreen({
                 >
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
-                      <h2 className="text-base font-semibold text-slate-900">
+                      <h2
+                        ref={auditHeadingRef}
+                        tabIndex={-1}
+                        className="text-base font-semibold text-slate-900 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                      >
                         Tamper-Evident Audit Log (SHA-256 Chain + ML-DSA-65)
                       </h2>
                       <p className="text-xs text-slate-500">
@@ -1094,6 +1106,7 @@ export function SecurityAuditScreen({
                             Resource
                           </label>
                           <Select
+                            ref={resourceFilterRef}
                             id="audit-filter-resource"
                             value={resourceFilter}
                             onChange={(e) => updateFilter(setResourceFilter)(e.target.value)}
@@ -1120,6 +1133,9 @@ export function SecurityAuditScreen({
                           </label>
                           {canReadUsers ? (
                             <Select
+                              ref={(el) => {
+                                actorFilterRef.current = el;
+                              }}
                               id="audit-filter-actor"
                               value={actorIdFilter}
                               onChange={(e) => updateFilter(setActorIdFilter)(e.target.value)}
@@ -1138,6 +1154,9 @@ export function SecurityAuditScreen({
                           ) : (
                             <>
                               <TextInput
+                                ref={(el) => {
+                                  actorFilterRef.current = el;
+                                }}
                                 id="audit-filter-actor"
                                 type="text"
                                 placeholder="Actor UUID"

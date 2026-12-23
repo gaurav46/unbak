@@ -81,7 +81,11 @@ export function useListRemovalFocus({
     pendingRemovedIndexRef.current = null;
 
     const active = document.activeElement;
-    if (active !== null && active !== document.body) return;
+    const activeDisabled =
+      active instanceof HTMLElement &&
+      'disabled' in active &&
+      Boolean((active as HTMLButtonElement).disabled);
+    if (active !== null && active !== document.body && !activeDisabled) return;
 
     const candidates: (HTMLElement | null | undefined)[] = [
       itemRefsRef.current.get(removedIndex),

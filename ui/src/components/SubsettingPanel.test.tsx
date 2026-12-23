@@ -855,4 +855,188 @@ describe('SubsettingPanel', () => {
       screen.getByRole('button', { name: 'Remove virtual FK vfk_orders_to_customers' }),
     ).toBeDisabled();
   });
+
+  it('restores keyboard focus on Remove virtual FK, Remove column pair, and VFK editor Save/Cancel', async () => {
+    const user = userEvent.setup();
+    const bakCatalog: CatalogTable[] = [
+      {
+        id: 'c1',
+        schema_name: 'dbo',
+        table_name: 'customers',
+        description: null,
+        estimated_rows: 1000,
+        estimated_bytes: 10000,
+        primary_key: ['id'],
+        foreign_keys: [],
+        columns: [
+          {
+            id: 'col-c1-id',
+            name: 'id',
+            ordinal: 0,
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            is_primary_key: true,
+          },
+          {
+            id: 'col-c1-tenant',
+            name: 'tenant_id',
+            ordinal: 1,
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            is_primary_key: false,
+          },
+        ],
+      },
+      {
+        id: 'c2',
+        schema_name: 'dbo',
+        table_name: 'orders',
+        description: null,
+        estimated_rows: 3000,
+        estimated_bytes: 30000,
+        primary_key: ['id'],
+        foreign_keys: [],
+        columns: [
+          {
+            id: 'col-c2-id',
+            name: 'id',
+            ordinal: 0,
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            is_primary_key: true,
+          },
+          {
+            id: 'col-c2-cust',
+            name: 'customer_id',
+            ordinal: 1,
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            is_primary_key: false,
+          },
+          {
+            id: 'col-c2-tenant',
+            name: 'tenant_id',
+            ordinal: 2,
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            is_primary_key: false,
+          },
+        ],
+      },
+    ];
+    const bakTables: PolicyTableRule[] = [
+      {
+        schema_name: 'dbo',
+        table_name: 'customers',
+        mode: 'de_identify',
+        columns: [{ column: 'id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+      {
+        schema_name: 'dbo',
+        table_name: 'orders',
+        mode: 'de_identify',
+        columns: [{ column: 'id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+    ];
+
+    function VfkFocusHarness() {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+        target_schema: 'dbo',
+        target_table: 'customers',
+        sample_percent: 10,
+        root_predicate: null,
+        seed_ref: 'lower-env-seed-v1',
+        lookup_mode: 'referenced_only',
+        cycle_break_edges: [],
+        virtual_foreign_keys: [
+          {
+            name: 'vfk_first',
+            child_schema: 'dbo',
+            child_table: 'orders',
+            child_columns: ['customer_id'],
+            parent_schema: 'dbo',
+            parent_table: 'customers',
+            parent_columns: ['id'],
+          },
+          {
+            name: 'vfk_second',
+            child_schema: 'dbo',
+            child_table: 'orders',
+            child_columns: ['tenant_id'],
+            parent_schema: 'dbo',
+            parent_table: 'customers',
+            parent_columns: ['tenant_id'],
+          },
+        ],
+      });
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <SubsettingPanel
+            tables={bakTables}
+            catalogTables={bakCatalog}
+            subsetting={subsetting}
+            editable={true}
+            onChange={setSubsetting}
+          />
+        </main>
+      );
+    }
+
+    render(<VfkFocusHarness />);
+
+    // 1. Removing the first VFK moves focus to the surviving second VFK's remove button.
+    const removeFirst = screen.getByRole('button', { name: 'Remove virtual FK vfk_first' });
+    removeFirst.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Remove virtual FK vfk_second' })).toHaveFocus();
+
+    // 2. Removing the last VFK moves focus to the Add virtual FK button, never document.body.
+    await user.keyboard('{Enter}');
+    const addVfkBtn = screen.getByRole('button', { name: /add virtual fk/i });
+    expect(addVfkBtn).toHaveFocus();
+
+    // 3. Inside the VFK editor, removing column pairs restores focus to surviving remove button,
+    //    then to the + Column pair button when only 1 pair remains.
+    await user.click(addVfkBtn);
+    const editor = screen.getByTestId('virtual-fk-editor');
+    const addPairBtn = within(editor).getByRole('button', { name: /column pair/i });
+    await user.click(addPairBtn);
+    await user.click(addPairBtn);
+
+    const removePair2 = within(editor).getByRole('button', { name: 'Remove column pair 2' });
+    removePair2.focus();
+    await user.keyboard('{Enter}');
+    expect(within(editor).getByRole('button', { name: 'Remove column pair 2' })).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+    expect(addPairBtn).toHaveFocus();
+
+    // 4. Canceling the VFK editor restores focus to Add virtual FK.
+    const cancelBtn = within(editor).getByRole('button', { name: 'Cancel' });
+    cancelBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.queryByTestId('virtual-fk-editor')).not.toBeInTheDocument();
+    expect(addVfkBtn).toHaveFocus();
+
+    // 5. Saving the VFK editor restores focus to Add virtual FK.
+    await user.click(addVfkBtn);
+    const saveEditor = screen.getByTestId('virtual-fk-editor');
+    await user.type(
+      within(saveEditor).getByRole('combobox', { name: 'Child column' }),
+      'customer_id',
+    );
+    await user.type(within(saveEditor).getByRole('combobox', { name: 'Parent column' }), 'id');
+    const saveBtn = within(saveEditor).getByRole('button', { name: 'Save' });
+    saveBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.queryByTestId('virtual-fk-editor')).not.toBeInTheDocument();
+    expect(addVfkBtn).toHaveFocus();
+  });
 });

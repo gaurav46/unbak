@@ -972,4 +972,87 @@ describe('TransformPresetDrawer', () => {
     expect(moveCall?.transform_params?.path_rules?.[0]?.path).toBe('$.patient.dob');
     expect(moveCall?.transform_params?.path_rules?.[1]?.path).toBe('$.patient.ssn');
   });
+
+  it('keeps focus inside transform-preset-drawer on Delete path rule, Clear link group, and preset form save', async () => {
+    const user = userEvent.setup();
+    render(
+      <main id="main-content" tabIndex={-1}>
+        <span>Background workspace</span>
+      </main>,
+    );
+
+    // 1. Delete path rule (3 -> 2 -> 1) keeps focus inside the drawer and never falls back to #main-content or body.
+    const pathDrawer = renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'clinical_payload',
+        action: 'json_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          path_rules: [
+            {
+              path: '$.patient.ssn',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+            {
+              path: '$.patient.dob',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+            {
+              path: '$.patient.name',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 2 },
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+    const drawer = screen.getByTestId('transform-preset-drawer');
+    const deleteRule2 = within(drawer).getByRole('button', { name: 'Delete path rule 2' });
+    deleteRule2.focus();
+    await user.keyboard('{Enter}');
+    expect(within(drawer).getByRole('button', { name: 'Delete path rule 2' })).toHaveFocus();
+    expect(drawer.contains(document.activeElement)).toBe(true);
+
+    // Deleting from 2 -> 1 disables the remaining Delete button, so focus moves to Add rule inside the drawer.
+    await user.keyboard('{Enter}');
+    expect(within(drawer).getByTestId('add-path-rule-button')).toHaveFocus();
+    expect(drawer.contains(document.activeElement)).toBe(true);
+    expect(document.getElementById('main-content')).not.toHaveFocus();
+    pathDrawer.unmount();
+
+    // 2. Clear link group restores focus to the Link group input inside the drawer.
+    const linkDrawer = renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'email',
+        action: 'fake',
+        classification: 'phi.direct',
+        key_name: 'patient-token-key',
+        transform_params: { kind: 'email', link_group: 'patient_identity' },
+      },
+    });
+    const linkDialog = screen.getByTestId('transform-preset-drawer');
+    const clearLinkGroupBtn = within(linkDialog).getByRole('button', { name: /clear link group/i });
+    clearLinkGroupBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(within(linkDialog).getByLabelText('Link group')).toHaveFocus();
+    expect(linkDialog.contains(document.activeElement)).toBe(true);
+
+    // 3. Saving a new preset via the inline preset form restores focus inside the drawer.
+    await user.click(within(linkDialog).getByRole('button', { name: /save as preset/i }));
+    const presetForm = within(linkDialog).getByTestId('preset-save-form');
+    await user.type(within(presetForm).getByLabelText(/preset name/i), 'Focus Test Preset');
+    const createBtn = within(presetForm).getByRole('button', { name: /create preset/i });
+    createBtn.focus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(within(linkDialog).queryByTestId('preset-save-form')).not.toBeInTheDocument();
+    });
+    expect(linkDialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
+    linkDrawer.unmount();
+  });
 });
