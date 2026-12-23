@@ -3678,4 +3678,290 @@ describe('ConnectionsSnapshotsScreen', () => {
       expect(networkErrPollCount).toBe(3);
     });
   });
+
+  it('surfaces initial discovery-jobs query failure with Retry recovery and pending feedback', async () => {
+    const user = userEvent.setup();
+    const connId = '00000000-0000-4000-8002-000000000951';
+    const conn: Connection = {
+      id: connId,
+      name: 'initial-error-source',
+      kind: 'mssql-bak',
+      config: { uri: 's3://synthetic-backups/mssql/clinical/' },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8001-000000000001',
+      created_at: '2026-12-01T00:00:00Z',
+    };
+
+    let shouldFail = true;
+    let resolveRetry: (() => void) | null = null;
+    let fetchCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/snapshots`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, async ({ params }) => {
+        if (params.id !== connId) return HttpResponse.json([]);
+        fetchCount += 1;
+        if (shouldFail) {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'unavailable',
+                message: 'Service temporarily unavailable. Please retry.',
+              },
+            },
+            { status: 503 },
+          );
+        }
+        await new Promise<void>((resolve) => {
+          resolveRetry = resolve;
+        });
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8013-000000000951',
+            connection_id: connId,
+            status: 'completed',
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: 'worker-recovered-1',
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 3,
+            suggestions_registered: 1,
+            error_detail: null,
+            created_at: '2026-12-04T03:00:00Z',
+            started_at: '2026-12-04T03:00:01Z',
+            finished_at: '2026-12-04T03:00:05Z',
+          },
+        ]);
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: Infinity },
+        mutations: { retry: false },
+      },
+    });
+    queryClient.setQueryData(['connections', 'overview'], []);
+    queryClient.setQueryData(['connections'], [conn]);
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={issueMockSession('riley.operator')}>
+          <RealtimeProvider>
+            <ConnectionsSnapshotsScreen onInspectSnapshot={() => {}} />
+          </RealtimeProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to check discovery scan status:');
+    expect(alert).toHaveTextContent('Service temporarily unavailable. Please retry.');
+    expect(fetchCount).toBe(1);
+
+    const scanBtn = screen.getByRole('button', {
+      name: /scan for snapshots on initial-error-source/i,
+    });
+    expect(scanBtn).toBeEnabled();
+    expect(scanBtn).toHaveTextContent('Scan for Snapshots');
+
+    // Click Retry -> triggers refetch and recovers to DiscoveryStatusStrip.
+    shouldFail = false;
+    const retryBtn = within(alert).getByRole('button', { name: /^retry$/i });
+    await user.click(retryBtn);
+
+    await waitFor(() => {
+      expect(fetchCount).toBe(2);
+    });
+
+    // Resolve retry -> recovered DiscoveryStatusStrip renders and error alert stays cleared.
+    act(() => {
+      resolveRetry?.();
+    });
+
+    await screen.findByText(/last scan completed by/i);
+    expect(screen.queryByText(/unable to check discovery scan status/i)).not.toBeInTheDocument();
+  });
+
+  it('clears stuck Scanning state and hides DiscoveryStatusStrip when discovery-jobs polling fails', async () => {
+    const user = userEvent.setup();
+    const connId = '00000000-0000-4000-8002-000000000952';
+    const jobId = '00000000-0000-4000-8013-000000000952';
+    const startedAt = new Date().toISOString();
+    let failPoll = true;
+    let resolveRetry: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'polling-error-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/mssql/clinical/' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: startedAt,
+            },
+            snapshots: [],
+            discovery_jobs: [
+              {
+                id: jobId,
+                connection_id: connId,
+                status: 'leased',
+                requested_by: '00000000-0000-4000-8001-000000000001',
+                lease_owner: 'worker-poll-1',
+                lease_expires_at: null,
+                snapshot_id: null,
+                tables_discovered: 0,
+                suggestions_registered: 0,
+                error_detail: null,
+                created_at: startedAt,
+                started_at: startedAt,
+                finished_at: null,
+              },
+            ],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, async () => {
+        if (failPoll) {
+          return HttpResponse.json(
+            { error: { code: 'unavailable', message: 'Discovery polling failed' } },
+            { status: 503 },
+          );
+        }
+        await new Promise<void>((resolve) => {
+          resolveRetry = resolve;
+        });
+        return HttpResponse.json([
+          {
+            id: jobId,
+            connection_id: connId,
+            status: 'completed',
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: 'worker-poll-1',
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 5,
+            suggestions_registered: 2,
+            error_detail: null,
+            created_at: startedAt,
+            started_at: startedAt,
+            finished_at: new Date().toISOString(),
+          },
+        ]);
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={issueMockSession('riley.operator')}>
+          <RealtimeConnectionContext.Provider
+            value={{ connectionState: 'reconnecting', transportKind: 'mock-bus' }}
+          >
+            <ConnectionsSnapshotsScreen onInspectSnapshot={() => {}} />
+          </RealtimeConnectionContext.Provider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    // Initially hydrated with leased job -> Scan for Snapshots shows Scanning… and DiscoveryStatusStrip is visible.
+    const scanBtn = await screen.findByRole('button', {
+      name: /scan for snapshots on polling-error-source/i,
+    });
+    expect(scanBtn).toBeDisabled();
+    expect(scanBtn).toHaveTextContent('Scanning…');
+    expect(screen.getByRole('button', { name: /cancel scan/i })).toBeInTheDocument();
+
+    // After fallback 1,500 ms poll fails -> error alert appears, DiscoveryStatusStrip hides, and Scan button unlocks.
+    const alert = await screen.findByRole('alert', undefined, { timeout: 4000 });
+    expect(alert).toHaveTextContent('Unable to check discovery scan status:');
+    expect(alert).toHaveTextContent('Discovery polling failed');
+    expect(screen.queryByRole('button', { name: /cancel scan/i })).not.toBeInTheDocument();
+    expect(scanBtn).toBeEnabled();
+    expect(scanBtn).toHaveTextContent('Scan for Snapshots');
+
+    // Retry shows pending feedback ("Retrying…") while refetching and recovers once resolved.
+    failPoll = false;
+    await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => {
+      expect(within(alert).getByRole('button', { name: /retrying…/i })).toBeDisabled();
+    });
+
+    act(() => {
+      resolveRetry?.();
+    });
+
+    await screen.findByText(/last scan completed by/i);
+    expect(screen.queryByText(/unable to check discovery scan status/i)).not.toBeInTheDocument();
+  });
+
+  it('sorts discovered snapshots newest-first and preserves server order on equal timestamps', async () => {
+    const connId = '00000000-0000-4000-8002-000000000953';
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'clinical-backups-s3',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/mssql/clinical/' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: '2026-12-01T00:00:00Z',
+            },
+            snapshots: [
+              {
+                id: '00000000-0000-4000-8003-000000000951',
+                connection_id: connId,
+                snapshot_key: 'ClinicalDW_full_20261201.bak',
+                database_name: 'ClinicalDW',
+                backup_lsn: '42000000012400001',
+                content_hash: 'a3f1c9e07b2d00000000000000003d5f',
+                discovered_at: '2026-12-01T03:10:00Z',
+              },
+              {
+                id: '00000000-0000-4000-8003-000000000952',
+                connection_id: connId,
+                snapshot_key: 'ClinicalDW_diff_20261204_a.bak',
+                database_name: 'ClinicalDW',
+                backup_lsn: '42000000012800004',
+                content_hash: '7b4e2f19a8c100000000000000009e2a',
+                discovered_at: '2026-12-04T03:10:00Z',
+              },
+              {
+                id: '00000000-0000-4000-8003-000000000953',
+                connection_id: connId,
+                snapshot_key: 'ClinicalDW_diff_20261204_b.bak',
+                database_name: 'ClinicalDW',
+                backup_lsn: '42000000012800005',
+                content_hash: '8c5f3a20b9d200000000000000004f6b',
+                discovered_at: '2026-12-04T03:10:00Z',
+              },
+            ],
+            discovery_jobs: [],
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+
+    await screen.findByText('ClinicalDW_diff_20261204_a.bak');
+    const snapshotsSection = screen.getByRole('region', { name: /discovered snapshots/i });
+    const items = within(snapshotsSection).getAllByRole('listitem');
+    expect(items.map((item) => item.textContent)).toEqual([
+      expect.stringContaining('ClinicalDW_diff_20261204_a.bak'),
+      expect.stringContaining('ClinicalDW_diff_20261204_b.bak'),
+      expect.stringContaining('ClinicalDW_full_20261201.bak'),
+    ]);
+  });
 });
