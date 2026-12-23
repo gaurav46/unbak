@@ -109,6 +109,8 @@ const PAGE_CD_ERRORS: CdErrorDetails = CdErrorDetails {
     missing_lob_store: "complex PAGE CD row-overflow/LOB column encountered without LobPageStore",
 };
 
+const INITIAL_VARLEN_BYTES_PER_ROW: usize = 64;
+
 struct ProjectedColumnSlot {
     meta: PhysicalColumn,
     encoding: ColumnEncoding,
@@ -128,17 +130,45 @@ pub struct ProjectedBatchBuilder {
 }
 
 impl ProjectedBatchBuilder {
-    /// Construct a new batch builder for the exact ordered `projected_columns` and `schema`.
+    /// Construct a new batch builder with zero initial column buffer capacity for the exact
+    /// ordered `projected_columns` and `schema`.
     ///
     /// # Errors
     /// Returns [`BakError`] if any projected column's type combination is unsupported.
     pub fn new(schema: SchemaRef, projected_columns: &[PhysicalColumn]) -> BakResult<Self> {
+        Self::with_capacities(schema, projected_columns, 0, 0)
+    }
+
+    /// Construct a new batch builder pre-sized from bounded batch byte and row hints.
+    ///
+    /// When `target_batch_bytes == 0` or `max_rows == Some(0)`, column builders are initialized
+    /// with zero capacity to avoid over-allocation on tight budgets or empty samples.
+    ///
+    /// # Errors
+    /// Returns [`BakError`] if any projected column's type combination is unsupported.
+    pub fn with_capacity_hint(
+        schema: SchemaRef,
+        projected_columns: &[PhysicalColumn],
+        target_batch_bytes: usize,
+        max_rows: Option<usize>,
+    ) -> BakResult<Self> {
+        let (row_capacity, data_capacity) =
+            compute_initial_capacities(projected_columns, target_batch_bytes, max_rows);
+        Self::with_capacities(schema, projected_columns, row_capacity, data_capacity)
+    }
+
+    fn with_capacities(
+        schema: SchemaRef,
+        projected_columns: &[PhysicalColumn],
+        row_capacity: usize,
+        data_capacity: usize,
+    ) -> BakResult<Self> {
         let mut slots = Vec::with_capacity(projected_columns.len());
         let mut max_cd_ordinal: Option<usize> = None;
 
         for col in projected_columns {
             let encoding = resolve_encoding(col)?;
-            let builder = make_builder(&col.logical_type)?;
+            let builder = make_builder(&col.logical_type, row_capacity, data_capacity)?;
             max_cd_ordinal = Some(max_cd_ordinal.map_or(col.cd_ordinal, |m| m.max(col.cd_ordinal)));
             slots.push(ProjectedColumnSlot {
                 meta: col.clone(),
@@ -528,15 +558,16 @@ impl ProjectedBatchBuilder {
         Ok(())
     }
 
-    /// Finish all buffered rows into an Arrow [`RecordBatch`] and reset internal counters so the
-    /// builder can immediately accumulate the next batch.
+    /// Finish all buffered rows into an Arrow [`RecordBatch`] and reset internal counters while
+    /// leaving drained column builders at zero capacity (suitable for final stream flushes).
     ///
     /// # Errors
     /// Returns [`BakError::Core`] with a scrubbed [`CoreError::Arrow`] if Arrow construction fails.
     pub fn finish_batch(&mut self) -> BakResult<RecordBatch> {
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.slots.len());
         for slot in &mut self.slots {
-            arrays.push(finish_column_array(&mut slot.builder)?);
+            let (array, _) = finish_column_array(&mut slot.builder)?;
+            arrays.push(array);
         }
 
         self.row_count = 0;
@@ -544,6 +575,94 @@ impl ProjectedBatchBuilder {
 
         RecordBatch::try_new(Arc::clone(&self.schema), arrays)
             .map_err(|e| BakError::Core(CoreError::arrow("source_mssql_bak_batch", &e)))
+    }
+
+    /// Finish all buffered rows into an Arrow [`RecordBatch`], reset internal counters, and
+    /// re-create column builders sized for the next batch using the finished batch's row count
+    /// and variable-length payload sizes, capped by `next_target_bytes` and `remaining_rows`.
+    ///
+    /// When `next_target_bytes == 0`, `remaining_rows == Some(0)`, or the finished batch was
+    /// empty, builders remain drained at zero capacity.
+    ///
+    /// # Errors
+    /// Returns [`BakError`] if Arrow batch construction or builder re-initialization fails.
+    pub fn finish_batch_with_next_capacity(
+        &mut self,
+        next_target_bytes: usize,
+        remaining_rows: Option<usize>,
+    ) -> BakResult<RecordBatch> {
+        let prev_rows = self.row_count;
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.slots.len());
+        let mut prev_varlen_bytes: Vec<usize> = Vec::with_capacity(self.slots.len());
+        for slot in &mut self.slots {
+            let (array, varlen_bytes) = finish_column_array(&mut slot.builder)?;
+            arrays.push(array);
+            prev_varlen_bytes.push(varlen_bytes);
+        }
+
+        self.row_count = 0;
+        self.estimated_bytes = 0;
+
+        let batch = RecordBatch::try_new(Arc::clone(&self.schema), arrays)
+            .map_err(|e| BakError::Core(CoreError::arrow("source_mssql_bak_batch", &e)))?;
+
+        self.reallocate_builders(
+            prev_rows,
+            &prev_varlen_bytes,
+            next_target_bytes,
+            remaining_rows,
+        )?;
+
+        Ok(batch)
+    }
+
+    fn reallocate_builders(
+        &mut self,
+        prev_rows: usize,
+        prev_varlen_bytes: &[usize],
+        next_target_bytes: usize,
+        remaining_rows: Option<usize>,
+    ) -> BakResult<()> {
+        if next_target_bytes == 0 || prev_rows == 0 || remaining_rows == Some(0) {
+            return Ok(());
+        }
+
+        let total_fixed_bytes = self
+            .slots
+            .iter()
+            .map(|slot| fixed_row_bytes(&slot.meta.logical_type))
+            .fold(0usize, usize::saturating_add);
+
+        let mut next_rows = prev_rows;
+        if let Some(limit) = remaining_rows {
+            next_rows = next_rows.min(limit);
+        }
+        if let Some(max_rows) = next_target_bytes.checked_div(total_fixed_bytes) {
+            next_rows = next_rows.min(max_rows);
+        }
+        if next_rows == 0 {
+            return Ok(());
+        }
+
+        let fixed_total = next_rows.saturating_mul(total_fixed_bytes);
+        let mut remaining_data_budget = next_target_bytes.saturating_sub(fixed_total);
+
+        for (slot, &prev_data_bytes) in self.slots.iter_mut().zip(prev_varlen_bytes) {
+            let data_capacity = if is_varlen_logical(&slot.meta.logical_type) {
+                let scaled = if next_rows < prev_rows {
+                    scale_bytes(prev_data_bytes, next_rows, prev_rows)
+                } else {
+                    prev_data_bytes
+                };
+                let cap = scaled.min(remaining_data_budget);
+                remaining_data_budget = remaining_data_budget.saturating_sub(cap);
+                cap
+            } else {
+                0
+            };
+            slot.builder = make_builder(&slot.meta.logical_type, next_rows, data_capacity)?;
+        }
+        Ok(())
     }
 }
 
@@ -626,37 +745,154 @@ fn resolve_encoding(col: &PhysicalColumn) -> BakResult<ColumnEncoding> {
     }
 }
 
-fn make_builder(logical_type: &LogicalType) -> BakResult<ColumnBuilderKind> {
+const fn is_varlen_logical(logical: &LogicalType) -> bool {
+    matches!(
+        logical,
+        LogicalType::Utf8 | LogicalType::LargeUtf8 | LogicalType::Binary | LogicalType::LargeBinary
+    )
+}
+
+fn fixed_row_bytes(logical: &LogicalType) -> usize {
+    match *logical {
+        LogicalType::Boolean | LogicalType::Int8 | LogicalType::UInt8 => 1,
+        LogicalType::Int16 => 2,
+        LogicalType::Int32
+        | LogicalType::Float32
+        | LogicalType::Date32
+        | LogicalType::Utf8
+        | LogicalType::Binary => 4,
+        LogicalType::Int64
+        | LogicalType::Float64
+        | LogicalType::Time64Nanosecond
+        | LogicalType::TimestampMicrosecond
+        | LogicalType::TimestampNanosecond
+        | LogicalType::LargeUtf8
+        | LogicalType::LargeBinary => 8,
+        LogicalType::Decimal { .. } | LogicalType::Uuid => 16,
+        LogicalType::FixedSizeBinary(len) => usize::try_from(len).unwrap_or(0),
+    }
+}
+
+fn scale_bytes(bytes: usize, num: usize, den: usize) -> usize {
+    if den == 0 || bytes == 0 || num == 0 {
+        return 0;
+    }
+    u128::try_from(bytes)
+        .ok()
+        .and_then(|b| u128::try_from(num).ok().and_then(|n| b.checked_mul(n)))
+        .and_then(|prod| u128::try_from(den).ok().map(|d| prod / d))
+        .and_then(|q| usize::try_from(q).ok())
+        .unwrap_or(bytes)
+}
+
+fn compute_initial_capacities(
+    projected_columns: &[PhysicalColumn],
+    target_batch_bytes: usize,
+    max_rows: Option<usize>,
+) -> (usize, usize) {
+    if projected_columns.is_empty() || target_batch_bytes == 0 || max_rows == Some(0) {
+        return (0, 0);
+    }
+
+    let mut total_fixed_bytes = 0usize;
+    let mut est_row_bytes = 0usize;
+    let mut varlen_cols = 0usize;
+    for col in projected_columns {
+        let fixed = fixed_row_bytes(&col.logical_type);
+        total_fixed_bytes = total_fixed_bytes.saturating_add(fixed);
+        if is_varlen_logical(&col.logical_type) {
+            varlen_cols = varlen_cols.saturating_add(1);
+            est_row_bytes =
+                est_row_bytes.saturating_add(fixed.saturating_add(INITIAL_VARLEN_BYTES_PER_ROW));
+        } else {
+            est_row_bytes = est_row_bytes.saturating_add(fixed.max(8));
+        }
+    }
+
+    let est_row_bytes = est_row_bytes.max(1);
+    let mut row_capacity = target_batch_bytes / est_row_bytes;
+    if let Some(limit) = max_rows {
+        row_capacity = row_capacity.min(limit);
+    }
+    if row_capacity == 0 {
+        return (0, 0);
+    }
+
+    let fixed_total = row_capacity.saturating_mul(total_fixed_bytes);
+    let remaining_bytes = target_batch_bytes.saturating_sub(fixed_total);
+    let varlen_data_capacity = remaining_bytes
+        .checked_div(varlen_cols)
+        .map_or(0, |per_col| {
+            per_col.min(row_capacity.saturating_mul(INITIAL_VARLEN_BYTES_PER_ROW))
+        });
+
+    (row_capacity, varlen_data_capacity)
+}
+
+fn make_builder(
+    logical_type: &LogicalType,
+    row_capacity: usize,
+    data_capacity: usize,
+) -> BakResult<ColumnBuilderKind> {
     match *logical_type {
-        LogicalType::Boolean => Ok(ColumnBuilderKind::Boolean(BooleanBuilder::new())),
-        LogicalType::UInt8 => Ok(ColumnBuilderKind::UInt8(UInt8Builder::new())),
-        LogicalType::Int16 => Ok(ColumnBuilderKind::Int16(Int16Builder::new())),
-        LogicalType::Int32 => Ok(ColumnBuilderKind::Int32(Int32Builder::new())),
-        LogicalType::Int64 => Ok(ColumnBuilderKind::Int64(Int64Builder::new())),
-        LogicalType::Float32 => Ok(ColumnBuilderKind::Float32(Float32Builder::new())),
-        LogicalType::Float64 => Ok(ColumnBuilderKind::Float64(Float64Builder::new())),
+        LogicalType::Boolean => Ok(ColumnBuilderKind::Boolean(BooleanBuilder::with_capacity(
+            row_capacity,
+        ))),
+        LogicalType::UInt8 => Ok(ColumnBuilderKind::UInt8(UInt8Builder::with_capacity(
+            row_capacity,
+        ))),
+        LogicalType::Int16 => Ok(ColumnBuilderKind::Int16(Int16Builder::with_capacity(
+            row_capacity,
+        ))),
+        LogicalType::Int32 => Ok(ColumnBuilderKind::Int32(Int32Builder::with_capacity(
+            row_capacity,
+        ))),
+        LogicalType::Int64 => Ok(ColumnBuilderKind::Int64(Int64Builder::with_capacity(
+            row_capacity,
+        ))),
+        LogicalType::Float32 => Ok(ColumnBuilderKind::Float32(Float32Builder::with_capacity(
+            row_capacity,
+        ))),
+        LogicalType::Float64 => Ok(ColumnBuilderKind::Float64(Float64Builder::with_capacity(
+            row_capacity,
+        ))),
         LogicalType::Decimal { precision, scale } => Ok(ColumnBuilderKind::Decimal128 {
-            builder: Decimal128Builder::new(),
+            builder: Decimal128Builder::with_capacity(row_capacity),
             precision,
             scale,
         }),
-        LogicalType::Utf8 => Ok(ColumnBuilderKind::Utf8(StringBuilder::new())),
-        LogicalType::Binary => Ok(ColumnBuilderKind::Binary(BinaryBuilder::new())),
-        LogicalType::FixedSizeBinary(len) => Ok(ColumnBuilderKind::FixedSizeBinary(
-            FixedSizeBinaryBuilder::new(len),
-        )),
+        LogicalType::Utf8 => Ok(ColumnBuilderKind::Utf8(StringBuilder::with_capacity(
+            row_capacity,
+            data_capacity,
+        ))),
+        LogicalType::Binary => Ok(ColumnBuilderKind::Binary(BinaryBuilder::with_capacity(
+            row_capacity,
+            data_capacity,
+        ))),
+        LogicalType::FixedSizeBinary(len) => {
+            if len < 0 {
+                return Err(BakError::UnsupportedFeature {
+                    detail: "negative fixed-size binary width",
+                });
+            }
+            Ok(ColumnBuilderKind::FixedSizeBinary(
+                FixedSizeBinaryBuilder::with_capacity(row_capacity, len),
+            ))
+        }
         LogicalType::Uuid => Ok(ColumnBuilderKind::FixedSizeBinary(
-            FixedSizeBinaryBuilder::new(16),
+            FixedSizeBinaryBuilder::with_capacity(row_capacity, 16),
         )),
-        LogicalType::Date32 => Ok(ColumnBuilderKind::Date32(Date32Builder::new())),
+        LogicalType::Date32 => Ok(ColumnBuilderKind::Date32(Date32Builder::with_capacity(
+            row_capacity,
+        ))),
         LogicalType::Time64Nanosecond => Ok(ColumnBuilderKind::Time64Nanosecond(
-            Time64NanosecondBuilder::new(),
+            Time64NanosecondBuilder::with_capacity(row_capacity),
         )),
         LogicalType::TimestampMicrosecond => Ok(ColumnBuilderKind::TimestampMicrosecond(
-            TimestampMicrosecondBuilder::new(),
+            TimestampMicrosecondBuilder::with_capacity(row_capacity),
         )),
         LogicalType::TimestampNanosecond => Ok(ColumnBuilderKind::TimestampNanosecond(
-            TimestampNanosecondBuilder::new(),
+            TimestampNanosecondBuilder::with_capacity(row_capacity),
         )),
         _ => Err(BakError::UnsupportedFeature {
             detail: "logical type has no Arrow builder in source-mssql-bak",
@@ -899,15 +1135,15 @@ fn append_cd_value(
     Ok(())
 }
 
-fn finish_column_array(builder: &mut ColumnBuilderKind) -> BakResult<ArrayRef> {
-    let array: ArrayRef = match builder {
-        ColumnBuilderKind::Boolean(b) => Arc::new(b.finish()),
-        ColumnBuilderKind::UInt8(b) => Arc::new(b.finish()),
-        ColumnBuilderKind::Int16(b) => Arc::new(b.finish()),
-        ColumnBuilderKind::Int32(b) => Arc::new(b.finish()),
-        ColumnBuilderKind::Int64(b) => Arc::new(b.finish()),
-        ColumnBuilderKind::Float32(b) => Arc::new(b.finish()),
-        ColumnBuilderKind::Float64(b) => Arc::new(b.finish()),
+fn finish_column_array(builder: &mut ColumnBuilderKind) -> BakResult<(ArrayRef, usize)> {
+    match builder {
+        ColumnBuilderKind::Boolean(b) => Ok((Arc::new(b.finish()), 0)),
+        ColumnBuilderKind::UInt8(b) => Ok((Arc::new(b.finish()), 0)),
+        ColumnBuilderKind::Int16(b) => Ok((Arc::new(b.finish()), 0)),
+        ColumnBuilderKind::Int32(b) => Ok((Arc::new(b.finish()), 0)),
+        ColumnBuilderKind::Int64(b) => Ok((Arc::new(b.finish()), 0)),
+        ColumnBuilderKind::Float32(b) => Ok((Arc::new(b.finish()), 0)),
+        ColumnBuilderKind::Float64(b) => Ok((Arc::new(b.finish()), 0)),
         ColumnBuilderKind::Decimal128 {
             builder: b,
             precision,
@@ -917,17 +1153,24 @@ fn finish_column_array(builder: &mut ColumnBuilderKind) -> BakResult<ArrayRef> {
                 .finish()
                 .with_precision_and_scale(*precision, *scale)
                 .map_err(|e| BakError::Core(CoreError::arrow("decimal128_finish", &e)))?;
-            Arc::new(arr)
+            Ok((Arc::new(arr), 0))
         }
-        ColumnBuilderKind::Utf8(b) => Arc::new(b.finish()),
-        ColumnBuilderKind::Binary(b) => Arc::new(b.finish()),
-        ColumnBuilderKind::FixedSizeBinary(b) => Arc::new(b.finish()),
-        ColumnBuilderKind::Date32(b) => Arc::new(b.finish()),
-        ColumnBuilderKind::Time64Nanosecond(b) => Arc::new(b.finish()),
-        ColumnBuilderKind::TimestampMicrosecond(b) => Arc::new(b.finish()),
-        ColumnBuilderKind::TimestampNanosecond(b) => Arc::new(b.finish()),
-    };
-    Ok(array)
+        ColumnBuilderKind::Utf8(b) => {
+            let arr = b.finish();
+            let data_bytes = arr.value_data().len();
+            Ok((Arc::new(arr), data_bytes))
+        }
+        ColumnBuilderKind::Binary(b) => {
+            let arr = b.finish();
+            let data_bytes = arr.value_data().len();
+            Ok((Arc::new(arr), data_bytes))
+        }
+        ColumnBuilderKind::FixedSizeBinary(b) => Ok((Arc::new(b.finish()), 0)),
+        ColumnBuilderKind::Date32(b) => Ok((Arc::new(b.finish()), 0)),
+        ColumnBuilderKind::Time64Nanosecond(b) => Ok((Arc::new(b.finish()), 0)),
+        ColumnBuilderKind::TimestampMicrosecond(b) => Ok((Arc::new(b.finish()), 0)),
+        ColumnBuilderKind::TimestampNanosecond(b) => Ok((Arc::new(b.finish()), 0)),
+    }
 }
 
 #[cfg(test)]
@@ -3264,5 +3507,422 @@ mod tests {
         assert_eq!(batch.column(7).as_primitive::<Date32Type>().value(0), 0);
         assert!(batch.column(8).is_null(0));
         assert_eq!(batch.column(9).as_string::<i32>().value(0), full_text);
+    }
+
+    fn drain_buffer_capacities(builder: &mut ProjectedBatchBuilder) -> Vec<Vec<usize>> {
+        let batch = builder.finish_batch().expect("drain builder");
+        batch
+            .columns()
+            .iter()
+            .map(|col| {
+                let data = col.to_data();
+                let mut caps = Vec::with_capacity(data.buffers().len());
+                for buf in data.buffers() {
+                    caps.push(buf.capacity());
+                }
+                caps
+            })
+            .collect()
+    }
+
+    fn all_15_variant_columns() -> (SchemaRef, Vec<PhysicalColumn>) {
+        let specs: Vec<(&str, u8, &str, LogicalType, i16)> = vec![
+            ("c_bool", 104, "bit", LogicalType::Boolean, 1),
+            ("c_u8", 48, "tinyint", LogicalType::UInt8, 1),
+            ("c_i16", 52, "smallint", LogicalType::Int16, 2),
+            ("c_i32", 56, "int", LogicalType::Int32, 4),
+            ("c_i64", 127, "bigint", LogicalType::Int64, 8),
+            ("c_f32", 59, "real", LogicalType::Float32, 4),
+            ("c_f64", 62, "float", LogicalType::Float64, 8),
+            (
+                "c_dec",
+                106,
+                "decimal",
+                LogicalType::Decimal {
+                    precision: 18,
+                    scale: 4,
+                },
+                9,
+            ),
+            ("c_utf8", 167, "varchar", LogicalType::Utf8, 256),
+            ("c_bin", 165, "varbinary", LogicalType::Binary, 256),
+            ("c_fsb", 173, "binary", LogicalType::FixedSizeBinary(4), 4),
+            ("c_uuid", 36, "uniqueidentifier", LogicalType::Uuid, 16),
+            ("c_date", 40, "date", LogicalType::Date32, 3),
+            ("c_time", 41, "time", LogicalType::Time64Nanosecond, 5),
+            (
+                "c_ts_us",
+                42,
+                "datetime2",
+                LogicalType::TimestampMicrosecond,
+                8,
+            ),
+            (
+                "c_ts_ns",
+                42,
+                "datetime2",
+                LogicalType::TimestampNanosecond,
+                8,
+            ),
+        ];
+
+        let mut cols = Vec::with_capacity(specs.len());
+        let mut fields = Vec::with_capacity(specs.len());
+        let mut fixed_off = 4i16;
+        let mut var_off = -1i16;
+        for (idx, (name, xtype, sql_type, logical, max_len)) in specs.into_iter().enumerate() {
+            let col_id = i32::try_from(idx + 1).expect("col id");
+            let null_bit = u16::try_from(idx + 1).expect("null bit");
+            let leaf_offset = if matches!(logical, LogicalType::Utf8 | LogicalType::Binary) {
+                let off = var_off;
+                var_off -= 1;
+                off
+            } else {
+                let off = fixed_off;
+                fixed_off += max_len;
+                off
+            };
+            fields.push(logical.to_arrow_field(name, true).expect("field"));
+            cols.push(make_col(
+                name,
+                col_id,
+                xtype,
+                sql_type,
+                logical,
+                max_len,
+                leaf_offset,
+                null_bit,
+            ));
+        }
+
+        (Arc::new(Schema::new(fields)), cols)
+    }
+
+    fn build_uncompressed_mixed_record(
+        id: i32,
+        big: i64,
+        dec_unscaled: i32,
+        label: Option<&str>,
+        blob: Option<&[u8]>,
+    ) -> Vec<u8> {
+        // Fixed columns: id (4B @ 4), big (8B @ 8), dec(10,2) (5B @ 16 -> 1B sign + 4B LE)
+        // Fixed region total = 4 (hdr) + 4 + 8 + 5 = 21 bytes.
+        let mut rec = Vec::new();
+        rec.push(0x30); // Primary + NULL bitmap + variable columns
+        rec.push(0x00);
+        rec.extend_from_slice(&21u16.to_le_bytes());
+        rec.extend_from_slice(&id.to_le_bytes());
+        rec.extend_from_slice(&big.to_le_bytes());
+        rec.push(u8::from(dec_unscaled >= 0));
+        rec.extend_from_slice(&dec_unscaled.unsigned_abs().to_le_bytes());
+
+        rec.extend_from_slice(&5u16.to_le_bytes()); // 5 columns in NULL bitmap
+        let mut null_byte = 0u8;
+        if label.is_none() {
+            null_byte |= 1 << 3;
+        }
+        if blob.is_none() {
+            null_byte |= 1 << 4;
+        }
+        rec.push(null_byte);
+
+        rec.extend_from_slice(&2u16.to_le_bytes()); // 2 variable columns
+        let label_bytes = label.map_or(&[][..], str::as_bytes);
+        let blob_bytes = blob.unwrap_or(&[]);
+        let var_data_start = rec.len() + 4;
+        let end0 = u16::try_from(var_data_start + label_bytes.len()).expect("end0");
+        let end1 = u16::try_from(usize::from(end0) + blob_bytes.len()).expect("end1");
+        rec.extend_from_slice(&end0.to_le_bytes());
+        rec.extend_from_slice(&end1.to_le_bytes());
+        rec.extend_from_slice(label_bytes);
+        rec.extend_from_slice(blob_bytes);
+        rec
+    }
+
+    fn mixed_schema_and_cols() -> (SchemaRef, Vec<PhysicalColumn>) {
+        let cols = vec![
+            make_col("id", 1, 56, "int", LogicalType::Int32, 4, 4, 1),
+            make_col("big", 2, 127, "bigint", LogicalType::Int64, 8, 8, 2),
+            make_col(
+                "amount",
+                3,
+                106,
+                "decimal",
+                LogicalType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                5,
+                16,
+                3,
+            ),
+            make_col("label", 4, 167, "varchar", LogicalType::Utf8, 8000, -1, 4),
+            make_col(
+                "blob",
+                5,
+                165,
+                "varbinary",
+                LogicalType::Binary,
+                8000,
+                -2,
+                5,
+            ),
+        ];
+        let fields: Vec<Field> = cols
+            .iter()
+            .map(|c| c.logical_type.to_arrow_field(&c.name, true).expect("field"))
+            .collect();
+        (Arc::new(Schema::new(fields)), cols)
+    }
+
+    #[test]
+    fn presized_construction_covers_all_15_builder_variants() {
+        let (schema, cols) = all_15_variant_columns();
+        let mut presized =
+            ProjectedBatchBuilder::with_capacity_hint(Arc::clone(&schema), &cols, 64 * 1024, None)
+                .expect("presized builder");
+        let presized_caps = drain_buffer_capacities(&mut presized);
+        assert_eq!(presized_caps.len(), cols.len());
+        for (col, caps) in cols.iter().zip(&presized_caps) {
+            if is_varlen_logical(&col.logical_type) {
+                assert_eq!(caps.len(), 2, "varlen column {} has offsets+data", col.name);
+                assert!(
+                    caps[0] > 4,
+                    "varlen {} offsets should be pre-sized",
+                    col.name
+                );
+                assert!(caps[1] > 0, "varlen {} data should be pre-sized", col.name);
+            } else {
+                assert_eq!(caps.len(), 1, "fixed column {} has 1 buffer", col.name);
+                assert!(caps[0] > 0, "fixed {} buffer should be pre-sized", col.name);
+            }
+        }
+
+        // Draining again after `finish_batch()` leaves every builder at zero capacity.
+        let drained_caps = drain_buffer_capacities(&mut presized);
+        let mut zero_builder = ProjectedBatchBuilder::new(schema, &cols).expect("zero builder");
+        let _ = zero_builder.finish_batch().expect("initial zero drain");
+        let zero_caps = drain_buffer_capacities(&mut zero_builder);
+        assert_eq!(drained_caps, zero_caps);
+    }
+
+    #[test]
+    fn presized_multi_batch_resizing_and_output_parity() {
+        let (schema, cols) = mixed_schema_and_cols();
+        let target_batch_bytes = 2048usize;
+        let row_count = 140usize;
+
+        let mut raw_records = Vec::with_capacity(row_count);
+        for i in 0..row_count {
+            let id = i32::try_from(i).expect("i32");
+            let big = i64::try_from(i * 100).expect("i64");
+            let dec = if i % 2 == 0 { id * 10 } else { -id * 10 };
+            let label = if i % 9 == 0 {
+                None
+            } else if i < 50 {
+                Some(format!("s{i:02}"))
+            } else {
+                Some(format!("wide-{i:04}-{}", "a".repeat(180)))
+            };
+            let blob = if i % 11 == 0 {
+                None
+            } else if i < 50 {
+                Some(vec![u8::try_from(i % 251).expect("u8"); 6])
+            } else {
+                Some(vec![u8::try_from(i % 251).expect("u8"); 128])
+            };
+            raw_records.push(build_uncompressed_mixed_record(
+                id,
+                big,
+                dec,
+                label.as_deref(),
+                blob.as_deref(),
+            ));
+        }
+
+        let mut baseline = ProjectedBatchBuilder::new(Arc::clone(&schema), &cols).expect("base");
+        let mut presized = ProjectedBatchBuilder::with_capacity_hint(
+            Arc::clone(&schema),
+            &cols,
+            target_batch_bytes,
+            None,
+        )
+        .expect("presized");
+
+        let mut baseline_batches = Vec::new();
+        let mut presized_batches = Vec::new();
+        for (i, raw) in raw_records.iter().enumerate() {
+            let slot = u16::try_from(i).expect("slot");
+            let rec = parse_record(raw, 1, 10, slot).expect("parse");
+            baseline
+                .append_record_with_lob_reserve(&rec, None, DEFAULT_MAX_LOB_BYTES, None, 0)
+                .expect("base append");
+            presized
+                .append_record_with_lob_reserve(&rec, None, DEFAULT_MAX_LOB_BYTES, None, 0)
+                .expect("presized append");
+            if baseline.estimated_bytes() >= target_batch_bytes {
+                baseline_batches.push(baseline.finish_batch().expect("base finish"));
+                presized_batches.push(
+                    presized
+                        .finish_batch_with_next_capacity(target_batch_bytes, None)
+                        .expect("presized finish"),
+                );
+            }
+        }
+        if baseline.row_count() > 0 {
+            baseline_batches.push(baseline.finish_batch().expect("base final"));
+            presized_batches.push(presized.finish_batch().expect("presized final"));
+        }
+
+        assert!(
+            presized_batches.len() >= 8,
+            "expected >= 8 batches, got {}",
+            presized_batches.len()
+        );
+        assert_eq!(presized_batches, baseline_batches);
+
+        // Final `finish_batch()` leaves builders drained at zero capacity.
+        let final_caps = drain_buffer_capacities(&mut presized);
+        let mut zero_drained =
+            ProjectedBatchBuilder::new(Arc::clone(&schema), &cols).expect("zero");
+        let _ = zero_drained.finish_batch().expect("initial zero drain");
+        assert_eq!(final_caps, drain_buffer_capacities(&mut zero_drained));
+
+        // Verify a mid-stream flush pre-sizes fixed and varlen buffers from the finished batch.
+        let mut mid = ProjectedBatchBuilder::with_capacity_hint(
+            Arc::clone(&schema),
+            &cols,
+            target_batch_bytes,
+            None,
+        )
+        .expect("mid");
+        let mut first_batch = None;
+        for (i, raw) in raw_records.iter().enumerate() {
+            let slot = u16::try_from(i).expect("slot");
+            let rec = parse_record(raw, 1, 10, slot).expect("parse");
+            mid.append_record_with_lob_reserve(&rec, None, DEFAULT_MAX_LOB_BYTES, None, 0)
+                .expect("mid append");
+            if mid.estimated_bytes() >= target_batch_bytes {
+                first_batch = Some(
+                    mid.finish_batch_with_next_capacity(target_batch_bytes, None)
+                        .expect("mid flush"),
+                );
+                break;
+            }
+        }
+        let first = first_batch.expect("must flush first batch");
+        let next_caps = drain_buffer_capacities(&mut mid);
+        assert!(next_caps[0][0] >= first.num_rows() * 4);
+        assert!(next_caps[1][0] >= first.num_rows() * 8);
+        assert!(next_caps[3][0] > 16 && next_caps[3][1] > 0);
+        assert!(next_caps[4][0] > 16 && next_caps[4][1] > 0);
+    }
+
+    #[test]
+    fn presized_capacity_caps_and_edge_cases() {
+        let (schema, cols) = mixed_schema_and_cols();
+        let mut zero_drained =
+            ProjectedBatchBuilder::new(Arc::clone(&schema), &cols).expect("zero");
+        let _ = zero_drained.finish_batch().expect("initial zero drain");
+        let drained_zero_caps = drain_buffer_capacities(&mut zero_drained);
+
+        // 1. target_batch_bytes == 0, max_rows == Some(0), and tight target_batch_bytes == 1
+        //    never pre-allocate.
+        for (target, max_rows) in [(0, None), (4 * 1024 * 1024, Some(0)), (1, None)] {
+            let mut b = ProjectedBatchBuilder::with_capacity_hint(
+                Arc::clone(&schema),
+                &cols,
+                target,
+                max_rows,
+            )
+            .expect("zero-cap builder");
+            let caps = drain_buffer_capacities(&mut b);
+            assert_eq!(caps[0], vec![0]);
+            assert_eq!(caps[3], vec![4, 0]);
+            assert_eq!(caps[4], vec![4, 0]);
+        }
+
+        // 2. Small sample max_rows = Some(5) with 4 MiB target stays tightly bounded.
+        let mut sample = ProjectedBatchBuilder::with_capacity_hint(
+            Arc::clone(&schema),
+            &cols,
+            4 * 1024 * 1024,
+            Some(5),
+        )
+        .expect("sample builder");
+        let sample_caps = drain_buffer_capacities(&mut sample);
+        assert!(sample_caps[1][0] > 0 && sample_caps[1][0] <= 128);
+        assert!(
+            sample_caps[3][1] > 0 && sample_caps[3][1] <= 5 * INITIAL_VARLEN_BYTES_PER_ROW + 64
+        );
+
+        // 3. Mid-stream flush scales varlen down for remaining_rows < prev_rows and respects
+        //    remaining_rows == Some(0), next_target_bytes == 0, and shrinking next_target_bytes.
+        let wide_label = "x".repeat(200);
+        let wide_blob = vec![0xABu8; 200];
+        let raw = build_uncompressed_mixed_record(1, 2, 100, Some(&wide_label), Some(&wide_blob));
+        let rec = parse_record(&raw, 1, 1, 0).expect("parse");
+
+        let mut b = ProjectedBatchBuilder::new(Arc::clone(&schema), &cols).expect("b");
+        for _ in 0..20 {
+            b.append_record_with_lob_reserve(&rec, None, DEFAULT_MAX_LOB_BYTES, None, 0)
+                .expect("append");
+        }
+        let _ = b
+            .finish_batch_with_next_capacity(64 * 1024, Some(2))
+            .expect("flush with remaining_rows=2");
+        let scaled_caps = drain_buffer_capacities(&mut b);
+        assert!(
+            scaled_caps[3][1] >= 400 && scaled_caps[3][1] <= 512,
+            "scaled utf8 capacity for 2 rows should be ~400B, got {}",
+            scaled_caps[3][1]
+        );
+
+        // Shrinking next_target_bytes caps varlen data capacity within next_target_bytes.
+        for _ in 0..20 {
+            b.append_record_with_lob_reserve(&rec, None, DEFAULT_MAX_LOB_BYTES, None, 0)
+                .expect("append");
+        }
+        let _ = b
+            .finish_batch_with_next_capacity(512, None)
+            .expect("flush with tight next_target_bytes=512");
+        let tight_caps = drain_buffer_capacities(&mut b);
+        assert!(tight_caps[3][1] + tight_caps[4][1] <= 512 + 2 * 64);
+
+        // remaining_rows == Some(0) skips re-allocation.
+        b.append_record_with_lob_reserve(&rec, None, DEFAULT_MAX_LOB_BYTES, None, 0)
+            .expect("append");
+        let _ = b
+            .finish_batch_with_next_capacity(64 * 1024, Some(0))
+            .expect("flush with remaining_rows=0");
+        assert_eq!(drain_buffer_capacities(&mut b), drained_zero_caps);
+
+        // next_target_bytes == 0 skips re-allocation.
+        b.append_record_with_lob_reserve(&rec, None, DEFAULT_MAX_LOB_BYTES, None, 0)
+            .expect("append");
+        let _ = b
+            .finish_batch_with_next_capacity(0, None)
+            .expect("flush with next_target_bytes=0");
+        assert_eq!(drain_buffer_capacities(&mut b), drained_zero_caps);
+
+        // 4. Overflow-safe arithmetic and negative FixedSizeBinary rejection.
+        let wide_col = make_col(
+            "wide_fsb",
+            1,
+            173,
+            "binary",
+            LogicalType::FixedSizeBinary(i32::MAX),
+            8000,
+            4,
+            1,
+        );
+        let (rows, data) = compute_initial_capacities(&[wide_col], usize::MAX, None);
+        assert!(rows > 0);
+        assert_eq!(data, 0);
+        assert_eq!(scale_bytes(usize::MAX, 1, 2), usize::MAX / 2);
+        assert!(matches!(
+            make_builder(&LogicalType::FixedSizeBinary(-1), 4, 0),
+            Err(BakError::UnsupportedFeature { .. })
+        ));
     }
 }
