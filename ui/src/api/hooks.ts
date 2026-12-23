@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   keepPreviousData,
   useMutation,
@@ -9,6 +9,7 @@ import {
 } from '@tanstack/react-query';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import { hashPolicyPrivacySummaryRequest } from '../lib/privacySummary';
+import { queryRetryDelay, shouldRetryQuery } from '../lib/queryRetry';
 import { recordClassificationReviewEcho } from '../lib/realtime/classificationReviewEchoRegistry';
 import { apiCall, apiDownload } from './client';
 import type {
@@ -225,25 +226,102 @@ export function useTestSinkById() {
   });
 }
 
+export const DEFAULT_PROBE_POLL_INTERVAL_MS = 1000;
+export const DEFAULT_PROBE_POLL_TIMEOUT_MS = 60_000;
+
+let probePollIntervalMs = DEFAULT_PROBE_POLL_INTERVAL_MS;
+let probePollTimeoutMs = DEFAULT_PROBE_POLL_TIMEOUT_MS;
+
+/**
+ * Tests shorten the probe poll interval instead of waiting on real time.
+ * @testOnly
+ */
+export function setProbePollIntervalMs(ms: number): void {
+  probePollIntervalMs = Math.max(0, ms);
+}
+
+/**
+ * Tests shorten the probe wall-clock timeout instead of waiting on real time.
+ * @testOnly
+ */
+export function setProbePollTimeoutMs(ms: number): void {
+  probePollTimeoutMs = Math.max(0, ms);
+}
+
 /**
  * Poll a worker-dispatched probe job (`GET /api/probe-jobs/{job_id}`) while it is pending or
- * leased; stops polling once completed or failed.
+ * leased; stops polling on terminal states (`completed` / `failed`), on query errors after
+ * bounded retries exhaust, or once the wall-clock timeout elapses.
  */
 export function useProbeJob(jobId: string | null) {
-  return useQuery({
+  const queryClient = useQueryClient();
+  const [pollEpoch, setPollEpoch] = useState(0);
+  const [timedOutKey, setTimedOutKey] = useState<string | null>(null);
+  const [isRechecking, setIsRechecking] = useState(false);
+  const pollKey = jobId ? `${jobId}:${pollEpoch}` : null;
+  const isTimedOutForKey = Boolean(pollKey) && timedOutKey === pollKey;
+  const pollDeadlineRef = useRef<number | null>(null);
+
+  const query = useQuery({
     queryKey: ['probe-jobs', jobId],
     enabled: Boolean(jobId),
+    retry: shouldRetryQuery,
+    retryDelay: queryRetryDelay,
     queryFn: ({ signal }) =>
       apiCall('get', '/probe-jobs/{job_id}', {
         path: { job_id: jobId ?? '' },
         signal,
       }),
-    refetchInterval: (query) => {
-      const status = query.state.data?.status;
+    refetchInterval: (q) => {
+      if (q.state.status === 'error' || q.state.fetchFailureCount > 0) return false;
+      const status = q.state.data?.status;
       if (status === 'completed' || status === 'failed') return false;
-      return 1000;
+      if (isTimedOutForKey) return false;
+      if (pollDeadlineRef.current !== null && Date.now() >= pollDeadlineRef.current) {
+        return false;
+      }
+      return probePollIntervalMs;
     },
   });
+
+  const isTerminal = query.data?.status === 'completed' || query.data?.status === 'failed';
+
+  useEffect(() => {
+    if (!pollKey || !jobId || isTerminal || query.isError || isTimedOutForKey) {
+      pollDeadlineRef.current = null;
+      return;
+    }
+    const timeoutMs = probePollTimeoutMs;
+    pollDeadlineRef.current = Date.now() + timeoutMs;
+    const timer = window.setTimeout(() => {
+      setTimedOutKey(pollKey);
+      void queryClient.cancelQueries({ queryKey: ['probe-jobs', jobId] });
+    }, timeoutMs);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [pollKey, jobId, isTerminal, query.isError, isTimedOutForKey, queryClient]);
+
+  const { refetch: queryRefetch } = query;
+  const refetch = useCallback(async () => {
+    setTimedOutKey(null);
+    setPollEpoch((prev) => prev + 1);
+    setIsRechecking(true);
+    try {
+      return await queryRefetch();
+    } finally {
+      setIsRechecking(false);
+    }
+  }, [queryRefetch]);
+
+  const isTimedOut = isTimedOutForKey && !isTerminal && !query.isError;
+
+  return {
+    ...query,
+    isTimedOut,
+    isRechecking,
+    refetch,
+  };
 }
 
 /** Snapshots are listed per connection: the server has no global snapshot list. */

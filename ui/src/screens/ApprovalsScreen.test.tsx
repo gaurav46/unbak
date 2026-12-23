@@ -946,7 +946,10 @@ describe('ApprovalsScreen', () => {
     );
 
     // Tab and Shift+Tab wrap inside the modal drawer without reaching obscured background controls.
+    const bodyRegion = within(drawer).getByRole('region', { name: /column preview/i });
     const unmaskToggle = within(drawer).getByRole('button', { name: /preview unmasked/i });
+    await user.tab();
+    expect(bodyRegion).toHaveFocus();
     await user.tab();
     expect(unmaskToggle).toHaveFocus();
     await user.tab();

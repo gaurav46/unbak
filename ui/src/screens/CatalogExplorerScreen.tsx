@@ -1,9 +1,9 @@
 import { useCallback, useMemo, useState } from 'react';
 import { FolderTree, GitCompareArrows } from 'lucide-react';
-import { useCatalog, useSchemaChanges, useSnapshots } from '../api/hooks';
+import { useCatalog, useConnections, useSchemaChanges, useSnapshots } from '../api/hooks';
 import type { CatalogTable } from '../api/types';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
-import { SchemaChangesPanel } from '../components/SchemaChangesPanel';
+import { SchemaChangesPanel, type CatalogEmptyContext } from '../components/SchemaChangesPanel';
 import {
   SnapshotPicker,
   type SnapshotChangeOptions,
@@ -53,8 +53,10 @@ export function CatalogExplorerScreen({
 }: CatalogExplorerScreenProps) {
   const { user, hasPermission } = useSession();
   const canReadCatalog = hasPermission('catalog:read');
+  const canManageConnections = hasPermission('connections:manage');
   const governanceReadiness = useGovernanceStageReadiness({ enabled: canReadCatalog });
   const handleSelectStage = resolveStageSelectHandler(onSelectScreen, onNavigate);
+  const connectionsQuery = useConnections({ enabled: canReadCatalog });
   const catalogQuery = useCatalog(canReadCatalog ? selection.snapshotId : null);
   const snapshotsQuery = useSnapshots(canReadCatalog ? selection.connectionId : null);
   const snapshotChangesQuery = useSchemaChanges({
@@ -62,6 +64,37 @@ export function CatalogExplorerScreen({
     snapshot_id: selection.snapshotId,
     enabled: canReadCatalog && Boolean(selection.connectionId || selection.snapshotId),
   });
+
+  const emptyContext: CatalogEmptyContext = useMemo(() => {
+    if (
+      connectionsQuery.isLoading ||
+      (Boolean(selection.connectionId) && snapshotsQuery.isLoading)
+    ) {
+      return { kind: 'loading' };
+    }
+    if (connectionsQuery.isSuccess && (connectionsQuery.data?.length ?? 0) === 0) {
+      return { kind: 'no-connections' };
+    }
+    if (
+      Boolean(selection.connectionId) &&
+      snapshotsQuery.isSuccess &&
+      (snapshotsQuery.data?.length ?? 0) === 0
+    ) {
+      return { kind: 'no-snapshots' };
+    }
+    return { kind: 'select-snapshot' };
+  }, [
+    connectionsQuery.isLoading,
+    connectionsQuery.isSuccess,
+    connectionsQuery.data,
+    selection.connectionId,
+    snapshotsQuery.isLoading,
+    snapshotsQuery.isSuccess,
+    snapshotsQuery.data,
+  ]);
+  const handleGoToConnections = handleSelectStage
+    ? () => handleSelectStage('connections')
+    : undefined;
 
   const [localView, setLocalView] = useState<CatalogView>(view);
   const activeView = onChangeView ? view : localView;
@@ -255,6 +288,8 @@ export function CatalogExplorerScreen({
               connectionId={selection.connectionId}
               snapshotId={selection.snapshotId}
               onOpenPolicy={onOpenPolicy}
+              emptyContext={emptyContext}
+              onGoToConnections={handleGoToConnections}
             />
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -275,6 +310,9 @@ export function CatalogExplorerScreen({
                 error={catalogQuery.error}
                 isFetching={catalogQuery.isFetching}
                 onRetry={() => void catalogQuery.refetch()}
+                emptyContext={emptyContext}
+                canManageConnections={canManageConnections}
+                onGoToConnections={handleGoToConnections}
               />
 
               {/* Virtualized Column Grid */}
@@ -286,6 +324,8 @@ export function CatalogExplorerScreen({
                 isLoading={catalogQuery.isLoading}
                 error={catalogQuery.error}
                 announceDebounceMs={FILTER_ANNOUNCE_DEBOUNCE_MS}
+                emptyContext={emptyContext}
+                canManageConnections={canManageConnections}
                 onSelectTable={handleSelectTable}
                 onInspectClassification={onInspectClassification}
               />

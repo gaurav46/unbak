@@ -35,6 +35,7 @@ import {
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
+import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   latestSnapshot,
   useArchivePolicy,
@@ -3245,6 +3246,12 @@ function TableRuleEditor({
   const [ruleColumn, setRuleColumn] = useState('');
   const [ruleAction, setRuleAction] = useState<ColumnAction>('null');
   const [ruleError, setRuleError] = useState<string | null>(null);
+  const rowRuleKindSelectRef = useRef<HTMLSelectElement | null>(null);
+  const { armRemovalFocus: armRowRuleRemovalFocus, getItemRef: getRowRuleDeleteBtnRef } =
+    useListRemovalFocus({
+      itemCount: (rule.rows ?? []).length,
+      fallbackRef: rowRuleKindSelectRef,
+    });
 
   const rows = useMemo(
     () => buildColumnRows(catalog?.columns, rule.columns),
@@ -4123,10 +4130,12 @@ function TableRuleEditor({
               >
                 {text}
                 <button
+                  ref={getRowRuleDeleteBtnRef(idx)}
                   type="button"
                   aria-label={`Delete row rule ${text}`}
                   disabled={!editable}
                   onClick={() => {
+                    armRowRuleRemovalFocus(idx);
                     const nextRule = {
                       ...rule,
                       rows: (rule.rows ?? []).filter((_, i) => i !== idx),
@@ -4149,6 +4158,7 @@ function TableRuleEditor({
           <div className="space-y-2">
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <Select
+                ref={rowRuleKindSelectRef}
                 aria-label="Row rule kind"
                 value={ruleKind}
                 onChange={(e) => {

@@ -188,4 +188,66 @@ test.describe('Form validation accessibility (WCAG 2.2)', () => {
     await expect(page.locator(`#${permErrorId}`)).toContainText(/select at least one permission/i);
     await expectZeroAxeViolations(page, 'main#main-content');
   });
+
+  test('NotificationChannelsPanel Clear signing secret ID button meets 24x24px minimum target size without overlapping the input on desktop and mobile', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await signIn(page, 'riley.operator');
+
+    await page
+      .getByRole('navigation', { name: 'Primary navigation' })
+      .getByRole('link', { name: /security/i })
+      .click();
+    await expect(page).toHaveURL(/\/security$/);
+
+    const formRegion = page.getByRole('region', { name: /new alert channel/i });
+    await formRegion.getByRole('button', { name: /generic https/i }).click();
+
+    const secretInput = formRegion.locator('#notif-channel-secret');
+    await secretInput.fill('00000000-0000-4000-8013-000000000001');
+
+    const clearButton = formRegion.locator('button[aria-label="Clear signing secret ID"]');
+    await expect(clearButton).toBeVisible();
+
+    for (const viewport of [
+      { width: 1280, height: 800 },
+      { width: 390, height: 844 },
+    ]) {
+      await page.setViewportSize(viewport);
+      await waitForTransitionsSettled(page);
+
+      const [inputBox, clearBox] = await Promise.all([
+        secretInput.boundingBox(),
+        clearButton.boundingBox(),
+      ]);
+      expect(inputBox).not.toBeNull();
+      expect(clearBox).not.toBeNull();
+
+      expect(clearBox!.width).toBeGreaterThanOrEqual(24);
+      expect(clearBox!.height).toBeGreaterThanOrEqual(24);
+
+      const intersects =
+        clearBox!.x < inputBox!.x + inputBox!.width &&
+        clearBox!.x + clearBox!.width > inputBox!.x &&
+        clearBox!.y < inputBox!.y + inputBox!.height &&
+        clearBox!.y + clearBox!.height > inputBox!.y;
+      expect(intersects).toBe(false);
+
+      const hasHorizontalOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth,
+      );
+      expect(hasHorizontalOverflow).toBe(false);
+    }
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expectZeroAxeViolations(page, 'main#main-content');
+    await setTheme(page, 'Dark');
+    await expectZeroAxeViolations(page, 'main#main-content');
+
+    await clearButton.click();
+    await expect(secretInput).toHaveValue('');
+    await expect(secretInput).toBeFocused();
+  });
 });

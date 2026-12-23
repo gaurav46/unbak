@@ -51,12 +51,17 @@ describe('CreateSecretDialog focus management', () => {
 
     const dialog = screen.getByRole('dialog');
     const closeBtn = within(dialog).getByRole('button', { name: /close dialog/i });
+    const bodyRegion = within(dialog).getByRole('region', {
+      name: /create envelope-encrypted key or secret/i,
+    });
     const nameInput = within(dialog).getByLabelText(/secret name/i);
     const submitBtn = within(dialog).getByRole('button', { name: /generate key/i });
 
     expect(nameInput).toHaveFocus();
 
-    // Shift+Tab from Secret Name -> Close button; Shift+Tab from Close button -> wraps to Submit button.
+    // Shift+Tab from Secret Name -> ScrollableRegion body -> Close button -> wraps to Submit button.
+    await user.keyboard('{Shift>}{Tab}{/Shift}');
+    expect(bodyRegion).toHaveFocus();
     await user.keyboard('{Shift>}{Tab}{/Shift}');
     expect(closeBtn).toHaveFocus();
     await user.keyboard('{Shift>}{Tab}{/Shift}');

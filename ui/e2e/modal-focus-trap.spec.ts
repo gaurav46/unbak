@@ -39,12 +39,17 @@ test.describe('ModalDialog keyboard focus trap and restoration', () => {
     await expect(createDialog).toHaveAttribute('aria-modal', 'true');
 
     const secretNameInput = createDialog.getByLabel(/secret name/i);
+    const bodyRegion = createDialog.getByRole('region', {
+      name: /create envelope-encrypted key or secret/i,
+    });
     const closeBtn = createDialog.getByRole('button', { name: /close dialog/i });
     const submitBtn = createDialog.getByRole('button', { name: /generate key/i });
 
     await expect(secretNameInput).toBeFocused();
 
-    // Shift+Tab from Secret Name -> Close dialog -> wraps to Submit button.
+    // Shift+Tab from Secret Name -> ScrollableRegion body -> Close dialog -> wraps to Submit button.
+    await page.keyboard.press('Shift+Tab');
+    await expect(bodyRegion).toBeFocused();
     await page.keyboard.press('Shift+Tab');
     await expect(closeBtn).toBeFocused();
     await page.keyboard.press('Shift+Tab');
