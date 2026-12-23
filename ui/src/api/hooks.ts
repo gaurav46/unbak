@@ -44,6 +44,7 @@ import type {
   RotateSecretRequest,
   Run,
   RunLogLevel,
+  RunLogsResponse,
   RunStatus,
   SchemaChangeSeverity,
   SchemaChangeStatus,
@@ -702,6 +703,12 @@ export function previewPolicyColumns(
 export const PRIVACY_SUMMARY_GC_TIME_MS = 30_000;
 
 /**
+ * Bounded cache retention for filtered search queries so typed search terms
+ * do not accumulate across TanStack Query's 5-minute default `gcTime`.
+ */
+export const SEARCH_QUERY_GC_TIME_MS = 30_000;
+
+/**
  * Compute server-authoritative Privacy Hub protection coverage counts, per-table risk counts,
  * and grouped recommended column rules for a saved policy version or unsaved draft definition.
  */
@@ -885,6 +892,7 @@ export function usePipelines(enabledOrOptions: boolean | UsePipelinesOptions = t
     queryKey: hasFilters ? ['pipelines', 'list', { q, schedule_status }] : ['pipelines'],
     enabled,
     placeholderData: hasFilters ? keepPreviousData : undefined,
+    ...(hasFilters ? { gcTime: SEARCH_QUERY_GC_TIME_MS } : {}),
     queryFn: ({ signal }) =>
       apiCall('get', '/pipelines', {
         query: hasFilters ? { q, schedule_status } : undefined,
@@ -1110,9 +1118,16 @@ export function useRunLogs(
   isActiveRun: boolean,
 ) {
   const connectionState = useRealtimeConnectionState();
+  const trimmedQ = filters.q?.trim() || undefined;
+  const hasFilters = Boolean(
+    trimmedQ || filters.partition_id || filters.attempt !== undefined || filters.level,
+  );
   return useQuery({
     queryKey: ['runs', runId, 'logs', filters],
     enabled: Boolean(runId) && enabled,
+    placeholderData: (previousData: RunLogsResponse | undefined, previousQuery) =>
+      previousQuery?.queryKey[1] === runId ? keepPreviousData(previousData) : undefined,
+    ...(hasFilters ? { gcTime: SEARCH_QUERY_GC_TIME_MS } : {}),
     queryFn: ({ signal }) =>
       apiCall('get', '/runs/{id}/logs', {
         path: { id: runId ?? '' },
@@ -1120,7 +1135,7 @@ export function useRunLogs(
           partition_id: filters.partition_id || undefined,
           attempt: filters.attempt,
           level: filters.level,
-          q: filters.q?.trim() || undefined,
+          q: trimmedQ,
           cursor: filters.cursor,
           limit: filters.limit,
         },
@@ -1391,11 +1406,51 @@ function compactAuditQuery(params?: AuditLogPageParams): AuditLogPageParams | un
   return Object.keys(query).length > 0 ? query : undefined;
 }
 
+function extractAuditQueryKeyFilters(queryKey: readonly unknown[] | undefined): {
+  offset?: number;
+  action?: string;
+  resource_id?: string;
+} {
+  const raw = queryKey?.[1];
+  if (typeof raw !== 'object' || raw === null) {
+    return {};
+  }
+  const offset = 'offset' in raw && typeof raw.offset === 'number' ? raw.offset : undefined;
+  const action = 'action' in raw && typeof raw.action === 'string' ? raw.action : undefined;
+  const resource_id =
+    'resource_id' in raw && typeof raw.resource_id === 'string' ? raw.resource_id : undefined;
+  return { offset, action, resource_id };
+}
+
+type AuditLogResponse = Awaited<ReturnType<typeof apiCall<'/audit', 'get'>>>;
+
 export function useAuditLog(enabled = true, params?: AuditLogPageParams) {
   const query = compactAuditQuery(params);
+  const hasFilters = Boolean(
+    query?.actor_id ||
+    query?.actor_role ||
+    query?.action ||
+    query?.resource_kind ||
+    query?.resource_id ||
+    query?.from ||
+    query?.to,
+  );
   return useQuery({
     queryKey: ['audit', query ?? {}],
     enabled,
+    placeholderData: (previousData: AuditLogResponse | undefined, previousQuery) => {
+      if (!previousData) {
+        return undefined;
+      }
+      const prev = extractAuditQueryKeyFilters(previousQuery?.queryKey);
+      const prevOffset = prev.offset ?? previousData.offset;
+      const nextOffset = query?.offset ?? 0;
+      const isOffsetChange = prevOffset !== nextOffset;
+      const isTextFilterChange =
+        prev.action !== query?.action || prev.resource_id !== query?.resource_id;
+      return !isOffsetChange || isTextFilterChange ? keepPreviousData(previousData) : undefined;
+    },
+    ...(hasFilters ? { gcTime: SEARCH_QUERY_GC_TIME_MS } : {}),
     queryFn: ({ signal }) =>
       apiCall('get', '/audit', {
         query,

@@ -63,6 +63,7 @@ import { formatTimestamp } from '../lib/format';
 import { shortFingerprint } from '../lib/pqcCommon';
 import { verifyAuditEntriesInWorker, type ClientAuditVerifyResult } from '../lib/pqcVerifyClient';
 import type { SecurityTab } from '../lib/router';
+import { useDebouncedValue } from '../lib/useDebouncedValue';
 
 const AUDIT_PAGE_SIZE = 100;
 
@@ -285,12 +286,20 @@ export function SecurityAuditScreen({
   const dateRangeInvalid = Boolean(startDate && endDate && startDate > endDate);
   const trimmedActorId = actorIdFilter.trim();
   const actorIdInvalid = Boolean(trimmedActorId && !UUID_PATTERN.test(trimmedActorId));
+  const trimmedActionFilter = actionFilter.trim();
+  const trimmedResourceIdFilter = resourceIdFilter.trim();
+  const debouncedActionFilter = useDebouncedValue(trimmedActionFilter, {
+    flushImmediately: trimmedActionFilter === '',
+  });
+  const debouncedResourceIdFilter = useDebouncedValue(trimmedResourceIdFilter, {
+    flushImmediately: trimmedResourceIdFilter === '',
+  });
   const activeFilters = useMemo(
     () => ({
       actor_id: !actorIdInvalid && trimmedActorId ? trimmedActorId : undefined,
-      action: actionFilter.trim() || undefined,
+      action: trimmedActionFilter || undefined,
       resource_kind: resourceFilter || undefined,
-      resource_id: resourceIdFilter.trim() || undefined,
+      resource_id: trimmedResourceIdFilter || undefined,
       actor_role: actorRoleFilter || undefined,
       from: startDate ? `${startDate}T00:00:00Z` : undefined,
       to: endDate ? `${endDate}T23:59:59.999Z` : undefined,
@@ -298,29 +307,37 @@ export function SecurityAuditScreen({
     [
       actorIdInvalid,
       trimmedActorId,
-      actionFilter,
+      trimmedActionFilter,
       resourceFilter,
-      resourceIdFilter,
+      trimmedResourceIdFilter,
       actorRoleFilter,
       startDate,
       endDate,
     ],
   );
+  const queryFilters = useMemo(
+    () => ({
+      ...activeFilters,
+      action: debouncedActionFilter || undefined,
+      resource_id: debouncedResourceIdFilter || undefined,
+    }),
+    [activeFilters, debouncedActionFilter, debouncedResourceIdFilter],
+  );
   const hasActiveFilters = Boolean(
     startDate ||
     endDate ||
-    actionFilter.trim() ||
+    trimmedActionFilter ||
     resourceFilter ||
     actorRoleFilter ||
     trimmedActorId ||
-    resourceIdFilter.trim(),
+    trimmedResourceIdFilter,
   );
 
   const auditQuery = useAuditLog(canReadAudit && !dateRangeInvalid && !actorIdInvalid, {
     limit: AUDIT_PAGE_SIZE,
     offset: auditOffset,
     order: sortOrder,
-    ...activeFilters,
+    ...queryFilters,
   });
   const exportAudit = useExportAuditLog();
   const serverVerify = useVerifyAuditLog();
