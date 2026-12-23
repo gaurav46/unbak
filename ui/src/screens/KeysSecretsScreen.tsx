@@ -522,7 +522,7 @@ export function KeysSecretsScreen({
                     id="keys-heading"
                     ref={keysHeadingRef}
                     tabIndex={-1}
-                    className="text-base font-semibold text-slate-900 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                    className="text-base font-semibold text-slate-900 focus-ring-visible"
                   >
                     Envelope-Encrypted Keys &amp; Secrets
                   </h2>

@@ -1110,7 +1110,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               id="personal-api-tokens-heading"
               ref={tokensHeadingRef}
               tabIndex={-1}
-              className="text-base font-semibold text-on-surface focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+              className="text-base font-semibold text-on-surface focus-ring-visible"
             >
               Personal API Tokens
             </h2>

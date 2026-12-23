@@ -68,6 +68,13 @@ const NO_UNCONDITIONAL_ARIA_CONTROLS_RULE = {
     'Omit aria-controls when the controlled panel is unmounted (e.g. aria-controls={open ? panelId : undefined}) or use InlineDisclosure / useDisclosureFocus so assistive technologies never see a dangling ID reference (WCAG 2.2 SC 4.1.2).',
 };
 
+const NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE = {
+  selector:
+    'JSXOpeningElement:has(JSXAttribute[name.name="tabIndex"]:matches([value.type="Literal"][value.value="-1"], [value.expression.type="UnaryExpression"][value.expression.operator="-"][value.expression.argument.value=1])) > JSXAttribute[name.name="className"]:has(Literal[value=/\\bfocus:outline-none\\b/], TemplateElement[value.raw=/\\bfocus:outline-none\\b/]):not(:has(Literal[value=/\\bfocus-visible:(?:outline|ring)/], TemplateElement[value.raw=/\\bfocus-visible:(?:outline|ring)/]))',
+  message:
+    'Do not use bare focus:outline-none on a tabIndex={-1} element without a focus-visible outline or ring fallback; use the focus-ring-visible utility so keyboard programmatic focus remains visible (WCAG 2.2 SC 2.4.7).',
+};
+
 export default defineConfig(
   globalIgnores([
     'dist',
@@ -124,6 +131,7 @@ export default defineConfig(
         ...NO_DARK_REMAPPED_PALETTE_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
+        NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
       ],
     },
   },
@@ -136,6 +144,7 @@ export default defineConfig(
         ...NO_DARK_REMAPPED_PALETTE_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
+        NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
       ],
     },
   },
@@ -148,6 +157,7 @@ export default defineConfig(
         ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
         ...NO_DARK_REMAPPED_PALETTE_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
+        NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
       ],
     },
   },

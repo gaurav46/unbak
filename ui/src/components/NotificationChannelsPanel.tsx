@@ -1026,7 +1026,7 @@ export function NotificationChannelsPanel({
               <h2
                 ref={configuredChannelsHeadingRef}
                 tabIndex={-1}
-                className="text-base font-semibold text-slate-900 focus:outline-none"
+                className="text-base font-semibold text-slate-900 focus-ring-visible"
               >
                 Configured Channels
               </h2>

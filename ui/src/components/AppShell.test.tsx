@@ -25,7 +25,7 @@ describe('AppShell', () => {
 
     expect(main).toHaveAttribute('id', 'main-content');
     expect(main).toHaveAttribute('tabindex', '-1');
-    expect(main).toHaveClass('focus:outline-none', 'focus-visible:outline-2');
+    expect(main).toHaveClass('focus-ring-visible');
 
     await user.tab();
     expect(document.activeElement).toBe(skipLink);
