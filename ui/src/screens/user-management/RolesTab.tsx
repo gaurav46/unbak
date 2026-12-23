@@ -7,7 +7,7 @@ import {
   type RefObject,
   type SubmitEvent,
 } from 'react';
-import { Plus, Trash2, Users } from 'lucide-react';
+import { AlertTriangle, Plus, Trash2, Users } from 'lucide-react';
 import { errorMessage } from '../../api/client';
 import { useCreateRole, useDeleteRole, useRoles, useUpdateRole } from '../../api/hooks';
 import type { Permission, PermissionInfo, RoleRecord } from '../../api/types';
@@ -23,6 +23,7 @@ import {
 import { InlineConfirmAction } from '../../components/InlineConfirmAction';
 import { InlineDisclosure } from '../../components/InlineDisclosure';
 import { LiveStatusRegion } from '../../components/LiveStatusRegion';
+import { useLiveAnnounce } from '../../context/LiveAnnouncerContext';
 import {
   sameStringSet,
   type RegisterDirtyGuard,
@@ -30,6 +31,7 @@ import {
 } from '../../lib/dirtyGuard';
 import { formatTimestamp } from '../../lib/format';
 import {
+  ConcurrentUpdateBanner,
   HIGH_RISK_PERMISSIONS,
   HighRiskConfirmationBanner,
   InlineErrorAlert,
@@ -37,6 +39,20 @@ import {
   groupPermissions,
   type FeedbackMessage,
 } from './shared';
+
+interface RoleBaseline {
+  display_name: string;
+  description: string;
+  permissions: Permission[];
+}
+
+function snapshotRole(role: RoleRecord): RoleBaseline {
+  return {
+    display_name: role.display_name,
+    description: role.description,
+    permissions: [...role.permissions],
+  };
+}
 
 export interface RolesTabProps {
   permissions: readonly PermissionInfo[];
@@ -74,6 +90,9 @@ export function RolesTab({
   };
   const [showCreate, setShowCreate] = useState(false);
   const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
+  const [isEditorDirty, setIsEditorDirty] = useState(false);
+  const [lastActiveRole, setLastActiveRole] = useState<RoleRecord | null>(null);
+  const [selfDeletedRoleId, setSelfDeletedRoleId] = useState<string | null>(null);
   const feedbackRef = useRef<HTMLDivElement | null>(null);
   const shouldFocusFeedbackRef = useRef(false);
 
@@ -84,7 +103,22 @@ export function RolesTab({
     }
   }, [feedback]);
 
-  const selectedRole = roles.find((r) => r.id === selectedRoleId) ?? roles[0] ?? null;
+  const liveSelectedRole = roles.find((r) => r.id === selectedRoleId) ?? roles[0] ?? null;
+  const isDeletedByOtherAdmin = Boolean(
+    rolesQuery.isSuccess &&
+    isEditorDirty &&
+    lastActiveRole &&
+    selfDeletedRoleId !== lastActiveRole.id &&
+    !roles.some((r) => r.id === lastActiveRole.id),
+  );
+  const selectedRole = isDeletedByOtherAdmin ? lastActiveRole : liveSelectedRole;
+
+  if (!isDeletedByOtherAdmin && liveSelectedRole && liveSelectedRole !== lastActiveRole) {
+    setLastActiveRole(liveSelectedRole);
+  }
+  if (selfDeletedRoleId && roles.every((r) => r.id !== selfDeletedRoleId)) {
+    setSelfDeletedRoleId(null);
+  }
 
   return (
     <AsyncSection
@@ -158,7 +192,7 @@ export function RolesTab({
           )}
         </InlineDisclosure>
 
-        {roles.length === 0 ? (
+        {roles.length === 0 && !isDeletedByOtherAdmin ? (
           <EmptyState
             icon={Users}
             title="No role definitions found."
@@ -184,6 +218,8 @@ export function RolesTab({
                     onClick={() => {
                       if (role.id === selectedRole?.id) return;
                       guardAction(() => {
+                        setIsEditorDirty(false);
+                        setLastActiveRole(role);
                         selectRole(role.id);
                         setFeedback(null);
                       });
@@ -228,6 +264,14 @@ export function RolesTab({
                   permissions={permissions}
                   saving={updateRole.isPending}
                   deleting={deleteRole.isPending}
+                  deletedByOtherAdmin={isDeletedByOtherAdmin}
+                  onDirtyChange={setIsEditorDirty}
+                  onDismissDeletedRole={() => {
+                    setIsEditorDirty(false);
+                    setLastActiveRole(roles[0] ?? null);
+                    selectRole(roles[0]?.id ?? null);
+                    onRegisterDirtyGuard?.(null);
+                  }}
                   onSave={async (body) => {
                     const updated = await updateRole.mutateAsync({ roleId: selectedRole.id, body });
                     setFeedback({
@@ -236,13 +280,21 @@ export function RolesTab({
                     });
                   }}
                   onDelete={async () => {
-                    await deleteRole.mutateAsync(selectedRole.id);
-                    selectRole(null);
-                    shouldFocusFeedbackRef.current = true;
-                    setFeedback({
-                      kind: 'ok',
-                      text: `Deleted custom role "${selectedRole.display_name}".`,
-                    });
+                    setSelfDeletedRoleId(selectedRole.id);
+                    try {
+                      await deleteRole.mutateAsync(selectedRole.id);
+                      setIsEditorDirty(false);
+                      setLastActiveRole(null);
+                      selectRole(null);
+                      shouldFocusFeedbackRef.current = true;
+                      setFeedback({
+                        kind: 'ok',
+                        text: `Deleted custom role "${selectedRole.display_name}".`,
+                      });
+                    } catch (err) {
+                      setSelfDeletedRoleId(null);
+                      throw err;
+                    }
                   }}
                   onRegisterDirtyGuard={onRegisterDirtyGuard}
                   deleteFallbackFocusRef={feedbackRef}
@@ -454,6 +506,9 @@ interface RolePermissionEditorProps {
   permissions: readonly PermissionInfo[];
   saving: boolean;
   deleting: boolean;
+  deletedByOtherAdmin?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
+  onDismissDeletedRole?: () => void;
   onSave: (body: {
     display_name: string;
     description: string;
@@ -469,11 +524,16 @@ function RolePermissionEditor({
   permissions,
   saving,
   deleting,
+  deletedByOtherAdmin = false,
+  onDirtyChange,
+  onDismissDeletedRole,
   onSave,
   onDelete,
   onRegisterDirtyGuard,
   deleteFallbackFocusRef,
 }: RolePermissionEditorProps) {
+  const announce = useLiveAnnounce();
+  const [baseline, setBaseline] = useState<RoleBaseline>(() => snapshotRole(role));
   const [displayName, setDisplayName] = useState(role.display_name);
   const [description, setDescription] = useState(role.description);
   const [selected, setSelected] = useState<Permission[]>([...role.permissions]);
@@ -486,23 +546,42 @@ function RolePermissionEditor({
   }>({});
   const [error, setError] = useState<string | null>(null);
   const matrixRef = useRef<HTMLDivElement | null>(null);
+  const announcedDeletedRef = useRef(false);
 
   const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
   const lockedPermissions: Permission[] =
     role.name === 'admin' ? ['users:manage', 'roles:manage'] : [];
+
+  const isDirty =
+    displayName !== baseline.display_name ||
+    description !== baseline.description ||
+    !sameStringSet(selected, baseline.permissions);
+
+  const serverDiffersFromBaseline =
+    !deletedByOtherAdmin &&
+    (role.display_name !== baseline.display_name ||
+      role.description !== baseline.description ||
+      !sameStringSet(role.permissions, baseline.permissions));
+
+  if (!isDirty && serverDiffersFromBaseline) {
+    setBaseline(snapshotRole(role));
+    setDisplayName(role.display_name);
+    setDescription(role.description);
+    setSelected([...role.permissions]);
+    setHighRiskConfirmed(false);
+    setFieldErrors({});
+  }
+
+  const hasConflict = isDirty && serverDiffersFromBaseline;
 
   const newlyGrantedHighRisk = selected.filter(
     (p) => HIGH_RISK_PERMISSIONS.has(p) && !role.permissions.includes(p),
   );
   const shrunk = role.permissions.some((p) => !selected.includes(p));
 
-  const isDirty =
-    displayName !== role.display_name ||
-    description !== role.description ||
-    !sameStringSet(selected, role.permissions);
-
-  const saveDisabledReason =
-    displayName.trim().length === 0
+  const saveDisabledReason = deletedByOtherAdmin
+    ? 'This role was deleted by another administrator and can no longer be saved.'
+    : displayName.trim().length === 0
       ? 'Display name is required before saving.'
       : selected.length === 0
         ? 'Role must retain at least one permission.'
@@ -511,16 +590,49 @@ function RolePermissionEditor({
           : undefined;
   const canSave = saveDisabledReason === undefined;
 
-  const discardEdits = useCallback(() => {
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => onDirtyChange?.(false);
+  }, [onDirtyChange]);
+
+  useEffect(() => {
+    if (deletedByOtherAdmin && !announcedDeletedRef.current) {
+      announcedDeletedRef.current = true;
+      announce(
+        `Role deleted by another admin. ${role.display_name} was deleted while you were editing.`,
+      );
+    } else if (!deletedByOtherAdmin) {
+      announcedDeletedRef.current = false;
+    }
+  }, [deletedByOtherAdmin, announce, role.display_name]);
+
+  const reloadLatest = useCallback(() => {
+    setBaseline(snapshotRole(role));
     setDisplayName(role.display_name);
     setDescription(role.description);
     setSelected([...role.permissions]);
     setHighRiskConfirmed(false);
     setFieldErrors({});
     setError(null);
-  }, [role.display_name, role.description, role.permissions]);
+  }, [role]);
+
+  const keepMyEdits = useCallback(() => {
+    setBaseline(snapshotRole(role));
+  }, [role]);
+
+  const discardEdits = useCallback(() => {
+    reloadLatest();
+  }, [reloadLatest]);
 
   const saveRoleChanges = useCallback(async () => {
+    if (deletedByOtherAdmin) {
+      const msg = 'This role was deleted by another administrator and can no longer be saved.';
+      setError(msg);
+      throw new Error(msg);
+    }
     setError(null);
     const trimmedDisplay = displayName.trim();
     const trimmedDescription = description.trim();
@@ -544,10 +656,23 @@ function RolePermissionEditor({
       description: trimmedDescription,
       permissions: selected,
     });
+    setBaseline({
+      display_name: trimmedDisplay,
+      description: trimmedDescription,
+      permissions: [...selected],
+    });
     setDisplayName(trimmedDisplay);
     setDescription(trimmedDescription);
     setHighRiskConfirmed(false);
-  }, [displayName, description, selected, newlyGrantedHighRisk.length, highRiskConfirmed, onSave]);
+  }, [
+    deletedByOtherAdmin,
+    displayName,
+    description,
+    selected,
+    newlyGrantedHighRisk.length,
+    highRiskConfirmed,
+    onSave,
+  ]);
 
   const saveRoleRef = useRef(saveRoleChanges);
   const discardEditsRef = useRef(discardEdits);
@@ -648,7 +773,7 @@ function RolePermissionEditor({
           </p>
         </div>
 
-        {!role.built_in && (
+        {!role.built_in && !deletedByOtherAdmin && (
           <div>
             <InlineConfirmAction
               confirming={confirmDelete}
@@ -676,6 +801,46 @@ function RolePermissionEditor({
           </div>
         )}
       </div>
+
+      {deletedByOtherAdmin && (
+        <div
+          role="region"
+          aria-label="Deleted role notice"
+          data-testid="role-deleted-banner"
+          className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950"
+        >
+          <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
+            <AlertTriangle
+              className="h-4 w-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0"
+              aria-hidden="true"
+            />
+            <p className="leading-relaxed">
+              <strong className="font-semibold">Role deleted by another admin</strong> — Another
+              administrator deleted &ldquo;{role.display_name}&rdquo; while you were editing. Your
+              unsaved edits are preserved below for reference, but can no longer be saved to this
+              role.
+            </p>
+          </div>
+          {onDismissDeletedRole && (
+            <OutlinedButton
+              onClick={onDismissDeletedRole}
+              className="min-h-8 rounded-full border-amber-400! bg-white! px-3.5 py-1 text-xs font-semibold text-amber-950! hover:bg-amber-100!"
+            >
+              Return to roles
+            </OutlinedButton>
+          )}
+        </div>
+      )}
+
+      {hasConflict && (
+        <ConcurrentUpdateBanner
+          testId="role-conflict-banner"
+          message={`Another administrator updated ${role.display_name} while you were editing.`}
+          onReloadLatest={reloadLatest}
+          onKeepEdits={keepMyEdits}
+          disabled={saving}
+        />
+      )}
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <FormField id="edit-role-display" label="Display name" error={fieldErrors.displayName}>
@@ -746,14 +911,14 @@ function RolePermissionEditor({
         <ActionButton
           type="submit"
           tone="primary"
-          disabled={!isDirty}
+          disabled={!isDirty || deletedByOtherAdmin}
           pending={saving}
           pendingLabel="Saving permissions…"
           className="min-h-10 rounded-full px-5 py-2 text-sm font-semibold"
         >
           Save role permissions
         </ActionButton>
-        {isDirty && (
+        {isDirty && !deletedByOtherAdmin && (
           <OutlinedButton
             onClick={discardEdits}
             disabled={saving}

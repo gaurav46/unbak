@@ -3,9 +3,11 @@ import {
   startTransition,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type RefObject,
   type SubmitEvent,
 } from 'react';
 import { useWindowVirtualizer } from '@tanstack/react-virtual';
@@ -14,8 +16,7 @@ import {
   Bell,
   Check,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
+  ChevronRight,
   Copy,
   Download,
   RefreshCw,
@@ -184,29 +185,14 @@ function extractJustification(metadata: unknown): string | null {
   return null;
 }
 
-function formatMetadataValue(value: unknown): string {
-  if (typeof value === 'string') return value;
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
-  if (value === null) return 'null';
-  if (value === undefined) return 'undefined';
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return '[unserializable]';
+function measureDocumentOffsetTop(node: HTMLElement): number {
+  let top = node.offsetTop;
+  let parent = node.offsetParent;
+  while (parent instanceof HTMLElement) {
+    top += parent.offsetTop;
+    parent = parent.offsetParent;
   }
-}
-
-function formatMetadataEntries(metadata: unknown): Array<{ key: string; value: string }> {
-  if (metadata === null || metadata === undefined) {
-    return [];
-  }
-  if (typeof metadata === 'object' && !Array.isArray(metadata)) {
-    return Object.entries(metadata as Record<string, unknown>).map(([key, val]) => ({
-      key,
-      value: formatMetadataValue(val),
-    }));
-  }
-  return [{ key: 'value', value: formatMetadataValue(metadata) }];
+  return top;
 }
 
 export interface SecurityAuditScreenProps {
@@ -280,6 +266,7 @@ export function SecurityAuditScreen({
   const [resourceIdFilter, setResourceIdFilter] = useState('');
   const [selectedEntry, setSelectedEntry] = useState<AuditEntry | null>(null);
   const lastSelectedTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const auditBannersContainerRef = useRef<HTMLDivElement | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportTruncatedNotice, setExportTruncatedNotice] = useState<string | null>(null);
   const [exportingFormat, setExportingFormat] = useState<'csv' | 'json' | null>(null);
@@ -1030,7 +1017,7 @@ export function SecurityAuditScreen({
                     </div>
                   </div>
 
-                  <div>
+                  <div ref={auditBannersContainerRef}>
                     {/* Inline Audit Filter Bar */}
                     <div
                       role="search"
@@ -1420,6 +1407,20 @@ export function SecurityAuditScreen({
                               verifiedBySeq={clientVerifyResult?.bySeq}
                               selectedEntryId={selectedEntry?.id ?? null}
                               onSelectEntry={handleSelectEntry}
+                              bannersContainerRef={auditBannersContainerRef}
+                              layoutSyncKey={[
+                                dateRangeInvalid,
+                                actorIdInvalid,
+                                Boolean(exportError),
+                                Boolean(exportTruncatedNotice),
+                                isScopedClientVerify,
+                                Boolean(clientVerifyError),
+                                Boolean(clientVerifyResult),
+                                Boolean(serverVerify.error),
+                                Boolean(serverVerify.data),
+                                Boolean(selectedEntry),
+                                entries.length,
+                              ].join('|')}
                             />
 
                             {isPartialPage && (
@@ -1475,7 +1476,10 @@ export function SecurityAuditScreen({
                     </div>
 
                     {selectedEntry && (
-                      <div className="lg:col-span-5 lg:sticky lg:top-4">
+                      <div
+                        data-testid="audit-detail-drawer-sticky-wrapper"
+                        className="lg:col-span-5 lg:sticky lg:top-[calc(var(--app-header-offset,5rem)+1rem)]"
+                      >
                         <AuditEventDetailDrawer
                           key={selectedEntry.id}
                           entry={selectedEntry}
@@ -1509,12 +1513,16 @@ const AuditEntriesList = memo(function AuditEntriesList({
   verifiedBySeq,
   selectedEntryId,
   onSelectEntry,
+  bannersContainerRef,
+  layoutSyncKey,
 }: {
   entries: readonly AuditEntry[];
   usersById: ReadonlyMap<string, Pick<UserProfile, 'id' | 'username' | 'display_name' | 'roles'>>;
   verifiedBySeq: ReadonlyMap<number, boolean> | undefined;
   selectedEntryId: string | null;
   onSelectEntry: (entry: AuditEntry, trigger: HTMLButtonElement) => void;
+  bannersContainerRef: RefObject<HTMLDivElement | null>;
+  layoutSyncKey: string;
 }) {
   if (entries.length > AUDIT_VIRTUALIZE_THRESHOLD) {
     return (
@@ -1524,6 +1532,8 @@ const AuditEntriesList = memo(function AuditEntriesList({
         verifiedBySeq={verifiedBySeq}
         selectedEntryId={selectedEntryId}
         onSelectEntry={onSelectEntry}
+        bannersContainerRef={bannersContainerRef}
+        layoutSyncKey={layoutSyncKey}
       />
     );
   }
@@ -1550,21 +1560,20 @@ const VirtualizedAuditEntriesList = memo(function VirtualizedAuditEntriesList({
   verifiedBySeq,
   selectedEntryId,
   onSelectEntry,
+  bannersContainerRef,
+  layoutSyncKey,
 }: {
   entries: readonly AuditEntry[];
   usersById: ReadonlyMap<string, Pick<UserProfile, 'id' | 'username' | 'display_name' | 'roles'>>;
   verifiedBySeq: ReadonlyMap<number, boolean> | undefined;
   selectedEntryId: string | null;
   onSelectEntry: (entry: AuditEntry, trigger: HTMLButtonElement) => void;
+  bannersContainerRef: RefObject<HTMLDivElement | null>;
+  layoutSyncKey: string;
 }) {
   const listRef = useRef<HTMLDivElement | null>(null);
+  const lastWidthRef = useRef<number | null>(null);
   const [scrollMargin, setScrollMargin] = useState(0);
-
-  useEffect(() => {
-    const node = listRef.current;
-    if (!node) return;
-    setScrollMargin(node.offsetTop);
-  }, []);
 
   const virtualizer = useWindowVirtualizer({
     count: entries.length,
@@ -1574,10 +1583,71 @@ const VirtualizedAuditEntriesList = memo(function VirtualizedAuditEntriesList({
     scrollMargin,
   });
 
+  const hasSelectedEntry = selectedEntryId !== null;
+  const previousHasSelectedEntryRef = useRef(hasSelectedEntry);
+
+  const syncListGeometry = useCallback(
+    (forceMeasure = false) => {
+      const node = listRef.current;
+      if (!node) return;
+
+      const nextMargin = measureDocumentOffsetTop(node);
+      setScrollMargin((prev) => (prev === nextMargin ? prev : nextMargin));
+
+      const nextWidth = node.getBoundingClientRect().width || node.offsetWidth;
+      const widthChanged = lastWidthRef.current !== null && lastWidthRef.current !== nextWidth;
+      lastWidthRef.current = nextWidth;
+
+      if (forceMeasure || widthChanged) {
+        virtualizer.measure();
+      }
+    },
+    [virtualizer],
+  );
+
+  useLayoutEffect(() => {
+    const selectionLayoutToggled = previousHasSelectedEntryRef.current !== hasSelectedEntry;
+    previousHasSelectedEntryRef.current = hasSelectedEntry;
+    syncListGeometry(selectionLayoutToggled);
+  }, [hasSelectedEntry, layoutSyncKey, syncListGeometry]);
+
+  useLayoutEffect(() => {
+    const node = listRef.current;
+    if (!node) return;
+
+    const handleResize = () => {
+      syncListGeometry(true);
+    };
+
+    const observer =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            syncListGeometry(false);
+          })
+        : null;
+
+    observer?.observe(node);
+    const bannersNode = bannersContainerRef.current;
+    if (bannersNode) {
+      observer?.observe(bannersNode);
+    }
+
+    window.addEventListener('resize', handleResize);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', handleResize);
+    };
+  }, [bannersContainerRef, syncListGeometry]);
+
   const virtualItems = virtualizer.getVirtualItems();
 
   return (
-    <div ref={listRef} style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative' }}>
+    <div
+      ref={listRef}
+      data-testid="virtualized-audit-entries-list"
+      data-scroll-margin={scrollMargin}
+      style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative' }}
+    >
       {virtualItems.map((virtualRow) => {
         const entry = entries[virtualRow.index]!;
         return (
@@ -1622,34 +1692,40 @@ const AuditEntryRow = memo(function AuditEntryRow({
   selected: boolean;
   onSelect: (entry: AuditEntry, trigger: HTMLButtonElement) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
-  const detailsId = `audit-entry-details-${entry.id}`;
   const justification = useMemo(() => extractJustification(entry.metadata), [entry.metadata]);
-  const metadataEntries = useMemo(
-    () => (expanded ? formatMetadataEntries(entry.metadata) : []),
-    [expanded, entry.metadata],
-  );
 
   return (
     <article
       style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 52px' }}
-      className={`rounded-xl border bg-white overflow-hidden transition-colors ${
-        selected ? 'border-indigo-400 ring-1 ring-indigo-200' : 'border-slate-200'
+      className={`rounded-xl border overflow-hidden transition-colors ${
+        selected
+          ? 'border-indigo-500 bg-indigo-50/40 ring-1 ring-indigo-200'
+          : 'border-slate-200 bg-white hover:border-slate-300'
       }`}
     >
-      <div
-        className={`px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
-          expanded ? 'bg-slate-50/70 border-b border-slate-200' : 'hover:bg-slate-50/50'
+      <button
+        type="button"
+        aria-pressed={selected}
+        onClick={(e) => onSelect(entry, e.currentTarget)}
+        className={`group w-full px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-left transition-colors focus:outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-indigo-600 ${
+          selected ? '' : 'hover:bg-slate-50/60'
         }`}
       >
-        <button
-          type="button"
-          aria-pressed={selected}
-          onClick={(e) => onSelect(entry, e.currentTarget)}
-          className="flex flex-wrap items-center gap-2 min-w-0 flex-1 text-left rounded focus:outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-        >
-          <span className="font-mono text-[11px] font-semibold text-slate-500">#{entry.seq}</span>
-          <span className="font-mono font-semibold text-slate-900">{entry.action}</span>
+        <div className="flex flex-wrap items-center gap-2 min-w-[min(100%,14rem)] flex-1">
+          <span
+            className={`font-mono text-[11px] font-semibold ${
+              selected ? 'text-indigo-700' : 'text-slate-500'
+            }`}
+          >
+            #{entry.seq}
+          </span>
+          <span
+            className={`font-mono font-semibold max-w-full break-all sm:break-normal ${
+              selected ? 'text-indigo-900' : 'text-slate-900'
+            }`}
+          >
+            {entry.action}
+          </span>
           <span className="rounded-full bg-slate-100 border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-700">
             {formatRoleLabel(entry.actor_role)}
           </span>
@@ -1667,7 +1743,7 @@ const AuditEntryRow = memo(function AuditEntryRow({
               </span>
             </span>
           )}
-          {!expanded && justification && (
+          {justification && (
             <span className="inline-flex items-center gap-1.5 min-w-0">
               <span aria-hidden="true" className="text-slate-500">
                 ·
@@ -1677,9 +1753,9 @@ const AuditEntryRow = memo(function AuditEntryRow({
               </span>
             </span>
           )}
-        </button>
+        </div>
 
-        <div className="shrink-0 flex items-center gap-3">
+        <div className="shrink-0 flex items-center gap-2.5">
           {verifiedLocally === true ? (
             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-900">
               <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1694,89 +1770,16 @@ const AuditEntryRow = memo(function AuditEntryRow({
               {entry.pqc_algorithm ?? 'SHA-256 only'}
             </span>
           )}
-
-          <button
-            type="button"
-            aria-expanded={expanded}
-            aria-controls={expanded ? detailsId : undefined}
-            onClick={() => setExpanded((prev) => !prev)}
-            className="inline-flex items-center gap-1 text-xs font-medium text-indigo-700 hover:text-indigo-900 focus:outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
-          >
-            {expanded ? 'Hide details' : 'Details'}
-            {expanded ? (
-              <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-            ) : (
-              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-          </button>
+          <ChevronRight
+            className={`h-4 w-4 transition-transform ${
+              selected
+                ? 'text-indigo-600 translate-x-0.5'
+                : 'text-slate-400 group-hover:text-slate-600'
+            }`}
+            aria-hidden="true"
+          />
         </div>
-      </div>
-
-      {expanded && (
-        <div id={detailsId} className="px-4 py-3 pl-9 bg-white text-xs space-y-2">
-          {justification && (
-            <div className="flex flex-wrap gap-x-2">
-              <span className="font-semibold text-slate-600">Justification:</span>
-              <span className="text-slate-800 break-words">{justification}</span>
-            </div>
-          )}
-
-          <div className="flex flex-wrap gap-x-2">
-            <span className="font-semibold text-slate-600">Actor ID:</span>
-            <span className="font-mono text-[11px] text-slate-800 break-all">
-              {entry.actor_id ?? 'None'}
-            </span>
-          </div>
-
-          <div className="flex flex-wrap gap-x-2">
-            <span className="font-semibold text-slate-600">Resource:</span>
-            <span className="text-slate-700">{entry.resource_kind}</span>
-            <span aria-hidden="true" className="text-slate-500">
-              ·
-            </span>
-            <span className="font-mono text-[11px] text-slate-800 break-all">
-              {entry.resource_id}
-            </span>
-          </div>
-
-          <div className="flex flex-wrap items-start gap-2">
-            <span className="font-semibold text-slate-600 pt-0.5">Metadata:</span>
-            {metadataEntries.length > 0 ? (
-              <dl className="flex flex-wrap gap-1.5">
-                {metadataEntries.map(({ key, value }) => (
-                  <div
-                    key={key}
-                    className="inline-flex items-baseline gap-1 font-mono text-[11px] px-2 py-0.5 rounded bg-slate-100 text-slate-800 border border-slate-200 max-w-full"
-                  >
-                    <dt className="font-semibold text-slate-600">{key}:</dt>
-                    <dd className="break-all">{value}</dd>
-                  </div>
-                ))}
-              </dl>
-            ) : (
-              <span className="text-slate-500">None</span>
-            )}
-          </div>
-
-          <div className="flex flex-wrap gap-x-2">
-            <span className="font-semibold text-slate-600">SHA-256:</span>
-            <span className="font-mono text-[11px] text-slate-700 break-all">
-              {entry.entry_hash}
-            </span>
-          </div>
-
-          <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-600">
-            <span>
-              <span className="font-semibold text-slate-600">Key:</span>{' '}
-              <span className="font-mono">{entry.pqc_key_id ?? 'unsigned'}</span>
-            </span>
-            <span>
-              <span className="font-semibold text-slate-600">Occurred:</span>{' '}
-              <span className="font-mono">{formatTimestamp(entry.occurred_at)}</span>
-            </span>
-          </div>
-        </div>
-      )}
+      </button>
     </article>
   );
 });
@@ -1850,10 +1853,10 @@ function AuditEventDetailDrawer({
       tabIndex={-1}
       aria-labelledby="audit-detail-drawer-title"
       data-testid="audit-event-detail-drawer"
-      className="rounded-xl border border-slate-200 bg-white shadow-sm overflow-hidden focus:outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-indigo-600"
+      className="flex flex-col lg:max-h-[calc(100dvh-var(--app-header-offset,5rem)-2rem)] rounded-xl border border-slate-200 bg-white shadow-sm overflow-hidden focus:outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-indigo-600"
     >
       {/* Drawer Header */}
-      <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-200 bg-slate-50/70">
+      <div className="shrink-0 sticky top-0 z-10 flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-200 bg-slate-50/70">
         <h3 id="audit-detail-drawer-title" className="text-sm font-bold text-slate-900">
           Audit Event Details
         </h3>
@@ -1881,7 +1884,11 @@ function AuditEventDetailDrawer({
       </div>
 
       {/* Drawer Body */}
-      <div className="p-4 space-y-4 text-xs">
+      <ScrollableRegion
+        axis="y"
+        ariaLabel="Audit event details body"
+        className="min-h-0 flex-1 p-4 space-y-4 text-xs"
+      >
         {copyError && (
           <div
             role="alert"
@@ -2040,7 +2047,7 @@ function AuditEventDetailDrawer({
             </p>
           )}
         </div>
-      </div>
+      </ScrollableRegion>
     </aside>
   );
 }

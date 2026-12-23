@@ -208,7 +208,12 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     const editSecretInput = within(editForm).getByLabelText(/signing secret id \(optional uuid\)/i);
     expect(editSecretInput).toHaveValue(SECRET_PAGERDUTY_WEBHOOK);
 
-    await user.click(within(editForm).getByRole('button', { name: /clear signing secret id/i }));
+    const clearSecretBtn = within(editForm).getByRole('button', {
+      name: /clear signing secret id/i,
+    });
+    expect(clearSecretBtn).toHaveClass('min-h-[34px]', 'min-w-6');
+
+    await user.click(clearSecretBtn);
     expect(editSecretInput).toHaveValue('');
     expect(editSecretInput).toHaveFocus();
     await user.click(within(editForm).getByRole('button', { name: /update channel/i }));

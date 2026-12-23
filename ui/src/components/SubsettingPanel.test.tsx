@@ -238,6 +238,120 @@ describe('SubsettingPanel', () => {
     expect(screen.getByLabelText('Target root table')).toHaveFocus();
   });
 
+  it('restores keyboard focus when removing cycle-breaking edge chips via Enter', async () => {
+    const user = userEvent.setup();
+    const cyclicCatalog: CatalogTable[] = [
+      {
+        id: 'c1',
+        schema_name: 'dbo',
+        table_name: 'Orders',
+        description: null,
+        estimated_rows: 1000,
+        estimated_bytes: 10000,
+        primary_key: ['order_id'],
+        foreign_keys: [
+          {
+            constraint_name: 'FK_Orders_Invoices',
+            columns: ['invoice_id'],
+            referenced_schema: 'dbo',
+            referenced_table: 'Invoices',
+            referenced_columns: ['invoice_id'],
+          },
+        ],
+        columns: [],
+      },
+      {
+        id: 'c2',
+        schema_name: 'dbo',
+        table_name: 'Invoices',
+        description: null,
+        estimated_rows: 1000,
+        estimated_bytes: 10000,
+        primary_key: ['invoice_id'],
+        foreign_keys: [
+          {
+            constraint_name: 'FK_Invoices_Orders',
+            columns: ['order_id'],
+            referenced_schema: 'dbo',
+            referenced_table: 'Orders',
+            referenced_columns: ['order_id'],
+          },
+        ],
+        columns: [],
+      },
+    ];
+    const cyclicTables: PolicyTableRule[] = [
+      {
+        schema_name: 'dbo',
+        table_name: 'Orders',
+        mode: 'de_identify',
+        columns: [{ column: 'order_id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+      {
+        schema_name: 'dbo',
+        table_name: 'Invoices',
+        mode: 'de_identify',
+        columns: [{ column: 'invoice_id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+    ];
+
+    function StatefulChipHarness() {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+        target_schema: 'dbo',
+        target_table: 'Orders',
+        sample_percent: 10,
+        root_predicate: null,
+        seed_ref: 'lower-env-seed-v1',
+        lookup_mode: 'full',
+        cycle_break_edges: [
+          {
+            from_schema: 'dbo',
+            from_table: 'Orders',
+            constraint_name: 'FK_Orders_Invoices',
+          },
+          {
+            from_schema: 'dbo',
+            from_table: 'Invoices',
+            constraint_name: 'FK_Invoices_Orders',
+          },
+        ],
+      });
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <SubsettingPanel
+            tables={cyclicTables}
+            catalogTables={cyclicCatalog}
+            subsetting={subsetting}
+            editable={true}
+            onChange={setSubsetting}
+          />
+        </main>
+      );
+    }
+
+    render(<StatefulChipHarness />);
+
+    // Remove first chip -> focus moves to the surviving chip's remove button.
+    const removeFirst = screen.getByRole('button', {
+      name: 'Remove cycle-breaking edge FK_Orders_Invoices',
+    });
+    removeFirst.focus();
+    await user.keyboard('{Enter}');
+    const removeSecond = screen.getByRole('button', {
+      name: 'Remove cycle-breaking edge FK_Invoices_Orders',
+    });
+    expect(removeSecond).toHaveFocus();
+
+    // Remove last chip -> cycle reappears, so focus falls back to the first Break edge button.
+    await user.keyboard('{Enter}');
+    expect(document.activeElement).not.toBe(document.body);
+    expect(
+      screen.getByRole('button', { name: /break edge: dbo\.invoices \(FK_Invoices_Orders\)/i }),
+    ).toHaveFocus();
+  });
+
   it('skips re-rendering and buildSubsetGraphPreview when unrelated parent state changes, and recomputes when table mode or membership changes', async () => {
     const user = userEvent.setup();
     const previewSpy = vi.spyOn(subsetGraph, 'buildSubsetGraphPreview');

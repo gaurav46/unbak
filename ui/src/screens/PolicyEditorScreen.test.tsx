@@ -949,8 +949,11 @@ describe('PolicyEditorScreen', () => {
     expect(await within(drawer).findByText('MRN-****-4821')).toBeInTheDocument();
 
     // Tab and Shift+Tab wrap inside the modal drawer without escaping to background controls.
+    const bodyRegion = within(drawer).getByRole('region', { name: /column preview/i });
     const unmaskSection = within(drawer).getByRole('region', { name: /audited unmasked preview/i });
     const unmaskToggle = within(unmaskSection).getByRole('button', { name: /preview unmasked/i });
+    await user.tab();
+    expect(bodyRegion).toHaveFocus();
     await user.tab();
     expect(unmaskToggle).toHaveFocus();
     await user.tab();
@@ -3048,5 +3051,36 @@ describe('PolicyEditorScreen', () => {
       preset_id: null,
       transform_params: null,
     });
+  });
+
+  it('restores keyboard focus when deleting row rules via Enter', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const rowRulesSection = screen.getByRole('region', { name: 'Row rules' });
+    const kindSelect = within(rowRulesSection).getByLabelText('Row rule kind');
+    const exprInput = within(rowRulesSection).getByLabelText('Row rule expression');
+    const addBtn = within(rowRulesSection).getByRole('button', { name: /add rule/i });
+
+    await user.type(exprInput, "facility_code = 'A1'");
+    await user.click(addBtn);
+    await user.type(exprInput, "facility_code = 'B2'");
+    await user.click(addBtn);
+
+    const deleteFirst = within(rowRulesSection).getByRole('button', {
+      name: "Delete row rule exclude when facility_code = 'A1'",
+    });
+    deleteFirst.focus();
+    await user.keyboard('{Enter}');
+
+    const deleteSecond = within(rowRulesSection).getByRole('button', {
+      name: "Delete row rule exclude when facility_code = 'B2'",
+    });
+    expect(deleteSecond).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+    expect(document.activeElement).not.toBe(document.body);
+    expect(kindSelect).toHaveFocus();
   });
 });

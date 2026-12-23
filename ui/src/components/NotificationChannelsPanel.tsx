@@ -1130,7 +1130,7 @@ export function NotificationChannelsPanel({
                   >
                     Signing secret ID (optional UUID)
                   </label>
-                  <div className="relative flex items-center">
+                  <div className="flex items-center gap-2">
                     <TextInput
                       ref={secretInputRef}
                       id="notif-channel-secret"
@@ -1138,19 +1138,16 @@ export function NotificationChannelsPanel({
                       value={secretId}
                       onChange={(ev) => setSecretId(ev.target.value)}
                       placeholder="e.g. 00000000-0000-4000-8013-000000000001"
-                      className={`w-full rounded-lg px-3 py-2 text-xs font-mono ${
-                        secretId ? 'pr-14' : ''
-                      }`}
+                      className="min-w-0 flex-1 rounded-lg px-3 py-2 text-xs font-mono"
                     />
                     {secretId && (
-                      <button
-                        type="button"
+                      <OutlinedButton
                         onClick={handleClearSecretId}
                         aria-label="Clear signing secret ID"
-                        className="absolute right-2 rounded px-2 py-0.5 text-[11px] font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors"
+                        className="shrink-0 min-h-[34px] min-w-6 rounded-lg px-3 py-1.5 text-xs font-medium"
                       >
                         Clear
-                      </button>
+                      </OutlinedButton>
                     )}
                   </div>
                   <p className="text-[11px] text-slate-500">

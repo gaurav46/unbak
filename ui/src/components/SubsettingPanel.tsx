@@ -13,6 +13,7 @@ import {
 } from '../lib/subsetGraph';
 import { Checkbox, FieldError, Select, TextInput } from './FormControls';
 import { restoreFocusOrFallback } from './LiveStatusRegion';
+import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 
 export interface SubsettingPanelProps {
   tables: readonly SubsetTableSummary[];
@@ -126,6 +127,12 @@ export const SubsettingPanel = memo(function SubsettingPanel({
 
   const cycleBreakCount = subsetting?.cycle_break_edges?.length ?? 0;
 
+  const { armRemovalFocus: armCycleBreakRemovalFocus, getItemRef: getCycleBreakChipRef } =
+    useListRemovalFocus({
+      itemCount: cycleBreakCount,
+      fallbackRefs: [firstCycleBreakBtnRef, targetSelectRef],
+    });
+
   useEffect(() => {
     if (!pendingCycleBreakFocusRef.current) return;
     pendingCycleBreakFocusRef.current = false;
@@ -154,6 +161,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
   const handleRemoveCycleBreak = (idx: number) => {
     if (!subsetting) return;
     const existing = subsetting.cycle_break_edges ?? [];
+    armCycleBreakRemovalFocus(idx);
     patch({ cycle_break_edges: existing.filter((_, i) => i !== idx) });
   };
 
@@ -348,6 +356,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                     {edge.from_schema}.{edge.from_table} ({edge.constraint_name})
                     {editable && (
                       <button
+                        ref={getCycleBreakChipRef(idx)}
                         type="button"
                         aria-label={`Remove cycle-breaking edge ${edge.constraint_name}`}
                         onClick={() => handleRemoveCycleBreak(idx)}

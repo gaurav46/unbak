@@ -29,6 +29,17 @@ pub enum WorkerError {
         detail: String,
     },
 
+    /// Terminal control-plane lease loss (HTTP 409 Conflict or HTTP 404 Not Found).
+    #[error("control-plane lease lost in {context} (HTTP {status}): {detail}")]
+    ControlPlaneLeaseLost {
+        /// Operation name (for example `"heartbeat"`, `"complete"`, `"fail"`).
+        context: &'static str,
+        /// HTTP status code (`409` or `404`).
+        status: u16,
+        /// Value-free status summary.
+        detail: String,
+    },
+
     /// Worker configuration or pool parameter validation failure.
     #[error("invalid worker configuration: {0}")]
     InvalidConfig(String),
@@ -51,6 +62,7 @@ impl WorkerError {
             Self::Core(e) => e.is_retryable(),
             Self::ControlPlaneHttp { .. } => true,
             Self::ControlPlaneAuth { .. }
+            | Self::ControlPlaneLeaseLost { .. }
             | Self::InvalidConfig(_)
             | Self::LocalSourceUnavailable(_)
             | Self::TaskJoin(_) => false,
@@ -63,7 +75,13 @@ impl WorkerError {
         matches!(self, Self::ControlPlaneAuth { .. })
     }
 
-    /// Coarse error classification string (`"data"`, `"transient"`, `"auth"`, or `"bug"`).
+    /// Returns `true` when this error indicates terminal lease loss (HTTP 409 Conflict or
+    /// HTTP 404 Not Found) and active partition execution should be cancelled immediately.
+    pub fn is_lease_lost(&self) -> bool {
+        matches!(self, Self::ControlPlaneLeaseLost { .. })
+    }
+
+    /// Coarse error classification string (`"data"`, `"transient"`, `"auth"`, `"lease_lost"`, or `"bug"`).
     pub fn kind_label(&self) -> &'static str {
         match self {
             Self::Core(e) => match e.kind() {
@@ -73,6 +91,7 @@ impl WorkerError {
             },
             Self::ControlPlaneHttp { .. } => "transient",
             Self::ControlPlaneAuth { .. } => "auth",
+            Self::ControlPlaneLeaseLost { .. } => "lease_lost",
             Self::InvalidConfig(_) | Self::LocalSourceUnavailable(_) => "data",
             Self::TaskJoin(_) => "bug",
         }
@@ -81,9 +100,9 @@ impl WorkerError {
     /// Control-plane operation context when this error originated from an HTTP call.
     pub fn operation_context(&self) -> Option<&'static str> {
         match self {
-            Self::ControlPlaneHttp { context, .. } | Self::ControlPlaneAuth { context, .. } => {
-                Some(context)
-            }
+            Self::ControlPlaneHttp { context, .. }
+            | Self::ControlPlaneAuth { context, .. }
+            | Self::ControlPlaneLeaseLost { context, .. } => Some(context),
             Self::Core(_)
             | Self::InvalidConfig(_)
             | Self::LocalSourceUnavailable(_)
@@ -94,7 +113,9 @@ impl WorkerError {
     /// HTTP status code when this error originated from a non-success HTTP status response.
     pub fn http_status(&self) -> Option<u16> {
         match self {
-            Self::ControlPlaneAuth { status, .. } => Some(*status),
+            Self::ControlPlaneAuth { status, .. } | Self::ControlPlaneLeaseLost { status, .. } => {
+                Some(*status)
+            }
             Self::ControlPlaneHttp { detail, .. } => detail
                 .strip_prefix("unexpected HTTP status ")
                 .and_then(|code| code.parse::<u16>().ok())
@@ -114,7 +135,9 @@ impl WorkerError {
     /// Value-free transport or error detail category suitable for structured log fields.
     pub fn detail_label(&self) -> &str {
         match self {
-            Self::ControlPlaneHttp { detail, .. } | Self::ControlPlaneAuth { detail, .. } => detail,
+            Self::ControlPlaneHttp { detail, .. }
+            | Self::ControlPlaneAuth { detail, .. }
+            | Self::ControlPlaneLeaseLost { detail, .. } => detail,
             Self::Core(e) => match e.kind() {
                 unbak_core::ErrorKind::Data => "core_data",
                 unbak_core::ErrorKind::Transient => "core_transient",
@@ -197,8 +220,35 @@ mod tests {
         };
         assert!(!auth_403.is_retryable());
         assert!(auth_403.is_fatal_auth());
+        assert!(!auth_403.is_lease_lost());
         assert_eq!(auth_403.kind_label(), "auth");
         assert_eq!(auth_403.http_status(), Some(403));
+
+        let lease_lost_409 = WorkerError::ControlPlaneLeaseLost {
+            context: "heartbeat",
+            status: 409,
+            detail: "Conflict".to_owned(),
+        };
+        assert!(!lease_lost_409.is_retryable());
+        assert!(!lease_lost_409.is_fatal_auth());
+        assert!(lease_lost_409.is_lease_lost());
+        assert_eq!(lease_lost_409.kind_label(), "lease_lost");
+        assert_eq!(lease_lost_409.operation_context(), Some("heartbeat"));
+        assert_eq!(lease_lost_409.http_status(), Some(409));
+        assert_eq!(lease_lost_409.detail_label(), "Conflict");
+        assert!(lease_lost_409.to_string().contains("409"));
+        assert!(lease_lost_409.to_string().contains("heartbeat"));
+
+        let lease_lost_404 = WorkerError::ControlPlaneLeaseLost {
+            context: "heartbeat",
+            status: 404,
+            detail: "Not Found".to_owned(),
+        };
+        assert!(!lease_lost_404.is_retryable());
+        assert!(!lease_lost_404.is_fatal_auth());
+        assert!(lease_lost_404.is_lease_lost());
+        assert_eq!(lease_lost_404.kind_label(), "lease_lost");
+        assert_eq!(lease_lost_404.http_status(), Some(404));
 
         let cfg_err = WorkerError::InvalidConfig("bad config".to_owned());
         assert!(!cfg_err.is_retryable());
