@@ -1253,6 +1253,7 @@ function PolicyVersionEditor({
           typeof nextDraft === 'function' ? nextDraft(baseDefinition) : nextDraft;
         return {
           policyId: policy.id,
+          policyName: policy.name,
           baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
           baseVersionNumber: hasActiveDraft
             ? prev.baseVersionNumber
@@ -1262,7 +1263,7 @@ function PolicyVersionEditor({
         };
       });
     },
-    [policy.id, policy.latest_version, latest],
+    [policy.id, policy.name, policy.latest_version, latest],
   );
 
   const update = (mutator: (tables: PolicyTableRule[]) => PolicyTableRule[]) => {

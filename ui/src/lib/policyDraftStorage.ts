@@ -4,10 +4,27 @@ export const POLICY_DRAFT_STORAGE_PREFIX = 'unbak.policyDraft.v1:';
 
 export interface PolicyDraftState {
   policyId: string;
+  policyName?: string;
   baseVersionId: string | null;
   baseVersionNumber: number;
   draft: PolicyDefinition;
   updatedAt: string;
+}
+
+const draftListeners = new Set<() => void>();
+
+function emitDraftChange(): void {
+  for (const listener of draftListeners) {
+    listener();
+  }
+}
+
+/** Subscribe to same-tab policy draft storage mutations (for `useSyncExternalStore`). */
+export function subscribePolicyDrafts(listener: () => void): () => void {
+  draftListeners.add(listener);
+  return () => {
+    draftListeners.delete(listener);
+  };
 }
 
 function draftKey(userId: string, policyId: string): string {
@@ -24,6 +41,7 @@ function isValidPolicyDraftState(
 ): value is PolicyDraftState {
   if (!isRecord(value)) return false;
   if (value.policyId !== expectedPolicyId) return false;
+  if (value.policyName !== undefined && typeof value.policyName !== 'string') return false;
   if (value.baseVersionId !== null && typeof value.baseVersionId !== 'string') return false;
   if (typeof value.baseVersionNumber !== 'number' || !Number.isFinite(value.baseVersionNumber)) {
     return false;
@@ -59,6 +77,7 @@ export function loadPolicyDraft(userId: string, policyId: string): PolicyDraftSt
 export function savePolicyDraft(userId: string, state: PolicyDraftState): void {
   try {
     window.sessionStorage.setItem(draftKey(userId, state.policyId), JSON.stringify(state));
+    emitDraftChange();
   } catch {
     // Ignore storage quota or restricted-environment errors; in-memory state still works.
   }
@@ -67,6 +86,7 @@ export function savePolicyDraft(userId: string, state: PolicyDraftState): void {
 export function clearPolicyDraft(userId: string, policyId: string): void {
   try {
     window.sessionStorage.removeItem(draftKey(userId, policyId));
+    emitDraftChange();
   } catch {
     // Ignore storage errors.
   }
@@ -90,6 +110,9 @@ export function clearAllPolicyDrafts(userId?: string): void {
     for (const key of keysToRemove) {
       window.sessionStorage.removeItem(key);
     }
+    if (keysToRemove.length > 0) {
+      emitDraftChange();
+    }
   } catch {
     // Ignore storage errors.
   }
@@ -111,7 +134,49 @@ export function clearOtherUserPolicyDrafts(activeUserId: string): void {
     for (const key of keysToRemove) {
       window.sessionStorage.removeItem(key);
     }
+    if (keysToRemove.length > 0) {
+      emitDraftChange();
+    }
   } catch {
     // Ignore storage errors.
+  }
+}
+
+/**
+ * Return a primitive summary of persisted policy drafts for `userId` (safe for `useSyncExternalStore`):
+ * - `''` when no drafts exist
+ * - `'named:<policyName>'` when a single named draft exists
+ * - `'unnamed'` when one or more drafts exist without a single unique name
+ */
+export function getUserPolicyDraftSummary(userId: string | null): string {
+  if (!userId) return '';
+  try {
+    const prefix = `${POLICY_DRAFT_STORAGE_PREFIX}${userId}:`;
+    let count = 0;
+    let singleName: string | null = null;
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const key = window.sessionStorage.key(i);
+      if (!key || !key.startsWith(prefix)) continue;
+      const expectedPolicyId = key.slice(prefix.length);
+      const raw = window.sessionStorage.getItem(key);
+      if (!raw) continue;
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (!isValidPolicyDraftState(parsed, expectedPolicyId)) continue;
+        count += 1;
+        if (count === 1 && parsed.policyName && parsed.policyName.trim().length > 0) {
+          singleName = parsed.policyName.trim();
+        } else {
+          singleName = null;
+        }
+      } catch {
+        // Ignore malformed entries.
+      }
+    }
+    if (count === 0) return '';
+    if (count === 1 && singleName) return `named:${singleName}`;
+    return 'unnamed';
+  } catch {
+    return '';
   }
 }

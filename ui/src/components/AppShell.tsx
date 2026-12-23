@@ -102,6 +102,7 @@ interface AppShellProps {
   onSelectScreen: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute, options?: NavigateOptions) => boolean | void;
   hrefForScreen?: (screen: ScreenId) => string;
+  onSignOut?: () => void;
   children: ReactNode;
 }
 
@@ -110,6 +111,7 @@ export function AppShell({
   onSelectScreen,
   onNavigate,
   hrefForScreen,
+  onSignOut,
   children,
 }: AppShellProps) {
   const handleRouteNavigate = (route: AppRoute, options?: NavigateOptions): boolean | void => {
@@ -120,6 +122,7 @@ export function AppShell({
   };
   const user = useCurrentUser();
   const { logout, hasPermission } = useSession();
+  const handleSignOut = onSignOut ?? logout;
   const canReadCatalog = hasPermission('catalog:read');
   const unresolvedDriftQuery = useSchemaChanges({
     status: 'unresolved',
@@ -561,7 +564,7 @@ export function AppShell({
                           role="menuitem"
                           onClick={() => {
                             closeDesktopMenu();
-                            logout();
+                            handleSignOut();
                           }}
                           className="w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-semibold text-primary hover:bg-indigo-50 whitespace-nowrap"
                         >
@@ -583,7 +586,7 @@ export function AppShell({
                   </ul>
                   <button
                     type="button"
-                    onClick={logout}
+                    onClick={handleSignOut}
                     className="inline-flex h-10 sm:h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold text-primary hover:bg-indigo-50 whitespace-nowrap"
                   >
                     <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
@@ -674,7 +677,7 @@ export function AppShell({
                         type="button"
                         onClick={() => {
                           setMobileMenuOpen(false);
-                          logout();
+                          handleSignOut();
                         }}
                         className="w-full inline-flex h-10 items-center gap-2 rounded-lg px-2.5 text-xs font-semibold text-primary hover:bg-indigo-50 whitespace-nowrap"
                       >

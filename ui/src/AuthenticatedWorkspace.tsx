@@ -6,6 +6,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { ScreenLoadingFallback } from './components/ScreenLoadingFallback';
 import type { SnapshotChangeOptions, SnapshotSelection } from './components/SnapshotPicker';
 import { RealtimeProvider } from './context/RealtimeContext';
+import { useSession } from './context/SessionContext';
 import { lazyWithRetry, type ResettableLazyHandle } from './lib/lazyWithRetry';
 import {
   parseRoute,
@@ -130,6 +131,7 @@ function AuthenticatedWorkspaceContent({
   user,
   onActiveScreenChange,
 }: AuthenticatedWorkspaceProps) {
+  const { logout } = useSession();
   const [route, setRoute] = useState<AppRoute>(() =>
     resetToDefaultOnMount
       ? { screen: initialScreen, params: {} }
@@ -344,6 +346,12 @@ function AuthenticatedWorkspaceContent({
     },
     [navigate, routeForScreen],
   );
+
+  const handleSignOut = useCallback(() => {
+    requestNavigation(() => {
+      logout();
+    });
+  }, [logout, requestNavigation]);
 
   const handleChangeSnapshot = useCallback(
     (next: SnapshotSelection, options?: SnapshotChangeOptions) => {
@@ -605,6 +613,7 @@ function AuthenticatedWorkspaceContent({
       onSelectScreen={handleSelectScreen}
       onNavigate={navigate}
       hrefForScreen={hrefForScreen}
+      onSignOut={handleSignOut}
     >
       <ErrorBoundary
         key={activeScreen}
