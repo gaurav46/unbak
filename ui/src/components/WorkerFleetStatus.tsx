@@ -11,6 +11,7 @@ import { useSystemStatus, useSystemWorkers } from '../api/hooks';
 import type { WorkerHealthStatus, WorkerStatus } from '../api/types';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import type { AppRoute } from '../lib/router';
+import { ScrollableRegion } from './ScrollableRegion';
 
 export function formatWorkerUptime(uptimeSecs: number): string {
   if (!Number.isFinite(uptimeSecs) || uptimeSecs <= 0) return '0s';
@@ -239,7 +240,11 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
               </div>
             </div>
           ) : (
-            <div className="divide-y divide-slate-200 max-h-72 overflow-y-auto">
+            <ScrollableRegion
+              axis="y"
+              ariaLabel="Tracked unbak-worker instances"
+              className="divide-y divide-slate-200 max-h-72"
+            >
               {workers.map((worker) => {
                 const badge = workerHealthBadgeMeta(worker.status);
                 const activityLabel = formatWorkerActivity(worker);
@@ -281,7 +286,7 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
                   </div>
                 );
               })}
-            </div>
+            </ScrollableRegion>
           )}
 
           {staleCount > 0 && (

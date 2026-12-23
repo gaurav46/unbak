@@ -162,4 +162,48 @@ describe('WorkerFleetStatus and System Status', () => {
     expect(await screen.findByTestId('worker-offline-remediation')).toBeInTheDocument();
     expect(screen.getByText(/unbak-worker --server/i)).toBeInTheDocument();
   });
+
+  it('exposes the popover worker list as a keyboard-focusable scrollable region without dismissing on Tab', async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    setMockWorkers(
+      Array.from({ length: 8 }, (_, index) => ({
+        worker_id: `worker-fleet-${index + 1}`,
+        status: 'online' as const,
+        first_seen_at: new Date(now - 3600_000).toISOString(),
+        last_seen_at: new Date(now - 2_000).toISOString(),
+        uptime_secs: 3600 + index * 60,
+        activity_kind: index % 2 === 0 ? ('partition' as const) : ('idle' as const),
+        active_job_id: index % 2 === 0 ? `run-fleet-${index + 1}` : null,
+      })),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const pill = await screen.findByTestId('worker-fleet-header-pill');
+    await screen.findByText(/workers:\s*8 online/i);
+    await user.click(pill);
+
+    const popover = await screen.findByTestId('system-status-popover');
+    expect(await within(popover).findByText('worker-fleet-1')).toBeInTheDocument();
+    expect(within(popover).getByText('worker-fleet-8')).toBeInTheDocument();
+
+    const workerRegion = within(popover).getByRole('region', {
+      name: 'Tracked unbak-worker instances',
+    });
+    expect(workerRegion).toHaveAttribute('tabindex', '0');
+    expect(workerRegion).toHaveClass('overflow-y-auto');
+
+    const openTabButton = within(popover).getByRole('button', {
+      name: /open system status tab/i,
+    });
+    openTabButton.focus();
+    expect(openTabButton).toHaveFocus();
+
+    await user.tab();
+    expect(workerRegion).toHaveFocus();
+    expect(screen.getByTestId('system-status-popover')).toBeInTheDocument();
+    expect(pill).toHaveAttribute('aria-expanded', 'true');
+  });
 });
