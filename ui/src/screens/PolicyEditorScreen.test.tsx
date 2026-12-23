@@ -2097,9 +2097,11 @@ describe('PolicyEditorScreen', () => {
       await within(presetSelect).findByRole('option', { name: /clinical dob 45d v2/i }),
     ).toBeInTheDocument();
 
-    await user.click(
-      within(drawer).getByRole('button', { name: /delete preset clinical dob 45d v2/i }),
-    );
+    await user.click(within(drawer).getByRole('button', { name: /^delete$/i }));
+    const deleteConfirmGroup = within(drawer).getByRole('group', {
+      name: /confirm delete preset clinical dob 45d v2/i,
+    });
+    await user.click(within(deleteConfirmGroup).getByRole('button', { name: /confirm delete/i }));
     await waitFor(() => {
       expect(
         within(presetSelect).queryByRole('option', { name: /clinical dob 45d v2/i }),
