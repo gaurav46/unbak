@@ -24,18 +24,16 @@ use crate::lob::{
 };
 use crate::page::Page;
 use crate::page_compression::{
-    PageCompressionInfo, PageCompressionInfoRef, ResolvedPageColumn, is_page_compressed,
-    resolve_page_cd_column_ref,
+    PageCompressionInfoRef, ResolvedPageColumn, is_page_compressed, resolve_page_cd_column_ref,
 };
 use crate::record::{ParsedRecord, parse_record};
 use crate::record_cd::{
-    CdColumnValue, CdRecordScratch, ParsedCdRecord, ParsedCdRecordRef, decode_cd_bigint,
-    decode_cd_char_into, decode_cd_date, decode_cd_datetime_us, decode_cd_datetime2_ns,
-    decode_cd_datetime2_us, decode_cd_decimal, decode_cd_fixed_binary, decode_cd_float,
-    decode_cd_int, decode_cd_money, decode_cd_nchar_into, decode_cd_real,
-    decode_cd_smalldatetime_us, decode_cd_smallint, decode_cd_smallmoney, decode_cd_time_ns,
-    decode_cd_tinyint, decode_cd_uniqueidentifier, is_cd_record, parse_cd_record_into,
-    parse_cd_record_page_into,
+    CdColumnValue, CdRecordScratch, ParsedCdRecordRef, decode_cd_bigint, decode_cd_char_into,
+    decode_cd_date, decode_cd_datetime_us, decode_cd_datetime2_ns, decode_cd_datetime2_us,
+    decode_cd_decimal, decode_cd_fixed_binary, decode_cd_float, decode_cd_int, decode_cd_money,
+    decode_cd_nchar_into, decode_cd_real, decode_cd_smalldatetime_us, decode_cd_smallint,
+    decode_cd_smallmoney, decode_cd_time_ns, decode_cd_tinyint, decode_cd_uniqueidentifier,
+    is_cd_record, parse_cd_record_into, parse_cd_record_page_into,
 };
 use crate::values::{
     decode_bigint, decode_bit, decode_cp1252_into, decode_date, decode_datetime_us,
@@ -326,7 +324,7 @@ impl ProjectedBatchBuilder {
         let hdr = page.header();
         let max_cd_col = self.max_projected_cd_ordinal();
         let page_ci = if is_page_compressed(page) {
-            Some(PageCompressionInfo::parse_into(
+            Some(PageCompressionInfoRef::parse_into(
                 page,
                 cd_bit_mask,
                 max_cd_col,
@@ -419,33 +417,6 @@ impl ProjectedBatchBuilder {
         Ok(live_seen)
     }
 
-    /// Decode ONLY the projected columns of a SQL Server `ROW`-compressed (`CD`) record without a
-    /// LOB store.
-    ///
-    /// # Errors
-    /// Returns [`BakError`] if a projected column fails CD parsing or wire decoding.
-    pub fn append_cd_record(&mut self, record: &ParsedCdRecord<'_>) -> BakResult<()> {
-        self.append_cd_record_with_lob(record, None, DEFAULT_MAX_LOB_BYTES, None)
-    }
-
-    /// Decode ONLY the projected columns of a SQL Server `ROW`-compressed (`CD`) record,
-    /// resolving any projected complex long-region row-overflow/LOB pointers through `lob_store`.
-    ///
-    /// Unselected columns are never decoded or LOB-resolved (ADR 0006).
-    ///
-    /// # Errors
-    /// Returns [`BakError`] if a projected column fails CD parsing, LOB resolution, or wire
-    /// decoding.
-    pub fn append_cd_record_with_lob(
-        &mut self,
-        record: &ParsedCdRecord<'_>,
-        lob_store: Option<&LobPageStore<'_>>,
-        max_lob_bytes: usize,
-        budget: Option<&ByteBudget>,
-    ) -> BakResult<()> {
-        self.append_cd_record_ref_with_lob(record.as_ref(), lob_store, max_lob_bytes, budget)
-    }
-
     /// Decode ONLY the projected columns of a borrowed SQL Server `ROW`-compressed (`CD`) record
     /// backed by a reusable [`CdRecordScratch`], resolving any projected complex long-region
     /// row-overflow/LOB pointers through `lob_store`.
@@ -470,24 +441,6 @@ impl ProjectedBatchBuilder {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn append_cd_record_with_lob_reserve(
-        &mut self,
-        record: &ParsedCdRecord<'_>,
-        lob_store: Option<&mut LobStoreRef<'_>>,
-        max_lob_bytes: usize,
-        budget: Option<&ByteBudget>,
-        lob_reserved_bytes: usize,
-    ) -> BakResult<()> {
-        self.append_cd_record_ref_with_lob_reserve(
-            record.as_ref(),
-            lob_store,
-            max_lob_bytes,
-            budget,
-            lob_reserved_bytes,
-        )
-    }
-
     pub(crate) fn append_cd_record_ref_with_lob_reserve(
         &mut self,
         record: ParsedCdRecordRef<'_, '_>,
@@ -503,33 +456,6 @@ impl ProjectedBatchBuilder {
             max_lob_bytes,
             budget,
             lob_reserved_bytes,
-        )
-    }
-
-    /// Decode ONLY the projected columns of a SQL Server `PAGE`-compressed `CD` record, resolving
-    /// `0xB` page dictionary & column prefix symbols through `ci` and optional complex pointers
-    /// through `lob_store`.
-    ///
-    /// Unselected columns are never dictionary-looked-up, prefix-expanded, decoded, or
-    /// LOB-resolved (ADR 0006).
-    ///
-    /// # Errors
-    /// Returns [`BakError`] if a projected column fails PAGE symbol expansion, LOB resolution, or
-    /// wire decoding.
-    pub fn append_page_cd_record_with_lob(
-        &mut self,
-        record: &ParsedCdRecord<'_>,
-        ci: &PageCompressionInfo<'_>,
-        lob_store: Option<&LobPageStore<'_>>,
-        max_lob_bytes: usize,
-        budget: Option<&ByteBudget>,
-    ) -> BakResult<()> {
-        self.append_page_cd_record_ref_with_lob(
-            record.as_ref(),
-            ci.as_ref(),
-            lob_store,
-            max_lob_bytes,
-            budget,
         )
     }
 
@@ -556,26 +482,6 @@ impl ProjectedBatchBuilder {
             max_lob_bytes,
             budget,
             0,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn append_page_cd_record_with_lob_reserve(
-        &mut self,
-        record: &ParsedCdRecord<'_>,
-        ci: &PageCompressionInfo<'_>,
-        lob_store: Option<&mut LobStoreRef<'_>>,
-        max_lob_bytes: usize,
-        budget: Option<&ByteBudget>,
-        lob_reserved_bytes: usize,
-    ) -> BakResult<()> {
-        self.append_page_cd_record_ref_with_lob_reserve(
-            record.as_ref(),
-            ci.as_ref(),
-            lob_store,
-            max_lob_bytes,
-            budget,
-            lob_reserved_bytes,
         )
     }
 
@@ -1119,7 +1025,6 @@ mod tests {
     };
     use crate::page::PAGE_SIZE;
     use crate::record::parse_record;
-    use crate::record_cd::{parse_cd_record, parse_cd_record_page};
 
     #[allow(clippy::too_many_arguments)]
     fn make_col(
@@ -1343,14 +1248,17 @@ mod tests {
             short_txt,
             &[(long_txt, false), (&lob_ptr, true)],
         );
-        let row_cd = parse_cd_record(&row_cd_bytes, &bit_mask, 1, 101, 0).expect("parse row cd");
+        let mut cd_scratch = CdRecordScratch::new();
+        let row_cd =
+            parse_cd_record_into(&row_cd_bytes, &bit_mask, 1, 101, 0, None, &mut cd_scratch)
+                .expect("parse row cd");
         let budget = ByteBudget::new(4096).expect("budget");
 
         let mut row_builder = ProjectedBatchBuilder::new(schema, &cols).expect("b");
         let mut store_ref = LobStoreRef::Borrowed(&lob_store);
         row_builder
-            .append_cd_record_with_lob_reserve(
-                &row_cd,
+            .append_cd_record_ref_with_lob_reserve(
+                row_cd,
                 Some(&mut store_ref),
                 DEFAULT_MAX_LOB_BYTES,
                 Some(&budget),
@@ -1392,8 +1300,16 @@ mod tests {
 
         let ci_bytes =
             crate::page_compression::build_ci_bytes(None, &[dict_entry], 1).expect("ci bytes");
-        let ci =
-            PageCompressionInfo::parse_ci_bytes(&ci_bytes, &bit_mask, 1, 102).expect("parse ci");
+        let mut anchor_scratch = CdRecordScratch::new();
+        let ci = PageCompressionInfoRef::parse_ci_bytes_into(
+            &ci_bytes,
+            &bit_mask,
+            1,
+            102,
+            None,
+            &mut anchor_scratch,
+        )
+        .expect("parse ci");
         let dict_sym = [0x80u8]; // PAGE_SYM_COMPACT_DICT_BIT | index 0
 
         let page_cd_bytes = craft_cd_record_with_flags(
@@ -1401,16 +1317,18 @@ mod tests {
             &[],
             &[(&dict_sym, false), (long_txt, false), (&lob_ptr, true)],
         );
+        let mut row_scratch = CdRecordScratch::new();
         let page_cd =
-            parse_cd_record_page(&page_cd_bytes, &bit_mask, 1, 102, 1).expect("parse page cd");
+            parse_cd_record_page_into(&page_cd_bytes, &bit_mask, 1, 102, 1, None, &mut row_scratch)
+                .expect("parse page cd");
         let budget = ByteBudget::new(4096).expect("budget");
 
         let mut page_builder = ProjectedBatchBuilder::new(schema, &cols).expect("pb");
         let mut store_ref = LobStoreRef::Borrowed(&lob_store);
         page_builder
-            .append_page_cd_record_with_lob_reserve(
-                &page_cd,
-                &ci,
+            .append_page_cd_record_ref_with_lob_reserve(
+                page_cd,
+                ci,
                 Some(&mut store_ref),
                 DEFAULT_MAX_LOB_BYTES,
                 Some(&budget),
@@ -1456,12 +1374,16 @@ mod tests {
         )]));
         let txt_schema = Arc::new(Schema::new(vec![Field::new("notes", DataType::Utf8, true)]));
 
+        let mut cd_scratch = CdRecordScratch::new();
+
         // 1) Bit value encountered for non-bit Arrow builder.
         let bit_rec_bytes = craft_cd_record_with_flags(&[0x2], &[], &[]);
-        let bit_rec = parse_cd_record(&bit_rec_bytes, &[true], 1, 200, 0).expect("parse");
+        let bit_rec =
+            parse_cd_record_into(&bit_rec_bytes, &[true], 1, 200, 0, None, &mut cd_scratch)
+                .expect("parse");
         let mut b = ProjectedBatchBuilder::new(int_schema, &[int_col]).expect("b");
         assert!(matches!(
-            b.append_cd_record(&bit_rec),
+            b.append_cd_record_ref_with_lob(bit_rec, None, DEFAULT_MAX_LOB_BYTES, None),
             Err(BakError::InvalidValue {
                 detail: "CD bit value encountered for non-bit Arrow builder",
                 ..
@@ -1470,13 +1392,21 @@ mod tests {
 
         // 2) Long column on Bit column must fail even when is_complex == false.
         let long_inline_bytes = craft_cd_record_with_flags(&[0xa], &[], &[(b"\x01", false)]);
-        let long_inline_rec =
-            parse_cd_record(&long_inline_bytes, &[true], 1, 201, 0).expect("parse");
+        let long_inline_rec = parse_cd_record_into(
+            &long_inline_bytes,
+            &[true],
+            1,
+            201,
+            0,
+            None,
+            &mut cd_scratch,
+        )
+        .expect("parse");
         let mut b_bit =
             ProjectedBatchBuilder::new(Arc::clone(&bit_schema), std::slice::from_ref(&bit_col))
                 .expect("b_bit");
         assert!(matches!(
-            b_bit.append_cd_record(&long_inline_rec),
+            b_bit.append_cd_record_ref_with_lob(long_inline_rec, None, DEFAULT_MAX_LOB_BYTES, None),
             Err(BakError::InvalidValue {
                 detail: "CD long column is invalid for bit column",
                 ..
@@ -1486,10 +1416,17 @@ mod tests {
         // 3) Complex long column on Bit column.
         let lob_ptr = build_row_overflow_ptr(720, 12);
         let complex_bytes = craft_cd_record_with_flags(&[0xa], &[], &[(&lob_ptr, true)]);
-        let complex_rec_bit = parse_cd_record(&complex_bytes, &[true], 1, 202, 0).expect("parse");
+        let complex_rec_bit =
+            parse_cd_record_into(&complex_bytes, &[true], 1, 202, 0, None, &mut cd_scratch)
+                .expect("parse");
         let mut b_bit_complex = ProjectedBatchBuilder::new(bit_schema, &[bit_col]).expect("b");
         assert!(matches!(
-            b_bit_complex.append_cd_record(&complex_rec_bit),
+            b_bit_complex.append_cd_record_ref_with_lob(
+                complex_rec_bit,
+                None,
+                DEFAULT_MAX_LOB_BYTES,
+                None,
+            ),
             Err(BakError::InvalidValue {
                 detail: "CD long column is invalid for bit column",
                 ..
@@ -1497,12 +1434,14 @@ mod tests {
         ));
 
         // 4) Complex column without LobPageStore.
-        let complex_rec_txt = parse_cd_record(&complex_bytes, &[false], 1, 203, 0).expect("parse");
+        let complex_rec_txt =
+            parse_cd_record_into(&complex_bytes, &[false], 1, 203, 0, None, &mut cd_scratch)
+                .expect("parse");
         let mut b_txt =
             ProjectedBatchBuilder::new(Arc::clone(&txt_schema), std::slice::from_ref(&txt_col))
                 .expect("b_txt");
         assert!(matches!(
-            b_txt.append_cd_record(&complex_rec_txt),
+            b_txt.append_cd_record_ref_with_lob(complex_rec_txt, None, DEFAULT_MAX_LOB_BYTES, None),
             Err(BakError::UnsupportedFeature {
                 detail: "complex CD row-overflow/LOB column encountered without LobPageStore",
             })
@@ -1510,10 +1449,12 @@ mod tests {
 
         // 5) PageSymbol (0xB) without PAGE CI context.
         let sym_bytes = craft_cd_record_with_flags(&[0xb], &[], &[(&[0x80u8], false)]);
-        let sym_rec = parse_cd_record_page(&sym_bytes, &[false], 1, 204, 0).expect("parse");
+        let sym_rec =
+            parse_cd_record_page_into(&sym_bytes, &[false], 1, 204, 0, None, &mut cd_scratch)
+                .expect("parse");
         let mut b_sym = ProjectedBatchBuilder::new(txt_schema, &[txt_col]).expect("b_sym");
         assert!(matches!(
-            b_sym.append_cd_record(&sym_rec),
+            b_sym.append_cd_record_ref_with_lob(sym_rec, None, DEFAULT_MAX_LOB_BYTES, None),
             Err(BakError::UnsupportedFeature {
                 detail: "PAGE compression dictionary symbols (CD 0xB) require PAGE CI context",
             })
@@ -1536,16 +1477,42 @@ mod tests {
 
         let ci_bytes =
             crate::page_compression::build_ci_bytes(None, &[b"D0"], 1).expect("ci bytes");
-        let ci_non_bit =
-            PageCompressionInfo::parse_ci_bytes(&ci_bytes, &[false], 1, 200).expect("ci");
-        let ci_bit = PageCompressionInfo::parse_ci_bytes(&ci_bytes, &[true], 1, 200).expect("ci");
+        let mut anchor_non_bit_scratch = CdRecordScratch::new();
+        let ci_non_bit = PageCompressionInfoRef::parse_ci_bytes_into(
+            &ci_bytes,
+            &[false],
+            1,
+            200,
+            None,
+            &mut anchor_non_bit_scratch,
+        )
+        .expect("ci");
+        let mut anchor_bit_scratch = CdRecordScratch::new();
+        let ci_bit = PageCompressionInfoRef::parse_ci_bytes_into(
+            &ci_bytes,
+            &[true],
+            1,
+            200,
+            None,
+            &mut anchor_bit_scratch,
+        )
+        .expect("ci");
+        let mut row_scratch = CdRecordScratch::new();
 
         // 1) Bit value encountered for non-bit Arrow builder.
         let bit_rec_bytes = craft_cd_record_with_flags(&[0x2], &[], &[]);
-        let bit_rec = parse_cd_record(&bit_rec_bytes, &[true], 1, 200, 0).expect("parse");
+        let bit_rec =
+            parse_cd_record_into(&bit_rec_bytes, &[true], 1, 200, 0, None, &mut row_scratch)
+                .expect("parse");
         let mut pb = ProjectedBatchBuilder::new(int_schema, &[int_col]).expect("pb");
         assert!(matches!(
-            pb.append_page_cd_record_with_lob(&bit_rec, &ci_bit, None, DEFAULT_MAX_LOB_BYTES, None),
+            pb.append_page_cd_record_ref_with_lob(
+                bit_rec,
+                ci_bit,
+                None,
+                DEFAULT_MAX_LOB_BYTES,
+                None,
+            ),
             Err(BakError::InvalidValue {
                 detail: "PAGE CD bit value encountered for non-bit Arrow builder",
                 ..
@@ -1555,12 +1522,14 @@ mod tests {
         // 2) Complex column on Bit column.
         let lob_ptr = build_row_overflow_ptr(720, 12);
         let complex_bytes = craft_cd_record_with_flags(&[0xa], &[], &[(&lob_ptr, true)]);
-        let complex_rec_bit = parse_cd_record(&complex_bytes, &[true], 1, 202, 0).expect("parse");
+        let complex_rec_bit =
+            parse_cd_record_into(&complex_bytes, &[true], 1, 202, 0, None, &mut row_scratch)
+                .expect("parse");
         let mut pb_bit_complex = ProjectedBatchBuilder::new(bit_schema, &[bit_col]).expect("pb");
         assert!(matches!(
-            pb_bit_complex.append_page_cd_record_with_lob(
-                &complex_rec_bit,
-                &ci_bit,
+            pb_bit_complex.append_page_cd_record_ref_with_lob(
+                complex_rec_bit,
+                ci_bit,
                 None,
                 DEFAULT_MAX_LOB_BYTES,
                 None,
@@ -1572,12 +1541,14 @@ mod tests {
         ));
 
         // 3) Complex column without LobPageStore.
-        let complex_rec_txt = parse_cd_record(&complex_bytes, &[false], 1, 203, 0).expect("parse");
+        let complex_rec_txt =
+            parse_cd_record_into(&complex_bytes, &[false], 1, 203, 0, None, &mut row_scratch)
+                .expect("parse");
         let mut pb_txt = ProjectedBatchBuilder::new(txt_schema, &[txt_col]).expect("pb_txt");
         assert!(matches!(
-            pb_txt.append_page_cd_record_with_lob(
-                &complex_rec_txt,
-                &ci_non_bit,
+            pb_txt.append_page_cd_record_ref_with_lob(
+                complex_rec_txt,
+                ci_non_bit,
                 None,
                 DEFAULT_MAX_LOB_BYTES,
                 None,

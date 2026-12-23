@@ -1,4 +1,4 @@
-import { useRef, useState, type SubmitEvent } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -19,6 +19,7 @@ import {
   RotateCcw,
   ScanSearch,
   Search,
+  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
@@ -138,6 +139,7 @@ const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
 ];
 
 const RUNS_PAGE_SIZE = 50;
+const EMPTY_SELECTED_PIPELINE_IDS: ReadonlySet<string> = new Set();
 
 function formatRunDuration(run: Pick<Run, 'started_at' | 'finished_at'>): string {
   if (!run.finished_at) return 'In progress';
@@ -268,8 +270,49 @@ export function PipelinesRunsScreen({
     q: debouncedPipelineSearch || undefined,
     schedule_status: pipelineScheduleFilter || undefined,
   });
-  const filteredPipelines = filteredPipelinesQuery.data ?? [];
+  const filteredPipelines = useMemo(
+    () => filteredPipelinesQuery.data ?? [],
+    [filteredPipelinesQuery.data],
+  );
   const hasPipelineFilters = Boolean(trimmedPipelineSearch || pipelineScheduleFilter);
+  const visiblePipelineIds = useMemo(
+    () => new Set(filteredPipelines.map((pipe) => pipe.id)),
+    [filteredPipelines],
+  );
+  const visiblePipelineIdsRef = useRef<ReadonlySet<string>>(visiblePipelineIds);
+  useEffect(() => {
+    visiblePipelineIdsRef.current = visiblePipelineIds;
+  }, [visiblePipelineIds]);
+  const visibleSelectedPipelineIds = useMemo(() => {
+    if (selectedPipelineIds.size === 0 || visiblePipelineIds.size === 0) {
+      return EMPTY_SELECTED_PIPELINE_IDS;
+    }
+    const visibleSelected = new Set<string>();
+    for (const id of selectedPipelineIds) {
+      if (visiblePipelineIds.has(id)) {
+        visibleSelected.add(id);
+      }
+    }
+    return visibleSelected;
+  }, [selectedPipelineIds, visiblePipelineIds]);
+  const isFilteredPipelinesSettled =
+    filteredPipelinesQuery.isSuccess &&
+    !filteredPipelinesQuery.isFetching &&
+    !filteredPipelinesQuery.isPlaceholderData &&
+    trimmedPipelineSearch === debouncedPipelineSearch;
+  const hiddenSelectedCount = selectedPipelineIds.size - visibleSelectedPipelineIds.size;
+  const [lastPrunedSelection, setLastPrunedSelection] = useState<{
+    id: number;
+    count: number;
+  } | null>(null);
+  const lastAnnouncedPruneIdRef = useRef(0);
+  if (isFilteredPipelinesSettled && hiddenSelectedCount > 0) {
+    setSelectedPipelineIds(new Set(visibleSelectedPipelineIds));
+    setLastPrunedSelection((prev) => ({
+      id: (prev?.id ?? 0) + 1,
+      count: hiddenSelectedCount,
+    }));
+  }
 
   const policiesQuery = usePolicies(canReadCatalog);
   const policies = policiesQuery.data ?? [];
@@ -281,6 +324,15 @@ export function PipelinesRunsScreen({
   const updateSchedule = useUpdatePipelineSchedule();
   const bulkSchedule = useBulkUpdatePipelineSchedule();
   const announce = useLiveAnnounce();
+  useEffect(() => {
+    if (!lastPrunedSelection || lastPrunedSelection.id === lastAnnouncedPruneIdRef.current) {
+      return;
+    }
+    lastAnnouncedPruneIdRef.current = lastPrunedSelection.id;
+    announce(
+      `Cleared ${lastPrunedSelection.count} hidden ${lastPrunedSelection.count === 1 ? 'selection' : 'selections'} after updating filters.`,
+    );
+  }, [lastPrunedSelection, announce]);
   const { copiedValue: copiedId, copy } = useCopyFeedback();
   const copyRunId = (value: string) => {
     void copy(value);
@@ -545,17 +597,11 @@ export function PipelinesRunsScreen({
   };
 
   const handleSelectAllVisible = () => {
-    setSelectedPipelineIds((prev) => {
-      const next = new Set(prev);
-      for (const pipe of filteredPipelines) {
-        next.add(pipe.id);
-      }
-      return next;
-    });
+    setSelectedPipelineIds(new Set(filteredPipelines.map((pipe) => pipe.id)));
   };
 
   const pipelineSearchRef = useRef<HTMLInputElement | null>(null);
-  const isBulkScheduleBarVisible = canCreate && selectedPipelineIds.size > 0;
+  const isBulkScheduleBarVisible = canCreate && visibleSelectedPipelineIds.size > 0;
   const armBulkFocusRestore = useDismissFocusRestore({
     isVisible: isBulkScheduleBarVisible,
     returnFocusRef: pipelineSearchRef,
@@ -567,21 +613,31 @@ export function PipelinesRunsScreen({
   };
 
   const handleBulkSchedule = (scheduleEnabled: boolean) => {
-    if (selectedPipelineIds.size === 0) return;
+    if (visibleSelectedPipelineIds.size === 0) return;
     const action = scheduleEnabled ? 'resume' : 'pause';
     setActionError(null);
     setBulkScheduleResult(null);
     setPendingBulkAction(action);
     bulkSchedule.mutate(
       {
-        pipeline_ids: Array.from(selectedPipelineIds),
+        pipeline_ids: Array.from(visibleSelectedPipelineIds),
         schedule_enabled: scheduleEnabled,
       },
       {
         onSuccess: (response) => {
           setBulkScheduleResult({ action, response });
-          armBulkFocusRestore();
-          setSelectedPipelineIds(new Set());
+          const retainedFailedIds = new Set<string>();
+          for (const err of response.errors) {
+            if (visiblePipelineIdsRef.current.has(err.pipeline_id)) {
+              retainedFailedIds.add(err.pipeline_id);
+            }
+          }
+          if (retainedFailedIds.size > 0) {
+            setSelectedPipelineIds(retainedFailedIds);
+          } else {
+            armBulkFocusRestore();
+            setSelectedPipelineIds(new Set());
+          }
           const verb = scheduleEnabled ? 'Resumed' : 'Paused';
           const parts = [
             `${verb} ${response.updated.length} pipeline ${response.updated.length === 1 ? 'schedule' : 'schedules'}`,
@@ -592,7 +648,11 @@ export function PipelinesRunsScreen({
           if (response.errors.length > 0) {
             parts.push(`${response.errors.length} failed`);
           }
-          announce(`${parts.join(', ')}.`);
+          const retryNote =
+            retainedFailedIds.size > 0
+              ? ` ${retainedFailedIds.size} failed ${retainedFailedIds.size === 1 ? 'pipeline remains' : 'pipelines remain'} selected for retry.`
+              : '';
+          announce(`${parts.join(', ')}.${retryNote}`);
         },
         onError: (err) => setActionError(errorMessage(err)),
         onSettled: () => setPendingBulkAction(null),
@@ -716,10 +776,13 @@ export function PipelinesRunsScreen({
                   aria-label="Bulk schedule actions"
                   className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-3.5 py-2.5 text-xs"
                 >
-                  <span className="font-semibold text-indigo-950">
-                    {selectedPipelineIds.size}{' '}
-                    {selectedPipelineIds.size === 1 ? 'pipeline' : 'pipelines'} selected
-                  </span>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span className="font-semibold text-indigo-950">
+                      {visibleSelectedPipelineIds.size}{' '}
+                      {visibleSelectedPipelineIds.size === 1 ? 'pipeline' : 'pipelines'} selected
+                    </span>
+                    <span className="text-indigo-900/80">Scoped to visible pipelines</span>
+                  </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <OutlinedButton
                       onClick={handleSelectAllVisible}
@@ -774,50 +837,84 @@ export function PipelinesRunsScreen({
           )}
         </InlineDisclosure>
 
-        {bulkScheduleResult && (
-          <div
-            role="status"
-            className="flex items-start justify-between gap-3 rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-3 text-xs text-indigo-950"
-          >
-            <div className="space-y-1">
-              <p className="font-semibold">
-                {bulkScheduleResult.action === 'pause' ? 'Bulk pause' : 'Bulk resume'} complete:{' '}
-                {bulkScheduleResult.response.updated.length} updated
-                {bulkScheduleResult.response.skipped.length > 0
-                  ? `, ${bulkScheduleResult.response.skipped.length} skipped`
-                  : ''}
-                {bulkScheduleResult.response.errors.length > 0
-                  ? `, ${bulkScheduleResult.response.errors.length} failed`
-                  : ''}
-                .
-              </p>
-              {bulkScheduleResult.response.skipped.length > 0 && (
-                <p className="text-slate-700">
-                  Skipped:{' '}
-                  {bulkScheduleResult.response.skipped
-                    .map((s) => `${nameOf(pipelines, s.pipeline_id)} (${s.reason})`)
-                    .join('; ')}
-                </p>
-              )}
-              {bulkScheduleResult.response.errors.length > 0 && (
-                <p className="text-rose-800">
-                  Errors:{' '}
-                  {bulkScheduleResult.response.errors
-                    .map((e) => `${nameOf(pipelines, e.pipeline_id)}: ${e.message}`)
-                    .join('; ')}
-                </p>
-              )}
-            </div>
-            <button
-              type="button"
-              aria-label="Dismiss bulk schedule summary"
-              onClick={() => setBulkScheduleResult(null)}
-              className="rounded p-1 text-slate-600 hover:bg-indigo-100 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-            >
-              <X className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          </div>
-        )}
+        {bulkScheduleResult &&
+          (() => {
+            const hasErrors = bulkScheduleResult.response.errors.length > 0;
+            const retainedFailedCount = hasErrors
+              ? bulkScheduleResult.response.errors.filter((err) =>
+                  visibleSelectedPipelineIds.has(err.pipeline_id),
+                ).length
+              : 0;
+            return (
+              <div
+                role={hasErrors ? 'alert' : 'status'}
+                className={`flex items-start justify-between gap-3 rounded-lg border px-4 py-3 text-xs ${
+                  hasErrors
+                    ? 'border-rose-200 bg-rose-50 text-rose-900'
+                    : 'border-indigo-200 bg-indigo-50 text-indigo-950'
+                }`}
+              >
+                <div className="flex items-start gap-2.5">
+                  {hasErrors && (
+                    <AlertTriangle
+                      className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <div className="space-y-1">
+                    <p className="font-semibold">
+                      {bulkScheduleResult.action === 'pause' ? 'Bulk pause' : 'Bulk resume'}{' '}
+                      complete: {bulkScheduleResult.response.updated.length} updated
+                      {bulkScheduleResult.response.skipped.length > 0
+                        ? `, ${bulkScheduleResult.response.skipped.length} skipped`
+                        : ''}
+                      {hasErrors ? `, ${bulkScheduleResult.response.errors.length} failed` : ''}.
+                    </p>
+                    {bulkScheduleResult.response.skipped.length > 0 && (
+                      <p className={hasErrors ? 'text-rose-800' : 'text-slate-700'}>
+                        Skipped:{' '}
+                        {bulkScheduleResult.response.skipped
+                          .map((s) => `${nameOf(pipelines, s.pipeline_id)} (${s.reason})`)
+                          .join('; ')}
+                      </p>
+                    )}
+                    {hasErrors && (
+                      <p className="text-rose-800">
+                        Errors:{' '}
+                        {bulkScheduleResult.response.errors.map((e, idx) => (
+                          <Fragment key={`${e.pipeline_id}-${e.code}`}>
+                            {idx > 0 ? '; ' : ''}
+                            <span className="font-mono">
+                              {nameOf(pipelines, e.pipeline_id)}
+                            </span>: {e.message}
+                          </Fragment>
+                        ))}
+                      </p>
+                    )}
+                    {retainedFailedCount > 0 && (
+                      <p className="text-rose-800">
+                        {retainedFailedCount} failed{' '}
+                        {retainedFailedCount === 1 ? 'pipeline remains' : 'pipelines remain'}{' '}
+                        selected for retry.
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Dismiss bulk schedule summary"
+                  onClick={() => setBulkScheduleResult(null)}
+                  className={`rounded p-1 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 ${
+                    hasErrors
+                      ? 'text-rose-700 hover:bg-rose-100 focus-visible:outline-rose-600'
+                      : 'text-slate-600 hover:bg-indigo-100 focus-visible:outline-indigo-600'
+                  }`}
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            );
+          })()}
 
         {actionError && (
           <div
@@ -918,7 +1015,7 @@ export function PipelinesRunsScreen({
                 showWarningStreak &&
                 (Boolean(pipe.failure_warning_sent_at) ||
                   pipe.consecutive_failures >= (pipe.failure_warning_count ?? 0));
-              const isSelected = selectedPipelineIds.has(pipe.id);
+              const isSelected = visibleSelectedPipelineIds.has(pipe.id);
               return (
                 <InlineDisclosure
                   key={pipe.id}
@@ -1897,6 +1994,26 @@ function serializeScheduleTimezone(mode: ScheduleMode, timezone: string): string
   return !trimmed || trimmed === 'UTC' ? null : trimmed;
 }
 
+function validateScheduleCron(
+  mode: ScheduleMode,
+  cron: string,
+  timezone: string,
+): {
+  trimmedCron: string;
+  validation: ReturnType<typeof validateCronExpression> | null;
+  cronError: string | null;
+  isCronInvalid: boolean;
+} {
+  const trimmedCron = mode === 'manual' ? '' : cron.trim();
+  const validation =
+    mode !== 'manual' && trimmedCron
+      ? validateCronExpression(trimmedCron, undefined, timezone)
+      : null;
+  const cronError = validation !== null && !validation.valid ? validation.error : null;
+  const isCronInvalid = (mode === 'cron' && trimmedCron === '') || cronError !== null;
+  return { trimmedCron, validation, cronError, isCronInvalid };
+}
+
 const SCHEDULE_MODE_TABS: readonly TabItem<ScheduleMode>[] = [
   { id: 'manual', label: 'Manual' },
   { id: 'scheduled', label: 'Scheduled' },
@@ -1922,12 +2039,7 @@ function ScheduleEditorFields({
   onCronChange: (nextCron: string) => void;
   onTimezoneChange: (nextTimezone: string) => void;
 }) {
-  const trimmedCron = cron.trim();
-  const validation =
-    mode !== 'manual' && trimmedCron
-      ? validateCronExpression(trimmedCron, undefined, timezone)
-      : null;
-  const cronError = validation !== null && !validation.valid ? validation.error : null;
+  const { trimmedCron, validation, cronError } = validateScheduleCron(mode, cron, timezone);
   const tzOptions = getTimeZoneOptions(timezone);
   const selectedPreset = findSchedulePreset(trimmedCron);
 
@@ -2122,14 +2234,11 @@ function ClonePipelineModal({
       : (approvedVersions[0]?.version ??
         (source && policyId === source.policy_id ? source.policy_version : null));
 
-  const trimmedCron = scheduleMode === 'manual' ? '' : scheduleCron.trim();
-  const cronValidation =
-    scheduleMode !== 'manual' && trimmedCron
-      ? validateCronExpression(trimmedCron, undefined, scheduleTimezone)
-      : null;
-  const isCronInvalid =
-    (scheduleMode === 'cron' && trimmedCron === '') ||
-    (cronValidation !== null && !cronValidation.valid);
+  const { trimmedCron, isCronInvalid } = validateScheduleCron(
+    scheduleMode,
+    scheduleCron,
+    scheduleTimezone,
+  );
   const effectiveEnabled = trimmedCron !== '' && scheduleEnabled;
 
   if (!source) return null;
@@ -2148,7 +2257,7 @@ function ClonePipelineModal({
       focusFieldById('clone-pipeline-schedule-cron');
       return;
     }
-    if (effectiveVersion === null) return;
+    if (approvedVersionsQuery.isLoading || effectiveVersion === null) return;
     setError(null);
     clonePipeline.mutate(
       {
@@ -2219,7 +2328,12 @@ function ClonePipelineModal({
           </OutlinedButton>
           <ActionButton
             type="submit"
-            disabled={!name.trim() || effectiveVersion === null || isCronInvalid}
+            disabled={
+              !name.trim() ||
+              approvedVersionsQuery.isLoading ||
+              effectiveVersion === null ||
+              isCronInvalid
+            }
             pending={clonePipeline.isPending}
             pendingLabel="Cloning…"
             className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
@@ -2276,7 +2390,13 @@ function ClonePipelineModal({
         <label className="block">
           <span className="font-medium text-slate-700">Policy version (approved)</span>
           <Select
-            value={effectiveVersion !== null ? String(effectiveVersion) : ''}
+            value={
+              approvedVersionsQuery.isLoading
+                ? ''
+                : effectiveVersion !== null
+                  ? String(effectiveVersion)
+                  : ''
+            }
             disabled={approvedVersionsQuery.isLoading || effectiveVersion === null}
             onChange={(e) => {
               const parsed = Number.parseInt(e.target.value, 10);
@@ -2285,7 +2405,7 @@ function ClonePipelineModal({
             className="mt-1 w-full rounded-md px-2.5 py-1.5"
           >
             {approvedVersionsQuery.isLoading ? (
-              <option value={String(source.policy_version)}>Loading approved versions…</option>
+              <option value="">Loading approved versions…</option>
             ) : approvedVersions.length === 0 ? (
               <option value="">No approved versions</option>
             ) : (
@@ -2388,14 +2508,11 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
         },
       ];
 
-  const trimmedCron = scheduleMode === 'manual' ? '' : scheduleCron.trim();
-  const cronValidation =
-    scheduleMode !== 'manual' && trimmedCron
-      ? validateCronExpression(trimmedCron, undefined, scheduleTimezone)
-      : null;
-  const isCronInvalid =
-    (scheduleMode === 'cron' && trimmedCron === '') ||
-    (cronValidation !== null && !cronValidation.valid);
+  const { trimmedCron, isCronInvalid } = validateScheduleCron(
+    scheduleMode,
+    scheduleCron,
+    scheduleTimezone,
+  );
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -2589,12 +2706,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   );
   const [error, setError] = useState<string | null>(null);
 
-  const trimmedCron = mode === 'manual' ? '' : cronInput.trim();
-  const validation =
-    mode !== 'manual' && trimmedCron
-      ? validateCronExpression(trimmedCron, undefined, timezone)
-      : null;
-  const cronError = validation && !validation.valid ? validation.error : null;
+  const { trimmedCron, isCronInvalid } = validateScheduleCron(mode, cronInput, timezone);
   const effectiveEnabled = trimmedCron !== '' && enabled;
   const cronFieldId = `inline-schedule-cron-${pipeline.id}`;
 
@@ -2618,12 +2730,12 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     }
   }
 
-  const canSave = (trimmedCron === '' || Boolean(validation?.valid)) && guardrailError === null;
+  const canSave = !isCronInvalid && guardrailError === null;
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!canSave) {
-      if (cronError) {
+      if (isCronInvalid) {
         focusFieldById(cronFieldId);
       }
       return;
@@ -2842,14 +2954,7 @@ function CreatePipelineForm({
     !approvedVersionsQuery.error &&
     approvedVersions.length === 0;
 
-  const trimmedCron = scheduleMode === 'manual' ? '' : cron.trim();
-  const cronValidation =
-    scheduleMode !== 'manual' && trimmedCron
-      ? validateCronExpression(trimmedCron, undefined, scheduleTimezone)
-      : null;
-  const isCronInvalid =
-    (scheduleMode === 'cron' && trimmedCron === '') ||
-    (cronValidation !== null && !cronValidation.valid);
+  const { trimmedCron, isCronInvalid } = validateScheduleCron(scheduleMode, cron, scheduleTimezone);
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -3163,6 +3268,7 @@ function RunDetail({
   const total = run.partitions.length;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   const report = reportQuery.data;
+  const leakScanFailed = report?.leak_scan_passed === false;
   const isCopied = copiedId === run.id;
   const runLinkUrl = buildAbsoluteRouteUrl({
     screen: 'pipelines',
@@ -3700,14 +3806,20 @@ function RunDetail({
       {committed && (
         <section
           aria-labelledby="compliance-heading"
-          className="print-compliance-section rounded-xl border border-emerald-200 bg-white p-4 sm:p-5 shadow-xs space-y-3"
+          className={`print-compliance-section rounded-xl border bg-white p-4 sm:p-5 shadow-xs space-y-3 ${
+            leakScanFailed ? 'print-compliance-failed border-rose-300' : 'border-emerald-200'
+          }`}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3
               id="compliance-heading"
               className="flex items-center gap-2 text-sm font-semibold text-slate-900"
             >
-              <FileCheck className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+              {leakScanFailed ? (
+                <ShieldAlert className="h-4 w-4 text-rose-600" aria-hidden="true" />
+              ) : (
+                <FileCheck className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+              )}
               Compliance report
             </h3>
             {report && (
@@ -3773,11 +3885,26 @@ function RunDetail({
                   {formatTimestamp(report.created_at)}
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-700">
-                  <div className="flex items-center gap-1.5">
-                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
-                    Canary leak scan:{' '}
-                    <strong>{report.leak_scan_passed ? 'passed' : 'FAILED'}</strong>
-                  </div>
+                  {leakScanFailed ? (
+                    <div
+                      role="alert"
+                      className="flex items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1.5 font-medium text-rose-900"
+                    >
+                      <ShieldAlert
+                        className="h-3.5 w-3.5 shrink-0 text-rose-600"
+                        aria-hidden="true"
+                      />
+                      Canary leak scan: <strong>FAILED</strong>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      <ShieldCheck
+                        className="h-3.5 w-3.5 shrink-0 text-emerald-600"
+                        aria-hidden="true"
+                      />
+                      Canary leak scan: <strong>passed</strong>
+                    </div>
+                  )}
                   <div>
                     Fuzzy pages measured: <strong>{report.fuzzy_pages_measured}</strong>
                   </div>

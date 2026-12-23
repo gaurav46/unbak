@@ -428,11 +428,12 @@ specification are in [testdata/README.md](../testdata/README.md).
 
 ### 6.3 Docker-backed integration tests
 
-These are `#[ignore]` tests. The fast ones are named `smoke_*` and run on every PR; the nightly
-workflow runs all of them. They start their own containers with the `docker` CLI:
+These are `#[ignore]` tests. The fast ones are named `smoke_*` and run on every PR (in parallel
+with `rust`, scoped to the `smoke_`-bearing crates enforced by `.github/scripts/check_ignored_tests.py`);
+the nightly workflow runs all of them. They start their own containers with the `docker` CLI:
 
 ```bash
-cargo test --workspace --all-features --locked -- --ignored smoke_
+cargo test -p sink-clickhouse -p unbak-testkit -p unbak-worker --all-features --locked -- --ignored smoke_
 ```
 
 ```bash
@@ -465,7 +466,13 @@ cargo bench -p unbak-deid --bench deid_batch_throughput
 cargo bench -p unbak-deid --bench deid_throughput_50k
 cargo bench -p unbak-server --bench list_runs_latency
 cargo bench -p unbak-server --bench lease_partition_contention
+cargo bench -p unbak-server --bench run_logs_contention
+cargo bench -p unbak-server --bench complete_partition_contention
 cargo bench -p unbak-worker --bench deid_pipeline_overlap
+cargo bench -p unbak-worker --bench kept_key_store_spilled_reads
+cargo bench -p unbak-worker --bench subset_hot_path
+cargo bench -p unbak-worker --bench wave_shared_pool
+cargo bench -p unbak-worker --bench work_claim_roundtrips
 ```
 
 ### 6.6 UI end-to-end
@@ -484,7 +491,7 @@ If you edited `docs/deck/source/`, rebuild the deck and commit the result (CI ch
 python3 docs/deck/build.py
 ```
 
-Check doc-sync contracts (`.github/CODEOWNERS` paths, UI screen inventory and screen counts in `ui/README.md`, plan docs, and deck slides, classification labels, RBAC permissions, realtime event kinds, superseded engine/crate terms, deploy toolchain pins, stale probe wording, documented `unbak-server` / `unbak-worker` CLI flags, and UI CI commands across `.github/workflows/ci.yml`, `ui/package.json`, `docs/ci.md`, and `ui/README.md`) the way CI does:
+Check doc-sync contracts (`.github/CODEOWNERS` paths, UI screen inventory and screen counts in `ui/README.md`, plan docs, and deck slides, classification labels, RBAC permissions, realtime event kinds, superseded engine/crate terms, deploy toolchain pins, stale probe wording, documented `unbak-server` / `unbak-worker` CLI flags, UI CI commands across `.github/workflows/ci.yml`, `ui/package.json`, `docs/ci.md`, and `ui/README.md`, and workspace `[[bench]]` targets) the way CI does:
 
 ```bash
 python3 .github/scripts/check_doc_sync.py

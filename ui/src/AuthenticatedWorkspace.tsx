@@ -687,7 +687,12 @@ function AuthenticatedWorkspaceContent({
               }}
               onRegisterDirtyGuard={registerDirtyGuard}
               onRequestNavigation={requestNavigation}
-              onOpenKeys={() => handleSelectScreen('keys')}
+              onOpenKeys={(secretId) =>
+                navigate({
+                  screen: 'keys',
+                  params: secretId ? { secretId } : {},
+                })
+              }
               onSelectScreen={handleSelectScreen}
               onNavigate={navigate}
             />
@@ -712,7 +717,17 @@ function AuthenticatedWorkspaceContent({
               onNavigate={navigate}
             />
           )}
-          {activeScreen === 'keys' && <KeysSecretsScreen />}
+          {activeScreen === 'keys' && (
+            <KeysSecretsScreen
+              selectedSecretId={route.params.secretId ?? null}
+              selectedPurpose={route.params.purpose ?? null}
+              selectedUnused={route.params.unused === 'true'}
+              onUpdateFilterParams={(nextParams) => {
+                commitRoute({ screen: 'keys', params: nextParams }, { replace: true });
+              }}
+              onNavigate={navigate}
+            />
+          )}
           {activeScreen === 'users' && (
             <UserManagementScreen
               selectedTab={

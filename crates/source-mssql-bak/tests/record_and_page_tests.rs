@@ -12,17 +12,17 @@ use source_mssql_bak::page::{PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageType};
 use source_mssql_bak::page_compression::{
     CI_FLAG_HAS_ANCHOR, CI_FLAG_HAS_DICTIONARY, CI_HEADER_SIZE, CI_TAG, MAX_PAGE_DICT_ENTRIES,
     PAGE_FLAG_HAS_CI, PAGE_SYM_ANCHOR_PREFIX, PAGE_SYM_COMPACT_DICT_BIT, PAGE_SYM_DICT_LITERAL,
-    PAGE_SYM_DICT_PREFIX, PageCompressionInfo, PageDictionary, ResolvedPageColumn, build_ci_bytes,
-    parse_page_data_slot, resolve_page_cd_column,
+    PAGE_SYM_DICT_PREFIX, PageCompressionInfoRef, PageDictionary, ResolvedPageColumn,
+    build_ci_bytes, resolve_page_cd_column_ref,
 };
 use source_mssql_bak::record::{RecordType, parse_record};
 use source_mssql_bak::record_cd::{
-    CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, CdColumnValue, decode_cd_bigint, decode_cd_char_into,
-    decode_cd_date, decode_cd_datetime_us, decode_cd_datetime2_ns, decode_cd_datetime2_us,
-    decode_cd_decimal, decode_cd_fixed_binary, decode_cd_float, decode_cd_int, decode_cd_money,
-    decode_cd_nchar_into, decode_cd_real, decode_cd_smalldatetime_us, decode_cd_smallint,
-    decode_cd_smallmoney, decode_cd_time_ns, decode_cd_tinyint, decode_cd_uniqueidentifier,
-    parse_cd_record, parse_cd_record_page,
+    CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, CdColumnValue, CdRecordScratch, decode_cd_bigint,
+    decode_cd_char_into, decode_cd_date, decode_cd_datetime_us, decode_cd_datetime2_ns,
+    decode_cd_datetime2_us, decode_cd_decimal, decode_cd_fixed_binary, decode_cd_float,
+    decode_cd_int, decode_cd_money, decode_cd_nchar_into, decode_cd_real,
+    decode_cd_smalldatetime_us, decode_cd_smallint, decode_cd_smallmoney, decode_cd_time_ns,
+    decode_cd_tinyint, decode_cd_uniqueidentifier, parse_cd_record_into, parse_cd_record_page_into,
 };
 
 fn build_cd(descriptors: &[u8], short_region: &[u8], long_entries: &[(&[u8], bool)]) -> Vec<u8> {
@@ -191,51 +191,77 @@ fn page_parses_all_page_types_and_slot_edge_cases() {
 fn record_cd_parser_edge_cases_and_all_cd_value_decoders() {
     let no_bits = &[false; 4];
     let one_bit = &[true];
+    let mut cd_scratch = CdRecordScratch::new();
 
     // Wrong CD format tag
     assert!(matches!(
-        parse_cd_record(&[0x10, 0x01, 0x00], no_bits, 1, 1, 0),
+        parse_cd_record_into(&[0x10, 0x01, 0x00], no_bits, 1, 1, 0, None, &mut cd_scratch),
         Err(BakError::InvalidRecord { .. })
     ));
     // Unrecognized 4-bit CD descriptor nibble (0xC..=0xF)
     assert!(matches!(
-        parse_cd_record(&[CD_TAG_PRIMARY, 0x01, 0x0C], no_bits, 1, 1, 0),
+        parse_cd_record_into(
+            &[CD_TAG_PRIMARY, 0x01, 0x0C],
+            no_bits,
+            1,
+            1,
+            0,
+            None,
+            &mut cd_scratch
+        ),
         Err(BakError::InvalidRecord { .. })
     ));
     // Column count > MAX_CD_COLUMNS (4096): 2-byte big-endian with 0x80 high bit -> 0x9F, 0xFF = 8191
     assert!(matches!(
-        parse_cd_record(&[CD_TAG_PRIMARY, 0x9F, 0xFF], no_bits, 1, 1, 0),
+        parse_cd_record_into(
+            &[CD_TAG_PRIMARY, 0x9F, 0xFF],
+            no_bits,
+            1,
+            1,
+            0,
+            None,
+            &mut cd_scratch
+        ),
         Err(BakError::InvalidRecord { .. })
     ));
     // Short data region extends past record bounds (1 col claiming 4 bytes, only 1 present)
     assert!(matches!(
-        parse_cd_record(&[CD_TAG_PRIMARY, 0x01, 0x05, 0xAA], no_bits, 1, 1, 0),
+        parse_cd_record_into(
+            &[CD_TAG_PRIMARY, 0x01, 0x05, 0xAA],
+            no_bits,
+            1,
+            1,
+            0,
+            None,
+            &mut cd_scratch
+        ),
         Err(BakError::InvalidRecord { .. })
     ));
     // Long col count > MAX_CD_COLUMNS (5000)
     let mut bad_lc = vec![CD_TAG_PRIMARY | CD_FLAG_HAS_LONG_DATA, 0x01, 0x0A];
     bad_lc.extend_from_slice(&5000u16.to_le_bytes());
     assert!(matches!(
-        parse_cd_record(&bad_lc, no_bits, 1, 1, 0),
+        parse_cd_record_into(&bad_lc, no_bits, 1, 1, 0, None, &mut cd_scratch),
         Err(BakError::InvalidRecord { .. })
     ));
     // Long col count smaller than number of 0xA descriptors (1 descriptor, long_col_count = 0)
     let mut small_lc = vec![CD_TAG_PRIMARY | CD_FLAG_HAS_LONG_DATA, 0x01, 0x0A];
     small_lc.extend_from_slice(&0u16.to_le_bytes());
     assert!(matches!(
-        parse_cd_record(&small_lc, no_bits, 1, 1, 0),
+        parse_cd_record_into(&small_lc, no_bits, 1, 1, 0, None, &mut cd_scratch),
         Err(BakError::InvalidRecord { .. })
     ));
-    // 0xB PageSymbol disallowed in parse_cd_record
+    // 0xB PageSymbol disallowed in parse_cd_record_into
     let page_sym_rec = build_cd(&[0xB], &[], &[(&[0x80], false)]);
     assert!(matches!(
-        parse_cd_record(&page_sym_rec, no_bits, 1, 1, 0),
+        parse_cd_record_into(&page_sym_rec, no_bits, 1, 1, 0, None, &mut cd_scratch),
         Err(BakError::UnsupportedFeature { .. })
     ));
     // 0xB PageSymbol carrying complex flag is rejected on column_value
     let page_sym_cplx = build_cd(&[0xB], &[], &[(&[0x80], true)]);
     let parsed_cplx_sym =
-        parse_cd_record_page(&page_sym_cplx, no_bits, 1, 1, 0).expect("parse header");
+        parse_cd_record_page_into(&page_sym_cplx, no_bits, 1, 1, 0, None, &mut cd_scratch)
+            .expect("parse header");
     assert_eq!(
         parsed_cplx_sym.header(),
         CD_TAG_PRIMARY | CD_FLAG_HAS_LONG_DATA
@@ -251,7 +277,8 @@ fn record_cd_parser_edge_cases_and_all_cd_value_decoders() {
     );
     // Invalid descriptor nibble (0x3 = ShortLen(2)) for bit column
     let bad_bit_cd = build_cd(&[0x3], &[], &[]);
-    let parsed_bad_bit = parse_cd_record(&bad_bit_cd, one_bit, 1, 1, 0).expect("hdr");
+    let parsed_bad_bit =
+        parse_cd_record_into(&bad_bit_cd, one_bit, 1, 1, 0, None, &mut cd_scratch).expect("hdr");
     assert!(matches!(
         parsed_bad_bit.column_value(0),
         Err(BakError::InvalidRecord { .. })
@@ -260,7 +287,8 @@ fn record_cd_parser_edge_cases_and_all_cd_value_decoders() {
     let mut bad_long_off = vec![CD_TAG_PRIMARY | CD_FLAG_HAS_LONG_DATA, 0x01, 0x0A];
     bad_long_off.extend_from_slice(&1u16.to_le_bytes()); // long_col_count = 1
     bad_long_off.extend_from_slice(&2u16.to_le_bytes()); // end = 2 < long_data_start (7)
-    let parsed_bad_off = parse_cd_record(&bad_long_off, no_bits, 1, 1, 0).expect("hdr");
+    let parsed_bad_off =
+        parse_cd_record_into(&bad_long_off, no_bits, 1, 1, 0, None, &mut cd_scratch).expect("hdr");
     assert!(matches!(
         parsed_bad_off.column_value(0),
         Err(BakError::InvalidRecord { .. })
@@ -373,35 +401,39 @@ fn page_compression_dictionary_ci_and_symbol_error_paths() {
     let empty_dict = PageDictionary::parse(&empty_dict_bytes, 1, 1).expect("empty dict");
     assert!(empty_dict.is_empty());
 
-    // PageCompressionInfo::parse on non-PAGE-compressed page
+    let mut anchor_scratch = CdRecordScratch::new();
+    let mut row_scratch = CdRecordScratch::new();
+
+    // PageCompressionInfoRef::parse_into on non-PAGE-compressed page
     let mut non_ci_page = [0u8; PAGE_SIZE];
     non_ci_page[0] = 1;
     non_ci_page[1] = 1;
     let parsed_non_ci = Page::parse(&non_ci_page).expect("page");
     assert!(matches!(
-        PageCompressionInfo::parse(&parsed_non_ci, bits),
+        PageCompressionInfoRef::parse_into(&parsed_non_ci, bits, None, &mut anchor_scratch),
         Err(BakError::InvalidPage { .. })
     ));
 
-    // PageCompressionInfo::parse on PAGE-compressed page with slot_count == 0
+    // PageCompressionInfoRef::parse_into on PAGE-compressed page with slot_count == 0
     let mut zero_slot_ci = [0u8; PAGE_SIZE];
     zero_slot_ci[0] = 1;
     zero_slot_ci[1] = 1;
     zero_slot_ci[4..6].copy_from_slice(&PAGE_FLAG_HAS_CI.to_le_bytes());
     let parsed_zero_slot = Page::parse(&zero_slot_ci).expect("page");
     assert!(matches!(
-        PageCompressionInfo::parse(&parsed_zero_slot, bits),
+        PageCompressionInfoRef::parse_into(&parsed_zero_slot, bits, None, &mut anchor_scratch),
         Err(BakError::InvalidPage { .. })
     ));
 
-    // parse_page_data_slot on slot with offset == 0 returns Ok(None)
+    // Slot with offset == 0 returns Ok(None)
     let mut empty_slot_page = [0u8; PAGE_SIZE];
     empty_slot_page[0] = 1;
     empty_slot_page[1] = 1;
     empty_slot_page[22..24].copy_from_slice(&1u16.to_le_bytes());
     let parsed_empty_slot = Page::parse(&empty_slot_page).expect("page");
     assert!(
-        parse_page_data_slot(&parsed_empty_slot, 0, bits)
+        parsed_empty_slot
+            .record_slice(0)
             .expect("empty slot")
             .is_none()
     );
@@ -411,7 +443,7 @@ fn page_compression_dictionary_ci_and_symbol_error_paths() {
     bad_ci[0] = CI_TAG;
     bad_ci[1..3].copy_from_slice(&5u16.to_le_bytes());
     assert!(matches!(
-        PageCompressionInfo::parse_ci_bytes(&bad_ci, bits, 1, 1),
+        PageCompressionInfoRef::parse_ci_bytes_into(&bad_ci, bits, 1, 1, None, &mut anchor_scratch),
         Err(BakError::InvalidPage { .. })
     ));
 
@@ -423,7 +455,14 @@ fn page_compression_dictionary_ci_and_symbol_error_paths() {
     bad_anchor_ci[5..7].copy_from_slice(&4u16.to_le_bytes());
     bad_anchor_ci[7..9].copy_from_slice(&2u16.to_le_bytes());
     assert!(matches!(
-        PageCompressionInfo::parse_ci_bytes(&bad_anchor_ci, bits, 1, 1),
+        PageCompressionInfoRef::parse_ci_bytes_into(
+            &bad_anchor_ci,
+            bits,
+            1,
+            1,
+            None,
+            &mut anchor_scratch
+        ),
         Err(BakError::InvalidPage { .. })
     ));
 
@@ -436,14 +475,28 @@ fn page_compression_dictionary_ci_and_symbol_error_paths() {
         .copy_from_slice(&(u16::try_from(CI_HEADER_SIZE).expect("u16")).to_le_bytes());
     bad_dict_ci[11..13].copy_from_slice(&0u16.to_le_bytes());
     assert!(matches!(
-        PageCompressionInfo::parse_ci_bytes(&bad_dict_ci, bits, 1, 1),
+        PageCompressionInfoRef::parse_ci_bytes_into(
+            &bad_dict_ci,
+            bits,
+            1,
+            1,
+            None,
+            &mut anchor_scratch
+        ),
         Err(BakError::InvalidPage { .. })
     ));
 
     // build_ci_bytes with anchor = None and dict_entries = &[]
     let bare_ci_bytes = build_ci_bytes(None, &[], 7).expect("bare ci");
-    let bare_ci =
-        PageCompressionInfo::parse_ci_bytes(&bare_ci_bytes, bits, 1, 1).expect("parse bare");
+    let bare_ci = PageCompressionInfoRef::parse_ci_bytes_into(
+        &bare_ci_bytes,
+        bits,
+        1,
+        1,
+        None,
+        &mut anchor_scratch,
+    )
+    .expect("parse bare");
     assert!(bare_ci.anchor().is_none());
 
     // build_ci_bytes overflow (> u16::MAX)
@@ -457,7 +510,15 @@ fn page_compression_dictionary_ci_and_symbol_error_paths() {
     let anchor_cd = build_cd(&[0x1, 0x2, 0x7], b"PREFIX", &[]);
     let dict_payload = b"DICTVAL";
     let ci_bytes = build_ci_bytes(Some(&anchor_cd), &[dict_payload], 1).expect("ci");
-    let ci = PageCompressionInfo::parse_ci_bytes(&ci_bytes, bits, 1, 1).expect("parse ci");
+    let ci = PageCompressionInfoRef::parse_ci_bytes_into(
+        &ci_bytes,
+        bits,
+        1,
+        1,
+        None,
+        &mut anchor_scratch,
+    )
+    .expect("parse ci");
     assert!(ci.anchor().is_some());
 
     let mut scratch = Vec::new();
@@ -506,7 +567,7 @@ fn page_compression_dictionary_ci_and_symbol_error_paths() {
         Err(BakError::DecompressionBomb { .. })
     ));
 
-    // resolve_page_cd_column: ZeroOrEmpty, Bit, Long non-complex, Long complex
+    // resolve_page_cd_column_ref: ZeroOrEmpty, Bit, Long non-complex, Long complex
     let long_plain = b"plain-long-value";
     let long_cplx = b"complex-ptr-bytes";
     let data_cd = build_cd(
@@ -514,21 +575,22 @@ fn page_compression_dictionary_ci_and_symbol_error_paths() {
         &[],
         &[(long_plain, false), (long_cplx, true)],
     );
-    let parsed_data = parse_cd_record_page(&data_cd, bits, 1, 1, 1).expect("data cd");
+    let parsed_data = parse_cd_record_page_into(&data_cd, bits, 1, 1, 1, None, &mut row_scratch)
+        .expect("data cd");
     assert!(matches!(
-        resolve_page_cd_column(&parsed_data, &ci, 0, &mut scratch).expect("c0"),
+        resolve_page_cd_column_ref(parsed_data, ci, 0, &mut scratch).expect("c0"),
         ResolvedPageColumn::ZeroOrEmpty
     ));
     assert!(matches!(
-        resolve_page_cd_column(&parsed_data, &ci, 1, &mut scratch).expect("c1"),
+        resolve_page_cd_column_ref(parsed_data, ci, 1, &mut scratch).expect("c1"),
         ResolvedPageColumn::Bit(true)
     ));
     assert!(matches!(
-        resolve_page_cd_column(&parsed_data, &ci, 2, &mut scratch).expect("c2"),
+        resolve_page_cd_column_ref(parsed_data, ci, 2, &mut scratch).expect("c2"),
         ResolvedPageColumn::Bytes(b) if b == long_plain
     ));
     assert!(matches!(
-        resolve_page_cd_column(&parsed_data, &ci, 3, &mut scratch).expect("c3"),
+        resolve_page_cd_column_ref(parsed_data, ci, 3, &mut scratch).expect("c3"),
         ResolvedPageColumn::Complex(v) if v.is_complex && v.bytes == long_cplx
     ));
 
@@ -601,19 +663,31 @@ fn wide_4096_column_row_and_page_records_out_of_order_and_truncated() {
 
     let anchor_cd = build_cd(&anchor_desc, &anchor_short, &[]);
     let ci_bytes = build_ci_bytes(Some(&anchor_cd), &[b"DICT_WIDE"], 3).expect("wide CI");
-    let ci = PageCompressionInfo::parse_ci_bytes(&ci_bytes, &bit_cols, 1, 77).expect("parse CI");
+    let mut anchor_scratch = CdRecordScratch::new();
+    let ci = PageCompressionInfoRef::parse_ci_bytes_into(
+        &ci_bytes,
+        &bit_cols,
+        1,
+        77,
+        None,
+        &mut anchor_scratch,
+    )
+    .expect("parse CI");
     assert_eq!(ci.anchor().expect("anchor").num_columns(), 4096);
 
     let long_refs: Vec<(&[u8], bool)> =
         data_longs.iter().map(|(b, c)| (b.as_slice(), *c)).collect();
     let data_cd = build_cd(&data_desc, &data_short, &long_refs);
-    let parsed_page = parse_cd_record_page(&data_cd, &bit_cols, 1, 77, 1).expect("wide page cd");
+    let mut row_scratch = CdRecordScratch::new();
+    let parsed_page =
+        parse_cd_record_page_into(&data_cd, &bit_cols, 1, 77, 1, None, &mut row_scratch)
+            .expect("wide page cd");
 
     // Out-of-order / reverse projection across all 4096 columns.
     let mut scratch = Vec::new();
     for col in (0..MAX_CD_COLUMNS).rev() {
         let resolved =
-            resolve_page_cd_column(&parsed_page, &ci, col, &mut scratch).expect("resolve col");
+            resolve_page_cd_column_ref(parsed_page, ci, col, &mut scratch).expect("resolve col");
         match col % 8 {
             0 => {
                 let mut expected = Vec::from((u32::try_from(col).expect("u32")).to_le_bytes());
@@ -640,7 +714,8 @@ fn wide_4096_column_row_and_page_records_out_of_order_and_truncated() {
     }
 
     // 2) Verify 4096-column ROW record (using anchor_cd directly) and truncated rejection.
-    let parsed_row = parse_cd_record(&anchor_cd, &bit_cols, 1, 77, 0).expect("wide row cd");
+    let parsed_row = parse_cd_record_into(&anchor_cd, &bit_cols, 1, 77, 0, None, &mut row_scratch)
+        .expect("wide row cd");
     for &col in &[4088usize, 4095, 2048, 4, 3, 2, 1, 0] {
         let val = parsed_row.column_value(col).expect("row col");
         match col % 8 {
@@ -655,12 +730,28 @@ fn wide_4096_column_row_and_page_records_out_of_order_and_truncated() {
         }
     }
     assert!(matches!(
-        parse_cd_record(&anchor_cd[..anchor_cd.len() - 1], &bit_cols, 1, 77, 0),
+        parse_cd_record_into(
+            &anchor_cd[..anchor_cd.len() - 1],
+            &bit_cols,
+            1,
+            77,
+            0,
+            None,
+            &mut row_scratch
+        ),
         Err(BakError::InvalidRecord { .. })
     ));
     assert!(matches!(
-        parse_cd_record_page(&data_cd[..data_cd.len() - 1], &bit_cols, 1, 77, 1)
-            .and_then(|r| r.column_value(4095)),
+        parse_cd_record_page_into(
+            &data_cd[..data_cd.len() - 1],
+            &bit_cols,
+            1,
+            77,
+            1,
+            None,
+            &mut row_scratch
+        )
+        .and_then(|r| r.column_value(4095)),
         Err(BakError::InvalidRecord { .. })
     ));
 }

@@ -187,6 +187,154 @@ async fn run_benchmark() {
         no_parts_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
         pipeline_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
     );
+
+    run_high_history_benchmark().await;
+}
+
+async fn run_high_history_benchmark() {
+    const TOTAL_RUNS: u32 = 10_000;
+    const WINDOW_START_IDX: u32 = 5_000;
+    const WINDOW_LEN: u32 = 100;
+
+    let store = InMemoryStore::new();
+    let (op, pipeline) = common::setup_bench_pipeline(
+        &store,
+        "s3://bucket/list-runs-high-history-bench",
+        "list_runs high-history latency benchmark",
+    )
+    .await;
+
+    let sample_run = store
+        .start_run(
+            &op,
+            pipeline.id,
+            StartRunRequest {
+                snapshot_id: None,
+                partition_count: Some(1),
+            },
+        )
+        .await
+        .expect("start sample_run");
+    let base_ts = Timestamp::now() + SignedDuration::from_secs(10);
+
+    for run_idx in 0..TOTAL_RUNS {
+        let hist_run_id = Uuid::new_v4();
+        let run_ts = base_ts + SignedDuration::from_secs(i64::from(run_idx));
+        let status = if run_idx % 4 == 0 {
+            RunStatus::Failed
+        } else {
+            RunStatus::Committed
+        };
+        store
+            .seed_historical_run_for_bench(Run {
+                id: hist_run_id,
+                pipeline_id: Some(pipeline.id),
+                pipeline_name: Some(pipeline.name.clone()),
+                snapshot_id: None,
+                policy_version_id: sample_run.policy_version_id,
+                status,
+                read_mode: sample_run.read_mode,
+                stage_id: Some(format!("stage_hh_{run_idx}")),
+                commit_id: Some(format!("commit_hh_{run_idx}")),
+                key_versions: BTreeMap::new(),
+                rows_in: 64,
+                rows_out: 64,
+                bytes_written: 1_024,
+                triggered_by: op.id(),
+                started_at: run_ts,
+                finished_at: Some(run_ts),
+                partitions_total: 1,
+                partitions_completed: 1,
+                data_committed: matches!(status, RunStatus::Committed),
+                post_job_results: Vec::new(),
+                partitions: Vec::new(),
+            })
+            .expect("seed high-history run");
+    }
+
+    let window_from = base_ts + SignedDuration::from_secs(i64::from(WINDOW_START_IDX));
+    let window_to =
+        base_ts + SignedDuration::from_secs(i64::from(WINDOW_START_IDX + WINDOW_LEN - 1));
+
+    // Warmup
+    let warm = store
+        .list_runs(RunListParams {
+            limit: Some(50),
+            offset: Some(0),
+            include_partitions: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("high-history warmup");
+    assert_eq!(warm.total, u64::from(TOTAL_RUNS) + 1);
+
+    let iterations = 200u32;
+
+    let t_unfiltered = Instant::now();
+    for _ in 0..iterations {
+        let page = black_box(
+            store
+                .list_runs(RunListParams {
+                    limit: Some(50),
+                    offset: Some(0),
+                    include_partitions: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .expect("high-history unfiltered"),
+        );
+        assert_eq!(page.runs.len(), 50);
+        assert_eq!(page.total, u64::from(TOTAL_RUNS) + 1);
+    }
+    let unfiltered_elapsed = t_unfiltered.elapsed();
+
+    let t_window = Instant::now();
+    for _ in 0..iterations {
+        let page = black_box(
+            store
+                .list_runs(RunListParams {
+                    from: Some(window_from),
+                    to: Some(window_to),
+                    limit: Some(50),
+                    offset: Some(0),
+                    include_partitions: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .expect("high-history time window"),
+        );
+        assert_eq!(page.runs.len(), 50);
+        assert_eq!(page.total, u64::from(WINDOW_LEN));
+    }
+    let window_elapsed = t_window.elapsed();
+
+    let t_status_window = Instant::now();
+    for _ in 0..iterations {
+        let page = black_box(
+            store
+                .list_runs(RunListParams {
+                    status: Some(RunStatus::Failed),
+                    from: Some(window_from),
+                    to: Some(window_to),
+                    limit: Some(50),
+                    offset: Some(0),
+                    include_partitions: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .expect("high-history status+window"),
+        );
+        assert_eq!(page.runs.len(), 25);
+        assert_eq!(page.total, 25);
+    }
+    let status_window_elapsed = t_status_window.elapsed();
+
+    println!(
+        "list_runs_high_history ({TOTAL_RUNS} runs, include_partitions=false, limit=50, {iterations} iters): unfiltered_avg={:.4}ms, narrow_window_avg={:.4}ms, status_and_window_avg={:.4}ms",
+        unfiltered_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
+        window_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
+        status_window_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
+    );
 }
 
 fn main() {

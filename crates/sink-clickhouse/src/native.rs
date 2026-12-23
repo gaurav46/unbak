@@ -15,11 +15,12 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use arrow_array::types::{BinaryType, ByteArrayType, LargeBinaryType, LargeUtf8Type, Utf8Type};
 use arrow_array::{
-    Array, ArrowPrimitiveType, BinaryArray, BooleanArray, Date32Array, Decimal128Array,
-    FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, LargeBinaryArray, LargeStringArray, PrimitiveArray, RecordBatch, StringArray,
-    Time64NanosecondArray, TimestampMicrosecondArray, TimestampNanosecondArray, UInt8Array,
+    Array, ArrowPrimitiveType, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
+    Float32Array, Float64Array, GenericByteArray, Int8Array, Int16Array, Int32Array, Int64Array,
+    PrimitiveArray, RecordBatch, Time64NanosecondArray, TimestampMicrosecondArray,
+    TimestampNanosecondArray, UInt8Array,
 };
 use arrow_schema::{Field, SchemaRef};
 use tokio_util::sync::CancellationToken;
@@ -159,6 +160,17 @@ struct CachedColumnSchema {
     ch_type: String,
 }
 
+/// Result of attempting to encode a [`RecordBatch`] into a caller-owned buffer under a hard byte
+/// limit in a single pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppendBoundedOutcome {
+    /// The full block was appended within the limit.
+    Appended { bytes_written: usize, rows: u64 },
+    /// Appending the block would exceed the caller's byte limit; the output buffer was truncated
+    /// back to its starting length.
+    LimitExceeded,
+}
+
 impl CachedNativeSchema {
     pub(crate) fn prepare(
         schema: &SchemaRef,
@@ -188,6 +200,62 @@ impl CachedNativeSchema {
 
     pub(crate) fn matches(&self, schema: &SchemaRef) -> bool {
         Arc::ptr_eq(&self.schema, schema)
+    }
+
+    /// Validate `batch` against this cached schema and encode it directly into `out` in a single
+    /// pass without exceeding `max_total_bytes` in either length or allocated capacity.
+    ///
+    /// If the encoded block would cause `out.len()` to exceed `max_total_bytes`, `out` is
+    /// truncated back to its starting length and [`AppendBoundedOutcome::LimitExceeded`] is
+    /// returned. If a validation or data encoding error occurs, `out` is truncated back to its
+    /// starting length and the error is returned.
+    pub(crate) fn append_batch_bounded(
+        &self,
+        batch: &RecordBatch,
+        out: &mut Vec<u8>,
+        max_total_bytes: usize,
+    ) -> Result<AppendBoundedOutcome> {
+        let columns = build_cached_column_plans(batch, self, true)?;
+        let num_rows = batch.num_rows();
+        let rows_u64 = usize_to_u64(num_rows, "num_rows")?;
+        let start_len = out.len();
+
+        let (min_bytes, hint_bytes) = estimate_block_byte_bounds(&columns, num_rows)?;
+        let min_total = start_len.checked_add(min_bytes);
+        if min_total.is_none_or(|total| total > max_total_bytes) {
+            return Ok(AppendBoundedOutcome::LimitExceeded);
+        }
+
+        let desired_total = start_len.saturating_add(hint_bytes).min(max_total_bytes);
+        if desired_total > out.capacity() {
+            let target_cap = out
+                .capacity()
+                .saturating_mul(2)
+                .max(desired_total)
+                .min(max_total_bytes);
+            out.reserve_exact(target_cap.saturating_sub(out.len()));
+        }
+
+        let mut writer = BoundedWriter::new(out, max_total_bytes);
+        match write_block_columns(&columns, num_rows, rows_u64, &mut writer) {
+            Ok(()) => {
+                let written = out.len().checked_sub(start_len).ok_or_else(|| {
+                    Error::bug("Native encoder output buffer shrank during append")
+                })?;
+                Ok(AppendBoundedOutcome::Appended {
+                    bytes_written: written,
+                    rows: rows_u64,
+                })
+            }
+            Err(EncodeStepError::LimitExceeded) => {
+                out.truncate(start_len);
+                Ok(AppendBoundedOutcome::LimitExceeded)
+            }
+            Err(EncodeStepError::Fatal(err)) => {
+                out.truncate(start_len);
+                Err(err)
+            }
+        }
     }
 }
 
@@ -304,30 +372,23 @@ impl<'a> PreparedNativeBlock<'a> {
         let start_len = out.len();
         out.reserve(self.encoded_bytes);
 
-        let write_result = (|| -> Result<()> {
-            write_leb128_u64(usize_to_u64(self.columns.len(), "num_columns")?, out);
-            write_leb128_u64(self.rows_u64, out);
+        let mut writer = BoundedWriter::new(out, usize::MAX);
+        let write_result =
+            write_block_columns(&self.columns, self.num_rows, self.rows_u64, &mut writer);
 
-            for col in &self.columns {
-                write_str_binary(col.name, out)?;
-                write_str_binary(&col.ch_type, out)?;
-
-                if self.num_rows == 0 {
-                    continue;
-                }
-
-                if col.target_nullable {
-                    write_null_map(col.array, self.num_rows, out);
-                }
-
-                write_column_payload(col, self.num_rows, out)?;
+        match write_result {
+            Ok(()) => {}
+            Err(EncodeStepError::Fatal(err)) => {
+                out.truncate(start_len);
+                return Err(err);
             }
-            Ok(())
-        })();
-
-        if let Err(err) = write_result {
-            out.truncate(start_len);
-            return Err(err);
+            Err(EncodeStepError::LimitExceeded) => {
+                out.truncate(start_len);
+                return Err(Error::data(
+                    "encode_record_batch",
+                    "encoded block byte size overflow",
+                ));
+            }
         }
 
         let written = out
@@ -513,6 +574,7 @@ fn str_binary_len(s: &str) -> Result<usize> {
     checked_add_bytes(leb128_u64_len(len_u64), s.len())
 }
 
+#[cfg(test)]
 fn write_str_binary(s: &str, out: &mut Vec<u8>) -> Result<()> {
     let bytes = s.as_bytes();
     write_leb128_u64(usize_to_u64(bytes.len(), "string_len")?, out);
@@ -520,14 +582,283 @@ fn write_str_binary(s: &str, out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-fn write_null_map(array: &dyn Array, num_rows: usize, out: &mut Vec<u8>) {
+#[derive(Debug)]
+enum EncodeStepError {
+    LimitExceeded,
+    Fatal(Error),
+}
+
+impl From<Error> for EncodeStepError {
+    fn from(err: Error) -> Self {
+        Self::Fatal(err)
+    }
+}
+
+struct BoundedWriter<'a> {
+    out: &'a mut Vec<u8>,
+    limit: usize,
+}
+
+impl<'a> BoundedWriter<'a> {
+    fn new(out: &'a mut Vec<u8>, limit: usize) -> Self {
+        Self { out, limit }
+    }
+
+    #[inline]
+    fn ensure_additional(&mut self, additional: usize) -> std::result::Result<(), EncodeStepError> {
+        let Some(required) = self.out.len().checked_add(additional) else {
+            return Err(EncodeStepError::LimitExceeded);
+        };
+        if required > self.limit {
+            return Err(EncodeStepError::LimitExceeded);
+        }
+        if required > self.out.capacity() {
+            self.grow_to_fit(required);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_to_fit(&mut self, required: usize) {
+        let target_cap = self
+            .out
+            .capacity()
+            .saturating_mul(2)
+            .max(required)
+            .min(self.limit);
+        self.out.reserve_exact(target_cap - self.out.len());
+    }
+
+    #[inline]
+    fn write_leb128_u64(&mut self, value: u64) -> std::result::Result<(), EncodeStepError> {
+        self.ensure_additional(leb128_u64_len(value))?;
+        write_leb128_u64(value, self.out);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_bytes_with_len(
+        &mut self,
+        bytes: &[u8],
+        label: &'static str,
+    ) -> std::result::Result<(), EncodeStepError> {
+        let len = bytes.len();
+        if let Ok(short_len) = u8::try_from(len)
+            && short_len < 0x80
+        {
+            self.ensure_additional(len + 1)?;
+            self.out.push(short_len);
+            self.out.extend_from_slice(bytes);
+            return Ok(());
+        }
+        self.write_bytes_with_len_slow(bytes, label)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_bytes_with_len_slow(
+        &mut self,
+        bytes: &[u8],
+        label: &'static str,
+    ) -> std::result::Result<(), EncodeStepError> {
+        let len_u64 = usize_to_u64(bytes.len(), label)?;
+        let total = checked_add_bytes(leb128_u64_len(len_u64), bytes.len())?;
+        self.ensure_additional(total)?;
+        write_leb128_u64(len_u64, self.out);
+        self.out.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_str_binary(&mut self, s: &str) -> std::result::Result<(), EncodeStepError> {
+        self.write_bytes_with_len(s.as_bytes(), "string_len")
+    }
+}
+
+fn write_block_columns(
+    columns: &[ColumnPlan<'_>],
+    num_rows: usize,
+    rows_u64: u64,
+    writer: &mut BoundedWriter<'_>,
+) -> std::result::Result<(), EncodeStepError> {
+    writer.write_leb128_u64(usize_to_u64(columns.len(), "num_columns")?)?;
+    writer.write_leb128_u64(rows_u64)?;
+
+    for col in columns {
+        writer.write_str_binary(col.name)?;
+        writer.write_str_binary(&col.ch_type)?;
+
+        if num_rows == 0 {
+            continue;
+        }
+
+        if col.target_nullable {
+            write_null_map(col.array, num_rows, writer)?;
+        }
+
+        write_column_payload_bounded(col, num_rows, writer)?;
+    }
+
+    Ok(())
+}
+
+fn write_null_map(
+    array: &dyn Array,
+    num_rows: usize,
+    writer: &mut BoundedWriter<'_>,
+) -> std::result::Result<(), EncodeStepError> {
+    writer.ensure_additional(num_rows)?;
     if array.null_count() == 0 {
-        out.resize(out.len() + num_rows, 0u8);
+        writer.out.resize(writer.out.len() + num_rows, 0u8);
     } else {
         for i in 0..num_rows {
-            out.push(u8::from(array.is_null(i)));
+            writer.out.push(u8::from(array.is_null(i)));
         }
     }
+    Ok(())
+}
+
+fn offset_span_i32(offsets: &[i32], num_rows: usize) -> usize {
+    if num_rows == 0 {
+        return 0;
+    }
+    let Some(&first) = offsets.first() else {
+        return 0;
+    };
+    let Some(&last) = offsets.get(num_rows) else {
+        return 0;
+    };
+    last.checked_sub(first)
+        .and_then(|d| usize::try_from(d).ok())
+        .unwrap_or(0)
+}
+
+fn offset_span_i64(offsets: &[i64], num_rows: usize) -> usize {
+    if num_rows == 0 {
+        return 0;
+    }
+    let Some(&first) = offsets.first() else {
+        return 0;
+    };
+    let Some(&last) = offsets.get(num_rows) else {
+        return 0;
+    };
+    last.checked_sub(first)
+        .and_then(|d| usize::try_from(d).ok())
+        .unwrap_or(0)
+}
+
+/// Compute O(1) `(min_bytes, hint_bytes)` bounds for a Native block without scanning
+/// variable-length rows.
+///
+/// `min_bytes` is a strict lower bound on the encoded byte size; `hint_bytes` is an accurate
+/// reservation hint derived from fixed-width column widths and Arrow offset spans.
+fn estimate_block_byte_bounds(
+    columns: &[ColumnPlan<'_>],
+    num_rows: usize,
+) -> Result<(usize, usize)> {
+    let header_len = checked_add_bytes(
+        leb128_u64_len(usize_to_u64(columns.len(), "num_columns")?),
+        leb128_u64_len(usize_to_u64(num_rows, "num_rows")?),
+    )?;
+    let mut min_total = header_len;
+    let mut hint_total = header_len;
+
+    for col in columns {
+        let meta_len = checked_add_bytes(str_binary_len(col.name)?, str_binary_len(&col.ch_type)?)?;
+        min_total = checked_add_bytes(min_total, meta_len)?;
+        hint_total = checked_add_bytes(hint_total, meta_len)?;
+
+        if num_rows == 0 {
+            continue;
+        }
+
+        if col.target_nullable {
+            min_total = checked_add_bytes(min_total, num_rows)?;
+            hint_total = checked_add_bytes(hint_total, num_rows)?;
+        }
+
+        let (col_min, col_hint) = estimate_column_payload_bounds(col, num_rows)?;
+        min_total = checked_add_bytes(min_total, col_min)?;
+        hint_total = checked_add_bytes(hint_total, col_hint)?;
+    }
+
+    Ok((min_total, hint_total))
+}
+
+fn estimate_column_payload_bounds(col: &ColumnPlan<'_>, num_rows: usize) -> Result<(usize, usize)> {
+    match col.logical {
+        LogicalType::Boolean | LogicalType::Int8 | LogicalType::UInt8 => Ok((num_rows, num_rows)),
+        LogicalType::Int16 => {
+            let n = checked_mul_bytes(num_rows, 2)?;
+            Ok((n, n))
+        }
+        LogicalType::Int32 | LogicalType::Float32 | LogicalType::Date32 => {
+            let n = checked_mul_bytes(num_rows, 4)?;
+            Ok((n, n))
+        }
+        LogicalType::Int64
+        | LogicalType::Float64
+        | LogicalType::Time64Nanosecond
+        | LogicalType::TimestampMicrosecond
+        | LogicalType::TimestampNanosecond => {
+            let n = checked_mul_bytes(num_rows, 8)?;
+            Ok((n, n))
+        }
+        LogicalType::Uuid => {
+            let n = checked_mul_bytes(num_rows, 16)?;
+            Ok((n, n))
+        }
+        LogicalType::Decimal { precision, .. } => {
+            let width = decimal_wire_width(precision)?;
+            let n = checked_mul_bytes(num_rows, width.byte_len())?;
+            Ok((n, n))
+        }
+        LogicalType::FixedSizeBinary(expected_len) => {
+            let (_, width) = validate_fixed_size_binary(col, expected_len)?;
+            let n = checked_mul_bytes(num_rows, width)?;
+            Ok((n, n))
+        }
+        LogicalType::Utf8 => {
+            estimate_varlen_bounds::<Utf8Type>(col, num_rows, "StringArray", offset_span_i32)
+        }
+        LogicalType::LargeUtf8 => estimate_varlen_bounds::<LargeUtf8Type>(
+            col,
+            num_rows,
+            "LargeStringArray",
+            offset_span_i64,
+        ),
+        LogicalType::Binary => {
+            estimate_varlen_bounds::<BinaryType>(col, num_rows, "BinaryArray", offset_span_i32)
+        }
+        LogicalType::LargeBinary => estimate_varlen_bounds::<LargeBinaryType>(
+            col,
+            num_rows,
+            "LargeBinaryArray",
+            offset_span_i64,
+        ),
+    }
+}
+
+fn estimate_varlen_bounds<T: ByteArrayType>(
+    col: &ColumnPlan<'_>,
+    num_rows: usize,
+    expected: &'static str,
+    span_fn: fn(&[T::Offset], usize) -> usize,
+) -> Result<(usize, usize)>
+where
+    T::Native: AsRef<[u8]>,
+{
+    let arr = downcast_array::<GenericByteArray<T>>(col, expected)?;
+    let span = span_fn(arr.value_offsets(), num_rows);
+    let hint = checked_add_bytes(span, num_rows)?;
+    let min = if arr.null_count() == 0 {
+        hint
+    } else {
+        num_rows
+    };
+    Ok((min, hint))
 }
 
 fn downcast_array<'a, T: Array + 'static>(
@@ -543,6 +874,53 @@ fn downcast_array<'a, T: Array + 'static>(
             ),
         )
     })
+}
+
+fn validate_fixed_size_binary<'a>(
+    col: &ColumnPlan<'a>,
+    expected_len: i32,
+) -> Result<(&'a FixedSizeBinaryArray, usize)> {
+    let width = usize::try_from(expected_len).map_err(|_| {
+        Error::data(
+            "encode_record_batch",
+            format!(
+                "column `{}` has non-positive FixedSizeBinary length",
+                col.name
+            ),
+        )
+    })?;
+    let arr = downcast_array::<FixedSizeBinaryArray>(col, "FixedSizeBinaryArray")?;
+    if arr.value_length() != expected_len {
+        return Err(Error::data(
+            "encode_record_batch",
+            format!("column `{}` FixedSizeBinary width mismatch", col.name),
+        ));
+    }
+    Ok((arr, width))
+}
+
+fn compute_varlen_payload_len<T>(
+    col: &ColumnPlan<'_>,
+    num_rows: usize,
+    expected: &'static str,
+    len_label: &'static str,
+) -> Result<usize>
+where
+    T: ByteArrayType,
+    T::Native: AsRef<[u8]>,
+{
+    let arr = downcast_array::<GenericByteArray<T>>(col, expected)?;
+    let mut sum = 0usize;
+    for i in 0..num_rows {
+        let row_bytes = if arr.is_null(i) {
+            1usize
+        } else {
+            let byte_len = arr.value(i).as_ref().len();
+            checked_add_bytes(leb128_u64_len(usize_to_u64(byte_len, len_label)?), byte_len)?
+        };
+        sum = checked_add_bytes(sum, row_bytes)?;
+    }
+    Ok(sum)
 }
 
 fn compute_block_byte_len(columns: &[ColumnPlan<'_>], num_rows: usize) -> Result<usize> {
@@ -588,92 +966,27 @@ fn compute_column_payload_len(col: &ColumnPlan<'_>, num_rows: usize) -> Result<u
             checked_mul_bytes(num_rows, width.byte_len())
         }
         LogicalType::FixedSizeBinary(expected_len) => {
-            let width = usize::try_from(expected_len).map_err(|_| {
-                Error::data(
-                    "encode_record_batch",
-                    format!(
-                        "column `{}` has non-positive FixedSizeBinary length",
-                        col.name
-                    ),
-                )
-            })?;
-            let arr = downcast_array::<FixedSizeBinaryArray>(col, "FixedSizeBinaryArray")?;
-            if arr.value_length() != expected_len {
-                return Err(Error::data(
-                    "encode_record_batch",
-                    format!("column `{}` FixedSizeBinary width mismatch", col.name),
-                ));
-            }
+            let (_, width) = validate_fixed_size_binary(col, expected_len)?;
             checked_mul_bytes(num_rows, width)
         }
         LogicalType::Utf8 => {
-            let arr = downcast_array::<StringArray>(col, "StringArray")?;
-            let mut sum = 0usize;
-            for i in 0..num_rows {
-                let row_bytes = if arr.is_null(i) {
-                    1usize
-                } else {
-                    let byte_len = arr.value(i).len();
-                    checked_add_bytes(
-                        leb128_u64_len(usize_to_u64(byte_len, "utf8_len")?),
-                        byte_len,
-                    )?
-                };
-                sum = checked_add_bytes(sum, row_bytes)?;
-            }
-            Ok(sum)
+            compute_varlen_payload_len::<Utf8Type>(col, num_rows, "StringArray", "utf8_len")
         }
-        LogicalType::LargeUtf8 => {
-            let arr = downcast_array::<LargeStringArray>(col, "LargeStringArray")?;
-            let mut sum = 0usize;
-            for i in 0..num_rows {
-                let row_bytes = if arr.is_null(i) {
-                    1usize
-                } else {
-                    let byte_len = arr.value(i).len();
-                    checked_add_bytes(
-                        leb128_u64_len(usize_to_u64(byte_len, "large_utf8_len")?),
-                        byte_len,
-                    )?
-                };
-                sum = checked_add_bytes(sum, row_bytes)?;
-            }
-            Ok(sum)
-        }
+        LogicalType::LargeUtf8 => compute_varlen_payload_len::<LargeUtf8Type>(
+            col,
+            num_rows,
+            "LargeStringArray",
+            "large_utf8_len",
+        ),
         LogicalType::Binary => {
-            let arr = downcast_array::<BinaryArray>(col, "BinaryArray")?;
-            let mut sum = 0usize;
-            for i in 0..num_rows {
-                let row_bytes = if arr.is_null(i) {
-                    1usize
-                } else {
-                    let byte_len = arr.value(i).len();
-                    checked_add_bytes(
-                        leb128_u64_len(usize_to_u64(byte_len, "binary_len")?),
-                        byte_len,
-                    )?
-                };
-                sum = checked_add_bytes(sum, row_bytes)?;
-            }
-            Ok(sum)
+            compute_varlen_payload_len::<BinaryType>(col, num_rows, "BinaryArray", "binary_len")
         }
-        LogicalType::LargeBinary => {
-            let arr = downcast_array::<LargeBinaryArray>(col, "LargeBinaryArray")?;
-            let mut sum = 0usize;
-            for i in 0..num_rows {
-                let row_bytes = if arr.is_null(i) {
-                    1usize
-                } else {
-                    let byte_len = arr.value(i).len();
-                    checked_add_bytes(
-                        leb128_u64_len(usize_to_u64(byte_len, "large_binary_len")?),
-                        byte_len,
-                    )?
-                };
-                sum = checked_add_bytes(sum, row_bytes)?;
-            }
-            Ok(sum)
-        }
+        LogicalType::LargeBinary => compute_varlen_payload_len::<LargeBinaryType>(
+            col,
+            num_rows,
+            "LargeBinaryArray",
+            "large_binary_len",
+        ),
     }
 }
 
@@ -716,8 +1029,8 @@ fn write_fixed_width_bytes<A: Array>(
     num_rows: usize,
     elem_width: usize,
     col_name: &str,
-    out: &mut Vec<u8>,
-) -> Result<()> {
+    writer: &mut BoundedWriter<'_>,
+) -> std::result::Result<(), EncodeStepError> {
     let byte_len = checked_mul_bytes(num_rows, elem_width)?;
     if byte_len == 0 {
         return Ok(());
@@ -733,21 +1046,23 @@ fn write_fixed_width_bytes<A: Array>(
         )
     })?;
 
+    writer.ensure_additional(byte_len)?;
+
     let null_count = arr.null_count();
     if null_count == num_rows {
-        let new_len = checked_add_bytes(out.len(), byte_len)?;
-        out.resize(new_len, 0u8);
+        let new_len = checked_add_bytes(writer.out.len(), byte_len)?;
+        writer.out.resize(new_len, 0u8);
         return Ok(());
     }
 
-    let start = out.len();
-    out.extend_from_slice(payload_src);
+    let start = writer.out.len();
+    writer.out.extend_from_slice(payload_src);
 
     if null_count > 0
         && let Some(nulls) = arr.nulls()
     {
         let end = checked_add_bytes(start, byte_len)?;
-        let dst = out.get_mut(start..end).ok_or_else(|| {
+        let dst = writer.out.get_mut(start..end).ok_or_else(|| {
             Error::bug("Native encoder output buffer shorter than written column payload")
         })?;
         for (i, slot) in dst.chunks_exact_mut(elem_width).enumerate() {
@@ -791,12 +1106,34 @@ where
     Ok(())
 }
 
+#[cfg(test)]
 fn write_primitive_column<T>(
     arr: &PrimitiveArray<T>,
     col_name: &str,
     num_rows: usize,
     out: &mut Vec<u8>,
 ) -> Result<()>
+where
+    T: ArrowPrimitiveType,
+    T::Native: NativeLeBytes,
+{
+    let mut writer = BoundedWriter::new(out, usize::MAX);
+    match write_primitive_column_bounded(arr, col_name, num_rows, &mut writer) {
+        Ok(()) => Ok(()),
+        Err(EncodeStepError::Fatal(err)) => Err(err),
+        Err(EncodeStepError::LimitExceeded) => Err(Error::data(
+            "encode_record_batch",
+            "encoded block byte size overflow",
+        )),
+    }
+}
+
+fn write_primitive_column_bounded<T>(
+    arr: &PrimitiveArray<T>,
+    col_name: &str,
+    num_rows: usize,
+    writer: &mut BoundedWriter<'_>,
+) -> std::result::Result<(), EncodeStepError>
 where
     T: ArrowPrimitiveType,
     T::Native: NativeLeBytes,
@@ -809,163 +1146,200 @@ where
             num_rows,
             std::mem::size_of::<T::Native>(),
             col_name,
-            out,
+            writer,
         )
     }
 
     #[cfg(not(target_endian = "little"))]
     {
-        write_primitive_column_scalar(arr, col_name, num_rows, out)
+        let byte_len = checked_mul_bytes(num_rows, std::mem::size_of::<T::Native>())?;
+        writer.ensure_additional(byte_len)?;
+        write_primitive_column_scalar(arr, col_name, num_rows, writer.out)?;
+        Ok(())
     }
 }
 
+fn write_narrowed_decimal_column_bounded<T>(
+    arr: &Decimal128Array,
+    col_name: &str,
+    num_rows: usize,
+    range_label: &'static str,
+    writer: &mut BoundedWriter<'_>,
+) -> std::result::Result<(), EncodeStepError>
+where
+    T: NativeLeBytes + TryFrom<i128>,
+{
+    writer.ensure_additional(checked_mul_bytes(num_rows, std::mem::size_of::<T>())?)?;
+    for i in 0..num_rows {
+        let v = if arr.is_null(i) {
+            T::ZERO
+        } else {
+            T::try_from(arr.value(i)).map_err(|_| {
+                Error::data(
+                    "encode_record_batch",
+                    format!(
+                        "column `{col_name}` decimal value at row {i} exceeds {range_label} range"
+                    ),
+                )
+            })?
+        };
+        v.write_le_bytes(writer.out);
+    }
+    Ok(())
+}
+
+fn write_varlen_column_bounded<T: ByteArrayType>(
+    col: &ColumnPlan<'_>,
+    num_rows: usize,
+    expected: &'static str,
+    label: &'static str,
+    writer: &mut BoundedWriter<'_>,
+) -> std::result::Result<(), EncodeStepError>
+where
+    T::Native: AsRef<[u8]>,
+{
+    let arr = downcast_array::<GenericByteArray<T>>(col, expected)?;
+    if arr.null_count() == 0 {
+        for i in 0..num_rows {
+            writer.write_bytes_with_len(arr.value(i).as_ref(), label)?;
+        }
+    } else {
+        for i in 0..num_rows {
+            if arr.is_null(i) {
+                writer.ensure_additional(1)?;
+                writer.out.push(0u8);
+            } else {
+                writer.write_bytes_with_len(arr.value(i).as_ref(), label)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn write_column_payload(col: &ColumnPlan<'_>, num_rows: usize, out: &mut Vec<u8>) -> Result<()> {
+    let mut writer = BoundedWriter::new(out, usize::MAX);
+    match write_column_payload_bounded(col, num_rows, &mut writer) {
+        Ok(()) => Ok(()),
+        Err(EncodeStepError::Fatal(err)) => Err(err),
+        Err(EncodeStepError::LimitExceeded) => Err(Error::data(
+            "encode_record_batch",
+            "encoded block byte size overflow",
+        )),
+    }
+}
+
+fn write_column_payload_bounded(
+    col: &ColumnPlan<'_>,
+    num_rows: usize,
+    writer: &mut BoundedWriter<'_>,
+) -> std::result::Result<(), EncodeStepError> {
     match col.logical {
         LogicalType::Boolean => {
             let arr = downcast_array::<BooleanArray>(col, "BooleanArray")?;
+            writer.ensure_additional(num_rows)?;
             for i in 0..num_rows {
                 let byte = if arr.is_null(i) {
                     0u8
                 } else {
                     u8::from(arr.value(i))
                 };
-                out.push(byte);
+                writer.out.push(byte);
             }
         }
         LogicalType::Int8 => {
             let arr = downcast_array::<Int8Array>(col, "Int8Array")?;
-            write_primitive_column(arr, col.name, num_rows, out)?;
+            write_primitive_column_bounded(arr, col.name, num_rows, writer)?;
         }
         LogicalType::Int16 => {
             let arr = downcast_array::<Int16Array>(col, "Int16Array")?;
-            write_primitive_column(arr, col.name, num_rows, out)?;
+            write_primitive_column_bounded(arr, col.name, num_rows, writer)?;
         }
         LogicalType::Int32 => {
             let arr = downcast_array::<Int32Array>(col, "Int32Array")?;
-            write_primitive_column(arr, col.name, num_rows, out)?;
+            write_primitive_column_bounded(arr, col.name, num_rows, writer)?;
         }
         LogicalType::Int64 => {
             let arr = downcast_array::<Int64Array>(col, "Int64Array")?;
-            write_primitive_column(arr, col.name, num_rows, out)?;
+            write_primitive_column_bounded(arr, col.name, num_rows, writer)?;
         }
         LogicalType::UInt8 => {
             let arr = downcast_array::<UInt8Array>(col, "UInt8Array")?;
-            write_primitive_column(arr, col.name, num_rows, out)?;
+            write_primitive_column_bounded(arr, col.name, num_rows, writer)?;
         }
         LogicalType::Float32 => {
             let arr = downcast_array::<Float32Array>(col, "Float32Array")?;
-            write_primitive_column(arr, col.name, num_rows, out)?;
+            write_primitive_column_bounded(arr, col.name, num_rows, writer)?;
         }
         LogicalType::Float64 => {
             let arr = downcast_array::<Float64Array>(col, "Float64Array")?;
-            write_primitive_column(arr, col.name, num_rows, out)?;
+            write_primitive_column_bounded(arr, col.name, num_rows, writer)?;
         }
         LogicalType::Decimal { precision, .. } => {
             let arr = downcast_array::<Decimal128Array>(col, "Decimal128Array")?;
             let width = decimal_wire_width(precision)?;
             match width {
                 DecimalWireWidth::Int32 => {
-                    for i in 0..num_rows {
-                        let v = if arr.is_null(i) {
-                            0i32
-                        } else {
-                            i32::try_from(arr.value(i)).map_err(|_| {
-                                Error::data(
-                                    "encode_record_batch",
-                                    format!(
-                                        "column `{}` decimal value at row {i} exceeds Decimal32 range",
-                                        col.name
-                                    ),
-                                )
-                            })?
-                        };
-                        out.extend_from_slice(&v.to_le_bytes());
-                    }
+                    write_narrowed_decimal_column_bounded::<i32>(
+                        arr,
+                        col.name,
+                        num_rows,
+                        "Decimal32",
+                        writer,
+                    )?;
                 }
                 DecimalWireWidth::Int64 => {
-                    for i in 0..num_rows {
-                        let v = if arr.is_null(i) {
-                            0i64
-                        } else {
-                            i64::try_from(arr.value(i)).map_err(|_| {
-                                Error::data(
-                                    "encode_record_batch",
-                                    format!(
-                                        "column `{}` decimal value at row {i} exceeds Decimal64 range",
-                                        col.name
-                                    ),
-                                )
-                            })?
-                        };
-                        out.extend_from_slice(&v.to_le_bytes());
-                    }
+                    write_narrowed_decimal_column_bounded::<i64>(
+                        arr,
+                        col.name,
+                        num_rows,
+                        "Decimal64",
+                        writer,
+                    )?;
                 }
                 DecimalWireWidth::Int128 => {
-                    write_primitive_column(arr, col.name, num_rows, out)?;
+                    write_primitive_column_bounded(arr, col.name, num_rows, writer)?;
                 }
             }
         }
         LogicalType::Utf8 => {
-            let arr = downcast_array::<StringArray>(col, "StringArray")?;
-            for i in 0..num_rows {
-                if arr.is_null(i) {
-                    out.push(0u8);
-                } else {
-                    write_str_binary(arr.value(i), out)?;
-                }
-            }
+            write_varlen_column_bounded::<Utf8Type>(
+                col,
+                num_rows,
+                "StringArray",
+                "string_len",
+                writer,
+            )?;
         }
         LogicalType::LargeUtf8 => {
-            let arr = downcast_array::<LargeStringArray>(col, "LargeStringArray")?;
-            for i in 0..num_rows {
-                if arr.is_null(i) {
-                    out.push(0u8);
-                } else {
-                    write_str_binary(arr.value(i), out)?;
-                }
-            }
+            write_varlen_column_bounded::<LargeUtf8Type>(
+                col,
+                num_rows,
+                "LargeStringArray",
+                "string_len",
+                writer,
+            )?;
         }
         LogicalType::Binary => {
-            let arr = downcast_array::<BinaryArray>(col, "BinaryArray")?;
-            for i in 0..num_rows {
-                if arr.is_null(i) {
-                    out.push(0u8);
-                } else {
-                    let bytes = arr.value(i);
-                    write_leb128_u64(usize_to_u64(bytes.len(), "binary_len")?, out);
-                    out.extend_from_slice(bytes);
-                }
-            }
+            write_varlen_column_bounded::<BinaryType>(
+                col,
+                num_rows,
+                "BinaryArray",
+                "binary_len",
+                writer,
+            )?;
         }
         LogicalType::LargeBinary => {
-            let arr = downcast_array::<LargeBinaryArray>(col, "LargeBinaryArray")?;
-            for i in 0..num_rows {
-                if arr.is_null(i) {
-                    out.push(0u8);
-                } else {
-                    let bytes = arr.value(i);
-                    write_leb128_u64(usize_to_u64(bytes.len(), "large_binary_len")?, out);
-                    out.extend_from_slice(bytes);
-                }
-            }
+            write_varlen_column_bounded::<LargeBinaryType>(
+                col,
+                num_rows,
+                "LargeBinaryArray",
+                "large_binary_len",
+                writer,
+            )?;
         }
         LogicalType::FixedSizeBinary(expected_len) => {
-            let width = usize::try_from(expected_len).map_err(|_| {
-                Error::data(
-                    "encode_record_batch",
-                    format!(
-                        "column `{}` has non-positive FixedSizeBinary length",
-                        col.name
-                    ),
-                )
-            })?;
-            let arr = downcast_array::<FixedSizeBinaryArray>(col, "FixedSizeBinaryArray")?;
-            if arr.value_length() != expected_len {
-                return Err(Error::data(
-                    "encode_record_batch",
-                    format!("column `{}` FixedSizeBinary width mismatch", col.name),
-                ));
-            }
+            let (arr, width) = validate_fixed_size_binary(col, expected_len)?;
             let byte_offset = checked_mul_bytes(arr.offset(), width)?;
             let src = arr.value_data().get(byte_offset..).ok_or_else(|| {
                 Error::data(
@@ -976,30 +1350,31 @@ fn write_column_payload(col: &ColumnPlan<'_>, num_rows: usize, out: &mut Vec<u8>
                     ),
                 )
             })?;
-            write_fixed_width_bytes(arr, src, num_rows, width, col.name, out)?;
+            write_fixed_width_bytes(arr, src, num_rows, width, col.name, writer)?;
         }
         LogicalType::Date32 => {
             let arr = downcast_array::<Date32Array>(col, "Date32Array")?;
-            write_primitive_column(arr, col.name, num_rows, out)?;
+            write_primitive_column_bounded(arr, col.name, num_rows, writer)?;
         }
         LogicalType::Time64Nanosecond => {
             let arr = downcast_array::<Time64NanosecondArray>(col, "Time64NanosecondArray")?;
-            write_primitive_column(arr, col.name, num_rows, out)?;
+            write_primitive_column_bounded(arr, col.name, num_rows, writer)?;
         }
         LogicalType::TimestampMicrosecond => {
             let arr =
                 downcast_array::<TimestampMicrosecondArray>(col, "TimestampMicrosecondArray")?;
-            write_primitive_column(arr, col.name, num_rows, out)?;
+            write_primitive_column_bounded(arr, col.name, num_rows, writer)?;
         }
         LogicalType::TimestampNanosecond => {
             let arr = downcast_array::<TimestampNanosecondArray>(col, "TimestampNanosecondArray")?;
-            write_primitive_column(arr, col.name, num_rows, out)?;
+            write_primitive_column_bounded(arr, col.name, num_rows, writer)?;
         }
         LogicalType::Uuid => {
             let arr = downcast_array::<FixedSizeBinaryArray>(col, "FixedSizeBinaryArray(16)")?;
+            writer.ensure_additional(checked_mul_bytes(num_rows, 16)?)?;
             for i in 0..num_rows {
                 if arr.is_null(i) {
-                    out.extend_from_slice(&[0u8; 16]);
+                    writer.out.extend_from_slice(&[0u8; 16]);
                 } else {
                     let bytes = arr.value(i);
                     let raw: [u8; 16] = bytes.try_into().map_err(|_| {
@@ -1008,7 +1383,7 @@ fn write_column_payload(col: &ColumnPlan<'_>, num_rows: usize, out: &mut Vec<u8>
                             format!("column `{}` UUID at row {i} is not 16 bytes", col.name),
                         )
                     })?;
-                    out.extend_from_slice(&encode_uuid_clickhouse(&raw));
+                    writer.out.extend_from_slice(&encode_uuid_clickhouse(&raw));
                 }
             }
         }
@@ -1020,6 +1395,7 @@ fn write_column_payload(col: &ColumnPlan<'_>, num_rows: usize, out: &mut Vec<u8>
 mod tests {
     use std::sync::Arc;
 
+    use arrow_array::{BinaryArray, LargeBinaryArray, LargeStringArray, StringArray};
     use arrow_schema::Schema;
 
     use super::*;
@@ -2196,5 +2572,140 @@ mod tests {
         let scalar_err = write_primitive_column_scalar(&arr, "c_i32", 3, &mut out).unwrap_err();
         assert!(matches!(scalar_err, Error::InvalidInput { .. }));
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn append_batch_bounded_matches_prepared_block_enforces_limit_and_rolls_back_on_error() {
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).unwrap(),
+            LogicalType::Utf8.to_arrow_field("short_s", false).unwrap(),
+            LogicalType::Utf8.to_arrow_field("long_s", true).unwrap(),
+            LogicalType::LargeUtf8
+                .to_arrow_field("lutf8", true)
+                .unwrap(),
+            LogicalType::Binary.to_arrow_field("bin", false).unwrap(),
+            LogicalType::LargeBinary
+                .to_arrow_field("lbin", true)
+                .unwrap(),
+        ]));
+        let long_val = "x".repeat(200); // >= 128 bytes exercises multi-byte LEB128 slow path
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec!["a", "bb", "ccc"])),
+                Arc::new(StringArray::from(vec![
+                    Some(long_val.as_str()),
+                    None,
+                    Some("z"),
+                ])),
+                Arc::new(LargeStringArray::from(vec![
+                    None,
+                    Some(long_val.as_str()),
+                    Some(""),
+                ])),
+                Arc::new(BinaryArray::from(vec![
+                    &b"\x01\x02"[..],
+                    &b""[..],
+                    &b"\xff"[..],
+                ])),
+                Arc::new(LargeBinaryArray::from(vec![
+                    Some(long_val.as_bytes()),
+                    None,
+                    Some(&b"ok"[..]),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let cached = CachedNativeSchema::prepare(&schema, WriteMode::Raw, &[]).unwrap();
+        let prepared = PreparedNativeBlock::prepare_with_schema(&batch, &cached).unwrap();
+        let mut expected = Vec::new();
+        let exact_bytes = prepared.append_to(&mut expected).unwrap();
+
+        // 1. Exact limit succeeds and produces byte-identical output with capacity <= limit.
+        let mut actual = Vec::new();
+        let outcome = cached
+            .append_batch_bounded(&batch, &mut actual, exact_bytes)
+            .unwrap();
+        assert_eq!(
+            outcome,
+            AppendBoundedOutcome::Appended {
+                bytes_written: exact_bytes,
+                rows: 3,
+            }
+        );
+        assert_eq!(actual, expected);
+        assert!(
+            actual.capacity() <= exact_bytes,
+            "capacity {} exceeded limit {exact_bytes}",
+            actual.capacity()
+        );
+
+        // 2. Limit 1 byte below exact size returns LimitExceeded, truncates back to start_len,
+        //    and never exceeds limit in capacity (tests mid-column rollback since nullable columns
+        //    have min_bytes < exact_bytes).
+        let mut partial = vec![0xAAu8; 16];
+        let tight_limit = partial.len() + exact_bytes - 1;
+        let outcome = cached
+            .append_batch_bounded(&batch, &mut partial, tight_limit)
+            .unwrap();
+        assert_eq!(outcome, AppendBoundedOutcome::LimitExceeded);
+        assert_eq!(partial, vec![0xAAu8; 16]);
+        assert!(
+            partial.capacity() <= tight_limit,
+            "capacity {} exceeded limit {tight_limit}",
+            partial.capacity()
+        );
+
+        // 3. Tiny limit rejected immediately in O(1) without growing empty buffer.
+        let mut empty = Vec::new();
+        let outcome = cached.append_batch_bounded(&batch, &mut empty, 4).unwrap();
+        assert_eq!(outcome, AppendBoundedOutcome::LimitExceeded);
+        assert!(empty.is_empty());
+        assert_eq!(empty.capacity(), 0);
+
+        // 4. Empty (0-row) batch encodes header identically.
+        let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
+        let empty_prepared =
+            PreparedNativeBlock::prepare_with_schema(&empty_batch, &cached).unwrap();
+        let mut empty_expected = Vec::new();
+        empty_prepared.append_to(&mut empty_expected).unwrap();
+        let mut empty_actual = Vec::new();
+        let outcome = cached
+            .append_batch_bounded(&empty_batch, &mut empty_actual, 4096)
+            .unwrap();
+        assert_eq!(
+            outcome,
+            AppendBoundedOutcome::Appended {
+                bytes_written: empty_expected.len(),
+                rows: 0,
+            }
+        );
+        assert_eq!(empty_actual, empty_expected);
+
+        // 5. Fatal encoding error (Decimal32 range overflow) rolls back `out` to start_len.
+        let dec_schema = Arc::new(Schema::new(vec![
+            LogicalType::decimal(9, 2)
+                .unwrap()
+                .to_arrow_field("d32", false)
+                .unwrap(),
+        ]));
+        let dec_cached = CachedNativeSchema::prepare(&dec_schema, WriteMode::Raw, &[]).unwrap();
+        let bad_dec = RecordBatch::try_new(
+            dec_schema,
+            vec![Arc::new(
+                Decimal128Array::from(vec![i128::from(i32::MAX) + 1])
+                    .with_precision_and_scale(9, 2)
+                    .unwrap(),
+            )],
+        )
+        .unwrap();
+        let mut rollback_buf = vec![0x55u8; 8];
+        let err = dec_cached
+            .append_batch_bounded(&bad_dec, &mut rollback_buf, 4096)
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert_eq!(rollback_buf, vec![0x55u8; 8]);
     }
 }
