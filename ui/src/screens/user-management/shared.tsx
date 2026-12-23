@@ -1,5 +1,5 @@
-import { useCallback, useId, useState, type RefObject } from 'react';
-import { AlertTriangle, Lock } from 'lucide-react';
+import { useCallback, useEffect, useId, useRef, useState, type RefObject } from 'react';
+import { AlertTriangle, Info, Lock } from 'lucide-react';
 import type {
   Permission,
   PermissionEffect,
@@ -15,6 +15,7 @@ import {
   Select,
   TextInput,
 } from '../../components/FormControls';
+import { useLiveAnnounce } from '../../context/LiveAnnouncerContext';
 
 export type FeedbackMessage = { kind: 'ok' | 'err'; text: string };
 
@@ -539,6 +540,66 @@ export function KpiCard({ label, value }: { label: string; value: string }) {
     <div className="rounded-xl border border-slate-200 bg-white px-4 py-3">
       <div className="text-xs text-slate-500">{label}</div>
       <div className="mt-1 text-xl font-semibold text-slate-900">{value}</div>
+    </div>
+  );
+}
+
+export interface ConcurrentUpdateBannerProps {
+  message: string;
+  onReloadLatest: () => void;
+  onKeepEdits: () => void;
+  disabled?: boolean;
+  testId?: string;
+}
+
+export function ConcurrentUpdateBanner({
+  message,
+  onReloadLatest,
+  onKeepEdits,
+  disabled = false,
+  testId,
+}: ConcurrentUpdateBannerProps) {
+  const announce = useLiveAnnounce();
+  const announcedRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const announcement = `Updated by another admin. ${message}`;
+    if (announcedRef.current !== announcement) {
+      announcedRef.current = announcement;
+      announce(announcement);
+    }
+  }, [announce, message]);
+
+  return (
+    <div
+      role="region"
+      aria-label="Concurrent update notice"
+      data-testid={testId}
+      className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950"
+    >
+      <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
+        <Info className="h-4 w-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0" aria-hidden="true" />
+        <p className="leading-relaxed">
+          <strong className="font-semibold">Updated by another admin</strong> — {message}
+        </p>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={onReloadLatest}
+          className="inline-flex min-h-8 items-center rounded-full bg-amber-700 px-3.5 py-1 text-xs font-semibold text-white hover:bg-amber-800 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Reload latest
+        </button>
+        <OutlinedButton
+          disabled={disabled}
+          onClick={onKeepEdits}
+          className="min-h-8 rounded-full border-amber-400! bg-white! px-3.5 py-1 text-xs font-semibold text-amber-950! hover:bg-amber-100!"
+        >
+          Keep my edits
+        </OutlinedButton>
+      </div>
     </div>
   );
 }
