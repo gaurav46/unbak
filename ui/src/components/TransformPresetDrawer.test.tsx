@@ -1944,4 +1944,190 @@ describe('TransformPresetDrawer', () => {
     expect(within(castCard).getByRole('combobox', { name: 'Target logical type' })).toBeDisabled();
     expect(within(castCard).getByRole('combobox', { name: 'Leaf action' })).toBeDisabled();
   });
+
+  it('associates When condition validation errors via FormField, focuses the input, and clears error attributes on edit', async () => {
+    const user = userEvent.setup();
+    const onApply = vi.fn();
+    const onClose = vi.fn();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={{
+                ...SAMPLE_TABLE_RULE,
+                rows: [
+                  {
+                    when: "diagnosis_code LIKE 'F%'",
+                    column_overrides: { mrn: { action: 'redact' } },
+                  },
+                ],
+              }}
+              columnRule={SAMPLE_COLUMN_RULE}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={vi.fn()}
+              onClose={onClose}
+              conditionalOverride={{
+                rowRuleIndex: 0,
+                predicate: "diagnosis_code LIKE 'F%'",
+                override: { action: 'redact' },
+                onApply,
+              }}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const predicateInput = within(dialog).getByLabelText('When condition');
+    const applyButton = within(dialog).getByTestId('apply-override-button');
+
+    // Initially valid: no aria-invalid, no aria-describedby, valid border.
+    expect(predicateInput).not.toHaveAttribute('aria-invalid');
+    expect(predicateInput).not.toHaveAttribute('aria-describedby');
+    expect(predicateInput).toHaveClass('border-outline');
+    expect(predicateInput).not.toHaveClass('border-rose-600');
+
+    // Clear the predicate and attempt to apply override.
+    await user.clear(predicateInput);
+    await user.click(applyButton);
+
+    expect(onApply).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Input exposes aria-invalid="true", aria-describedby pointing to the role="alert" element id,
+    // rose error border, and receives focus directly.
+    const alert = within(dialog).getByRole('alert');
+    expect(alert).toHaveTextContent('Enter a row predicate expression.');
+    expect(alert.id).toBeTruthy();
+    expect(alert.querySelector('svg[aria-hidden="true"]')).toBeInTheDocument();
+
+    expect(predicateInput).toHaveAttribute('aria-invalid', 'true');
+    expect(predicateInput).toHaveAttribute('aria-describedby', alert.id);
+    expect(predicateInput).toHaveClass('border-rose-600');
+    expect(predicateInput).toHaveFocus();
+
+    // Typing a new predicate clears aria-invalid, aria-describedby, the error border, and the alert.
+    await user.paste("diagnosis_code LIKE 'Z%'");
+
+    expect(predicateInput).not.toHaveAttribute('aria-invalid');
+    expect(predicateInput).not.toHaveAttribute('aria-describedby');
+    expect(predicateInput).not.toHaveClass('border-rose-600');
+    expect(predicateInput).toHaveClass('border-outline');
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('reports invalid link group via FormErrorSummary and focuses Link group without marking When condition invalid', async () => {
+    const user = userEvent.setup();
+    const onApply = vi.fn();
+    const onClose = vi.fn();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    const fakeColumnRule: PolicyColumnRule = {
+      column: 'email',
+      action: 'fake',
+      classification: 'phi.direct',
+      key_name: 'patient-token-key',
+      transform_params: { kind: 'email' },
+    };
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={{
+                ...SAMPLE_TABLE_RULE,
+                columns: [fakeColumnRule],
+                rows: [
+                  {
+                    when: "diagnosis_code LIKE 'F%'",
+                    column_overrides: {
+                      email: {
+                        action: 'fake',
+                        key_name: 'patient-token-key',
+                        transform_params: { kind: 'email' },
+                      },
+                    },
+                  },
+                ],
+              }}
+              columnRule={fakeColumnRule}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={vi.fn()}
+              onClose={onClose}
+              conditionalOverride={{
+                rowRuleIndex: 0,
+                predicate: "diagnosis_code LIKE 'F%'",
+                override: {
+                  action: 'fake',
+                  key_name: 'patient-token-key',
+                  transform_params: { kind: 'email' },
+                },
+                onApply,
+              }}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const predicateInput = within(dialog).getByLabelText('When condition');
+    const linkGroupInput = within(dialog).getByLabelText('Link group');
+    const applyButton = within(dialog).getByTestId('apply-override-button');
+
+    // Enter an invalid link group while keeping When condition valid.
+    await user.click(linkGroupInput);
+    await user.paste('bad group!');
+    await user.click(applyButton);
+
+    expect(onApply).not.toHaveBeenCalled();
+
+    // When condition must remain valid (no aria-invalid, no aria-describedby, valid border).
+    expect(predicateInput).not.toHaveAttribute('aria-invalid');
+    expect(predicateInput).not.toHaveAttribute('aria-describedby');
+    expect(predicateInput).toHaveClass('border-outline');
+    expect(predicateInput).not.toHaveClass('border-rose-600');
+
+    // Focus moves to the invalid Link group input and FormErrorSummary explains the blocker.
+    expect(linkGroupInput).toHaveAttribute('aria-invalid', 'true');
+    expect(linkGroupInput).toHaveFocus();
+    expect(
+      within(dialog).getByText('Fix the invalid link group before applying this override.'),
+    ).toBeInTheDocument();
+
+    // Fixing the link group clears the override error summary and allows applying the override.
+    await user.clear(linkGroupInput);
+    await user.paste('patient_identity');
+
+    expect(
+      within(dialog).queryByText('Fix the invalid link group before applying this override.'),
+    ).not.toBeInTheDocument();
+
+    await user.click(applyButton);
+    expect(onApply).toHaveBeenCalledTimes(1);
+    expect(onApply).toHaveBeenCalledWith("diagnosis_code LIKE 'F%'", {
+      action: 'fake',
+      key_name: 'patient-token-key',
+      transform_params: { kind: 'email', link_group: 'patient_identity' },
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });
