@@ -367,8 +367,8 @@ pub const fn validate_lower_env_parse_error_fallback(
 
 /// Validate a single semi-structured leaf sub-rule against `lower-env` sensitivity guardrails.
 ///
-/// - `phi.direct` and `free_text_possible_phi` forbid `keep` and `redact` with
-///   `keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST`.
+/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, `generalize`, and `redact`
+///   with `keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST`.
 /// - `secret` forbids `keep`, `cast`, `redact`, and `generalize`.
 /// - All other classifications allow every leaf sub-rule action.
 ///
@@ -382,7 +382,9 @@ pub const fn validate_lower_env_semi_structured_sub_rule(
 ) -> std::result::Result<(), SemiStructuredValidationError> {
     let forbidden = match label {
         ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => match action {
-            SemiStructuredLeafAction::Keep => true,
+            SemiStructuredLeafAction::Keep
+            | SemiStructuredLeafAction::Cast
+            | SemiStructuredLeafAction::Generalize => true,
             SemiStructuredLeafAction::Redact { keep_last } => {
                 keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
             }
@@ -635,26 +637,24 @@ mod tests {
             ClassificationLabel::PhiDirect,
             ClassificationLabel::FreeTextPossiblePhi,
         ] {
-            assert_eq!(
-                validate_lower_env_semi_structured_sub_rule(
-                    label,
-                    0,
-                    SemiStructuredLeafAction::Keep
-                ),
-                Err(SemiStructuredValidationError::LowerEnvSubRuleForbidden {
-                    label,
-                    index: 0,
-                    action: SemiStructuredLeafAction::Keep,
-                })
-            );
-            assert_eq!(
-                validate_lower_env_semi_structured_sub_rule(label, 1, excessive_redact),
-                Err(SemiStructuredValidationError::LowerEnvSubRuleForbidden {
-                    label,
-                    index: 1,
-                    action: excessive_redact,
-                })
-            );
+            for (idx, forbidden) in [
+                SemiStructuredLeafAction::Keep,
+                SemiStructuredLeafAction::Cast,
+                SemiStructuredLeafAction::Generalize,
+                excessive_redact,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(
+                    validate_lower_env_semi_structured_sub_rule(label, idx, forbidden),
+                    Err(SemiStructuredValidationError::LowerEnvSubRuleForbidden {
+                        label,
+                        index: idx,
+                        action: forbidden,
+                    })
+                );
+            }
             for allowed in [
                 SemiStructuredLeafAction::Drop,
                 SemiStructuredLeafAction::Null,
@@ -662,8 +662,6 @@ mod tests {
                 SemiStructuredLeafAction::Tokenize,
                 SemiStructuredLeafAction::Fake,
                 SemiStructuredLeafAction::DateShift,
-                SemiStructuredLeafAction::Generalize,
-                SemiStructuredLeafAction::Cast,
             ] {
                 assert_eq!(
                     validate_lower_env_semi_structured_sub_rule(label, 0, allowed),
@@ -722,18 +720,17 @@ mod tests {
             ClassificationLabel::Confidential,
             ClassificationLabel::Public,
         ] {
-            assert_eq!(
-                validate_lower_env_semi_structured_sub_rule(
-                    label,
-                    0,
-                    SemiStructuredLeafAction::Keep
-                ),
-                Ok(())
-            );
-            assert_eq!(
-                validate_lower_env_semi_structured_sub_rule(label, 0, excessive_redact),
-                Ok(())
-            );
+            for action in [
+                SemiStructuredLeafAction::Keep,
+                SemiStructuredLeafAction::Cast,
+                SemiStructuredLeafAction::Generalize,
+                excessive_redact,
+            ] {
+                assert_eq!(
+                    validate_lower_env_semi_structured_sub_rule(label, 0, action),
+                    Ok(())
+                );
+            }
         }
     }
 

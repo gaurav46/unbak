@@ -2772,7 +2772,10 @@ pub fn validate_transform_params(
 
         for (idx, sub) in path_rules.iter().enumerate() {
             let sub_desc = format!("{target_desc} path_rules[{idx}]");
-            let leaf = semi_structured_leaf_action(sub.action, None);
+            let leaf = semi_structured_leaf_action(
+                sub.action,
+                sub.transform_params.as_deref().and_then(|p| p.keep_last),
+            );
             validate_semi_structured_path_entry(format, idx, &sub.path, leaf)
                 .map_err(|err| map_semi_structured_validation_error(err, action, target_desc))?;
 
@@ -6740,6 +6743,78 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "validation error: lower-env policy forbids `keep` sub-rule in `json_mask` on free_text_possible_phi column `public.events.payload` path_rules[0]"
+        );
+
+        let phi_cast_sub = TransformParams {
+            path_rules: Some(vec![PathRuleParam {
+                path: "$.patient.ssn".to_owned(),
+                action: ColumnAction::Cast,
+                key_name: None,
+                transform_params: None,
+            }]),
+            ..Default::default()
+        };
+        let err = validate_transform_params(
+            ColumnAction::JsonMask,
+            &phi_cast_sub,
+            Some(PolicyEnvironment::LowerEnv),
+            Some(ClassificationLabel::PhiDirect),
+            "column `public.events.payload`",
+        )
+        .expect_err("phi.direct cast sub-rule rejected in lower-env");
+        assert_eq!(
+            err.to_string(),
+            "validation error: lower-env policy forbids `cast` sub-rule in `json_mask` on phi.direct column `public.events.payload` path_rules[0]"
+        );
+
+        let phi_generalize_sub = TransformParams {
+            path_rules: Some(vec![PathRuleParam {
+                path: "/record/note".to_owned(),
+                action: ColumnAction::Generalize,
+                key_name: None,
+                transform_params: None,
+            }]),
+            ..Default::default()
+        };
+        let err = validate_transform_params(
+            ColumnAction::XmlMask,
+            &phi_generalize_sub,
+            Some(PolicyEnvironment::LowerEnv),
+            Some(ClassificationLabel::FreeTextPossiblePhi),
+            "column `public.events.doc`",
+        )
+        .expect_err("free_text_possible_phi generalize sub-rule rejected in lower-env");
+        assert_eq!(
+            err.to_string(),
+            "validation error: lower-env policy forbids `generalize` sub-rule in `xml_mask` on free_text_possible_phi column `public.events.doc` path_rules[0]"
+        );
+
+        let phi_excessive_keep_last_sub = TransformParams {
+            path_rules: Some(vec![PathRuleParam {
+                path: "$.patient.ssn".to_owned(),
+                action: ColumnAction::Redact,
+                key_name: None,
+                transform_params: Some(Box::new(TransformParams {
+                    keep_last: Some(MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST + 1),
+                    ..Default::default()
+                })),
+            }]),
+            ..Default::default()
+        };
+        let err = validate_transform_params(
+            ColumnAction::JsonMask,
+            &phi_excessive_keep_last_sub,
+            Some(PolicyEnvironment::LowerEnv),
+            Some(ClassificationLabel::PhiDirect),
+            "column `public.events.payload`",
+        )
+        .expect_err("phi.direct redact keep_last > max rejected in lower-env");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "validation error: lower-env policy forbids `redact` with keep_last > {MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST} on phi.direct column `public.events.payload` path_rules[0] (got {})",
+                MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST + 1
+            )
         );
     }
 }
