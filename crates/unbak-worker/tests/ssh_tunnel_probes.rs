@@ -391,6 +391,7 @@ fn make_probe_lease(
         },
         wrapped_secret,
         wrapped_ssh_tunnel_secret,
+        wrapped_tls_secret: None,
     }
 }
 
@@ -589,6 +590,7 @@ async fn clickhouse_probe_and_sink_over_ssh_password_bastion() {
                 .expect("field"),
         ])),
         primary_key: vec!["id".to_owned()],
+        destination_naming: None,
     };
     let stage = sink
         .prepare(&ctx, &schema, WriteMode::Raw)

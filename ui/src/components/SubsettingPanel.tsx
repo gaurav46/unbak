@@ -5,7 +5,10 @@ import {
   ArrowRight,
   ArrowUp,
   ArrowUpDown,
+  ChevronDown,
+  ChevronRight,
   GitBranch,
+  GitMerge,
   Pencil,
   Plus,
   Trash2,
@@ -18,6 +21,7 @@ import type {
   PolicyCycleBreakEdge,
   PolicySubsetEstimateRequest,
   PolicySubsetEstimateResponse,
+  PolicySubsetTarget,
   PolicySubsettingConfig,
   PolicyVirtualForeignKey,
   TableSubsetEstimate,
@@ -82,31 +86,41 @@ function tableKey(t: { schema_name: string; table_name: string }): string {
   return `${t.schema_name}.${t.table_name}`;
 }
 
-function roleBadgeClass(role: SubsetPreviewRole): string {
+function roleBadgeClass(role: SubsetPreviewRole, isUnionTarget = false): string {
   switch (role) {
     case 'root':
-      return 'bg-indigo-100 text-indigo-800 border-indigo-200';
+      return isUnionTarget
+        ? 'bg-violet-100 text-violet-800 border-violet-200'
+        : 'bg-indigo-100 text-indigo-800 border-indigo-200';
     case 'downstream':
       return 'bg-sky-100 text-sky-800 border-sky-200';
     case 'upstream_lookup':
       return 'bg-emerald-100 text-emerald-800 border-emerald-200';
     case 'truncate':
       return 'bg-amber-100 text-amber-900 border-amber-200';
+    case 'preserve_destination':
+      return 'bg-sky-100 text-sky-900 border-sky-200';
     case 'full':
       return 'bg-slate-100 text-slate-700 border-slate-200';
   }
 }
 
-function roleLabel(role: SubsetPreviewRole, samplePercent: number): string {
+function roleLabel(
+  role: SubsetPreviewRole,
+  samplePercent: number | undefined,
+  isUnionTarget = false,
+): string {
   switch (role) {
     case 'root':
-      return `Root (${samplePercent}%)`;
+      return isUnionTarget ? 'Root + Downstream (Union)' : `Root (${samplePercent ?? 100}%)`;
     case 'downstream':
       return 'Downstream FK';
     case 'upstream_lookup':
       return 'Lookup (referenced)';
     case 'truncate':
       return 'Truncate (0 rows)';
+    case 'preserve_destination':
+      return 'Preserved';
     case 'full':
       return 'Full copy';
   }
@@ -130,7 +144,10 @@ function provenanceLabel(provenance: PolicySubsetEstimateResponse['provenance'])
 }
 
 function formatTableRowFlow(est: TableSubsetEstimate): string {
-  const approx = est.role === 'full' || est.role === 'truncate' ? '' : '~';
+  const approx =
+    est.role === 'full' || est.role === 'truncate' || est.role === 'preserve_destination'
+      ? ''
+      : '~';
   const src = est.source_rows != null ? formatNumber(est.source_rows) : 'Unknown';
   const out =
     est.estimated_output_rows != null
@@ -143,7 +160,10 @@ function formatTableRowFlow(est: TableSubsetEstimate): string {
 }
 
 function formatTableByteFlow(est: TableSubsetEstimate): string {
-  const approx = est.role === 'full' || est.role === 'truncate' ? '' : '~';
+  const approx =
+    est.role === 'full' || est.role === 'truncate' || est.role === 'preserve_destination'
+      ? ''
+      : '~';
   const src = est.source_bytes != null ? formatBytes(est.source_bytes) : 'Unknown';
   const out =
     est.estimated_output_bytes != null
@@ -168,7 +188,6 @@ interface CascadePreviewBodyProps {
 
 function CascadePreviewBody({
   preview,
-  subsetting,
   estimate,
   isEstimating,
   editable,
@@ -193,6 +212,8 @@ function CascadePreviewBody({
       table_ref: string;
       wave_index: number;
       role: SubsetPreviewRole;
+      samplePercent?: number;
+      isUnionTarget?: boolean;
       source_rows: number | null;
       estimated_output_rows: number | null;
       row_retention_pct: number | null;
@@ -208,6 +229,8 @@ function CascadePreviewBody({
           table_ref: step.table,
           wave_index: wave.index,
           role: step.role,
+          samplePercent: step.samplePercent,
+          isUnionTarget: step.isUnionTarget,
           source_rows: est?.source_rows ?? null,
           estimated_output_rows: est?.estimated_output_rows ?? null,
           row_retention_pct: est?.row_retention_pct ?? null,
@@ -486,9 +509,9 @@ function CascadePreviewBody({
                               {step.table}
                             </span>
                             <span
-                              className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${roleBadgeClass(step.role)}`}
+                              className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${roleBadgeClass(step.role, step.isUnionTarget)}`}
                             >
-                              {roleLabel(step.role, subsetting.sample_percent)}
+                              {roleLabel(step.role, step.samplePercent, step.isUnionTarget)}
                             </span>
                           </div>
                           <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1">
@@ -604,7 +627,12 @@ function CascadePreviewBody({
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {tableRows.map((row) => {
-                    const approx = row.role === 'full' || row.role === 'truncate' ? '' : '~';
+                    const approx =
+                      row.role === 'full' ||
+                      row.role === 'truncate' ||
+                      row.role === 'preserve_destination'
+                        ? ''
+                        : '~';
                     return (
                       <tr key={row.table_ref} className="hover:bg-slate-50/60">
                         <td className="px-3 py-2 font-mono font-medium text-slate-900">
@@ -615,9 +643,9 @@ function CascadePreviewBody({
                         </td>
                         <td className="px-2.5 py-2">
                           <span
-                            className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${roleBadgeClass(row.role)}`}
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${roleBadgeClass(row.role, row.isUnionTarget)}`}
                           >
-                            {roleLabel(row.role, subsetting.sample_percent)}
+                            {roleLabel(row.role, row.samplePercent, row.isUnionTarget)}
                           </span>
                         </td>
                         <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700">
@@ -738,7 +766,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
   snapshotId = null,
 }: SubsettingPanelProps) {
   const eligibleTargets = useMemo(
-    () => tables.filter((t) => (t.mode ?? 'de_identify') !== 'truncate'),
+    () => tables.filter((t) => (t.mode ?? 'de_identify') === 'de_identify'),
     [tables],
   );
 
@@ -748,6 +776,8 @@ export const SubsettingPanel = memo(function SubsettingPanel({
   );
 
   const enabled = Boolean(subsetting);
+  const rawTargets = subsetting?.targets;
+  const targets = useMemo<readonly PolicySubsetTarget[]>(() => rawTargets ?? [], [rawTargets]);
 
   const handleToggle = (checked: boolean) => {
     setVfkDraft(null);
@@ -757,10 +787,14 @@ export const SubsettingPanel = memo(function SubsettingPanel({
     }
     const first = eligibleTargets[0] ?? tables[0];
     onChange({
-      target_schema: first?.schema_name ?? 'dbo',
-      target_table: first?.table_name ?? '',
-      sample_percent: 10,
-      root_predicate: null,
+      targets: [
+        {
+          target_schema: first?.schema_name ?? 'dbo',
+          target_table: first?.table_name ?? '',
+          sample_percent: 10,
+          root_predicate: null,
+        },
+      ],
       seed_ref: 'lower-env-seed-v1',
       lookup_mode: 'full',
       cycle_break_edges: [],
@@ -773,17 +807,47 @@ export const SubsettingPanel = memo(function SubsettingPanel({
     onChange({ ...subsetting, ...partial });
   };
 
-  const handleTargetChange = (key: string) => {
+  const patchTarget = (index: number, partial: Partial<PolicySubsetTarget>) => {
+    if (!subsetting) return;
+    const nextTargets = targets.map((t, i) => (i === index ? { ...t, ...partial } : t));
+    patch({ targets: nextTargets });
+  };
+
+  const handleTargetTableChange = (index: number, key: string) => {
     const match = eligibleTargets.find((t) => tableKey(t) === key);
     if (!match) return;
-    patch({
+    patchTarget(index, {
       target_schema: match.schema_name,
       target_table: match.table_name,
     });
   };
 
+  const handleAddTarget = () => {
+    if (!editable || !subsetting) return;
+    const selectedKeys = new Set(targets.map((t) => `${t.target_schema}.${t.target_table}`));
+    const nextEligible = eligibleTargets.find((t) => !selectedKeys.has(tableKey(t)));
+    if (!nextEligible) return;
+    patch({
+      targets: [
+        ...targets,
+        {
+          target_schema: nextEligible.schema_name,
+          target_table: nextEligible.table_name,
+          sample_percent: 10,
+          root_predicate: null,
+        },
+      ],
+    });
+  };
+
+  const handleRemoveTarget = (index: number) => {
+    if (!editable || !subsetting || targets.length <= 1) return;
+    armTargetRemovalFocus(index);
+    setSamplePercentDrafts(null);
+    patch({ targets: targets.filter((_, i) => i !== index) });
+  };
+
   const targetSelectId = useId();
-  const targetErrorId = `${targetSelectId}-error`;
   const vfkChildSelectId = `${targetSelectId}-vfk-child-table`;
   const vfkChildErrorId = `${targetSelectId}-vfk-child-table-error`;
   const vfkParentSelectId = `${targetSelectId}-vfk-parent-table`;
@@ -791,12 +855,14 @@ export const SubsettingPanel = memo(function SubsettingPanel({
   const childColsListId = `${targetSelectId}-vfk-child-cols`;
   const parentColsListId = `${targetSelectId}-vfk-parent-cols`;
   const targetSelectRef = useRef<HTMLSelectElement | null>(null);
+  const addTargetBtnRef = useRef<HTMLButtonElement | null>(null);
   const firstCycleBreakBtnRef = useRef<HTMLButtonElement | null>(null);
   const addVirtualFkBtnRef = useRef<HTMLButtonElement | null>(null);
   const addColumnPairBtnRef = useRef<HTMLButtonElement | null>(null);
   const pendingCycleBreakFocusRef = useRef(false);
 
   const [vfkDraft, setVfkDraft] = useState<VirtualFkDraft | null>(null);
+  const [vfkExpanded, setVfkExpanded] = useState(false);
 
   const policyTableKeys = useMemo(() => new Set(tables.map((t) => tableKey(t))), [tables]);
 
@@ -811,24 +877,46 @@ export const SubsettingPanel = memo(function SubsettingPanel({
     return map;
   }, [catalogTables]);
 
-  const virtualForeignKeys = useMemo(
-    () => subsetting?.virtual_foreign_keys ?? [],
-    [subsetting?.virtual_foreign_keys],
-  );
+  const rawVirtualForeignKeys = subsetting?.virtual_foreign_keys;
+  const virtualForeignKeys = useMemo(() => rawVirtualForeignKeys ?? [], [rawVirtualForeignKeys]);
 
-  const [samplePercentDraft, setSamplePercentDraft] = useState<{
+  const isVfkSectionOpen = vfkExpanded || virtualForeignKeys.length > 0 || vfkDraft !== null;
+
+  const [samplePercentDrafts, setSamplePercentDrafts] = useState<{
     source: PolicySubsettingConfig | null | undefined;
-    value: string;
+    values: Record<number, string>;
   } | null>(null);
 
-  const displayedSamplePercent =
-    samplePercentDraft && samplePercentDraft.source === subsetting
-      ? samplePercentDraft.value
-      : subsetting
-        ? String(subsetting.sample_percent)
-        : '';
+  const getDisplayedSamplePercent = (idx: number, samplePercent: number): string => {
+    if (
+      samplePercentDrafts &&
+      samplePercentDrafts.source === subsetting &&
+      Object.prototype.hasOwnProperty.call(samplePercentDrafts.values, idx)
+    ) {
+      return samplePercentDrafts.values[idx]!;
+    }
+    return String(samplePercent);
+  };
+
+  const setRowSamplePercentDraft = (idx: number, value: string | null) => {
+    setSamplePercentDrafts((prev) => {
+      const base = prev && prev.source === subsetting ? { ...prev.values } : {};
+      if (value === null) {
+        delete base[idx];
+      } else {
+        base[idx] = value;
+      }
+      return { source: subsetting, values: base };
+    });
+  };
 
   const cycleBreakCount = subsetting?.cycle_break_edges?.length ?? 0;
+
+  const { armRemovalFocus: armTargetRemovalFocus, getItemRef: getTargetRemoveBtnRef } =
+    useListRemovalFocus({
+      itemCount: targets.length,
+      fallbackRefs: [addTargetBtnRef, targetSelectRef],
+    });
 
   const { armRemovalFocus: armCycleBreakRemovalFocus, getItemRef: getCycleBreakChipRef } =
     useListRemovalFocus({
@@ -890,9 +978,13 @@ export const SubsettingPanel = memo(function SubsettingPanel({
     patch({ cycle_break_edges: existing.filter((_, i) => i !== idx) });
   };
 
+  const primaryTargetKey =
+    targets.length > 0 ? `${targets[0]!.target_schema}.${targets[0]!.target_table}` : '';
+
   const handleOpenAddVirtualFk = () => {
     if (!editable || !subsetting || tables.length === 0) return;
-    const parentDefault = tables.find((t) => tableKey(t) === selectedTargetKey) ?? tables[0]!;
+    setVfkExpanded(true);
+    const parentDefault = tables.find((t) => tableKey(t) === primaryTargetKey) ?? tables[0]!;
     const childDefault =
       tables.find((t) => tableKey(t) !== tableKey(parentDefault)) ?? parentDefault;
     setVfkDraft({
@@ -1049,19 +1141,36 @@ export const SubsettingPanel = memo(function SubsettingPanel({
     setVfkDraft(null);
   };
 
-  const selectedTargetKey = subsetting
-    ? `${subsetting.target_schema}.${subsetting.target_table}`
-    : '';
+  const selectedTargetKeysSet = useMemo(
+    () => new Set(targets.map((t) => `${t.target_schema}.${t.target_table}`)),
+    [targets],
+  );
 
-  const invalidTargetReason = useMemo<'removed' | 'truncated' | null>(() => {
-    if (!subsetting) return null;
-    const targetKey = `${subsetting.target_schema}.${subsetting.target_table}`;
-    if (eligibleTargets.some((t) => tableKey(t) === targetKey)) {
-      return null;
+  const targetKeyCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of targets) {
+      const k = `${t.target_schema}.${t.target_table}`;
+      counts.set(k, (counts.get(k) ?? 0) + 1);
     }
-    const matchingTable = tables.find((t) => tableKey(t) === targetKey);
-    return (matchingTable?.mode ?? 'de_identify') === 'truncate' ? 'truncated' : 'removed';
-  }, [subsetting, eligibleTargets, tables]);
+    return counts;
+  }, [targets]);
+
+  const unionParentsByTable = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const wave of preview.waves) {
+      for (const step of wave.steps) {
+        if (step.role === 'root' && step.isUnionTarget && step.unionParentTables) {
+          map.set(step.table, step.unionParentTables);
+        }
+      }
+    }
+    return map;
+  }, [preview.waves]);
+
+  const canAddTarget = useMemo(
+    () => eligibleTargets.some((t) => !selectedTargetKeysSet.has(tableKey(t))),
+    [eligibleTargets, selectedTargetKeysSet],
+  );
 
   const isDraftChildMissing = Boolean(vfkDraft && !policyTableKeys.has(vfkDraft.childTableKey));
   const isDraftParentMissing = Boolean(vfkDraft && !policyTableKeys.has(vfkDraft.parentTableKey));
@@ -1080,7 +1189,10 @@ export const SubsettingPanel = memo(function SubsettingPanel({
           </h3>
           {subsetting ? (
             <span className="rounded-full bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-800 border border-indigo-200">
-              {subsetting.sample_percent}% · {selectedTargetKey || '(no target)'}
+              {targets.length} {targets.length === 1 ? 'target' : 'targets'}
+              {preview.valid && preview.waves.length > 0
+                ? ` · ${preview.waves.length} ${preview.waves.length === 1 ? 'wave' : 'waves'}`
+                : ''}
             </span>
           ) : (
             <span className="text-xs text-slate-500">
@@ -1100,92 +1212,212 @@ export const SubsettingPanel = memo(function SubsettingPanel({
 
       {subsetting && (
         <div className="space-y-3 pt-1 border-t border-slate-100">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-            <div className="space-y-1">
-              <label htmlFor={targetSelectId} className="block font-medium text-slate-700">
-                Target root table
-              </label>
-              <Select
-                id={targetSelectId}
-                ref={targetSelectRef}
-                disabled={!editable}
-                invalid={Boolean(invalidTargetReason)}
-                aria-describedby={invalidTargetReason ? targetErrorId : undefined}
-                value={selectedTargetKey}
-                onChange={(e) => handleTargetChange(e.target.value)}
-                className="w-full rounded-md px-2 py-1.5 font-mono text-xs"
+          <div className="space-y-2" data-testid="subset-targets-section">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="text-xs font-semibold text-slate-900">Target tables</h4>
+                <p className="text-[11px] text-slate-500">
+                  Each target seeds its own downstream cascade; related targets retain the union of
+                  matching rows.
+                </p>
+              </div>
+              <button
+                ref={addTargetBtnRef}
+                type="button"
+                disabled={!editable || !canAddTarget}
+                onClick={handleAddTarget}
+                className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {invalidTargetReason && (
-                  <option value={selectedTargetKey} disabled>
-                    {selectedTargetKey} (invalid — {invalidTargetReason})
-                  </option>
-                )}
-                {eligibleTargets.length === 0 && (
-                  <option value="" disabled={Boolean(invalidTargetReason)}>
-                    (no eligible non-truncated tables)
-                  </option>
-                )}
-                {eligibleTargets.map((t) => {
-                  const k = tableKey(t);
-                  return (
-                    <option key={k} value={k}>
-                      {k}
-                    </option>
-                  );
-                })}
-              </Select>
-              <FieldError
-                id={targetErrorId}
-                error={
-                  invalidTargetReason
-                    ? 'Selected table is no longer eligible. Choose another table.'
-                    : null
-                }
-              />
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Add target table</span>
+              </button>
             </div>
 
-            <label className="block space-y-1">
-              <span className="font-medium text-slate-700">Sample percentage (1–100%)</span>
-              <div className="flex items-center gap-1.5">
-                <TextInput
-                  type="number"
-                  disabled={!editable}
-                  min={1}
-                  max={100}
-                  value={displayedSamplePercent}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setSamplePercentDraft({ source: subsetting, value: raw });
-                    const trimmed = raw.trim();
-                    if (!/^\d+$/.test(trimmed)) return;
-                    const parsed = Number.parseInt(trimmed, 10);
-                    if (parsed >= 1 && parsed <= 100 && parsed !== subsetting.sample_percent) {
-                      patch({ sample_percent: parsed });
-                    }
-                  }}
-                  onBlur={() => {
-                    const trimmed = displayedSamplePercent.trim();
-                    setSamplePercentDraft(null);
-                    if (!/^-?\d+$/.test(trimmed)) {
-                      return;
-                    }
-                    const parsed = Number.parseInt(trimmed, 10);
-                    if (Number.isNaN(parsed)) {
-                      return;
-                    }
-                    const clamped = Math.min(100, Math.max(1, parsed));
-                    if (clamped !== subsetting.sample_percent) {
-                      patch({ sample_percent: clamped });
-                    }
-                  }}
-                  className="w-full rounded-md px-2 py-1.5 font-mono text-xs"
-                />
-                <span aria-hidden="true" className="text-slate-500 font-semibold">
-                  %
-                </span>
-              </div>
-            </label>
+            <ul className="space-y-2" aria-label="Subset target tables">
+              {targets.map((target, idx) => {
+                const rowTargetKey = `${target.target_schema}.${target.target_table}`;
+                const rowSelectId = `${targetSelectId}-target-${idx}`;
+                const rowErrorId = `${rowSelectId}-error`;
+                const isDuplicate = (targetKeyCounts.get(rowTargetKey) ?? 0) > 1;
+                const isEligible = eligibleTargets.some((t) => tableKey(t) === rowTargetKey);
+                const matchingTable = tables.find((t) => tableKey(t) === rowTargetKey);
+                const matchingMode = matchingTable?.mode ?? 'de_identify';
+                const invalidReason: 'duplicate' | 'truncated' | 'preserved' | 'removed' | null =
+                  isDuplicate
+                    ? 'duplicate'
+                    : isEligible
+                      ? null
+                      : matchingMode === 'truncate'
+                        ? 'truncated'
+                        : matchingMode === 'preserve_destination'
+                          ? 'preserved'
+                          : 'removed';
+                const unionParents = unionParentsByTable.get(rowTargetKey) ?? [];
+                const displayedPct = getDisplayedSamplePercent(idx, target.sample_percent);
 
+                return (
+                  <li
+                    key={`target-row-${idx}`}
+                    data-testid={`subset-target-row-${idx}`}
+                    className={`rounded-lg border p-2.5 text-xs ${
+                      invalidReason
+                        ? 'border-rose-300 bg-rose-50/40'
+                        : 'border-slate-200 bg-slate-50/50'
+                    }`}
+                  >
+                    <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1.25fr)_116px_minmax(0,1.5fr)_auto] items-start gap-2.5">
+                      <div className="space-y-1">
+                        <label
+                          htmlFor={rowSelectId}
+                          className="block text-[11px] font-medium text-slate-700"
+                        >
+                          Target table
+                        </label>
+                        <Select
+                          id={rowSelectId}
+                          ref={idx === 0 ? targetSelectRef : undefined}
+                          disabled={!editable}
+                          invalid={Boolean(invalidReason)}
+                          aria-describedby={invalidReason ? rowErrorId : undefined}
+                          value={rowTargetKey}
+                          onChange={(e) => handleTargetTableChange(idx, e.target.value)}
+                          className="w-full rounded-md px-2 py-1.5 font-mono text-xs"
+                        >
+                          {!isEligible && (
+                            <option value={rowTargetKey} disabled>
+                              {rowTargetKey} (invalid —{' '}
+                              {invalidReason === 'truncated'
+                                ? 'truncated'
+                                : invalidReason === 'preserved'
+                                  ? 'preserved'
+                                  : 'removed'}
+                              )
+                            </option>
+                          )}
+                          {eligibleTargets.length === 0 && (
+                            <option value="" disabled={Boolean(invalidReason)}>
+                              (no eligible non-truncated tables)
+                            </option>
+                          )}
+                          {eligibleTargets.map((t) => {
+                            const k = tableKey(t);
+                            const usedElsewhere =
+                              k !== rowTargetKey && selectedTargetKeysSet.has(k);
+                            return (
+                              <option key={k} value={k} disabled={usedElsewhere}>
+                                {usedElsewhere ? `${k} (already added)` : k}
+                              </option>
+                            );
+                          })}
+                        </Select>
+                        {unionParents.length > 0 && (
+                          <div
+                            data-testid={`subset-target-union-badge-${idx}`}
+                            className="inline-flex items-center gap-1 rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-medium text-violet-800"
+                          >
+                            <GitMerge className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            <span>Union with {unionParents.join(', ')}</span>
+                          </div>
+                        )}
+                        <FieldError
+                          id={rowErrorId}
+                          error={
+                            invalidReason === 'duplicate'
+                              ? 'Duplicate target table. Choose a different table or remove this row.'
+                              : invalidReason
+                                ? 'Selected table is no longer eligible. Choose another table.'
+                                : null
+                          }
+                        />
+                      </div>
+
+                      <label className="block space-y-1">
+                        <span className="text-[11px] font-medium text-slate-700">Sample %</span>
+                        <div className="flex items-center gap-1">
+                          <TextInput
+                            type="number"
+                            disabled={!editable}
+                            min={1}
+                            max={100}
+                            value={displayedPct}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              setRowSamplePercentDraft(idx, raw);
+                              const trimmed = raw.trim();
+                              if (!/^\d+$/.test(trimmed)) return;
+                              const parsed = Number.parseInt(trimmed, 10);
+                              if (
+                                parsed >= 1 &&
+                                parsed <= 100 &&
+                                parsed !== target.sample_percent
+                              ) {
+                                patchTarget(idx, { sample_percent: parsed });
+                              }
+                            }}
+                            onBlur={() => {
+                              const trimmed = displayedPct.trim();
+                              setRowSamplePercentDraft(idx, null);
+                              if (!/^-?\d+$/.test(trimmed)) {
+                                return;
+                              }
+                              const parsed = Number.parseInt(trimmed, 10);
+                              if (Number.isNaN(parsed)) {
+                                return;
+                              }
+                              const clamped = Math.min(100, Math.max(1, parsed));
+                              if (clamped !== target.sample_percent) {
+                                patchTarget(idx, { sample_percent: clamped });
+                              }
+                            }}
+                            className="w-full rounded-md px-2 py-1.5 font-mono text-xs tabular-nums"
+                          />
+                          <span aria-hidden="true" className="text-slate-500 font-semibold">
+                            %
+                          </span>
+                        </div>
+                      </label>
+
+                      <label className="block space-y-1">
+                        <span className="text-[11px] font-medium text-slate-700">
+                          Optional WHERE predicate
+                        </span>
+                        <TextInput
+                          disabled={!editable}
+                          value={target.root_predicate ?? ''}
+                          onChange={(e) =>
+                            patchTarget(idx, { root_predicate: e.target.value || null })
+                          }
+                          onBlur={(e) => {
+                            const normalized = e.target.value.trim() || null;
+                            if ((target.root_predicate ?? null) !== normalized) {
+                              patchTarget(idx, { root_predicate: normalized });
+                            }
+                          }}
+                          placeholder="e.g. region_code = 'US'"
+                          className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+                        />
+                      </label>
+
+                      <div className="flex md:pt-5 justify-end">
+                        <button
+                          ref={getTargetRemoveBtnRef(idx)}
+                          type="button"
+                          disabled={!editable || targets.length <= 1}
+                          aria-label={`Remove target ${rowTargetKey}`}
+                          onClick={() => handleRemoveTarget(idx)}
+                          className="rounded-md p-1.5 text-slate-500 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs pt-1 border-t border-slate-100">
             <label className="block space-y-1">
               <span className="font-medium text-slate-700">Deterministic seed ref</span>
               <TextInput
@@ -1211,36 +1443,24 @@ export const SubsettingPanel = memo(function SubsettingPanel({
             </label>
           </div>
 
-          <label className="block space-y-1 text-xs">
-            <span className="font-medium text-slate-700">
-              Optional root filter predicate (applied before sampling)
-            </span>
-            <TextInput
-              disabled={!editable}
-              value={subsetting.root_predicate ?? ''}
-              onChange={(e) => patch({ root_predicate: e.target.value || null })}
-              onBlur={(e) => {
-                const normalized = e.target.value.trim() || null;
-                if ((subsetting.root_predicate ?? null) !== normalized) {
-                  patch({ root_predicate: normalized });
-                }
-              }}
-              placeholder="e.g. region_code = 'US'"
-              className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-            />
-          </label>
-
           <div
             data-testid="virtual-foreign-keys-section"
             className="space-y-2.5 pt-2 border-t border-slate-100"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h4 className="text-xs font-semibold text-slate-900">Virtual foreign keys</h4>
-                <p className="text-[11px] text-slate-500">
-                  Define logical relationships not enforced by physical database constraints.
-                </p>
-              </div>
+              <button
+                type="button"
+                aria-expanded={isVfkSectionOpen}
+                onClick={() => setVfkExpanded((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 text-left text-xs font-semibold text-slate-900 hover:text-indigo-700"
+              >
+                {isVfkSectionOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+                )}
+                <span>Virtual foreign keys ({virtualForeignKeys.length})</span>
+              </button>
               <button
                 ref={addVirtualFkBtnRef}
                 type="button"
@@ -1252,6 +1472,12 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                 <span>Add virtual FK</span>
               </button>
             </div>
+
+            {isVfkSectionOpen && virtualForeignKeys.length === 0 && !vfkDraft && (
+              <p className="text-[11px] text-slate-500">
+                Define logical relationships not enforced by physical database constraints.
+              </p>
+            )}
 
             {virtualForeignKeys.length > 0 && (
               <ul className="space-y-1.5" aria-label="Configured virtual foreign keys">

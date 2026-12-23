@@ -596,6 +596,7 @@ async fn run_pipeline(args: RunArgs) -> anyhow::Result<CliOutput> {
         table: table.clone(),
         arrow_schema: CliSyntheticSource::schema_for(&args.columns),
         primary_key: vec![args.columns[0].clone()],
+        destination_naming: None,
     };
     let stage = sink.prepare(&ctx, &target_schema, WriteMode::Lake).await?;
     let (commit, reports) = WorkerRunner::run_coordinated_pool(

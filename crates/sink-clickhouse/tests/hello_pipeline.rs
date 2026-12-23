@@ -361,6 +361,7 @@ fn build_fake_source() -> (InMemorySource, TargetSchema) {
         table: table_id,
         arrow_schema,
         primary_key: vec!["order_id".to_owned()],
+        destination_naming: None,
     };
 
     let source = InMemorySource {
@@ -588,6 +589,7 @@ async fn http_errors_scrub_response_bodies_and_classify_transient_vs_data() {
             LogicalType::Int64.to_arrow_field("id", false).unwrap(),
         ])),
         primary_key: vec!["id".to_owned()],
+        destination_naming: None,
     };
     let ctx = Ctx::new(
         RunId::new("run-err-001"),

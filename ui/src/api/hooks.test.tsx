@@ -1935,10 +1935,14 @@ describe('usePolicySubsetEstimate', () => {
               },
             ],
             subsetting: {
-              target_schema: 'dbo',
-              target_table: 'Patients',
-              sample_percent: 10,
-              root_predicate: null,
+              targets: [
+                {
+                  target_schema: 'dbo',
+                  target_table: 'Patients',
+                  sample_percent: 10,
+                  root_predicate: null,
+                },
+              ],
               seed_ref: 'seed-1',
               lookup_mode: 'full',
               cycle_break_edges: [],

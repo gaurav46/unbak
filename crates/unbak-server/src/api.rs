@@ -2,10 +2,11 @@
 //! for `unbak-server`.
 
 use std::fmt::Write as _;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -32,11 +33,12 @@ use crate::events::{
     EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind, ws_events_handler,
 };
 use crate::models::{
-    AbortRunRequest, ApiTokenSummary, ApprovalDecisionRequest, ApprovalQueueEntry, AuditEntry,
-    AuditListResponse, AuditVerifyResponse, BulkPipelineScheduleRequest,
-    BulkPipelineScheduleResponse, CatalogResponse, ChangePasswordRequest, ChangePasswordResponse,
-    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion,
-    ClonePipelineRequest, ClonePolicyRequest, CommitRunRequest, CompleteDiscoveryJobRequest,
+    AbortRunRequest, ActiveSessionSummary, ApiTokenSummary, ApprovalDecisionRequest,
+    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
+    BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogResponse,
+    ChangePasswordRequest, ChangePasswordResponse, ClassificationRecord,
+    ClassificationRulePackRecord, ClassificationSuggestion, ClonePipelineRequest,
+    ClonePolicyRequest, CommitRunRequest, CompleteDiscoveryJobRequest,
     CompleteDiscoveryJobResponse, CompletePartitionRequest, CompleteProbeJobRequest,
     ComplianceReport, Connection, ConnectionOverview, ConnectionTestResponse,
     CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
@@ -51,23 +53,24 @@ use crate::models::{
     HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, KeyMetadataResponse,
     LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
     LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LeaseWorkRequest,
-    LeasedWork, LineageEdge, LoginRequest, LoginResponse, LogoutResponse, NotificationChannel,
-    NotificationDelivery, PartitionStatus, Permission, PermissionInfo, Pipeline,
-    PipelineFailureAlert, PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyExport,
-    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
-    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogsRequest,
-    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
-    ResetPasswordRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel,
-    RunLogsResponse, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, SystemStatusResponse, TestConnectionRequest,
-    TestSinkRequest, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    LeasedWork, LineageEdge, LoginRequest, LoginResponse, LogoutOtherSessionsResponse,
+    LogoutResponse, NotificationChannel, NotificationDelivery, PartitionStatus, Permission,
+    PermissionInfo, Pipeline, PipelineFailureAlert, PipelineScheduleStatus, Policy,
+    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
+    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
+    ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
+    RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    SystemStatusResponse, TestConnectionRequest, TestSinkRequest, TransformPresetRecord,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
     UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
     WorkerStatus, WorkspaceSmtpSettings,
 };
@@ -86,8 +89,8 @@ use crate::scheduler::publish_worker_fleet_transition;
 use crate::store::{
     AuditListParams, AuditSortOrder, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
     MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore, PipelineListParams, RunListParams, RunLogListParams,
-    SchemaChangeListParams, extract_secret_target_binding, parse_ssh_tunnel_config,
-    validate_password_strength,
+    SchemaChangeListParams, SessionClientMetadata, extract_secret_target_binding,
+    parse_ssh_tunnel_config, validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -519,6 +522,9 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/crypto/pqc-keys/rotate", post(rotate_pqc_keys))
         .route("/api/auth/me", get(get_me))
         .route("/api/auth/logout", post(logout))
+        .route("/api/auth/logout-all", post(logout_other_sessions))
+        .route("/api/auth/sessions", get(list_sessions))
+        .route("/api/auth/sessions/{id}", delete(revoke_session))
         .route("/api/permissions", get(list_permissions))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{id}", patch(update_user).delete(delete_user))
@@ -871,8 +877,60 @@ async fn rotate_pqc_keys(
     Ok(Json(updated))
 }
 
+struct OptionalConnectInfo(Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for OptionalConnectInfo {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ci| ci.0),
+        ))
+    }
+}
+
+fn extract_session_client_metadata(
+    headers: &HeaderMap,
+    connect_info: Option<SocketAddr>,
+) -> SessionClientMetadata {
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let client_ip = connect_info.map(|addr| addr.ip().to_string()).or_else(|| {
+        headers
+            .get("x-forwarded-for")
+            .or_else(|| headers.get("x-real-ip"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    });
+    SessionClientMetadata {
+        user_agent,
+        client_ip,
+    }
+}
+
+fn extract_bearer_token_hash(headers: &HeaderMap) -> Result<[u8; 32]> {
+    let raw_token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| {
+            ServerError::Unauthorized("missing Authorization Bearer header".to_owned())
+        })?;
+    Ok(hash_bearer_token(&secret_string(raw_token)))
+}
+
 async fn login(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     ApiJson(req): ApiJson<LoginRequest>,
 ) -> Result<Json<LoginResponse>> {
     let Ok(_permit) = Arc::clone(&state.login_semaphore).try_acquire_owned() else {
@@ -894,9 +952,10 @@ async fn login(
         .authenticate_password(&req.username, password)
         .await?;
     let expires_at = Timestamp::now() + SignedDuration::from_hours(SESSION_TTL_HOURS);
+    let session_meta = extract_session_client_metadata(&headers, connect_info);
     let token = state
         .store
-        .mint_pqc_session_token(authenticated.id, "session", expires_at)
+        .mint_pqc_session_token_with_metadata(authenticated.id, "session", expires_at, session_meta)
         .await?;
 
     let user = state.store.get_user(authenticated.id).await?;
@@ -979,6 +1038,8 @@ async fn revoke_api_token(
 async fn change_password(
     user: AuthUser,
     State(state): State<AppState>,
+    headers: HeaderMap,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     ApiJson(req): ApiJson<ChangePasswordRequest>,
 ) -> Result<Json<ChangePasswordResponse>> {
     let current_aad = format!("auth.change-password.current:{}", user.id());
@@ -1020,9 +1081,10 @@ async fn change_password(
         .await?;
 
     let expires_at = Timestamp::now() + SignedDuration::from_hours(SESSION_TTL_HOURS);
+    let session_meta = extract_session_client_metadata(&headers, connect_info);
     let token = state
         .store
-        .mint_pqc_session_token(user.id(), "session", expires_at)
+        .mint_pqc_session_token_with_metadata(user.id(), "session", expires_at, session_meta)
         .await?;
     let refreshed_user = state.store.get_user(user.id()).await?;
 
@@ -1058,14 +1120,7 @@ async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<LogoutResponse>> {
-    let raw_token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or_else(|| {
-            ServerError::Unauthorized("missing Authorization Bearer header".to_owned())
-        })?;
-    let token_hash = hash_bearer_token(&secret_string(raw_token));
+    let token_hash = extract_bearer_token_hash(&headers)?;
     let response = state.store.logout_session(&user, &token_hash).await?;
     emit_event(
         &state,
@@ -1082,6 +1137,66 @@ async fn logout(
         EventSeverity::Info,
     );
     Ok(Json(response))
+}
+
+async fn list_sessions(
+    user: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ActiveSessionSummary>>> {
+    let token_hash = extract_bearer_token_hash(&headers)?;
+    let sessions = state
+        .store
+        .list_user_sessions(user.id(), &token_hash)
+        .await?;
+    Ok(Json(sessions))
+}
+
+async fn revoke_session(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(session_id): ApiPath<Uuid>,
+) -> Result<Json<RevokeSessionResponse>> {
+    let revoked = state.store.revoke_user_session(&user, session_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserSessionsRevoked,
+        "session",
+        session_id.to_string(),
+        Some(user.id().to_string()),
+        format!("{} revoked an active session", user.profile.username),
+        Some(vec![user.id()]),
+        EventSeverity::Warning,
+    );
+    Ok(Json(revoked))
+}
+
+async fn logout_other_sessions(
+    user: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<LogoutOtherSessionsResponse>> {
+    let token_hash = extract_bearer_token_hash(&headers)?;
+    let res = state
+        .store
+        .logout_other_sessions(&user, &token_hash)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserSessionsRevoked,
+        "user",
+        user.id().to_string(),
+        None,
+        format!(
+            "{} signed out {} other active session(s)",
+            user.profile.username, res.revoked_count
+        ),
+        Some(vec![user.id()]),
+        EventSeverity::Warning,
+    );
+    Ok(Json(res))
 }
 
 async fn list_permissions(_user: AuthUser) -> Json<Vec<PermissionInfo>> {
@@ -2191,6 +2306,11 @@ async fn cancel_discovery_job(
         None,
         EventSeverity::Warning,
     );
+    let deferred_outcomes = state
+        .store
+        .resolve_deferred_pipelines_for_discovery_job(job.id, Timestamp::now())
+        .await?;
+    crate::scheduler::publish_scheduled_tick_outcomes(&state.events, &deferred_outcomes);
     Ok(Json(job))
 }
 
@@ -4036,6 +4156,11 @@ async fn complete_discovery_job(
                 severity,
             );
         }
+        let deferred_outcomes = state
+            .store
+            .resolve_deferred_pipelines_for_discovery_job(completed.job.id, Timestamp::now())
+            .await?;
+        crate::scheduler::publish_scheduled_tick_outcomes(&state.events, &deferred_outcomes);
     }
     Ok(Json(completed))
 }
@@ -4062,6 +4187,11 @@ async fn fail_discovery_job(
         None,
         EventSeverity::Warning,
     );
+    let deferred_outcomes = state
+        .store
+        .resolve_deferred_pipelines_for_discovery_job(job.id, Timestamp::now())
+        .await?;
+    crate::scheduler::publish_scheduled_tick_outcomes(&state.events, &deferred_outcomes);
     Ok(Json(job))
 }
 
