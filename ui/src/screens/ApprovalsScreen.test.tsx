@@ -1101,4 +1101,49 @@ describe('ApprovalsScreen', () => {
       server.events.removeListener('request:start', onRequest);
     }
   });
+
+  it('copies approval link with execCommand fallback and announces failures accurately', async () => {
+    const user = userEvent.setup();
+    const originalExecCommandDescriptor = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    const writeText = vi.fn().mockRejectedValueOnce(new Error('Permission denied'));
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    const execCommand = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false);
+    Object.defineProperty(document, 'execCommand', {
+      value: execCommand,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      renderAppAs('morgan.approver', 'approvals');
+      const peer = await screen.findByRole('article', {
+        name: /approval review for Lower-Env Clinical De-ID version 3/i,
+      });
+
+      // Fallback succeeds when navigator.clipboard.writeText rejects.
+      await user.click(within(peer).getByRole('button', { name: /copy link/i }));
+      expect(await within(peer).findByRole('button', { name: /link copied/i })).toBeInTheDocument();
+      expect(execCommand).toHaveBeenCalledWith('copy');
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+        'Copied link to Lower-Env Clinical De-ID v3',
+      );
+
+      // When both clipboard API and execCommand fail, do not show Link copied or announce success.
+      writeText.mockRejectedValueOnce(new Error('Permission denied'));
+      await user.click(within(peer).getByRole('button', { name: /link copied/i }));
+      expect(await within(peer).findByRole('button', { name: /copy link/i })).toBeInTheDocument();
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+        'Unable to copy link to Lower-Env Clinical De-ID v3.',
+      );
+    } finally {
+      if (originalExecCommandDescriptor) {
+        Object.defineProperty(document, 'execCommand', originalExecCommandDescriptor);
+      } else {
+        Reflect.deleteProperty(document, 'execCommand');
+      }
+    }
+  });
 });

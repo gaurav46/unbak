@@ -90,7 +90,15 @@ export function ApprovalsScreen({
     hasPermission('samples:view_masked') &&
     (hasPermission('policies:approve') || hasPermission('policies:author'));
   const announce = useLiveAnnounce();
-  const { copiedValue: copiedLinkUrl, copy: copyLink } = useCopyFeedback();
+  const { copiedValue: copiedLinkUrl, copy: copyLink } = useCopyFeedback({
+    allowExecCommandFallback: true,
+    onSuccess: (_value, label) => {
+      announce(label ? `Copied link to ${label}` : 'Copied link.');
+    },
+    onError: (_error, label) => {
+      announce(label ? `Unable to copy link to ${label}.` : 'Unable to copy link.');
+    },
+  });
   const [showAll, setShowAll] = useState(false);
   // Versions decided during this visit stay on screen so the reviewer sees the outcome.
   const [decidedIds, setDecidedIds] = useState<ReadonlySet<string>>(new Set());
@@ -330,8 +338,7 @@ export function ApprovalsScreen({
               highlighted={matchedEntry?.current.version.id === entry.current.version.id}
               copiedLinkUrl={copiedLinkUrl}
               onCopyLink={(url, label) => {
-                void copyLink(url);
-                announce(`Copied link to ${label}`);
+                void copyLink(url, label);
               }}
               onOpenPolicy={onOpenPolicy}
               canPreview={canPreview}
