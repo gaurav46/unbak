@@ -8,6 +8,7 @@
 //! Malformed rows never panic or leak raw cell bytes in error messages; they are handled strictly
 //! according to [`ParseErrorFallback`].
 
+use std::borrow::Cow;
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -1085,31 +1086,31 @@ fn mutate_json_leaf<'a>(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct XmlDocument {
-    prolog: Vec<XmlPrologItem>,
-    root: XmlElement,
+struct XmlDocument<'a> {
+    prolog: Vec<XmlPrologItem<'a>>,
+    root: XmlElement<'a>,
 }
 
 #[derive(Debug, Clone)]
-enum XmlPrologItem {
-    ProcessingInstruction(String),
-    Comment(String),
+enum XmlPrologItem<'a> {
+    ProcessingInstruction(&'a str),
+    Comment(&'a str),
 }
 
 #[derive(Debug, Clone)]
-struct XmlElement {
-    name: String,
-    attrs: Vec<(String, String)>,
-    children: Vec<XmlNode>,
+struct XmlElement<'a> {
+    name: &'a str,
+    attrs: Vec<(&'a str, Cow<'a, str>)>,
+    children: Vec<XmlNode<'a>>,
     self_closing: bool,
 }
 
 #[derive(Debug, Clone)]
-enum XmlNode {
-    Element(XmlElement),
-    Text(String),
-    CData(String),
-    Comment(String),
+enum XmlNode<'a> {
+    Element(XmlElement<'a>),
+    Text(Cow<'a, str>),
+    CData(&'a str),
+    Comment(&'a str),
 }
 
 fn mask_xml_document<'a>(
@@ -1187,18 +1188,14 @@ impl<'a> XmlParser<'a> {
         self.input.get(start..self.pos).ok_or(())
     }
 
-    fn parse_name(&mut self) -> std::result::Result<String, ()> {
-        self.parse_name_str().map(str::to_owned)
-    }
-
-    fn parse_until(&mut self, delim: &str) -> std::result::Result<String, ()> {
+    fn parse_until(&mut self, delim: &str) -> std::result::Result<&'a str, ()> {
         let idx = self.rest().find(delim).ok_or(())?;
-        let content = self.rest().get(..idx).ok_or(())?.to_owned();
+        let content = self.rest().get(..idx).ok_or(())?;
         self.pos += idx + delim.len();
         Ok(content)
     }
 
-    fn parse_attr_value(&mut self) -> std::result::Result<String, ()> {
+    fn parse_attr_value(&mut self) -> std::result::Result<Cow<'a, str>, ()> {
         let quote = self.input.as_bytes().get(self.pos).copied().ok_or(())?;
         if quote != b'"' && quote != b'\'' {
             return Err(());
@@ -1215,14 +1212,14 @@ impl<'a> XmlParser<'a> {
         Ok(decoded)
     }
 
-    fn parse_element(&mut self, depth: usize) -> std::result::Result<XmlElement, ()> {
+    fn parse_element(&mut self, depth: usize) -> std::result::Result<XmlElement<'a>, ()> {
         if depth > MAX_XML_NESTING_DEPTH {
             return Err(());
         }
         if !self.consume_literal("<") {
             return Err(());
         }
-        let name = self.parse_name()?;
+        let name = self.parse_name_str()?;
         let mut attrs = Vec::new();
         loop {
             let before_ws = self.pos;
@@ -1241,7 +1238,7 @@ impl<'a> XmlParser<'a> {
             if self.pos == before_ws {
                 return Err(());
             }
-            let attr_name = self.parse_name()?;
+            let attr_name = self.parse_name_str()?;
             self.skip_ws();
             if !self.consume_literal("=") {
                 return Err(());
@@ -1259,7 +1256,7 @@ impl<'a> XmlParser<'a> {
             if self.consume_literal("</") {
                 let close_name = self.parse_name_str()?;
                 self.skip_ws();
-                if close_name != name.as_str() || !self.consume_literal(">") {
+                if close_name != name || !self.consume_literal(">") {
                     return Err(());
                 }
                 return Ok(XmlElement {
@@ -1289,7 +1286,7 @@ impl<'a> XmlParser<'a> {
     }
 }
 
-fn parse_xml_document(raw: &str) -> std::result::Result<XmlDocument, ()> {
+fn parse_xml_document(raw: &str) -> std::result::Result<XmlDocument<'_>, ()> {
     let mut parser = XmlParser::new(raw);
     let mut prolog = Vec::new();
 
@@ -1321,9 +1318,9 @@ fn parse_xml_document(raw: &str) -> std::result::Result<XmlDocument, ()> {
     Ok(XmlDocument { prolog, root })
 }
 
-fn decode_xml_entities(raw: &str) -> std::result::Result<String, ()> {
+fn decode_xml_entities(raw: &str) -> std::result::Result<Cow<'_, str>, ()> {
     if !raw.contains('&') {
-        return Ok(raw.to_owned());
+        return Ok(Cow::Borrowed(raw));
     }
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
@@ -1355,7 +1352,7 @@ fn decode_xml_entities(raw: &str) -> std::result::Result<String, ()> {
         rest = after_amp.get(semi + 1..).ok_or(())?;
     }
     out.push_str(rest);
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 
 fn escape_xml_text(raw: &str, out: &mut String) {
@@ -1382,7 +1379,7 @@ fn escape_xml_attr(raw: &str, out: &mut String) {
     }
 }
 
-fn serialize_xml_document_into(doc: &XmlDocument, out: &mut String, capacity_hint: usize) {
+fn serialize_xml_document_into(doc: &XmlDocument<'_>, out: &mut String, capacity_hint: usize) {
     out.clear();
     out.reserve(capacity_hint);
     for item in &doc.prolog {
@@ -1402,9 +1399,9 @@ fn serialize_xml_document_into(doc: &XmlDocument, out: &mut String, capacity_hin
     serialize_xml_element(&doc.root, out);
 }
 
-fn serialize_xml_element(elem: &XmlElement, out: &mut String) {
+fn serialize_xml_element(elem: &XmlElement<'_>, out: &mut String) {
     out.push('<');
-    out.push_str(&elem.name);
+    out.push_str(elem.name);
     for (k, v) in &elem.attrs {
         out.push(' ');
         out.push_str(k);
@@ -1434,36 +1431,37 @@ fn serialize_xml_element(elem: &XmlElement, out: &mut String) {
         }
     }
     out.push_str("</");
-    out.push_str(&elem.name);
+    out.push_str(elem.name);
     out.push('>');
 }
 
-fn element_matches_test(elem: &XmlElement, test: &XPathNodeTest) -> bool {
+fn element_matches_test(elem: &XmlElement<'_>, test: &XPathNodeTest) -> bool {
     match test {
-        XPathNodeTest::Element(name) => elem.name == *name,
+        XPathNodeTest::Element(name) => elem.name == name.as_str(),
         XPathNodeTest::AnyElement => true,
         _ => false,
     }
 }
 
 fn element_matches_predicate(
-    elem: &XmlElement,
+    elem: &XmlElement<'_>,
     pred: Option<&XPathPredicate>,
     match_ordinal_1based: usize,
 ) -> bool {
     match pred {
         None => true,
         Some(XPathPredicate::Position(pos)) => match_ordinal_1based == *pos,
-        Some(XPathPredicate::AttrEquals { name, value }) => {
-            elem.attrs.iter().any(|(k, v)| k == name && v == value)
-        }
+        Some(XPathPredicate::AttrEquals { name, value }) => elem
+            .attrs
+            .iter()
+            .any(|(k, v)| *k == name.as_str() && v.as_ref() == value.as_str()),
     }
 }
 
 /// Apply an `XPath` rule starting at the XML document root. Returns `true` if the root element
 /// itself should be dropped (emitting SQL `NULL` for the document).
 fn apply_xpath_to_root<'a>(
-    root: &mut XmlElement,
+    root: &mut XmlElement<'_>,
     steps: &[XPathStep],
     rule: &'a CompiledLeafRule,
     ctx: &mut RowTransformCtx<'a, '_>,
@@ -1505,7 +1503,7 @@ fn apply_xpath_to_root<'a>(
 }
 
 fn apply_xpath_children<'a>(
-    parent: &mut XmlElement,
+    parent: &mut XmlElement<'_>,
     steps: &[XPathStep],
     rule: &'a CompiledLeafRule,
     ctx: &mut RowTransformCtx<'a, '_>,
@@ -1598,7 +1596,7 @@ fn apply_xpath_children<'a>(
 }
 
 fn apply_xpath_descendants<'a>(
-    parent: &mut XmlElement,
+    parent: &mut XmlElement<'_>,
     steps: &[XPathStep],
     rule: &'a CompiledLeafRule,
     ctx: &mut RowTransformCtx<'a, '_>,
@@ -1653,35 +1651,38 @@ fn apply_xpath_descendants<'a>(
     Ok(())
 }
 
+fn replace_cow_str(slot: &mut Cow<'_, str>, replacement: &str) {
+    match slot {
+        Cow::Owned(buf) => {
+            buf.clear();
+            buf.push_str(replacement);
+        }
+        Cow::Borrowed(_) => {
+            *slot = Cow::Owned(replacement.to_owned());
+        }
+    }
+}
+
 fn mutate_xml_attributes<'a>(
-    elem: &mut XmlElement,
+    elem: &mut XmlElement<'_>,
     target_attr: Option<&str>,
     rule: &'a CompiledLeafRule,
     ctx: &mut RowTransformCtx<'a, '_>,
 ) -> Result<()> {
     if matches!(rule, CompiledLeafRule::Drop | CompiledLeafRule::Null) {
         elem.attrs
-            .retain(|(k, _)| target_attr.is_some_and(|t| t != k));
+            .retain(|(k, _)| target_attr.is_some_and(|t| t != *k));
         return Ok(());
     }
     for (k, v) in &mut elem.attrs {
-        if target_attr.is_none_or(|t| t == k) {
+        if target_attr.is_none_or(|t| t == *k) {
             match apply_leaf_rule(v, rule, ctx)? {
                 LeafActionResult::Keep | LeafActionResult::Remove | LeafActionResult::Null => {}
-                LeafActionResult::ReplaceOutBuf => {
-                    v.clear();
-                    v.push_str(&ctx.scratch.out_buf);
-                }
-                LeafActionResult::ReplaceFpeBuf => {
-                    v.clear();
-                    v.push_str(&ctx.scratch.fpe.out);
-                }
-                LeafActionResult::ReplaceStr(s) => {
-                    v.clear();
-                    v.push_str(s);
-                }
+                LeafActionResult::ReplaceOutBuf => replace_cow_str(v, &ctx.scratch.out_buf),
+                LeafActionResult::ReplaceFpeBuf => replace_cow_str(v, &ctx.scratch.fpe.out),
+                LeafActionResult::ReplaceStr(s) => replace_cow_str(v, s),
                 LeafActionResult::ReplaceOwned(replaced) => {
-                    *v = replaced;
+                    *v = Cow::Owned(replaced);
                 }
             }
         }
@@ -1691,7 +1692,7 @@ fn mutate_xml_attributes<'a>(
 
 /// Mutate an XML element's leaf text content. Returns `true` if the element should be dropped.
 fn mutate_xml_element_leaf<'a>(
-    elem: &mut XmlElement,
+    elem: &mut XmlElement<'_>,
     rule: &'a CompiledLeafRule,
     ctx: &mut RowTransformCtx<'a, '_>,
 ) -> Result<bool> {
@@ -1718,7 +1719,8 @@ fn mutate_xml_element_leaf<'a>(
 
     let action = if text_count == 1 {
         let raw_text = match elem.children.get(single_text_idx) {
-            Some(XmlNode::Text(t) | XmlNode::CData(t)) => t.as_str(),
+            Some(XmlNode::Text(t)) => t.as_ref(),
+            Some(XmlNode::CData(c)) => c,
             _ => "",
         };
         if raw_text.is_empty() {
@@ -1729,7 +1731,8 @@ fn mutate_xml_element_leaf<'a>(
         let mut text = String::new();
         for child in &elem.children {
             match child {
-                XmlNode::Text(t) | XmlNode::CData(t) => text.push_str(t),
+                XmlNode::Text(t) => text.push_str(t),
+                XmlNode::CData(c) => text.push_str(c),
                 _ => {}
             }
         }
@@ -1739,7 +1742,7 @@ fn mutate_xml_element_leaf<'a>(
         apply_leaf_rule(&text, rule, ctx)?
     };
 
-    let replacement = match &action {
+    match &action {
         LeafActionResult::Keep => return Ok(false),
         LeafActionResult::Remove => return Ok(true),
         LeafActionResult::Null => {
@@ -1747,29 +1750,39 @@ fn mutate_xml_element_leaf<'a>(
                 .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
             return Ok(false);
         }
-        LeafActionResult::ReplaceOutBuf => ctx.scratch.out_buf.as_str(),
-        LeafActionResult::ReplaceFpeBuf => ctx.scratch.fpe.out.as_str(),
-        LeafActionResult::ReplaceStr(s) => *s,
-        LeafActionResult::ReplaceOwned(s) => s.as_str(),
-    };
+        LeafActionResult::ReplaceOutBuf
+        | LeafActionResult::ReplaceFpeBuf
+        | LeafActionResult::ReplaceStr(_)
+        | LeafActionResult::ReplaceOwned(_) => {}
+    }
 
     if text_count == 1
         && elem.children.len() == 1
         && let Some(XmlNode::Text(existing)) = elem.children.get_mut(single_text_idx)
     {
-        existing.clear();
-        existing.push_str(replacement);
+        match action {
+            LeafActionResult::ReplaceOutBuf => replace_cow_str(existing, &ctx.scratch.out_buf),
+            LeafActionResult::ReplaceFpeBuf => replace_cow_str(existing, &ctx.scratch.fpe.out),
+            LeafActionResult::ReplaceStr(s) => replace_cow_str(existing, s),
+            LeafActionResult::ReplaceOwned(s) => *existing = Cow::Owned(s),
+            LeafActionResult::Keep | LeafActionResult::Remove | LeafActionResult::Null => {}
+        }
         elem.self_closing = false;
         return Ok(false);
     }
 
     let owned = match action {
+        LeafActionResult::ReplaceOutBuf => ctx.scratch.out_buf.clone(),
+        LeafActionResult::ReplaceFpeBuf => ctx.scratch.fpe.out.clone(),
+        LeafActionResult::ReplaceStr(s) => s.to_owned(),
         LeafActionResult::ReplaceOwned(s) => s,
-        _ => replacement.to_owned(),
+        LeafActionResult::Keep | LeafActionResult::Remove | LeafActionResult::Null => {
+            return Ok(false);
+        }
     };
     elem.children
         .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
-    elem.children.push(XmlNode::Text(owned));
+    elem.children.push(XmlNode::Text(Cow::Owned(owned)));
     elem.self_closing = false;
     Ok(false)
 }
@@ -2821,5 +2834,125 @@ mod tests {
         assert!(x1.contains(&format!("<last>{exp_last_1}</last>")));
         assert!(x1.contains(&format!("<dob>{exp_dob_1}</dob>")));
         assert!(x1.contains(&format!("<visit>{exp_visit_1}</visit>")));
+    }
+
+    #[test]
+    fn decode_xml_entities_borrows_without_entities_and_owns_with_entities() {
+        let plain = "plain-text-123";
+        let borrowed = decode_xml_entities(plain).expect("plain text");
+        assert!(matches!(borrowed, Cow::Borrowed(s) if std::ptr::eq(s, plain)));
+
+        let encoded = "A &amp; B &lt;3&gt; &quot;q&quot; &apos;a&apos; &#65; &#x42;";
+        let owned = decode_xml_entities(encoded).expect("encoded entities");
+        assert!(matches!(owned, Cow::Owned(ref s) if s == "A & B <3> \"q\" 'a' A B"));
+
+        assert!(decode_xml_entities("broken &unknown;").is_err());
+    }
+
+    #[test]
+    fn xml_dom_borrows_unescaped_nodes_and_preserves_mixed_content_masking() {
+        let raw = concat!(
+            r#"<?xml version="1.0"?><!--hdr-->"#,
+            r#"<patient mrn="MRN-100" label="A &amp; B" keep="plain">"#,
+            r#"<plain>Elena</plain>"#,
+            r#"<escaped>Jane &amp; Doe</escaped>"#,
+            r#"<mixed>prefix <![CDATA[& raw]]> suffix<!--note--></mixed>"#,
+            r#"</patient><!--trailing-->"#,
+        );
+        let doc = parse_xml_document(raw).expect("parse xml");
+        assert_eq!(doc.prolog.len(), 2);
+        assert_eq!(doc.root.name, "patient");
+        assert!(matches!(doc.root.attrs[0].1, Cow::Borrowed("MRN-100")));
+        assert!(matches!(doc.root.attrs[1].1, Cow::Owned(ref s) if s == "A & B"));
+        assert!(matches!(doc.root.attrs[2].1, Cow::Borrowed("plain")));
+
+        if let XmlNode::Element(ref plain_el) = doc.root.children[0] {
+            assert!(matches!(
+                plain_el.children[0],
+                XmlNode::Text(Cow::Borrowed("Elena"))
+            ));
+        } else {
+            panic!("expected <plain> element");
+        }
+        if let XmlNode::Element(ref escaped_el) = doc.root.children[1] {
+            assert!(
+                matches!(escaped_el.children[0], XmlNode::Text(Cow::Owned(ref s)) if s == "Jane & Doe")
+            );
+        } else {
+            panic!("expected <escaped> element");
+        }
+
+        let rules = vec![
+            PathMaskRule {
+                path: "/patient/@mrn".to_owned(),
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 3,
+                }),
+            },
+            PathMaskRule {
+                path: "/patient/@label".to_owned(),
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 3,
+                }),
+            },
+            PathMaskRule {
+                path: "/patient/plain".to_owned(),
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '#',
+                    keep_last: 2,
+                }),
+            },
+            PathMaskRule {
+                path: "/patient/mixed".to_owned(),
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: 'X',
+                    keep_last: 6,
+                }),
+            },
+        ];
+
+        let out = mask_semi_structured_array(
+            "payload_xml",
+            &StringArray::from(vec![Some(raw)]),
+            SemiStructuredFormat::Xml,
+            &rules,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("mask xml");
+        let arr = out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8 output");
+        let rendered = arr.value(0);
+        assert_eq!(
+            rendered,
+            concat!(
+                r#"<?xml version="1.0"?><!--hdr-->"#,
+                r#"<patient mrn="***-100" label="* &amp; B" keep="plain">"#,
+                r#"<plain>###na</plain>"#,
+                r#"<escaped>Jane &amp; Doe</escaped>"#,
+                r#"<mixed><!--note-->XXXXXX &amp; XXX suffix</mixed>"#,
+                r#"</patient>"#,
+            )
+        );
+
+        let mut borrowed_slot: Cow<'_, str> = Cow::Borrowed("original");
+        replace_cow_str(&mut borrowed_slot, "masked");
+        assert!(matches!(borrowed_slot, Cow::Owned(ref s) if s == "masked"));
+
+        let mut owned_slot: Cow<'_, str> = Cow::Owned(String::with_capacity(64));
+        let orig_ptr = match &owned_slot {
+            Cow::Owned(buf) => buf.as_ptr(),
+            Cow::Borrowed(_) => unreachable!(),
+        };
+        replace_cow_str(&mut owned_slot, "reused");
+        assert!(matches!(owned_slot, Cow::Owned(ref s) if s == "reused" && s.as_ptr() == orig_ptr));
     }
 }
