@@ -397,7 +397,7 @@ describe('AccountScreen', () => {
         },
         fixedNow,
       ),
-    ).toEqual({ label: 'Dec 15, 2026 (<1d left)', expiringSoon: true });
+    ).toEqual({ label: 'Dec 15, 2026 (<1d left)', expiringSoon: true, expired: false });
 
     expect(
       getExpiryInfo(
@@ -412,7 +412,7 @@ describe('AccountScreen', () => {
         },
         fixedNow,
       ),
-    ).toEqual({ label: 'Jan 15, 2027 (31d left)', expiringSoon: false });
+    ).toEqual({ label: 'Jan 15, 2027 (31d left)', expiringSoon: false, expired: false });
 
     renderAppAs('riley.operator', 'account');
 
