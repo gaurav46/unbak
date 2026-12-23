@@ -33,9 +33,7 @@ use source_mssql_bak::lob::{COMPLEX_PTR_ROW_OVERFLOW, ROW_OVERFLOW_POINTER_SIZE}
 use source_mssql_bak::mtf::iter_mqda_pages_with_offsets;
 use source_mssql_bak::page::{PAGE_SIZE, Page, PageLsn, is_zeroed_page};
 use source_mssql_bak::reader::{BakReadAt, BakReader};
-use source_mssql_bak::selective::{
-    AllocationIndexBuilder, ExtentRange, chunks_overlapping_page,
-};
+use source_mssql_bak::selective::{AllocationIndexBuilder, ExtentRange, chunks_overlapping_page};
 use source_mssql_bak::source::{MssqlBakConfig, MssqlBakSource};
 use source_mssql_bak::xpress::XpressHuffmanDecoder;
 use tokio_util::sync::CancellationToken;
