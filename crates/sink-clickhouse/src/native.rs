@@ -645,9 +645,11 @@ impl<'a> BoundedWriter<'a> {
         label: &'static str,
     ) -> std::result::Result<(), EncodeStepError> {
         let len = bytes.len();
-        if len < 0x80 {
+        if let Ok(short_len) = u8::try_from(len)
+            && short_len < 0x80
+        {
             self.ensure_additional(len + 1)?;
-            self.out.push(len as u8);
+            self.out.push(short_len);
             self.out.extend_from_slice(bytes);
             return Ok(());
         }
@@ -2729,5 +2731,97 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }));
         assert_eq!(rollback_buf, vec![0x55u8; 8]);
+    }
+
+    #[test]
+    fn append_batch_bounded_handles_sliced_byte_arrays() {
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Utf8.to_arrow_field("s", false).unwrap(),
+            LogicalType::LargeUtf8.to_arrow_field("ls", false).unwrap(),
+            LogicalType::Binary.to_arrow_field("b", false).unwrap(),
+            LogicalType::LargeBinary
+                .to_arrow_field("lb", false)
+                .unwrap(),
+            LogicalType::Utf8.to_arrow_field("ns", true).unwrap(),
+            LogicalType::LargeBinary
+                .to_arrow_field("nlb", true)
+                .unwrap(),
+        ]));
+        let prefix = "p".repeat(150);
+        let suffix = "q".repeat(160);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    prefix.as_str(),
+                    "mid1",
+                    "mid22",
+                    suffix.as_str(),
+                ])),
+                Arc::new(LargeStringArray::from(vec![
+                    prefix.as_str(),
+                    "l1",
+                    "l222",
+                    suffix.as_str(),
+                ])),
+                Arc::new(BinaryArray::from(vec![
+                    prefix.as_bytes(),
+                    &b"\x01\x02"[..],
+                    &b"\x03"[..],
+                    suffix.as_bytes(),
+                ])),
+                Arc::new(LargeBinaryArray::from(vec![
+                    prefix.as_bytes(),
+                    &b"ab"[..],
+                    &b"cde"[..],
+                    suffix.as_bytes(),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some(prefix.as_str()),
+                    None,
+                    Some("ok"),
+                    Some(suffix.as_str()),
+                ])),
+                Arc::new(LargeBinaryArray::from(vec![
+                    Some(prefix.as_bytes()),
+                    Some(&b"xy"[..]),
+                    None,
+                    Some(suffix.as_bytes()),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        // Slice out the middle two rows so value_offsets()[0] > 0 and trailing bytes are excluded.
+        let sliced = batch.slice(1, 2);
+        let cached = CachedNativeSchema::prepare(&schema, WriteMode::Raw, &[]).unwrap();
+        let prepared = PreparedNativeBlock::prepare_with_schema(&sliced, &cached).unwrap();
+        let mut expected = Vec::new();
+        let exact_bytes = prepared.append_to(&mut expected).unwrap();
+
+        // Exact limit must succeed (would fail if min_bytes over-estimated using unsliced offsets).
+        let mut actual = Vec::new();
+        let outcome = cached
+            .append_batch_bounded(&sliced, &mut actual, exact_bytes)
+            .unwrap();
+        assert_eq!(
+            outcome,
+            AppendBoundedOutcome::Appended {
+                bytes_written: exact_bytes,
+                rows: 2,
+            }
+        );
+        assert_eq!(actual, expected);
+        assert!(actual.capacity() <= exact_bytes);
+
+        // 1 byte below exact size must return LimitExceeded and leave buffer untouched.
+        let mut partial = vec![0xCCu8; 8];
+        let tight_limit = partial.len() + exact_bytes - 1;
+        let outcome = cached
+            .append_batch_bounded(&sliced, &mut partial, tight_limit)
+            .unwrap();
+        assert_eq!(outcome, AppendBoundedOutcome::LimitExceeded);
+        assert_eq!(partial, vec![0xCCu8; 8]);
+        assert!(partial.capacity() <= tight_limit);
     }
 }
