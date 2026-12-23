@@ -13,6 +13,10 @@ import { getBearerToken } from '../api/client';
 import type { RealtimeEvent } from '../api/types';
 import { RealtimeClient, type RealtimeClientOptions } from '../lib/realtime/client';
 import {
+  clearClassificationReviewEchoRegistry,
+  consumeClassificationReviewEcho,
+} from '../lib/realtime/classificationReviewEchoRegistry';
+import {
   InvalidationCoalescer,
   resolveRealtimeInvalidations,
   serializeInvalidationKey,
@@ -296,7 +300,20 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
           if (!activeUser) return;
 
           // Coalesce React Query invalidations so bursting events do not trigger refetch storms.
-          coalescer.schedule(resolveRealtimeInvalidations(msg.event));
+          const resolvedTargets = resolveRealtimeInvalidations(msg.event);
+          let targets = resolvedTargets;
+          if (!msg.fromRemoteTab && msg.event.kind === 'classification_reviewed') {
+            if (consumeClassificationReviewEcho(msg.event.resource_id)) {
+              targets = resolvedTargets.filter((target) => target.lane !== 'operational');
+            } else {
+              targets = resolvedTargets.map((target) =>
+                target.lane === 'operational'
+                  ? { ...target, echoResourceId: msg.event.resource_id }
+                  : target,
+              );
+            }
+          }
+          coalescer.schedule(targets);
 
           const isExternalUpdate =
             msg.fromRemoteTab === true || msg.event.actor_id !== activeUser.id;
@@ -380,6 +397,7 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
       clientRef.current = null;
       coalescer.clear();
       coalescerRef.current = null;
+      clearClassificationReviewEchoRegistry();
       clearAllToastTimers();
     };
   }, [
@@ -406,6 +424,7 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
     const client = clientRef.current;
     if (!client) return;
     if (!user || !userId) {
+      clearClassificationReviewEchoRegistry();
       client.disconnect();
       return;
     }
