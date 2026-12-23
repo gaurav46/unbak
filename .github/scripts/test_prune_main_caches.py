@@ -203,7 +203,7 @@ class PruneMainCachesTest(unittest.TestCase):
         def fake_fetch(url: str, _token: str, _timeout: int) -> dict[str, Any]:
             if "/actions/caches?" in url:
                 return {
-                    "total_count": 6,
+                    "total_count": 7,
                     "actions_caches": [
                         _make_cache(1, "v0-rust-rust-workspace-1", "2026-12-23T10:00:00Z"),
                         _make_cache(2, "v0-rust-rust-workspace-2", "2026-12-23T11:00:00Z"),
@@ -265,6 +265,42 @@ class PruneMainCachesTest(unittest.TestCase):
         self.assertEqual(set(deleted_ids), {1, 20})
         self.assertEqual(len(delete_calls), 3)
         self.assertTrue(any("404" in w for w in warnings))
+
+    def test_validate_api_url_requires_https_or_loopback(self) -> None:
+        for valid in (
+            "https://api.github.com",
+            "https://github.example.com/api/v3",
+            "http://localhost:8080",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+        ):
+            self.assertEqual(prune_main_caches.validate_api_url(valid), valid)
+
+        for invalid in (
+            "http://api.github.com",
+            "http://example.com/api/v3",
+            "ftp://api.github.com",
+            "https://",
+            "",
+        ):
+            with self.assertRaises(ValueError):
+                prune_main_caches.validate_api_url(invalid)
+
+        called = False
+
+        def unexpected_fetch(_url: str, _token: str, _timeout: int) -> dict[str, Any]:
+            nonlocal called
+            called = True
+            return {}
+
+        with self.assertRaises(ValueError):
+            prune_main_caches.prune_main_caches(
+                repo="gaurav46/unbak",
+                token="tok",
+                api_url="http://example.com",
+                fetcher=unexpected_fetch,
+            )
+        self.assertFalse(called)
 
 
 class CachePruneWorkflowContractTest(unittest.TestCase):

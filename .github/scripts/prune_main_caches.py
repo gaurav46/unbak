@@ -17,6 +17,7 @@ Retention policy (applied exclusively to caches scoped to ``refs/heads/main``):
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -411,6 +412,27 @@ def find_latest_main_container_build_start(
     return None
 
 
+def validate_api_url(api_url: str) -> str:
+    """Validate that api_url uses https:// or http:// restricted to loopback."""
+    parsed = urllib.parse.urlparse(api_url)
+    host = parsed.hostname
+    if not host:
+        raise ValueError(f"invalid API URL (missing hostname): {api_url!r}")
+    if parsed.scheme == "https":
+        return api_url
+    if parsed.scheme == "http":
+        if host.lower() == "localhost":
+            return api_url
+        try:
+            if ipaddress.ip_address(host).is_loopback:
+                return api_url
+        except ValueError:
+            pass
+    raise ValueError(
+        f"unsupported API URL {api_url!r}: must use https:// or http:// on loopback"
+    )
+
+
 def _format_mib(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):.1f} MiB"
 
@@ -437,8 +459,7 @@ def prune_main_caches(
         raise ValueError(f"invalid repository {repo!r}")
     if not token.strip():
         raise ValueError("GITHUB_TOKEN must be non-empty")
-    if not api_url.startswith(("https://", "http://")):
-        raise ValueError(f"unsupported API URL scheme: {api_url!r}")
+    validate_api_url(api_url)
 
     clean_token = token.strip()
     entries = list_caches(
