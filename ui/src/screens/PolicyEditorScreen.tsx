@@ -47,7 +47,7 @@ import {
   usePolicies,
   usePolicyPrivacySummary,
   usePolicyVersion,
-  usePolicyVersions,
+  usePolicyVersionSummaries,
   useRestorePolicy,
   useSchemaChanges,
   useSinks,
@@ -68,6 +68,7 @@ import type {
   PolicySubsettingConfig,
   PolicyTableRule,
   PolicyVersion,
+  PolicyVersionSummary,
   SchemaChange,
   TableMode,
   TargetMode,
@@ -130,6 +131,7 @@ import {
   type ColumnRowView,
 } from '../lib/policyColumnRows';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
+import { decodeSubsettingTablesKey, encodeSubsettingTablesKey } from '../lib/subsetGraph';
 import {
   clearPolicyDraft,
   loadPolicyDraft,
@@ -787,7 +789,7 @@ function PolicyVersionEditor({
     (hasPermission('policies:author') || hasPermission('policies:approve'));
 
   const [selectedVersionNumber, setSelectedVersionNumber] = useState<number | null>(null);
-  const versionsQuery = usePolicyVersions(policy.id);
+  const versionsQuery = usePolicyVersionSummaries(policy.id);
   const versions = useMemo(
     () => [...(versionsQuery.data ?? [])].sort((a, b) => b.version - a.version),
     [versionsQuery.data],
@@ -926,7 +928,7 @@ function PolicyVersionEditor({
   );
 
   const latestApprovedVersion = useMemo(() => {
-    let best: PolicyVersion | null = null;
+    let best: PolicyVersionSummary | null = null;
     for (const v of versions) {
       if (v.state === 'approved' && (!best || v.version > best.version)) {
         best = v;
@@ -935,12 +937,18 @@ function PolicyVersionEditor({
     return best;
   }, [versions]);
 
+  const baselineVersionQuery = usePolicyVersion(
+    policy.id,
+    showBaselineDiff && latestApprovedVersion ? latestApprovedVersion.version : null,
+  );
+  const baselineDefinition = baselineVersionQuery.data?.version.definition;
+
   const baselineDiff = useMemo(
     () =>
-      showBaselineDiff
-        ? diffPolicyDefinitions(latestApprovedVersion?.definition, displayedDefinition)
+      showBaselineDiff && (!latestApprovedVersion || baselineDefinition !== undefined)
+        ? diffPolicyDefinitions(baselineDefinition, displayedDefinition)
         : [],
-    [showBaselineDiff, latestApprovedVersion, displayedDefinition],
+    [showBaselineDiff, latestApprovedVersion, baselineDefinition, displayedDefinition],
   );
 
   const baselineDiffPanelId = `policy-baseline-diff-${policy.id}`;
@@ -1153,11 +1161,42 @@ function PolicyVersionEditor({
     onConsumePanel?.();
   };
 
+  const tableRuleByKey = useMemo(() => {
+    const map = new Map<string, PolicyTableRule>();
+    for (const t of displayedDefinition.tables) {
+      const k = tableKey(t);
+      if (!map.has(k)) {
+        map.set(k, t);
+      }
+    }
+    return map;
+  }, [displayedDefinition.tables]);
+
+  const catalogTableByKey = useMemo(() => {
+    const map = new Map<string, CatalogTable>();
+    for (const t of catalogTables) {
+      const k = tableKey(t);
+      if (!map.has(k)) {
+        map.set(k, t);
+      }
+    }
+    return map;
+  }, [catalogTables]);
+
+  const subsettingTablesKey = useMemo(
+    () => encodeSubsettingTablesKey(displayedDefinition.tables),
+    [displayedDefinition.tables],
+  );
+  const subsettingTables = useMemo(
+    () => decodeSubsettingTablesKey(subsettingTablesKey),
+    [subsettingTablesKey],
+  );
+
   const allTableKeys = useMemo(() => {
-    const keys = new Set(catalogTables.map(tableKey));
-    for (const t of displayedDefinition.tables) keys.add(tableKey(t));
+    const keys = new Set(catalogTableByKey.keys());
+    for (const k of tableRuleByKey.keys()) keys.add(k);
     return [...keys];
-  }, [catalogTables, displayedDefinition.tables]);
+  }, [catalogTableByKey, tableRuleByKey]);
   const visibleTableKeys = useMemo(
     () =>
       atRiskOnly
@@ -1195,28 +1234,37 @@ function PolicyVersionEditor({
     }
   };
 
-  const updateDraftState = (
-    nextDraft: PolicyDefinition | ((current: PolicyDefinition) => PolicyDefinition),
-  ) => {
-    setEditState((prev) => {
-      const hasActiveDraft = prev !== null && prev.policyId === policy.id;
-      const nextDefinition =
-        typeof nextDraft === 'function'
-          ? nextDraft(
-              hasActiveDraft ? prev.draft : structuredClone(latest?.definition ?? { tables: [] }),
-            )
-          : nextDraft;
-      return {
-        policyId: policy.id,
-        baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
-        baseVersionNumber: hasActiveDraft
-          ? prev.baseVersionNumber
-          : (latest?.version ?? policy.latest_version),
-        draft: nextDefinition,
-        updatedAt: new Date().toISOString(),
-      };
-    });
-  };
+  const updateDraftState = useCallback(
+    (nextDraft: PolicyDefinition | ((current: PolicyDefinition) => PolicyDefinition)) => {
+      setEditState((prev) => {
+        const hasActiveDraft = prev !== null && prev.policyId === policy.id;
+        let baseDefinition: PolicyDefinition;
+        if (hasActiveDraft) {
+          baseDefinition = prev.draft;
+        } else if (latest?.definition) {
+          baseDefinition = structuredClone(latest.definition);
+          if (latest.definition.subsetting !== undefined) {
+            baseDefinition.subsetting = latest.definition.subsetting;
+          }
+        } else {
+          baseDefinition = { tables: [] };
+        }
+        const nextDefinition =
+          typeof nextDraft === 'function' ? nextDraft(baseDefinition) : nextDraft;
+        return {
+          policyId: policy.id,
+          policyName: policy.name,
+          baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
+          baseVersionNumber: hasActiveDraft
+            ? prev.baseVersionNumber
+            : (latest?.version ?? policy.latest_version),
+          draft: nextDefinition,
+          updatedAt: new Date().toISOString(),
+        };
+      });
+    },
+    [policy.id, policy.name, policy.latest_version, latest],
+  );
 
   const update = (mutator: (tables: PolicyTableRule[]) => PolicyTableRule[]) => {
     setPendingUndo(null);
@@ -1224,11 +1272,14 @@ function PolicyVersionEditor({
     setMessage(null);
   };
 
-  const updateSubsetting = (nextSubsetting: PolicySubsettingConfig | null) => {
-    setPendingUndo(null);
-    updateDraftState((current) => ({ ...current, subsetting: nextSubsetting }));
-    setMessage(null);
-  };
+  const updateSubsetting = useCallback(
+    (nextSubsetting: PolicySubsettingConfig | null) => {
+      setPendingUndo(null);
+      updateDraftState((current) => ({ ...current, subsetting: nextSubsetting }));
+      setMessage(null);
+    },
+    [updateDraftState, setMessage],
+  );
 
   const updateBulkColumns = (
     mutator: (tables: PolicyTableRule[]) => PolicyTableRule[],
@@ -1409,7 +1460,16 @@ function PolicyVersionEditor({
   ]);
 
   const saveVersionAsync = useCallback(async (): Promise<void> => {
-    const created = await createVersion.mutateAsync(draft);
+    const normalizedDraft = draft.subsetting
+      ? {
+          ...draft,
+          subsetting: {
+            ...draft.subsetting,
+            root_predicate: draft.subsetting.root_predicate?.trim() || null,
+          },
+        }
+      : draft;
+    const created = await createVersion.mutateAsync(normalizedDraft);
     cancelPendingDraftSave();
     lastPersistedDraftRef.current = null;
     clearPolicyDraft(user.id, policy.id);
@@ -1589,19 +1649,15 @@ function PolicyVersionEditor({
     }
   };
 
-  const activeRule = displayedDefinition.tables.find((t) => tableKey(t) === activeKey);
-  const activeCatalog = catalogTables.find((t) => tableKey(t) === activeKey);
+  const activeRule = activeKey ? tableRuleByKey.get(activeKey) : undefined;
+  const activeCatalog = activeKey ? catalogTableByKey.get(activeKey) : undefined;
   const previewRule =
-    canPreview && previewTarget
-      ? displayedDefinition.tables.find((t) => tableKey(t) === previewTarget.tableKey)
-      : undefined;
+    canPreview && previewTarget ? tableRuleByKey.get(previewTarget.tableKey) : undefined;
   const activePreviewColumn =
     previewRule && (editorViewMode === 'all-columns' || previewTarget?.tableKey === activeKey)
       ? (previewRule.columns.find((c) => c.column === previewTarget?.column) ?? null)
       : null;
-  const paramRule = paramTarget
-    ? displayedDefinition.tables.find((t) => tableKey(t) === paramTarget.tableKey)
-    : undefined;
+  const paramRule = paramTarget ? tableRuleByKey.get(paramTarget.tableKey) : undefined;
   const activeParamColumn =
     paramRule && (editorViewMode === 'all-columns' || paramTarget?.tableKey === activeKey)
       ? (paramRule.columns.find((c) => c.column === paramTarget?.column) ?? null)
@@ -2423,30 +2479,43 @@ function PolicyVersionEditor({
               </span>
             )}
           </div>
-          <PolicyDiffTable
-            entries={baselineDiff}
-            ariaLabel={
-              latestApprovedVersion
-                ? `${policy.name} diff against approved v${latestApprovedVersion.version}`
-                : `${policy.name} initial version diff`
-            }
-            keyPrefix={`${policy.id}-baseline`}
-            beforeLabel={
-              latestApprovedVersion ? `Approved v${latestApprovedVersion.version}` : 'Baseline'
-            }
-            afterLabel={
-              isViewingHistory
-                ? `v${selectedVersionNumber}`
-                : dirty
-                  ? 'Current draft'
-                  : `v${policy.latest_version}`
-            }
-            emptyMessage={
-              latestApprovedVersion
-                ? `No differences from approved v${latestApprovedVersion.version}.`
-                : 'No tables or columns configured yet.'
-            }
-          />
+          {latestApprovedVersion && baselineVersionQuery.isLoading ? (
+            <LoadingStatus as="p" className="text-xs text-slate-600">
+              Loading approved baseline v{latestApprovedVersion.version}…
+            </LoadingStatus>
+          ) : latestApprovedVersion && baselineVersionQuery.error ? (
+            <QueryErrorBanner
+              error={baselineVersionQuery.error}
+              title={`Unable to load approved baseline v${latestApprovedVersion.version}.`}
+              onRetry={() => void baselineVersionQuery.refetch()}
+              isRetrying={baselineVersionQuery.isFetching}
+            />
+          ) : (
+            <PolicyDiffTable
+              entries={baselineDiff}
+              ariaLabel={
+                latestApprovedVersion
+                  ? `${policy.name} diff against approved v${latestApprovedVersion.version}`
+                  : `${policy.name} initial version diff`
+              }
+              keyPrefix={`${policy.id}-baseline`}
+              beforeLabel={
+                latestApprovedVersion ? `Approved v${latestApprovedVersion.version}` : 'Baseline'
+              }
+              afterLabel={
+                isViewingHistory
+                  ? `v${selectedVersionNumber}`
+                  : dirty
+                    ? 'Current draft'
+                    : `v${policy.latest_version}`
+              }
+              emptyMessage={
+                latestApprovedVersion
+                  ? `No differences from approved v${latestApprovedVersion.version}.`
+                  : 'No tables or columns configured yet.'
+              }
+            />
+          )}
         </section>
       )}
 
@@ -2634,7 +2703,7 @@ function PolicyVersionEditor({
       />
 
       <SubsettingPanel
-        tables={displayedDefinition.tables}
+        tables={subsettingTables}
         catalogTables={catalogTables}
         subsetting={displayedDefinition.subsetting}
         editable={editable}
@@ -2748,7 +2817,7 @@ function PolicyVersionEditor({
             ) : (
               <ul className="p-2 space-y-1">
                 {filteredTableKeys.map((key) => {
-                  const includedRule = displayedDefinition.tables.find((t) => tableKey(t) === key);
+                  const includedRule = tableRuleByKey.get(key);
                   const included = Boolean(includedRule);
                   const isTruncate = includedRule?.mode === 'truncate';
                   const tableDrift = unresolvedDriftByTable.get(key) ?? [];

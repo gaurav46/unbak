@@ -1,14 +1,5 @@
 import { useId, useState, type RefObject } from 'react';
-import {
-  AlertTriangle,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Loader2,
-  Minus,
-  X,
-  XCircle,
-} from 'lucide-react';
+import { ChevronDown, ChevronRight, Loader2, X } from 'lucide-react';
 import type {
   Connection,
   ConnectionTestResponse,
@@ -18,7 +9,9 @@ import type {
   SinkRecord,
 } from '../api/types';
 import { useProbeJob } from '../api/hooks';
+import type { SecretPurposeValue } from './CreateSecretDialog';
 import { FieldError, FormField, OutlinedButton, Select, TextArea, TextInput } from './FormControls';
+import { StepStatusIndicator } from './StepStatusIndicator';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 const SOURCE_KINDS = [
@@ -427,7 +420,7 @@ const CONNECTOR_SECRET_PURPOSE_LABELS: Record<string, string> = {
 
 const ALL_CONNECTOR_SECRET_PURPOSES = Object.keys(CONNECTOR_SECRET_PURPOSE_LABELS);
 
-function allowedConnectorSecretPurposes(
+export function allowedConnectorSecretPurposes(
   targetKind: 'connection' | 'sink',
   connectorKind: string,
 ): readonly string[] {
@@ -438,6 +431,15 @@ function allowedConnectorSecretPurposes(
     return ['connection_credential', 'backup_cert', 'connection_auth'];
   }
   return ['connection_credential', 'connection_auth'];
+}
+
+export function creatableConnectorSecretPurposes(
+  targetKind: 'connection' | 'sink',
+  connectorKind: string,
+): readonly SecretPurposeValue[] {
+  return allowedConnectorSecretPurposes(targetKind, connectorKind).includes('backup_cert')
+    ? ['connection_credential', 'backup_cert']
+    : ['connection_credential'];
 }
 
 function SecretKeyField({
@@ -530,7 +532,10 @@ function SecretKeyField({
           >
             Selected key <span className="font-mono">{selectedKey.name}</span> has purpose{' '}
             <span className="font-mono">{selectedKey.purpose}</span> and cannot be used as a
-            connector credential. Select a Connection credential or Backup / TDE certificate key.
+            connector credential.{' '}
+            {allowedPurposes.includes('backup_cert')
+              ? 'Select a Connection credential or Backup / TDE certificate key.'
+              : 'Select a Connection credential key.'}
           </p>
         ) : (
           <p
@@ -1267,27 +1272,7 @@ export function TestResultBox({
             className="flex items-start justify-between gap-3 text-xs"
           >
             <div className="flex items-start gap-2.5 min-w-0">
-              {step.status === 'pass' && (
-                <Check className="h-4 w-4 shrink-0 text-emerald-700 mt-0.5" aria-hidden="true" />
-              )}
-              {step.status === 'warning' && (
-                <AlertTriangle
-                  className="h-4 w-4 shrink-0 text-amber-600 mt-0.5"
-                  aria-hidden="true"
-                />
-              )}
-              {step.status === 'fatal' && (
-                <XCircle className="h-4 w-4 shrink-0 text-rose-600 mt-0.5" aria-hidden="true" />
-              )}
-              {step.status === 'running' && (
-                <Loader2
-                  className="h-4 w-4 shrink-0 animate-spin text-indigo-600 mt-0.5"
-                  aria-hidden="true"
-                />
-              )}
-              {step.status === 'skipped' && (
-                <Minus className="h-4 w-4 shrink-0 text-slate-400 mt-0.5" aria-hidden="true" />
-              )}
+              <StepStatusIndicator status={step.status} visualClassName="mt-0.5" suffix=" " />
               <div className="min-w-0">
                 <div
                   className={

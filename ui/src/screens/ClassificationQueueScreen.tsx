@@ -1,16 +1,19 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
+  AlertCircle,
   CheckCircle2,
   CheckSquare,
   Eye,
   EyeOff,
+  Loader2,
   Lock,
   Pencil,
   Plus,
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
@@ -275,6 +278,39 @@ interface ClassificationQueueScreenProps {
 
 const EMPTY_SELECTED_IDS = new Set<string>();
 
+interface FailedReviewItem {
+  suggestionId: string;
+  qualifiedName: string;
+  decision: ReviewDecision;
+  label?: ClassificationLabel;
+  error: string;
+}
+
+interface ActiveReviewRequest {
+  snapshotId: string | null;
+  ids: readonly string[];
+  decision: ReviewDecision;
+  scope: 'bulk' | 'single';
+}
+
+const EMPTY_FAILED_REVIEWS: ReadonlyMap<string, FailedReviewItem> = new Map();
+
+function formatFailureBanner(
+  failedById: ReadonlyMap<string, FailedReviewItem>,
+  lastBatchReviewed = 0,
+  lastBatchFailedCount = 0,
+): string | null {
+  const totalFailed = failedById.size;
+  if (totalFailed === 0) return null;
+  const first = failedById.values().next().value;
+  if (!first) return null;
+  if (lastBatchReviewed > 0 && lastBatchFailedCount === totalFailed) {
+    return `${lastBatchReviewed} reviewed, ${totalFailed} failed: ${first.error}`;
+  }
+  const noun = totalFailed === 1 ? 'review' : 'reviews';
+  return `${totalFailed} ${noun} failed: ${first.error} on ${first.qualifiedName}`;
+}
+
 function formatReviewConfirmation(
   reviewedItems: readonly ClassificationSuggestion[],
   reviewedCount: number,
@@ -327,9 +363,13 @@ export function ClassificationQueueScreen({
 
   const connectionsQuery = useConnections({ enabled: canReadCatalog });
   const suggestionsQuery = useClassifications(canReadCatalog ? selection.snapshotId : null);
-  const { mutate: reviewMutate } = useReviewClassifications(selection.snapshotId);
+  // `mutateAsync` settles once per call; per-call `mutate(vars, { onSuccess, onSettled })`
+  // callbacks only fire for the latest call on a shared observer and drop earlier results.
+  const { mutateAsync: reviewMutateAsync } = useReviewClassifications(selection.snapshotId);
+  const announce = useLiveAnnounce();
   const unmaskState = useSuggestionUnmaskState();
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const reviewRequestSeqRef = useRef(0);
 
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [searchText, setSearchText] = useState(() => selectedColumn ?? '');
@@ -337,10 +377,29 @@ export function ClassificationQueueScreen({
   const [labelFilter, setLabelFilter] = useState<'' | ClassificationLabel>('');
   const [minScore, setMinScore] = useState(0);
   const [bulkOverrideLabel, setBulkOverrideLabel] = useState<ClassificationLabel>('phi.quasi');
-  const [pendingBulkDecision, setPendingBulkDecision] = useState<ReviewDecision | null>(null);
-  const [pendingCardDecisions, setPendingCardDecisions] = useState<
-    ReadonlyMap<string, ReviewDecision>
+  const [activeReviewRequests, setActiveReviewRequests] = useState<
+    ReadonlyMap<number, ActiveReviewRequest>
   >(() => new Map());
+
+  const pendingBulkDecision = useMemo<ReviewDecision | null>(() => {
+    for (const req of activeReviewRequests.values()) {
+      if (req.snapshotId === selection.snapshotId && req.scope === 'bulk') {
+        return req.decision;
+      }
+    }
+    return null;
+  }, [activeReviewRequests, selection.snapshotId]);
+
+  const pendingCardDecisions = useMemo<ReadonlyMap<string, ReviewDecision>>(() => {
+    const map = new Map<string, ReviewDecision>();
+    for (const req of activeReviewRequests.values()) {
+      if (req.snapshotId !== selection.snapshotId) continue;
+      for (const id of req.ids) {
+        map.set(id, req.decision);
+      }
+    }
+    return map;
+  }, [activeReviewRequests, selection.snapshotId]);
 
   const routeFilterKey = `${selectedTable ?? ''}\0${selectedColumn ?? ''}`;
   const [trackedRouteFilterKey, setTrackedRouteFilterKey] = useState(routeFilterKey);
@@ -355,11 +414,13 @@ export function ClassificationQueueScreen({
     selectedIds: Set<string>;
     reviewMessage: string | null;
     reviewTone: LiveStatusTone;
+    failedReviewsById: ReadonlyMap<string, FailedReviewItem>;
   }>({
     snapshotId: selection.snapshotId,
     selectedIds: EMPTY_SELECTED_IDS,
     reviewMessage: null,
     reviewTone: 'success',
+    failedReviewsById: EMPTY_FAILED_REVIEWS,
   });
 
   const allSuggestions = useMemo(() => suggestionsQuery.data ?? [], [suggestionsQuery.data]);
@@ -469,6 +530,17 @@ export function ClassificationQueueScreen({
   }, [isCurrentSnapshot, queueState.selectedIds, visibleIdSet]);
   const reviewMessage = isCurrentSnapshot ? queueState.reviewMessage : null;
   const reviewTone: LiveStatusTone = isCurrentSnapshot ? queueState.reviewTone : 'success';
+  const failedReviewsById = isCurrentSnapshot ? queueState.failedReviewsById : EMPTY_FAILED_REVIEWS;
+  const failedReviewsByIdRef = useRef(failedReviewsById);
+  const pendingCardDecisionsRef = useRef(pendingCardDecisions);
+
+  useEffect(() => {
+    failedReviewsByIdRef.current = failedReviewsById;
+  }, [failedReviewsById]);
+
+  useEffect(() => {
+    pendingCardDecisionsRef.current = pendingCardDecisions;
+  }, [pendingCardDecisions]);
 
   const hasActiveFilters =
     searchText.trim().length > 0 ||
@@ -667,6 +739,8 @@ export function ClassificationQueueScreen({
           selectedIds: next,
           reviewMessage: prev.snapshotId === snapshotId ? prev.reviewMessage : null,
           reviewTone: prev.snapshotId === snapshotId ? prev.reviewTone : 'success',
+          failedReviewsById:
+            prev.snapshotId === snapshotId ? prev.failedReviewsById : EMPTY_FAILED_REVIEWS,
         };
       });
     },
@@ -680,6 +754,8 @@ export function ClassificationQueueScreen({
       selectedIds: allSelected ? EMPTY_SELECTED_IDS : new Set(suggestions.map((s) => s.id)),
       reviewMessage: prev.snapshotId === selection.snapshotId ? prev.reviewMessage : null,
       reviewTone: prev.snapshotId === selection.snapshotId ? prev.reviewTone : 'success',
+      failedReviewsById:
+        prev.snapshotId === selection.snapshotId ? prev.failedReviewsById : EMPTY_FAILED_REVIEWS,
     }));
   };
 
@@ -690,8 +766,20 @@ export function ClassificationQueueScreen({
       label?: ClassificationLabel,
       scope: 'bulk' | 'single' = 'single',
     ) => {
+      if (ids.length === 0) return;
       const reviewedIdSet = new Set(ids);
       const reviewedItems = suggestions.filter((s) => reviewedIdSet.has(s.id));
+      const qualifiedNameById = new Map<string, string>();
+      for (const id of ids) {
+        const sug = suggestionsById.get(id);
+        qualifiedNameById.set(
+          id,
+          sug
+            ? `${sug.table_ref}.${sug.column_name}`
+            : (failedReviewsByIdRef.current.get(id)?.qualifiedName ?? id),
+        );
+      }
+
       const firstIndex = suggestions.findIndex((s) => reviewedIdSet.has(s.id));
       const pivot = firstIndex >= 0 ? firstIndex : 0;
       const remainingAfter = suggestions
@@ -713,92 +801,209 @@ export function ClassificationQueueScreen({
       const startGen = viewGenRef.current;
       const startSnapshotId = selection.snapshotId;
       const startStatusFilter = statusFilter;
+      const requestId = reviewRequestSeqRef.current + 1;
+      reviewRequestSeqRef.current = requestId;
 
-      if (scope === 'bulk') {
-        setPendingBulkDecision(decision);
-      }
-      setPendingCardDecisions((prev) => {
+      setActiveReviewRequests((prev) => {
         const next = new Map(prev);
-        for (const id of ids) next.set(id, decision);
+        next.set(requestId, { snapshotId: startSnapshotId, ids, decision, scope });
         return next;
       });
 
-      setQueueState((prev) => ({
-        snapshotId: selection.snapshotId,
-        selectedIds:
-          prev.snapshotId === selection.snapshotId ? prev.selectedIds : EMPTY_SELECTED_IDS,
-        reviewMessage: null,
-        reviewTone: 'success',
-      }));
-      reviewMutate(
-        ids.map((suggestionId) => ({
-          suggestionId,
-          body: { decision, label: decision === 'override' ? label : undefined },
-        })),
-        {
-          onSuccess: ({ reviewed, failures }) => {
-            const isStaleSnapshot = currentViewRef.current.snapshotId !== startSnapshotId;
-            const isStaleView =
-              viewGenRef.current !== startGen ||
-              isStaleSnapshot ||
-              currentViewRef.current.statusFilter !== startStatusFilter;
+      setQueueState((prev) => {
+        const sameSnapshot = prev.snapshotId === startSnapshotId;
+        const nextFailed = new Map<string, FailedReviewItem>(
+          sameSnapshot ? prev.failedReviewsById : EMPTY_FAILED_REVIEWS,
+        );
+        for (const id of ids) nextFailed.delete(id);
+        const hasRemainingFailures = nextFailed.size > 0;
+        return {
+          snapshotId: startSnapshotId,
+          selectedIds: sameSnapshot ? prev.selectedIds : EMPTY_SELECTED_IDS,
+          reviewMessage: hasRemainingFailures ? formatFailureBanner(nextFailed) : null,
+          reviewTone: hasRemainingFailures ? 'error' : 'success',
+          failedReviewsById: nextFailed,
+        };
+      });
 
-            if (failures.length > 0) {
-              const failedIds = failures.map((f) => f.suggestionId);
-              if (!isStaleSnapshot) {
-                const retainedFailedIds = new Set(
-                  isStaleView
-                    ? failedIds.filter((id) => visibleIdSetRef.current.has(id))
-                    : failedIds,
-                );
-                setQueueState({
-                  snapshotId: startSnapshotId,
-                  selectedIds: retainedFailedIds,
-                  reviewMessage: `${reviewed} reviewed, ${failures.length} failed: ${errorMessage(failures[0]?.error)}`,
-                  reviewTone: 'error',
-                });
-              }
-              if (!isStaleView) {
-                requestQueueFocus([...failedIds, ...remainingIds, 'empty-state', 'filter-group']);
-              }
-              return;
-            }
+      void (async () => {
+        try {
+          const { reviewed, failures } = await reviewMutateAsync(
+            ids.map((suggestionId) => ({
+              suggestionId,
+              body: { decision, label: decision === 'override' ? label : undefined },
+            })),
+          );
 
+          const isStaleSnapshot = currentViewRef.current.snapshotId !== startSnapshotId;
+          const isStaleView =
+            viewGenRef.current !== startGen ||
+            isStaleSnapshot ||
+            currentViewRef.current.statusFilter !== startStatusFilter;
+
+          if (failures.length > 0) {
+            const failedIds = failures.map((f) => f.suggestionId);
+            const failedIdSet = new Set(failedIds);
             if (!isStaleSnapshot) {
-              setQueueState({
-                snapshotId: startSnapshotId,
-                selectedIds: EMPTY_SELECTED_IDS,
-                reviewMessage: formatReviewConfirmation(reviewedItems, reviewed, decision, label),
-                reviewTone: 'success',
+              setQueueState((prev) => {
+                const sameSnapshot = prev.snapshotId === startSnapshotId;
+                const nextFailed = new Map<string, FailedReviewItem>(
+                  sameSnapshot ? prev.failedReviewsById : EMPTY_FAILED_REVIEWS,
+                );
+                for (const id of ids) {
+                  if (!failedIdSet.has(id)) nextFailed.delete(id);
+                }
+                for (const failure of failures) {
+                  nextFailed.set(failure.suggestionId, {
+                    suggestionId: failure.suggestionId,
+                    qualifiedName:
+                      qualifiedNameById.get(failure.suggestionId) ?? failure.suggestionId,
+                    decision,
+                    label: decision === 'override' ? label : undefined,
+                    error: errorMessage(failure.error),
+                  });
+                }
+
+                let nextSelected: Set<string>;
+                if (scope === 'bulk') {
+                  nextSelected = new Set(
+                    isStaleView
+                      ? failedIds.filter((id) => visibleIdSetRef.current.has(id))
+                      : failedIds,
+                  );
+                } else {
+                  nextSelected = new Set(sameSnapshot ? prev.selectedIds : EMPTY_SELECTED_IDS);
+                  for (const id of ids) {
+                    if (!failedIdSet.has(id)) nextSelected.delete(id);
+                  }
+                }
+
+                return {
+                  snapshotId: startSnapshotId,
+                  selectedIds: nextSelected,
+                  reviewMessage: formatFailureBanner(nextFailed, reviewed, failures.length),
+                  reviewTone: 'error',
+                  failedReviewsById: nextFailed,
+                };
               });
             }
+            if (!isStaleView) {
+              requestQueueFocus([...failedIds, ...remainingIds, 'empty-state', 'filter-group']);
+            }
+            return;
+          }
 
-            if (isStaleView) {
-              return;
-            }
+          const confirmationMessage = formatReviewConfirmation(
+            reviewedItems,
+            reviewed,
+            decision,
+            label,
+          );
+          if (!isStaleSnapshot) {
+            const hasOtherFailures = [...failedReviewsByIdRef.current.keys()].some(
+              (id) => !reviewedIdSet.has(id),
+            );
+            setQueueState((prev) => {
+              const sameSnapshot = prev.snapshotId === startSnapshotId;
+              const nextFailed = new Map<string, FailedReviewItem>(
+                sameSnapshot ? prev.failedReviewsById : EMPTY_FAILED_REVIEWS,
+              );
+              for (const id of ids) nextFailed.delete(id);
 
-            if (!leavesFilteredList) {
-              requestQueueFocus([...ids, 'filter-group']);
-            } else if (remainingIds.length > 0) {
-              requestQueueFocus([...remainingIds, 'empty-state', 'filter-group']);
-            } else {
-              requestQueueFocus(['empty-state', 'filter-group'], { waitForRemoval: ids });
-            }
-          },
-          onSettled: () => {
-            if (scope === 'bulk') {
-              setPendingBulkDecision(null);
-            }
-            setPendingCardDecisions((prev) => {
-              const next = new Map(prev);
-              for (const id of ids) next.delete(id);
-              return next;
+              const nextSelected = new Set(sameSnapshot ? prev.selectedIds : EMPTY_SELECTED_IDS);
+              for (const id of ids) nextSelected.delete(id);
+
+              if (nextFailed.size > 0) {
+                return {
+                  snapshotId: startSnapshotId,
+                  selectedIds: nextSelected,
+                  reviewMessage:
+                    sameSnapshot && prev.reviewTone === 'error' && prev.reviewMessage
+                      ? prev.reviewMessage
+                      : formatFailureBanner(nextFailed),
+                  reviewTone: 'error',
+                  failedReviewsById: nextFailed,
+                };
+              }
+
+              return {
+                snapshotId: startSnapshotId,
+                selectedIds: scope === 'bulk' ? EMPTY_SELECTED_IDS : nextSelected,
+                reviewMessage: confirmationMessage,
+                reviewTone: 'success',
+                failedReviewsById: EMPTY_FAILED_REVIEWS,
+              };
             });
-          },
-        },
-      );
+            if (hasOtherFailures) {
+              announce(confirmationMessage);
+            }
+          }
+
+          if (isStaleView) {
+            return;
+          }
+
+          if (!leavesFilteredList) {
+            requestQueueFocus([...ids, 'filter-group']);
+          } else if (remainingIds.length > 0) {
+            requestQueueFocus([...remainingIds, 'empty-state', 'filter-group']);
+          } else {
+            requestQueueFocus(['empty-state', 'filter-group'], { waitForRemoval: ids });
+          }
+        } catch (err: unknown) {
+          const isStaleSnapshot = currentViewRef.current.snapshotId !== startSnapshotId;
+          const isStaleView =
+            viewGenRef.current !== startGen ||
+            isStaleSnapshot ||
+            currentViewRef.current.statusFilter !== startStatusFilter;
+          const errText = errorMessage(err);
+          if (!isStaleSnapshot) {
+            setQueueState((prev) => {
+              const sameSnapshot = prev.snapshotId === startSnapshotId;
+              const nextFailed = new Map<string, FailedReviewItem>(
+                sameSnapshot ? prev.failedReviewsById : EMPTY_FAILED_REVIEWS,
+              );
+              for (const id of ids) {
+                nextFailed.set(id, {
+                  suggestionId: id,
+                  qualifiedName: qualifiedNameById.get(id) ?? id,
+                  decision,
+                  label: decision === 'override' ? label : undefined,
+                  error: errText,
+                });
+              }
+              return {
+                snapshotId: startSnapshotId,
+                selectedIds: sameSnapshot ? prev.selectedIds : EMPTY_SELECTED_IDS,
+                reviewMessage: formatFailureBanner(nextFailed),
+                reviewTone: 'error',
+                failedReviewsById: nextFailed,
+              };
+            });
+          }
+          if (!isStaleView) {
+            requestQueueFocus([...ids, ...remainingIds, 'empty-state', 'filter-group']);
+          }
+        } finally {
+          setActiveReviewRequests((prev) => {
+            if (!prev.has(requestId)) return prev;
+            const next = new Map(prev);
+            next.delete(requestId);
+            return next;
+          });
+        }
+      })();
     },
-    [labelFilter, requestQueueFocus, reviewMutate, selection.snapshotId, statusFilter, suggestions],
+    [
+      announce,
+      labelFilter,
+      requestQueueFocus,
+      reviewMutateAsync,
+      selection.snapshotId,
+      statusFilter,
+      suggestions,
+      suggestionsById,
+    ],
   );
 
   const handleCardReview = useCallback(
@@ -807,6 +1012,59 @@ export function ClassificationQueueScreen({
     },
     [runReviews],
   );
+
+  const handleRetryCardReview = useCallback(
+    (id: string) => {
+      if (pendingCardDecisionsRef.current.has(id)) return;
+      const failed = failedReviewsByIdRef.current.get(id);
+      if (!failed) return;
+      runReviews([id], failed.decision, failed.label, 'single');
+    },
+    [runReviews],
+  );
+
+  const handleDismissCardReviewError = useCallback(
+    (id: string) => {
+      setQueueState((prev) => {
+        if (prev.snapshotId !== selection.snapshotId || !prev.failedReviewsById.has(id)) {
+          return prev;
+        }
+        const nextFailed = new Map(prev.failedReviewsById);
+        nextFailed.delete(id);
+        return {
+          ...prev,
+          failedReviewsById: nextFailed,
+          reviewMessage: nextFailed.size > 0 ? formatFailureBanner(nextFailed) : null,
+          reviewTone: nextFailed.size > 0 ? 'error' : 'success',
+        };
+      });
+    },
+    [selection.snapshotId],
+  );
+
+  const handleRetryAllFailed = useCallback(() => {
+    const groups = new Map<
+      string,
+      { ids: string[]; decision: ReviewDecision; label?: ClassificationLabel }
+    >();
+    for (const item of failedReviewsByIdRef.current.values()) {
+      if (pendingCardDecisionsRef.current.has(item.suggestionId)) continue;
+      const key = `${item.decision}\0${item.label ?? ''}`;
+      const existing = groups.get(key);
+      if (existing) {
+        existing.ids.push(item.suggestionId);
+      } else {
+        groups.set(key, {
+          ids: [item.suggestionId],
+          decision: item.decision,
+          label: item.label,
+        });
+      }
+    }
+    for (const group of groups.values()) {
+      runReviews(group.ids, group.decision, group.label, 'single');
+    }
+  }, [runReviews]);
 
   const hasSensitiveSuggestions = useMemo(
     () =>
@@ -907,11 +1165,20 @@ export function ClassificationQueueScreen({
                     value={selection}
                     onChange={(next, options) => {
                       if (
-                        selection.snapshotId !== null &&
-                        next.snapshotId !== selection.snapshotId
+                        (selection.snapshotId !== null &&
+                          next.snapshotId !== selection.snapshotId) ||
+                        (selection.connectionId !== null &&
+                          next.connectionId !== selection.connectionId)
                       ) {
                         setTableFilter('');
                         unmaskState.resetUnmaskState();
+                        setQueueState({
+                          snapshotId: next.snapshotId,
+                          selectedIds: EMPTY_SELECTED_IDS,
+                          reviewMessage: null,
+                          reviewTone: 'success',
+                          failedReviewsById: EMPTY_FAILED_REVIEWS,
+                        });
                         viewGenRef.current += 1;
                         currentViewRef.current = {
                           snapshotId: next.snapshotId,
@@ -1138,9 +1405,14 @@ export function ClassificationQueueScreen({
                   testId="classification-status-region"
                   className="mt-4"
                   action={
-                    reviewMessage && reviewTone === 'success' && (onNavigate || onSelectScreen)
-                      ? { label: 'Open Policy Editor', onClick: openPolicyEditor }
-                      : undefined
+                    failedReviewsById.size > 0
+                      ? {
+                          label: `Retry Failed (${failedReviewsById.size})`,
+                          onClick: handleRetryAllFailed,
+                        }
+                      : reviewMessage && reviewTone === 'success' && (onNavigate || onSelectScreen)
+                        ? { label: 'Open Policy Editor', onClick: openPolicyEditor }
+                        : undefined
                   }
                   onDismiss={() => {
                     setQueueState((prev) => ({
@@ -1151,6 +1423,7 @@ export function ClassificationQueueScreen({
                           : EMPTY_SELECTED_IDS,
                       reviewMessage: null,
                       reviewTone: 'success',
+                      failedReviewsById: EMPTY_FAILED_REVIEWS,
                     }));
                     const fallbackTarget = suggestions[0]?.id;
                     requestQueueFocus(
@@ -1250,6 +1523,9 @@ export function ClassificationQueueScreen({
                                 canReview={canReview}
                                 canUnmask={canUnmask}
                                 pendingDecision={pendingCardDecisions.get(sug.id) ?? null}
+                                reviewError={failedReviewsById.get(sug.id) ?? null}
+                                onRetryReview={handleRetryCardReview}
+                                onDismissReviewError={handleDismissCardReviewError}
                                 headingRef={focusHandoff.register(sug.id)}
                                 onReview={handleCardReview}
                                 unmasked={unmaskState.unmaskedById.get(sug.id) ?? null}
@@ -1279,13 +1555,36 @@ interface CustomRulePacksPanelProps {
   canManageRules: boolean;
 }
 
+interface FailedPackToggle {
+  packId: string;
+  packName: string;
+  nextEnabled: boolean;
+  error: string;
+}
+
+function formatPackErrorBanner(
+  packErrorsById: ReadonlyMap<string, FailedPackToggle>,
+): string | null {
+  const total = packErrorsById.size;
+  if (total === 0) return null;
+  const first = packErrorsById.values().next().value;
+  if (!first) return null;
+  if (total === 1) {
+    return `Failed to update ${first.packName}: ${first.error}`;
+  }
+  return `${total} rule pack updates failed: ${first.error} (${first.packName})`;
+}
+
+const EMPTY_PACK_ERRORS: ReadonlyMap<string, FailedPackToggle> = new Map();
+
 function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
   const { hasPermission } = useSession();
   const canReadCatalog = hasPermission('catalog:read');
   const announce = useLiveAnnounce();
   const packsQuery = useClassificationRulePacks(canReadCatalog);
   const createPack = useCreateClassificationRulePack();
-  const updatePack = useUpdateClassificationRulePack();
+  // `mutateAsync` settles once per call so concurrent switch toggles do not drop callbacks.
+  const { mutateAsync: updatePackMutateAsync } = useUpdateClassificationRulePack();
   const deletePack = useDeleteClassificationRulePack();
 
   const [drawerState, setDrawerState] = useState<{
@@ -1294,11 +1593,31 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
     pack: ClassificationRulePackRecord | null;
   }>({ open: false, mode: 'create', pack: null });
   const [drawerError, setDrawerError] = useState<string | null>(null);
+  const [isDrawerSaving, setIsDrawerSaving] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ClassificationRulePackRecord | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
-  const [togglingPackId, setTogglingPackId] = useState<string | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [statusTone, setStatusTone] = useState<LiveStatusTone>('success');
+  const [togglingPackIds, setTogglingPackIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [packStatus, setPackStatus] = useState<{
+    message: string | null;
+    tone: LiveStatusTone;
+    errorsById: ReadonlyMap<string, FailedPackToggle>;
+  }>({
+    message: null,
+    tone: 'success',
+    errorsById: EMPTY_PACK_ERRORS,
+  });
+
+  const packErrorsById = packStatus.errorsById;
+  const packErrorsByIdRef = useRef(packErrorsById);
+  const togglingPackIdsRef = useRef(togglingPackIds);
+
+  useEffect(() => {
+    packErrorsByIdRef.current = packErrorsById;
+  }, [packErrorsById]);
+
+  useEffect(() => {
+    togglingPackIdsRef.current = togglingPackIds;
+  }, [togglingPackIds]);
 
   const allPacks = useMemo(() => packsQuery.data ?? [], [packsQuery.data]);
   const builtInPacks = useMemo(() => allPacks.filter((p) => p.built_in), [allPacks]);
@@ -1315,7 +1634,7 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
   };
 
   const closeDrawer = () => {
-    if (createPack.isPending || updatePack.isPending) return;
+    if (createPack.isPending || isDrawerSaving) return;
     setDrawerError(null);
     setDrawerState((prev) => ({ ...prev, open: false }));
   };
@@ -1327,8 +1646,9 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
         onSuccess: (created) => {
           setDrawerState({ open: false, mode: 'create', pack: null });
           const msg = `Created custom rule pack ${created.name}.`;
-          setStatusMessage(msg);
-          setStatusTone('success');
+          setPackStatus((prev) =>
+            prev.errorsById.size > 0 ? prev : { ...prev, message: msg, tone: 'success' },
+          );
           announce(msg);
         },
         onError: (err) => {
@@ -1336,60 +1656,133 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
         },
       });
     } else if (drawerState.pack) {
-      updatePack.mutate(
-        { id: drawerState.pack.id, body: payload },
-        {
-          onSuccess: (updated) => {
-            setDrawerState({ open: false, mode: 'create', pack: null });
-            const msg = `Saved custom rule pack ${updated.name}.`;
-            setStatusMessage(msg);
-            setStatusTone('success');
-            announce(msg);
-          },
-          onError: (err) => {
-            setDrawerError(errorMessage(err));
-          },
-        },
-      );
+      const targetPackId = drawerState.pack.id;
+      setIsDrawerSaving(true);
+      void (async () => {
+        try {
+          const updated = await updatePackMutateAsync({ id: targetPackId, body: payload });
+          setDrawerState({ open: false, mode: 'create', pack: null });
+          const msg = `Saved custom rule pack ${updated.name}.`;
+          setPackStatus((prev) =>
+            prev.errorsById.size > 0 ? prev : { ...prev, message: msg, tone: 'success' },
+          );
+          announce(msg);
+        } catch (err: unknown) {
+          setDrawerError(errorMessage(err));
+        } finally {
+          setIsDrawerSaving(false);
+        }
+      })();
     }
   };
 
+  const togglePackEnabled = useCallback(
+    (packId: string, packName: string, nextEnabled: boolean) => {
+      if (!canManageRules || togglingPackIdsRef.current.has(packId)) return;
+      setTogglingPackIds((prev) => {
+        const next = new Set(prev);
+        next.add(packId);
+        return next;
+      });
+      setPackStatus((prev) => {
+        if (!prev.errorsById.has(packId)) return prev;
+        const nextErrors = new Map(prev.errorsById);
+        nextErrors.delete(packId);
+        return {
+          message: formatPackErrorBanner(nextErrors),
+          tone: nextErrors.size > 0 ? 'error' : 'success',
+          errorsById: nextErrors,
+        };
+      });
+
+      void (async () => {
+        try {
+          const updated = await updatePackMutateAsync({
+            id: packId,
+            body: { enabled: nextEnabled },
+          });
+          const msg = `${updated.name} ${updated.enabled ? 'enabled' : 'disabled'} for discovery workers.`;
+          setPackStatus((prev) =>
+            prev.errorsById.size > 0 ? prev : { ...prev, message: msg, tone: 'success' },
+          );
+          announce(msg);
+        } catch (err: unknown) {
+          const errText = errorMessage(err);
+          setPackStatus((prev) => {
+            const nextErrors = new Map(prev.errorsById);
+            nextErrors.set(packId, { packId, packName, nextEnabled, error: errText });
+            return {
+              message: formatPackErrorBanner(nextErrors),
+              tone: 'error',
+              errorsById: nextErrors,
+            };
+          });
+          announce(`Failed to update ${packName}: ${errText}`);
+        } finally {
+          setTogglingPackIds((prev) => {
+            if (!prev.has(packId)) return prev;
+            const next = new Set(prev);
+            next.delete(packId);
+            return next;
+          });
+        }
+      })();
+    },
+    [announce, canManageRules, updatePackMutateAsync],
+  );
+
   const handleToggleEnabled = (pack: ClassificationRulePackRecord) => {
     if (!canManageRules || pack.built_in) return;
-    setTogglingPackId(pack.id);
-    const nextEnabled = !pack.enabled;
-    updatePack.mutate(
-      { id: pack.id, body: { enabled: nextEnabled } },
-      {
-        onSuccess: (updated) => {
-          const msg = `${updated.name} ${updated.enabled ? 'enabled' : 'disabled'} for discovery workers.`;
-          setStatusMessage(msg);
-          setStatusTone('success');
-          announce(msg);
-        },
-        onError: (err) => {
-          const msg = errorMessage(err);
-          setStatusMessage(msg);
-          setStatusTone('error');
-          announce(msg);
-        },
-        onSettled: () => {
-          setTogglingPackId(null);
-        },
-      },
-    );
+    togglePackEnabled(pack.id, pack.name, !pack.enabled);
+  };
+
+  const handleRetryPackToggle = (packId: string) => {
+    const failed = packErrorsByIdRef.current.get(packId);
+    if (!failed) return;
+    togglePackEnabled(failed.packId, failed.packName, failed.nextEnabled);
+  };
+
+  const handleDismissPackError = (packId: string) => {
+    setPackStatus((prev) => {
+      if (!prev.errorsById.has(packId)) return prev;
+      const nextErrors = new Map(prev.errorsById);
+      nextErrors.delete(packId);
+      return {
+        message: formatPackErrorBanner(nextErrors),
+        tone: nextErrors.size > 0 ? 'error' : 'success',
+        errorsById: nextErrors,
+      };
+    });
+  };
+
+  const handleRetryAllFailedPacks = () => {
+    const entries = [...packErrorsByIdRef.current.values()];
+    for (const entry of entries) {
+      togglePackEnabled(entry.packId, entry.packName, entry.nextEnabled);
+    }
   };
 
   const handleConfirmDelete = () => {
     if (!deleteTarget) return;
     setDeleteError(null);
     const targetName = deleteTarget.name;
-    deletePack.mutate(deleteTarget.id, {
+    const targetId = deleteTarget.id;
+    deletePack.mutate(targetId, {
       onSuccess: () => {
         setDeleteTarget(null);
         const msg = `Deleted custom rule pack ${targetName}.`;
-        setStatusMessage(msg);
-        setStatusTone('success');
+        setPackStatus((prev) => {
+          const nextErrors = new Map(prev.errorsById);
+          nextErrors.delete(targetId);
+          if (nextErrors.size > 0) {
+            return {
+              message: formatPackErrorBanner(nextErrors),
+              tone: 'error',
+              errorsById: nextErrors,
+            };
+          }
+          return { message: msg, tone: 'success', errorsById: EMPTY_PACK_ERRORS };
+        });
         announce(msg);
       },
       onError: (err) => {
@@ -1439,11 +1832,25 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
       )}
 
       <LiveStatusRegion
-        message={statusMessage}
-        tone={statusTone}
+        message={packStatus.message}
+        tone={packStatus.tone}
         testId="rule-packs-status-region"
         returnFocusRef={rulePacksHeadingRef}
-        onDismiss={() => setStatusMessage(null)}
+        action={
+          packErrorsById.size > 0
+            ? {
+                label: `Retry Failed (${packErrorsById.size})`,
+                onClick: handleRetryAllFailedPacks,
+              }
+            : undefined
+        }
+        onDismiss={() => {
+          setPackStatus({
+            message: null,
+            tone: 'success',
+            errorsById: EMPTY_PACK_ERRORS,
+          });
+        }}
       />
 
       <AsyncSection
@@ -1536,88 +1943,131 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
             ) : (
               <ul className="divide-y divide-slate-200">
                 {customPacks.map((pack) => {
-                  const isToggling = togglingPackId === pack.id;
+                  const isToggling = togglingPackIds.has(pack.id);
+                  const packError = packErrorsById.get(pack.id) ?? null;
                   return (
-                    <li
-                      key={pack.id}
-                      className="flex flex-wrap items-center justify-between gap-4 px-5 py-4"
-                    >
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-sm font-semibold text-slate-900">
-                            {pack.name}
-                          </span>
-                          <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-600">
-                            v{pack.version}
-                          </span>
-                          <span className="text-xs text-slate-500">
-                            {pack.rules.length} {pack.rules.length === 1 ? 'rule' : 'rules'}
-                          </span>
-                        </div>
-                        {pack.description && (
-                          <p className="text-xs text-slate-600">{pack.description}</p>
-                        )}
-                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                          {pack.rules.map((r) => (
-                            <span
-                              key={r.id}
-                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-xs text-slate-700"
-                            >
-                              {r.id}
-                              <span className="text-slate-500">·</span>
-                              <span className="font-sans font-medium text-indigo-800">
-                                {formatClassificationLabel(r.label)}
-                              </span>
+                    <li key={pack.id} className="px-5 py-4 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-4">
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono text-sm font-semibold text-slate-900">
+                              {pack.name}
                             </span>
-                          ))}
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-3">
-                        <div className="flex items-center gap-2">
-                          <Switch
-                            size="md"
-                            checked={pack.enabled}
-                            aria-label={`Enable ${pack.name}`}
-                            disabled={!canManageRules || isToggling}
-                            disabledReason={
-                              !canManageRules
-                                ? 'Managing custom rule packs requires the Data Steward or Admin role.'
-                                : undefined
-                            }
-                            onClick={() => handleToggleEnabled(pack)}
-                          />
-                          <span className="w-16 text-xs font-medium text-slate-700">
-                            {pack.enabled ? 'Enabled' : 'Disabled'}
-                          </span>
-                        </div>
-
-                        {canManageRules && (
-                          <div className="flex items-center gap-2">
-                            <OutlinedButton
-                              type="button"
-                              onClick={() => openEditDrawer(pack)}
-                              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold"
-                              aria-label={`Edit ${pack.name}`}
-                            >
-                              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                              Edit
-                            </OutlinedButton>
-                            <OutlinedButton
-                              type="button"
-                              onClick={() => {
-                                setDeleteError(null);
-                                setDeleteTarget(pack);
-                              }}
-                              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 hover:text-rose-800"
-                              aria-label={`Delete ${pack.name}`}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                              Delete
-                            </OutlinedButton>
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-600">
+                              v{pack.version}
+                            </span>
+                            <span className="text-xs text-slate-500">
+                              {pack.rules.length} {pack.rules.length === 1 ? 'rule' : 'rules'}
+                            </span>
                           </div>
-                        )}
+                          {pack.description && (
+                            <p className="text-xs text-slate-600">{pack.description}</p>
+                          )}
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            {pack.rules.map((r) => (
+                              <span
+                                key={r.id}
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-xs text-slate-700"
+                              >
+                                {r.id}
+                                <span className="text-slate-500">·</span>
+                                <span className="font-sans font-medium text-indigo-800">
+                                  {formatClassificationLabel(r.label)}
+                                </span>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-3">
+                          <div className="flex items-center gap-2">
+                            <Switch
+                              size="md"
+                              checked={pack.enabled}
+                              aria-label={`Enable ${pack.name}`}
+                              aria-busy={isToggling || undefined}
+                              disabled={!canManageRules || isToggling}
+                              disabledReason={
+                                !canManageRules
+                                  ? 'Managing custom rule packs requires the Data Steward or Admin role.'
+                                  : undefined
+                              }
+                              onClick={() => handleToggleEnabled(pack)}
+                            />
+                            <span className="inline-flex w-20 items-center gap-1.5 text-xs font-medium text-slate-700">
+                              {isToggling ? (
+                                <>
+                                  <Loader2
+                                    className="h-3.5 w-3.5 animate-spin text-slate-500 shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                  <span>Saving…</span>
+                                </>
+                              ) : pack.enabled ? (
+                                'Enabled'
+                              ) : (
+                                'Disabled'
+                              )}
+                            </span>
+                          </div>
+
+                          {canManageRules && (
+                            <div className="flex items-center gap-2">
+                              <OutlinedButton
+                                type="button"
+                                onClick={() => openEditDrawer(pack)}
+                                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold"
+                                aria-label={`Edit ${pack.name}`}
+                              >
+                                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                                Edit
+                              </OutlinedButton>
+                              <OutlinedButton
+                                type="button"
+                                onClick={() => {
+                                  setDeleteError(null);
+                                  setDeleteTarget(pack);
+                                }}
+                                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+                                aria-label={`Delete ${pack.name}`}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                Delete
+                              </OutlinedButton>
+                            </div>
+                          )}
+                        </div>
                       </div>
+
+                      {packError && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-800">
+                          <span className="inline-flex items-center gap-1.5 min-w-0 break-words">
+                            <AlertCircle
+                              className="h-3.5 w-3.5 shrink-0 text-rose-600"
+                              aria-hidden="true"
+                            />
+                            <span>Update failed: {packError.error}</span>
+                          </span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              disabled={isToggling}
+                              onClick={() => handleRetryPackToggle(pack.id)}
+                              className="font-semibold underline hover:text-rose-950 disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              Retry
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Dismiss error for ${pack.name}`}
+                              onClick={() => handleDismissPackError(pack.id)}
+                              className="rounded p-0.5 text-rose-700 hover:bg-rose-100 hover:text-rose-950"
+                            >
+                              <X className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </li>
                   );
                 })}
@@ -1631,7 +2081,7 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
         open={drawerState.open}
         mode={drawerState.mode}
         initialPack={drawerState.pack}
-        saving={createPack.isPending || updatePack.isPending}
+        saving={createPack.isPending || isDrawerSaving}
         serverError={drawerError}
         onClose={closeDrawer}
         onSubmit={handleDrawerSubmit}
@@ -1662,6 +2112,9 @@ interface SuggestionCardProps {
   canReview: boolean;
   canUnmask: boolean;
   pendingDecision: ReviewDecision | null;
+  reviewError: FailedReviewItem | null;
+  onRetryReview: (id: string) => void;
+  onDismissReviewError: (id: string) => void;
   headingRef: (node: HTMLElement | null) => void;
   onReview: (id: string, decision: ReviewDecision, label?: ClassificationLabel) => void;
   unmasked: UnmaskSampleResponse | null;
@@ -1684,6 +2137,9 @@ const SuggestionCard = memo(function SuggestionCard({
   canReview,
   canUnmask,
   pendingDecision,
+  reviewError,
+  onRetryReview,
+  onDismissReviewError,
   headingRef,
   onReview,
   unmasked,
@@ -1772,53 +2228,84 @@ const SuggestionCard = memo(function SuggestionCard({
       </div>
 
       {canReview && (
-        <div className="flex flex-wrap items-center gap-2">
-          <ActionButton
-            tone="soft-success"
-            disabled={isCardPending && pendingDecision !== 'accept'}
-            pending={pendingDecision === 'accept'}
-            pendingLabel="Accepting…"
-            onClick={() => onReview(sug.id, 'accept')}
-            className="rounded-full px-2.5 py-1 text-xs font-semibold"
-          >
-            Accept
-          </ActionButton>
-          <ActionButton
-            tone="soft-danger"
-            disabled={isCardPending && pendingDecision !== 'reject'}
-            pending={pendingDecision === 'reject'}
-            pendingLabel="Rejecting…"
-            onClick={() => onReview(sug.id, 'reject')}
-            className="rounded-full px-2.5 py-1 text-xs font-semibold"
-          >
-            Reject
-          </ActionButton>
-          <label htmlFor={`override-${sug.id}`} className="sr-only">
-            Override label for {qualifiedName}
-          </label>
-          <Select
-            id={`override-${sug.id}`}
-            disabled={isCardPending}
-            value={overrideLabel}
-            onChange={(e) => setOverrideLabel(e.target.value as ClassificationLabel)}
-            className="rounded-md px-2 py-1 text-xs"
-          >
-            {ALL_LABELS.map((l) => (
-              <option key={l} value={l}>
-                {formatClassificationLabel(l)}
-              </option>
-            ))}
-          </Select>
-          <ActionButton
-            tone="outlined"
-            disabled={isCardPending && pendingDecision !== 'override'}
-            pending={pendingDecision === 'override'}
-            pendingLabel="Overriding…"
-            onClick={() => onReview(sug.id, 'override', overrideLabel)}
-            className="rounded-full px-3 py-1 text-xs font-semibold hover:bg-slate-100"
-          >
-            Override
-          </ActionButton>
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <ActionButton
+              tone="soft-success"
+              disabled={isCardPending && pendingDecision !== 'accept'}
+              pending={pendingDecision === 'accept'}
+              pendingLabel="Accepting…"
+              onClick={() => onReview(sug.id, 'accept')}
+              className="rounded-full px-2.5 py-1 text-xs font-semibold"
+            >
+              Accept
+            </ActionButton>
+            <ActionButton
+              tone="soft-danger"
+              disabled={isCardPending && pendingDecision !== 'reject'}
+              pending={pendingDecision === 'reject'}
+              pendingLabel="Rejecting…"
+              onClick={() => onReview(sug.id, 'reject')}
+              className="rounded-full px-2.5 py-1 text-xs font-semibold"
+            >
+              Reject
+            </ActionButton>
+            <label htmlFor={`override-${sug.id}`} className="sr-only">
+              Override label for {qualifiedName}
+            </label>
+            <Select
+              id={`override-${sug.id}`}
+              disabled={isCardPending}
+              value={overrideLabel}
+              onChange={(e) => setOverrideLabel(e.target.value as ClassificationLabel)}
+              className="rounded-md px-2 py-1 text-xs"
+            >
+              {ALL_LABELS.map((l) => (
+                <option key={l} value={l}>
+                  {formatClassificationLabel(l)}
+                </option>
+              ))}
+            </Select>
+            <ActionButton
+              tone="outlined"
+              disabled={isCardPending && pendingDecision !== 'override'}
+              pending={pendingDecision === 'override'}
+              pendingLabel="Overriding…"
+              onClick={() => onReview(sug.id, 'override', overrideLabel)}
+              className="rounded-full px-3 py-1 text-xs font-semibold hover:bg-slate-100"
+            >
+              Override
+            </ActionButton>
+          </div>
+          {reviewError && (
+            <div
+              data-testid={`card-review-error-${sug.id}`}
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-800"
+            >
+              <span className="inline-flex items-center gap-1.5 min-w-0 break-words">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-600" aria-hidden="true" />
+                <span>Review failed: {reviewError.error}</span>
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={isCardPending}
+                  onClick={() => onRetryReview(sug.id)}
+                  className="font-semibold underline hover:text-rose-950 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  aria-label={`Dismiss error for ${qualifiedName}`}
+                  onClick={() => onDismissReviewError(sug.id)}
+                  className="rounded p-0.5 text-rose-700 hover:bg-rose-100 hover:text-rose-950"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

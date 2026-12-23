@@ -2,10 +2,11 @@
 //!
 //! Security and reliability invariants:
 //! - **HTTPS-only in production:** requires `https://` URLs with no embedded credentials.
-//! - **SSRF & DNS-rebinding defense:** validates every hostname and every DNS-resolved IP against
-//!   [`ProbePolicy`] before opening a socket, and pins the validated [`SocketAddr`]s into the
-//!   `reqwest::Client` resolver so DNS rebinding cannot redirect connections to loopback,
-//!   link-local, cloud metadata, or private networks.
+//! - **SSRF & DNS-rebinding defense:** validates every hostname pre-flight and every DNS-resolved
+//!   IP at connect time against [`ProbePolicy`] via a custom `reqwest::dns::Resolve`
+//!   implementation on a shared per-[`ProbePolicy`] `reqwest::Client`, so DNS rebinding cannot
+//!   redirect connections to loopback, link-local, cloud metadata, or private networks while
+//!   preserving HTTP keep-alive and TLS session reuse.
 //! - **Redirects disabled:** configures `reqwest::redirect::Policy::none()` and treats any `3xx`
 //!   redirect response as blocked without following it.
 //! - **HMAC-SHA256 signing:** signs generic webhook requests with `X-Unbak-Timestamp` and
@@ -20,16 +21,18 @@
 
 #![forbid(unsafe_code)]
 
+use std::error::Error as StdError;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use jiff::Timestamp;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use tokio::net::lookup_host;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OnceCell, Semaphore, mpsc};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -55,6 +58,12 @@ pub const NOTIFICATION_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum duration allocated to DNS resolution + TCP/TLS handshake within a single attempt.
 const NOTIFICATION_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Maximum time an idle pooled webhook connection is kept alive before eviction.
+const NOTIFICATION_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Maximum number of idle pooled webhook connections retained per target host.
+const NOTIFICATION_POOL_MAX_IDLE_PER_HOST: usize = 8;
 
 /// Maximum number of exponential-backoff retries after an initial transient failure (4 attempts total).
 pub const NOTIFICATION_MAX_RETRIES: u32 = 3;
@@ -313,89 +322,185 @@ pub fn build_slack_webhook_payload(event: &RealtimeEvent, is_test: bool) -> Valu
     })
 }
 
-enum TargetValidationError {
+#[derive(Debug, thiserror::Error)]
+enum SsrfDnsError {
+    #[error("{0}")]
     Blocked(String),
+    #[error("{0}")]
     Transient(String),
 }
 
-struct ValidatedTarget {
-    url: reqwest::Url,
-    host: String,
-    addrs: Vec<SocketAddr>,
+#[cfg(test)]
+type TestLookupFn =
+    Arc<dyn Fn(&str) -> std::result::Result<Vec<SocketAddr>, SsrfDnsError> + Send + Sync>;
+
+struct SsrfValidatingResolver {
+    policy: ProbePolicy,
+    #[cfg(test)]
+    test_lookup: Option<TestLookupFn>,
 }
 
-async fn validate_and_resolve_target(
+impl SsrfValidatingResolver {
+    const fn new(policy: ProbePolicy) -> Self {
+        Self {
+            policy,
+            #[cfg(test)]
+            test_lookup: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_test_lookup(policy: ProbePolicy, test_lookup: TestLookupFn) -> Self {
+        Self {
+            policy,
+            test_lookup: Some(test_lookup),
+        }
+    }
+}
+
+impl Resolve for SsrfValidatingResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let raw_host = name.as_str().to_owned();
+        let policy = self.policy;
+        #[cfg(test)]
+        let test_lookup = self.test_lookup.clone();
+
+        Box::pin(async move {
+            if let Err(reason) = validate_probe_hostname(&raw_host, policy) {
+                return Err(Box::new(SsrfDnsError::Blocked(format!(
+                    "target blocked by SSRF policy ({reason})"
+                ))) as Box<dyn StdError + Send + Sync>);
+            }
+
+            let host = raw_host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&raw_host);
+
+            #[cfg(test)]
+            let resolved: Vec<SocketAddr> = if let Some(lookup_fn) = test_lookup {
+                lookup_fn(host).map_err(|err| Box::new(err) as Box<dyn StdError + Send + Sync>)?
+            } else {
+                lookup_host_bounded(host)
+                    .await
+                    .map_err(|err| Box::new(err) as Box<dyn StdError + Send + Sync>)?
+            };
+
+            #[cfg(not(test))]
+            let resolved: Vec<SocketAddr> = lookup_host_bounded(host)
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn StdError + Send + Sync>)?;
+
+            if resolved.is_empty() {
+                return Err(Box::new(SsrfDnsError::Transient(
+                    "DNS resolution returned no addresses".to_owned(),
+                )) as Box<dyn StdError + Send + Sync>);
+            }
+
+            for addr in &resolved {
+                if let Err(reason) = validate_probe_ip(addr.ip(), policy) {
+                    return Err(Box::new(SsrfDnsError::Blocked(format!(
+                        "resolved address blocked by SSRF policy ({reason})"
+                    ))) as Box<dyn StdError + Send + Sync>);
+                }
+            }
+
+            let addrs: Addrs = Box::new(resolved.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+async fn lookup_host_bounded(host: &str) -> std::result::Result<Vec<SocketAddr>, SsrfDnsError> {
+    match timeout(NOTIFICATION_CONNECT_TIMEOUT, lookup_host((host, 0))).await {
+        Ok(Ok(addrs)) => Ok(addrs.collect()),
+        Ok(Err(err)) => Err(SsrfDnsError::Transient(format!(
+            "DNS resolution failed ({})",
+            err.kind()
+        ))),
+        Err(_) => Err(SsrfDnsError::Transient(
+            "DNS resolution timed out".to_owned(),
+        )),
+    }
+}
+
+fn find_ssrf_dns_error<'a>(err: &'a (dyn StdError + 'static)) -> Option<&'a SsrfDnsError> {
+    let mut current: Option<&'a (dyn StdError + 'static)> = Some(err);
+    while let Some(source) = current {
+        if let Some(dns_err) = source.downcast_ref::<SsrfDnsError>() {
+            return Some(dns_err);
+        }
+        current = source.source();
+    }
+    None
+}
+
+const fn probe_policy_slot(policy: ProbePolicy) -> usize {
+    let private_bit = if policy.allow_private_networks { 2 } else { 0 };
+    let loopback_bit = if policy.allow_loopback { 1 } else { 0 };
+    private_bit | loopback_bit
+}
+
+static SHARED_WEBHOOK_CLIENTS: [OnceCell<reqwest::Client>; 4] = [
+    OnceCell::const_new(),
+    OnceCell::const_new(),
+    OnceCell::const_new(),
+    OnceCell::const_new(),
+];
+
+fn build_webhook_client_with_resolver(
+    resolver: Arc<SsrfValidatingResolver>,
+) -> std::result::Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(NOTIFICATION_CONNECT_TIMEOUT)
+        .pool_idle_timeout(NOTIFICATION_POOL_IDLE_TIMEOUT)
+        .pool_max_idle_per_host(NOTIFICATION_POOL_MAX_IDLE_PER_HOST)
+        .user_agent(concat!("unbak-server/", env!("CARGO_PKG_VERSION")))
+        .dns_resolver(resolver)
+        .build()
+        .map_err(|err| format!("failed to build HTTP client: {err}"))
+}
+
+async fn shared_webhook_client(
+    policy: ProbePolicy,
+) -> std::result::Result<&'static reqwest::Client, String> {
+    let cell = &SHARED_WEBHOOK_CLIENTS[probe_policy_slot(policy)];
+    cell.get_or_try_init(|| async move {
+        tokio::task::spawn_blocking(move || {
+            build_webhook_client_with_resolver(Arc::new(SsrfValidatingResolver::new(policy)))
+        })
+        .await
+        .map_err(|err| format!("HTTP client initialization task failed: {err}"))?
+    })
+    .await
+}
+
+fn validate_target_url(
     raw_url: &str,
     config: NotificationDispatcherConfig,
-) -> std::result::Result<ValidatedTarget, TargetValidationError> {
-    let parsed = reqwest::Url::parse(raw_url.trim())
-        .map_err(|_| TargetValidationError::Blocked("malformed webhook URL".to_owned()))?;
+) -> std::result::Result<reqwest::Url, String> {
+    let parsed =
+        reqwest::Url::parse(raw_url.trim()).map_err(|_| "malformed webhook URL".to_owned())?;
     let scheme_ok =
         parsed.scheme() == "https" || (config.allow_http_for_tests && parsed.scheme() == "http");
     if !scheme_ok {
-        return Err(TargetValidationError::Blocked(
-            "webhook target must use https://".to_owned(),
-        ));
+        return Err("webhook target must use https://".to_owned());
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(TargetValidationError::Blocked(
-            "webhook URL must not contain embedded credentials".to_owned(),
-        ));
+        return Err("webhook URL must not contain embedded credentials".to_owned());
     }
     let raw_host = parsed
         .host_str()
         .filter(|h| !h.is_empty())
-        .ok_or_else(|| TargetValidationError::Blocked("webhook URL missing host".to_owned()))?;
-    let port = parsed.port_or_known_default().unwrap_or(443);
+        .ok_or_else(|| "webhook URL missing host".to_owned())?;
 
     if let Err(reason) = validate_probe_hostname(raw_host, config.probe_policy) {
-        return Err(TargetValidationError::Blocked(format!(
-            "target blocked by SSRF policy ({reason})"
-        )));
+        return Err(format!("target blocked by SSRF policy ({reason})"));
     }
 
-    let host = raw_host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(raw_host)
-        .to_owned();
-
-    let lookup_budget = config.request_timeout.min(NOTIFICATION_CONNECT_TIMEOUT);
-    let resolved: Vec<SocketAddr> =
-        match timeout(lookup_budget, lookup_host((host.as_str(), port))).await {
-            Ok(Ok(addrs)) => addrs.collect(),
-            Ok(Err(err)) => {
-                return Err(TargetValidationError::Transient(format!(
-                    "DNS resolution failed ({})",
-                    err.kind()
-                )));
-            }
-            Err(_) => {
-                return Err(TargetValidationError::Transient(
-                    "DNS resolution timed out".to_owned(),
-                ));
-            }
-        };
-
-    if resolved.is_empty() {
-        return Err(TargetValidationError::Transient(
-            "DNS resolution returned no addresses".to_owned(),
-        ));
-    }
-
-    for addr in &resolved {
-        if let Err(reason) = validate_probe_ip(addr.ip(), config.probe_policy) {
-            return Err(TargetValidationError::Blocked(format!(
-                "resolved address blocked by SSRF policy ({reason})"
-            )));
-        }
-    }
-
-    Ok(ValidatedTarget {
-        url: parsed,
-        host,
-        addrs: resolved,
-    })
+    Ok(parsed)
 }
 
 enum AttemptOutcome {
@@ -477,18 +582,12 @@ async fn send_single_attempt(
     payload: &Value,
     delivery_id: Uuid,
     config: NotificationDispatcherConfig,
+    client_override: Option<&reqwest::Client>,
 ) -> AttemptOutcome {
-    let target = match validate_and_resolve_target(&channel.url, config).await {
-        Ok(t) => t,
-        Err(TargetValidationError::Blocked(detail)) => {
+    let target_url = match validate_target_url(&channel.url, config) {
+        Ok(url) => url,
+        Err(detail) => {
             return AttemptOutcome::Blocked {
-                http_status: None,
-                detail,
-                response_snippet: None,
-            };
-        }
-        Err(TargetValidationError::Transient(detail)) => {
-            return AttemptOutcome::Retryable {
                 http_status: None,
                 detail,
                 response_snippet: None,
@@ -540,33 +639,29 @@ async fn send_single_attempt(
         None
     };
 
-    let per_attempt_timeout = config.request_timeout.min(NOTIFICATION_HTTP_TIMEOUT);
-    let client = match reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(per_attempt_timeout)
-        .connect_timeout(per_attempt_timeout.min(NOTIFICATION_CONNECT_TIMEOUT))
-        .resolve_to_addrs(&target.host, &target.addrs)
-        .user_agent(concat!("unbak-server/", env!("CARGO_PKG_VERSION")))
-        .build()
-    {
-        Ok(c) => c,
-        Err(err) => {
-            return AttemptOutcome::FailedPermanent {
-                http_status: None,
-                detail: format!("failed to build HTTP client: {err}"),
-                response_snippet: None,
-            };
-        }
+    let client = match client_override {
+        Some(c) => c,
+        None => match shared_webhook_client(config.probe_policy).await {
+            Ok(c) => c,
+            Err(detail) => {
+                return AttemptOutcome::FailedPermanent {
+                    http_status: None,
+                    detail,
+                    response_snippet: None,
+                };
+            }
+        },
     };
 
+    let per_attempt_timeout = config.request_timeout.min(NOTIFICATION_HTTP_TIMEOUT);
     let event_kind_header = serde_json::to_value(event.kind)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_else(|| "unknown".to_owned());
 
     let mut req_builder = client
-        .post(target.url)
+        .post(target_url)
+        .timeout(per_attempt_timeout)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header("X-Unbak-Timestamp", &timestamp)
         .header("X-Unbak-Event", &event_kind_header)
@@ -611,6 +706,20 @@ async fn send_single_attempt(
             }
         }
         Err(err) => {
+            if let Some(dns_err) = find_ssrf_dns_error(&err) {
+                return match dns_err {
+                    SsrfDnsError::Blocked(detail) => AttemptOutcome::Blocked {
+                        http_status: None,
+                        detail: detail.clone(),
+                        response_snippet: None,
+                    },
+                    SsrfDnsError::Transient(detail) => AttemptOutcome::Retryable {
+                        http_status: None,
+                        detail: detail.clone(),
+                        response_snippet: None,
+                    },
+                };
+            }
             let detail = if err.is_timeout() {
                 format!(
                     "request timed out after {} s",
@@ -654,6 +763,7 @@ pub async fn deliver_to_channel(
         shutdown,
         None,
         max_attempts,
+        None,
     )
     .await
 }
@@ -668,6 +778,7 @@ async fn deliver_to_channel_inner(
     shutdown: &CancellationToken,
     replayed_from_delivery_id: Option<Uuid>,
     max_attempts: u32,
+    client_override: Option<&reqwest::Client>,
 ) -> NotificationDelivery {
     let delivery_id = Uuid::new_v4();
     let (payload, request_payload_preview) =
@@ -695,7 +806,17 @@ async fn deliver_to_channel_inner(
         }
 
         attempts = attempt_idx + 1;
-        match send_single_attempt(store, channel, event, &payload, delivery_id, config).await {
+        match send_single_attempt(
+            store,
+            channel,
+            event,
+            &payload,
+            delivery_id,
+            config,
+            client_override,
+        )
+        .await
+        {
             AttemptOutcome::Delivered {
                 http_status,
                 response_snippet,
@@ -799,6 +920,7 @@ pub async fn replay_notification_delivery(
         &noop_shutdown,
         Some(original.id),
         1,
+        None,
     )
     .await)
 }
@@ -2298,6 +2420,7 @@ mod tests {
                     policy_id: Some(policy_a2.id),
                     policy_version: Some(pv_a2),
                     target_mode: None,
+                    drift_policy: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                 },
@@ -2349,6 +2472,7 @@ mod tests {
                     policy_id: Some(policy_b.id),
                     policy_version: Some(pv_b),
                     target_mode: None,
+                    drift_policy: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                 },
@@ -2732,5 +2856,305 @@ mod tests {
             "unexpected error_detail: {:?}",
             delivery.error_detail
         );
+    }
+
+    #[tokio::test]
+    async fn shared_client_reuses_tcp_connection_across_consecutive_deliveries() {
+        let store = Arc::new(InMemoryStore::new());
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let handled_requests = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+
+        let accept_counter = Arc::clone(&accepted_connections);
+        let req_counter = Arc::clone(&handled_requests);
+        let server_handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    break;
+                };
+                accept_counter.fetch_add(1, Ordering::SeqCst);
+                let req_counter = Arc::clone(&req_counter);
+                tokio::spawn(async move {
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let service = hyper::service::service_fn(move |req| {
+                        let req_counter = Arc::clone(&req_counter);
+                        async move {
+                            let _ = axum::body::to_bytes(
+                                axum::body::Body::new(req.into_body()),
+                                64 * 1024,
+                            )
+                            .await;
+                            req_counter.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, std::convert::Infallible>(
+                                http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(axum::body::Body::from("{\"ok\":true}"))
+                                    .expect("response"),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        });
+
+        let shutdown = CancellationToken::new();
+        let cfg = fast_loopback_config();
+        let ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            format!("http://{addr}/hook"),
+            vec![RealtimeEventKind::RunFailed],
+            None,
+        );
+
+        for _ in 0..3 {
+            let event = test_event(RealtimeEventKind::RunFailed);
+            let delivery =
+                deliver_to_channel(store.as_ref(), &ch, &event, false, cfg, &shutdown).await;
+            assert_eq!(delivery.status, NotificationDeliveryStatus::Delivered);
+            assert_eq!(delivery.http_status, Some(200));
+            assert_eq!(delivery.attempts, 1);
+        }
+
+        assert_eq!(handled_requests.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            accepted_connections.load(Ordering::SeqCst),
+            1,
+            "consecutive deliveries must reuse the pooled TCP connection on the shared client"
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn blocked_dns_resolution_returns_blocked_without_retries() {
+        let store = Arc::new(InMemoryStore::new());
+        let strict_cfg = NotificationDispatcherConfig::production(ProbePolicy::strict());
+        let shutdown = CancellationToken::new();
+        let event = test_event(RealtimeEventKind::RunFailed);
+
+        // 1. A non-literal hostname whose DNS resolution returns a loopback IP must be blocked
+        //    at connect time by SsrfValidatingResolver and return Blocked with 1 attempt (no retries).
+        let dns_calls = Arc::new(AtomicUsize::new(0));
+        let blocked_resolver = Arc::new(SsrfValidatingResolver::with_test_lookup(
+            ProbePolicy::strict(),
+            {
+                let dns_calls = Arc::clone(&dns_calls);
+                Arc::new(move |_host| {
+                    dns_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![SocketAddr::from(([127, 0, 0, 1], 0))])
+                })
+            },
+        ));
+        let blocked_client =
+            build_webhook_client_with_resolver(blocked_resolver).expect("build blocked client");
+        let ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            "https://rebind.example.com/hook".to_owned(),
+            vec![RealtimeEventKind::RunFailed],
+            None,
+        );
+
+        let blocked_delivery = deliver_to_channel_inner(
+            store.as_ref(),
+            &ch,
+            &event,
+            false,
+            strict_cfg,
+            &shutdown,
+            None,
+            strict_cfg.max_retries + 1,
+            Some(&blocked_client),
+        )
+        .await;
+        assert_eq!(blocked_delivery.status, NotificationDeliveryStatus::Blocked);
+        assert_eq!(blocked_delivery.http_status, None);
+        assert_eq!(blocked_delivery.attempts, 1);
+        assert_eq!(dns_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            blocked_delivery
+                .error_detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("resolved address blocked by SSRF policy"),
+            "unexpected blocked detail: {:?}",
+            blocked_delivery.error_detail
+        );
+
+        // 2. Transient DNS errors from SsrfValidatingResolver must map to AttemptOutcome::Retryable.
+        let delivery_id = Uuid::new_v4();
+        let (payload, _) = build_payload_and_preview(
+            NotificationChannelKind::GenericWebhook,
+            &event,
+            delivery_id,
+            false,
+        );
+        let transient_resolver = Arc::new(SsrfValidatingResolver::with_test_lookup(
+            ProbePolicy::strict(),
+            Arc::new(|_host| {
+                Err(SsrfDnsError::Transient(
+                    "DNS resolution timed out".to_owned(),
+                ))
+            }),
+        ));
+        let transient_client =
+            build_webhook_client_with_resolver(transient_resolver).expect("build transient client");
+        let transient_outcome = send_single_attempt(
+            store.as_ref(),
+            &ch,
+            &event,
+            &payload,
+            delivery_id,
+            strict_cfg,
+            Some(&transient_client),
+        )
+        .await;
+        match transient_outcome {
+            AttemptOutcome::Retryable {
+                http_status,
+                detail,
+                ..
+            } => {
+                assert_eq!(http_status, None);
+                assert!(
+                    detail.contains("DNS resolution timed out"),
+                    "unexpected transient detail: {detail}"
+                );
+            }
+            _ => panic!("expected AttemptOutcome::Retryable for transient DNS error"),
+        }
+
+        // 3. End-to-end deliver_to_channel on a blocked hostname returns Blocked with 1 attempt
+        //    (no retries despite max_retries = 3).
+        let localhost_ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            "https://localhost/hook".to_owned(),
+            vec![RealtimeEventKind::RunFailed],
+            None,
+        );
+        let delivery = deliver_to_channel(
+            store.as_ref(),
+            &localhost_ch,
+            &event,
+            false,
+            strict_cfg,
+            &shutdown,
+        )
+        .await;
+        assert_eq!(delivery.status, NotificationDeliveryStatus::Blocked);
+        assert_eq!(delivery.http_status, None);
+        assert_eq!(delivery.attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn distinct_probe_policies_use_separate_shared_clients() {
+        let policies = [
+            ProbePolicy {
+                allow_private_networks: false,
+                allow_loopback: false,
+            },
+            ProbePolicy {
+                allow_private_networks: false,
+                allow_loopback: true,
+            },
+            ProbePolicy {
+                allow_private_networks: true,
+                allow_loopback: false,
+            },
+            ProbePolicy {
+                allow_private_networks: true,
+                allow_loopback: true,
+            },
+        ];
+
+        let mut clients = Vec::with_capacity(policies.len());
+        for policy in policies {
+            let c1 = shared_webhook_client(policy)
+                .await
+                .expect("shared client init");
+            let c2 = shared_webhook_client(policy)
+                .await
+                .expect("shared client reuse");
+            assert!(
+                std::ptr::eq(c1, c2),
+                "identical ProbePolicy must return the exact same cached reqwest::Client"
+            );
+            clients.push(c1);
+        }
+
+        for i in 0..clients.len() {
+            for j in (i + 1)..clients.len() {
+                assert!(
+                    !std::ptr::eq(clients[i], clients[j]),
+                    "distinct ProbePolicy values ({i} vs {j}) must not share a reqwest::Client"
+                );
+            }
+        }
+
+        // Behavioral isolation: after loopback policy delivers to a local listener, strict policy
+        // targeting the same URL remains Blocked and never touches the listener.
+        let store = Arc::new(InMemoryStore::new());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/hook",
+            post({
+                let hits = Arc::clone(&hits);
+                move || {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let shutdown = CancellationToken::new();
+        let event = test_event(RealtimeEventKind::RunFailed);
+        let ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            format!("http://{addr}/hook"),
+            vec![RealtimeEventKind::RunFailed],
+            None,
+        );
+
+        let allowed = deliver_to_channel(
+            store.as_ref(),
+            &ch,
+            &event,
+            false,
+            fast_loopback_config(),
+            &shutdown,
+        )
+        .await;
+        assert_eq!(allowed.status, NotificationDeliveryStatus::Delivered);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let mut strict_http_cfg = fast_loopback_config();
+        strict_http_cfg.probe_policy = ProbePolicy::strict();
+        let blocked = deliver_to_channel(
+            store.as_ref(),
+            &ch,
+            &event,
+            false,
+            strict_http_cfg,
+            &shutdown,
+        )
+        .await;
+        assert_eq!(blocked.status, NotificationDeliveryStatus::Blocked);
+        assert_eq!(blocked.attempts, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server_handle.abort();
     }
 }

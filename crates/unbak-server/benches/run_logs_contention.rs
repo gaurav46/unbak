@@ -1,5 +1,5 @@
-//! Concurrent `InMemoryStore::get_run` metadata read and `lease_next_partition` latency benchmark
-//! while active workers continuously push 200-entry partition log batches.
+//! Concurrent `InMemoryStore::get_run`, `lease_next_partition`, and `list_run_logs` latency
+//! benchmark while active workers continuously push 200-entry partition log batches.
 //!
 //! Run with:
 //! `cargo bench -p unbak-server --bench run_logs_contention`
@@ -18,7 +18,9 @@ use unbak_server::models::{
     LeasePartitionRequest, PushPartitionLogItem, PushPartitionLogsRequest, RunLogLevel,
     StartRunRequest,
 };
-use unbak_server::store::MAX_RUN_LOG_BATCH_ENTRIES;
+use unbak_server::store::{
+    DEFAULT_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOG_BATCH_ENTRIES, RunLogListParams,
+};
 use unbak_server::{InMemoryStore, MetadataStore};
 
 fn build_synthetic_log_batch(worker_idx: usize, ts: Timestamp) -> Vec<PushPartitionLogItem> {
@@ -190,6 +192,152 @@ async fn run_benchmark() {
         lease_samples,
         lease_wall,
         &format!("log_batches={batches_during_leases}"),
+    );
+
+    // 3. Measure concurrent unfiltered `list_run_logs` poll latency (limit=200).
+    let batches_before_unfiltered = batches_pushed.load(Ordering::Relaxed);
+    let unfiltered_started = Instant::now();
+    let mut unfiltered_handles = Vec::with_capacity(reader_tasks);
+    for _ in 0..reader_tasks {
+        let st = Arc::clone(&store);
+        let rid = run.id;
+        unfiltered_handles.push(tokio::spawn(async move {
+            let mut samples_ns = Vec::with_capacity(2_000);
+            let deadline = Instant::now() + read_window;
+            while Instant::now() < deadline {
+                let t = Instant::now();
+                let resp = st
+                    .list_run_logs(
+                        rid,
+                        RunLogListParams {
+                            limit: Some(DEFAULT_RUN_LOGS_PAGE_LIMIT),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("list_run_logs unfiltered");
+                assert!(!resp.entries.is_empty());
+                let elapsed_ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                samples_ns.push(elapsed_ns);
+                tokio::task::yield_now().await;
+            }
+            samples_ns
+        }));
+    }
+    let mut unfiltered_samples = Vec::new();
+    for h in unfiltered_handles {
+        unfiltered_samples.extend(h.await.expect("unfiltered reader join"));
+    }
+    let unfiltered_wall = unfiltered_started.elapsed();
+    let batches_during_unfiltered =
+        batches_pushed.load(Ordering::Relaxed) - batches_before_unfiltered;
+    print_latency_stats(
+        "list_run_logs unfiltered poll (under 4x200-entry log shippers)",
+        unfiltered_samples,
+        unfiltered_wall,
+        &format!("log_batches={batches_during_unfiltered}"),
+    );
+
+    // 4. Measure concurrent cursor-paginated `list_run_logs` latency (limit=200).
+    let batches_before_cursor = batches_pushed.load(Ordering::Relaxed);
+    let cursor_started = Instant::now();
+    let mut cursor_handles = Vec::with_capacity(reader_tasks);
+    for _ in 0..reader_tasks {
+        let st = Arc::clone(&store);
+        let rid = run.id;
+        cursor_handles.push(tokio::spawn(async move {
+            let mut samples_ns = Vec::with_capacity(2_000);
+            let deadline = Instant::now() + read_window;
+            let mut cursor: Option<u64> = None;
+            while Instant::now() < deadline {
+                if cursor.is_none() {
+                    let seed = st
+                        .list_run_logs(
+                            rid,
+                            RunLogListParams {
+                                limit: Some(DEFAULT_RUN_LOGS_PAGE_LIMIT),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("list_run_logs seed cursor");
+                    cursor = seed.next_cursor;
+                }
+                let t = Instant::now();
+                let resp = st
+                    .list_run_logs(
+                        rid,
+                        RunLogListParams {
+                            cursor,
+                            limit: Some(DEFAULT_RUN_LOGS_PAGE_LIMIT),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("list_run_logs cursor");
+                let elapsed_ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                samples_ns.push(elapsed_ns);
+                cursor = resp.next_cursor;
+                tokio::task::yield_now().await;
+            }
+            samples_ns
+        }));
+    }
+    let mut cursor_samples = Vec::new();
+    for h in cursor_handles {
+        cursor_samples.extend(h.await.expect("cursor reader join"));
+    }
+    let cursor_wall = cursor_started.elapsed();
+    let batches_during_cursor = batches_pushed.load(Ordering::Relaxed) - batches_before_cursor;
+    print_latency_stats(
+        "list_run_logs cursor page (under 4x200-entry log shippers)",
+        cursor_samples,
+        cursor_wall,
+        &format!("log_batches={batches_during_cursor}"),
+    );
+
+    // 5. Measure concurrent filtered text search `list_run_logs` latency (mixed-case q, limit=200).
+    let batches_before_search = batches_pushed.load(Ordering::Relaxed);
+    let search_started = Instant::now();
+    let mut search_handles = Vec::with_capacity(reader_tasks);
+    for _ in 0..reader_tasks {
+        let st = Arc::clone(&store);
+        let rid = run.id;
+        search_handles.push(tokio::spawn(async move {
+            let mut samples_ns = Vec::with_capacity(2_000);
+            let deadline = Instant::now() + read_window;
+            while Instant::now() < deadline {
+                let t = Instant::now();
+                let resp = st
+                    .list_run_logs(
+                        rid,
+                        RunLogListParams {
+                            q: Some("PROCESSED BATCH 19".to_owned()),
+                            limit: Some(DEFAULT_RUN_LOGS_PAGE_LIMIT),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("list_run_logs search");
+                assert!(resp.total_matching > 0);
+                let elapsed_ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                samples_ns.push(elapsed_ns);
+                tokio::task::yield_now().await;
+            }
+            samples_ns
+        }));
+    }
+    let mut search_samples = Vec::new();
+    for h in search_handles {
+        search_samples.extend(h.await.expect("search reader join"));
+    }
+    let search_wall = search_started.elapsed();
+    let batches_during_search = batches_pushed.load(Ordering::Relaxed) - batches_before_search;
+    print_latency_stats(
+        "list_run_logs filtered search (under 4x200-entry log shippers)",
+        search_samples,
+        search_wall,
+        &format!("log_batches={batches_during_search}"),
     );
 
     stop.store(true, Ordering::Relaxed);

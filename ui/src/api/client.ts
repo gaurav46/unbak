@@ -83,6 +83,7 @@ export function getBearerToken(): string | null {
   return bearerToken;
 }
 
+/** @testOnly */
 export function hasBearerToken(): boolean {
   return bearerToken !== null;
 }

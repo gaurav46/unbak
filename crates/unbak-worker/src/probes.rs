@@ -35,6 +35,7 @@ use unbak_server::probes::{
     ProbePolicy, finalize_response_with_meta, parse_http_host_port, ssrf_rejection_hint,
     validate_probe_hostname_classified, validate_probe_ip_classified,
 };
+use unbak_server::store::is_valid_object_store_bucket;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -1905,13 +1906,8 @@ async fn probe_object_store_list(
         .strip_prefix("s3://")
         .or_else(|| uri.strip_prefix("s3a://"))
     {
-        let (bucket, prefix) = split_bucket_prefix(rest);
-        if bucket.is_empty() {
-            return Err((
-                "S3 URI is missing a bucket name".to_owned(),
-                "Use `s3://<bucket>/<prefix>`.".to_owned(),
-            ));
-        }
+        let (bucket, prefix) = split_bucket_prefix(rest)
+            .map_err(|msg| (msg, "Use `s3://<bucket>/<prefix>`.".to_owned()))?;
         let region = creds
             .and_then(|c| c.region.as_deref())
             .map(String::as_str)
@@ -1932,6 +1928,14 @@ async fn probe_object_store_list(
             format!("list-type=2&max-keys=1&prefix={}", url_encode_query(prefix))
         };
         let full_url = format!("{base_url}{path}?{query}");
+        if custom_endpoint.is_none() {
+            validate_s3_virtual_hosted_url(&full_url, region).map_err(|msg| {
+                (
+                    msg,
+                    "Check the S3 bucket and region configuration.".to_owned(),
+                )
+            })?;
+        }
         let PinnedHttpClient { client, host, port } = runtime
             .bootstrap_http_client(
                 &full_url,
@@ -1995,13 +1999,8 @@ async fn probe_object_store_list(
         .strip_prefix("gs://")
         .or_else(|| uri.strip_prefix("gcs://"))
     {
-        let (bucket, prefix) = split_bucket_prefix(rest);
-        if bucket.is_empty() {
-            return Err((
-                "GCS URI is missing a bucket name".to_owned(),
-                "Use `gs://<bucket>/<prefix>`.".to_owned(),
-            ));
-        }
+        let (bucket, prefix) = split_bucket_prefix(rest)
+            .map_err(|msg| (msg, "Use `gs://<bucket>/<prefix>`.".to_owned()))?;
         let base_url = custom_endpoint
             .unwrap_or("https://storage.googleapis.com")
             .trim_end_matches('/');
@@ -2045,13 +2044,8 @@ async fn probe_object_store_list(
         .or_else(|| uri.strip_prefix("abfs://"))
         .or_else(|| uri.strip_prefix("abfss://"))
     {
-        let (container, prefix) = split_bucket_prefix(rest);
-        if container.is_empty() {
-            return Err((
-                "Azure Blob URI is missing a container name".to_owned(),
-                "Use `az://<container>/<prefix>`.".to_owned(),
-            ));
-        }
+        let (container, prefix) = split_bucket_prefix(rest)
+            .map_err(|msg| (msg, "Use `az://<container>/<prefix>`.".to_owned()))?;
         let account = config
             .get("account_name")
             .and_then(serde_json::Value::as_str)
@@ -2578,7 +2572,18 @@ async fn probe_iceberg_warehouse_write(
         .strip_prefix("s3://")
         .or_else(|| warehouse.strip_prefix("s3a://"))
     {
-        let (bucket, prefix) = split_bucket_prefix(rest);
+        let (bucket, prefix) = match split_bucket_prefix(rest) {
+            Ok(parts) => parts,
+            Err(msg) => {
+                return ProbeStepResult {
+                    name: "Warehouse Write Access".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: msg,
+                    hint: Some("Use `s3://<bucket>/<prefix>`.".to_owned()),
+                    latency_ms: Some(elapsed_ms(started)),
+                };
+            }
+        };
         let region = creds
             .and_then(|c| c.region.as_deref())
             .map(String::as_str)
@@ -2597,10 +2602,17 @@ async fn probe_iceberg_warehouse_write(
             )
         } else {
             let p = format!("/{obj_key}");
-            (
-                format!("https://{bucket}.s3.{region}.amazonaws.com{p}"),
-                Some((p, region.to_owned())),
-            )
+            let full_url = format!("https://{bucket}.s3.{region}.amazonaws.com{p}");
+            if let Err(msg) = validate_s3_virtual_hosted_url(&full_url, region) {
+                return ProbeStepResult {
+                    name: "Warehouse Write Access".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: msg,
+                    hint: Some("Check the S3 bucket and region configuration.".to_owned()),
+                    latency_ms: Some(elapsed_ms(started)),
+                };
+            }
+            (full_url, Some((p, region.to_owned())))
         }
     } else if warehouse.starts_with("http://") || warehouse.starts_with("https://") {
         (
@@ -2819,11 +2831,51 @@ fn sign_aws_sigv4(
     Ok(headers)
 }
 
-fn split_bucket_prefix(rest: &str) -> (&str, &str) {
-    match rest.split_once('/') {
-        Some((b, p)) => (b.trim(), p.trim_start_matches('/')),
-        None => (rest.trim(), ""),
+fn split_bucket_prefix(rest: &str) -> std::result::Result<(&str, &str), String> {
+    if rest.contains('?') || rest.contains('#') {
+        return Err(
+            "Object-store URI must not contain query parameters or fragments; store credentials in `secrets` and reference via `secret_id` (ADR 0008)."
+                .to_owned(),
+        );
     }
+    if rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(
+            "Object-store URI must not contain whitespace or control characters.".to_owned(),
+        );
+    }
+    let (bucket, prefix) = match rest.split_once('/') {
+        Some((b, p)) => (b, p.trim_start_matches('/')),
+        None => (rest, ""),
+    };
+    if bucket.is_empty() {
+        return Err("Object-store URI is missing a bucket or container name.".to_owned());
+    }
+    if !is_valid_object_store_bucket(bucket) {
+        return Err("Object-store URI contains an invalid bucket or container name.".to_owned());
+    }
+    Ok((bucket, prefix))
+}
+
+fn validate_s3_virtual_hosted_url(full_url: &str, region: &str) -> std::result::Result<(), String> {
+    let region_valid = !region.is_empty()
+        && !region.starts_with('-')
+        && !region.ends_with('-')
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !region_valid {
+        return Err("Invalid S3 region name.".to_owned());
+    }
+    let expected_suffix = format!(".s3.{}.amazonaws.com", region.to_ascii_lowercase());
+    let Some((host, _port)) = parse_http_host_port(full_url) else {
+        return Err("Invalid S3 virtual-hosted endpoint URL.".to_owned());
+    };
+    if !host.to_ascii_lowercase().ends_with(&expected_suffix) {
+        return Err(
+            "S3 virtual-hosted endpoint host does not match expected AWS S3 domain.".to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn url_encode_query(input: &str) -> String {

@@ -217,12 +217,12 @@ jobs:
           echo "::error::Fuzz smoke matrix did not succeed (result: $FUZZ_RESULT)"
           exit 1
 
-  ui:
-    name: UI · lint, typecheck, test, build, e2e
+  ui-checks:
+    name: UI · lint, typecheck, test, build
     needs: detect
     if: needs.detect.outputs.ui == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: ui
@@ -247,6 +247,27 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+
+  ui-e2e:
+    name: UI · Playwright E2E
+    needs: detect
+    if: needs.detect.outputs.ui == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # Keep in step with the `ui` service image (node:26-alpine) in deploy/docker-compose.yml.
+          node-version: 26
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
       - name: Read Playwright version
         id: playwright-version
         run: |
@@ -272,6 +293,35 @@ jobs:
           name: playwright-report
           path: ui/playwright-report/
           retention-days: 14
+
+  ui:
+    name: UI · lint, typecheck, test, build, e2e
+    needs: [detect, ui-checks, ui-e2e]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check UI results
+        env:
+          DETECT_RESULT: ${{ needs.detect.result }}
+          UI_ENABLED: ${{ needs.detect.outputs.ui }}
+          UI_CHECKS_RESULT: ${{ needs.ui-checks.result }}
+          UI_E2E_RESULT: ${{ needs.ui-e2e.result }}
+        run: |
+          if [ "$DETECT_RESULT" != "success" ]; then
+            echo "::error::detect job did not succeed (result: $DETECT_RESULT)"
+            exit 1
+          fi
+          if [ "$UI_ENABLED" != "true" ]; then
+            echo "UI not enabled; skipping."
+            exit 0
+          fi
+          if [ "$UI_CHECKS_RESULT" = "success" ] && [ "$UI_E2E_RESULT" = "success" ]; then
+            echo "All UI checks and Playwright E2E tests passed."
+            exit 0
+          fi
+          echo "::error::UI checks did not succeed (ui-checks: $UI_CHECKS_RESULT, ui-e2e: $UI_E2E_RESULT)"
+          exit 1
 
   docs:
     name: Docs · deck up to date, links
@@ -346,6 +396,8 @@ jobs:
         run: docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet
       - name: Start default infrastructure services and wait for healthy
         run: docker compose -f deploy/docker-compose.yml up -d --wait --wait-timeout 120
+      - name: Verify SQL migrations round-trip (down and re-apply)
+        run: python3 .github/scripts/verify_migrations_roundtrip.py
       - name: Print service logs on failure
         if: failure()
         run: docker compose -f deploy/docker-compose.yml logs --no-color

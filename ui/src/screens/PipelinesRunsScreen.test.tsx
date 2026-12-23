@@ -50,10 +50,10 @@ describe('PipelinesRunsScreen', () => {
     ).toBeInTheDocument();
     expect(within(form).getByRole('button', { name: /^create pipeline$/i })).toBeDisabled();
 
-    // Switch back to Lower-Env Clinical De-ID -> v2 preselected and submit succeeds without typing version.
+    // Switch back to Lower-Env Clinical De-ID -> v2 preselected and target mode inherited as raw.
     await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
     await waitFor(() => expect(versionSelect).toHaveValue('2'));
-    await user.selectOptions(within(form).getByLabelText(/target mode/i), 'lake');
+    expect(within(form).getByTestId('readonly-target-mode')).toHaveTextContent('raw');
     await user.click(within(form).getByRole('tab', { name: /^cron$/i }));
     await user.type(within(form).getByLabelText(/cron expression/i), '0 3 * * *');
     await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
@@ -1010,6 +1010,120 @@ describe('PipelinesRunsScreen', () => {
       expect(btn).toHaveAttribute('title', stageReason);
       expect(btn).toHaveAccessibleDescription(stageReason);
     }
+  });
+
+  it('keeps Retry Failed Partitions visible text and accessible name aligned across idle and pending states (WCAG 2.5.3)', async () => {
+    const failedRunId = '9f4a21c8-0000-4000-800c-0000000003ed';
+    let currentRun: Run = {
+      id: failedRunId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions_total: 2,
+      partitions_completed: 0,
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000341',
+          run_id: failedRunId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'failed',
+          attempts: 3,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: 'transient_io',
+          error_detail: 'timeout',
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000342',
+          run_id: failedRunId,
+          partition_id: 'dbo.Encounters#1',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'failed',
+          attempts: 3,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: 'transient_io',
+          error_detail: 'timeout',
+          write_manifest: null,
+        },
+      ],
+      rows_in: 0,
+      rows_out: 0,
+      bytes_written: 0,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-21T21:41:15Z',
+      finished_at: '2026-12-21T21:45:00Z',
+      commit_id: null,
+      stage_id: 'stage_active',
+    };
+
+    let resolveRetry: (() => void) | undefined;
+    const retryDeferred = new Promise<void>((resolve) => {
+      resolveRetry = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([currentRun]))),
+      http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(currentRun)),
+      http.post(`${API_BASE}/runs/${failedRunId}/retry-failed`, async () => {
+        await retryDeferred;
+        currentRun = {
+          ...currentRun,
+          status: 'running',
+          finished_at: null,
+          partitions: currentRun.partitions.map((p) => ({
+            ...p,
+            status: 'pending',
+            error_kind: null,
+            error_detail: null,
+            max_attempts: p.max_attempts + 3,
+          })),
+        };
+        return HttpResponse.json(currentRun);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
+    const retryButton = within(detail).getByRole('button', {
+      name: 'Retry Failed Partitions (2)',
+    });
+    expect(retryButton).not.toHaveAttribute('aria-label');
+    expect(retryButton).toHaveTextContent('Retry Failed Partitions (2)');
+    expect(retryButton).toHaveAccessibleName('Retry Failed Partitions (2)');
+
+    await user.click(retryButton);
+
+    await waitFor(() => {
+      expect(retryButton).toHaveTextContent('Retrying…');
+      expect(retryButton).toHaveAccessibleName('Retrying…');
+      expect(retryButton).toHaveAttribute('aria-busy', 'true');
+      expect(retryButton).toBeDisabled();
+    });
+
+    resolveRetry?.();
+
+    await waitFor(() => {
+      expect(
+        within(detail).queryByRole('button', { name: /retrying|retry failed partitions/i }),
+      ).not.toBeInTheDocument();
+    });
   });
 
   it('resets local RunDetail form and alert state when switching selected runs', async () => {
@@ -3433,5 +3547,332 @@ describe('PipelinesRunsScreen', () => {
     );
     const inlinePanelIds = inlineTabs.map((tab) => tab.getAttribute('aria-controls'));
     expect(new Set([...createPanelIds, ...inlinePanelIds]).size).toBe(6);
+  });
+
+  it('debounces rapid pipeline search typing to 1 filtered request and flushes immediately on Clear Filters', async () => {
+    const user = userEvent.setup({ delay: null });
+    const filteredQueries: Array<string | null> = [];
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, ({ request }) => {
+        const q = new URL(request.url).searchParams.get('q');
+        if (q !== null) {
+          filteredQueries.push(q);
+          return HttpResponse.json([]);
+        }
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-800b-000000000001',
+            name: 'clinical-lowerenv-to-clickhouse',
+            connection_id: '00000000-0000-4000-8002-000000000001',
+            policy_id: '00000000-0000-4000-8008-000000000001',
+            sink_id: '00000000-0000-4000-800a-000000000001',
+            target_mode: 'replace',
+            drift_policy: 'warn',
+            schedule_cron: null,
+            schedule_status: 'manual',
+            next_scheduled_run_at: null,
+            created_at: '2026-12-01T00:00:00Z',
+            updated_at: '2026-12-01T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    const searchInput = screen.getByLabelText(/search pipelines/i);
+    await user.type(searchInput, 'unmatched9');
+
+    // No filtered query fires synchronously while typing.
+    expect(filteredQueries).toHaveLength(0);
+
+    // Exactly 1 filtered query fires after the 250 ms debounce window.
+    await waitFor(() => {
+      expect(filteredQueries).toEqual(['unmatched9']);
+    });
+    expect(await screen.findByText(/no matching pipelines/i)).toBeInTheDocument();
+
+    // Clicking Clear Filters flushes immediately and restores the full list without waiting 250 ms.
+    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    await waitFor(
+      () => {
+        expect(
+          screen.getByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+        ).toBeInTheDocument();
+      },
+      { timeout: 150 },
+    );
+    expect(filteredQueries).toEqual(['unmatched9']);
+  });
+
+  it('debounces JobLogPanel search typing, preserves rows while loading, and resets appended cursor pages on debounced query change', async () => {
+    const user = userEvent.setup({ delay: null });
+    const runId = '00000000-0000-4000-800c-000000000902';
+    const sampleRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000099',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: { kind: 'full_table' },
+          status: 'completed',
+          lease_owner: 'worker-02',
+          lease_expires_at: null,
+          attempts: 1,
+          max_attempts: 3,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+      ],
+      rows_in: 100,
+      rows_out: 100,
+      bytes_written: 4096,
+      partitions_completed: 1,
+      partitions_total: 1,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T02:00:00Z',
+      finished_at: '2026-12-06T02:01:00Z',
+      commit_id: 'commit-902',
+      stage_id: 'stage-902',
+    };
+    const logRequests: Array<{ q: string | null; cursor: string | null }> = [];
+    let resolveFilteredLogs: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([sampleRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(sampleRun)),
+      http.get(`${API_BASE}/runs/${runId}/logs`, async ({ request }) => {
+        const url = new URL(request.url);
+        const q = url.searchParams.get('q');
+        const cursor = url.searchParams.get('cursor');
+        logRequests.push({ q, cursor });
+
+        if (q === 'sink-error') {
+          await new Promise<void>((resolve) => {
+            resolveFilteredLogs = resolve;
+          });
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 99,
+                timestamp: '2026-12-06T02:05:00Z',
+                level: 'error',
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                message: 'Matched sink-error entry',
+              },
+            ],
+            total_retained: 3,
+            total_matching: 1,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: null,
+            available_partitions: ['dbo.Patients#0'],
+            available_attempts: [1],
+          });
+        }
+
+        if (cursor === '2') {
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 2,
+                timestamp: '2026-12-06T02:01:00Z',
+                level: 'info',
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                message: 'Appended page 2 log line',
+              },
+            ],
+            total_retained: 3,
+            total_matching: 2,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: null,
+            available_partitions: ['dbo.Patients#0'],
+            available_attempts: [1],
+          });
+        }
+
+        return HttpResponse.json({
+          run_id: runId,
+          entries: [
+            {
+              seq: 1,
+              timestamp: '2026-12-06T02:00:00Z',
+              level: 'info',
+              partition_id: 'dbo.Patients#0',
+              attempt: 1,
+              message: 'Initial page 1 log line',
+            },
+          ],
+          total_retained: 3,
+          total_matching: 2,
+          dropped_count: 0,
+          truncated: false,
+          next_cursor: 2,
+          available_partitions: ['dbo.Patients#0'],
+          available_attempts: [1],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    const runArticle = await screen.findByRole('article', { name: `Run ${runId}` });
+    await user.click(within(runArticle).getByRole('tab', { name: /^job log$/i }));
+
+    expect(await within(runArticle).findByText('Initial page 1 log line')).toBeInTheDocument();
+
+    // Load page 2 via cursor pagination.
+    await user.click(within(runArticle).getByRole('button', { name: /load more logs/i }));
+    expect(await within(runArticle).findByText('Appended page 2 log line')).toBeInTheDocument();
+
+    logRequests.length = 0;
+
+    // Rapidly type a 10-character query: must not dispatch per keystroke.
+    const logSearchInput = within(runArticle).getByLabelText(/search job logs/i);
+    await user.type(logSearchInput, 'sink-error');
+    expect(logRequests).toHaveLength(0);
+
+    // After 250 ms, exactly 1 filtered request fires and existing rows remain visible while loading.
+    await waitFor(() => {
+      expect(logRequests).toEqual([{ q: 'sink-error', cursor: null }]);
+    });
+    expect(within(runArticle).getByText('Initial page 1 log line')).toBeInTheDocument();
+
+    // Resolve filtered response: appended page 2 from the previous query is not merged in.
+    resolveFilteredLogs!();
+    expect(await within(runArticle).findByText('Matched sink-error entry')).toBeInTheDocument();
+    expect(within(runArticle).queryByText('Appended page 2 log line')).not.toBeInTheDocument();
+  });
+
+  it('shows read-only target mode and updates Schema-drift gate in place from EditPipelineForm', async () => {
+    const user = userEvent.setup();
+    let capturedPatchBody: Record<string, unknown> | null = null;
+    server.use(
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}`, async ({ request }) => {
+        capturedPatchBody = (await request.clone().json()) as Record<string, unknown>;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const editBtn = await screen.findByRole('button', {
+      name: /edit clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(screen.getByTestId(`pipeline-drift-policy-${PIPELINE_CLINICAL}`)).toHaveTextContent(
+      'Drift gate: Warn only',
+    );
+    await user.click(editBtn);
+
+    const form = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(within(form).queryByLabelText(/target mode/i)).not.toBeInTheDocument();
+    const targetModeBox = within(form).getByTestId('readonly-target-mode');
+    expect(targetModeBox).toHaveTextContent('raw');
+    expect(targetModeBox).toHaveTextContent(/inherited from policy/i);
+
+    const driftSelect = within(form).getByLabelText(/schema-drift gate/i);
+    expect(driftSelect).toHaveValue('warn');
+    expect(driftSelect).toHaveTextContent('Warn only');
+    expect(driftSelect).toHaveTextContent('Block breaking');
+    expect(driftSelect).toHaveTextContent('Block all');
+    expect(driftSelect).not.toHaveTextContent(/block_breaking|block_all/i);
+
+    await user.selectOptions(driftSelect, 'block_breaking');
+    await user.click(within(form).getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`pipeline-drift-policy-${PIPELINE_CLINICAL}`)).toHaveTextContent(
+        'Drift gate: Block breaking',
+      );
+    });
+    expect(capturedPatchBody).not.toBeNull();
+    expect(capturedPatchBody).not.toHaveProperty('target_mode');
+    expect(capturedPatchBody).toHaveProperty('drift_policy', 'block_breaking');
+  });
+
+  it('derives read-only target mode from the selected policy in CreatePipelineForm and ClonePipelineModal', async () => {
+    const user = userEvent.setup();
+    let capturedCreateBody: Record<string, unknown> | null = null;
+    let capturedCloneBody: Record<string, unknown> | null = null;
+    server.use(
+      http.post(`${API_BASE}/pipelines`, async ({ request }) => {
+        capturedCreateBody = (await request.clone().json()) as Record<string, unknown>;
+        return undefined;
+      }),
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLAIMS}/clone`, async ({ request }) => {
+        capturedCloneBody = (await request.clone().json()) as Record<string, unknown>;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+
+    const createForm = screen.getByRole('form', { name: /create pipeline/i });
+    await within(createForm).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    expect(within(createForm).queryByLabelText(/target mode/i)).not.toBeInTheDocument();
+    expect(
+      within(createForm).getByText(
+        /the source connection, sink, and target mode come from the selected policy/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Selecting POLICY_CLINICAL (raw) updates the read-only target mode badge.
+    await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+    expect(within(createForm).getByTestId('readonly-target-mode')).toHaveTextContent('raw');
+
+    // Switching to Claims Sandbox Subset (lake, lower-env) updates the read-only target mode badge automatically.
+    const claimsOption = within(createForm).getByRole('option', { name: 'Claims Sandbox Subset' });
+    await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), claimsOption);
+    expect(within(createForm).getByTestId('readonly-target-mode')).toHaveTextContent('lake');
+
+    const createDriftSelect = within(createForm).getByLabelText(/schema-drift gate/i);
+    expect(createDriftSelect).toHaveTextContent('Environment default (Block breaking)');
+    expect(createDriftSelect).toHaveTextContent('Warn only');
+    expect(createDriftSelect).toHaveTextContent('Block breaking');
+    expect(createDriftSelect).toHaveTextContent('Block all');
+    expect(createDriftSelect).not.toHaveTextContent(/block_breaking|block_all/i);
+
+    await user.type(within(createForm).getByLabelText(/pipeline name/i), 'prod-lake-derived');
+    await user.selectOptions(createDriftSelect, 'block_all');
+    await user.click(within(createForm).getByRole('button', { name: /^create pipeline$/i }));
+
+    expect(await screen.findByRole('heading', { name: 'prod-lake-derived' })).toBeInTheDocument();
+    expect(capturedCreateBody).toHaveProperty('target_mode', 'lake');
+    expect(capturedCreateBody).toHaveProperty('drift_policy', 'block_all');
+
+    // ClonePipelineModal also renders read-only target mode that tracks the selected policy.
+    await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).queryByLabelText(/target mode/i)).not.toBeInTheDocument();
+    expect(within(dialog).getByTestId('readonly-target-mode')).toHaveTextContent('lake');
+
+    await user.selectOptions(within(dialog).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+    expect(within(dialog).getByTestId('readonly-target-mode')).toHaveTextContent('raw');
+    await waitFor(() => expect(within(dialog).getByLabelText(/policy version/i)).toHaveValue('2'));
+
+    await user.click(within(dialog).getByRole('button', { name: /^clone pipeline$/i }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(capturedCloneBody).toHaveProperty('target_mode', 'raw');
   });
 });

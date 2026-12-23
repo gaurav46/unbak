@@ -27,6 +27,7 @@ export type ProbeJob = Schemas['ProbeJob'];
 export type SourceSnapshot = Schemas['SourceSnapshot'];
 export type DiscoveryJob = Schemas['DiscoveryJob'];
 
+export type CatalogResponse = Schemas['CatalogResponse'];
 export type CatalogTable = Schemas['CatalogTableDto'];
 export type CatalogColumn = Schemas['CatalogColumnDto'];
 
@@ -38,6 +39,7 @@ export type ResolveSchemaChangeRequest = Schemas['ResolveSchemaChangeRequest'];
 export type DriftPolicy = Schemas['DriftPolicy'];
 
 export type ClassificationLabel = Schemas['ClassificationLabel'];
+export type ClassificationRecord = Schemas['ClassificationRecord'];
 export type ColumnTypeClass = Schemas['ColumnTypeClass'];
 export type ColumnRule = Schemas['ColumnRule'];
 export type ClassificationRulePackRecord = Schemas['ClassificationRulePackRecord'];
@@ -57,6 +59,7 @@ export type ClonePolicyRequest = Schemas['ClonePolicyRequest'];
 export type PolicyEnvironment = Schemas['PolicyEnvironment'];
 export type TargetMode = Schemas['TargetMode'];
 export type PolicyVersion = Schemas['PolicyVersion'];
+export type PolicyVersionSummary = Schemas['PolicyVersionSummary'];
 export type CreatePolicyVersionRequest = Schemas['CreatePolicyVersionRequest'];
 export type PolicyVersionState = Schemas['PolicyVersionState'];
 export type PolicyDefinition = Schemas['PolicyDefinition'];

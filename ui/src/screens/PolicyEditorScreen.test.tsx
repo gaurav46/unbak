@@ -3008,4 +3008,39 @@ describe('PolicyEditorScreen', () => {
       transform_params: null,
     });
   });
+
+  it('requests policy version summaries on open and loads baseline definition on demand for diff', async () => {
+    const versionsRequests: string[] = [];
+    const exportRequests: string[] = [];
+    const onRequestStart = ({ request }: { request: Request }) => {
+      if (request.url.includes('/versions') && request.method === 'GET') {
+        versionsRequests.push(request.url);
+      }
+      if (request.url.includes('/export') && request.method === 'GET') {
+        exportRequests.push(request.url);
+      }
+    };
+    server.events.on('request:start', onRequestStart);
+
+    try {
+      renderAppAs('alex.steward', 'policies');
+      await screen.findByText('v3');
+      const compareBtn = await screen.findByRole('button', { name: /compare vs approved v2/i });
+
+      // Selector fetched lightweight summaries with include_definition=false.
+      expect(versionsRequests.length).toBeGreaterThan(0);
+      expect(versionsRequests.every((url) => url.includes('include_definition=false'))).toBe(true);
+      // Baseline v2 definition has not been fetched yet.
+      expect(exportRequests.some((url) => url.includes('version=2'))).toBe(false);
+
+      // Toggling baseline diff fetches v2 on demand via /export?version=2.
+      fireEvent.click(compareBtn);
+      await waitFor(() => {
+        expect(exportRequests.some((url) => url.includes('version=2'))).toBe(true);
+      });
+      await screen.findByTestId('policy-baseline-diff');
+    } finally {
+      server.events.removeListener('request:start', onRequestStart);
+    }
+  });
 });

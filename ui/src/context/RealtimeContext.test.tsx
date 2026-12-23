@@ -7,6 +7,14 @@ import { API_BASE, setBearerToken } from '../api/client';
 import { useRun } from '../api/hooks';
 import type { RealtimeEvent, RealtimeEventKind } from '../api/types';
 import { RealtimeHeaderControls, RealtimeToastStack } from '../components/RealtimeNotifications';
+import {
+  CLASSIFICATION_REVIEW_ECHO_MAX_ENTRIES,
+  CLASSIFICATION_REVIEW_ECHO_TTL_MS,
+  clearClassificationReviewEchoRegistry,
+  consumeClassificationReviewEcho,
+  hasClassificationReviewEcho,
+  recordClassificationReviewEcho,
+} from '../lib/realtime/classificationReviewEchoRegistry';
 import { resolveRealtimeInvalidations } from '../lib/realtime/invalidationCoalescer';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { WS_READY_STATE_OPEN, type WebSocketLike, type WsServerFrame } from '../lib/realtime/types';
@@ -16,7 +24,6 @@ import { server } from '../mocks/server';
 import { PipelinesRunsScreen } from '../screens/PipelinesRunsScreen';
 import { renderAppAs } from '../test/renderApp';
 import {
-  applyRealtimeEventToCache,
   RealtimeActionsContext,
   RealtimeConnectionContext,
   RealtimeFeedContext,
@@ -26,6 +33,12 @@ import {
   useRealtimeToasts,
 } from './RealtimeContext';
 import { SessionProvider } from './SessionContext';
+
+function applyResolvedInvalidations(queryClient: QueryClient, event: RealtimeEvent): void {
+  for (const target of resolveRealtimeInvalidations(event)) {
+    void queryClient.invalidateQueries(target.filter);
+  }
+}
 
 function userByName(username: string) {
   const found = MOCK_USERS.find((u) => u.username === username);
@@ -61,6 +74,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     window.localStorage.clear();
+    clearClassificationReviewEchoRegistry();
   });
 
   it('keeps the aria-live toast container mounted when empty, pops toasts, navigates, and restores focus on Escape', async () => {
@@ -146,7 +160,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     ];
     for (const kind of auditedKinds) {
       invalidateSpy.mockClear();
-      applyRealtimeEventToCache(queryClient, remoteEvent({ kind }));
+      applyResolvedInvalidations(queryClient, remoteEvent({ kind }));
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
     }
 
@@ -160,7 +174,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       invalidateSpy.mockClear();
       queryClient.setQueryData(['runs', 'run-cache-test-1'], { id: 'run-cache-test-1' });
       queryClient.setQueryData(['runs', 'list', {}], [{ id: 'run-cache-test-1' }]);
-      applyRealtimeEventToCache(
+      applyResolvedInvalidations(
         queryClient,
         remoteEvent({ kind, resource_kind: 'run', resource_id: 'run-cache-test-1' }),
       );
@@ -290,7 +304,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     queryClient.setQueryData(['snapshots', 'snap-2', 'classifications'], []);
 
     // 1. connection_created invalidates only ['connections'] exact.
-    applyRealtimeEventToCache(
+    applyResolvedInvalidations(
       queryClient,
       remoteEvent({
         kind: 'connection_created',
@@ -307,7 +321,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     ).toBe(false);
 
     // 2. discovery_job_updated invalidates only ['connections', parent_id, 'discovery-jobs'] exact.
-    applyRealtimeEventToCache(
+    applyResolvedInvalidations(
       queryClient,
       remoteEvent({
         kind: 'discovery_job_updated',
@@ -330,7 +344,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     queryClient.setQueryData(['connections', 'conn-1', 'discovery-jobs'], []);
 
     // 3. snapshot_discovered invalidates only parent connection's snapshots/discovery-jobs and ['snapshots', resource_id].
-    applyRealtimeEventToCache(
+    applyResolvedInvalidations(
       queryClient,
       remoteEvent({
         kind: 'snapshot_discovered',
@@ -407,7 +421,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
         queryClient.setQueryData(['connections', id, 'discovery-jobs'], []);
       }
 
-      applyRealtimeEventToCache(queryClient, event);
+      applyResolvedInvalidations(queryClient, event);
 
       expect(queryClient.getQueryState(['connections'])?.isInvalidated).toBe(true);
       expect(queryClient.getQueryState(['connections', 'overview'])?.isInvalidated).toBe(false);
@@ -1180,7 +1194,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     expect(catalogFetches).toBe(1);
     expect(classificationFetches).toBe(1);
 
-    applyRealtimeEventToCache(
+    applyResolvedInvalidations(
       queryClient,
       remoteEvent({
         kind: 'catalog_doc_updated',
@@ -1638,5 +1652,289 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
 
     unmount();
     setBearerToken(null);
+  });
+
+  it('scopes classification_reviewed invalidations to route_context.snapshot_id and falls back to ["snapshots"] when absent', () => {
+    const targetSnapId = '00000000-0000-4000-8004-000000000101';
+    const otherSnapId = '00000000-0000-4000-8004-000000000102';
+
+    const scopedTargets = resolveRealtimeInvalidations(
+      remoteEvent({
+        kind: 'classification_reviewed',
+        resource_kind: 'classification',
+        resource_id: 'cls-scoped-1',
+        route_context: { snapshot_id: targetSnapId },
+      }),
+    );
+    expect(scopedTargets.map((t) => t.filter)).toEqual([
+      { queryKey: ['snapshots', targetSnapId] },
+      { queryKey: ['audit'] },
+    ]);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(['snapshots', targetSnapId, 'catalog'], { tables: [] });
+    queryClient.setQueryData(['snapshots', targetSnapId, 'classifications'], []);
+    queryClient.setQueryData(['snapshots', otherSnapId, 'catalog'], { tables: [] });
+    queryClient.setQueryData(['snapshots', otherSnapId, 'classifications'], []);
+
+    applyResolvedInvalidations(
+      queryClient,
+      remoteEvent({
+        kind: 'classification_reviewed',
+        resource_kind: 'classification',
+        resource_id: 'cls-scoped-1',
+        route_context: { snapshot_id: targetSnapId },
+      }),
+    );
+
+    expect(queryClient.getQueryState(['snapshots', targetSnapId, 'catalog'])?.isInvalidated).toBe(
+      true,
+    );
+    expect(
+      queryClient.getQueryState(['snapshots', targetSnapId, 'classifications'])?.isInvalidated,
+    ).toBe(true);
+    expect(queryClient.getQueryState(['snapshots', otherSnapId, 'catalog'])?.isInvalidated).toBe(
+      false,
+    );
+    expect(
+      queryClient.getQueryState(['snapshots', otherSnapId, 'classifications'])?.isInvalidated,
+    ).toBe(false);
+
+    // Fallback: missing, null, or empty route_context.snapshot_id invalidates the broad ['snapshots'] prefix.
+    for (const routeContext of [undefined, null, { snapshot_id: null }, { snapshot_id: '' }]) {
+      const fallbackClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      fallbackClient.setQueryData(['snapshots', targetSnapId, 'catalog'], { tables: [] });
+      fallbackClient.setQueryData(['snapshots', otherSnapId, 'catalog'], { tables: [] });
+
+      const fallbackEvent = remoteEvent({
+        kind: 'classification_reviewed',
+        resource_kind: 'classification',
+        resource_id: 'cls-fallback-1',
+        route_context: routeContext,
+      });
+      const fallbackTargets = resolveRealtimeInvalidations(fallbackEvent);
+      expect(fallbackTargets.map((t) => t.filter)).toEqual([
+        { queryKey: ['snapshots'] },
+        { queryKey: ['audit'] },
+      ]);
+
+      applyResolvedInvalidations(fallbackClient, fallbackEvent);
+      expect(
+        fallbackClient.getQueryState(['snapshots', targetSnapId, 'catalog'])?.isInvalidated,
+      ).toBe(true);
+      expect(
+        fallbackClient.getQueryState(['snapshots', otherSnapId, 'catalog'])?.isInvalidated,
+      ).toBe(true);
+    }
+  });
+
+  it('suppresses same-tab classification_reviewed operational invalidation via echo registry while still invalidating audit, updating feed, and refreshing sibling same-user tabs', async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const targetSnapId = '00000000-0000-4000-8004-000000000201';
+    const otherSnapId = '00000000-0000-4000-8004-000000000202';
+    queryClient.setQueryData(['snapshots', targetSnapId, 'catalog'], { tables: [] });
+    queryClient.setQueryData(['snapshots', targetSnapId, 'classifications'], []);
+    queryClient.setQueryData(['snapshots', otherSnapId, 'catalog'], { tables: [] });
+    queryClient.setQueryData(['snapshots', otherSnapId, 'classifications'], []);
+
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const stewardSession = issueMockSession('alex.steward');
+
+    let liveSocket: {
+      simulateOpen: () => void;
+      simulateFrame: (frame: WsServerFrame) => void;
+    } | null = null;
+
+    const createWebSocket = (): WebSocketLike => {
+      const ws: WebSocketLike & {
+        readyState: number;
+        simulateOpen: () => void;
+        simulateFrame: (frame: WsServerFrame) => void;
+      } = {
+        readyState: 0,
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        send: () => {},
+        close: () => {
+          ws.readyState = 3;
+        },
+        simulateOpen: () => {
+          ws.readyState = WS_READY_STATE_OPEN;
+          ws.onopen?.(new Event('open'));
+        },
+        simulateFrame: (frame) => {
+          ws.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent<unknown>);
+        },
+      };
+      liveSocket = ws;
+      return ws;
+    };
+
+    function FeedProbe() {
+      const { feed } = useRealtimeFeed();
+      return <div data-testid="feed-ids">{feed.map((item) => item.event.id).join(',')}</div>;
+    }
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={stewardSession}>
+          <RealtimeProvider
+            clientOptions={{
+              useMockBus: false,
+              wsUrl: 'wss://unbak.example/api/events/ws',
+              createSharedWorker: () => {
+                throw new Error('force direct-ws in unit test');
+              },
+              createWebSocket,
+            }}
+          >
+            <FeedProbe />
+          </RealtimeProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(liveSocket).not.toBeNull();
+      });
+    });
+    vi.useFakeTimers();
+    act(() => {
+      liveSocket!.simulateOpen();
+      liveSocket!.simulateFrame({
+        type: 'authenticated',
+        user_id: stewardSession.user.id,
+        connection_id: 'conn-echo-1',
+      });
+    });
+
+    invalidateSpy.mockClear();
+
+    // 1. Same-tab echo recorded before WS arrival: skips operational invalidation, still schedules audit and updates feed.
+    recordClassificationReviewEcho('cls-self-before');
+    act(() => {
+      liveSocket!.simulateFrame({
+        type: 'event',
+        event: remoteEvent({
+          id: '00000000-0000-4000-8fff-echobefore01',
+          seq: 700,
+          kind: 'classification_reviewed',
+          screen: 'classifications',
+          actor_id: stewardSession.user.id,
+          actor_username: stewardSession.user.username,
+          actor_role: 'data_steward',
+          resource_kind: 'classification',
+          resource_id: 'cls-self-before',
+          route_context: { snapshot_id: targetSnapId },
+        }),
+      });
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(invalidateSpy).not.toHaveBeenCalled();
+    expect(screen.getByTestId('feed-ids')).toHaveTextContent(
+      '00000000-0000-4000-8fff-echobefore01',
+    );
+
+    act(() => {
+      vi.advanceTimersByTime(1_300);
+    });
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+    expect(queryClient.getQueryState(['snapshots', targetSnapId, 'catalog'])?.isInvalidated).toBe(
+      false,
+    );
+
+    // 2. Same-tab echo recorded shortly after WS arrival (within 200 ms coalesce window): also suppressed.
+    invalidateSpy.mockClear();
+    act(() => {
+      liveSocket!.simulateFrame({
+        type: 'event',
+        event: remoteEvent({
+          id: '00000000-0000-4000-8fff-echoafter001',
+          seq: 701,
+          kind: 'classification_reviewed',
+          screen: 'classifications',
+          actor_id: stewardSession.user.id,
+          actor_username: stewardSession.user.username,
+          actor_role: 'data_steward',
+          resource_kind: 'classification',
+          resource_id: 'cls-self-after',
+          route_context: { snapshot_id: targetSnapId },
+        }),
+      });
+      recordClassificationReviewEcho('cls-self-after');
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(invalidateSpy).not.toHaveBeenCalled();
+    act(() => {
+      vi.advanceTimersByTime(1_300);
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+
+    // 3. Sibling tab signed in as the SAME user: resource_id is NOT in local registry, so ['snapshots', targetSnapId] IS invalidated.
+    invalidateSpy.mockClear();
+    act(() => {
+      liveSocket!.simulateFrame({
+        type: 'event',
+        event: remoteEvent({
+          id: '00000000-0000-4000-8fff-siblingtab01',
+          seq: 702,
+          kind: 'classification_reviewed',
+          screen: 'classifications',
+          actor_id: stewardSession.user.id,
+          actor_username: stewardSession.user.username,
+          actor_role: 'data_steward',
+          resource_kind: 'classification',
+          resource_id: 'cls-from-other-tab',
+          route_context: { snapshot_id: targetSnapId },
+        }),
+      });
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['snapshots', targetSnapId] });
+    expect(queryClient.getQueryState(['snapshots', targetSnapId, 'catalog'])?.isInvalidated).toBe(
+      true,
+    );
+    expect(queryClient.getQueryState(['snapshots', otherSnapId, 'catalog'])?.isInvalidated).toBe(
+      false,
+    );
+
+    unmount();
+    setBearerToken(null);
+  });
+
+  it('bounds the classification review echo registry by TTL and max entry count', () => {
+    const startMs = 1_000_000;
+    recordClassificationReviewEcho('cls-ttl-1', startMs);
+    expect(
+      hasClassificationReviewEcho('cls-ttl-1', startMs + CLASSIFICATION_REVIEW_ECHO_TTL_MS - 1),
+    ).toBe(true);
+    expect(
+      consumeClassificationReviewEcho('cls-ttl-1', startMs + CLASSIFICATION_REVIEW_ECHO_TTL_MS),
+    ).toBe(false);
+
+    // Recording more than CLASSIFICATION_REVIEW_ECHO_MAX_ENTRIES evicts the oldest entries.
+    const total = CLASSIFICATION_REVIEW_ECHO_MAX_ENTRIES + 25;
+    for (let i = 0; i < total; i += 1) {
+      recordClassificationReviewEcho(`cls-cap-${i}`, startMs + i);
+    }
+    expect(hasClassificationReviewEcho('cls-cap-0', startMs + total)).toBe(false);
+    expect(hasClassificationReviewEcho('cls-cap-24', startMs + total)).toBe(false);
+    expect(hasClassificationReviewEcho('cls-cap-25', startMs + total)).toBe(true);
+    expect(consumeClassificationReviewEcho(`cls-cap-${total - 1}`, startMs + total)).toBe(true);
+    // Consuming an entry removes it so a duplicate lookup returns false.
+    expect(hasClassificationReviewEcho(`cls-cap-${total - 1}`, startMs + total)).toBe(false);
   });
 });

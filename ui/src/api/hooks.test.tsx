@@ -4,30 +4,45 @@ import { http, HttpResponse } from 'msw';
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RealtimeConnectionContext } from '../context/RealtimeContext';
-import { PIPELINE_CLINICAL } from '../mocks/data';
+import {
+  clearClassificationReviewEchoRegistry,
+  hasClassificationReviewEcho,
+} from '../lib/realtime/classificationReviewEchoRegistry';
+import { PIPELINE_CLINICAL, POLICY_CLINICAL } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { API_BASE, apiCall, setBearerToken } from './client';
 import {
   PRIVACY_SUMMARY_GC_TIME_MS,
   REVIEW_CONCURRENCY_LIMIT,
+  SEARCH_QUERY_GC_TIME_MS,
   setRunPollIntervalMs,
+  useAuditLog,
+  useCatalog,
   useCreateConnection,
   useCreatePolicy,
   useCreatePolicyVersion,
   useDeleteConnection,
   useDeletePipeline,
   useDiscoveryJobs,
+  usePipelines,
   usePolicyDecision,
   usePolicyPrivacySummary,
+  usePolicyVersions,
+  usePolicyVersionSummaries,
   useReviewClassifications,
   useRun,
+  useRunLogs,
   useSubmitPolicyVersion,
   useUpdateConnection,
   useUpdatePipeline,
 } from './hooks';
 import * as privacySummaryLib from '../lib/privacySummary';
-import type { PolicyPrivacySummaryRequest, PolicyPrivacySummaryResponse } from './types';
+import type {
+  CatalogResponse,
+  PolicyPrivacySummaryRequest,
+  PolicyPrivacySummaryResponse,
+} from './types';
 
 function ActiveRunProbe({ runId }: { runId: string }) {
   const { data } = useRun(runId);
@@ -160,6 +175,10 @@ describe('useRun polling behavior with WebSocket connection state', () => {
 });
 
 describe('useReviewClassifications', () => {
+  afterEach(() => {
+    clearClassificationReviewEchoRegistry();
+  });
+
   it('bounds concurrent review requests and reports per-item failures in input order', async () => {
     let activeRequests = 0;
     let maxConcurrent = 0;
@@ -215,6 +234,250 @@ describe('useReviewClassifications', () => {
     expect(maxConcurrent).toBeLessThanOrEqual(REVIEW_CONCURRENCY_LIMIT);
     expect(outcome.reviewed).toBe(8);
     expect(outcome.failures.map((f) => f.suggestionId)).toEqual(['sug-2', 'sug-7']);
+  });
+
+  it('patches cached catalog labels in place for accept/override, invalidates only classifications, triggers zero catalog refetches, and records echo IDs', async () => {
+    const snapshotId = '00000000-0000-4000-8004-000000000301';
+    const otherSnapshotId = '00000000-0000-4000-8004-000000000302';
+    let catalogFetchCount = 0;
+
+    const initialCatalog: CatalogResponse = {
+      snapshot: {
+        id: snapshotId,
+        connection_id: '00000000-0000-4000-8002-000000000001',
+        snapshot_key: 'snap-301.bak',
+        discovered_at: '2026-12-14T00:00:00Z',
+        database_name: 'clinical',
+        backup_lsn: null,
+        content_hash: null,
+      },
+      tables: [
+        {
+          id: 'tbl-1',
+          schema_name: 'dbo',
+          table_name: 'patients',
+          description: null,
+          estimated_rows: 100,
+          estimated_bytes: 4096,
+          primary_key: ['patient_id'],
+          foreign_keys: [],
+          columns: [
+            {
+              id: 'col-ssn',
+              name: 'ssn',
+              ordinal: 1,
+              native_type: 'varchar(11)',
+              logical_type: 'string',
+              nullable: false,
+              is_primary_key: false,
+              classification_label: null,
+              description: null,
+              unsupported_reason: null,
+            },
+            {
+              id: 'col-zip',
+              name: 'zip_code',
+              ordinal: 2,
+              native_type: 'varchar(10)',
+              logical_type: 'string',
+              nullable: true,
+              is_primary_key: false,
+              classification_label: 'pii',
+              description: null,
+              unsupported_reason: null,
+            },
+            {
+              id: 'col-note',
+              name: 'note',
+              ordinal: 3,
+              native_type: 'nvarchar(max)',
+              logical_type: 'string',
+              nullable: true,
+              is_primary_key: false,
+              classification_label: 'public',
+              description: null,
+              unsupported_reason: null,
+            },
+          ],
+        },
+        {
+          id: 'tbl-untouched',
+          schema_name: 'dbo',
+          table_name: 'lookup_codes',
+          description: null,
+          estimated_rows: 10,
+          estimated_bytes: 512,
+          primary_key: ['code'],
+          foreign_keys: [],
+          columns: [
+            {
+              id: 'col-code',
+              name: 'code',
+              ordinal: 1,
+              native_type: 'varchar(16)',
+              logical_type: 'string',
+              nullable: false,
+              is_primary_key: true,
+              classification_label: 'public',
+              description: null,
+              unsupported_reason: null,
+            },
+          ],
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/snapshots/${snapshotId}/catalog`, () => {
+        catalogFetchCount += 1;
+        return HttpResponse.json(initialCatalog);
+      }),
+      http.post(`${API_BASE}/classifications/:id/review`, async ({ params, request }) => {
+        const suggestionId = String(params.id);
+        const body = (await request.json()) as { decision: string; label?: string };
+        const columnBySuggestion: Record<string, string> = {
+          'sug-accept': 'col-ssn',
+          'sug-override': 'col-zip',
+          'sug-reject': 'col-note',
+        };
+        const label =
+          body.decision === 'override'
+            ? (body.label ?? 'phi.quasi')
+            : body.decision === 'accept'
+              ? 'phi.direct'
+              : 'secret';
+        return HttpResponse.json({
+          id: `cls-${suggestionId}`,
+          column_id: columnBySuggestion[suggestionId] ?? 'col-unknown',
+          suggestion_id: suggestionId,
+          label,
+          rationale: null,
+          reviewed_by: 'user-1',
+          version: 1,
+          created_at: '2026-12-14T00:00:00Z',
+        });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(['snapshots', snapshotId, 'classifications'], []);
+    queryClient.setQueryData(['snapshots', otherSnapshotId, 'catalog'], { tables: [] });
+    queryClient.setQueryData(['snapshots', otherSnapshotId, 'classifications'], []);
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    // Mount an active catalog observer so any invalidation of ['snapshots', snapshotId, 'catalog'] would trigger a refetch.
+    const { result: catalogResult } = renderHook(() => useCatalog(snapshotId), { wrapper });
+    await waitFor(() => {
+      expect(catalogResult.current.isSuccess).toBe(true);
+    });
+    expect(catalogFetchCount).toBe(1);
+    const untouchedTableBefore = catalogResult.current.data?.tables[1];
+
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const { result: reviewResult } = renderHook(() => useReviewClassifications(snapshotId), {
+      wrapper,
+    });
+
+    await reviewResult.current.mutateAsync([
+      { suggestionId: 'sug-accept', body: { decision: 'accept' } },
+      { suggestionId: 'sug-override', body: { decision: 'override', label: 'phi.quasi' } },
+      { suggestionId: 'sug-reject', body: { decision: 'reject' } },
+    ]);
+
+    // Catalog cache is patched in place for accept + override, unchanged for reject, and untouched tables keep reference equality.
+    const patchedCatalog = queryClient.getQueryData<CatalogResponse>([
+      'snapshots',
+      snapshotId,
+      'catalog',
+    ]);
+    expect(patchedCatalog?.tables[0]?.columns.map((c) => c.classification_label)).toEqual([
+      'phi.direct',
+      'phi.quasi',
+      'public',
+    ]);
+    expect(patchedCatalog?.tables[1]).toBe(untouchedTableBefore);
+
+    // Only ['snapshots', snapshotId, 'classifications'] is invalidated; catalog and other snapshots stay fresh with zero catalog refetches.
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['snapshots', snapshotId, 'classifications'],
+    });
+    expect(queryClient.getQueryState(['snapshots', snapshotId, 'catalog'])?.isInvalidated).toBe(
+      false,
+    );
+    expect(
+      queryClient.getQueryState(['snapshots', snapshotId, 'classifications'])?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(['snapshots', otherSnapshotId, 'catalog'])?.isInvalidated,
+    ).toBe(false);
+    expect(
+      queryClient.getQueryState(['snapshots', otherSnapshotId, 'classifications'])?.isInvalidated,
+    ).toBe(false);
+    expect(catalogFetchCount).toBe(1);
+
+    // Returned ClassificationRecord IDs are recorded in the local echo registry.
+    expect(hasClassificationReviewEcho('cls-sug-accept')).toBe(true);
+    expect(hasClassificationReviewEcho('cls-sug-override')).toBe(true);
+    expect(hasClassificationReviewEcho('cls-sug-reject')).toBe(true);
+  });
+
+  it('skips invalidation when snapshotId is null or when all reviews fail', async () => {
+    const snapshotId = '00000000-0000-4000-8004-000000000303';
+    server.use(
+      http.post(`${API_BASE}/classifications/:id/review`, () =>
+        HttpResponse.json({ error: { code: 'conflict', message: 'stale' } }, { status: 409 }),
+      ),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(['snapshots', snapshotId, 'classifications'], []);
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result: failedReview } = renderHook(() => useReviewClassifications(snapshotId), {
+      wrapper,
+    });
+    const failedOutcome = await failedReview.current.mutateAsync([
+      { suggestionId: 'sug-fail', body: { decision: 'accept' } },
+    ]);
+    expect(failedOutcome.reviewed).toBe(0);
+    expect(failedOutcome.failures).toHaveLength(1);
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    // Null snapshotId with a succeeding review also skips snapshot invalidation.
+    server.use(
+      http.post(`${API_BASE}/classifications/:id/review`, ({ params }) =>
+        HttpResponse.json({
+          id: `cls-${String(params.id)}`,
+          column_id: 'col-1',
+          suggestion_id: String(params.id),
+          label: 'phi.direct',
+          rationale: null,
+          reviewed_by: 'user-1',
+          version: 1,
+          created_at: '2026-12-14T00:00:00Z',
+        }),
+      ),
+    );
+    const { result: nullSnapReview } = renderHook(() => useReviewClassifications(null), {
+      wrapper,
+    });
+    const nullOutcome = await nullSnapReview.current.mutateAsync([
+      { suggestionId: 'sug-null', body: { decision: 'accept' } },
+    ]);
+    expect(nullOutcome.reviewed).toBe(1);
+    expect(invalidateSpy).not.toHaveBeenCalled();
   });
 });
 
@@ -615,6 +878,7 @@ describe('scoped policy mutation invalidations', () => {
       qc.setQueryData(['policies', targetPolicyId, 'versions', 1], { export_version: '1' });
       qc.setQueryData(['policies', targetPolicyId, 'versions', 2], { export_version: '1' });
       qc.setQueryData(['policies', targetPolicyId, 'versions-list', 'all'], []);
+      qc.setQueryData(['policies', targetPolicyId, 'versions-list', 'all', 'summary'], []);
       return qc;
     };
 
@@ -664,6 +928,10 @@ describe('scoped policy mutation invalidations', () => {
       expect(
         qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all'])?.isInvalidated,
       ).toBe(true);
+      expect(
+        qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all', 'summary'])
+          ?.isInvalidated,
+      ).toBe(true);
       expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 2])?.isInvalidated).toBe(
         true,
       );
@@ -695,6 +963,10 @@ describe('scoped policy mutation invalidations', () => {
       expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
       expect(
         qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all'])?.isInvalidated,
+      ).toBe(true);
+      expect(
+        qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all', 'summary'])
+          ?.isInvalidated,
       ).toBe(true);
       expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 2])?.isInvalidated).toBe(
         true,
@@ -732,6 +1004,10 @@ describe('scoped policy mutation invalidations', () => {
       expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
       expect(
         qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all'])?.isInvalidated,
+      ).toBe(true);
+      expect(
+        qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all', 'summary'])
+          ?.isInvalidated,
       ).toBe(true);
       expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 2])?.isInvalidated).toBe(
         true,
@@ -1005,5 +1281,326 @@ describe('usePolicyPrivacySummary', () => {
     });
     expect(abortedCount).toBeGreaterThanOrEqual(1);
     expect(queryClient.getQueryCache().getAll()).toHaveLength(0);
+  });
+});
+
+describe('bounded gcTime and keepPreviousData for search hooks', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('retains previous rows in useRunLogs during filter refreshes and evicts filtered cache entries after SEARCH_QUERY_GC_TIME_MS', async () => {
+    vi.useFakeTimers();
+    const runId = '00000000-0000-4000-800c-000000000888';
+    let resolveFiltered: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/runs/${runId}/logs`, async ({ request }) => {
+        const q = new URL(request.url).searchParams.get('q') ?? '';
+        if (q === 'timeout') {
+          await new Promise<void>((resolve) => {
+            resolveFiltered = resolve;
+          });
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 2,
+                timestamp: '2026-12-13T00:01:00Z',
+                level: 'warn',
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                message: 'Transient sink timeout',
+              },
+            ],
+            total_retained: 2,
+            total_matching: 1,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: null,
+            available_partitions: ['dbo.Patients#0'],
+            available_attempts: [1],
+          });
+        }
+        return HttpResponse.json({
+          run_id: runId,
+          entries: [
+            {
+              seq: 1,
+              timestamp: '2026-12-13T00:00:00Z',
+              level: 'info',
+              partition_id: 'dbo.Patients#0',
+              attempt: 1,
+              message: 'Initial log line',
+            },
+          ],
+          total_retained: 2,
+          total_matching: 2,
+          dropped_count: 0,
+          truncated: false,
+          next_cursor: null,
+          available_partitions: ['dbo.Patients#0'],
+          available_attempts: [1],
+        });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>
+        <RealtimeConnectionContext.Provider
+          value={{ connectionState: 'connected', transportKind: 'direct-ws' }}
+        >
+          {children}
+        </RealtimeConnectionContext.Provider>
+      </QueryClientProvider>
+    );
+
+    const { result, rerender, unmount } = renderHook(
+      ({ q }: { q?: string }) => useRunLogs(runId, { q, limit: 200 }, true, false),
+      { initialProps: { q: undefined as string | undefined }, wrapper },
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.data?.entries[0]?.message).toBe('Initial log line');
+
+    // Switch to filtered query while response is pending: previous rows stay visible.
+    rerender({ q: 'timeout' });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.isPlaceholderData).toBe(true);
+    expect(result.current.data?.entries[0]?.message).toBe('Initial log line');
+
+    resolveFiltered!();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.isPlaceholderData).toBe(false);
+    expect(result.current.data?.entries[0]?.message).toBe('Transient sink timeout');
+
+    // Unmount and advance past SEARCH_QUERY_GC_TIME_MS: filtered entry evicts while unfiltered retains default gcTime.
+    unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SEARCH_QUERY_GC_TIME_MS + 100);
+    });
+    const remainingKeys = queryClient
+      .getQueryCache()
+      .getAll()
+      .map((q) => q.queryKey);
+    expect(remainingKeys).toHaveLength(1);
+    expect(remainingKeys[0]).toEqual(['runs', runId, 'logs', { q: undefined, limit: 200 }]);
+  });
+
+  it('retains previous rows in useAuditLog for text-filter changes, clears for offset pagination, and evicts filtered entries after SEARCH_QUERY_GC_TIME_MS', async () => {
+    vi.useFakeTimers();
+    let resolveFiltered: (() => void) | null = null;
+    let resolvePage2: (() => void) | null = null;
+
+    const makeAuditPage = (action: string, offset: number) => ({
+      chain_valid: true,
+      pqc_verified: true,
+      entries: [
+        {
+          id: `audit-${action}-${offset}`,
+          seq: offset + 1,
+          actor_id: null,
+          actor_role: 'admin',
+          action,
+          resource_kind: 'policy',
+          resource_id: 'pol-1',
+          metadata: {},
+          prev_hash: '0'.repeat(64),
+          entry_hash: 'a'.repeat(64),
+          pqc_key_id: null,
+          pqc_algorithm: null,
+          pqc_signature_b64: null,
+          occurred_at: '2026-12-13T00:00:00Z',
+        },
+      ],
+      total: 150,
+      limit: 100,
+      offset,
+      has_more: offset === 0,
+    });
+
+    server.use(
+      http.get(`${API_BASE}/audit`, async ({ request }) => {
+        const url = new URL(request.url);
+        const action = url.searchParams.get('action');
+        const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+        if (action === 'policy.') {
+          await new Promise<void>((resolve) => {
+            resolveFiltered = resolve;
+          });
+          return HttpResponse.json(makeAuditPage('policy.approve', 0));
+        }
+        if (offset === 100) {
+          await new Promise<void>((resolve) => {
+            resolvePage2 = resolve;
+          });
+          return HttpResponse.json(makeAuditPage('auth.login', 100));
+        }
+        return HttpResponse.json(makeAuditPage('initial.event', 0));
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result, rerender, unmount } = renderHook(
+      ({ action, offset }: { action?: string; offset: number }) =>
+        useAuditLog(true, { limit: 100, offset, order: 'desc', action }),
+      { initialProps: { action: undefined as string | undefined, offset: 0 }, wrapper },
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.data?.entries[0]?.action).toBe('initial.event');
+
+    // Text filter change keeps previous rows visible while fetching.
+    rerender({ action: 'policy.', offset: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.isPlaceholderData).toBe(true);
+    expect(result.current.data?.entries[0]?.action).toBe('initial.event');
+
+    resolveFiltered!();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.isPlaceholderData).toBe(false);
+    expect(result.current.data?.entries[0]?.action).toBe('policy.approve');
+
+    // Reset back to unfiltered page 1, then paginate to offset 100: must clear data so loading indicator shows.
+    rerender({ action: undefined, offset: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    rerender({ action: undefined, offset: 100 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.data).toBeUndefined();
+
+    resolvePage2!();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.data?.entries[0]?.action).toBe('auth.login');
+
+    // Unmount and advance past SEARCH_QUERY_GC_TIME_MS: filtered audit query evicts.
+    unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SEARCH_QUERY_GC_TIME_MS + 100);
+    });
+    const remaining = queryClient.getQueryCache().getAll();
+    const hasFilteredAuditEntry = remaining.some((q) => {
+      const params = q.queryKey[1];
+      return typeof params === 'object' && params !== null && 'action' in params;
+    });
+    expect(hasFilteredAuditEntry).toBe(false);
+  });
+
+  it('evicts inactive filtered usePipelines cache entries after SEARCH_QUERY_GC_TIME_MS', async () => {
+    vi.useFakeTimers();
+
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const initialProps: { q?: string } = { q: 'claims' };
+    const { rerender, unmount } = renderHook(
+      ({ q }: { q?: string }) => usePipelines({ enabled: true, q }),
+      { initialProps, wrapper },
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(queryClient.getQueryCache().getAll()).toHaveLength(1);
+
+    rerender({ q: undefined });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(queryClient.getQueryCache().getAll()).toHaveLength(2);
+
+    // Filtered entry becomes inactive and evicts after SEARCH_QUERY_GC_TIME_MS; unfiltered entry remains.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SEARCH_QUERY_GC_TIME_MS + 100);
+    });
+    const remainingKeys = queryClient
+      .getQueryCache()
+      .getAll()
+      .map((q) => q.queryKey);
+    expect(remainingKeys).toEqual([['pipelines']]);
+    unmount();
+  });
+});
+
+describe('usePolicyVersionSummaries and usePolicyVersions', () => {
+  afterEach(() => {
+    setBearerToken(null);
+  });
+
+  it('requests include_definition=false for summaries and preserves full definitions for usePolicyVersions', async () => {
+    const { accessToken } = issueMockSession('alex.steward');
+    setBearerToken(accessToken);
+    const policyId = POLICY_CLINICAL;
+    const requestedUrls: string[] = [];
+
+    const onRequestStart = ({ request }: { request: Request }) => {
+      if (request.url.includes(`/policies/${policyId}/versions`)) {
+        requestedUrls.push(request.url);
+      }
+    };
+    server.events.on('request:start', onRequestStart);
+
+    try {
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+
+      const { result: summaryResult } = renderHook(() => usePolicyVersionSummaries(policyId), {
+        wrapper,
+      });
+      await waitFor(() => expect(summaryResult.current.isSuccess).toBe(true));
+      expect(summaryResult.current.data?.length).toBeGreaterThan(0);
+      for (const item of summaryResult.current.data ?? []) {
+        expect('definition' in item).toBe(false);
+        expect(item.definition).toBeUndefined();
+        expect(item.definition_hash).toBeTruthy();
+      }
+      expect(requestedUrls.some((url) => url.includes('include_definition=false'))).toBe(true);
+
+      const { result: fullResult } = renderHook(() => usePolicyVersions(policyId), { wrapper });
+      await waitFor(() => expect(fullResult.current.isSuccess).toBe(true));
+      expect(fullResult.current.data?.length).toBeGreaterThan(0);
+      for (const item of fullResult.current.data ?? []) {
+        expect(item.definition).toBeDefined();
+      }
+    } finally {
+      server.events.removeListener('request:start', onRequestStart);
+    }
   });
 });

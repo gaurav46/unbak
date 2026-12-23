@@ -37,7 +37,7 @@ import {
   useDryRunPipeline,
   usePipelines,
   usePolicies,
-  usePolicyVersions,
+  usePolicyVersionSummaries,
   useRetryFailedPartitions,
   useDownloadRunLogs,
   useRun,
@@ -119,6 +119,7 @@ import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { buildAbsoluteRouteUrl, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
+import { useDebouncedValue } from '../lib/useDebouncedValue';
 
 const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
   'planned',
@@ -235,6 +236,10 @@ export function PipelinesRunsScreen({
   const accessNotice = pipelineAccessNotice({ canCreate, canDryRun, canStart });
 
   const [pipelineSearch, setPipelineSearch] = useState('');
+  const trimmedPipelineSearch = pipelineSearch.trim();
+  const debouncedPipelineSearch = useDebouncedValue(trimmedPipelineSearch, {
+    flushImmediately: trimmedPipelineSearch === '',
+  });
   const [pipelineScheduleFilter, setPipelineScheduleFilter] = useState<PipelineScheduleStatus | ''>(
     '',
   );
@@ -253,11 +258,11 @@ export function PipelinesRunsScreen({
   const pipelines = allPipelinesQuery.data ?? [];
   const filteredPipelinesQuery = usePipelines({
     enabled: canReadCatalog,
-    q: pipelineSearch.trim() || undefined,
+    q: debouncedPipelineSearch || undefined,
     schedule_status: pipelineScheduleFilter || undefined,
   });
   const filteredPipelines = filteredPipelinesQuery.data ?? [];
-  const hasPipelineFilters = Boolean(pipelineSearch.trim() || pipelineScheduleFilter);
+  const hasPipelineFilters = Boolean(trimmedPipelineSearch || pipelineScheduleFilter);
 
   const policiesQuery = usePolicies(canReadCatalog);
   const policies = policiesQuery.data ?? [];
@@ -271,7 +276,7 @@ export function PipelinesRunsScreen({
   const announce = useLiveAnnounce();
   const { copiedValue: copiedId, copy } = useCopyFeedback();
   const copyRunId = (value: string) => {
-    copy(value);
+    void copy(value);
     announce(`Copied run ID ${value} to clipboard.`);
   };
 
@@ -1575,7 +1580,9 @@ export function PipelinesRunsScreen({
             canExecute={canStart}
             onRunStarted={selectNewRun}
             copiedId={copiedId}
-            onCopyValue={copy}
+            onCopyValue={(value) => {
+              void copy(value);
+            }}
             onCopyId={copyRunId}
           />
         )}
@@ -2084,7 +2091,6 @@ function ClonePipelineModal({
   const [selectedVersion, setSelectedVersion] = useState<number | null>(
     () => source?.policy_version ?? null,
   );
-  const [targetMode, setTargetMode] = useState<TargetMode>(() => source?.target_mode ?? 'raw');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy>(() => source?.drift_policy ?? 'warn');
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>(() =>
     initialScheduleMode(source?.schedule_cron),
@@ -2101,7 +2107,7 @@ function ClonePipelineModal({
     (p) => !p.archived_at || (source !== null && p.id === source.policy_id),
   );
   const selectedPolicy = availablePolicies.find((p) => p.id === policyId) ?? null;
-  const approvedVersionsQuery = usePolicyVersions(policyId || null, 'approved');
+  const approvedVersionsQuery = usePolicyVersionSummaries(policyId || null, 'approved');
   const approvedVersions = approvedVersionsQuery.data ?? [];
   const effectiveVersion =
     selectedVersion !== null && approvedVersions.some((v) => v.version === selectedVersion)
@@ -2120,6 +2126,8 @@ function ClonePipelineModal({
   const effectiveEnabled = trimmedCron !== '' && scheduleEnabled;
 
   if (!source) return null;
+
+  const effectiveTargetMode: TargetMode = selectedPolicy?.target_mode ?? source.target_mode;
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -2144,7 +2152,7 @@ function ClonePipelineModal({
           policy_version: effectiveVersion,
           connection_id: selectedPolicy?.connection_id ?? source.connection_id,
           sink_id: selectedPolicy?.sink_id ?? source.sink_id,
-          target_mode: targetMode,
+          target_mode: effectiveTargetMode,
           drift_policy: driftPolicy,
           schedule_cron: trimmedCron || null,
           schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
@@ -2165,10 +2173,9 @@ function ClonePipelineModal({
       labelledBy="clone-pipeline-title"
       preventClose={clonePipeline.isPending}
       className="w-full max-w-lg rounded-xl border border-slate-200 bg-white shadow-xl"
-    >
-      <form onSubmit={handleSubmit} noValidate className="p-5 space-y-4 text-xs">
-        <div className="flex items-start justify-between gap-3">
-          <div>
+      header={
+        <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
+          <div className="min-w-0">
             <h2 id="clone-pipeline-title" className="text-base font-semibold text-slate-900">
               Clone Pipeline
             </h2>
@@ -2182,154 +2189,19 @@ function ClonePipelineModal({
             disabled={clonePipeline.isPending}
             onClick={onClose}
             aria-label="Close clone pipeline dialog"
-            className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+            className="shrink-0 rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <FormField
-            id="clone-pipeline-name"
-            label="New pipeline name"
-            error={nameError}
-            className="sm:col-span-2"
-            labelClassName="font-medium text-slate-700"
-          >
-            {(fieldProps) => (
-              <TextInput
-                {...fieldProps}
-                required
-                value={name}
-                onChange={(e) => {
-                  setName(e.target.value);
-                  setNameError(null);
-                  setError(null);
-                }}
-                className="w-full rounded-md px-2.5 py-1.5"
-              />
-            )}
-          </FormField>
-
-          <label className="block">
-            <span className="font-medium text-slate-700">Policy</span>
-            <Select
-              value={policyId}
-              disabled={policiesQuery.isLoading}
-              onChange={(e) => {
-                const nextId = e.target.value;
-                setPolicyId(nextId);
-                setSelectedVersion(null);
-                const nextPolicy = availablePolicies.find((p) => p.id === nextId);
-                if (nextPolicy) {
-                  setTargetMode(nextPolicy.target_mode);
-                }
-                setError(null);
-              }}
-              className="mt-1 w-full rounded-md px-2 py-1.5"
-            >
-              {availablePolicies.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </Select>
-          </label>
-
-          <label className="block">
-            <span className="font-medium text-slate-700">Policy version (approved)</span>
-            <Select
-              value={effectiveVersion !== null ? String(effectiveVersion) : ''}
-              disabled={approvedVersionsQuery.isLoading || effectiveVersion === null}
-              onChange={(e) => {
-                const parsed = Number.parseInt(e.target.value, 10);
-                if (Number.isFinite(parsed)) setSelectedVersion(parsed);
-              }}
-              className="mt-1 w-full rounded-md px-2 py-1.5"
-            >
-              {approvedVersionsQuery.isLoading ? (
-                <option value={String(source.policy_version)}>Loading approved versions…</option>
-              ) : approvedVersions.length === 0 ? (
-                <option value="">No approved versions</option>
-              ) : (
-                approvedVersions.map((pv) => (
-                  <option key={pv.id} value={String(pv.version)}>
-                    v{pv.version} (Approved)
-                  </option>
-                ))
-              )}
-            </Select>
-          </label>
-
-          <label className="block">
-            <span className="font-medium text-slate-700">Target mode</span>
-            <Select
-              value={targetMode}
-              onChange={(e) => setTargetMode(e.target.value as TargetMode)}
-              className="mt-1 w-full rounded-md px-2 py-1.5"
-            >
-              <option value="raw">raw</option>
-              <option value="lake">lake</option>
-            </Select>
-          </label>
-
-          <label className="block">
-            <span className="font-medium text-slate-700">Schema-drift gate</span>
-            <Select
-              value={driftPolicy}
-              onChange={(e) => setDriftPolicy(e.target.value as DriftPolicy)}
-              className="mt-1 w-full rounded-md px-2 py-1.5"
-            >
-              <option value="warn">Warn only</option>
-              <option value="block_breaking">Block breaking</option>
-              <option value="block_all">Block all</option>
-            </Select>
-          </label>
-
-          <div className="sm:col-span-2">
-            <ScheduleEditorFields
-              cronFieldId="clone-pipeline-schedule-cron"
-              mode={scheduleMode}
-              cron={scheduleCron}
-              timezone={scheduleTimezone}
-              onModeChange={(nextMode) => {
-                setScheduleMode(nextMode);
-                if (nextMode === 'manual') setScheduleEnabled(false);
-                setError(null);
-              }}
-              onCronChange={(nextCron) => {
-                setScheduleCron(nextCron);
-                if (!nextCron.trim()) setScheduleEnabled(false);
-                setError(null);
-              }}
-              onTimezoneChange={(nextTimezone) => {
-                setScheduleTimezone(nextTimezone);
-                setError(null);
-              }}
-            />
-          </div>
-
-          <div className="flex items-start gap-2 sm:col-span-2">
-            <input
-              id="clone-pipeline-schedule-enabled"
-              type="checkbox"
-              checked={effectiveEnabled}
-              disabled={!trimmedCron}
-              onChange={(e) => setScheduleEnabled(e.target.checked)}
-              className="mt-0.5 h-4 w-4 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
-            />
-            <label htmlFor="clone-pipeline-schedule-enabled" className="text-slate-700">
-              <strong className="font-medium text-slate-900">Enable schedule immediately</strong>
-              <span className="block text-[11px] text-slate-600">
-                Cloned pipelines start paused by default to prevent accidental automated runs.
-              </span>
-            </label>
-          </div>
-        </div>
-
-        <FormErrorSummary error={error} />
-
-        <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
+      }
+      formProps={{
+        onSubmit: handleSubmit,
+        noValidate: true,
+      }}
+      bodyClassName="px-5 py-4 space-y-4 text-xs"
+      footer={
+        <div className="flex items-center justify-end gap-2 border-t border-slate-200 px-5 py-3.5">
           <OutlinedButton
             type="button"
             disabled={clonePipeline.isPending}
@@ -2348,19 +2220,146 @@ function ClonePipelineModal({
             Clone Pipeline
           </ActionButton>
         </div>
-      </form>
+      }
+    >
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <FormField
+          id="clone-pipeline-name"
+          label="New pipeline name"
+          error={nameError}
+          className="sm:col-span-2"
+          labelClassName="font-medium text-slate-700"
+        >
+          {(fieldProps) => (
+            <TextInput
+              {...fieldProps}
+              required
+              value={name}
+              onChange={(e) => {
+                setName(e.target.value);
+                setNameError(null);
+                setError(null);
+              }}
+              className="w-full rounded-md px-2.5 py-1.5"
+            />
+          )}
+        </FormField>
+
+        <label className="block">
+          <span className="font-medium text-slate-700">Policy</span>
+          <Select
+            value={policyId}
+            disabled={policiesQuery.isLoading}
+            onChange={(e) => {
+              const nextId = e.target.value;
+              setPolicyId(nextId);
+              setSelectedVersion(null);
+              setError(null);
+            }}
+            className="mt-1 w-full rounded-md px-2.5 py-1.5"
+          >
+            {availablePolicies.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </Select>
+        </label>
+
+        <label className="block">
+          <span className="font-medium text-slate-700">Policy version (approved)</span>
+          <Select
+            value={effectiveVersion !== null ? String(effectiveVersion) : ''}
+            disabled={approvedVersionsQuery.isLoading || effectiveVersion === null}
+            onChange={(e) => {
+              const parsed = Number.parseInt(e.target.value, 10);
+              if (Number.isFinite(parsed)) setSelectedVersion(parsed);
+            }}
+            className="mt-1 w-full rounded-md px-2.5 py-1.5"
+          >
+            {approvedVersionsQuery.isLoading ? (
+              <option value={String(source.policy_version)}>Loading approved versions…</option>
+            ) : approvedVersions.length === 0 ? (
+              <option value="">No approved versions</option>
+            ) : (
+              approvedVersions.map((pv) => (
+                <option key={pv.id} value={String(pv.version)}>
+                  v{pv.version} (Approved)
+                </option>
+              ))
+            )}
+          </Select>
+        </label>
+
+        <ReadOnlyTargetModeField targetMode={effectiveTargetMode} />
+
+        <label className="block">
+          <span className="font-medium text-slate-700">Schema-drift gate</span>
+          <Select
+            value={driftPolicy}
+            onChange={(e) => setDriftPolicy(e.target.value as DriftPolicy)}
+            className="mt-1 w-full rounded-md px-2.5 py-1.5"
+          >
+            <option value="warn">Warn only</option>
+            <option value="block_breaking">Block breaking</option>
+            <option value="block_all">Block all</option>
+          </Select>
+        </label>
+
+        <div className="sm:col-span-2">
+          <ScheduleEditorFields
+            cronFieldId="clone-pipeline-schedule-cron"
+            mode={scheduleMode}
+            cron={scheduleCron}
+            timezone={scheduleTimezone}
+            onModeChange={(nextMode) => {
+              setScheduleMode(nextMode);
+              if (nextMode === 'manual') setScheduleEnabled(false);
+              setError(null);
+            }}
+            onCronChange={(nextCron) => {
+              setScheduleCron(nextCron);
+              if (!nextCron.trim()) setScheduleEnabled(false);
+              setError(null);
+            }}
+            onTimezoneChange={(nextTimezone) => {
+              setScheduleTimezone(nextTimezone);
+              setError(null);
+            }}
+          />
+        </div>
+
+        <div className="flex items-start gap-2 sm:col-span-2">
+          <input
+            id="clone-pipeline-schedule-enabled"
+            type="checkbox"
+            checked={effectiveEnabled}
+            disabled={!trimmedCron}
+            onChange={(e) => setScheduleEnabled(e.target.checked)}
+            className="mt-0.5 h-4 w-4 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
+          />
+          <label htmlFor="clone-pipeline-schedule-enabled" className="text-slate-700">
+            <strong className="font-medium text-slate-900">Enable schedule immediately</strong>
+            <span className="block text-[11px] text-slate-600">
+              Cloned pipelines start paused by default to prevent accidental automated runs.
+            </span>
+          </label>
+        </div>
+      </div>
+
+      <FormErrorSummary error={error} />
     </ModalDialog>
   );
 }
 
 function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: () => void }) {
   const update = useUpdatePipeline();
-  const approvedVersionsQuery = usePolicyVersions(pipeline.policy_id, 'approved');
+  const approvedVersionsQuery = usePolicyVersionSummaries(pipeline.policy_id, 'approved');
   const approvedVersions = approvedVersionsQuery.data ?? [];
 
   const [name, setName] = useState(pipeline.name);
   const [policyVersion, setPolicyVersion] = useState<number>(pipeline.policy_version);
-  const [targetMode, setTargetMode] = useState<TargetMode>(pipeline.target_mode);
+  const [driftPolicy, setDriftPolicy] = useState<DriftPolicy>(pipeline.drift_policy);
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>(() =>
     initialScheduleMode(pipeline.schedule_cron),
   );
@@ -2407,7 +2406,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
         body: {
           name: name.trim(),
           policy_version: policyVersion,
-          target_mode: targetMode,
+          drift_policy: driftPolicy,
           schedule_cron: trimmedCron || null,
           schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
         },
@@ -2468,17 +2467,24 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
             )}
           </Select>
         </label>
-        <label className="block">
-          <span className="font-medium text-slate-700">Target mode</span>
-          <Select
-            value={targetMode}
-            onChange={(e) => setTargetMode(e.target.value as TargetMode)}
-            className="mt-1 w-full rounded-md px-2 py-1"
-          >
-            <option value="raw">raw</option>
-            <option value="lake">lake</option>
-          </Select>
-        </label>
+        <ReadOnlyTargetModeField targetMode={pipeline.target_mode} />
+        <div>
+          <label className="block">
+            <span className="font-medium text-slate-700">Schema-drift gate</span>
+            <Select
+              value={driftPolicy}
+              onChange={(e) => setDriftPolicy(e.target.value as DriftPolicy)}
+              className="mt-1 w-full rounded-md px-2 py-1"
+            >
+              {DRIFT_POLICY_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </Select>
+          </label>
+          <p className="mt-1 text-[11px] text-slate-500">Applies to future runs.</p>
+        </div>
         <div className="sm:col-span-2">
           <ScheduleEditorFields
             cronFieldId={`edit-pipeline-schedule-cron-${pipeline.id}`}
@@ -2793,14 +2799,15 @@ function CreatePipelineForm({
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>('manual');
   const [cron, setCron] = useState('');
   const [scheduleTimezone, setScheduleTimezone] = useState('UTC');
-  const [targetMode, setTargetMode] = useState<TargetMode | ''>('');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const missingPolicies = !policiesQuery.isLoading && policies.length === 0;
   const policy = policies.find((p) => p.id === policyId) ?? policies[0];
-  const approvedVersionsQuery = usePolicyVersions(policy?.id ?? null, 'approved');
+  const defaultDriftPolicy: DriftPolicy =
+    policy?.environment === 'lower-env' ? 'block_breaking' : 'warn';
+  const approvedVersionsQuery = usePolicyVersionSummaries(policy?.id ?? null, 'approved');
   const approvedVersions = approvedVersionsQuery.data ?? [];
   const effectiveVersion =
     selectedVersion !== null && approvedVersions.some((v) => v.version === selectedVersion)
@@ -2842,7 +2849,7 @@ function CreatePipelineForm({
         policy_version: effectiveVersion,
         connection_id: policy.connection_id,
         sink_id: policy.sink_id,
-        target_mode: targetMode || policy.target_mode,
+        target_mode: policy.target_mode,
         ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
         schedule_cron: trimmedCron || null,
         schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
@@ -2947,33 +2954,27 @@ function CreatePipelineForm({
           )}
         </Select>
       </label>
-      <label className="block">
-        <span className="font-medium text-slate-700">Target mode</span>
-        <Select
-          value={targetMode}
-          onChange={(e) => setTargetMode(e.target.value as TargetMode | '')}
-          className="mt-1 w-full rounded-md px-2 py-1"
-        >
-          <option value="">policy default ({policy?.target_mode ?? '—'})</option>
-          <option value="raw">raw</option>
-          <option value="lake">lake</option>
-        </Select>
-      </label>
-      <label className="block">
-        <span className="font-medium text-slate-700">Schema drift policy</span>
-        <Select
-          value={driftPolicy}
-          onChange={(e) => setDriftPolicy(e.target.value as DriftPolicy | '')}
-          className="mt-1 w-full rounded-md px-2 py-1"
-        >
-          <option value="">
-            environment default ({policy?.environment === 'lower-env' ? 'block_breaking' : 'warn'})
-          </option>
-          <option value="warn">warn (allow run with warnings)</option>
-          <option value="block_breaking">block_breaking (block unresolved breaking drift)</option>
-          <option value="block_all">block_all (block any unresolved drift)</option>
-        </Select>
-      </label>
+      <ReadOnlyTargetModeField targetMode={policy?.target_mode ?? null} />
+      <div>
+        <label className="block">
+          <span className="font-medium text-slate-700">Schema-drift gate</span>
+          <Select
+            value={driftPolicy}
+            onChange={(e) => setDriftPolicy(e.target.value as DriftPolicy | '')}
+            className="mt-1 w-full rounded-md px-2 py-1"
+          >
+            <option value="">Environment default ({formatDriftPolicy(defaultDriftPolicy)})</option>
+            {DRIFT_POLICY_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </Select>
+        </label>
+        <p className="mt-1 text-[11px] text-slate-500">
+          Controls whether unresolved schema drift warns or blocks future runs.
+        </p>
+      </div>
       <div className="sm:col-span-2">
         <ScheduleEditorFields
           cronFieldId="create-pipeline-schedule-cron"
@@ -3026,7 +3027,7 @@ function CreatePipelineForm({
         </div>
       )}
       <p className="sm:col-span-2 text-slate-500">
-        The source connection and sink come from the selected policy.
+        The source connection, sink, and target mode come from the selected policy.
       </p>
       <FormErrorSummary error={error} className="sm:col-span-2" />
       <div className="sm:col-span-2">
@@ -3308,11 +3309,10 @@ function RunDetail({
                 pending={retryFailed.isPending && retryingPartitionId === null}
                 pendingLabel="Retrying…"
                 onClick={handleRetryAllFailed}
-                aria-label={`Retry Failed Partitions (${failedPartitions.length})`}
                 icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
                 className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
               >
-                Retry Failed ({failedPartitions.length})
+                Retry Failed Partitions ({failedPartitions.length})
               </ActionButton>
             )}
           </div>
@@ -3766,12 +3766,20 @@ function JobLogPanel({ run }: JobLogPanelProps) {
   const [attemptFilter, setAttemptFilter] = useState('');
   const [levelFilter, setLevelFilter] = useState<'' | RunLogLevel>('');
   const [searchInput, setSearchInput] = useState('');
+  const trimmedSearchInput = searchInput.trim();
+  const debouncedSearch = useDebouncedValue(trimmedSearchInput, {
+    flushImmediately: trimmedSearchInput === '',
+  });
   const [appendedPages, setAppendedPages] = useState<{
+    filterKey: string;
     entries: RunLogEntry[];
     nextCursor: number | null;
   } | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<{
+    filterKey: string;
+    message: string;
+  } | null>(null);
 
   const parsedAttempt = attemptFilter ? Number.parseInt(attemptFilter, 10) : undefined;
   const activeFilters = {
@@ -3779,12 +3787,24 @@ function JobLogPanel({ run }: JobLogPanelProps) {
     attempt:
       parsedAttempt !== undefined && Number.isFinite(parsedAttempt) ? parsedAttempt : undefined,
     level: levelFilter || undefined,
-    q: searchInput.trim() || undefined,
+    q: debouncedSearch || undefined,
     limit: 200,
   };
+  const activeFilterKey = JSON.stringify([
+    run.id,
+    activeFilters.partition_id ?? null,
+    activeFilters.attempt ?? null,
+    activeFilters.level ?? null,
+    activeFilters.q ?? null,
+  ]);
 
   const logsQuery = useRunLogs(run.id, activeFilters, true, isRunActive(run));
   const data = logsQuery.data;
+
+  const activeAppendedPages =
+    appendedPages && appendedPages.filterKey === activeFilterKey ? appendedPages : null;
+  const activeLoadMoreError =
+    loadMoreError && loadMoreError.filterKey === activeFilterKey ? loadMoreError.message : null;
 
   const resetPagination = () => {
     setAppendedPages(null);
@@ -3811,12 +3831,12 @@ function JobLogPanel({ run }: JobLogPanelProps) {
 
   const allEntries = (() => {
     const firstPage = data?.entries ?? [];
-    if (!appendedPages || appendedPages.entries.length === 0) {
+    if (!activeAppendedPages || activeAppendedPages.entries.length === 0) {
       return firstPage;
     }
     const seen = new Set(firstPage.map((e) => e.seq));
     const merged = [...firstPage];
-    for (const entry of appendedPages.entries) {
+    for (const entry of activeAppendedPages.entries) {
       if (!seen.has(entry.seq)) {
         seen.add(entry.seq);
         merged.push(entry);
@@ -3825,11 +3845,14 @@ function JobLogPanel({ run }: JobLogPanelProps) {
     return merged;
   })();
 
-  const nextCursor = appendedPages ? appendedPages.nextCursor : (data?.next_cursor ?? null);
+  const nextCursor = activeAppendedPages
+    ? activeAppendedPages.nextCursor
+    : (data?.next_cursor ?? null);
   const totalMatching = data?.total_matching ?? 0;
 
   const handleLoadMore = async () => {
     if (nextCursor === null || loadingMore) return;
+    const requestFilterKey = activeFilterKey;
     setLoadingMore(true);
     setLoadMoreError(null);
     try {
@@ -3845,11 +3868,15 @@ function JobLogPanel({ run }: JobLogPanelProps) {
         },
       });
       setAppendedPages((prev) => ({
-        entries: [...(prev?.entries ?? []), ...page.entries],
+        filterKey: requestFilterKey,
+        entries:
+          prev && prev.filterKey === requestFilterKey
+            ? [...prev.entries, ...page.entries]
+            : [...page.entries],
         nextCursor: page.next_cursor ?? null,
       }));
     } catch (err) {
-      setLoadMoreError(errorMessage(err));
+      setLoadMoreError({ filterKey: requestFilterKey, message: errorMessage(err) });
     } finally {
       setLoadingMore(false);
     }
@@ -4031,12 +4058,12 @@ function JobLogPanel({ run }: JobLogPanelProps) {
             </div>
           </ScrollableRegion>
 
-          {loadMoreError && (
+          {activeLoadMoreError && (
             <div
               role="alert"
               className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
             >
-              {loadMoreError}
+              {activeLoadMoreError}
             </div>
           )}
 
@@ -4057,13 +4084,35 @@ function JobLogPanel({ run }: JobLogPanelProps) {
   );
 }
 
+const DRIFT_POLICY_LABELS: Record<DriftPolicy, string> = {
+  warn: 'Warn only',
+  block_breaking: 'Block breaking',
+  block_all: 'Block all',
+};
+
+const DRIFT_POLICY_OPTIONS: readonly { value: DriftPolicy; label: string }[] = [
+  { value: 'warn', label: DRIFT_POLICY_LABELS.warn },
+  { value: 'block_breaking', label: DRIFT_POLICY_LABELS.block_breaking },
+  { value: 'block_all', label: DRIFT_POLICY_LABELS.block_all },
+];
+
 function formatDriftPolicy(policy: DriftPolicy): string {
-  switch (policy) {
-    case 'warn':
-      return 'Warn';
-    case 'block_breaking':
-      return 'Block breaking';
-    case 'block_all':
-      return 'Block all';
-  }
+  return DRIFT_POLICY_LABELS[policy];
+}
+
+function ReadOnlyTargetModeField({ targetMode }: { targetMode: TargetMode | null }) {
+  return (
+    <div>
+      <span className="block font-medium text-slate-700">Target mode</span>
+      <div
+        data-testid="readonly-target-mode"
+        className="mt-1 flex min-h-[30px] items-center gap-2 rounded-md border border-slate-200 bg-slate-100/80 px-2.5 py-1"
+      >
+        <span className="inline-flex items-center rounded-full bg-slate-200/80 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700">
+          {targetMode ?? '—'}
+        </span>
+        <span className="text-[11px] text-slate-600">Inherited from policy</span>
+      </div>
+    </div>
+  );
 }

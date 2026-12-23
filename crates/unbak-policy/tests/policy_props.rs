@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow_array::{BooleanArray, Int32Array, RecordBatch, StringArray};
+use arrow_array::{BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use proptest::prelude::*;
 use unbak_core::{ColumnMeta, TableId, TableMeta};
@@ -1061,4 +1061,118 @@ fn lower_env_forbids_unsafe_rules_on_free_text_possible_phi() {
     let prod_keep = make_policy(EnvironmentTag::ProdAnalytics, ColumnRule::Keep);
     PolicyCompiler::compile(&prod_keep, &table, &classifications)
         .expect("prod-analytics allows keep on free_text_possible_phi");
+}
+
+proptest! {
+    #[test]
+    fn in_list_matches_or_and_chains_for_strings(
+        rows in prop::collection::vec(prop::option::of("[a-d]{0,3}"), 0..24),
+        lits in prop::collection::vec("[a-d]{0,3}", 1..16),
+        negated in any::<bool>(),
+    ) {
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(rows))])
+            .expect("batch");
+
+        let lit_sql: Vec<String> = lits.iter().map(|s| format!("'{s}'")).collect();
+        let in_expr = if negated {
+            format!("s NOT IN ({})", lit_sql.join(", "))
+        } else {
+            format!("s IN ({})", lit_sql.join(", "))
+        };
+        let ref_expr = if negated {
+            lit_sql.iter().map(|s| format!("s != {s}")).collect::<Vec<_>>().join(" AND ")
+        } else {
+            lit_sql.iter().map(|s| format!("s = {s}")).collect::<Vec<_>>().join(" OR ")
+        };
+
+        let p_in = RowPredicate::parse(&in_expr).expect("parse in");
+        let p_ref = RowPredicate::parse(&ref_expr).expect("parse ref");
+        prop_assert_eq!(p_in.evaluate(&batch).expect("eval in"), p_ref.evaluate(&batch).expect("eval ref"));
+        prop_assert_eq!(p_in.evaluate_mask(&batch).expect("mask in"), p_ref.evaluate_mask(&batch).expect("mask ref"));
+    }
+
+    #[test]
+    fn in_list_matches_or_and_chains_for_mixed_numeric_i64_and_f64(
+        int_rows in prop::collection::vec(prop::option::of(-10_i64..=10), 0..24),
+        float_rows in prop::collection::vec(
+            prop::option::of(prop_oneof![
+                Just(-0.0_f64),
+                Just(0.0_f64),
+                Just(f64::NAN),
+                (-10_i32..=10).prop_map(|x| f64::from(x) * 0.5),
+            ]),
+            0..24,
+        ),
+        lits in prop::collection::vec(
+            prop_oneof![
+                (-10_i64..=10).prop_map(|i| i.to_string()),
+                Just("-0.0".to_owned()),
+                Just("0.0".to_owned()),
+                (-10_i32..=10).prop_map(|x| format!("{:.1}", f64::from(x) * 0.5)),
+            ],
+            1..16,
+        ),
+        negated in any::<bool>(),
+    ) {
+        let len = int_rows.len().min(float_rows.len());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i", DataType::Int64, true),
+            Field::new("f", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(int_rows[..len].to_vec())),
+                Arc::new(Float64Array::from(float_rows[..len].to_vec())),
+            ],
+        )
+        .expect("batch");
+
+        for col_name in ["i", "f"] {
+            let in_expr = if negated {
+                format!("{col_name} NOT IN ({})", lits.join(", "))
+            } else {
+                format!("{col_name} IN ({})", lits.join(", "))
+            };
+            let ref_expr = if negated {
+                lits.iter().map(|s| format!("{col_name} != {s}")).collect::<Vec<_>>().join(" AND ")
+            } else {
+                lits.iter().map(|s| format!("{col_name} = {s}")).collect::<Vec<_>>().join(" OR ")
+            };
+
+            let p_in = RowPredicate::parse(&in_expr).expect("parse in");
+            let p_ref = RowPredicate::parse(&ref_expr).expect("parse ref");
+            prop_assert_eq!(p_in.evaluate(&batch).expect("eval in"), p_ref.evaluate(&batch).expect("eval ref"));
+            prop_assert_eq!(p_in.evaluate_mask(&batch).expect("mask in"), p_ref.evaluate_mask(&batch).expect("mask ref"));
+        }
+    }
+
+    #[test]
+    fn in_list_matches_or_and_chains_for_booleans(
+        rows in prop::collection::vec(prop::option::of(any::<bool>()), 0..24),
+        lits in prop::collection::vec(any::<bool>(), 1..8),
+        negated in any::<bool>(),
+    ) {
+        let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Boolean, true)]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(BooleanArray::from(rows))])
+            .expect("batch");
+
+        let lit_sql: Vec<&str> = lits.iter().map(|&b| if b { "TRUE" } else { "FALSE" }).collect();
+        let in_expr = if negated {
+            format!("b NOT IN ({})", lit_sql.join(", "))
+        } else {
+            format!("b IN ({})", lit_sql.join(", "))
+        };
+        let ref_expr = if negated {
+            lit_sql.iter().map(|s| format!("b != {s}")).collect::<Vec<_>>().join(" AND ")
+        } else {
+            lit_sql.iter().map(|s| format!("b = {s}")).collect::<Vec<_>>().join(" OR ")
+        };
+
+        let p_in = RowPredicate::parse(&in_expr).expect("parse in");
+        let p_ref = RowPredicate::parse(&ref_expr).expect("parse ref");
+        prop_assert_eq!(p_in.evaluate(&batch).expect("eval in"), p_ref.evaluate(&batch).expect("eval ref"));
+        prop_assert_eq!(p_in.evaluate_mask(&batch).expect("mask in"), p_ref.evaluate_mask(&batch).expect("mask ref"));
+    }
 }

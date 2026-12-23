@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  Info,
   KeyRound,
   Pencil,
   Plus,
@@ -11,7 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { useDeleteKey, useKeys, useRotateKey } from '../api/hooks';
+import { useDeleteKey, useKeyMetadata, useKeys, useRotateKey } from '../api/hooks';
 import type { SecretRef } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
 import { CreateSecretDialog, type SecretPurposeValue } from '../components/CreateSecretDialog';
@@ -72,12 +73,22 @@ export function KeysSecretsScreen() {
 
   const [rotatingSecret, setRotatingSecret] = useState<SecretRef | null>(null);
   const [rotateKekId, setRotateKekId] = useState('');
+  const [rotateKekIdTouched, setRotateKekIdTouched] = useState(false);
   const [rotateReason, setRotateReason] = useState('');
   const [rotateFieldErrors, setRotateFieldErrors] = useState<{
     kekId?: string;
     reason?: string;
   }>({});
   const [rotateError, setRotateError] = useState<string | null>(null);
+  const rotateKeyMetadata = useKeyMetadata(rotatingSecret !== null);
+  const activeKekId = rotateKeyMetadata.data?.active_kek_id ?? '';
+  const displayedRotateKekId = rotateKekIdTouched
+    ? rotateKekId
+    : activeKekId || rotatingSecret?.kek_id || '';
+  const isSameKekRotation = Boolean(
+    rotatingSecret && displayedRotateKekId.trim() === rotatingSecret.kek_id,
+  );
+  const showUseActiveKek = Boolean(activeKekId && displayedRotateKekId.trim() !== activeKekId);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [createdSecretBanner, setCreatedSecretBanner] = useState<Pick<
     SecretRef,
@@ -90,7 +101,7 @@ export function KeysSecretsScreen() {
 
   const handleCopySecretId = useCallback(
     (secret: Pick<SecretRef, 'id' | 'name'>) => {
-      copySecretValue(secret.id);
+      void copySecretValue(secret.id);
       setCreatedSecretBanner(null);
       setStatusMessage(`Copied secret ID for "${secret.name}" (${secret.id}).`);
     },
@@ -130,7 +141,8 @@ export function KeysSecretsScreen() {
 
   const openRotateModal = (secret: SecretRef) => {
     setRotatingSecret(secret);
-    setRotateKekId(secret.kek_id);
+    setRotateKekId('');
+    setRotateKekIdTouched(false);
     setRotateReason('');
     setRotateFieldErrors({});
     setRotateError(null);
@@ -139,8 +151,9 @@ export function KeysSecretsScreen() {
   const handleRotateSubmit = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!rotatingSecret) return;
+    const trimmedTargetKekId = displayedRotateKekId.trim();
     const nextFieldErrors: { kekId?: string; reason?: string } = {};
-    if (!rotateKekId.trim()) {
+    if (!trimmedTargetKekId) {
       nextFieldErrors.kekId = 'New KEK ID is required.';
     }
     if (!rotateReason.trim()) {
@@ -158,7 +171,7 @@ export function KeysSecretsScreen() {
       {
         secretId: rotatingSecret.id,
         body: {
-          kek_id: rotateKekId.trim(),
+          kek_id: trimmedTargetKekId,
           reason: rotateReason.trim(),
         },
       },
@@ -496,21 +509,15 @@ export function KeysSecretsScreen() {
                   aria-label="Confirm key rotation"
                   className="space-y-3.5 px-5 py-4"
                 >
-                  <div className="flex items-start gap-2.5 rounded-lg border border-amber-600 bg-amber-50 p-3 text-xs text-amber-900">
-                    <AlertTriangle
-                      className="h-4 w-4 text-amber-700 shrink-0 mt-0.5"
-                      aria-hidden="true"
-                    />
+                  <div className="flex items-start gap-2.5 rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-xs text-indigo-900">
+                    <Info className="h-4 w-4 text-indigo-700 shrink-0 mt-0.5" aria-hidden="true" />
                     <div>
-                      <p className="font-semibold">
-                        {rotatingSecret.purpose === 'tokenization'
-                          ? 'Warning: Rotating a tokenization key breaks join continuity'
-                          : 'Key Rotation Notice'}
-                      </p>
+                      <p className="font-semibold">DEK Re-wrap Notice</p>
                       <p className="mt-0.5">
-                        {rotatingSecret.purpose === 'tokenization'
-                          ? 'Rotating a tokenization key breaks join continuity with earlier loads (ADR 0008). Existing tokenized values in lower environments will no longer join with newly loaded rows.'
-                          : 'Rotating increments the key version and re-wraps the DEK under the specified KEK ID. This action is recorded in the signed audit log.'}
+                        Rotating re-wraps the DEK under the target KEK and increments the key
+                        version. The underlying key material and tokenization join continuity remain
+                        unchanged, and this action records a signed{' '}
+                        <code className="font-mono">key.rotate</code> audit log entry.
                       </p>
                     </div>
                   </div>
@@ -539,29 +546,100 @@ export function KeysSecretsScreen() {
                     )}
                   </div>
 
-                  <FormField
-                    id="rotate-kek-id"
-                    label="Target KEK ID"
-                    error={rotateFieldErrors.kekId}
-                  >
-                    {(controlProps) => (
-                      <TextInput
-                        ref={rotateKekInputRef}
-                        {...controlProps}
-                        type="text"
-                        required
-                        value={rotateKekId}
-                        onChange={(e) => {
-                          setRotateKekId(e.target.value);
-                          if (rotateFieldErrors.kekId) {
-                            setRotateFieldErrors((prev) => ({ ...prev, kekId: undefined }));
-                          }
-                        }}
-                        placeholder="kek-primary-2027"
-                        className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                      />
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <dl className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                        <div>
+                          <dt className="text-[11px] text-slate-500">Current KEK</dt>
+                          <dd className="font-mono font-medium text-slate-900 break-all">
+                            {rotatingSecret.kek_id}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-[11px] text-slate-500">Server active KEK</dt>
+                          <dd className="font-mono font-medium text-slate-900 break-all">
+                            {activeKekId ||
+                              (rotateKeyMetadata.isLoading ? 'Loading…' : 'Unavailable')}
+                          </dd>
+                        </div>
+                      </dl>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {activeKekId && (
+                          <span
+                            className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${
+                              rotatingSecret.kek_id === activeKekId
+                                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                : 'border-indigo-200 bg-indigo-50 text-indigo-800'
+                            }`}
+                          >
+                            {rotatingSecret.kek_id === activeKekId
+                              ? 'Already on active KEK'
+                              : 'Active KEK available'}
+                          </span>
+                        )}
+                        {showUseActiveKek && (
+                          <OutlinedButton
+                            tone="primary"
+                            onClick={() => {
+                              setRotateKekIdTouched(true);
+                              setRotateKekId(activeKekId);
+                              if (rotateFieldErrors.kekId) {
+                                setRotateFieldErrors((prev) => ({ ...prev, kekId: undefined }));
+                              }
+                              rotateKekInputRef.current?.focus();
+                            }}
+                            className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold whitespace-nowrap"
+                          >
+                            Use active KEK
+                          </OutlinedButton>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div>
+                    <FormField
+                      id="rotate-kek-id"
+                      label="Target KEK ID"
+                      error={rotateFieldErrors.kekId}
+                      extraDescribedBy={isSameKekRotation ? 'rotate-kek-same-caution' : undefined}
+                    >
+                      {(controlProps) => (
+                        <TextInput
+                          ref={rotateKekInputRef}
+                          {...controlProps}
+                          type="text"
+                          required
+                          value={displayedRotateKekId}
+                          onChange={(e) => {
+                            setRotateKekIdTouched(true);
+                            setRotateKekId(e.target.value);
+                            if (rotateFieldErrors.kekId) {
+                              setRotateFieldErrors((prev) => ({ ...prev, kekId: undefined }));
+                            }
+                          }}
+                          placeholder={activeKekId || 'Server active KEK'}
+                          className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                        />
+                      )}
+                    </FormField>
+                    {isSameKekRotation && (
+                      <p
+                        id="rotate-kek-same-caution"
+                        className="mt-1.5 flex items-start gap-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900"
+                      >
+                        <AlertTriangle
+                          className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          Target KEK matches the current KEK (
+                          <span className="font-mono">{rotatingSecret.kek_id}</span>). Submitting
+                          will increment the key version without changing the wrapping key.
+                        </span>
+                      </p>
                     )}
-                  </FormField>
+                  </div>
 
                   <FormField
                     id="rotate-reason"
@@ -601,7 +679,7 @@ export function KeysSecretsScreen() {
                       tone="primary"
                       pending={rotateKey.isPending}
                       pendingLabel="Rotating…"
-                      className="rounded-full bg-amber-700! hover:bg-amber-800! px-3.5 py-1.5 text-xs font-semibold"
+                      className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                     >
                       Confirm Rotation
                     </ActionButton>

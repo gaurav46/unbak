@@ -60,3 +60,7 @@ harness = false
 [[bench]]
 name = "kept_key_store_spilled_reads"
 harness = false
+
+[[bench]]
+name = "wave_shared_pool"
+harness = false

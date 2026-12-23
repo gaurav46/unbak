@@ -19,7 +19,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use unbak_server::models::{
-    AuditListResponse, BulkPipelineScheduleResponse, LoginResponse, Pipeline, Role,
+    AuditListResponse, BulkPipelineScheduleResponse, DriftPolicy, LoginResponse, Pipeline, Role,
 };
 use unbak_server::{
     AppState, EventHub, InMemoryStore, MetadataStore, NewUser, RealtimeEventKind, build_router,
@@ -644,4 +644,407 @@ async fn list_pipelines_filters_by_name_and_schedule_status() {
     let combined: Vec<Pipeline> = serde_json::from_value(body).expect("combined pipelines");
     assert_eq!(combined.len(), 1);
     assert_eq!(combined[0].id, paused.id);
+}
+
+async fn setup_binding_validation_extras(fx: &TestFixture) -> (Uuid, Uuid, Uuid) {
+    // Draft (unapproved) v2 on the active policy.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{}/versions", fx.policy_id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "Patients",
+                    "columns": [{ "column": "PatientId", "action": "keep", "classification": "public" }],
+                    "row_rules": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Archived policy.
+    let (st, archived_pol) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/policies",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "archived-binding-policy",
+            "description": "Synthetic archived policy for binding validation tests",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "environment": "lower-env",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let archived_policy_id: Uuid =
+        serde_json::from_value(archived_pol["id"].clone()).expect("archived_policy_id");
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{archived_policy_id}/archive"),
+        Some(&fx.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Secondary connection and sink to test binding mismatch errors.
+    let (st, other_conn) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/connections",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "synth-mssql-other",
+            "kind": "mssql_bak",
+            "config": { "backup_path": "/tmp/synthetic-other.bak" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let other_connection_id: Uuid =
+        serde_json::from_value(other_conn["id"].clone()).expect("other_connection_id");
+
+    let (st, other_sink) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "synth-ch-other",
+            "kind": "clickhouse",
+            "config": { "url": "http://127.0.0.1:8123", "database": "synth_other_db" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let other_sink_id: Uuid =
+        serde_json::from_value(other_sink["id"].clone()).expect("other_sink_id");
+
+    (archived_policy_id, other_connection_id, other_sink_id)
+}
+
+#[tokio::test]
+async fn create_pipeline_enforces_binding_validation_order_and_errors() {
+    let fx = setup_fixture().await;
+    let (archived_policy_id, other_connection_id, other_sink_id) =
+        setup_binding_validation_extras(&fx).await;
+    let missing_id = Uuid::new_v4();
+
+    let cases: Vec<(Value, StatusCode, &str)> = vec![
+        // Missing connection is checked before missing sink/policy.
+        (
+            json!({
+                "name": "missing-conn",
+                "connection_id": missing_id,
+                "sink_id": missing_id,
+                "policy_id": missing_id,
+                "policy_version": 1,
+                "target_mode": "raw"
+            }),
+            StatusCode::NOT_FOUND,
+            "connection",
+        ),
+        // Missing sink is checked before missing policy.
+        (
+            json!({
+                "name": "missing-sink",
+                "connection_id": fx.connection_id,
+                "sink_id": missing_id,
+                "policy_id": missing_id,
+                "policy_version": 1,
+                "target_mode": "raw"
+            }),
+            StatusCode::NOT_FOUND,
+            "sink",
+        ),
+        // Missing policy.
+        (
+            json!({
+                "name": "missing-policy",
+                "connection_id": fx.connection_id,
+                "sink_id": fx.sink_id,
+                "policy_id": missing_id,
+                "policy_version": 1,
+                "target_mode": "raw"
+            }),
+            StatusCode::NOT_FOUND,
+            "policy",
+        ),
+        // Archived policy is checked before missing policy version.
+        (
+            json!({
+                "name": "archived-policy",
+                "connection_id": fx.connection_id,
+                "sink_id": fx.sink_id,
+                "policy_id": archived_policy_id,
+                "policy_version": 99,
+                "target_mode": "raw"
+            }),
+            StatusCode::CONFLICT,
+            "archived policy",
+        ),
+        // Missing policy version.
+        (
+            json!({
+                "name": "missing-version",
+                "connection_id": fx.connection_id,
+                "sink_id": fx.sink_id,
+                "policy_id": fx.policy_id,
+                "policy_version": 99,
+                "target_mode": "raw"
+            }),
+            StatusCode::NOT_FOUND,
+            "policy_version",
+        ),
+        // Unapproved (draft) policy version.
+        (
+            json!({
+                "name": "unapproved-version",
+                "connection_id": fx.connection_id,
+                "sink_id": fx.sink_id,
+                "policy_id": fx.policy_id,
+                "policy_version": 2,
+                "target_mode": "raw"
+            }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "approved policy version",
+        ),
+        // Binding mismatch: connection_id, sink_id, and target_mode.
+        (
+            json!({
+                "name": "mismatch-conn",
+                "connection_id": other_connection_id,
+                "sink_id": fx.sink_id,
+                "policy_id": fx.policy_id,
+                "policy_version": 1,
+                "target_mode": "raw"
+            }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "does not match policy",
+        ),
+        (
+            json!({
+                "name": "mismatch-sink",
+                "connection_id": fx.connection_id,
+                "sink_id": other_sink_id,
+                "policy_id": fx.policy_id,
+                "policy_version": 1,
+                "target_mode": "raw"
+            }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "does not match policy",
+        ),
+        (
+            json!({
+                "name": "mismatch-mode",
+                "connection_id": fx.connection_id,
+                "sink_id": fx.sink_id,
+                "policy_id": fx.policy_id,
+                "policy_version": 1,
+                "target_mode": "lake"
+            }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "does not match policy",
+        ),
+    ];
+
+    for (payload, expected_status, expected_msg) in cases {
+        let (st, body) = send_json(
+            &fx.app,
+            Method::POST,
+            "/api/pipelines",
+            Some(&fx.operator_tok),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(st, expected_status, "unexpected response: {body}");
+        let msg = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains(expected_msg),
+            "expected message containing `{expected_msg}`, got `{msg}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn update_pipeline_enforces_binding_validation_order_and_errors() {
+    let fx = setup_fixture().await;
+    let pipeline = create_test_pipeline(&fx, "update-binding-target", None).await;
+    let (archived_policy_id, other_connection_id, other_sink_id) =
+        setup_binding_validation_extras(&fx).await;
+    let missing_id = Uuid::new_v4();
+    let url = format!("/api/pipelines/{}", pipeline.id);
+
+    let cases: Vec<(Value, StatusCode, &str)> = vec![
+        // Missing connection is checked before missing sink/policy.
+        (
+            json!({
+                "connection_id": missing_id,
+                "sink_id": missing_id,
+                "policy_id": missing_id
+            }),
+            StatusCode::NOT_FOUND,
+            "connection",
+        ),
+        // Missing sink is checked before missing policy.
+        (
+            json!({
+                "sink_id": missing_id,
+                "policy_id": missing_id
+            }),
+            StatusCode::NOT_FOUND,
+            "sink",
+        ),
+        // Missing policy.
+        (
+            json!({ "policy_id": missing_id }),
+            StatusCode::NOT_FOUND,
+            "policy",
+        ),
+        // Archived policy is checked before missing policy version.
+        (
+            json!({
+                "policy_id": archived_policy_id,
+                "policy_version": 99
+            }),
+            StatusCode::CONFLICT,
+            "archived policy",
+        ),
+        // Missing policy version.
+        (
+            json!({ "policy_version": 99 }),
+            StatusCode::NOT_FOUND,
+            "policy_version",
+        ),
+        // Unapproved (draft) policy version.
+        (
+            json!({ "policy_version": 2 }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "approved policy version",
+        ),
+        // Binding mismatches.
+        (
+            json!({ "connection_id": other_connection_id }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "does not match policy",
+        ),
+        (
+            json!({ "sink_id": other_sink_id }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "does not match policy",
+        ),
+        (
+            json!({ "target_mode": "lake" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "does not match policy",
+        ),
+    ];
+
+    for (payload, expected_status, expected_msg) in cases {
+        let (st, body) = send_json(
+            &fx.app,
+            Method::PATCH,
+            &url,
+            Some(&fx.operator_tok),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(st, expected_status, "unexpected response: {body}");
+        let msg = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains(expected_msg),
+            "expected message containing `{expected_msg}`, got `{msg}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn update_pipeline_supports_optional_drift_policy_and_audits_it() {
+    let fx = setup_fixture().await;
+    let pipe = create_test_pipeline(&fx, "drift-edit-pipe", None).await;
+    // Lower-env policy defaults to block_breaking.
+    assert_eq!(pipe.drift_policy, DriftPolicy::BlockBreaking);
+
+    // 1. Omitting drift_policy preserves the existing drift_policy.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "name": "drift-edit-pipe-renamed" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "omitted drift_policy patch: {body}");
+    let preserved: Pipeline = serde_json::from_value(body).expect("preserved pipeline");
+    assert_eq!(preserved.name, "drift-edit-pipe-renamed");
+    assert_eq!(preserved.drift_policy, DriftPolicy::BlockBreaking);
+
+    // 2. Providing drift_policy updates it in place and records it in audit metadata.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "drift_policy": "block_all" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "drift_policy update patch: {body}");
+    let updated: Pipeline = serde_json::from_value(body).expect("updated pipeline");
+    assert_eq!(updated.drift_policy, DriftPolicy::BlockAll);
+
+    let (st, audit_body) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/audit?action=pipeline.update&resource_id={}", pipe.id),
+        Some(&fx.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "audit query: {audit_body}");
+    let audit: AuditListResponse = serde_json::from_value(audit_body).expect("audit list");
+    assert!(
+        audit
+            .entries
+            .iter()
+            .any(|e| e.metadata.get("drift_policy").and_then(Value::as_str) == Some("block_all")),
+        "expected pipeline.update audit entry with drift_policy=block_all, got: {:?}",
+        audit.entries
+    );
+
+    // 3. Updating drift_policy back to warn also succeeds.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "drift_policy": "warn" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "drift_policy warn patch: {body}");
+    let warned: Pipeline = serde_json::from_value(body).expect("warned pipeline");
+    assert_eq!(warned.drift_policy, DriftPolicy::Warn);
+
+    // 4. Mismatched target_mode still fails with 422 Unprocessable Entity.
+    let (st, err_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "target_mode": "lake" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "mismatched target_mode should fail with 422: {err_body}"
+    );
 }

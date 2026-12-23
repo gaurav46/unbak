@@ -5,6 +5,7 @@ import {
   type GovernanceStageId,
 } from '../lib/governanceStages';
 import { ScrollableRegion } from './ScrollableRegion';
+import { StepStatusIndicator } from './StepStatusIndicator';
 
 interface StageHandoffAction {
   label: string;
@@ -49,7 +50,7 @@ export function StageHandoffBar({
       <ScrollableRegion ariaLabel="Governance workflow stages" className="min-w-0 flex-1">
         <ol
           aria-label="Governance workflow stages"
-          className="flex items-center gap-1.5 sm:gap-2 text-xs whitespace-nowrap"
+          className="relative flex items-center gap-1.5 sm:gap-2 text-xs whitespace-nowrap"
         >
           {GOVERNANCE_STAGES.map((stage, index) => {
             const isActive = stage.id === activeStage;
@@ -57,7 +58,10 @@ export function StageHandoffBar({
             const stageStatus = isCompleted ? 'complete' : 'incomplete';
 
             return (
-              <li key={stage.id} className="inline-flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <li
+                key={stage.id}
+                className="relative inline-flex items-center gap-1.5 sm:gap-2 shrink-0"
+              >
                 {index > 0 && (
                   <ChevronRight
                     className="h-3.5 w-3.5 text-slate-400 shrink-0"
@@ -80,6 +84,12 @@ export function StageHandoffBar({
                       />
                     )}
                     {stage.label}
+                    <StepStatusIndicator
+                      status={stageStatus}
+                      label={stageStatus}
+                      prefix=", "
+                      showVisual={false}
+                    />
                   </span>
                 ) : onSelectStage ? (
                   <button
@@ -102,6 +112,12 @@ export function StageHandoffBar({
                       </span>
                     )}
                     <span>{stage.label}</span>
+                    <StepStatusIndicator
+                      status={stageStatus}
+                      label={stageStatus}
+                      prefix=", "
+                      showVisual={false}
+                    />
                   </button>
                 ) : (
                   <span
@@ -122,6 +138,12 @@ export function StageHandoffBar({
                       </span>
                     )}
                     <span>{stage.label}</span>
+                    <StepStatusIndicator
+                      status={stageStatus}
+                      label={stageStatus}
+                      prefix=", "
+                      showVisual={false}
+                    />
                   </span>
                 )}
               </li>

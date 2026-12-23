@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { CatalogTable, PolicySubsettingConfig, PolicyTableRule } from '../api/types';
-import { buildSubsetGraphPreview } from './subsetGraph';
+import {
+  buildSubsetGraphPreview,
+  decodeSubsettingTablesKey,
+  encodeSubsettingTablesKey,
+  type SubsetTableSummary,
+} from './subsetGraph';
 
 function makeCatalogTable(
   schema_name: string,
@@ -152,5 +157,240 @@ describe('buildSubsetGraphPreview', () => {
     });
     expect(resolved.valid).toBe(true);
     expect(resolved.waves.length).toBe(2);
+  });
+
+  it('accepts narrow SubsetTableSummary inputs and round-trips projection keys deterministically', () => {
+    const summaries: SubsetTableSummary[] = [
+      { schema_name: 'dbo', table_name: 'customers', mode: 'de_identify' },
+      { schema_name: 'dbo', table_name: 'orders' },
+      { schema_name: 'dbo', table_name: 'audit_logs', mode: 'truncate' },
+      {
+        schema_name: 'weird:schema|name;1',
+        table_name: 'table|with:delims;2',
+        mode: 'de_identify',
+      },
+    ];
+
+    const key = encodeSubsettingTablesKey(summaries);
+    const decoded = decodeSubsettingTablesKey(key);
+    expect(decoded).toEqual([
+      { schema_name: 'dbo', table_name: 'customers', mode: 'de_identify' },
+      { schema_name: 'dbo', table_name: 'orders', mode: 'de_identify' },
+      { schema_name: 'dbo', table_name: 'audit_logs', mode: 'truncate' },
+      {
+        schema_name: 'weird:schema|name;1',
+        table_name: 'table|with:delims;2',
+        mode: 'de_identify',
+      },
+    ]);
+    expect(decodeSubsettingTablesKey('')).toEqual([]);
+
+    // Column/row edits do not change the encoded key when order, names, and modes match.
+    const editedTables: PolicyTableRule[] = [
+      {
+        schema_name: 'dbo',
+        table_name: 'customers',
+        mode: 'de_identify',
+        columns: [{ column: 'id', action: 'redact', classification: 'pii' }],
+        rows: [{ exclude_when: 'archived = 1' }],
+      },
+      {
+        schema_name: 'dbo',
+        table_name: 'orders',
+        columns: [{ column: 'id', action: 'null', classification: 'public' }],
+        rows: [],
+      },
+      {
+        schema_name: 'dbo',
+        table_name: 'audit_logs',
+        mode: 'truncate',
+        columns: [],
+        rows: [],
+      },
+      {
+        schema_name: 'weird:schema|name;1',
+        table_name: 'table|with:delims;2',
+        mode: 'de_identify',
+        columns: [],
+        rows: [],
+      },
+    ];
+    expect(encodeSubsettingTablesKey(editedTables)).toBe(key);
+
+    const preview = buildSubsetGraphPreview(decoded.slice(0, 3), catalog, {
+      target_schema: 'dbo',
+      target_table: 'customers',
+      sample_percent: 15,
+      seed_ref: 'seed-narrow',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    });
+    expect(preview.valid).toBe(true);
+    expect(preview.waves.map((w) => w.steps.map((s) => s.table))).toEqual([
+      ['dbo.audit_logs', 'dbo.customers'],
+      ['dbo.orders'],
+    ]);
+  });
+
+  it('deduplicates multiple FK edges between the same table pair during Kahn scheduling while preserving incomingEdges', () => {
+    const multiFkCatalog: CatalogTable[] = [
+      makeCatalogTable('dbo', 'users'),
+      makeCatalogTable('dbo', 'tickets', [
+        {
+          constraint_name: 'fk_tickets_reporter',
+          columns: ['reporter_id'],
+          referenced_schema: 'dbo',
+          referenced_table: 'users',
+          referenced_columns: ['id'],
+        },
+        {
+          constraint_name: 'fk_tickets_assignee',
+          columns: ['assignee_id'],
+          referenced_schema: 'dbo',
+          referenced_table: 'users',
+          referenced_columns: ['id'],
+        },
+      ]),
+    ];
+    const multiFkTables: SubsetTableSummary[] = [
+      { schema_name: 'dbo', table_name: 'users', mode: 'de_identify' },
+      { schema_name: 'dbo', table_name: 'tickets', mode: 'de_identify' },
+    ];
+
+    const preview = buildSubsetGraphPreview(multiFkTables, multiFkCatalog, {
+      target_schema: 'dbo',
+      target_table: 'users',
+      sample_percent: 10,
+      seed_ref: 'seed-multi-fk',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    });
+
+    expect(preview.valid).toBe(true);
+    expect(preview.waves.map((w) => w.steps.map((s) => s.table))).toEqual([
+      ['dbo.users'],
+      ['dbo.tickets'],
+    ]);
+    expect(preview.waves[1]?.steps[0]?.incomingEdges).toHaveLength(2);
+  });
+
+  it('scales linearly on a 500-table deep FK chain with exact wave and incoming edge parity', () => {
+    const chainLength = 500;
+    const chainCatalog: CatalogTable[] = [];
+    const chainTables: SubsetTableSummary[] = [];
+
+    for (let i = 0; i < chainLength; i += 1) {
+      const name = `chain_${String(i).padStart(4, '0')}`;
+      const fks: CatalogTable['foreign_keys'] =
+        i === 0
+          ? []
+          : [
+              {
+                constraint_name: `fk_${i}_to_${i - 1}`,
+                columns: ['parent_id'],
+                referenced_schema: 'dbo',
+                referenced_table: `chain_${String(i - 1).padStart(4, '0')}`,
+                referenced_columns: ['id'],
+              },
+            ];
+      chainCatalog.push(makeCatalogTable('dbo', name, fks));
+      chainTables.push({ schema_name: 'dbo', table_name: name, mode: 'de_identify' });
+    }
+
+    const startMs = performance.now();
+    const preview = buildSubsetGraphPreview(chainTables, chainCatalog, {
+      target_schema: 'dbo',
+      target_table: 'chain_0000',
+      sample_percent: 10,
+      seed_ref: 'seed-deep-chain',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    });
+    const elapsedMs = performance.now() - startMs;
+
+    expect(preview.valid).toBe(true);
+    expect(preview.error).toBeNull();
+    expect(preview.cycle).toBeNull();
+    expect(preview.waves).toHaveLength(chainLength);
+
+    for (let i = 0; i < chainLength; i += 1) {
+      const wave = preview.waves[i]!;
+      expect(wave.index).toBe(i);
+      expect(wave.steps).toHaveLength(1);
+      const step = wave.steps[0]!;
+      expect(step.table).toBe(`dbo.chain_${String(i).padStart(4, '0')}`);
+      expect(step.waveIndex).toBe(i);
+      expect(step.role).toBe(i === 0 ? 'root' : 'downstream');
+      if (i === 0) {
+        expect(step.incomingEdges).toEqual([]);
+      } else {
+        expect(step.incomingEdges).toHaveLength(1);
+        expect(step.incomingEdges[0]?.fromTable).toBe(
+          `dbo.chain_${String(i - 1).padStart(4, '0')}`,
+        );
+        expect(step.incomingEdges[0]?.direction).toBe('parent_to_child');
+      }
+    }
+
+    // Generous ceiling to catch O(V^2) regressions while avoiding CI flakiness.
+    expect(elapsedMs).toBeLessThan(250);
+  });
+
+  it('handles deep upstream lookup chains in referenced_only mode', () => {
+    const lookupDepth = 100;
+    const lookupCatalog: CatalogTable[] = [];
+    const lookupTables: SubsetTableSummary[] = [];
+
+    // root -> lookup_000 -> lookup_001 -> ... -> lookup_099
+    for (let i = 0; i < lookupDepth; i += 1) {
+      const name = `lookup_${String(i).padStart(3, '0')}`;
+      const fks: CatalogTable['foreign_keys'] =
+        i === lookupDepth - 1
+          ? []
+          : [
+              {
+                constraint_name: `fk_lookup_${i}_to_${i + 1}`,
+                columns: ['ref_id'],
+                referenced_schema: 'dbo',
+                referenced_table: `lookup_${String(i + 1).padStart(3, '0')}`,
+                referenced_columns: ['id'],
+              },
+            ];
+      lookupCatalog.push(makeCatalogTable('dbo', name, fks));
+      lookupTables.push({ schema_name: 'dbo', table_name: name, mode: 'de_identify' });
+    }
+
+    lookupCatalog.push(
+      makeCatalogTable('dbo', 'root_orders', [
+        {
+          constraint_name: 'fk_root_to_lookup_000',
+          columns: ['lookup_id'],
+          referenced_schema: 'dbo',
+          referenced_table: 'lookup_000',
+          referenced_columns: ['id'],
+        },
+      ]),
+    );
+    lookupTables.push({ schema_name: 'dbo', table_name: 'root_orders', mode: 'de_identify' });
+
+    const preview = buildSubsetGraphPreview(lookupTables, lookupCatalog, {
+      target_schema: 'dbo',
+      target_table: 'root_orders',
+      sample_percent: 5,
+      seed_ref: 'seed-lookup-chain',
+      lookup_mode: 'referenced_only',
+      cycle_break_edges: [],
+    });
+
+    expect(preview.valid).toBe(true);
+    expect(preview.waves).toHaveLength(lookupDepth + 1);
+    expect(preview.waves[0]?.steps[0]?.table).toBe('dbo.root_orders');
+    expect(preview.waves[0]?.steps[0]?.role).toBe('root');
+    expect(preview.waves[1]?.steps[0]?.table).toBe('dbo.lookup_000');
+    expect(preview.waves[1]?.steps[0]?.role).toBe('upstream_lookup');
+    expect(preview.waves[lookupDepth]?.steps[0]?.table).toBe(
+      `dbo.lookup_${String(lookupDepth - 1).padStart(3, '0')}`,
+    );
+    expect(preview.waves[lookupDepth]?.steps[0]?.role).toBe('upstream_lookup');
   });
 });

@@ -988,3 +988,97 @@ async fn worker_probes_enforce_default_deny_private_and_loopback_policies_with_c
         "always-blocked hint must not suggest CLI flags: {metadata_hint}"
     );
 }
+
+#[tokio::test]
+async fn object_store_list_probe_rejects_query_fragment_and_invalid_buckets_with_zero_outbound_requests()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let kek: Arc<dyn KekProvider> = Arc::new(MemoryKekProvider::new());
+    let runtime = WorkerProbeRuntime::new(
+        Some(Arc::clone(&kek)),
+        ProbePolicy::allow_loopback_for_tests(),
+        None,
+        4,
+    );
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_state = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let accept_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            hits_state.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    let endpoint = format!("http://127.0.0.1:{port}");
+    let cases = [
+        json!({"uri": "s3://backups.example.com?probe", "endpoint": endpoint}),
+        json!({"uri": "s3://backups.example.com#frag", "endpoint": endpoint}),
+        json!({"uri": format!("s3://127.0.0.1:{port}?probe")}),
+        json!({"uri": "s3://backups.example.com%3Fprobe/a.bak", "endpoint": endpoint}),
+        json!({"uri": "s3://backups.example.com%23frag/a.bak", "endpoint": endpoint}),
+        json!({"uri": "s3://user@backups.example.com/a.bak", "endpoint": endpoint}),
+        json!({"uri": "s3://backups.example.com/a.bak", "region": "us-east-1?evil=1"}),
+        json!({"uri": "az://prod-container?restype=service&comp=properties&", "endpoint": endpoint}),
+        json!({"uri": "az://prod-container#frag", "endpoint": endpoint}),
+        json!({"uri": "gs://bucket?alt=media", "endpoint": endpoint}),
+        json!({"uri": "gs://bucket#frag", "endpoint": endpoint}),
+    ];
+
+    for config in cases {
+        let lease = make_lease(
+            ProbeJobTargetKind::Connection,
+            "mssql-bak",
+            config.clone(),
+            None,
+            None,
+            None,
+        );
+        let resp = execute_probe_job("worker-uri-validation", &lease, &runtime).await;
+        assert!(
+            !resp.ok,
+            "expected worker probe to reject {config}, got: {resp:?}"
+        );
+        assert_eq!(
+            resp.status,
+            ProbeStepStatus::Fatal,
+            "expected Fatal status for {config}, got: {resp:?}"
+        );
+    }
+
+    accept_task.abort();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "expected zero TCP connections to local listener for rejected object-store URIs"
+    );
+
+    // Legitimate dotted S3 bucket name still works against a custom endpoint.
+    let ok_app = Router::new().route("/backups.example.com", get(|| async { StatusCode::OK }));
+    let ok_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let ok_port = ok_listener.local_addr().expect("addr").port();
+    let ok_task = tokio::spawn(async move {
+        let _ = axum::serve(ok_listener, ok_app).await;
+    });
+
+    let ok_lease = make_lease(
+        ProbeJobTargetKind::Connection,
+        "mssql-bak",
+        json!({
+            "uri": "s3://backups.example.com/nightly/clinic.bak",
+            "endpoint": format!("http://127.0.0.1:{ok_port}")
+        }),
+        None,
+        None,
+        None,
+    );
+    let ok_resp = execute_probe_job("worker-uri-valid", &ok_lease, &runtime).await;
+    ok_task.abort();
+    assert!(
+        ok_resp.ok,
+        "expected dotted S3 bucket name to succeed: {ok_resp:?}"
+    );
+}

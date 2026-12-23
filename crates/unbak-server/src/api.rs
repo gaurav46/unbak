@@ -52,9 +52,9 @@ use crate::models::{
     LineageEdge, LoginRequest, LoginResponse, LogoutResponse, NotificationChannel,
     NotificationDelivery, PartitionStatus, Permission, PermissionInfo, Pipeline,
     PipelineFailureAlert, PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepStatus, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
+    ProbeJobTargetSpec, ProbeStepStatus, PushPartitionLogsRequest, PushPartitionLogsResponse,
     ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
     RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
     RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
@@ -1532,7 +1532,7 @@ async fn authorize_draft_probe_secret_binding(
             ProbeJobTargetKind::Sink => "sink",
         };
         return Err(ServerError::Forbidden(format!(
-            "attaching a secret to a draft {resource} probe requires `keys:manage` permission unless the secret is already bound to a saved {resource} with the same kind and target host"
+            "attaching a secret to a draft {resource} probe requires `keys:manage` permission unless the secret is already bound to a saved {resource} with the same kind, scheme, host, port, and TLS mode"
         )));
     }
     Ok(())
@@ -2413,9 +2413,15 @@ async fn restore_policy(
     Ok(Json(restored))
 }
 
+fn default_include_definition() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 struct ListPolicyVersionsQuery {
     state: Option<PolicyVersionState>,
+    #[serde(default = "default_include_definition")]
+    include_definition: bool,
 }
 
 async fn list_policy_versions(
@@ -2423,12 +2429,12 @@ async fn list_policy_versions(
     State(state): State<AppState>,
     ApiPath(policy_id): ApiPath<Uuid>,
     ApiQuery(query): ApiQuery<ListPolicyVersionsQuery>,
-) -> Result<Json<Vec<PolicyVersion>>> {
+) -> Result<Json<Vec<PolicyVersionSummary>>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(
         state
             .store
-            .list_policy_versions(policy_id, query.state)
+            .list_policy_versions(policy_id, query.state, query.include_definition)
             .await?,
     ))
 }

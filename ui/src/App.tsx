@@ -54,7 +54,7 @@ export function App({ initialScreen, initialSession }: AppProps) {
 }
 
 function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
-  const { user } = useSession();
+  const { user, sessionEndKind } = useSession();
   const announce = useLiveAnnounce();
   const defaultScreen: ScreenId =
     initialScreen ?? (user ? resolveDefaultScreen(user.permissions) : 'connections');
@@ -65,38 +65,59 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   const nextUserId = user?.id ?? null;
   const [trackedUserId, setTrackedUserId] = useState<string | null>(nextUserId);
   const [hasSignedOutOrSwitched, setHasSignedOutOrSwitched] = useState<boolean>(false);
+  const [expiredSession, setExpiredSession] = useState<{
+    userId: string;
+    screen: ScreenId;
+  } | null>(null);
   if (trackedUserId !== nextUserId) {
     const leavingSignedInSession = trackedUserId !== null;
     setTrackedUserId(nextUserId);
-    if (leavingSignedInSession) {
+    if (leavingSignedInSession && nextUserId === null && sessionEndKind === 'involuntary') {
+      setHasSignedOutOrSwitched(false);
+      setExpiredSession({ userId: trackedUserId, screen: activeScreen });
+    } else if (leavingSignedInSession) {
       setHasSignedOutOrSwitched(true);
+      setExpiredSession(null);
       setActiveScreen(defaultScreen);
     } else if (nextUserId !== null) {
-      setActiveScreen(
-        hasSignedOutOrSwitched ? defaultScreen : resolveInitialRoute(defaultScreen).screen,
-      );
+      if (expiredSession !== null) {
+        const sameExpiredUser = expiredSession.userId === nextUserId;
+        setHasSignedOutOrSwitched(!sameExpiredUser);
+        setExpiredSession(null);
+        setActiveScreen(
+          sameExpiredUser ? resolveInitialRoute(defaultScreen).screen : defaultScreen,
+        );
+      } else {
+        setActiveScreen(
+          hasSignedOutOrSwitched ? defaultScreen : resolveInitialRoute(defaultScreen).screen,
+        );
+      }
     }
   }
 
-  // Clear previous user's sessionStorage drafts and reset URL on sign-out or user switch.
+  // Clear previous user's sessionStorage drafts and reset URL on voluntary sign-out or direct user switch.
+  // Involuntary expiry keeps the expiring user's drafts and URL intact for same-user re-authentication.
   const prevUserIdRef = useRef<string | null>(nextUserId);
   useEffect(() => {
     const prevUserId = prevUserIdRef.current;
     if (prevUserId !== null && prevUserId !== nextUserId) {
-      clearAllPolicyDrafts(prevUserId);
-      const nextUrl =
-        nextUserId === null
-          ? initialScreen
-            ? serializeRoute({ screen: initialScreen, params: {} })
-            : '/'
-          : serializeRoute({ screen: defaultScreen, params: {} } satisfies AppRoute);
-      const currentUrl = `${window.location.pathname}${window.location.search}`;
-      if (nextUrl !== currentUrl) {
-        window.history.replaceState(null, '', nextUrl);
+      const isInvoluntaryExpiry = nextUserId === null && sessionEndKind === 'involuntary';
+      if (!isInvoluntaryExpiry) {
+        clearAllPolicyDrafts(prevUserId);
+        const nextUrl =
+          nextUserId === null
+            ? initialScreen
+              ? serializeRoute({ screen: initialScreen, params: {} })
+              : '/'
+            : serializeRoute({ screen: defaultScreen, params: {} } satisfies AppRoute);
+        const currentUrl = `${window.location.pathname}${window.location.search}`;
+        if (nextUrl !== currentUrl) {
+          window.history.replaceState(null, '', nextUrl);
+        }
       }
     }
     prevUserIdRef.current = nextUserId;
-  }, [nextUserId, initialScreen, defaultScreen]);
+  }, [nextUserId, initialScreen, defaultScreen, sessionEndKind]);
 
   const activeNav = getScreenMeta(activeScreen);
   useDocumentTitle(user ? activeNav.label : null);
@@ -117,7 +138,11 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   }, [nextUserId]);
 
   if (!user) {
-    return <LoginScreen />;
+    return (
+      <LoginScreen
+        preservedScreen={sessionEndKind === 'involuntary' ? (expiredSession?.screen ?? null) : null}
+      />
+    );
   }
 
   return (
