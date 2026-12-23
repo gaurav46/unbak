@@ -63,38 +63,47 @@ use crate::models::{
     DEFAULT_RETRY_BACKOFF_MULTIPLIER, DEFAULT_RETRY_INITIAL_DELAY_SECS, DEFAULT_RETRY_MAX_ATTEMPTS,
     DEFAULT_RETRY_MAX_DELAY_SECS, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
-    DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
-    DiscoveryJob, DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse,
-    EntityType, FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest,
-    FailProbeJobRequest, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
-    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse,
-    MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
-    MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS,
-    MAX_RETRY_MAX_ATTEMPTS, MAX_RETRY_MAX_DELAY_SECS, MIN_RETRY_BACKOFF_MULTIPLIER,
-    MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS, NotificationChannel,
-    NotificationChannelKind, NotificationDelivery, PartitionStatus, Permission, PermissionEffect,
-    PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode,
-    Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
-    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy, PostJobScript,
-    PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob,
-    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
-    PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
-    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
-    RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome,
-    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SecretUsageRef, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    SuggestionStatus, TargetMode, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
+    DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry,
+    DocObjectKind, DriftPolicy, DryRunResponse, EntityType, FailDiscoveryJobRequest,
+    FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest, GovernanceReadiness,
+    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
+    LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse, MAX_POST_JOB_SCRIPT_SQL_BYTES,
+    MAX_POST_JOB_SCRIPT_TIMEOUT_SECS, MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
+    MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS, MAX_RETRY_MAX_ATTEMPTS,
+    MAX_RETRY_MAX_DELAY_SECS, MIN_RETRY_BACKOFF_MULTIPLIER, MIN_RETRY_INITIAL_DELAY_SECS,
+    MIN_RETRY_MAX_ATTEMPTS, NotificationChannel, NotificationChannelKind, NotificationDelivery,
+    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline,
+    PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode, Policy, PolicyDecisionResponse,
+    PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
+    PolicyVersionSummary, PostJobFailurePolicy, PostJobScript, PostJobScriptExecution,
+    PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
+    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogItem,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
+    ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
+    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, RulePack, Run, RunDestinationTarget, RunListResponse, RunLogEntry,
+    RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef, SeedSampleDatasetResponse,
+    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TargetMode,
+    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
     UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
+    WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
+    WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
+use crate::sample_dataset::{
+    SAMPLE_CONNECTION_ID, SAMPLE_CONNECTION_NAME, SAMPLE_DISCOVERY_JOB_ID, SAMPLE_SINK_ID,
+    SAMPLE_SINK_NAME, SAMPLE_SNAPSHOT_ID, SAMPLE_SUGGESTIONS_COUNT, SAMPLE_TABLES_COUNT,
+    build_sample_catalog_tables, build_sample_connection, build_sample_discovery_job,
+    build_sample_sink, build_sample_snapshot, build_sample_suggestions,
+};
 use crate::store::{
     API_TOKEN_LAST_USED_THROTTLE_SECS, ActivePolicyContext, AuditExportResult, AuditListParams,
     AuditSortOrder, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_NOTIFICATION_DELIVERIES_LIMIT,
@@ -105,23 +114,27 @@ use crate::store::{
     MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
     MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, MAX_RUN_LOG_BYTES_PER_RUN,
     MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
-    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewUser, PasswordChangeRevocations,
-    PipelineListParams, RunListParams, RunLogListParams, SchemaChangeListParams,
-    SecretTargetBinding, allowed_credential_secret_purposes_for_target,
-    builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
+    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MAX_TRACKED_WORKERS, MetadataStore, NewUser,
+    PasswordChangeRevocations, PipelineListParams, RunListParams, RunLogListParams,
+    SchemaChangeListParams, SecretTargetBinding, WORKER_EVICTION_TTL_SECS,
+    WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
+    allowed_credential_secret_purposes_for_target, builtin_classification_rule_packs,
+    builtin_transform_presets, compute_schema_drift, connector_supports_ssh_tunnel,
     extract_secret_target_binding, format_schema_drift_warning, has_full_admin_permissions,
     hash_policy_definition, is_allowed_credential_secret_purpose,
-    is_allowed_credential_secret_purpose_for_target, is_allowed_webhook_secret_purpose,
+    is_allowed_credential_secret_purpose_for_target, is_allowed_smtp_secret_purpose,
+    is_allowed_ssh_tunnel_secret_purpose, is_allowed_webhook_secret_purpose,
     is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_server_generated_secret_purpose,
-    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, sanitize_text_bounded_bytes, target_endpoint_changed,
-    validate_api_token_request, validate_api_token_scopes, validate_connection_config,
-    validate_custom_rule_pack, validate_custom_transform_preset,
-    validate_notification_channel_name, validate_notification_environments,
+    parse_ssh_tunnel_config, policy_definition_references_change, reject_credential_keys_in_config,
+    render_duckdb_views_sql, sanitize_error_detail, sanitize_text_bounded_bytes,
+    target_endpoint_changed, validate_api_token_request, validate_api_token_scopes,
+    validate_connection_config, validate_custom_rule_pack, validate_custom_transform_preset,
+    validate_email_address, validate_notification_channel_name,
+    validate_notification_email_recipients, validate_notification_environments,
     validate_notification_events, validate_notification_pipeline_ids,
     validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
     validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
-    validate_username,
+    validate_smtp_host, validate_smtp_port, validate_smtp_username, validate_username,
 };
 
 struct CredentialSecretRefCheck<'a> {
@@ -242,6 +255,129 @@ fn record_secret_target_binding(
     }
 }
 
+fn validate_ssh_tunnel_secret_reference(
+    guard: &StoreInner,
+    actor: &AuthUser,
+    secret_id: Uuid,
+    check: CredentialSecretRefCheck<'_>,
+) -> Result<()> {
+    let CredentialSecretRefCheck {
+        target_kind,
+        connector_kind,
+        target_binding,
+        existing_resource,
+        existing_secret_id,
+        target_changed,
+    } = check;
+    if !connector_supports_ssh_tunnel(target_kind, connector_kind) {
+        return Err(ServerError::Validation(format!(
+            "ssh_tunnel_secret_id is only supported for `postgres` connections and `clickhouse` sinks, not `{connector_kind}`"
+        )));
+    }
+    let stored = guard.secrets.get(&secret_id).ok_or_else(|| {
+        ServerError::Validation(
+            "ssh_tunnel_secret_id does not reference an existing key in Keys".to_owned(),
+        )
+    })?;
+    if !is_allowed_ssh_tunnel_secret_purpose(&stored.meta.purpose) {
+        let message = if actor.has_permission(Permission::KeysRead) {
+            format!(
+                "ssh_tunnel_secret_id references a secret with purpose `{}` which is not permitted for SSH tunneling; expected `ssh_tunnel_credential`",
+                stored.meta.purpose
+            )
+        } else {
+            "ssh_tunnel_secret_id references a secret whose purpose is not permitted for SSH tunneling; expected `ssh_tunnel_credential`"
+                .to_owned()
+        };
+        return Err(ServerError::Validation(message));
+    }
+    if actor.has_permission(Permission::KeysManage) {
+        return Ok(());
+    }
+    let Some(expected_binding) = target_binding else {
+        return Err(ServerError::Forbidden(
+            "attaching an ssh_tunnel_secret_id requires a valid, unambiguous connector and bastion target unless holding `keys:manage` permission"
+                .to_owned(),
+        ));
+    };
+    if target_changed && existing_secret_id == Some(secret_id) {
+        return Err(ServerError::Forbidden(
+            "changing a connection or sink target or SSH bastion host, port, or host key fingerprint while retaining an existing ssh_tunnel_secret_id requires `keys:manage` permission or a new secret reference"
+                .to_owned(),
+        ));
+    }
+    if let Some(ref locked_binding) = stored.bound_target
+        && locked_binding != expected_binding
+    {
+        return Err(ServerError::Forbidden(
+            "attaching an ssh_tunnel_secret_id already bound to another bastion or connector target requires `keys:manage` permission"
+                .to_owned(),
+        ));
+    }
+    let bound_to_other_connection = guard.connections.values().any(|conn| {
+        if existing_resource == Some((ProbeJobTargetKind::Connection, conn.id))
+            || conn.ssh_tunnel_secret_id != Some(secret_id)
+        {
+            return false;
+        }
+        let existing_binding = extract_secret_target_binding(
+            ProbeJobTargetKind::Connection,
+            &conn.kind,
+            None,
+            &conn.config,
+        );
+        existing_binding.as_ref() != Some(expected_binding)
+    });
+    let bound_to_other_sink = guard.sinks.values().any(|sink| {
+        if existing_resource == Some((ProbeJobTargetKind::Sink, sink.id))
+            || sink.ssh_tunnel_secret_id != Some(secret_id)
+        {
+            return false;
+        }
+        let existing_binding = extract_secret_target_binding(
+            ProbeJobTargetKind::Sink,
+            &sink.kind,
+            sink.object_store_url.as_deref(),
+            &sink.config,
+        );
+        existing_binding.as_ref() != Some(expected_binding)
+    });
+    if bound_to_other_connection || bound_to_other_sink {
+        return Err(ServerError::Forbidden(
+            "attaching an ssh_tunnel_secret_id already bound to another bastion or connector target requires `keys:manage` permission"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_connector_ssh_tunnel_fields(
+    target_kind: ProbeJobTargetKind,
+    connector_kind: &str,
+    config: &serde_json::Value,
+    ssh_tunnel_secret_id: Option<Uuid>,
+) -> Result<()> {
+    let parsed = parse_ssh_tunnel_config(config).map_err(ServerError::Validation)?;
+    match parsed {
+        Some(_) => {
+            if !connector_supports_ssh_tunnel(target_kind, connector_kind) {
+                return Err(ServerError::Validation(format!(
+                    "SSH tunneling is only supported for `postgres` connections and `clickhouse` sinks, not `{connector_kind}`"
+                )));
+            }
+        }
+        None => {
+            if ssh_tunnel_secret_id.is_some() {
+                return Err(ServerError::Validation(
+                    "ssh_tunnel_secret_id cannot be attached when ssh_tunnel_method is `none`"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 struct CredentialSecretTarget<'a> {
     target_kind: ProbeJobTargetKind,
     connector_kind: &'a str,
@@ -258,59 +394,94 @@ fn validate_and_record_credential_secret_binding(
     guard: &mut StoreInner,
     actor: &AuthUser,
     next_secret_id: Option<Uuid>,
+    next_ssh_tunnel_secret_id: Option<Uuid>,
     target: CredentialSecretTarget<'_>,
     existing: Option<ExistingCredentialTarget<'_>>,
 ) -> Result<()> {
-    let Some(secret_id) = next_secret_id else {
+    if next_secret_id.is_none() && next_ssh_tunnel_secret_id.is_none() {
         return Ok(());
-    };
-    let (existing_resource, existing_secret_id, target_changed) = match existing {
-        Some(prev) => {
-            let (id, kind, url, cfg, secret_id) = match prev {
-                ExistingCredentialTarget::Connection(c) => {
-                    (c.id, c.kind.as_str(), None, &c.config, c.secret_id)
-                }
-                ExistingCredentialTarget::Sink(s) => (
-                    s.id,
-                    s.kind.as_str(),
-                    s.object_store_url.as_deref(),
-                    &s.config,
-                    s.secret_id,
-                ),
-            };
-            let changed = target_endpoint_changed(
-                target.target_kind,
-                kind,
-                url,
-                cfg,
-                target.connector_kind,
-                target.object_store_url,
-                target.config,
-            );
-            (Some((target.target_kind, id)), secret_id, changed)
-        }
-        None => (None, None, false),
-    };
+    }
+    let (existing_resource, existing_secret_id, existing_ssh_tunnel_secret_id, target_changed) =
+        match existing {
+            Some(prev) => {
+                let (id, kind, url, cfg, secret_id, ssh_tunnel_secret_id) = match prev {
+                    ExistingCredentialTarget::Connection(c) => (
+                        c.id,
+                        c.kind.as_str(),
+                        None,
+                        &c.config,
+                        c.secret_id,
+                        c.ssh_tunnel_secret_id,
+                    ),
+                    ExistingCredentialTarget::Sink(s) => (
+                        s.id,
+                        s.kind.as_str(),
+                        s.object_store_url.as_deref(),
+                        &s.config,
+                        s.secret_id,
+                        s.ssh_tunnel_secret_id,
+                    ),
+                };
+                let changed = target_endpoint_changed(
+                    target.target_kind,
+                    kind,
+                    url,
+                    cfg,
+                    target.connector_kind,
+                    target.object_store_url,
+                    target.config,
+                );
+                (
+                    Some((target.target_kind, id)),
+                    secret_id,
+                    ssh_tunnel_secret_id,
+                    changed,
+                )
+            }
+            None => (None, None, None, false),
+        };
     let target_binding = extract_secret_target_binding(
         target.target_kind,
         target.connector_kind,
         target.object_store_url,
         target.config,
     );
-    validate_credential_secret_reference(
-        guard,
-        actor,
-        secret_id,
-        CredentialSecretRefCheck {
-            target_kind: target.target_kind,
-            connector_kind: target.connector_kind,
-            target_binding: target_binding.as_ref(),
-            existing_resource,
-            existing_secret_id,
-            target_changed,
-        },
-    )?;
-    record_secret_target_binding(guard, secret_id, target_binding);
+    if let Some(secret_id) = next_secret_id {
+        validate_credential_secret_reference(
+            guard,
+            actor,
+            secret_id,
+            CredentialSecretRefCheck {
+                target_kind: target.target_kind,
+                connector_kind: target.connector_kind,
+                target_binding: target_binding.as_ref(),
+                existing_resource,
+                existing_secret_id,
+                target_changed,
+            },
+        )?;
+    }
+    if let Some(ssh_secret_id) = next_ssh_tunnel_secret_id {
+        validate_ssh_tunnel_secret_reference(
+            guard,
+            actor,
+            ssh_secret_id,
+            CredentialSecretRefCheck {
+                target_kind: target.target_kind,
+                connector_kind: target.connector_kind,
+                target_binding: target_binding.as_ref(),
+                existing_resource,
+                existing_secret_id: existing_ssh_tunnel_secret_id,
+                target_changed,
+            },
+        )?;
+    }
+    if let Some(secret_id) = next_secret_id {
+        record_secret_target_binding(guard, secret_id, target_binding.clone());
+    }
+    if let Some(ssh_secret_id) = next_ssh_tunnel_secret_id {
+        record_secret_target_binding(guard, ssh_secret_id, target_binding);
+    }
     Ok(())
 }
 
@@ -327,7 +498,7 @@ fn validate_notification_secret_reference(
     };
     if channel_kind != NotificationChannelKind::GenericWebhook {
         return Err(ServerError::Validation(
-            "secret_id is only supported for `generic_webhook` notification channels; Slack incoming webhooks do not use HMAC signing"
+            "secret_id is only supported for `generic_webhook` notification channels; Slack and email channels do not use per-channel webhook signing secrets"
                 .to_owned(),
         ));
     }
@@ -356,6 +527,47 @@ fn validate_notification_secret_reference(
     if !is_allowed_webhook_secret_purpose(&stored.meta.purpose) {
         return Err(ServerError::Validation(
             "secret_id references a secret whose purpose is not permitted for webhook signing; use a `webhook_signing` secret"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_smtp_secret_reference(
+    guard: &StoreInner,
+    actor: &AuthUser,
+    next_secret_id: Option<Uuid>,
+    existing_secret_id: Option<Uuid>,
+    endpoint_changed: bool,
+) -> Result<()> {
+    let Some(secret_id) = next_secret_id else {
+        return Ok(());
+    };
+    let secret_changed = existing_secret_id != Some(secret_id);
+    if !actor.has_permission(Permission::KeysManage) {
+        if secret_changed {
+            return Err(ServerError::Forbidden(
+                "attaching or changing the workspace SMTP relay credential secret requires `keys:manage` permission"
+                    .to_owned(),
+            ));
+        }
+        if endpoint_changed {
+            return Err(ServerError::Forbidden(
+                "changing the SMTP relay host or port while a credential secret is bound requires `keys:manage` permission"
+                    .to_owned(),
+            ));
+        }
+    }
+    let stored = guard
+        .secrets
+        .get(&secret_id)
+        .ok_or_else(|| ServerError::NotFound {
+            resource: "secret",
+            id: secret_id.to_string(),
+        })?;
+    if !is_allowed_smtp_secret_purpose(&stored.meta.purpose) {
+        return Err(ServerError::Validation(
+            "secret_id references a secret whose purpose is not permitted for SMTP authentication; use an `smtp_credential` secret"
                 .to_owned(),
         ));
     }
@@ -421,32 +633,38 @@ fn compute_secrets_used_by(
         HashMap::with_capacity(requested_ids.len());
 
     for conn in guard.connections.values() {
-        if let Some(secret_id) = conn.secret_id
-            && requested_ids.contains(&secret_id)
+        for secret_id in [conn.secret_id, conn.ssh_tunnel_secret_id]
+            .into_iter()
+            .flatten()
         {
-            usage_by_secret
-                .entry(secret_id)
-                .or_default()
-                .push(SecretUsageRef {
-                    resource_kind: "connection".to_owned(),
-                    resource_id: conn.id,
-                    resource_name: conn.name.clone(),
-                });
+            if requested_ids.contains(&secret_id) {
+                usage_by_secret
+                    .entry(secret_id)
+                    .or_default()
+                    .push(SecretUsageRef {
+                        resource_kind: "connection".to_owned(),
+                        resource_id: conn.id,
+                        resource_name: conn.name.clone(),
+                    });
+            }
         }
     }
 
     for sink in guard.sinks.values() {
-        if let Some(secret_id) = sink.secret_id
-            && requested_ids.contains(&secret_id)
+        for secret_id in [sink.secret_id, sink.ssh_tunnel_secret_id]
+            .into_iter()
+            .flatten()
         {
-            usage_by_secret
-                .entry(secret_id)
-                .or_default()
-                .push(SecretUsageRef {
-                    resource_kind: "sink".to_owned(),
-                    resource_id: sink.id,
-                    resource_name: sink.name.clone(),
-                });
+            if requested_ids.contains(&secret_id) {
+                usage_by_secret
+                    .entry(secret_id)
+                    .or_default()
+                    .push(SecretUsageRef {
+                        resource_kind: "sink".to_owned(),
+                        resource_id: sink.id,
+                        resource_name: sink.name.clone(),
+                    });
+            }
         }
     }
 
@@ -465,22 +683,47 @@ fn compute_secrets_used_by(
         }
     }
 
+    if let Some(secret_id) = guard.smtp_settings.secret_id
+        && guard.smtp_settings.configured
+        && requested_ids.contains(&secret_id)
+    {
+        usage_by_secret
+            .entry(secret_id)
+            .or_default()
+            .push(SecretUsageRef {
+                resource_kind: "smtp_settings".to_owned(),
+                resource_id: Uuid::nil(),
+                resource_name: guard
+                    .smtp_settings
+                    .host
+                    .clone()
+                    .unwrap_or_else(|| "Workspace SMTP Relay".to_owned()),
+            });
+    }
+
     for entry in guard.probe_jobs.values() {
-        if let Some(secret_id) = entry.target.secret_id
-            && matches!(
-                entry.job.status,
-                ProbeJobStatus::Pending | ProbeJobStatus::Leased
-            )
-            && requested_ids.contains(&secret_id)
-        {
-            usage_by_secret
-                .entry(secret_id)
-                .or_default()
-                .push(SecretUsageRef {
-                    resource_kind: "probe_job".to_owned(),
-                    resource_id: entry.job.id,
-                    resource_name: format!("{} ({})", entry.target.connector_kind, entry.job.id),
-                });
+        if matches!(
+            entry.job.status,
+            ProbeJobStatus::Pending | ProbeJobStatus::Leased
+        ) {
+            for secret_id in [entry.target.secret_id, entry.target.ssh_tunnel_secret_id]
+                .into_iter()
+                .flatten()
+            {
+                if requested_ids.contains(&secret_id) {
+                    usage_by_secret
+                        .entry(secret_id)
+                        .or_default()
+                        .push(SecretUsageRef {
+                            resource_kind: "probe_job".to_owned(),
+                            resource_id: entry.job.id,
+                            resource_name: format!(
+                                "{} ({})",
+                                entry.target.connector_kind, entry.job.id
+                            ),
+                        });
+                }
+            }
         }
     }
 
@@ -538,7 +781,9 @@ fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsag
     let mut refs: Vec<SecretUsageRef> = guard
         .connections
         .values()
-        .filter(|conn| conn.secret_id == Some(secret_id))
+        .filter(|conn| {
+            conn.secret_id == Some(secret_id) || conn.ssh_tunnel_secret_id == Some(secret_id)
+        })
         .map(|conn| SecretUsageRef {
             resource_kind: "connection".to_owned(),
             resource_id: conn.id,
@@ -548,7 +793,10 @@ fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsag
             guard
                 .sinks
                 .values()
-                .filter(|sink| sink.secret_id == Some(secret_id))
+                .filter(|sink| {
+                    sink.secret_id == Some(secret_id)
+                        || sink.ssh_tunnel_secret_id == Some(secret_id)
+                })
                 .map(|sink| SecretUsageRef {
                     resource_kind: "sink".to_owned(),
                     resource_id: sink.id,
@@ -568,10 +816,28 @@ fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsag
         )
         .chain(
             guard
+                .smtp_settings
+                .configured
+                .then_some(guard.smtp_settings.secret_id)
+                .flatten()
+                .filter(|&id| id == secret_id)
+                .map(|_| SecretUsageRef {
+                    resource_kind: "smtp_settings".to_owned(),
+                    resource_id: Uuid::nil(),
+                    resource_name: guard
+                        .smtp_settings
+                        .host
+                        .clone()
+                        .unwrap_or_else(|| "Workspace SMTP Relay".to_owned()),
+                }),
+        )
+        .chain(
+            guard
                 .probe_jobs
                 .values()
                 .filter(|entry| {
-                    entry.target.secret_id == Some(secret_id)
+                    (entry.target.secret_id == Some(secret_id)
+                        || entry.target.ssh_tunnel_secret_id == Some(secret_id))
                         && matches!(
                             entry.job.status,
                             ProbeJobStatus::Pending | ProbeJobStatus::Leased
@@ -1982,6 +2248,7 @@ struct StoreInner {
     lineage: BTreeMap<Uuid, BTreeMap<LineageEdgeKey, LineageEdge>>,
     compliance_reports: BTreeMap<Uuid, ComplianceReport>,
     notification_channels: BTreeMap<Uuid, NotificationChannel>,
+    smtp_settings: WorkspaceSmtpSettings,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -2227,6 +2494,7 @@ impl StoreInner {
             lineage: BTreeMap::new(),
             compliance_reports: BTreeMap::new(),
             notification_channels: BTreeMap::new(),
+            smtp_settings: WorkspaceSmtpSettings::default(),
         }
     }
 
@@ -3664,10 +3932,29 @@ impl StoreInner {
                 })
         });
 
+        let wrapped_ssh_tunnel_secret = target.ssh_tunnel_secret_id.and_then(|sid| {
+            self.secrets
+                .get(&sid)
+                .filter(|stored| is_allowed_ssh_tunnel_secret_purpose(&stored.meta.purpose))
+                .and_then(|stored| match &stored.material {
+                    StoredSecretMaterial::Envelope(wrapped)
+                        if is_allowed_ssh_tunnel_secret_purpose(
+                            &wrapped.expose_secret().purpose,
+                        ) =>
+                    {
+                        Some(wrapped.expose_secret().clone())
+                    }
+                    StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped { .. } => {
+                        None
+                    }
+                })
+        });
+
         Ok(Some(LeasedProbeJob {
             job,
             target,
             wrapped_secret,
+            wrapped_ssh_tunnel_secret,
         }))
     }
 
@@ -4545,6 +4832,214 @@ async fn run_audit_worker(
 #[cfg(test)]
 type AuditVerifyBlockingGate = (Arc<std::sync::Barrier>, Arc<std::sync::Barrier>);
 
+/// Maximum length (in Unicode scalar values) retained for a tracked `worker_id`.
+const MAX_TRACKED_WORKER_ID_CHARS: usize = 128;
+
+#[derive(Debug, Clone)]
+struct TrackedWorker {
+    worker_id: String,
+    first_seen_at: Timestamp,
+    last_seen_at: Timestamp,
+    activity_kind: WorkerActivityKind,
+    active_job_id: Option<String>,
+    last_announced_status: WorkerHealthStatus,
+}
+
+#[derive(Debug, Default)]
+struct WorkerRegistry {
+    workers: BTreeMap<String, TrackedWorker>,
+}
+
+fn derive_worker_health(last_seen_at: Timestamp, now: Timestamp) -> WorkerHealthStatus {
+    let elapsed_secs = now.duration_since(last_seen_at).as_secs();
+    if elapsed_secs <= WORKER_ONLINE_THRESHOLD_SECS {
+        WorkerHealthStatus::Online
+    } else if elapsed_secs <= WORKER_STALE_THRESHOLD_SECS {
+        WorkerHealthStatus::Stale
+    } else {
+        WorkerHealthStatus::Offline
+    }
+}
+
+fn worker_status_sort_rank(status: WorkerHealthStatus) -> u8 {
+    match status {
+        WorkerHealthStatus::Online => 0,
+        WorkerHealthStatus::Stale => 1,
+        WorkerHealthStatus::Offline => 2,
+    }
+}
+
+impl WorkerRegistry {
+    fn evict_expired(&mut self, now: Timestamp) {
+        self.workers.retain(|_, worker| {
+            now.duration_since(worker.last_seen_at).as_secs() <= WORKER_EVICTION_TTL_SECS
+        });
+    }
+
+    fn record_activity(
+        &mut self,
+        raw_worker_id: &str,
+        activity_kind: WorkerActivityKind,
+        active_job_id: Option<String>,
+        now: Timestamp,
+    ) -> Option<WorkerFleetTransition> {
+        let trimmed = raw_worker_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let worker_id: String = trimmed.chars().take(MAX_TRACKED_WORKER_ID_CHARS).collect();
+        self.evict_expired(now);
+
+        if let Some(existing) = self.workers.get_mut(&worker_id) {
+            let derived_prev = derive_worker_health(existing.last_seen_at, now);
+            let was_offline = existing.last_announced_status == WorkerHealthStatus::Offline
+                || derived_prev == WorkerHealthStatus::Offline;
+            let recovered = existing.last_announced_status != WorkerHealthStatus::Online
+                || derived_prev != WorkerHealthStatus::Online;
+
+            if was_offline {
+                existing.first_seen_at = now;
+            }
+            existing.last_seen_at = now;
+            existing.activity_kind = activity_kind;
+            existing.active_job_id = active_job_id;
+            existing.last_announced_status = WorkerHealthStatus::Online;
+
+            return recovered.then_some(WorkerFleetTransition::Recovered { worker_id });
+        }
+
+        if self.workers.len() >= MAX_TRACKED_WORKERS
+            && let Some(evict_key) = self
+                .workers
+                .iter()
+                .max_by_key(|(_, w)| {
+                    let status = derive_worker_health(w.last_seen_at, now);
+                    (worker_status_sort_rank(status), Reverse(w.last_seen_at))
+                })
+                .map(|(k, _)| k.clone())
+        {
+            self.workers.remove(&evict_key);
+        }
+
+        self.workers.insert(
+            worker_id.clone(),
+            TrackedWorker {
+                worker_id: worker_id.clone(),
+                first_seen_at: now,
+                last_seen_at: now,
+                activity_kind,
+                active_job_id,
+                last_announced_status: WorkerHealthStatus::Online,
+            },
+        );
+        Some(WorkerFleetTransition::Joined { worker_id })
+    }
+
+    fn reconcile(&mut self, now: Timestamp) -> Vec<WorkerFleetTransition> {
+        let mut transitions = Vec::new();
+        for worker in self.workers.values_mut() {
+            let current = derive_worker_health(worker.last_seen_at, now);
+            if current != worker.last_announced_status {
+                match current {
+                    WorkerHealthStatus::Stale => {
+                        transitions.push(WorkerFleetTransition::BecameStale {
+                            worker_id: worker.worker_id.clone(),
+                        });
+                    }
+                    WorkerHealthStatus::Offline => {
+                        transitions.push(WorkerFleetTransition::WentOffline {
+                            worker_id: worker.worker_id.clone(),
+                        });
+                        worker.activity_kind = WorkerActivityKind::Idle;
+                        worker.active_job_id = None;
+                    }
+                    WorkerHealthStatus::Online => {}
+                }
+                worker.last_announced_status = current;
+            }
+        }
+        self.evict_expired(now);
+        transitions
+    }
+
+    fn summary(&self, now: Timestamp) -> WorkerFleetSummary {
+        let mut active_workers_count: u32 = 0;
+        let mut stale_workers_count: u32 = 0;
+        let mut last_worker_seen_at: Option<Timestamp> = None;
+
+        for worker in self.workers.values() {
+            if now.duration_since(worker.last_seen_at).as_secs() > WORKER_EVICTION_TTL_SECS {
+                continue;
+            }
+            match derive_worker_health(worker.last_seen_at, now) {
+                WorkerHealthStatus::Online => {
+                    active_workers_count = active_workers_count.saturating_add(1);
+                }
+                WorkerHealthStatus::Stale => {
+                    stale_workers_count = stale_workers_count.saturating_add(1);
+                }
+                WorkerHealthStatus::Offline => {}
+            }
+            last_worker_seen_at = Some(match last_worker_seen_at {
+                Some(prev) if prev >= worker.last_seen_at => prev,
+                _ => worker.last_seen_at,
+            });
+        }
+
+        let fleet_status = if stale_workers_count > 0 {
+            WorkerFleetStatus::Degraded
+        } else if active_workers_count > 0 {
+            WorkerFleetStatus::Healthy
+        } else {
+            WorkerFleetStatus::Offline
+        };
+
+        WorkerFleetSummary {
+            active_workers_count,
+            stale_workers_count,
+            fleet_status,
+            last_worker_seen_at,
+        }
+    }
+
+    fn list(&self, now: Timestamp) -> Vec<WorkerStatus> {
+        let mut out: Vec<WorkerStatus> = self
+            .workers
+            .values()
+            .filter(|w| now.duration_since(w.last_seen_at).as_secs() <= WORKER_EVICTION_TTL_SECS)
+            .map(|w| {
+                let status = derive_worker_health(w.last_seen_at, now);
+                let (uptime_secs, activity_kind, active_job_id) =
+                    if status == WorkerHealthStatus::Offline {
+                        (0, WorkerActivityKind::Idle, None)
+                    } else {
+                        let secs = now.duration_since(w.first_seen_at).as_secs().max(0);
+                        (
+                            u64::try_from(secs).unwrap_or(0),
+                            w.activity_kind,
+                            w.active_job_id.clone(),
+                        )
+                    };
+                WorkerStatus {
+                    worker_id: w.worker_id.clone(),
+                    status,
+                    first_seen_at: w.first_seen_at,
+                    last_seen_at: w.last_seen_at,
+                    uptime_secs,
+                    activity_kind,
+                    active_job_id,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            worker_status_sort_rank(a.status)
+                .cmp(&worker_status_sort_rank(b.status))
+                .then_with(|| a.worker_id.cmp(&b.worker_id))
+        });
+        out
+    }
+}
+
 /// Thread-safe in-memory implementation of [`MetadataStore`].
 #[derive(Clone)]
 pub struct InMemoryStore {
@@ -4565,6 +5060,7 @@ pub struct InMemoryStore {
     token_last_used_write_count: Arc<AtomicUsize>,
     allowed_backup_dir: Option<PathBuf>,
     notification_deliveries: Arc<StdMutex<VecDeque<NotificationDelivery>>>,
+    worker_registry: Arc<RwLock<WorkerRegistry>>,
     #[cfg(test)]
     audit_verify_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
     #[cfg(test)]
@@ -4690,6 +5186,7 @@ impl InMemoryStore {
             token_last_used_write_count: Arc::new(AtomicUsize::new(0)),
             allowed_backup_dir: None,
             notification_deliveries: Arc::new(StdMutex::new(VecDeque::new())),
+            worker_registry: Arc::new(RwLock::new(WorkerRegistry::default())),
             #[cfg(test)]
             audit_verify_blocking_gate: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -4713,6 +5210,89 @@ impl InMemoryStore {
     pub fn with_allowed_backup_dir(mut self, dir: PathBuf) -> Self {
         self.allowed_backup_dir = Some(dir);
         self
+    }
+
+    /// Seed the workspace SMTP relay settings during server startup (from CLI flags).
+    ///
+    /// When `password` is supplied, it is immediately envelope-encrypted using the store's
+    /// [`KekProvider`] under the `smtp_credential` secret purpose so plaintext credentials are
+    /// never retained in memory or exposed via the API.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Validation`] if any SMTP setting fails validation, or
+    /// [`ServerError::Internal`] if KEK envelope encryption fails.
+    pub async fn configure_startup_smtp_relay(
+        &self,
+        host: &str,
+        port: u16,
+        tls_mode: crate::models::SmtpTlsMode,
+        from_address: &str,
+        username: Option<&str>,
+        password: Option<SecretBytes>,
+    ) -> Result<WorkspaceSmtpSettings> {
+        let host = validate_smtp_host(host)?;
+        let port = validate_smtp_port(port)?;
+        let from_address = validate_email_address(from_address, "SMTP sender address")?;
+        let username = validate_smtp_username(username)?;
+
+        let wrapped_secret = match password {
+            Some(secret_bytes) => {
+                let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+                let kek_id = self
+                    .kek_provider
+                    .active_kek_id()
+                    .await
+                    .map_err(map_key_error)?;
+                let wrapped = cipher
+                    .wrap_secret(&kek_id, "smtp_credential", secret_bytes.expose_secret())
+                    .await
+                    .map_err(map_key_error)?;
+                Some((kek_id, wrapped))
+            }
+            None => None,
+        };
+
+        let mut guard = self.write()?;
+        let now = Timestamp::now();
+        let secret_id = if let Some((kek_id, wrapped)) = wrapped_secret {
+            let id = Uuid::new_v4();
+            let meta = SecretRef {
+                id,
+                name: "startup-smtp-relay-credential".to_owned(),
+                purpose: "smtp_credential".to_owned(),
+                kek_id,
+                algorithm: "AES-256-GCM".to_owned(),
+                version: 1,
+                created_by: None,
+                created_at: now,
+                rotated_at: None,
+                used_by: Vec::new(),
+            };
+            guard.secrets.insert(
+                id,
+                StoredSecret {
+                    meta,
+                    material: StoredSecretMaterial::Envelope(Sensitive::new(wrapped)),
+                    bound_target: None,
+                },
+            );
+            Some(id)
+        } else {
+            None
+        };
+
+        let settings = WorkspaceSmtpSettings {
+            configured: true,
+            host: Some(host),
+            port: Some(port),
+            tls_mode: Some(tls_mode),
+            from_address: Some(from_address),
+            username,
+            secret_id,
+            updated_at: Some(now),
+        };
+        guard.smtp_settings = settings.clone();
+        Ok(settings)
     }
 
     /// Test helper: unwrap a stored ADR 0008 envelope secret using the store's [`KekProvider`].
@@ -4902,6 +5482,7 @@ impl InMemoryStore {
             backup_lsn,
             content_hash: Some(content_hash),
             discovered_at: Timestamp::now(),
+            is_sample: false,
         };
         guard.insert_snapshot(snapshot.clone());
         guard.index_snapshot_catalog(&snapshot, &tables);
@@ -4980,9 +5561,11 @@ impl InMemoryStore {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                     created_by: Some(actor_id),
                     created_at: now,
                     latest_snapshot_id: None,
+                    is_sample: false,
                 },
             );
         }
@@ -4994,9 +5577,11 @@ impl InMemoryStore {
                 kind: "clickhouse".to_owned(),
                 config: json!({}),
                 secret_id: None,
+                ssh_tunnel_secret_id: None,
                 object_store_url: None,
                 created_by: Some(actor_id),
                 created_at: now,
+                is_sample: false,
             },
         );
 
@@ -5730,6 +6315,7 @@ impl InMemoryStore {
                 backup_lsn: req.backup_lsn,
                 content_hash: Some(content_hash),
                 discovered_at: now,
+                is_sample: false,
             };
             guard.insert_snapshot(snapshot.clone());
             guard.index_snapshot_catalog(&snapshot, &new_tables);
@@ -6165,10 +6751,17 @@ impl MetadataStore for InMemoryStore {
                     req.name
                 )));
             }
+            validate_connector_ssh_tunnel_fields(
+                ProbeJobTargetKind::Connection,
+                &req.kind,
+                &req.config,
+                req.ssh_tunnel_secret_id,
+            )?;
             validate_and_record_credential_secret_binding(
                 guard,
                 actor,
                 req.secret_id,
+                req.ssh_tunnel_secret_id,
                 CredentialSecretTarget {
                     target_kind: ProbeJobTargetKind::Connection,
                     connector_kind: &req.kind,
@@ -6183,9 +6776,11 @@ impl MetadataStore for InMemoryStore {
                 kind: req.kind,
                 config: req.config,
                 secret_id: req.secret_id,
+                ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
                 created_by: Some(actor.id()),
                 created_at: Timestamp::now(),
                 latest_snapshot_id: None,
+                is_sample: false,
             };
             guard.connections.insert(conn.id, conn.clone());
             let audit_event = AuditEvent {
@@ -6255,6 +6850,16 @@ impl MetadataStore for InMemoryStore {
                 Some(opt) => opt,
                 None => existing.secret_id,
             };
+            let next_ssh_tunnel_secret_id = match req.ssh_tunnel_secret_id {
+                Some(opt) => opt,
+                None => existing.ssh_tunnel_secret_id,
+            };
+            validate_connector_ssh_tunnel_fields(
+                ProbeJobTargetKind::Connection,
+                &next_kind,
+                &next_config,
+                next_ssh_tunnel_secret_id,
+            )?;
             if guard
                 .connections
                 .values()
@@ -6268,6 +6873,7 @@ impl MetadataStore for InMemoryStore {
                 guard,
                 actor,
                 next_secret_id,
+                next_ssh_tunnel_secret_id,
                 CredentialSecretTarget {
                     target_kind: ProbeJobTargetKind::Connection,
                     connector_kind: &next_kind,
@@ -6282,9 +6888,11 @@ impl MetadataStore for InMemoryStore {
                 kind: next_kind,
                 config: next_config,
                 secret_id: next_secret_id,
+                ssh_tunnel_secret_id: next_ssh_tunnel_secret_id,
                 created_by: existing.created_by,
                 created_at: existing.created_at,
                 latest_snapshot_id: None,
+                is_sample: existing.is_sample,
             };
             guard.connections.insert(connection_id, updated.clone());
             let hydrated = guard.connection_with_latest_snapshot(&updated);
@@ -6435,10 +7043,17 @@ impl MetadataStore for InMemoryStore {
                     req.name
                 )));
             }
+            validate_connector_ssh_tunnel_fields(
+                ProbeJobTargetKind::Sink,
+                &req.kind,
+                &req.config,
+                req.ssh_tunnel_secret_id,
+            )?;
             validate_and_record_credential_secret_binding(
                 guard,
                 actor,
                 req.secret_id,
+                req.ssh_tunnel_secret_id,
                 CredentialSecretTarget {
                     target_kind: ProbeJobTargetKind::Sink,
                     connector_kind: &req.kind,
@@ -6454,8 +7069,10 @@ impl MetadataStore for InMemoryStore {
                 object_store_url: req.object_store_url,
                 config: req.config,
                 secret_id: req.secret_id,
+                ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
                 created_by: Some(actor.id()),
                 created_at: Timestamp::now(),
+                is_sample: false,
             };
             guard.sinks.insert(sink.id, sink.clone());
             let audit_event = AuditEvent {
@@ -6528,6 +7145,16 @@ impl MetadataStore for InMemoryStore {
                 Some(opt) => opt,
                 None => existing.secret_id,
             };
+            let next_ssh_tunnel_secret_id = match req.ssh_tunnel_secret_id {
+                Some(opt) => opt,
+                None => existing.ssh_tunnel_secret_id,
+            };
+            validate_connector_ssh_tunnel_fields(
+                ProbeJobTargetKind::Sink,
+                &next_kind,
+                &next_config,
+                next_ssh_tunnel_secret_id,
+            )?;
             if guard
                 .sinks
                 .values()
@@ -6541,6 +7168,7 @@ impl MetadataStore for InMemoryStore {
                 guard,
                 actor,
                 next_secret_id,
+                next_ssh_tunnel_secret_id,
                 CredentialSecretTarget {
                     target_kind: ProbeJobTargetKind::Sink,
                     connector_kind: &next_kind,
@@ -6556,8 +7184,10 @@ impl MetadataStore for InMemoryStore {
                 object_store_url: next_object_store_url,
                 config: next_config,
                 secret_id: next_secret_id,
+                ssh_tunnel_secret_id: next_ssh_tunnel_secret_id,
                 created_by: existing.created_by,
                 created_at: existing.created_at,
+                is_sample: existing.is_sample,
             };
             guard.sinks.insert(sink_id, updated.clone());
             let audit_event = AuditEvent {
@@ -6619,6 +7249,274 @@ impl MetadataStore for InMemoryStore {
                 DeleteSinkResponse {
                     sink_id,
                     deleted: true,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn seed_sample_dataset(
+        &self,
+        actor: Option<&AuthUser>,
+    ) -> Result<SeedSampleDatasetResponse> {
+        self.audited_write_optional(|guard| {
+            let now = Timestamp::now();
+            let actor_id = actor.map(AuthUser::id);
+
+            if guard
+                .connections
+                .values()
+                .any(|c| c.id != SAMPLE_CONNECTION_ID && c.name == SAMPLE_CONNECTION_NAME)
+            {
+                return Err(ServerError::Conflict(format!(
+                    "cannot seed sample dataset because a non-sample connection named `{SAMPLE_CONNECTION_NAME}` already exists"
+                )));
+            }
+            if guard
+                .sinks
+                .values()
+                .any(|s| s.id != SAMPLE_SINK_ID && s.name == SAMPLE_SINK_NAME)
+            {
+                return Err(ServerError::Conflict(format!(
+                    "cannot seed sample dataset because a non-sample sink named `{SAMPLE_SINK_NAME}` already exists"
+                )));
+            }
+
+            let mut created = false;
+
+            if !guard.connections.contains_key(&SAMPLE_CONNECTION_ID) {
+                let conn = build_sample_connection(now, actor_id);
+                guard.connections.insert(conn.id, conn);
+                created = true;
+            }
+
+            if !guard.sinks.contains_key(&SAMPLE_SINK_ID) {
+                let sink = build_sample_sink(now, actor_id);
+                guard.sinks.insert(sink.id, sink);
+                created = true;
+            }
+
+            if !guard.snapshots.contains_key(&SAMPLE_SNAPSHOT_ID) {
+                let snapshot = build_sample_snapshot(now);
+                let tables = build_sample_catalog_tables();
+                let suggestions = build_sample_suggestions(&tables);
+                guard.insert_snapshot(snapshot.clone());
+                guard.index_snapshot_catalog(&snapshot, &tables);
+                guard.catalog_tables.insert(snapshot.id, Arc::new(tables));
+                for (suggestion, unmasked) in suggestions {
+                    guard.insert_suggestion(suggestion, unmasked);
+                }
+                created = true;
+            }
+
+            if !guard.discovery_jobs.contains_key(&SAMPLE_DISCOVERY_JOB_ID) {
+                let job = build_sample_discovery_job(now, actor_id);
+                let job_key = (job.created_at, job.id);
+                guard.discovery_jobs.insert(job.id, job);
+                guard
+                    .discovery_jobs_by_connection
+                    .entry(SAMPLE_CONNECTION_ID)
+                    .or_default()
+                    .insert(job_key);
+                guard.terminal_discovery_jobs.insert(job_key);
+            }
+
+            let connection = guard
+                .connections
+                .get(&SAMPLE_CONNECTION_ID)
+                .map(|c| guard.connection_with_latest_snapshot(c))
+                .ok_or_else(|| ServerError::Internal("sample connection missing after seed".to_owned()))?;
+            let sink = guard
+                .sinks
+                .get(&SAMPLE_SINK_ID)
+                .cloned()
+                .ok_or_else(|| ServerError::Internal("sample sink missing after seed".to_owned()))?;
+            let snapshot = guard
+                .snapshots
+                .get(&SAMPLE_SNAPSHOT_ID)
+                .cloned()
+                .ok_or_else(|| ServerError::Internal("sample snapshot missing after seed".to_owned()))?;
+
+            let audit_event = if created {
+                Some(AuditEvent {
+                    actor_id,
+                    actor_role: actor.map_or_else(|| "system".to_owned(), AuthUser::primary_role_label),
+                    action: "onboarding.sample_dataset.seed".to_owned(),
+                    resource_kind: "sample_dataset".to_owned(),
+                    resource_id: SAMPLE_CONNECTION_ID.to_string(),
+                    metadata: json!({
+                        "connection_id": connection.id,
+                        "sink_id": sink.id,
+                        "snapshot_id": snapshot.id,
+                        "tables_count": SAMPLE_TABLES_COUNT,
+                        "suggestions_count": SAMPLE_SUGGESTIONS_COUNT,
+                    }),
+                })
+            } else {
+                None
+            };
+
+            Ok((
+                SeedSampleDatasetResponse {
+                    created,
+                    connection,
+                    sink,
+                    snapshot,
+                    tables_count: SAMPLE_TABLES_COUNT,
+                    suggestions_count: SAMPLE_SUGGESTIONS_COUNT,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn delete_sample_dataset(&self, actor: &AuthUser) -> Result<DeleteSampleDatasetResponse> {
+        self.audited_write_optional(|guard| {
+            let sample_conn_ids: Vec<Uuid> = guard
+                .connections
+                .values()
+                .filter(|c| c.is_sample)
+                .map(|c| c.id)
+                .collect();
+            let sample_sink_ids: Vec<Uuid> = guard
+                .sinks
+                .values()
+                .filter(|s| s.is_sample)
+                .map(|s| s.id)
+                .collect();
+            let sample_snap_ids: Vec<Uuid> = guard
+                .snapshots
+                .values()
+                .filter(|s| s.is_sample || sample_conn_ids.contains(&s.connection_id))
+                .map(|s| s.id)
+                .collect();
+
+            let mut suggestions_deleted: u32 = 0;
+
+            for snap_id in &sample_snap_ids {
+                if let Some(snap) = guard.snapshots.remove(snap_id) {
+                    if let Some(entries) =
+                        guard.snapshots_by_connection.get_mut(&snap.connection_id)
+                    {
+                        entries.remove(&(snap.discovered_at, snap.id));
+                        if entries.is_empty() {
+                            guard.snapshots_by_connection.remove(&snap.connection_id);
+                        }
+                    }
+                    guard
+                        .snapshot_keys_by_connection
+                        .remove(&(snap.connection_id, snap.snapshot_key));
+                }
+
+                if let Some(tables) = guard.catalog_tables.remove(snap_id) {
+                    for table in tables.iter() {
+                        for col in &table.columns {
+                            guard.column_locations.remove(&col.id);
+                            guard.classifications.remove(&col.id);
+                        }
+                    }
+                }
+
+                if let Some(order_keys) = guard.suggestions_by_snapshot.remove(snap_id) {
+                    for (_, _, sug_id) in order_keys {
+                        if guard.suggestions.remove(&sug_id).is_some() {
+                            suggestions_deleted = suggestions_deleted.saturating_add(1);
+                        }
+                        guard.unmasked_samples.remove(&sug_id);
+                        guard.classification_sample_secret_ids.remove(&sug_id);
+                    }
+                }
+
+                if let Some(change_ids) = guard.schema_changes_by_snapshot.remove(snap_id) {
+                    for change_id in change_ids {
+                        if let Some(change) = guard.schema_changes.remove(&change_id) {
+                            let key = schema_change_order_key(&change);
+                            guard.schema_changes_ordered.remove(&key);
+                            if let Some(entries) = guard
+                                .schema_changes_by_connection
+                                .get_mut(&change.connection_id)
+                            {
+                                entries.remove(&key);
+                                if entries.is_empty() {
+                                    guard
+                                        .schema_changes_by_connection
+                                        .remove(&change.connection_id);
+                                }
+                            }
+                            if let Some(unresolved) = guard
+                                .unresolved_schema_changes_by_connection
+                                .get_mut(&change.connection_id)
+                            {
+                                unresolved.remove(&change_id);
+                                if unresolved.is_empty() {
+                                    guard
+                                        .unresolved_schema_changes_by_connection
+                                        .remove(&change.connection_id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for conn_id in &sample_conn_ids {
+                guard.connections.remove(conn_id);
+                guard.latest_classifications_by_connection.remove(conn_id);
+                guard.active_discovery_by_connection.remove(conn_id);
+                if let Some(job_keys) = guard.discovery_jobs_by_connection.remove(conn_id) {
+                    for job_key @ (_, job_id) in job_keys {
+                        if let Some(job) = guard.discovery_jobs.remove(&job_id) {
+                            guard
+                                .pending_discovery_jobs
+                                .remove(&(job.created_at, job.id));
+                            if let Some(exp) = job.lease_expires_at {
+                                guard.discovery_lease_expiries.remove(&(exp, job.id));
+                            }
+                        }
+                        guard.terminal_discovery_jobs.remove(&job_key);
+                    }
+                }
+            }
+
+            for sink_id in &sample_sink_ids {
+                guard.sinks.remove(sink_id);
+            }
+
+            let connections_deleted = u32::try_from(sample_conn_ids.len()).unwrap_or(u32::MAX);
+            let sinks_deleted = u32::try_from(sample_sink_ids.len()).unwrap_or(u32::MAX);
+            let snapshots_deleted = u32::try_from(sample_snap_ids.len()).unwrap_or(u32::MAX);
+            let deleted = connections_deleted > 0
+                || sinks_deleted > 0
+                || snapshots_deleted > 0
+                || suggestions_deleted > 0;
+
+            let audit_event = if deleted {
+                Some(AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "onboarding.sample_dataset.delete".to_owned(),
+                    resource_kind: "sample_dataset".to_owned(),
+                    resource_id: SAMPLE_CONNECTION_ID.to_string(),
+                    metadata: json!({
+                        "connections_deleted": connections_deleted,
+                        "sinks_deleted": sinks_deleted,
+                        "snapshots_deleted": snapshots_deleted,
+                        "suggestions_deleted": suggestions_deleted,
+                    }),
+                })
+            } else {
+                None
+            };
+
+            Ok((
+                DeleteSampleDatasetResponse {
+                    deleted,
+                    connections_deleted,
+                    sinks_deleted,
+                    snapshots_deleted,
+                    suggestions_deleted,
                 },
                 audit_event,
             ))
@@ -7205,14 +8103,20 @@ impl MetadataStore for InMemoryStore {
         connection_id: Uuid,
     ) -> Result<DiscoveryJob> {
         self.audited_write(|guard| {
-            let connection_name = guard
+            let conn = guard
                 .connections
                 .get(&connection_id)
-                .map(|c| c.name.clone())
                 .ok_or(ServerError::NotFound {
                     resource: "connection",
                     id: connection_id.to_string(),
                 })?;
+            if conn.is_sample {
+                return Err(ServerError::Validation(
+                    "synthetic sample connections use pre-seeded snapshots and do not run external worker discovery scans"
+                        .to_owned(),
+                ));
+            }
+            let connection_name = conn.name.clone();
 
             let now = Timestamp::now();
             let _ = guard.reap_expired_pending_discovery_jobs(now);
@@ -7371,6 +8275,44 @@ impl MetadataStore for InMemoryStore {
         }
         let mut guard = self.write()?;
         Ok(guard.reap_expired_pending_discovery_jobs(now))
+    }
+
+    async fn record_worker_activity(
+        &self,
+        worker_id: &str,
+        activity_kind: WorkerActivityKind,
+        active_job_id: Option<String>,
+        now: Timestamp,
+    ) -> Result<Option<WorkerFleetTransition>> {
+        let mut guard = self
+            .worker_registry
+            .write()
+            .map_err(|_| ServerError::Internal("worker registry lock poisoned".to_owned()))?;
+        Ok(guard.record_activity(worker_id, activity_kind, active_job_id, now))
+    }
+
+    async fn worker_fleet_summary(&self, now: Timestamp) -> Result<WorkerFleetSummary> {
+        let guard = self
+            .worker_registry
+            .read()
+            .map_err(|_| ServerError::Internal("worker registry lock poisoned".to_owned()))?;
+        Ok(guard.summary(now))
+    }
+
+    async fn list_workers(&self, now: Timestamp) -> Result<Vec<WorkerStatus>> {
+        let guard = self
+            .worker_registry
+            .read()
+            .map_err(|_| ServerError::Internal("worker registry lock poisoned".to_owned()))?;
+        Ok(guard.list(now))
+    }
+
+    async fn reconcile_worker_fleet(&self, now: Timestamp) -> Result<Vec<WorkerFleetTransition>> {
+        let mut guard = self
+            .worker_registry
+            .write()
+            .map_err(|_| ServerError::Internal("worker registry lock poisoned".to_owned()))?;
+        Ok(guard.reconcile(now))
     }
 
     async fn lease_next_discovery_job(
@@ -14607,7 +15549,26 @@ impl MetadataStore for InMemoryStore {
         req: CreateNotificationChannelRequest,
     ) -> Result<NotificationChannel> {
         let name = validate_notification_channel_name(&req.name)?;
-        let url = validate_notification_webhook_url(&req.url)?;
+        let (url, recipients) = match req.kind {
+            NotificationChannelKind::Email => {
+                if !req.url.trim().is_empty() {
+                    return Err(ServerError::Validation(
+                        "email notification channels must not specify a webhook URL".to_owned(),
+                    ));
+                }
+                let validated_recipients = validate_notification_email_recipients(&req.recipients)?;
+                (String::new(), validated_recipients)
+            }
+            NotificationChannelKind::GenericWebhook | NotificationChannelKind::SlackWebhook => {
+                if !req.recipients.is_empty() {
+                    return Err(ServerError::Validation(
+                        "recipients are only supported for `email` notification channels"
+                            .to_owned(),
+                    ));
+                }
+                (validate_notification_webhook_url(&req.url)?, Vec::new())
+            }
+        };
         let events = validate_notification_events(&req.events)?;
         let pipeline_ids = validate_notification_pipeline_ids(&req.pipeline_ids)?;
         let environments = validate_notification_environments(&req.environments);
@@ -14649,6 +15610,7 @@ impl MetadataStore for InMemoryStore {
                 name,
                 kind: req.kind,
                 url,
+                recipients,
                 events,
                 pipeline_ids,
                 environments,
@@ -14671,6 +15633,7 @@ impl MetadataStore for InMemoryStore {
                     "kind": channel.kind,
                     "enabled": channel.enabled,
                     "events_count": channel.events.len(),
+                    "recipients_count": channel.recipients.len(),
                     "pipeline_ids_count": channel.pipeline_ids.len(),
                     "environments": channel.environments,
                     "signed": channel.secret_id.is_some(),
@@ -14691,10 +15654,6 @@ impl MetadataStore for InMemoryStore {
             Some(ref raw) => Some(validate_notification_channel_name(raw)?),
             None => None,
         };
-        let next_url = match req.url {
-            Some(ref raw) => Some(validate_notification_webhook_url(raw)?),
-            None => None,
-        };
         let next_events = match req.events {
             Some(ref evs) => Some(validate_notification_events(evs)?),
             None => None,
@@ -14709,20 +15668,54 @@ impl MetadataStore for InMemoryStore {
             .map(validate_notification_environments);
 
         self.audited_write(|guard| {
-            let (existing_kind, existing_url, existing_secret_id) = guard
+            let (existing_kind, existing_url, existing_recipients, existing_secret_id) = guard
                 .notification_channels
                 .get(&channel_id)
-                .map(|existing| (existing.kind, existing.url.clone(), existing.secret_id))
+                .map(|existing| {
+                    (
+                        existing.kind,
+                        existing.url.clone(),
+                        existing.recipients.clone(),
+                        existing.secret_id,
+                    )
+                })
                 .ok_or_else(|| ServerError::NotFound {
                     resource: "notification_channel",
                     id: channel_id.to_string(),
                 })?;
             let next_kind = req.kind.unwrap_or(existing_kind);
+            let (validated_url, validated_recipients) = match next_kind {
+                NotificationChannelKind::Email => {
+                    if let Some(ref raw_url) = req.url
+                        && !raw_url.trim().is_empty()
+                    {
+                        return Err(ServerError::Validation(
+                            "email notification channels must not specify a webhook URL".to_owned(),
+                        ));
+                    }
+                    let raw_recipients = req.recipients.as_deref().unwrap_or(&existing_recipients);
+                    let recipients = validate_notification_email_recipients(raw_recipients)?;
+                    (String::new(), recipients)
+                }
+                NotificationChannelKind::GenericWebhook | NotificationChannelKind::SlackWebhook => {
+                    if let Some(ref raw_recipients) = req.recipients
+                        && !raw_recipients.is_empty()
+                    {
+                        return Err(ServerError::Validation(
+                            "recipients are only supported for `email` notification channels"
+                                .to_owned(),
+                        ));
+                    }
+                    let raw_url = req.url.as_deref().unwrap_or(&existing_url);
+                    let url = validate_notification_webhook_url(raw_url)?;
+                    (url, Vec::new())
+                }
+            };
             let next_secret_id = match req.secret_id {
                 Some(opt) => opt,
                 None => existing_secret_id,
             };
-            let url_changed = next_url.as_ref().is_some_and(|u| u != &existing_url);
+            let url_changed = validated_url != existing_url;
             validate_notification_secret_reference(
                 guard,
                 actor,
@@ -14762,12 +15755,9 @@ impl MetadataStore for InMemoryStore {
                 if let Some(name) = next_name {
                     entry.name = name;
                 }
-                if let Some(kind) = req.kind {
-                    entry.kind = kind;
-                }
-                if let Some(url) = next_url {
-                    entry.url = url;
-                }
+                entry.kind = next_kind;
+                entry.url = validated_url;
+                entry.recipients = validated_recipients;
                 if let Some(events) = next_events {
                     entry.events = events;
                 }
@@ -14797,6 +15787,7 @@ impl MetadataStore for InMemoryStore {
                     "kind": updated.kind,
                     "enabled": updated.enabled,
                     "events_count": updated.events.len(),
+                    "recipients_count": updated.recipients.len(),
                     "pipeline_ids_count": updated.pipeline_ids.len(),
                     "environments": updated.environments,
                     "signed": updated.secret_id.is_some(),
@@ -14935,6 +15926,86 @@ impl MetadataStore for InMemoryStore {
         };
         let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
         cipher.unwrap_secret(&wrapped).await.map_err(map_key_error)
+    }
+
+    async fn get_smtp_settings(&self) -> Result<WorkspaceSmtpSettings> {
+        let guard = self.read()?;
+        Ok(guard.smtp_settings.clone())
+    }
+
+    async fn update_smtp_settings(
+        &self,
+        actor: &AuthUser,
+        req: UpdateWorkspaceSmtpSettingsRequest,
+    ) -> Result<WorkspaceSmtpSettings> {
+        let host = validate_smtp_host(&req.host)?;
+        let port = validate_smtp_port(req.port)?;
+        let from_address = validate_email_address(&req.from_address, "SMTP sender address")?;
+        let username = validate_smtp_username(req.username.as_deref())?;
+
+        self.audited_write(|guard| {
+            let existing_secret_id = if guard.smtp_settings.configured {
+                guard.smtp_settings.secret_id
+            } else {
+                None
+            };
+            let endpoint_changed = guard.smtp_settings.configured
+                && (guard.smtp_settings.host.as_deref() != Some(host.as_str())
+                    || guard.smtp_settings.port != Some(port));
+            validate_smtp_secret_reference(
+                guard,
+                actor,
+                req.secret_id,
+                existing_secret_id,
+                endpoint_changed,
+            )?;
+            let now = Timestamp::now();
+            let updated = WorkspaceSmtpSettings {
+                configured: true,
+                host: Some(host),
+                port: Some(port),
+                tls_mode: Some(req.tls_mode),
+                from_address: Some(from_address),
+                username,
+                secret_id: req.secret_id,
+                updated_at: Some(now),
+            };
+            guard.smtp_settings = updated.clone();
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "notification.smtp.update".to_owned(),
+                resource_kind: "smtp_settings".to_owned(),
+                resource_id: "workspace".to_owned(),
+                metadata: json!({
+                    "host": updated.host,
+                    "port": updated.port,
+                    "tls_mode": updated.tls_mode,
+                    "from_address": updated.from_address,
+                    "has_username": updated.username.is_some(),
+                    "has_secret": updated.secret_id.is_some(),
+                }),
+            };
+            Ok((updated, audit_event))
+        })
+        .await
+    }
+
+    async fn clear_smtp_settings(&self, actor: &AuthUser) -> Result<WorkspaceSmtpSettings> {
+        self.audited_write(|guard| {
+            let cleared = WorkspaceSmtpSettings::default();
+            guard.smtp_settings = cleared.clone();
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "notification.smtp.clear".to_owned(),
+                resource_kind: "smtp_settings".to_owned(),
+                resource_id: "workspace".to_owned(),
+                metadata: json!({ "configured": false }),
+            };
+            Ok((cleared, audit_event))
+        })
+        .await
     }
 }
 
@@ -15485,6 +16556,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -15498,6 +16570,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -15712,6 +16785,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -15864,6 +16938,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             ));
             let waker = std::task::Waker::noop();
@@ -17241,6 +18316,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -17253,6 +18329,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -17266,6 +18343,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -17279,6 +18357,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-dev".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -17524,6 +18603,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -17537,6 +18617,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -18497,6 +19578,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -18510,6 +19592,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     object_store_url: Some("s3://bucket/lineage-test".to_owned()),
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -19839,6 +20922,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({"bucket": "synthetic-bucket"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -19860,6 +20944,7 @@ mod tests {
             backup_lsn: None,
             content_hash: None,
             discovered_at: t0,
+            is_sample: false,
         };
         let snap1 = SourceSnapshot {
             id: Uuid::from_u128(20),
@@ -19869,6 +20954,7 @@ mod tests {
             backup_lsn: None,
             content_hash: None,
             discovered_at: t1,
+            is_sample: false,
         };
         let snap2 = SourceSnapshot {
             id: Uuid::from_u128(30),
@@ -19878,6 +20964,7 @@ mod tests {
             backup_lsn: None,
             content_hash: None,
             discovered_at: t2,
+            is_sample: false,
         };
 
         // Insert snap0 (Public) -> snap1 (PhiDirect) -> snap2 (unclassified).
@@ -20161,6 +21248,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({"bucket": "synthetic-bucket"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -20174,6 +21262,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -20392,6 +21481,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({"bucket": "synthetic-bucket"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -20405,6 +21495,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -20425,6 +21516,7 @@ mod tests {
                     content_hash: None,
                     discovered_at: Timestamp::from_second(base_ts + snap_idx as i64)
                         .expect("timestamp"),
+                    is_sample: false,
                 };
                 let label = if snap_idx + 1 == SNAPSHOT_COUNT {
                     Some("phi.direct")
@@ -21828,6 +22920,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -22753,6 +23846,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/idx".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -22765,6 +23859,7 @@ mod tests {
                     kind: "postgres".to_owned(),
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -22777,6 +23872,7 @@ mod tests {
                     kind: "postgres".to_owned(),
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -22804,6 +23900,7 @@ mod tests {
                 backup_lsn: None,
                 content_hash: None,
                 discovered_at: same_ts,
+                is_sample: false,
             };
             let high_snap = SourceSnapshot {
                 id: high_id,
@@ -22813,6 +23910,7 @@ mod tests {
                 backup_lsn: None,
                 content_hash: None,
                 discovered_at: same_ts,
+                is_sample: false,
             };
             let low_tables = vec![mk_catalog_table(
                 "dbo",
@@ -22907,6 +24005,7 @@ mod tests {
                 rows: Vec::new(),
             },
             column: Some("email".to_owned()),
+            row_rule_index: None,
             use_unmasked: false,
             reason: None,
         };
@@ -23055,6 +24154,7 @@ mod tests {
                     kind: "postgres".to_owned(),
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -23166,6 +24266,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/scale-idx".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -23180,6 +24281,7 @@ mod tests {
                     kind: "postgres".to_owned(),
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -23270,6 +24372,7 @@ mod tests {
                         kind: "postgres".to_owned(),
                         config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                         secret_id: None,
+                        ssh_tunnel_secret_id: None,
                     },
                 )
                 .await
@@ -23346,6 +24449,7 @@ mod tests {
                 rows: Vec::new(),
             },
             column: Some("email".to_owned()),
+            row_rule_index: None,
             use_unmasked: false,
             reason: None,
         };
@@ -23445,6 +24549,7 @@ mod tests {
                     kind: "postgres".to_owned(),
                     config: json!({"host": "pg-synth.local", "database": "synth"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -23458,6 +24563,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({"host": "ch-synth.local", "database": "synth"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -24908,6 +26014,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({"bucket": "synthetic-bucket"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -24921,6 +26028,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -25177,6 +26285,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -25564,6 +26673,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -26105,6 +27215,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -26555,6 +27666,7 @@ mod tests {
                     name: "Signed Webhook".to_owned(),
                     kind: crate::models::NotificationChannelKind::GenericWebhook,
                     url: "https://hooks.example.com/signed".to_owned(),
+                    recipients: Vec::new(),
                     events: vec![crate::events::RealtimeEventKind::RunFailed],
                     pipeline_ids: Vec::new(),
                     environments: Vec::new(),
@@ -26596,6 +27708,7 @@ mod tests {
                     config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
                     object_store_url: None,
                     secret_id: Some(created.id),
+                    ssh_tunnel_secret_id: None,
                 },
                 vec![],
             )
@@ -26762,6 +27875,7 @@ mod tests {
                     kind: "postgres".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -26925,6 +28039,7 @@ mod tests {
                     kind: "postgres".to_owned(),
                     config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
                     secret_id: Some(conn_secret.id),
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -26940,6 +28055,7 @@ mod tests {
                     config: json!({"url": "https://ch.example.com:8443", "database": "lake"}),
                     object_store_url: None,
                     secret_id: Some(sink_secret.id),
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -26953,6 +28069,7 @@ mod tests {
                     name: "ops-webhook".to_owned(),
                     kind: NotificationChannelKind::GenericWebhook,
                     url: "https://hooks.example.com/ops".to_owned(),
+                    recipients: Vec::new(),
                     events: vec![crate::events::RealtimeEventKind::RunFailed],
                     pipeline_ids: Vec::new(),
                     environments: Vec::new(),
@@ -26974,6 +28091,7 @@ mod tests {
                     config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
                     object_store_url: None,
                     secret_id: Some(conn_secret.id),
+                    ssh_tunnel_secret_id: None,
                 },
                 vec![],
             )
@@ -26990,6 +28108,7 @@ mod tests {
                     config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
                     object_store_url: None,
                     secret_id: Some(conn_secret.id),
+                    ssh_tunnel_secret_id: None,
                 },
                 vec![],
             )
@@ -27006,6 +28125,7 @@ mod tests {
                     config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
                     object_store_url: None,
                     secret_id: Some(conn_secret.id),
+                    ssh_tunnel_secret_id: None,
                 },
                 vec![],
             )
@@ -28033,6 +29153,7 @@ mod tests {
             config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
             object_store_url: None,
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         }
     }
 
@@ -28768,6 +29889,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({"url": "https://127.0.0.1:8443", "database": "default"}),
                     secret_id: Some(ch_secret.id),
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -28785,6 +29907,7 @@ mod tests {
                         "sslmode": "verify-full"
                     }),
                     secret_id: Some(pg_secret.id),
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -28800,6 +29923,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({"url": "http://127.0.0.1:9999", "database": "default"}),
                     secret_id: Some(ch_secret.id),
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -28817,6 +29941,7 @@ mod tests {
                     object_store_url: None,
                     config: Some(json!({"url": "http://127.0.0.1:8443", "database": "default"})),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -28839,6 +29964,7 @@ mod tests {
                         kind: None,
                         config: Some(bad_cfg.clone()),
                         secret_id: None,
+                        ssh_tunnel_secret_id: None,
                     },
                 )
                 .await
@@ -28864,6 +29990,7 @@ mod tests {
                         "sslmode": "VERIFY-FULL"
                     })),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -28886,6 +30013,7 @@ mod tests {
                         "sslmode": "require"
                     })),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -28940,6 +30068,8 @@ mod tests {
                         created_by: None,
                         created_at: now,
                         latest_snapshot_id: None,
+                        ssh_tunnel_secret_id: None,
+                        is_sample: false,
                     },
                 );
             }
@@ -28955,6 +30085,7 @@ mod tests {
                     backup_lsn: Some(format!("000001:{i:06}:0001")),
                     content_hash: Some(format!("sha256:synthetic-{i:04}")),
                     discovered_at: now + jiff::SignedDuration::from_secs(i as i64),
+                    is_sample: false,
                 });
 
                 let job_id = Uuid::new_v4();
@@ -30006,6 +31137,7 @@ mod tests {
                     kind: "postgres".to_owned(),
                     config: json!({ "host": "localhost", "port": 5432 }),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -30019,6 +31151,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({ "endpoint": "http://localhost:8123", "database": "analytics" }),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -31008,6 +32141,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -31021,6 +32155,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -31221,6 +32356,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -31234,6 +32370,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -31436,6 +32573,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -31449,6 +32587,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await

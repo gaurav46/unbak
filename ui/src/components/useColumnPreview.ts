@@ -17,6 +17,8 @@ export interface UseColumnPreviewOptions {
   columnRule: PolicyColumnRule;
   /** Optional sibling + active columns sharing a `fake` link_group to preview together. */
   linkedColumns?: readonly PolicyColumnRule[];
+  /** Optional 0-based index into `tableRule.rows` to preview a conditional column override. */
+  rowRuleIndex?: number | null;
   enabled?: boolean;
   useUnmasked?: boolean;
   reason?: string | null;
@@ -46,6 +48,7 @@ export function useColumnPreview({
   tableRule,
   columnRule,
   linkedColumns,
+  rowRuleIndex = null,
   enabled = true,
   useUnmasked = false,
   reason = null,
@@ -62,35 +65,49 @@ export function useColumnPreview({
   }, []);
 
   const hasLinkedGroup = Boolean(linkedColumns && linkedColumns.length > 1);
-  const requestPayload: PolicyPreviewRequest = useMemo(
-    () => ({
+  const hasRowRuleIndex = rowRuleIndex !== null && rowRuleIndex !== undefined;
+  const requestPayload: PolicyPreviewRequest = useMemo(() => {
+    let columns: PolicyColumnRule[];
+    if (hasLinkedGroup && linkedColumns) {
+      columns = [...linkedColumns];
+    } else if (hasRowRuleIndex) {
+      const baseCols = tableRule.columns.slice(0, 64);
+      const hasTarget = baseCols.some((c) => c.column === columnRule.column);
+      columns = hasTarget ? baseCols : [...baseCols.slice(0, 63), columnRule];
+    } else {
+      columns = [columnRule];
+    }
+    return {
       table_rule: {
         schema_name: tableRule.schema_name,
         table_name: tableRule.table_name,
         entity_type: tableRule.entity_type ?? null,
         entity_key_column: tableRule.entity_key_column ?? null,
-        columns: hasLinkedGroup && linkedColumns ? [...linkedColumns] : [columnRule],
+        columns,
         rows: tableRule.rows ?? [],
       },
       snapshot_id: snapshotId,
       column: hasLinkedGroup ? null : columnRule.column,
+      ...(hasRowRuleIndex ? { row_rule_index: rowRuleIndex } : {}),
       use_unmasked: useUnmasked,
       reason,
-    }),
-    [
-      tableRule.schema_name,
-      tableRule.table_name,
-      tableRule.entity_type,
-      tableRule.entity_key_column,
-      tableRule.rows,
-      hasLinkedGroup,
-      linkedColumns,
-      columnRule,
-      snapshotId,
-      useUnmasked,
-      reason,
-    ],
-  );
+    };
+  }, [
+    tableRule.schema_name,
+    tableRule.table_name,
+    tableRule.entity_type,
+    tableRule.entity_key_column,
+    tableRule.columns,
+    tableRule.rows,
+    hasLinkedGroup,
+    hasRowRuleIndex,
+    rowRuleIndex,
+    linkedColumns,
+    columnRule,
+    snapshotId,
+    useUnmasked,
+    reason,
+  ]);
 
   const requestKey = useMemo(
     () => JSON.stringify({ policyId, requestPayload, retryToken }),

@@ -596,10 +596,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List configured outbound Slack and HTTPS webhook alert channels (notifications:manage) */
+        /** List configured outbound Slack, HTTPS webhook, and email alert channels (notifications:manage) */
         get: operations["listNotificationChannels"];
         put?: never;
-        /** Create an outbound Slack or signed HTTPS webhook alert channel (notifications:manage) */
+        /** Create an outbound Slack, signed HTTPS webhook, or email alert channel (notifications:manage) */
         post: operations["createNotificationChannel"];
         delete?: never;
         options?: never;
@@ -671,6 +671,43 @@ export interface paths {
         /** Manually replay a stored notification delivery against its target channel with fresh SSRF validation and record a new linked delivery (notifications:manage) */
         post: operations["retryNotificationDelivery"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/notifications/smtp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get the workspace-level SMTP relay configuration for outbound email alert channels (notifications:manage) */
+        get: operations["getWorkspaceSmtpSettings"];
+        /** Configure or update the workspace-level SMTP relay for outbound email alert channels (notifications:manage; keys:manage to attach or change an smtp_credential secret) */
+        put: operations["updateWorkspaceSmtpSettings"];
+        post?: never;
+        /** Clear the workspace-level SMTP relay configuration (notifications:manage) */
+        delete: operations["clearWorkspaceSmtpSettings"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/onboarding/sample-dataset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Idempotently seed a synthetic healthcare sample dataset (1 source, 1 sink, 1 snapshot, 4 tables, 5 masked classification suggestions; connections:manage) */
+        post: operations["seedSampleDataset"];
+        /** Remove all synthetic sample dataset records while preserving user-created connections, sinks, snapshots, policies, and pipelines (connections:manage) */
+        delete: operations["deleteSampleDataset"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1456,8 +1493,25 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Return active runtime storage mode and ephemeral-state flags */
+        /** Return active runtime storage mode, ephemeral-state flags, and live worker fleet summary */
         get: operations["getSystemStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/workers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List passively tracked unbak-worker instances with health state, uptime, and active lease metadata */
+        get: operations["listSystemWorkers"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2171,12 +2225,15 @@ export interface components {
             created_by?: string | null;
             /** Format: uuid */
             id: string;
+            is_sample?: boolean;
             kind: string;
             /** Format: uuid */
             latest_snapshot_id?: string | null;
             name: string;
             /** Format: uuid */
             secret_id?: string | null;
+            /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
         };
         ConnectionOverview: {
             connection: components["schemas"]["Connection"];
@@ -2217,6 +2274,8 @@ export interface components {
             name: string;
             /** Format: uuid */
             secret_id?: string | null;
+            /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
         };
         CreateNotificationChannelRequest: {
             /** @default true */
@@ -2228,9 +2287,14 @@ export interface components {
             name: string;
             /** @default [] */
             pipeline_ids: string[];
+            /** @default [] */
+            recipients: string[];
             /** Format: uuid */
             secret_id?: string | null;
-            /** Format: uri */
+            /**
+             * Format: uri
+             * @default
+             */
             url: string;
         };
         CreatePipelineRequest: {
@@ -2289,6 +2353,8 @@ export interface components {
             object_store_url?: string | null;
             /** Format: uuid */
             secret_id?: string | null;
+            /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
         };
         CreateTransformPresetRequest: {
             action: components["schemas"]["ColumnAction"];
@@ -2330,6 +2396,12 @@ export interface components {
             deleted: boolean;
             /** Format: uuid */
             role_id: string;
+        };
+        DeleteSampleDatasetResponse: {
+            connections_deleted: number;
+            deleted: boolean;
+            sinks_deleted: number;
+            snapshots_deleted: number;
         };
         DeleteSecretResponse: {
             deleted: boolean;
@@ -2501,6 +2573,9 @@ export interface components {
             wrapped_secret?: {
                 [key: string]: unknown;
             } | null;
+            wrapped_ssh_tunnel_secret?: {
+                [key: string]: unknown;
+            } | null;
         };
         LeasedWork: {
             /** @enum {string} */
@@ -2573,6 +2648,7 @@ export interface components {
             kind: components["schemas"]["NotificationChannelKind"];
             name: string;
             pipeline_ids: string[];
+            recipients: string[];
             /** Format: uuid */
             secret_id?: string | null;
             /** Format: date-time */
@@ -2581,7 +2657,7 @@ export interface components {
             url: string;
         };
         /** @enum {string} */
-        NotificationChannelKind: "generic_webhook" | "slack_webhook";
+        NotificationChannelKind: "generic_webhook" | "slack_webhook" | "email";
         NotificationDelivery: {
             /** Format: date-time */
             attempted_at: string;
@@ -2745,6 +2821,7 @@ export interface components {
         PolicyPreviewRequest: {
             column?: string | null;
             reason?: string | null;
+            row_rule_index?: number | null;
             /** Format: uuid */
             snapshot_id?: string | null;
             table_rule: components["schemas"]["PolicyTableRule"];
@@ -2786,7 +2863,7 @@ export interface components {
         };
         PolicyRowRule: {
             column_overrides?: {
-                [key: string]: components["schemas"]["ColumnAction"];
+                [key: string]: components["schemas"]["RowColumnOverride"];
             };
             exclude_when?: string | null;
             when?: string | null;
@@ -3002,6 +3079,8 @@ export interface components {
             /** Format: uuid */
             secret_id?: string | null;
             /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
+            /** Format: uuid */
             target_id?: string | null;
             target_kind: components["schemas"]["ProbeJobTargetKind"];
         };
@@ -3053,7 +3132,7 @@ export interface components {
             summary: string;
         };
         /** @enum {string} */
-        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "discovery_job_updated" | "probe_job_updated" | "schema_drift_detected" | "catalog_doc_updated" | "classification_reviewed" | "classification_rule_pack_created" | "classification_rule_pack_updated" | "classification_rule_pack_deleted" | "transform_preset_created" | "transform_preset_updated" | "transform_preset_deleted" | "sample_unmasked" | "policy_created" | "policy_updated" | "policy_archived" | "policy_restored" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "pipeline_updated" | "pipeline_deleted" | "pipeline_failure_warning" | "pipeline_auto_disabled" | "run_started" | "run_updated" | "run_committed" | "run_failed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_updated" | "key_deleted" | "key_rotated" | "pqc_keys_rotated" | "notification_channel_created" | "notification_channel_updated" | "notification_channel_deleted" | "notification_delivery_recorded";
+        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "discovery_job_updated" | "probe_job_updated" | "schema_drift_detected" | "catalog_doc_updated" | "classification_reviewed" | "classification_rule_pack_created" | "classification_rule_pack_updated" | "classification_rule_pack_deleted" | "transform_preset_created" | "transform_preset_updated" | "transform_preset_deleted" | "sample_unmasked" | "policy_created" | "policy_updated" | "policy_archived" | "policy_restored" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "pipeline_updated" | "pipeline_deleted" | "pipeline_failure_warning" | "pipeline_auto_disabled" | "run_started" | "run_updated" | "run_committed" | "run_failed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_updated" | "key_deleted" | "key_rotated" | "pqc_keys_rotated" | "notification_channel_created" | "notification_channel_updated" | "notification_channel_deleted" | "notification_delivery_recorded" | "worker_fleet_updated";
         RealtimeEventRouteContext: {
             column?: string | null;
             /** Format: uuid */
@@ -3169,6 +3248,14 @@ export interface components {
         RotateSecretRequest: {
             kek_id: string;
             reason: string;
+        };
+        RowColumnOverride: components["schemas"]["ColumnAction"] | components["schemas"]["RowColumnOverrideSpec"];
+        RowColumnOverrideSpec: {
+            action: components["schemas"]["ColumnAction"];
+            key_name?: string | null;
+            /** Format: uuid */
+            preset_id?: string | null;
+            transform_params?: components["schemas"]["TransformParams"] | null;
         };
         RulePack: {
             description: string;
@@ -3348,6 +3435,14 @@ export interface components {
             resource_kind: string;
             resource_name: string;
         };
+        SeedSampleDatasetResponse: {
+            connection: components["schemas"]["Connection"];
+            created: boolean;
+            sink: components["schemas"]["SinkRecord"];
+            snapshot: components["schemas"]["SourceSnapshot"];
+            suggestions_count: number;
+            tables_count: number;
+        };
         SensitivityRecommendationGroup: {
             column_count: number;
             items: components["schemas"]["RecommendedColumnRule"][];
@@ -3363,12 +3458,17 @@ export interface components {
             created_by?: string | null;
             /** Format: uuid */
             id: string;
+            is_sample?: boolean;
             kind: string;
             name: string;
             object_store_url?: string | null;
             /** Format: uuid */
             secret_id?: string | null;
+            /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
         };
+        /** @enum {string} */
+        SmtpTlsMode: "starttls" | "tls";
         SourceSnapshot: {
             backup_lsn?: string | null;
             /** Format: uuid */
@@ -3379,6 +3479,7 @@ export interface components {
             discovered_at: string;
             /** Format: uuid */
             id: string;
+            is_sample?: boolean;
             snapshot_key: string;
         };
         StartPostJobRequest: {
@@ -3396,8 +3497,13 @@ export interface components {
         /** @enum {string} */
         SuggestionStatus: "pending" | "accepted" | "rejected" | "overridden";
         SystemStatusResponse: {
+            active_workers_count: number;
             ephemeral: boolean;
+            fleet_status: components["schemas"]["WorkerFleetStatus"];
             ignored_database_url: boolean;
+            /** Format: date-time */
+            last_worker_seen_at?: string | null;
+            stale_workers_count: number;
             storage_mode: string;
         };
         /** @enum {string} */
@@ -3435,6 +3541,8 @@ export interface components {
             name?: string | null;
             /** Format: uuid */
             secret_id?: string | null;
+            /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
         };
         TestSinkRequest: {
             config?: unknown;
@@ -3443,6 +3551,8 @@ export interface components {
             object_store_url?: string | null;
             /** Format: uuid */
             secret_id?: string | null;
+            /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
         };
         TransformParams: {
             format_preserving?: boolean | null;
@@ -3500,6 +3610,8 @@ export interface components {
             name?: string | null;
             /** Format: uuid */
             secret_id?: string | null;
+            /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
         };
         UpdateNotificationChannelRequest: {
             enabled?: boolean | null;
@@ -3508,6 +3620,7 @@ export interface components {
             kind?: components["schemas"]["NotificationChannelKind"] | null;
             name?: string | null;
             pipeline_ids?: string[] | null;
+            recipients?: string[] | null;
             /** Format: uuid */
             secret_id?: string | null;
             /** Format: uri */
@@ -3576,6 +3689,8 @@ export interface components {
             object_store_url?: string | null;
             /** Format: uuid */
             secret_id?: string | null;
+            /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
         };
         UpdateTransformPresetRequest: {
             action?: components["schemas"]["ColumnAction"] | null;
@@ -3589,6 +3704,16 @@ export interface components {
             display_name?: string | null;
             permission_overrides?: components["schemas"]["PermissionOverride"][] | null;
             roles?: string[] | null;
+        };
+        UpdateWorkspaceSmtpSettingsRequest: {
+            /** Format: email */
+            from_address: string;
+            host: string;
+            port: number;
+            /** Format: uuid */
+            secret_id?: string | null;
+            tls_mode: components["schemas"]["SmtpTlsMode"];
+            username?: string | null;
         };
         UpsertDocRequest: {
             description: string;
@@ -3609,6 +3734,36 @@ export interface components {
             permissions: components["schemas"]["Permission"][];
             roles: string[];
             username: string;
+        };
+        /** @enum {string} */
+        WorkerActivityKind: "idle" | "probe" | "discovery" | "partition";
+        /** @enum {string} */
+        WorkerFleetStatus: "healthy" | "degraded" | "offline";
+        /** @enum {string} */
+        WorkerHealthStatus: "online" | "stale" | "offline";
+        WorkerStatus: {
+            active_job_id?: string | null;
+            activity_kind: components["schemas"]["WorkerActivityKind"];
+            /** Format: date-time */
+            first_seen_at: string;
+            /** Format: date-time */
+            last_seen_at: string;
+            status: components["schemas"]["WorkerHealthStatus"];
+            uptime_secs: number;
+            worker_id: string;
+        };
+        WorkspaceSmtpSettings: {
+            configured: boolean;
+            /** Format: email */
+            from_address?: string | null;
+            host?: string | null;
+            port?: number | null;
+            /** Format: uuid */
+            secret_id?: string | null;
+            tls_mode?: components["schemas"]["SmtpTlsMode"] | null;
+            /** Format: date-time */
+            updated_at?: string | null;
+            username?: string | null;
         };
     };
     responses: never;
@@ -7323,6 +7478,370 @@ export interface operations {
             };
             /** @description Too many concurrent audit verifications; retry shortly */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getWorkspaceSmtpSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceSmtpSettings"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    updateWorkspaceSmtpSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["UpdateWorkspaceSmtpSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceSmtpSettings"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    clearWorkspaceSmtpSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceSmtpSettings"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    seedSampleDataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SeedSampleDatasetResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    deleteSampleDataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteSampleDatasetResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -11544,6 +12063,78 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SystemStatusResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    listSystemWorkers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerStatus"][];
                 };
             };
             /** @description Unauthorized */

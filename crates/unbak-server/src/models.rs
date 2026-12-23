@@ -497,6 +497,118 @@ pub struct HealthResponse {
     pub storage_mode: String,
 }
 
+/// Derived liveness state of a passively tracked `unbak-worker` instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerHealthStatus {
+    /// Worker polled or sent a heartbeat within the online threshold (`<= 15s`).
+    Online,
+    /// Worker has not been seen for more than 15 seconds and at most 60 seconds.
+    Stale,
+    /// Worker has not been seen for more than 60 seconds.
+    Offline,
+}
+
+/// Aggregated health state of the tracked `unbak-worker` fleet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerFleetStatus {
+    /// At least one worker is online and no workers are stale.
+    Healthy,
+    /// At least one worker is stale (whether or not other workers are online).
+    Degraded,
+    /// Zero workers are online or stale.
+    Offline,
+}
+
+/// Current work activity passively observed for a tracked `unbak-worker`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerActivityKind {
+    /// Worker polled for work and is currently idle.
+    Idle,
+    /// Worker is executing a connection or sink verification probe.
+    Probe,
+    /// Worker is executing a snapshot discovery scan.
+    Discovery,
+    /// Worker is executing a pipeline run partition.
+    Partition,
+}
+
+/// Public status record for a passively tracked `unbak-worker` instance returned by
+/// `GET /api/system/workers`.
+///
+/// Security invariant: exposes worker identifier, timestamps, health state, and opaque job IDs
+/// only — never secrets, bearer tokens, or host file paths.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerStatus {
+    /// Worker instance identifier reported on lease/heartbeat payloads.
+    pub worker_id: String,
+    /// Derived worker health state (`online`, `stale`, or `offline`).
+    pub status: WorkerHealthStatus,
+    /// UTC timestamp when the worker started its current online session.
+    pub first_seen_at: Timestamp,
+    /// UTC timestamp of the most recent authenticated worker poll or heartbeat.
+    pub last_seen_at: Timestamp,
+    /// Continuous uptime in whole seconds (`0` when `offline`).
+    pub uptime_secs: u64,
+    /// Most recently observed worker activity (`idle`, `probe`, `discovery`, or `partition`).
+    pub activity_kind: WorkerActivityKind,
+    /// Opaque active job or partition UUID when leased, or `null` when idle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_job_id: Option<String>,
+}
+
+/// Aggregated worker fleet summary computed from the passive worker registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerFleetSummary {
+    /// Count of workers currently `online` (`<= 15s` since last seen).
+    pub active_workers_count: u32,
+    /// Count of workers currently `stale` (`15s < elapsed <= 60s`).
+    pub stale_workers_count: u32,
+    /// Derived aggregate fleet status (`healthy`, `degraded`, or `offline`).
+    pub fleet_status: WorkerFleetStatus,
+    /// Most recent heartbeat timestamp across all tracked workers, if any.
+    pub last_worker_seen_at: Option<Timestamp>,
+}
+
+impl Default for WorkerFleetSummary {
+    fn default() -> Self {
+        Self {
+            active_workers_count: 0,
+            stale_workers_count: 0,
+            fleet_status: WorkerFleetStatus::Offline,
+            last_worker_seen_at: None,
+        }
+    }
+}
+
+/// Discrete worker liveness state transition emitted once per transition to avoid broadcasting on
+/// every 500 ms worker poll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerFleetTransition {
+    /// A previously unseen worker polled the control plane and became `online`.
+    Joined {
+        /// Worker identifier.
+        worker_id: String,
+    },
+    /// A previously `online` worker crossed the 15-second stale threshold.
+    BecameStale {
+        /// Worker identifier.
+        worker_id: String,
+    },
+    /// A previously `online` or `stale` worker crossed the 60-second offline threshold.
+    WentOffline {
+        /// Worker identifier.
+        worker_id: String,
+    },
+    /// A previously `stale` or `offline` worker resumed polling and returned to `online`.
+    Recovered {
+        /// Worker identifier.
+        worker_id: String,
+    },
+}
+
 /// Authenticated runtime system status returned by `GET /api/system/status`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SystemStatusResponse {
@@ -506,6 +618,15 @@ pub struct SystemStatusResponse {
     pub ephemeral: bool,
     /// Whether `DATABASE_URL` is configured in the server environment and ignored by the active store.
     pub ignored_database_url: bool,
+    /// Count of tracked `unbak-worker` instances seen within the 15-second online threshold.
+    pub active_workers_count: u32,
+    /// Count of tracked `unbak-worker` instances in the 15–60 second stale window.
+    pub stale_workers_count: u32,
+    /// Derived aggregate worker fleet status (`"healthy"`, `"degraded"`, or `"offline"`).
+    pub fleet_status: WorkerFleetStatus,
+    /// UTC timestamp of the most recent worker poll or heartbeat across the fleet, if any.
+    #[serde(default)]
+    pub last_worker_seen_at: Option<Timestamp>,
 }
 
 impl SystemStatusResponse {
@@ -516,6 +637,24 @@ impl SystemStatusResponse {
             storage_mode: STORAGE_MODE_IN_MEMORY.to_owned(),
             ephemeral: true,
             ignored_database_url,
+            active_workers_count: 0,
+            stale_workers_count: 0,
+            fleet_status: WorkerFleetStatus::Offline,
+            last_worker_seen_at: None,
+        }
+    }
+
+    /// Return a copy populated with live worker fleet summary metrics.
+    #[must_use]
+    pub fn with_worker_fleet(&self, fleet: WorkerFleetSummary) -> Self {
+        Self {
+            storage_mode: self.storage_mode.clone(),
+            ephemeral: self.ephemeral,
+            ignored_database_url: self.ignored_database_url,
+            active_workers_count: fleet.active_workers_count,
+            stale_workers_count: fleet.stale_workers_count,
+            fleet_status: fleet.fleet_status,
+            last_worker_seen_at: fleet.last_worker_seen_at,
         }
     }
 }
@@ -1142,6 +1281,9 @@ pub struct Connection {
     pub config: serde_json::Value,
     /// Optional reference to an envelope-encrypted credential secret.
     pub secret_id: Option<Uuid>,
+    /// Optional reference to an envelope-encrypted SSH tunnel secret (`ssh_tunnel_credential`).
+    #[serde(default)]
+    pub ssh_tunnel_secret_id: Option<Uuid>,
     /// Creator user ID.
     pub created_by: Option<Uuid>,
     /// Creation timestamp.
@@ -1149,6 +1291,9 @@ pub struct Connection {
     /// Most recently discovered snapshot ID for this connection, if any.
     #[serde(default)]
     pub latest_snapshot_id: Option<Uuid>,
+    /// Whether this connection was seeded as part of the built-in synthetic sample dataset.
+    #[serde(default)]
+    pub is_sample: bool,
 }
 
 /// Source connection paired with its discovered snapshots and discovery jobs.
@@ -1197,6 +1342,9 @@ pub struct CreateConnectionRequest {
     pub config: serde_json::Value,
     /// Optional encrypted secret reference ID.
     pub secret_id: Option<Uuid>,
+    /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
+    #[serde(default)]
+    pub ssh_tunnel_secret_id: Option<Uuid>,
 }
 
 /// Request body for `PATCH /api/connections/{id}`.
@@ -1218,6 +1366,13 @@ pub struct UpdateConnectionRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub secret_id: Option<Option<Uuid>>,
+    /// Optional updated SSH tunnel secret reference ID (`null` clears; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub ssh_tunnel_secret_id: Option<Option<Uuid>>,
 }
 
 /// Response returned by `DELETE /api/connections/{id}`.
@@ -1244,10 +1399,16 @@ pub struct SinkRecord {
     pub config: serde_json::Value,
     /// Optional encrypted secret reference ID.
     pub secret_id: Option<Uuid>,
+    /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
+    #[serde(default)]
+    pub ssh_tunnel_secret_id: Option<Uuid>,
     /// Creator user ID.
     pub created_by: Option<Uuid>,
     /// Creation timestamp.
     pub created_at: Timestamp,
+    /// Whether this sink was seeded as part of the built-in synthetic sample dataset.
+    #[serde(default)]
+    pub is_sample: bool,
 }
 
 /// Request body for `POST /api/sinks`.
@@ -1264,6 +1425,9 @@ pub struct CreateSinkRequest {
     pub config: serde_json::Value,
     /// Optional encrypted secret reference ID.
     pub secret_id: Option<Uuid>,
+    /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
+    #[serde(default)]
+    pub ssh_tunnel_secret_id: Option<Uuid>,
 }
 
 /// Request body for `PATCH /api/sinks/{id}`.
@@ -1292,6 +1456,13 @@ pub struct UpdateSinkRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub secret_id: Option<Option<Uuid>>,
+    /// Optional updated SSH tunnel secret reference ID (`null` clears; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub ssh_tunnel_secret_id: Option<Option<Uuid>>,
 }
 
 /// Response returned by `DELETE /api/sinks/{id}`.
@@ -1316,6 +1487,9 @@ pub struct TestConnectionRequest {
     pub config: serde_json::Value,
     /// Optional encrypted secret reference ID.
     pub secret_id: Option<Uuid>,
+    /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
+    #[serde(default)]
+    pub ssh_tunnel_secret_id: Option<Uuid>,
 }
 
 /// Request body for `POST /api/sinks/test`.
@@ -1333,6 +1507,9 @@ pub struct TestSinkRequest {
     pub config: serde_json::Value,
     /// Optional encrypted secret reference ID.
     pub secret_id: Option<Uuid>,
+    /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
+    #[serde(default)]
+    pub ssh_tunnel_secret_id: Option<Uuid>,
 }
 
 /// Outcome severity for a single connection/sink probe step.
@@ -1402,6 +1579,41 @@ pub struct SourceSnapshot {
     pub content_hash: Option<String>,
     /// Discovery timestamp.
     pub discovered_at: Timestamp,
+    /// Whether this snapshot was seeded as part of the built-in synthetic sample dataset.
+    #[serde(default)]
+    pub is_sample: bool,
+}
+
+/// Response returned by `POST /api/onboarding/sample-dataset`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SeedSampleDatasetResponse {
+    /// `true` when one or more synthetic sample records were newly created; `false` when already seeded.
+    pub created: bool,
+    /// Seeded synthetic source connection.
+    pub connection: Connection,
+    /// Seeded synthetic target sink.
+    pub sink: SinkRecord,
+    /// Seeded synthetic source snapshot.
+    pub snapshot: SourceSnapshot,
+    /// Number of catalog tables available in the sample snapshot.
+    pub tables_count: u32,
+    /// Number of masked classification suggestions available in the sample snapshot.
+    pub suggestions_count: u32,
+}
+
+/// Response returned by `DELETE /api/onboarding/sample-dataset`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteSampleDatasetResponse {
+    /// `true` if any sample records existed and were removed; `false` if already clean.
+    pub deleted: bool,
+    /// Number of sample source connections deleted.
+    pub connections_deleted: u32,
+    /// Number of sample target sinks deleted.
+    pub sinks_deleted: u32,
+    /// Number of sample snapshots deleted.
+    pub snapshots_deleted: u32,
+    /// Number of sample classification suggestions deleted.
+    pub suggestions_deleted: u32,
 }
 
 /// Catalog column representation returned by `GET /api/snapshots/{id}/catalog`.
@@ -2229,6 +2441,87 @@ pub struct PolicyColumnRule {
     pub preset_id: Option<Uuid>,
 }
 
+/// Parameterized conditional column override specification within a [`PolicyRowRule`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RowColumnOverrideSpec {
+    /// Replacement transformation action applied when the row predicate matches.
+    pub action: ColumnAction,
+    /// Optional logical key reference name (only for `tokenize`, `fake`, `date_shift`; never key bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Optional typed transform parameters overriding heuristic defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<TransformParams>,
+    /// Optional informational metadata recording which workspace preset was applied as a template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<Uuid>,
+}
+
+/// Conditional column override value in [`PolicyRowRule::column_overrides`].
+///
+/// Untagged union supporting both legacy bare [`ColumnAction`] strings (e.g. `"redact"`) and
+/// structured [`RowColumnOverrideSpec`] objects carrying `key_name`, `transform_params`, and
+/// `preset_id`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum RowColumnOverride {
+    /// Legacy bare action string without explicit key or transform parameters.
+    Action(ColumnAction),
+    /// Structured override with optional `key_name`, `transform_params`, and `preset_id`.
+    Detailed(Box<RowColumnOverrideSpec>),
+}
+
+impl RowColumnOverride {
+    /// Returns the replacement [`ColumnAction`] for this override.
+    #[must_use]
+    pub const fn action(&self) -> ColumnAction {
+        match self {
+            Self::Action(action) => *action,
+            Self::Detailed(spec) => spec.action,
+        }
+    }
+
+    /// Returns the optional logical key reference name, if configured.
+    #[must_use]
+    pub fn key_name(&self) -> Option<&str> {
+        match self {
+            Self::Action(_) => None,
+            Self::Detailed(spec) => spec.key_name.as_deref(),
+        }
+    }
+
+    /// Returns the optional typed [`TransformParams`], if configured.
+    #[must_use]
+    pub fn transform_params(&self) -> Option<&TransformParams> {
+        match self {
+            Self::Action(_) => None,
+            Self::Detailed(spec) => spec.transform_params.as_ref(),
+        }
+    }
+
+    /// Returns the optional workspace preset ID applied as a template, if recorded.
+    #[must_use]
+    pub fn preset_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Action(_) => None,
+            Self::Detailed(spec) => spec.preset_id,
+        }
+    }
+}
+
+impl From<ColumnAction> for RowColumnOverride {
+    fn from(action: ColumnAction) -> Self {
+        Self::Action(action)
+    }
+}
+
+impl From<RowColumnOverrideSpec> for RowColumnOverride {
+    fn from(spec: RowColumnOverrideSpec) -> Self {
+        Self::Detailed(Box::new(spec))
+    }
+}
+
 /// Row exclusion or conditional column rule.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyRowRule {
@@ -2236,9 +2529,9 @@ pub struct PolicyRowRule {
     pub exclude_when: Option<String>,
     /// Optional conditional predicate triggering column overrides.
     pub when: Option<String>,
-    /// Optional column action overrides when `when` matches.
+    /// Optional column action or parameterized overrides when `when` matches.
     #[serde(default)]
-    pub column_overrides: BTreeMap<String, ColumnAction>,
+    pub column_overrides: BTreeMap<String, RowColumnOverride>,
 }
 
 /// Table execution mode within a [`PolicyTableRule`].
@@ -2657,6 +2950,10 @@ pub struct PolicyPreviewRequest {
     /// Optional column name to restrict preview evaluation to a single column in `table_rule.columns`.
     #[serde(default)]
     pub column: Option<String>,
+    /// Optional 0-based index into `table_rule.rows` selecting a conditional row override to
+    /// evaluate against sample values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_rule_index: Option<usize>,
     /// Opt in to transforming stored unmasked catalog samples (requires `samples:unmask` and `reason`).
     #[serde(default)]
     pub use_unmasked: bool,
@@ -4398,6 +4695,9 @@ pub struct ProbeJobTargetSpec {
     /// Optional envelope-encrypted secret reference ID (ADR 0008).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_id: Option<Uuid>,
+    /// Optional envelope-encrypted SSH tunnel secret reference ID (ADR 0008).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_tunnel_secret_id: Option<Uuid>,
 }
 
 /// Worker-dispatched connection or sink probe job record returned by `GET /api/probe-jobs/{job_id}`.
@@ -4462,6 +4762,10 @@ pub struct LeasedProbeJob {
     /// Workers unwrap this envelope into zeroizing `SecretBytes` and drop it immediately after use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapped_secret: Option<unbak_keys::WrappedSecret>,
+    /// Optional KEK-wrapped SSH tunnel credential envelope required when SSH tunneling is enabled.
+    /// Workers unwrap this envelope into zeroizing `SecretBytes` and drop it immediately after use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_ssh_tunnel_secret: Option<unbak_keys::WrappedSecret>,
 }
 
 /// Response returned by `POST /api/worker/probes/lease`.
@@ -4656,6 +4960,8 @@ pub enum NotificationChannelKind {
     GenericWebhook,
     /// Native Slack Incoming Webhook formatted with Slack Block Kit payloads.
     SlackWebhook,
+    /// Native metadata-only email alert delivered via the workspace SMTP relay.
+    Email,
 }
 
 impl NotificationChannelKind {
@@ -4664,6 +4970,7 @@ impl NotificationChannelKind {
         match self {
             Self::GenericWebhook => "generic_webhook",
             Self::SlackWebhook => "slack_webhook",
+            Self::Email => "email",
         }
     }
 }
@@ -4674,11 +4981,95 @@ impl fmt::Display for NotificationChannelKind {
     }
 }
 
+/// TLS transport security mode for the workspace SMTP relay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmtpTlsMode {
+    /// Upgrade plaintext connection via STARTTLS (typically port 587).
+    #[default]
+    #[serde(rename = "starttls")]
+    StartTls,
+    /// Implicit TLS / SMTPS from connection open (typically port 465).
+    Tls,
+}
+
+impl SmtpTlsMode {
+    /// Canonical lowercase representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StartTls => "starttls",
+            Self::Tls => "tls",
+        }
+    }
+}
+
+impl fmt::Display for SmtpTlsMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Workspace-level SMTP relay configuration returned by `GET /api/notifications/smtp`,
+/// `PUT /api/notifications/smtp`, and `DELETE /api/notifications/smtp`.
+///
+/// Never contains raw SMTP passwords; credentials are stored envelope-encrypted in `unbak-keys`
+/// under the `smtp_credential` purpose and referenced via `secret_id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSmtpSettings {
+    /// Whether a workspace SMTP relay is currently configured.
+    pub configured: bool,
+    /// SMTP relay hostname (never an unverified SSRF-blocked target).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// SMTP relay TCP port (typically `587` for STARTTLS or `465` for implicit TLS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// TLS transport security mode (`starttls` or `tls`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_mode: Option<SmtpTlsMode>,
+    /// Validated RFC 5322 sender email address used in the `From:` header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_address: Option<String>,
+    /// Optional SMTP AUTH username.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Optional envelope-encrypted `smtp_credential` secret reference ID in `unbak-keys`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Uuid>,
+    /// UTC timestamp when the workspace SMTP relay settings were last updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Timestamp>,
+}
+
+/// Request body for `PUT /api/notifications/smtp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateWorkspaceSmtpSettingsRequest {
+    /// SMTP relay hostname (validated against `ProbePolicy` before any outbound connection).
+    pub host: String,
+    /// SMTP relay TCP port (`1..=65535`, typically `587` or `465`).
+    pub port: u16,
+    /// TLS transport security mode (`starttls` or `tls`).
+    #[serde(default)]
+    pub tls_mode: SmtpTlsMode,
+    /// Validated RFC 5322 sender email address used in the `From:` header.
+    pub from_address: String,
+    /// Optional SMTP AUTH username.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Optional envelope-encrypted `smtp_credential` secret reference ID (`keys:manage` required to
+    /// attach or change, or to redirect host/port while a secret is bound).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Uuid>,
+}
+
 fn default_notification_enabled() -> bool {
     true
 }
 
 fn redact_webhook_url_for_debug(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
     match reqwest::Url::parse(raw.trim()) {
         Ok(parsed) => match parsed.host_str() {
             Some(host) => match parsed.port() {
@@ -4698,10 +5089,16 @@ pub struct NotificationChannel {
     pub id: Uuid,
     /// Operator-chosen display name (for example `"Prod Ops Slack"`).
     pub name: String,
-    /// Outbound payload/transport format (`generic_webhook` or `slack_webhook`).
+    /// Outbound payload/transport format (`generic_webhook`, `slack_webhook`, or `email`).
     pub kind: NotificationChannelKind,
-    /// Target HTTPS webhook URL (never contains embedded credentials).
+    /// Target HTTPS webhook URL for webhook channels (empty string for `email` channels; never
+    /// contains embedded credentials).
+    #[serde(default)]
     pub url: String,
+    /// Validated RFC 5322 recipient email addresses for `email` channels (1..=20; empty for
+    /// webhook channels).
+    #[serde(default)]
+    pub recipients: Vec<String>,
     /// Subscribed real-time event kinds that trigger outbound delivery on this channel.
     pub events: Vec<crate::events::RealtimeEventKind>,
     /// Optional pipeline ID scope filter (empty means all pipelines).
@@ -4728,6 +5125,7 @@ impl fmt::Debug for NotificationChannel {
             .field("name", &self.name)
             .field("kind", &self.kind)
             .field("url", &redact_webhook_url_for_debug(&self.url))
+            .field("recipients", &self.recipients)
             .field("events", &self.events)
             .field("pipeline_ids", &self.pipeline_ids)
             .field("environments", &self.environments)
@@ -4744,10 +5142,14 @@ impl fmt::Debug for NotificationChannel {
 pub struct CreateNotificationChannelRequest {
     /// Operator-chosen display name.
     pub name: String,
-    /// Target format (`generic_webhook` or `slack_webhook`).
+    /// Target format (`generic_webhook`, `slack_webhook`, or `email`).
     pub kind: NotificationChannelKind,
-    /// Target HTTPS endpoint URL.
+    /// Target HTTPS endpoint URL (required for webhook channels; omit or leave empty for `email`).
+    #[serde(default)]
     pub url: String,
+    /// Validated RFC 5322 recipient email addresses (required 1..=20 for `email`; omit for webhooks).
+    #[serde(default)]
+    pub recipients: Vec<String>,
     /// Subscribed real-time event kinds (must be non-empty).
     pub events: Vec<crate::events::RealtimeEventKind>,
     /// Optional pipeline ID scope filter (empty means all pipelines).
@@ -4770,6 +5172,7 @@ impl fmt::Debug for CreateNotificationChannelRequest {
             .field("name", &self.name)
             .field("kind", &self.kind)
             .field("url", &redact_webhook_url_for_debug(&self.url))
+            .field("recipients", &self.recipients)
             .field("events", &self.events)
             .field("pipeline_ids", &self.pipeline_ids)
             .field("environments", &self.environments)
@@ -4791,6 +5194,9 @@ pub struct UpdateNotificationChannelRequest {
     /// Optional updated target HTTPS URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Optional replacement list of validated RFC 5322 recipient email addresses (for `email` channels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipients: Option<Vec<String>>,
     /// Optional replacement list of subscribed event kinds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<crate::events::RealtimeEventKind>>,
@@ -4819,6 +5225,7 @@ impl fmt::Debug for UpdateNotificationChannelRequest {
             .field("name", &self.name)
             .field("kind", &self.kind)
             .field("url", &redacted_url)
+            .field("recipients", &self.recipients)
             .field("events", &self.events)
             .field("pipeline_ids", &self.pipeline_ids)
             .field("environments", &self.environments)

@@ -3,13 +3,14 @@
 //! deterministic deduplication tokens.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use futures::StreamExt;
-use reqwest::header::{CONTENT_TYPE, HeaderName, HeaderValue};
+use reqwest::header::{CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode, Url};
 use tokio::task::JoinSet;
@@ -123,6 +124,10 @@ pub struct ClickHouseConfig {
     /// Maximum number of concurrent HTTP `INSERT` flush requests kept in flight per partition
     /// write (minimum `1`, default [`DEFAULT_MAX_IN_FLIGHT_FLUSHES`]).
     pub max_in_flight_flushes: usize,
+    /// Optional ephemeral loopback address (`127.0.0.1:<port>`) exposed by an active SSH tunnel
+    /// forwarder. When set, [`ClickHouseSink`] routes all HTTP(S) traffic through this loopback
+    /// listener while preserving the original `Host` header / TLS SNI hostname.
+    pub tunnel_forward_addr: Option<SocketAddr>,
 }
 
 impl ClickHouseConfig {
@@ -139,6 +144,7 @@ impl ClickHouseConfig {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             non_replicated_deduplication_window: DEFAULT_DEDUP_WINDOW,
             max_in_flight_flushes: DEFAULT_MAX_IN_FLIGHT_FLUSHES,
+            tunnel_forward_addr: None,
         }
     }
 
@@ -190,6 +196,13 @@ impl ClickHouseConfig {
     #[must_use]
     pub fn with_max_in_flight_flushes(mut self, max_in_flight: usize) -> Self {
         self.max_in_flight_flushes = max_in_flight;
+        self
+    }
+
+    /// Route all ClickHouse HTTP(S) traffic through an ephemeral loopback SSH tunnel forwarder.
+    #[must_use]
+    pub fn with_tunnel_forward_addr(mut self, forward_addr: SocketAddr) -> Self {
+        self.tunnel_forward_addr = Some(forward_addr);
         self
     }
 }
@@ -516,7 +529,7 @@ impl ClickHouseSink {
     /// `target_insert_bytes` is zero or exceeds [`MAX_BUDGET_CAPACITY`], `max_in_flight_flushes`
     /// is zero, or any configured credential contains invalid HTTP header bytes.
     pub fn new(mut config: ClickHouseConfig) -> Result<Self> {
-        let base_url = Url::parse(&config.endpoint).map_err(|_| {
+        let mut base_url = Url::parse(&config.endpoint).map_err(|_| {
             Error::data(
                 "ClickHouseSink::new",
                 "endpoint must be a valid http or https URL",
@@ -588,9 +601,58 @@ impl ClickHouseSink {
             validate_credentials_headers(creds)?;
         }
 
-        let client = Client::builder()
+        let mut client_builder = Client::builder()
             .timeout(config.request_timeout)
-            .redirect(Policy::none())
+            .redirect(Policy::none());
+
+        if let Some(forward_addr) = config.tunnel_forward_addr {
+            client_builder = client_builder.no_proxy();
+            let orig_host = base_url
+                .host_str()
+                .ok_or_else(|| {
+                    Error::data("ClickHouseSink::new", "endpoint URL must include a host")
+                })?
+                .to_owned();
+            let orig_port = base_url.port_or_known_default().unwrap_or(8123);
+            let unbracketed = orig_host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&orig_host);
+            if base_url.scheme() == "https" && unbracketed.parse::<IpAddr>().is_err() {
+                client_builder = client_builder.resolve(unbracketed, forward_addr);
+                base_url.set_port(Some(forward_addr.port())).map_err(|()| {
+                    Error::data(
+                        "ClickHouseSink::new",
+                        "failed to configure SSH tunnel forwarder port on endpoint URL",
+                    )
+                })?;
+            } else {
+                let host_header = format!("{orig_host}:{orig_port}");
+                let mut headers = HeaderMap::new();
+                if let Ok(val) = HeaderValue::from_str(&host_header) {
+                    headers.insert(HOST, val);
+                }
+                client_builder = client_builder.default_headers(headers);
+                let forward_host = match forward_addr.ip() {
+                    IpAddr::V4(v4) => v4.to_string(),
+                    IpAddr::V6(v6) => format!("[{v6}]"),
+                };
+                base_url.set_host(Some(&forward_host)).map_err(|_| {
+                    Error::data(
+                        "ClickHouseSink::new",
+                        "failed to configure SSH tunnel forwarder host on endpoint URL",
+                    )
+                })?;
+                base_url.set_port(Some(forward_addr.port())).map_err(|()| {
+                    Error::data(
+                        "ClickHouseSink::new",
+                        "failed to configure SSH tunnel forwarder port on endpoint URL",
+                    )
+                })?;
+            }
+        }
+
+        let client = client_builder
             .build()
             .map_err(|_| Error::transient("ClickHouseSink::new", "failed to build HTTP client"))?;
 

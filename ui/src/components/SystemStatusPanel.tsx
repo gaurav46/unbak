@@ -1,0 +1,356 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Database,
+  RefreshCw,
+  Search,
+  Server,
+  Terminal,
+} from 'lucide-react';
+import { useSystemStatus, useSystemWorkers } from '../api/hooks';
+import type { WorkerHealthStatus } from '../api/types';
+import { formatTimestamp } from '../lib/format';
+import { OutlinedButton, Select, TextInput } from './FormControls';
+import { QueryErrorBanner } from './QueryErrorBanner';
+import { ScrollableRegion } from './ScrollableRegion';
+import {
+  formatWorkerActivity,
+  formatWorkerLastSeen,
+  formatWorkerUptime,
+  workerHealthBadgeMeta,
+} from './WorkerFleetStatus';
+
+/**
+ * Full System Status tab inside `SecurityAuditScreen` showing Control Plane service health,
+ * a filterable table of passively tracked `unbak-worker` instances, and offline remediation steps.
+ */
+export function SystemStatusPanel() {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<WorkerHealthStatus | 'all'>('all');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const systemStatusQuery = useSystemStatus();
+  const workersQuery = useSystemWorkers();
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 5_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const status = systemStatusQuery.data;
+  const workers = useMemo(() => workersQuery.data ?? [], [workersQuery.data]);
+  const activeCount = status?.active_workers_count ?? 0;
+  const staleCount = status?.stale_workers_count ?? 0;
+  const fleetStatus = status?.fleet_status ?? 'offline';
+  const isEphemeral = status?.ephemeral ?? false;
+
+  const filteredWorkers = useMemo(() => {
+    const needle = searchQuery.trim().toLowerCase();
+    return workers.filter((worker) => {
+      if (statusFilter !== 'all' && worker.status !== statusFilter) {
+        return false;
+      }
+      if (needle) {
+        const activity = formatWorkerActivity(worker).toLowerCase();
+        return (
+          worker.worker_id.toLowerCase().includes(needle) ||
+          activity.includes(needle) ||
+          (worker.active_job_id?.toLowerCase().includes(needle) ?? false)
+        );
+      }
+      return true;
+    });
+  }, [workers, searchQuery, statusFilter]);
+
+  const handleRefresh = () => {
+    setNowMs(Date.now());
+    void systemStatusQuery.refetch();
+    void workersQuery.refetch();
+  };
+
+  const fleetLabel =
+    fleetStatus === 'healthy' ? 'Healthy' : fleetStatus === 'degraded' ? 'Degraded' : 'Offline';
+
+  return (
+    <div className="space-y-6" data-testid="system-status-panel">
+      {(systemStatusQuery.isError || workersQuery.isError) && (
+        <QueryErrorBanner
+          error={systemStatusQuery.error ?? workersQuery.error}
+          onRetry={handleRefresh}
+          title="Unable to load system status"
+        />
+      )}
+
+      {/* Control Plane Services */}
+      <section aria-labelledby="control-plane-services-heading" className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2
+              id="control-plane-services-heading"
+              className="text-base font-semibold text-on-surface"
+            >
+              Control Plane Services
+            </h2>
+            <p className="text-xs text-on-surface-variant">
+              Live status of control-plane API, metadata storage, and passively tracked worker
+              fleet.
+            </p>
+          </div>
+          <OutlinedButton
+            onClick={handleRefresh}
+            disabled={systemStatusQuery.isFetching || workersQuery.isFetching}
+            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${
+                systemStatusQuery.isFetching || workersQuery.isFetching ? 'animate-spin' : ''
+              }`}
+              aria-hidden="true"
+            />
+            Refresh
+          </OutlinedButton>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-on-surface-variant">Control Plane API</span>
+              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                Healthy
+              </span>
+            </div>
+            <p className="mt-2 text-sm font-semibold text-on-surface">unbak-server</p>
+            <p className="mt-0.5 text-xs text-on-surface-variant">
+              REST API &amp; WebSocket event stream active
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-on-surface-variant">Metadata Storage</span>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                  isEphemeral
+                    ? 'border-amber-200 bg-amber-50 text-amber-900'
+                    : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                }`}
+              >
+                <Database className="h-3 w-3" aria-hidden="true" />
+                {isEphemeral ? 'In-memory' : (status?.storage_mode ?? 'Unknown')}
+              </span>
+            </div>
+            <p className="mt-2 text-sm font-semibold text-on-surface">
+              {isEphemeral ? 'Ephemeral InMemoryStore' : 'Persistent Metadata Store'}
+            </p>
+            <p className="mt-0.5 text-xs text-on-surface-variant">
+              {isEphemeral
+                ? status?.ignored_database_url
+                  ? 'State resets on restart (DATABASE_URL is configured but ignored)'
+                  : 'State resets when unbak-server restarts'
+                : 'Metadata persists across server restarts'}
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-on-surface-variant">Worker Fleet</span>
+              <span
+                data-testid="system-status-fleet-badge"
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                  fleetStatus === 'healthy'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                    : fleetStatus === 'degraded'
+                      ? 'border-amber-200 bg-amber-50 text-amber-900'
+                      : 'border-rose-200 bg-rose-50 text-rose-900'
+                }`}
+              >
+                {fleetStatus === 'healthy' ? (
+                  <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                ) : (
+                  <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                )}
+                {fleetLabel}
+              </span>
+            </div>
+            <p className="mt-2 text-sm font-semibold tabular-nums text-on-surface">
+              {activeCount} online{staleCount > 0 ? ` · ${staleCount} stale` : ''}
+            </p>
+            <p className="mt-0.5 text-xs text-on-surface-variant">
+              {status?.last_worker_seen_at
+                ? `Last heartbeat ${formatWorkerLastSeen(status.last_worker_seen_at, nowMs)}`
+                : 'No worker heartbeats recorded yet'}
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Offline Remediation Guidance */}
+      {status && activeCount === 0 && (
+        <section
+          aria-labelledby="worker-remediation-heading"
+          data-testid="worker-offline-remediation"
+          className="rounded-xl border border-amber-300 bg-amber-50/80 p-4 text-xs text-amber-950"
+        >
+          <div className="flex items-start gap-3">
+            <Terminal className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+            <div className="space-y-2">
+              <h3 id="worker-remediation-heading" className="text-sm font-semibold">
+                No active unbak-worker instances online
+              </h3>
+              <p className="text-amber-900">
+                Connection probes, snapshot discovery scans, and pipeline runs require at least one
+                running <code className="font-mono font-semibold">unbak-worker</code> polling this
+                control plane. Start a worker with an operator API token (from{' '}
+                <span className="font-semibold">Account Settings</span>) and it will register
+                automatically on its first poll:
+              </p>
+              <pre className="rounded-lg border border-amber-200 bg-white/90 px-3 py-2 font-mono text-[11px] text-slate-900 whitespace-pre-wrap break-all">
+                unbak-worker --server-url http://127.0.0.1:8080 --worker-id worker-prod-1
+                --api-token-file /path/to/worker-token
+              </pre>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Worker Instances Table */}
+      <section aria-labelledby="worker-instances-heading" className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 id="worker-instances-heading" className="text-base font-semibold text-on-surface">
+              Worker Instances ({filteredWorkers.length})
+            </h2>
+            <p className="text-xs text-on-surface-variant">
+              Online when seen within 15s, stale between 15s and 60s, offline after 60s.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search
+                className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+                aria-hidden="true"
+              />
+              <TextInput
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Filter by worker ID or job…"
+                aria-label="Filter workers by ID or activity"
+                className="w-56 rounded-full pl-8 pr-3 py-1.5 text-xs"
+              />
+            </div>
+            <Select
+              aria-label="Filter workers by health status"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value as WorkerHealthStatus | 'all')}
+              className="rounded-full px-3 py-1.5 text-xs"
+            >
+              <option value="all">All statuses</option>
+              <option value="online">Online</option>
+              <option value="stale">Stale</option>
+              <option value="offline">Offline</option>
+            </Select>
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white shadow-xs">
+          {workersQuery.isLoading ? (
+            <p className="p-6 text-center text-xs text-on-surface-variant">
+              Loading tracked workers…
+            </p>
+          ) : filteredWorkers.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-2 p-8 text-center">
+              <Server className="h-6 w-6 text-on-surface-variant" aria-hidden="true" />
+              <p className="text-sm font-medium text-on-surface">
+                {workers.length === 0
+                  ? 'No workers have polled this server yet'
+                  : 'No workers match the current filter'}
+              </p>
+              <p className="max-w-md text-xs text-on-surface-variant">
+                {workers.length === 0
+                  ? 'Workers appear automatically as soon as they poll the control plane for work.'
+                  : 'Try clearing the search query or selecting All statuses.'}
+              </p>
+            </div>
+          ) : (
+            <ScrollableRegion ariaLabel="Tracked unbak-worker instances">
+              <table className="w-full min-w-[640px] border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-surface-container-low text-[11px] font-semibold uppercase tracking-wide text-on-surface-variant">
+                    <th scope="col" className="px-4 py-2.5">
+                      Worker ID
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      Status
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      Uptime
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      Last Heartbeat
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      Active Job / Activity
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {filteredWorkers.map((worker) => {
+                    const badge = workerHealthBadgeMeta(worker.status);
+                    return (
+                      <tr
+                        key={worker.worker_id}
+                        className="hover:bg-surface-container-low/60 transition-colors"
+                      >
+                        <td className="px-4 py-3 font-mono font-medium text-on-surface">
+                          {worker.worker_id}
+                        </td>
+                        <td className="px-4 py-3">
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${badge.pillClass}`}
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${badge.dotClass}`}
+                              aria-hidden="true"
+                            />
+                            {badge.label}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 font-mono tabular-nums text-on-surface-variant">
+                          {worker.status === 'offline'
+                            ? '—'
+                            : formatWorkerUptime(worker.uptime_secs)}
+                        </td>
+                        <td className="px-4 py-3 text-on-surface-variant">
+                          <span className="font-mono tabular-nums text-on-surface">
+                            {formatWorkerLastSeen(worker.last_seen_at, nowMs)}
+                          </span>
+                          <span className="ml-2 text-[11px] text-on-surface-variant">
+                            ({formatTimestamp(worker.last_seen_at)})
+                          </span>
+                        </td>
+                        <td className="px-4 py-3">
+                          <span
+                            className={
+                              worker.activity_kind === 'idle'
+                                ? 'text-on-surface-variant'
+                                : 'font-medium text-primary'
+                            }
+                          >
+                            {formatWorkerActivity(worker)}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </ScrollableRegion>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

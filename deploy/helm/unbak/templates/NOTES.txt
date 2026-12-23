@@ -54,14 +54,15 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      ships) and serves /healthz (reporting storage_mode="in_memory" unauthenticated without environment
      flags), authenticated GET /api/system/status (reporting storage_mode, ephemeral, and
      ignored_database_url), /api/events/ws, and /api/* only.
-     Supported CLI flags (11): --bind (set to 0.0.0.0:{{ printf "%d" (int64 .Values.server.listenPort) }}),
+     Supported CLI flags (18): --bind (set to 0.0.0.0:{{ printf "%d" (int64 .Values.server.listenPort) }}),
      optional repeatable --cors-origin (passed from `server.corsOrigins`), --bootstrap-admin-user,
      --bootstrap-admin-password-file, --bootstrap-approver-user, --bootstrap-approver-password-file,
      --bootstrap-worker-user, and --bootstrap-worker-password-file (wired from `server.bootstrap.admin`
      and optional `server.bootstrap.worker` / `server.bootstrap.approver`), optional
      --probe-allow-private-networks (wired when `probes.allowPrivateNetworks=true`, default false),
-     plus optional --allowed-backup-dir and dev-only --probe-allow-loopback (intentionally not wired
-     by the chart).
+     plus optional --allowed-backup-dir, dev-only --probe-allow-loopback, --smtp-host, --smtp-port,
+     --smtp-tls-mode, --smtp-from, --smtp-username, --smtp-password-file, and --seed-sample-dataset
+     (intentionally not wired by the chart).
    - Worker pool (unbak-worker): Currently runs a no-op lease loop returning rows_in=0, rows_out=0,
      bytes_written=0, and artifact_ids=["noop-<id>"]. In `credentials` mode (default), workers mint
      ML-DSA-65 `unbak_pqt_` tokens via POST /api/auth/login and automatically re-authenticate on HTTP 401

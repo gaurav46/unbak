@@ -6,6 +6,8 @@ import type {
   ParseErrorFallback,
   PathRuleParam,
   PolicyColumnRule,
+  RowColumnOverride,
+  RowColumnOverrideSpec,
   TransformParams,
   TransformPresetRecord,
 } from '../api/types';
@@ -406,4 +408,64 @@ export function formatTransformParamsForDiff(params: TransformParams | null | un
     parts.push(`on_parse_error=${params.on_parse_error}`);
   }
   return parts;
+}
+
+/**
+ * Normalize a legacy bare `ColumnAction` string or structured `RowColumnOverrideSpec`
+ * into a `RowColumnOverrideSpec` object.
+ */
+export function normalizeRowOverride(override: RowColumnOverride): RowColumnOverrideSpec {
+  if (typeof override === 'string') {
+    return { action: override };
+  }
+  return {
+    action: override.action,
+    ...(override.key_name !== undefined && override.key_name !== null
+      ? { key_name: override.key_name }
+      : {}),
+    ...(override.transform_params !== undefined && override.transform_params !== null
+      ? { transform_params: override.transform_params }
+      : {}),
+    ...(override.preset_id !== undefined && override.preset_id !== null
+      ? { preset_id: override.preset_id }
+      : {}),
+  };
+}
+
+/**
+ * Compact a `RowColumnOverrideSpec` into a bare `ColumnAction` string when no key,
+ * transform parameters, or preset metadata are set; otherwise return the structured object.
+ */
+export function compactRowOverride(spec: RowColumnOverrideSpec): RowColumnOverride {
+  const keyName = actionSupportsKeyName(spec.action) ? spec.key_name?.trim() || null : null;
+  const params = sanitizeTransformParamsForAction(spec.action, spec.transform_params);
+  const presetId = spec.preset_id?.trim() || null;
+  if (!keyName && !params && !presetId) {
+    return spec.action;
+  }
+  return {
+    action: spec.action,
+    ...(keyName ? { key_name: keyName } : {}),
+    ...(params ? { transform_params: params } : {}),
+    ...(presetId ? { preset_id: presetId } : {}),
+  };
+}
+
+/**
+ * Format a concise inline summary for a conditional row override chip (e.g.
+ * `redact (keep_last=0, mask_char=*)` or `tokenize (key=hipaa-v1, fpe=true)`).
+ */
+export function formatRowOverrideSummary(override: RowColumnOverride): string {
+  if (typeof override === 'string') {
+    return override;
+  }
+  const details: string[] = [];
+  if (override.key_name?.trim()) {
+    details.push(`key=${override.key_name.trim()}`);
+  }
+  details.push(...formatTransformParamsForDiff(override.transform_params));
+  if (details.length === 0) {
+    return override.action;
+  }
+  return `${override.action} (${details.join(', ')})`;
 }

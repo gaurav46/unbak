@@ -3,6 +3,9 @@ import type { components } from './generated/schema';
 type Schemas = components['schemas'];
 
 export type Role = Schemas['Role'];
+export type WorkerHealthStatus = Schemas['WorkerHealthStatus'];
+export type WorkerFleetStatus = Schemas['WorkerFleetStatus'];
+export type WorkerStatus = Schemas['WorkerStatus'];
 export type UserProfile = Schemas['UserProfile'];
 export type LoginRequest = Schemas['LoginRequest'];
 export type LoginResponse = Schemas['LoginResponse'];
@@ -26,6 +29,8 @@ export type ConnectionTestResponse = Schemas['ConnectionTestResponse'];
 export type ProbeJob = Schemas['ProbeJob'];
 export type SourceSnapshot = Schemas['SourceSnapshot'];
 export type DiscoveryJob = Schemas['DiscoveryJob'];
+export type SeedSampleDatasetResponse = Schemas['SeedSampleDatasetResponse'];
+export type DeleteSampleDatasetResponse = Schemas['DeleteSampleDatasetResponse'];
 
 export type CatalogResponse = Schemas['CatalogResponse'];
 export type CatalogTable = Schemas['CatalogTableDto'];
@@ -65,6 +70,8 @@ export type PolicyVersionState = Schemas['PolicyVersionState'];
 export type PolicyDefinition = Schemas['PolicyDefinition'];
 export type PolicyTableRule = Schemas['PolicyTableRule'];
 export type PolicyColumnRule = Schemas['PolicyColumnRule'];
+export type RowColumnOverrideSpec = Schemas['RowColumnOverrideSpec'];
+export type RowColumnOverride = Schemas['RowColumnOverride'];
 export type PolicyRowRule = Schemas['PolicyRowRule'];
 export type TableMode = Schemas['TableMode'];
 export type LookupTableMode = Schemas['LookupTableMode'];
@@ -158,6 +165,9 @@ export type RotateSecretRequest = Schemas['RotateSecretRequest'];
 
 export type AuditEntry = Schemas['AuditEntry'];
 
+export type SmtpTlsMode = Schemas['SmtpTlsMode'];
+export type WorkspaceSmtpSettings = Schemas['WorkspaceSmtpSettings'];
+export type UpdateWorkspaceSmtpSettingsRequest = Schemas['UpdateWorkspaceSmtpSettingsRequest'];
 export type NotificationChannelKind = Schemas['NotificationChannelKind'];
 export type NotificationChannel = Schemas['NotificationChannel'];
 export type CreateNotificationChannelRequest = Schemas['CreateNotificationChannelRequest'];
