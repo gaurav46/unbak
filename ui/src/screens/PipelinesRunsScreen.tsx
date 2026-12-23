@@ -1135,6 +1135,13 @@ export function PipelinesRunsScreen({
                 }}
                 className="shadow-xs"
               />
+            ) : policiesQuery.error ? (
+              <QueryErrorBanner
+                error={policiesQuery.error}
+                title="Unable to load policies."
+                onRetry={() => void policiesQuery.refetch()}
+                isRetrying={policiesQuery.isFetching}
+              />
             ) : (
               <EmptyState
                 icon={PlayCircle}
@@ -2520,7 +2527,15 @@ function ClonePipelineModal({
       focusFieldById('clone-pipeline-schedule-cron');
       return;
     }
-    if (approvedVersionsQuery.isLoading || effectiveVersion === null) return;
+    if (
+      policiesQuery.isLoading ||
+      policiesQuery.error ||
+      approvedVersionsQuery.isLoading ||
+      approvedVersionsQuery.error ||
+      effectiveVersion === null
+    ) {
+      return;
+    }
     setError(null);
     clonePipeline.mutate(
       {
@@ -2593,7 +2608,10 @@ function ClonePipelineModal({
             type="submit"
             disabled={
               !name.trim() ||
+              policiesQuery.isLoading ||
+              Boolean(policiesQuery.error) ||
               approvedVersionsQuery.isLoading ||
+              Boolean(approvedVersionsQuery.error) ||
               effectiveVersion === null ||
               isCronInvalid
             }
@@ -2606,6 +2624,22 @@ function ClonePipelineModal({
         </div>
       }
     >
+      {policiesQuery.error && (
+        <QueryErrorBanner
+          error={policiesQuery.error}
+          title="Unable to load policies."
+          onRetry={() => void policiesQuery.refetch()}
+          isRetrying={policiesQuery.isFetching}
+        />
+      )}
+      {approvedVersionsQuery.error && (
+        <QueryErrorBanner
+          error={approvedVersionsQuery.error}
+          title="Unable to load approved versions."
+          onRetry={() => void approvedVersionsQuery.refetch()}
+          isRetrying={approvedVersionsQuery.isFetching}
+        />
+      )}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <FormField
           id="clone-pipeline-name"
@@ -2632,8 +2666,16 @@ function ClonePipelineModal({
         <label className="block">
           <span className="font-medium text-slate-700">Policy</span>
           <Select
-            value={policyId}
-            disabled={policiesQuery.isLoading}
+            value={
+              policiesQuery.isLoading || policiesQuery.error || availablePolicies.length === 0
+                ? ''
+                : policyId
+            }
+            disabled={
+              policiesQuery.isLoading ||
+              Boolean(policiesQuery.error) ||
+              availablePolicies.length === 0
+            }
             onChange={(e) => {
               const nextId = e.target.value;
               setPolicyId(nextId);
@@ -2642,11 +2684,19 @@ function ClonePipelineModal({
             }}
             className="mt-1 w-full rounded-md px-2.5 py-1.5"
           >
-            {availablePolicies.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
+            {policiesQuery.isLoading ? (
+              <option value="">Loading policies…</option>
+            ) : policiesQuery.error ? (
+              <option value="">Unable to load policies</option>
+            ) : availablePolicies.length === 0 ? (
+              <option value="">No policies available</option>
+            ) : (
+              availablePolicies.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))
+            )}
           </Select>
         </label>
 
@@ -2654,13 +2704,17 @@ function ClonePipelineModal({
           <span className="font-medium text-slate-700">Policy version (approved)</span>
           <Select
             value={
-              approvedVersionsQuery.isLoading
+              approvedVersionsQuery.isLoading || approvedVersionsQuery.error
                 ? ''
                 : effectiveVersion !== null
                   ? String(effectiveVersion)
                   : ''
             }
-            disabled={approvedVersionsQuery.isLoading || effectiveVersion === null}
+            disabled={
+              approvedVersionsQuery.isLoading ||
+              Boolean(approvedVersionsQuery.error) ||
+              effectiveVersion === null
+            }
             onChange={(e) => {
               const parsed = Number.parseInt(e.target.value, 10);
               if (Number.isFinite(parsed)) setSelectedVersion(parsed);
@@ -2669,6 +2723,8 @@ function ClonePipelineModal({
           >
             {approvedVersionsQuery.isLoading ? (
               <option value="">Loading approved versions…</option>
+            ) : approvedVersionsQuery.error ? (
+              <option value="">Unable to load approved versions</option>
             ) : approvedVersions.length === 0 ? (
               <option value="">No approved versions</option>
             ) : (
@@ -2789,6 +2845,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
       focusFieldById(`edit-pipeline-schedule-cron-${pipeline.id}`);
       return;
     }
+    if (approvedVersionsQuery.isLoading || approvedVersionsQuery.error) return;
     setError(null);
     update.mutate(
       {
@@ -2914,9 +2971,12 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
       </p>
 
       {approvedVersionsQuery.error && (
-        <div role="alert" className="text-rose-700">
-          Unable to load approved versions: {errorMessage(approvedVersionsQuery.error)}
-        </div>
+        <QueryErrorBanner
+          error={approvedVersionsQuery.error}
+          title="Unable to load approved versions."
+          onRetry={() => void approvedVersionsQuery.refetch()}
+          isRetrying={approvedVersionsQuery.isFetching}
+        />
       )}
 
       <FormErrorSummary error={error} />
@@ -2931,7 +2991,12 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
         </OutlinedButton>
         <ActionButton
           type="submit"
-          disabled={approvedVersionsQuery.isLoading || !name.trim() || isCronInvalid}
+          disabled={
+            approvedVersionsQuery.isLoading ||
+            Boolean(approvedVersionsQuery.error) ||
+            !name.trim() ||
+            isCronInvalid
+          }
           pending={update.isPending}
           pendingLabel="Saving…"
           className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
@@ -3400,7 +3465,7 @@ function CreatePipelineForm({
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const missingPolicies = !policiesQuery.isLoading && policies.length === 0;
+  const missingPolicies = !policiesQuery.isLoading && !policiesQuery.error && policies.length === 0;
   const policy = policies.find((p) => p.id === policyId) ?? policies[0];
   const defaultDriftPolicy: DriftPolicy =
     policy?.environment === 'lower-env' ? 'block_breaking' : 'warn';
@@ -3430,7 +3495,16 @@ function CreatePipelineForm({
       focusFieldById('create-pipeline-schedule-cron');
       return;
     }
-    if (!policy || effectiveVersion === null) return;
+    if (
+      policiesQuery.isLoading ||
+      policiesQuery.error ||
+      !policy ||
+      approvedVersionsQuery.isLoading ||
+      approvedVersionsQuery.error ||
+      effectiveVersion === null
+    ) {
+      return;
+    }
     setError(null);
     create.mutate(
       {
@@ -3456,6 +3530,15 @@ function CreatePipelineForm({
       aria-label="Create pipeline"
       className="rounded-xl border border-slate-200 bg-slate-50 p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs"
     >
+      {policiesQuery.error && (
+        <QueryErrorBanner
+          error={policiesQuery.error}
+          title="Unable to load policies."
+          onRetry={() => void policiesQuery.refetch()}
+          isRetrying={policiesQuery.isFetching}
+          className="sm:col-span-2"
+        />
+      )}
       {missingPolicies && (
         <div
           role="note"
@@ -3499,8 +3582,10 @@ function CreatePipelineForm({
       <label className="block">
         <span className="font-medium text-slate-700">Policy</span>
         <Select
-          value={policy?.id ?? ''}
-          disabled={policiesQuery.isLoading || policies.length === 0}
+          value={policiesQuery.error ? '' : (policy?.id ?? '')}
+          disabled={
+            policiesQuery.isLoading || Boolean(policiesQuery.error) || policies.length === 0
+          }
           onChange={(e) => {
             setPolicyId(e.target.value);
             setSelectedVersion(null);
@@ -3510,6 +3595,8 @@ function CreatePipelineForm({
         >
           {policiesQuery.isLoading ? (
             <option value="">Loading policies…</option>
+          ) : policiesQuery.error ? (
+            <option value="">Unable to load policies</option>
           ) : policies.length === 0 ? (
             <option value="">No policies available</option>
           ) : (
@@ -3524,8 +3611,18 @@ function CreatePipelineForm({
       <label className="block">
         <span className="font-medium text-slate-700">Policy version (approved)</span>
         <Select
-          value={effectiveVersion !== null ? String(effectiveVersion) : ''}
-          disabled={approvedVersionsQuery.isLoading || approvedVersions.length === 0}
+          value={
+            approvedVersionsQuery.error
+              ? ''
+              : effectiveVersion !== null
+                ? String(effectiveVersion)
+                : ''
+          }
+          disabled={
+            approvedVersionsQuery.isLoading ||
+            Boolean(approvedVersionsQuery.error) ||
+            approvedVersions.length === 0
+          }
           onChange={(e) => {
             const parsed = Number.parseInt(e.target.value, 10);
             setSelectedVersion(Number.isFinite(parsed) ? parsed : null);
@@ -3534,6 +3631,8 @@ function CreatePipelineForm({
         >
           {approvedVersionsQuery.isLoading ? (
             <option value="">Loading approved versions…</option>
+          ) : approvedVersionsQuery.error ? (
+            <option value="">Unable to load approved versions</option>
           ) : approvedVersions.length === 0 ? (
             <option value="">No approved versions</option>
           ) : (
@@ -3644,9 +3743,13 @@ function CreatePipelineForm({
         </div>
       )}
       {approvedVersionsQuery.error && (
-        <div role="alert" className="sm:col-span-2 text-rose-700">
-          Unable to load approved versions: {errorMessage(approvedVersionsQuery.error)}
-        </div>
+        <QueryErrorBanner
+          error={approvedVersionsQuery.error}
+          title="Unable to load approved versions."
+          onRetry={() => void approvedVersionsQuery.refetch()}
+          isRetrying={approvedVersionsQuery.isFetching}
+          className="sm:col-span-2"
+        />
       )}
       <div className="sm:col-span-2">
         <PostJobScriptsEditor
@@ -3668,8 +3771,10 @@ function CreatePipelineForm({
           type="submit"
           disabled={
             policiesQuery.isLoading ||
+            Boolean(policiesQuery.error) ||
             !policy ||
             approvedVersionsQuery.isLoading ||
+            Boolean(approvedVersionsQuery.error) ||
             effectiveVersion === null ||
             isCronInvalid
           }
