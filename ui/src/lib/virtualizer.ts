@@ -1,0 +1,33 @@
+import type { Key, Rect, Virtualizer } from '@tanstack/react-virtual';
+
+/**
+ * Observes a virtualizer scroll element's bounding box, falling back per axis
+ * to `instance.options.initialRect` (defaulting to `0` when omitted) whenever
+ * layout measurement returns a non-positive dimension.
+ */
+export function observeElementRectWithFallback<
+  TScrollElement extends Element,
+  TItemElement extends Element,
+  TKey extends Key = Key,
+>(
+  instance: Virtualizer<TScrollElement, TItemElement, TKey>,
+  cb: (rect: Rect) => void,
+): void | (() => void) {
+  const element = instance.scrollElement;
+  if (!element) return;
+
+  const emit = () => {
+    const rect = element.getBoundingClientRect();
+    const fallback = instance.options.initialRect;
+    cb({
+      width: rect.width > 0 ? rect.width : (fallback?.width ?? 0),
+      height: rect.height > 0 ? rect.height : (fallback?.height ?? 0),
+    });
+  };
+
+  emit();
+  if (typeof ResizeObserver === 'undefined') return;
+  const observer = new ResizeObserver(emit);
+  observer.observe(element);
+  return () => observer.disconnect();
+}

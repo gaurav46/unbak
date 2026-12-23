@@ -117,6 +117,7 @@ import { useSession } from '../context/SessionContext';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
 import { summarizeRunPartitions } from '../lib/runPartitions';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { observeElementRectWithFallback } from '../lib/virtualizer';
 import {
   DEFAULT_PRESET_CRON,
   SCHEDULE_INTERVAL_PRESETS,
@@ -3721,22 +3722,7 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
       const height = element.getBoundingClientRect().height;
       return height > 0 ? height : PARTITION_ROW_ESTIMATE_PX;
     },
-    observeElementRect: (instance, cb) => {
-      const element = instance.scrollElement;
-      if (!element) return;
-      const emit = () => {
-        const rect = element.getBoundingClientRect();
-        cb({
-          width: rect.width > 0 ? rect.width : 920,
-          height: rect.height > 0 ? rect.height : 360,
-        });
-      };
-      emit();
-      if (typeof ResizeObserver === 'undefined') return;
-      const observer = new ResizeObserver(emit);
-      observer.observe(element);
-      return () => observer.disconnect();
-    },
+    observeElementRect: observeElementRectWithFallback,
   });
 
   const virtualRows = rowVirtualizer.getVirtualItems();
@@ -3921,22 +3907,7 @@ const ComplianceColumnSummaryTable = memo(function ComplianceColumnSummaryTable(
     estimateSize: () => COMPLIANCE_ROW_ESTIMATE_PX,
     overscan: 6,
     initialRect: { width: 760, height: 320 },
-    observeElementRect: (instance, cb) => {
-      const element = instance.scrollElement;
-      if (!element) return;
-      const emit = () => {
-        const rect = element.getBoundingClientRect();
-        cb({
-          width: rect.width > 0 ? rect.width : 760,
-          height: rect.height > 0 ? rect.height : 320,
-        });
-      };
-      emit();
-      if (typeof ResizeObserver === 'undefined') return;
-      const observer = new ResizeObserver(emit);
-      observer.observe(element);
-      return () => observer.disconnect();
-    },
+    observeElementRect: observeElementRectWithFallback,
   });
 
   if (isPrinting) {
@@ -4074,22 +4045,7 @@ const ColumnLineageList = memo(function ColumnLineageList({
     estimateSize: () => LINEAGE_ITEM_ESTIMATE_PX,
     overscan: 6,
     initialRect: { width: 760, height: 280 },
-    observeElementRect: (instance, cb) => {
-      const element = instance.scrollElement;
-      if (!element) return;
-      const emit = () => {
-        const rect = element.getBoundingClientRect();
-        cb({
-          width: rect.width > 0 ? rect.width : 760,
-          height: rect.height > 0 ? rect.height : 280,
-        });
-      };
-      emit();
-      if (typeof ResizeObserver === 'undefined') return;
-      const observer = new ResizeObserver(emit);
-      observer.observe(element);
-      return () => observer.disconnect();
-    },
+    observeElementRect: observeElementRectWithFallback,
   });
 
   if (isPrinting) {

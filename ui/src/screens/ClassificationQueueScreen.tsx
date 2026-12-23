@@ -75,6 +75,7 @@ import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute, ClassificationTab } from '../lib/router';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { observeElementRectWithFallback } from '../lib/virtualizer';
 import {
   filterSuggestions,
   matchesSuggestionFilters,
@@ -474,22 +475,7 @@ export function ClassificationQueueScreen({
     overscan: 8,
     useFlushSync: false,
     initialRect: INITIAL_QUEUE_RECT,
-    observeElementRect: (instance, cb) => {
-      const element = instance.scrollElement;
-      if (!element) return;
-      const emit = () => {
-        const rect = element.getBoundingClientRect();
-        cb({
-          width: rect.width > 0 ? rect.width : INITIAL_QUEUE_RECT.width,
-          height: rect.height > 0 ? rect.height : INITIAL_QUEUE_RECT.height,
-        });
-      };
-      emit();
-      if (typeof ResizeObserver === 'undefined') return;
-      const observer = new ResizeObserver(emit);
-      observer.observe(element);
-      return () => observer.disconnect();
-    },
+    observeElementRect: observeElementRectWithFallback,
     measureElement: (element, entry, instance) => {
       const box = entry?.borderBoxSize?.[0];
       const fallbackOffset = element instanceof HTMLElement ? element.offsetHeight : 0;
