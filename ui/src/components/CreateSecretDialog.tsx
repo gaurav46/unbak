@@ -274,7 +274,7 @@ export function CreateSecretDialog({
                     ? 'e.g. workspace-smtp-relay-pass'
                     : purpose === 'ssh_tunnel_credential'
                       ? 'e.g. prod-bastion-ssh-key'
-                    : 'e.g. s3-clinical-backups-cred'
+                      : 'e.g. s3-clinical-backups-cred'
             }
             className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
           />

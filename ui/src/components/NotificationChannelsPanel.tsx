@@ -311,7 +311,6 @@ export function NotificationChannelsPanel({
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const recipientInputRef = useRef<HTMLInputElement | null>(null);
-  const secretInputRef = useRef<HTMLInputElement | null>(null);
   const smtpHostInputRef = useRef<HTMLInputElement | null>(null);
   const configuredChannelsHeadingRef = useRef<HTMLHeadingElement | null>(null);
 

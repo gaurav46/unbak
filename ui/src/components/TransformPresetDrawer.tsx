@@ -747,7 +747,10 @@ export function TransformPresetDrawer({
                       <span data-testid="transform-preset-preview-status" className="sr-only">
                         {previewStatusMessage}
                       </span>
-                      {isOverrideMode && !isPreviewLoading && !previewError && previewColumnResult ? (
+                      {isOverrideMode &&
+                      !isPreviewLoading &&
+                      !previewError &&
+                      previewColumnResult ? (
                         <span
                           data-testid="compiler-check-passed-badge"
                           className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 border border-emerald-200"
@@ -773,208 +776,212 @@ export function TransformPresetDrawer({
                     </div>
                   </div>
 
-              {previewError ? (
-                <p role="alert" className="text-xs text-rose-700">
-                  {errorMessage(previewError)}
-                </p>
-              ) : previewColumnResult ? (
-                isSemiStructured ? (
-                  payloadPreviewOpen && (
-                    <div className="space-y-2.5" data-testid="semi-structured-payload-preview">
-                      {previewColumnResult.samples.slice(0, 1).map((pair, idx) => (
-                        <div
-                          key={`payload-${idx}`}
-                          className="grid grid-cols-1 gap-2 sm:grid-cols-2"
-                        >
-                          <div className="space-y-1">
-                            <span className="block text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                              Before
-                            </span>
-                            <ScrollableRegion
-                              axis="y"
-                              ariaLabel="Before masking payload preview"
-                              className="max-h-36 rounded-md border border-slate-200 bg-slate-50 p-2"
+                  {previewError ? (
+                    <p role="alert" className="text-xs text-rose-700">
+                      {errorMessage(previewError)}
+                    </p>
+                  ) : previewColumnResult ? (
+                    isSemiStructured ? (
+                      payloadPreviewOpen && (
+                        <div className="space-y-2.5" data-testid="semi-structured-payload-preview">
+                          {previewColumnResult.samples.slice(0, 1).map((pair, idx) => (
+                            <div
+                              key={`payload-${idx}`}
+                              className="grid grid-cols-1 gap-2 sm:grid-cols-2"
                             >
-                              <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-slate-700">
-                                {formatPreviewPayload(pair.input, effectiveRule.action)}
-                              </pre>
-                            </ScrollableRegion>
-                          </div>
-                          <div className="space-y-1">
-                            <span className="block text-[10px] font-semibold uppercase tracking-wider text-indigo-700">
-                              After
-                            </span>
-                            <ScrollableRegion
-                              axis="y"
-                              ariaLabel="After masking payload preview"
-                              className="max-h-36 rounded-md border border-indigo-200 bg-indigo-50/50 p-2"
-                            >
-                              <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-indigo-900">
-                                {pair.output === null
-                                  ? 'NULL'
-                                  : formatPreviewPayload(pair.output, effectiveRule.action)}
-                              </pre>
-                            </ScrollableRegion>
-                          </div>
-                        </div>
-                      ))}
-                      {previewColumnResult.warnings.length > 0 && (
-                        <section
-                          aria-label="Policy validation warnings"
-                          data-testid="transform-preset-preview-warnings"
-                          className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
-                        >
-                          <div className="flex items-center gap-1.5 font-semibold text-amber-900">
-                            <AlertTriangle
-                              className="h-3.5 w-3.5 shrink-0 text-amber-700"
-                              aria-hidden="true"
-                            />
-                            <span>Policy validation warnings</span>
-                          </div>
-                          <ul className="list-disc space-y-1 pl-4 leading-relaxed">
-                            {previewColumnResult.warnings.map((warning, idx) => (
-                              <li key={`${idx}-${warning}`}>{warning}</li>
-                            ))}
-                          </ul>
-                        </section>
-                      )}
-                    </div>
-                  )
-                ) : (
-                  <div className="space-y-1.5">
-                    {previewColumnResult.samples.slice(0, 3).map((pair, idx) => (
-                      <div
-                        key={`${pair.input}-${idx}`}
-                        className="flex items-center justify-between gap-2 font-mono text-xs text-slate-700"
-                      >
-                        <span className="truncate" title={pair.input}>
-                          {pair.input}
-                        </span>
-                        <span className="shrink-0 text-slate-400" aria-hidden="true">
-                          →
-                        </span>
-                        <span
-                          className="truncate font-semibold text-indigo-800"
-                          title={pair.output ?? 'NULL'}
-                        >
-                          {previewColumnResult.dropped
-                            ? 'dropped'
-                            : pair.output === null
-                              ? 'NULL'
-                              : pair.output}
-                        </span>
-                      </div>
-                    ))}
-                    {previewColumnResult.warnings.length > 0 && (
-                      <section
-                        aria-label="Policy validation warnings"
-                        data-testid="transform-preset-preview-warnings"
-                        className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
-                      >
-                        <div className="flex items-center gap-1.5 font-semibold text-amber-900">
-                          <AlertTriangle
-                            className="h-3.5 w-3.5 shrink-0 text-amber-700"
-                            aria-hidden="true"
-                          />
-                          <span>Policy validation warnings</span>
-                        </div>
-                        <ul className="list-disc space-y-1 pl-4 leading-relaxed">
-                          {previewColumnResult.warnings.map((warning, idx) => (
-                            <li key={`${idx}-${warning}`}>{warning}</li>
+                              <div className="space-y-1">
+                                <span className="block text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                                  Before
+                                </span>
+                                <ScrollableRegion
+                                  axis="y"
+                                  ariaLabel="Before masking payload preview"
+                                  className="max-h-36 rounded-md border border-slate-200 bg-slate-50 p-2"
+                                >
+                                  <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-slate-700">
+                                    {formatPreviewPayload(pair.input, effectiveRule.action)}
+                                  </pre>
+                                </ScrollableRegion>
+                              </div>
+                              <div className="space-y-1">
+                                <span className="block text-[10px] font-semibold uppercase tracking-wider text-indigo-700">
+                                  After
+                                </span>
+                                <ScrollableRegion
+                                  axis="y"
+                                  ariaLabel="After masking payload preview"
+                                  className="max-h-36 rounded-md border border-indigo-200 bg-indigo-50/50 p-2"
+                                >
+                                  <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-indigo-900">
+                                    {pair.output === null
+                                      ? 'NULL'
+                                      : formatPreviewPayload(pair.output, effectiveRule.action)}
+                                  </pre>
+                                </ScrollableRegion>
+                              </div>
+                            </div>
                           ))}
-                        </ul>
-                      </section>
-                    )}
-                    {activeLinkGroup && previewResponse && previewResponse.columns.length > 1 && (
-                      <div
-                        data-testid="transform-preset-linked-preview"
-                        className="mt-3 border-t border-slate-200 pt-2.5"
-                      >
-                        <div className="mb-1.5 text-[11px] font-semibold text-slate-700">
-                          Linked preview ({activeLinkGroup})
+                          {previewColumnResult.warnings.length > 0 && (
+                            <section
+                              aria-label="Policy validation warnings"
+                              data-testid="transform-preset-preview-warnings"
+                              className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
+                            >
+                              <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+                                <AlertTriangle
+                                  className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                                  aria-hidden="true"
+                                />
+                                <span>Policy validation warnings</span>
+                              </div>
+                              <ul className="list-disc space-y-1 pl-4 leading-relaxed">
+                                {previewColumnResult.warnings.map((warning, idx) => (
+                                  <li key={`${idx}-${warning}`}>{warning}</li>
+                                ))}
+                              </ul>
+                            </section>
+                          )}
                         </div>
-                        <ScrollableRegion
-                          axis="x"
-                          ariaLabel={`Linked preview (${activeLinkGroup})`}
-                          className="rounded-md border border-slate-200 bg-slate-50/70"
-                        >
-                          <table
-                            aria-label={`Linked preview (${activeLinkGroup})`}
-                            className="w-full border-collapse text-left font-mono text-[11px]"
+                      )
+                    ) : (
+                      <div className="space-y-1.5">
+                        {previewColumnResult.samples.slice(0, 3).map((pair, idx) => (
+                          <div
+                            key={`${pair.input}-${idx}`}
+                            className="flex items-center justify-between gap-2 font-mono text-xs text-slate-700"
                           >
-                            <thead>
-                              <tr className="border-b border-slate-200 bg-slate-100/70">
-                                {previewResponse.columns.map((colResult) => {
-                                  const isCurrent = colResult.column === effectiveRule.column;
-                                  return (
-                                    <th
-                                      key={colResult.column}
-                                      scope="col"
-                                      className={`whitespace-nowrap px-2 py-1 ${
-                                        isCurrent
-                                          ? 'font-semibold text-indigo-800'
-                                          : 'font-medium text-slate-600'
-                                      }`}
-                                    >
-                                      {colResult.column}
-                                      {isCurrent && (
-                                        <>
-                                          {' '}
-                                          <span className="sr-only">(current column)</span>
-                                        </>
-                                      )}
-                                    </th>
-                                  );
-                                })}
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-100">
-                              {Array.from(
-                                {
-                                  length: Math.min(
-                                    3,
-                                    previewResponse.columns[0]?.samples.length ?? 0,
-                                  ),
-                                },
-                                (_, rowIdx) => (
-                                  <tr key={rowIdx}>
-                                    {previewResponse.columns.map((colResult) => {
-                                      const sample = colResult.samples[rowIdx];
-                                      const display = colResult.dropped
-                                        ? 'dropped'
-                                        : sample?.output === null || sample?.output === undefined
-                                          ? 'NULL'
-                                          : sample.output;
-                                      const isCurrent = colResult.column === effectiveRule.column;
-                                      return (
-                                        <td
-                                          key={colResult.column}
-                                          className={`whitespace-nowrap px-2 py-1 ${
-                                            isCurrent
-                                              ? 'font-semibold text-indigo-800'
-                                              : 'text-slate-700'
-                                          }`}
-                                          title={`${colResult.column}: ${display}`}
-                                        >
-                                          {display}
-                                        </td>
-                                      );
-                                    })}
-                                  </tr>
-                                ),
-                              )}
-                            </tbody>
-                          </table>
-                        </ScrollableRegion>
+                            <span className="truncate" title={pair.input}>
+                              {pair.input}
+                            </span>
+                            <span className="shrink-0 text-slate-400" aria-hidden="true">
+                              →
+                            </span>
+                            <span
+                              className="truncate font-semibold text-indigo-800"
+                              title={pair.output ?? 'NULL'}
+                            >
+                              {previewColumnResult.dropped
+                                ? 'dropped'
+                                : pair.output === null
+                                  ? 'NULL'
+                                  : pair.output}
+                            </span>
+                          </div>
+                        ))}
+                        {previewColumnResult.warnings.length > 0 && (
+                          <section
+                            aria-label="Policy validation warnings"
+                            data-testid="transform-preset-preview-warnings"
+                            className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
+                          >
+                            <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+                              <AlertTriangle
+                                className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                                aria-hidden="true"
+                              />
+                              <span>Policy validation warnings</span>
+                            </div>
+                            <ul className="list-disc space-y-1 pl-4 leading-relaxed">
+                              {previewColumnResult.warnings.map((warning, idx) => (
+                                <li key={`${idx}-${warning}`}>{warning}</li>
+                              ))}
+                            </ul>
+                          </section>
+                        )}
+                        {activeLinkGroup &&
+                          previewResponse &&
+                          previewResponse.columns.length > 1 && (
+                            <div
+                              data-testid="transform-preset-linked-preview"
+                              className="mt-3 border-t border-slate-200 pt-2.5"
+                            >
+                              <div className="mb-1.5 text-[11px] font-semibold text-slate-700">
+                                Linked preview ({activeLinkGroup})
+                              </div>
+                              <ScrollableRegion
+                                axis="x"
+                                ariaLabel={`Linked preview (${activeLinkGroup})`}
+                                className="rounded-md border border-slate-200 bg-slate-50/70"
+                              >
+                                <table
+                                  aria-label={`Linked preview (${activeLinkGroup})`}
+                                  className="w-full border-collapse text-left font-mono text-[11px]"
+                                >
+                                  <thead>
+                                    <tr className="border-b border-slate-200 bg-slate-100/70">
+                                      {previewResponse.columns.map((colResult) => {
+                                        const isCurrent = colResult.column === effectiveRule.column;
+                                        return (
+                                          <th
+                                            key={colResult.column}
+                                            scope="col"
+                                            className={`whitespace-nowrap px-2 py-1 ${
+                                              isCurrent
+                                                ? 'font-semibold text-indigo-800'
+                                                : 'font-medium text-slate-600'
+                                            }`}
+                                          >
+                                            {colResult.column}
+                                            {isCurrent && (
+                                              <>
+                                                {' '}
+                                                <span className="sr-only">(current column)</span>
+                                              </>
+                                            )}
+                                          </th>
+                                        );
+                                      })}
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-100">
+                                    {Array.from(
+                                      {
+                                        length: Math.min(
+                                          3,
+                                          previewResponse.columns[0]?.samples.length ?? 0,
+                                        ),
+                                      },
+                                      (_, rowIdx) => (
+                                        <tr key={rowIdx}>
+                                          {previewResponse.columns.map((colResult) => {
+                                            const sample = colResult.samples[rowIdx];
+                                            const display = colResult.dropped
+                                              ? 'dropped'
+                                              : sample?.output === null ||
+                                                  sample?.output === undefined
+                                                ? 'NULL'
+                                                : sample.output;
+                                            const isCurrent =
+                                              colResult.column === effectiveRule.column;
+                                            return (
+                                              <td
+                                                key={colResult.column}
+                                                className={`whitespace-nowrap px-2 py-1 ${
+                                                  isCurrent
+                                                    ? 'font-semibold text-indigo-800'
+                                                    : 'text-slate-700'
+                                                }`}
+                                                title={`${colResult.column}: ${display}`}
+                                              >
+                                                {display}
+                                              </td>
+                                            );
+                                          })}
+                                        </tr>
+                                      ),
+                                    )}
+                                  </tbody>
+                                </table>
+                              </ScrollableRegion>
+                            </div>
+                          )}
                       </div>
-                    )}
-                  </div>
-                )
-              ) : (
-                <LoadingStatus as="p" className="text-xs text-slate-500">
-                  Loading sample preview…
-                </LoadingStatus>
-              )}
+                    )
+                  ) : (
+                    <LoadingStatus as="p" className="text-xs text-slate-500">
+                      Loading sample preview…
+                    </LoadingStatus>
+                  )}
                 </div>
               </div>
             )}
