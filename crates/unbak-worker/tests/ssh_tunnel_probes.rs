@@ -685,3 +685,132 @@ async fn ssh_tunnel_enforces_strict_ssrf_policy_on_bastion_host() {
         resp.steps[0].message
     );
 }
+
+#[tokio::test]
+async fn ssh_tunnel_probes_reject_non_canonical_ipv4_and_dns_targets_for_postgres_and_clickhouse() {
+    let bastion_password = format!("bastion-{}", Uuid::new_v4());
+    let (bastion_addr, bastion_fp) = spawn_test_bastion(
+        "unbak-tunnel",
+        None,
+        Some(bastion_password.clone()),
+        HashMap::new(),
+    )
+    .await;
+
+    let kek: Arc<dyn KekProvider> = Arc::new(StaticKekProvider::new("test-kek", 0x66));
+    let wrapped_ssh = wrap_test_secret(&kek, "ssh_tunnel_credential", &bastion_password).await;
+    let runtime =
+        WorkerProbeRuntime::new(Some(kek), ProbePolicy::allow_loopback_for_tests(), None, 4);
+
+    let blocked_targets = [
+        "127.1",
+        "0x7f000001",
+        "0177.0.0.1",
+        "2130706433",
+        "0xa9fea9fe",
+        "2852039166",
+        "169.254.169.254",
+        "db.example.com",
+    ];
+
+    for target_host in blocked_targets {
+        let pg_lease = make_probe_lease(
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            json!({
+                "host": target_host,
+                "port": 5432,
+                "database": "claims_prod",
+                "sslmode": "prefer",
+                "ssh_tunnel_method": "password",
+                "ssh_tunnel_host": bastion_addr.ip().to_string(),
+                "ssh_tunnel_port": bastion_addr.port(),
+                "ssh_tunnel_user": "unbak-tunnel",
+                "ssh_tunnel_host_key_fingerprint": bastion_fp
+            }),
+            None,
+            Some(wrapped_ssh.clone()),
+        );
+        let pg_resp = execute_probe_job("worker-test", &pg_lease, &runtime).await;
+        assert!(
+            !pg_resp.ok,
+            "expected tunneled postgres probe for `{target_host}` to fail"
+        );
+        assert!(
+            pg_resp.steps.iter().any(|s| {
+                s.name == "TLS & Credentials"
+                    && s.status == ProbeStepStatus::Fatal
+                    && s.message.contains("Tunneled target")
+                    && s.message.contains("SSRF policy")
+            }),
+            "expected fatal Tunneled target SSRF policy step for postgres `{target_host}`, got {:?}",
+            pg_resp.steps
+        );
+
+        let ch_lease = make_probe_lease(
+            ProbeJobTargetKind::Sink,
+            "clickhouse",
+            json!({
+                "endpoint": format!("http://{target_host}:8123"),
+                "database": "analytics",
+                "ssh_tunnel_method": "password",
+                "ssh_tunnel_host": bastion_addr.ip().to_string(),
+                "ssh_tunnel_port": bastion_addr.port(),
+                "ssh_tunnel_user": "unbak-tunnel",
+                "ssh_tunnel_host_key_fingerprint": bastion_fp
+            }),
+            None,
+            Some(wrapped_ssh.clone()),
+        );
+        let ch_resp = execute_probe_job("worker-test", &ch_lease, &runtime).await;
+        assert!(
+            !ch_resp.ok,
+            "expected tunneled clickhouse probe for `{target_host}` to fail"
+        );
+        assert!(
+            ch_resp.steps.iter().any(|s| {
+                s.name == "TLS & Credentials"
+                    && s.status == ProbeStepStatus::Fatal
+                    && s.message.contains("Tunneled target")
+                    && s.message.contains("SSRF policy")
+            }),
+            "expected fatal Tunneled target SSRF policy step for clickhouse `{target_host}`, got {:?}",
+            ch_resp.steps
+        );
+    }
+
+    // Defense-in-depth: SshTunnelSession itself rejects non-canonical IPv4 and DNS targets.
+    let cfg = json!({
+        "ssh_tunnel_method": "password",
+        "ssh_tunnel_host": bastion_addr.ip().to_string(),
+        "ssh_tunnel_port": bastion_addr.port(),
+        "ssh_tunnel_user": "unbak-tunnel",
+        "ssh_tunnel_host_key_fingerprint": bastion_fp
+    });
+    let parsed_ssh = parse_ssh_tunnel_config(&cfg)
+        .expect("parse ssh cfg")
+        .expect("ssh enabled");
+    let creds = SshTunnelCredentials::from_secret_bytes(
+        &SecretBytes::new(bastion_password.as_bytes().to_vec()),
+        parsed_ssh.method,
+    )
+    .expect("creds");
+    let session = SshTunnelSession::connect(&parsed_ssh, bastion_addr, &creds)
+        .await
+        .expect("connect ssh");
+    let cancel = CancellationToken::new();
+    for bad_host in ["127.1", "0x7f000001", "0xa9fea9fe", "db.example.com"] {
+        assert!(
+            session.open_direct_tcpip(bad_host, 5432).await.is_err(),
+            "open_direct_tcpip must reject `{bad_host}`"
+        );
+        assert!(
+            session
+                .start_loopback_forwarder(bad_host.to_owned(), 8123, cancel.clone())
+                .await
+                .is_err(),
+            "start_loopback_forwarder must reject `{bad_host}`"
+        );
+    }
+    session.close().await;
+}
