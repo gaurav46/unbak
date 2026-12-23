@@ -3,6 +3,7 @@
 //! - Both integer (`Int64`) and string (`Utf8`) entity keys
 //! - Partial redaction (`Redact`), HIPAA Safe Harbor ZIP3 generalization, fakes, and tokenization
 //! - Sparse, zero-match, and full-match `ConditionalColumn` overrides
+//! - Zero-match `ExcludeWhen` row exclusions
 //!
 //! Run with:
 //! `cargo bench -p unbak-deid --bench deid_batch_throughput`
@@ -876,6 +877,52 @@ fn main() {
         ];
         let t_sparse = build_transform(&meta_i64, &keys, sparse_rules).await;
         bench_scenario("multi_date_int64_sparse_and_zero_cond", &t_sparse, &batch_i64);
+
+        // 3b. Zero-match ExcludeWhen row exclusion (0% matching rows).
+        let zero_exclude_rules = vec![RowRule::ExcludeWhen(
+            RowPredicate::parse("program_flag = 'NEVER_MATCHES'").expect("zero exclude pred"),
+        )];
+        let t_zero_exclude = build_transform(&meta_i64, &keys, zero_exclude_rules.clone()).await;
+        bench_scenario(
+            "multi_date_int64_zero_match_exclude",
+            &t_zero_exclude,
+            &batch_i64,
+        );
+
+        let keep_policy = PolicySpec {
+            subsetting: None,
+            id: "pol-bench-zero-exclude-keep".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
+                table: meta_i64.id.clone(),
+                columns: meta_i64
+                    .columns
+                    .iter()
+                    .map(|c| ColumnPolicy::new(&c.name, ColumnRule::Keep))
+                    .collect(),
+                row_rules: zero_exclude_rules,
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let keep_classifications: BTreeMap<String, ClassificationLabel> = meta_i64
+            .columns
+            .iter()
+            .map(|c| (c.name.clone(), ClassificationLabel::Public))
+            .collect();
+        let keep_plan = PolicyCompiler::compile(&keep_policy, &meta_i64, &keep_classifications)
+            .expect("compile keep policy");
+        let t_zero_exclude_keep = DeidTransform::from_plan(keep_plan, &keys)
+            .await
+            .expect("build keep transform");
+        bench_scenario(
+            "zero_match_exclude_keep_9cols",
+            &t_zero_exclude_keep,
+            &batch_i64,
+        );
 
         // 4. Multi-batch semi-structured JSON + XML workloads with Tokenize (std + FPE), Fake, and DateShift.
         let (meta_semi, batch_semi) = build_semi_structured_batch(SEMI_STRUCTURED_ROWS_PER_BATCH);

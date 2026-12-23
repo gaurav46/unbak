@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
-use arrow_array::builder::BooleanBuilder;
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
 use arrow_schema::{Schema, SchemaRef};
 use arrow_select::filter::{filter, filter_record_batch};
@@ -42,6 +41,9 @@ struct BatchDeidStats {
     conditional_skipped_base_full_match: usize,
     conditional_sparse_rows_transformed: usize,
     conditional_full_rows_transformed: usize,
+    exclusion_skipped_zero_match: usize,
+    exclusion_skipped_all_excluded: usize,
+    exclusion_filtered_batches: usize,
 }
 
 /// Ephemeral, stateless-across-batches context created once per [`DeidTransform::apply`] call.
@@ -224,9 +226,20 @@ impl DeidTransform {
             return Ok(RecordBatch::new_empty(Arc::clone(&self.output_schema)));
         }
 
+        #[cfg(test)]
+        let mut exclusion_stats = BatchDeidStats::default();
+
         // 1. Apply row exclusions (`ExcludeWhen`).
-        let filtered = self.apply_exclusions(batch)?;
+        let filtered = self.apply_exclusions(
+            batch,
+            #[cfg(test)]
+            &mut exclusion_stats,
+        )?;
         if filtered.num_rows() == 0 {
+            #[cfg(test)]
+            if let Some(slot) = stats_out {
+                *slot = exclusion_stats;
+            }
             return Ok(RecordBatch::new_empty(Arc::clone(&self.output_schema)));
         }
 
@@ -234,6 +247,10 @@ impl DeidTransform {
 
         // 2. Per-batch context holding lazily borrowed entity-key columns and date-shift caches.
         let mut ctx = BatchDeidContext::new(&filtered);
+        #[cfg(test)]
+        {
+            ctx.stats = exclusion_stats;
+        }
 
         // 3. Evaluate conditional-rule row masks once per rule.
         let mut cond_masks: Vec<BooleanArray> =
@@ -417,27 +434,70 @@ impl DeidTransform {
         Ok(())
     }
 
-    fn apply_exclusions(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+    fn apply_exclusions(
+        &self,
+        batch: &RecordBatch,
+        #[cfg(test)] stats: &mut BatchDeidStats,
+    ) -> Result<RecordBatch> {
         if self.plan.exclude_predicates.is_empty() || batch.num_rows() == 0 {
             return Ok(batch.clone());
         }
 
         let n = batch.num_rows();
-        let mut keep = vec![true; n];
+        let mut keep: Option<Vec<bool>> = None;
+        let mut remaining_kept = n;
+        let mut all_excluded = false;
+
         for pred in &self.plan.exclude_predicates {
             let excluded = pred.evaluate_mask(batch)?;
-            for (row_idx, slot) in keep.iter_mut().enumerate() {
-                if excluded.value(row_idx) {
+            if all_excluded {
+                continue;
+            }
+            let excluded_count = excluded.true_count();
+            if excluded_count == 0 {
+                continue;
+            }
+            if excluded_count == n {
+                all_excluded = true;
+                remaining_kept = 0;
+                keep = None;
+                continue;
+            }
+
+            let keep_vec = keep.get_or_insert_with(|| vec![true; n]);
+            for (row_idx, slot) in keep_vec.iter_mut().enumerate() {
+                if *slot && excluded.value(row_idx) {
                     *slot = false;
+                    remaining_kept -= 1;
                 }
+            }
+            if remaining_kept == 0 {
+                all_excluded = true;
+                keep = None;
             }
         }
 
-        let mut builder = BooleanBuilder::with_capacity(n);
-        for k in keep {
-            builder.append_value(k);
+        if all_excluded {
+            #[cfg(test)]
+            {
+                stats.exclusion_skipped_all_excluded += 1;
+            }
+            return Ok(RecordBatch::new_empty(batch.schema()));
         }
-        let keep_mask = builder.finish();
+
+        let Some(keep_vec) = keep else {
+            #[cfg(test)]
+            {
+                stats.exclusion_skipped_zero_match += 1;
+            }
+            return Ok(batch.clone());
+        };
+
+        #[cfg(test)]
+        {
+            stats.exclusion_filtered_batches += 1;
+        }
+        let keep_mask = BooleanArray::from(keep_vec);
         filter_record_batch(batch, &keep_mask)
             .map_err(|err| DeidError::arrow("exclude_when_filter", &err))
     }
@@ -2776,5 +2836,166 @@ mod tests {
         assert_eq!(out.num_rows(), 0);
         assert_eq!(out.num_columns(), 1);
         assert_eq!(out.schema().field(0).name(), "invoice_id");
+    }
+
+    async fn build_exclusion_transform(predicates: Vec<&str>) -> DeidTransform {
+        let keys = test_keys().await;
+        let table_id = TableId::new("dbo", "exclusion_fast_path");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![
+                col_meta(0, "id", LogicalType::Int64, false),
+                col_meta(1, "status", LogicalType::Utf8, true),
+                col_meta(2, "region", LogicalType::Utf8, true),
+            ],
+            primary_key: vec!["id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let policy = PolicySpec {
+            subsetting: None,
+            id: "pol-exclusion-fast-path".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table: table_id,
+                columns: vec![
+                    ColumnPolicy::new("id", ColumnRule::Keep),
+                    ColumnPolicy::new("status", ColumnRule::Keep),
+                    ColumnPolicy::new("region", ColumnRule::Keep),
+                ],
+                row_rules: predicates
+                    .into_iter()
+                    .map(|p| RowRule::ExcludeWhen(RowPredicate::parse(p).expect("parse pred")))
+                    .collect(),
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let classifications = BTreeMap::from([
+            ("id".to_owned(), ClassificationLabel::Public),
+            ("status".to_owned(), ClassificationLabel::Public),
+            ("region".to_owned(), ClassificationLabel::Public),
+        ]);
+        let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
+        DeidTransform::from_plan(plan, &keys).await.expect("xform")
+    }
+
+    fn exclusion_test_batch() -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("status", DataType::Utf8, true),
+            Field::new("region", DataType::Utf8, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec![
+                    Some("active"),
+                    Some("deleted"),
+                    None,
+                    Some("active"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("us"),
+                    Some("eu"),
+                    Some("us"),
+                    Some("eu"),
+                ])),
+            ],
+        )
+        .expect("batch")
+    }
+
+    #[tokio::test]
+    async fn exclusion_fast_path_skips_filter_on_zero_match_and_all_excluded() {
+        let batch = exclusion_test_batch();
+
+        // Zero-match single predicate skips mask allocation and filter_record_batch.
+        let xform_zero = build_exclusion_transform(vec!["status = 'archived'"]).await;
+        let (out_zero, stats_zero) = xform_zero.apply_inner_with_stats(&batch).expect("zero");
+        assert_eq!(out_zero.num_rows(), 4);
+        assert_eq!(stats_zero.exclusion_skipped_zero_match, 1);
+        assert_eq!(stats_zero.exclusion_skipped_all_excluded, 0);
+        assert_eq!(stats_zero.exclusion_filtered_batches, 0);
+
+        // All-excluded single predicate skips filter_record_batch and returns empty output batch.
+        let xform_all = build_exclusion_transform(vec!["id >= 1"]).await;
+        let (out_all, stats_all) = xform_all.apply_inner_with_stats(&batch).expect("all");
+        assert_eq!(out_all.num_rows(), 0);
+        assert_eq!(out_all.schema().fields().len(), 3);
+        assert_eq!(stats_all.exclusion_skipped_zero_match, 0);
+        assert_eq!(stats_all.exclusion_skipped_all_excluded, 1);
+        assert_eq!(stats_all.exclusion_filtered_batches, 0);
+
+        // Empty input batch returns early without filtering.
+        let empty = RecordBatch::new_empty(batch.schema());
+        let (out_empty, stats_empty) = xform_all.apply_inner_with_stats(&empty).expect("empty");
+        assert_eq!(out_empty.num_rows(), 0);
+        assert_eq!(stats_empty.exclusion_skipped_zero_match, 0);
+        assert_eq!(stats_empty.exclusion_skipped_all_excluded, 0);
+        assert_eq!(stats_empty.exclusion_filtered_batches, 0);
+    }
+
+    #[tokio::test]
+    async fn exclusion_partial_match_and_multi_predicate_behavior() {
+        let batch = exclusion_test_batch();
+
+        // Partial match: row 1 (`status = 'deleted'`) is excluded; row 2 (`status IS NULL`) is kept.
+        let xform_partial = build_exclusion_transform(vec!["status = 'deleted'"]).await;
+        let (out_partial, stats_partial) = xform_partial
+            .apply_inner_with_stats(&batch)
+            .expect("partial");
+        assert_eq!(stats_partial.exclusion_skipped_zero_match, 0);
+        assert_eq!(stats_partial.exclusion_skipped_all_excluded, 0);
+        assert_eq!(stats_partial.exclusion_filtered_batches, 1);
+        let ids = out_partial
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id col");
+        assert_eq!(ids.values(), &[1, 3, 4]);
+
+        // Multi-predicate partial + partial covering every row skips filter_record_batch.
+        let xform_multi_all =
+            build_exclusion_transform(vec!["region = 'us'", "region = 'eu'"]).await;
+        let (out_multi_all, stats_multi_all) = xform_multi_all
+            .apply_inner_with_stats(&batch)
+            .expect("multi all");
+        assert_eq!(out_multi_all.num_rows(), 0);
+        assert_eq!(stats_multi_all.exclusion_skipped_zero_match, 0);
+        assert_eq!(stats_multi_all.exclusion_skipped_all_excluded, 1);
+        assert_eq!(stats_multi_all.exclusion_filtered_batches, 0);
+
+        // Multi-predicate zero-match + partial-match filters only matching rows.
+        let xform_zero_then_partial =
+            build_exclusion_transform(vec!["status = 'never'", "region = 'eu'"]).await;
+        let (out_zp, stats_zp) = xform_zero_then_partial
+            .apply_inner_with_stats(&batch)
+            .expect("zero then partial");
+        assert_eq!(stats_zp.exclusion_skipped_zero_match, 0);
+        assert_eq!(stats_zp.exclusion_skipped_all_excluded, 0);
+        assert_eq!(stats_zp.exclusion_filtered_batches, 1);
+        let zp_ids = out_zp
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id col");
+        assert_eq!(zp_ids.values(), &[1, 3]);
+
+        // Multi-predicate error preservation: even when predicate 1 excludes all rows,
+        // predicate 2's type mismatch error still surfaces identically.
+        let xform_err = build_exclusion_transform(vec!["id >= 1", "id = 'not_an_int'"]).await;
+        let err = xform_err
+            .apply_inner_with_stats(&batch)
+            .expect_err("second predicate type error must still surface");
+        assert!(
+            matches!(err, DeidError::Policy(_)),
+            "expected Policy predicate evaluation error, got {err:?}"
+        );
     }
 }

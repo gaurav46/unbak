@@ -381,12 +381,21 @@ impl PredicateExpr {
     /// Returns [`PolicyError::PredicateEvaluation`] on missing or incompatible columns.
     pub fn evaluate_mask(&self, batch: &RecordBatch) -> Result<BooleanArray> {
         let tri = self.evaluate(batch)?;
-        let mut builder = BooleanBuilder::with_capacity(tri.len());
-        for i in 0..tri.len() {
-            builder.append_value(!tri.is_null(i) && tri.value(i));
-        }
-        Ok(builder.finish())
+        Ok(collapse_nulls_to_false(tri))
     }
+}
+
+fn collapse_nulls_to_false(tri: BooleanArray) -> BooleanArray {
+    if tri.null_count() == 0 {
+        if tri.nulls().is_none() {
+            return tri;
+        }
+        return BooleanArray::new(tri.values().clone(), None);
+    }
+    if let Some(nulls) = tri.nulls() {
+        return BooleanArray::new(tri.values() & nulls.inner(), None);
+    }
+    tri
 }
 
 /// Validated, serializable row predicate pairing its canonical source expression with its parsed
@@ -1406,5 +1415,112 @@ fn apply_float(lhs: f64, rhs: f64, op: CompareOp) -> bool {
         CompareOp::Le => lhs <= rhs,
         CompareOp::Gt => lhs > rhs,
         CompareOp::Ge => lhs >= rhs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_schema::{DataType, Field, Schema};
+
+    use super::*;
+
+    fn reference_collapse(tri: &BooleanArray) -> BooleanArray {
+        let mut builder = BooleanBuilder::with_capacity(tri.len());
+        for i in 0..tri.len() {
+            builder.append_value(!tri.is_null(i) && tri.value(i));
+        }
+        builder.finish()
+    }
+
+    #[test]
+    fn evaluate_mask_matches_reference_for_null_free_and_nullable_inputs() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("non_null_flag", DataType::Utf8, false),
+            Field::new("nullable_flag", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["A", "B", "A", "C", "A"])),
+                Arc::new(StringArray::from(vec![
+                    Some("A"),
+                    None,
+                    Some("B"),
+                    Some("A"),
+                    None,
+                ])),
+            ],
+        )
+        .expect("batch");
+
+        // Null-free predicate evaluation fast path.
+        let pred_non_null = RowPredicate::parse("non_null_flag = 'A'").expect("parse");
+        let tri_non_null = pred_non_null.evaluate(&batch).expect("eval");
+        assert_eq!(tri_non_null.null_count(), 0);
+        let mask_non_null = pred_non_null.evaluate_mask(&batch).expect("mask");
+        assert_eq!(mask_non_null.null_count(), 0);
+        assert!(mask_non_null.nulls().is_none());
+        assert_eq!(mask_non_null, reference_collapse(&tri_non_null));
+
+        // Nullable predicate evaluation collapses NULLs to false.
+        let pred_nullable = RowPredicate::parse("nullable_flag = 'A'").expect("parse");
+        let tri_nullable = pred_nullable.evaluate(&batch).expect("eval");
+        assert_eq!(tri_nullable.null_count(), 2);
+        let mask_nullable = pred_nullable.evaluate_mask(&batch).expect("mask");
+        assert_eq!(mask_nullable.null_count(), 0);
+        assert!(mask_nullable.nulls().is_none());
+        assert_eq!(mask_nullable, reference_collapse(&tri_nullable));
+        assert_eq!(
+            (0..mask_nullable.len())
+                .map(|i| mask_nullable.value(i))
+                .collect::<Vec<_>>(),
+            vec![true, false, false, true, false]
+        );
+
+        // Compound three-valued logic with nullable column (TRUE OR NULL => TRUE, FALSE OR NULL => NULL -> false).
+        let pred_or =
+            RowPredicate::parse("nullable_flag = 'A' OR non_null_flag = 'C'").expect("parse");
+        let tri_or = pred_or.evaluate(&batch).expect("eval");
+        let mask_or = pred_or.evaluate_mask(&batch).expect("mask");
+        assert_eq!(mask_or.null_count(), 0);
+        assert!(mask_or.nulls().is_none());
+        assert_eq!(mask_or, reference_collapse(&tri_or));
+
+        // Empty batch.
+        let empty = RecordBatch::new_empty(batch.schema());
+        let empty_mask = pred_non_null.evaluate_mask(&empty).expect("empty mask");
+        assert_eq!(empty_mask.len(), 0);
+        assert!(empty_mask.nulls().is_none());
+    }
+
+    #[test]
+    fn collapse_nulls_to_false_strips_all_valid_null_buffer_and_handles_slices() {
+        // Explicit all-valid null buffer (null_count() == 0, nulls().is_some()).
+        let mut builder = BooleanBuilder::with_capacity(4);
+        builder.append_value(true);
+        builder.append_value(false);
+        builder.append_value(true);
+        builder.append_null();
+        let with_null = builder.finish();
+        let sliced_all_valid = with_null.slice(0, 3);
+        assert_eq!(sliced_all_valid.null_count(), 0);
+        assert!(sliced_all_valid.nulls().is_some());
+
+        let expected = reference_collapse(&sliced_all_valid);
+        let collapsed = collapse_nulls_to_false(sliced_all_valid);
+        assert_eq!(collapsed.null_count(), 0);
+        assert!(collapsed.nulls().is_none());
+        assert_eq!(collapsed, expected);
+
+        // Sliced array with non-zero offset and remaining nulls.
+        let sliced_with_null = with_null.slice(1, 3);
+        assert_eq!(sliced_with_null.null_count(), 1);
+        let expected_sliced = reference_collapse(&sliced_with_null);
+        let collapsed_sliced = collapse_nulls_to_false(sliced_with_null);
+        assert_eq!(collapsed_sliced.null_count(), 0);
+        assert!(collapsed_sliced.nulls().is_none());
+        assert_eq!(collapsed_sliced, expected_sliced);
     }
 }
