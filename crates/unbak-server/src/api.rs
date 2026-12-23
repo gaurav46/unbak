@@ -5320,8 +5320,8 @@ mod run_log_download_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn download_run_logs_offloads_rendering_to_blocking_thread_on_single_worker() {
         let store = Arc::new(InMemoryStore::new());
-        let password = "Synthetic-RunLog-Pass-1!";
-        let password_hash = hash_password(&secret_string(password)).expect("hash password");
+        let password = format!("synth-runlogs-{}!Aa1", Uuid::new_v4());
+        let password_hash = hash_password(&secret_string(&password)).expect("hash password");
         store
             .create_user(NewUser {
                 username: "runlogs.blocking.admin".to_owned(),
@@ -5348,6 +5348,7 @@ mod run_log_download_tests {
         let login_user = |username: &str| {
             let app = app.clone();
             let username = username.to_owned();
+            let password = password.clone();
             async move {
                 let login_req = Request::builder()
                     .method(Method::POST)
