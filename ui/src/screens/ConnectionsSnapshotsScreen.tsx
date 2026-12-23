@@ -449,8 +449,17 @@ export function ConnectionsSnapshotsScreen({
 
   // Shared inline "+ New Secret" dialog target
   const [secretDialogTarget, setSecretDialogTarget] = useState<
-    'add-connection' | 'edit-connection' | 'add-sink' | 'edit-sink' | null
+    | 'add-connection'
+    | 'edit-connection'
+    | 'add-connection-tls'
+    | 'edit-connection-tls'
+    | 'add-sink'
+    | 'edit-sink'
+    | null
   >(null);
+
+  const isTlsSecretDialog =
+    secretDialogTarget === 'add-connection-tls' || secretDialogTarget === 'edit-connection-tls';
 
   const secretDialogAllowedPurposes = (() => {
     switch (secretDialogTarget) {
@@ -458,6 +467,9 @@ export function ConnectionsSnapshotsScreen({
         return creatableConnectorSecretPurposes('connection', connCrud.addForm.kind);
       case 'edit-connection':
         return creatableConnectorSecretPurposes('connection', connCrud.editForm.kind);
+      case 'add-connection-tls':
+      case 'edit-connection-tls':
+        return ['tls_client_cert'] as const;
       case 'add-sink':
         return creatableConnectorSecretPurposes('sink', sinkCrud.addForm.kind);
       case 'edit-sink':
@@ -768,7 +780,7 @@ export function ConnectionsSnapshotsScreen({
           keysById={keysById}
           crud={connCrud}
           selectedItemId={selectedConnectionId}
-          renderFields={({ idPrefix, value, onChange, fieldErrors, onCreateSecret }) => (
+          renderFields={({ mode, idPrefix, value, onChange, fieldErrors, onCreateSecret }) => (
             <ConnectionStructuredFields
               idPrefix={idPrefix}
               value={value}
@@ -778,6 +790,9 @@ export function ConnectionsSnapshotsScreen({
               canManageKeys={canManageKeys}
               keys={connectorKeys}
               onCreateSecret={onCreateSecret}
+              onCreateTlsSecret={() =>
+                setSecretDialogTarget(mode === 'add' ? 'add-connection-tls' : 'edit-connection-tls')
+              }
             />
           )}
           onRequestDelete={(conn) => {
@@ -934,15 +949,19 @@ export function ConnectionsSnapshotsScreen({
 
       <CreateSecretDialog
         open={secretDialogTarget !== null}
-        defaultPurpose="connection_credential"
+        defaultPurpose={isTlsSecretDialog ? 'tls_client_cert' : 'connection_credential'}
         allowedPurposes={secretDialogAllowedPurposes}
-        title="New Credential Secret"
+        title={isTlsSecretDialog ? 'New TLS Client Certificate Secret' : 'New Credential Secret'}
         onClose={() => setSecretDialogTarget(null)}
         onCreated={(created) => {
           if (secretDialogTarget === 'add-connection') {
             connCrud.setAddSecretId(created.id);
           } else if (secretDialogTarget === 'edit-connection') {
             connCrud.setEditSecretId(created.id);
+          } else if (secretDialogTarget === 'add-connection-tls') {
+            connCrud.handleAddFormChange({ ...connCrud.addForm, tlsClientSecretId: created.id });
+          } else if (secretDialogTarget === 'edit-connection-tls') {
+            connCrud.handleEditFormChange({ ...connCrud.editForm, tlsClientSecretId: created.id });
           } else if (secretDialogTarget === 'add-sink') {
             sinkCrud.setAddSecretId(created.id);
           } else if (secretDialogTarget === 'edit-sink') {

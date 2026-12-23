@@ -107,19 +107,19 @@ use crate::store::{
     PipelineListParams, RunListParams, RunLogListParams, SchemaChangeListParams,
     SecretTargetBinding, allowed_credential_secret_purposes_for_target,
     builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
-    extract_secret_target_binding, format_schema_drift_warning, has_full_admin_permissions,
-    hash_policy_definition, is_allowed_credential_secret_purpose,
-    is_allowed_credential_secret_purpose_for_target, is_allowed_webhook_secret_purpose,
-    is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_server_generated_secret_purpose,
-    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, sanitize_text_bounded_bytes, target_endpoint_changed,
-    validate_api_token_request, validate_api_token_scopes, validate_connection_config,
-    validate_custom_rule_pack, validate_custom_transform_preset,
-    validate_notification_channel_name, validate_notification_environments,
-    validate_notification_events, validate_notification_pipeline_ids,
-    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
-    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
-    validate_username,
+    extract_secret_target_binding, extract_tls_client_secret_id, format_schema_drift_warning,
+    has_full_admin_permissions, hash_policy_definition, is_allowed_credential_secret_purpose,
+    is_allowed_credential_secret_purpose_for_target, is_allowed_tls_client_secret_purpose,
+    is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
+    is_server_generated_secret_purpose, policy_definition_references_change,
+    reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_error_detail,
+    sanitize_text_bounded_bytes, target_endpoint_changed, validate_api_token_request,
+    validate_api_token_scopes, validate_connection_config, validate_custom_rule_pack,
+    validate_custom_transform_preset, validate_notification_channel_name,
+    validate_notification_environments, validate_notification_events,
+    validate_notification_pipeline_ids, validate_notification_webhook_url,
+    validate_object_store_url, validate_password_strength, validate_policy_definition,
+    validate_policy_definition_with_lookup, validate_role_slug, validate_username,
 };
 
 struct CredentialSecretRefCheck<'a> {
@@ -194,8 +194,9 @@ fn validate_credential_secret_reference(
         ));
     }
     let bound_to_other_connection = guard.connections.values().any(|conn| {
+        let conn_tls_secret_id = extract_tls_client_secret_id(&conn.config).ok().flatten();
         if existing_resource == Some((ProbeJobTargetKind::Connection, conn.id))
-            || conn.secret_id != Some(secret_id)
+            || (conn.secret_id != Some(secret_id) && conn_tls_secret_id != Some(secret_id))
         {
             return false;
         }
@@ -309,6 +310,81 @@ fn validate_and_record_credential_secret_binding(
         },
     )?;
     record_secret_target_binding(guard, secret_id, target_binding);
+    Ok(())
+}
+
+fn validate_and_record_tls_client_secret_binding(
+    guard: &mut StoreInner,
+    actor: &AuthUser,
+    target: CredentialSecretTarget<'_>,
+    existing: Option<&Connection>,
+) -> Result<()> {
+    let Some(tls_secret_id) = extract_tls_client_secret_id(target.config)? else {
+        return Ok(());
+    };
+    if target.target_kind != ProbeJobTargetKind::Connection
+        || !target
+            .connector_kind
+            .trim()
+            .eq_ignore_ascii_case("postgres")
+    {
+        return Err(ServerError::Validation(
+            "`tls_client_secret_id` is only supported on `postgres` source connections".to_owned(),
+        ));
+    }
+    let stored = guard.secrets.get(&tls_secret_id).ok_or_else(|| {
+        ServerError::Validation(
+            "tls_client_secret_id does not reference an existing key in Keys".to_owned(),
+        )
+    })?;
+    if !is_allowed_tls_client_secret_purpose(&stored.meta.purpose) {
+        let message = if actor.has_permission(Permission::KeysRead) {
+            format!(
+                "tls_client_secret_id references a secret with purpose `{}` which is not permitted for PostgreSQL mTLS; expected `tls_client_cert`",
+                stored.meta.purpose
+            )
+        } else {
+            "tls_client_secret_id references a secret whose purpose is not permitted for PostgreSQL mTLS; expected `tls_client_cert`"
+                .to_owned()
+        };
+        return Err(ServerError::Validation(message));
+    }
+    let (existing_resource, existing_tls_secret_id, target_changed) = match existing {
+        Some(prev) => {
+            let prev_tls = extract_tls_client_secret_id(&prev.config).ok().flatten();
+            let changed = target_endpoint_changed(
+                target.target_kind,
+                prev.kind.as_str(),
+                None,
+                &prev.config,
+                target.connector_kind,
+                target.object_store_url,
+                target.config,
+            );
+            (Some((target.target_kind, prev.id)), prev_tls, changed)
+        }
+        None => (None, None, false),
+    };
+    let target_binding = extract_secret_target_binding(
+        target.target_kind,
+        target.connector_kind,
+        target.object_store_url,
+        target.config,
+    );
+    validate_credential_secret_reference(
+        guard,
+        actor,
+        tls_secret_id,
+        CredentialSecretRefCheck {
+            target_kind: target.target_kind,
+            connector_kind: target.connector_kind,
+            target_binding: target_binding.as_ref(),
+            existing_resource,
+            existing_secret_id: existing_tls_secret_id,
+            target_changed,
+        },
+    )?;
+    record_secret_target_binding(guard, tls_secret_id, target_binding);
     Ok(())
 }
 
@@ -431,6 +507,19 @@ fn compute_secrets_used_by(
                     resource_name: conn.name.clone(),
                 });
         }
+        if let Ok(Some(tls_secret_id)) = extract_tls_client_secret_id(&conn.config)
+            && Some(tls_secret_id) != conn.secret_id
+            && requested_ids.contains(&tls_secret_id)
+        {
+            usage_by_secret
+                .entry(tls_secret_id)
+                .or_default()
+                .push(SecretUsageRef {
+                    resource_kind: "connection".to_owned(),
+                    resource_id: conn.id,
+                    resource_name: conn.name.clone(),
+                });
+        }
     }
 
     for sink in guard.sinks.values() {
@@ -536,7 +625,10 @@ fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsag
     let mut refs: Vec<SecretUsageRef> = guard
         .connections
         .values()
-        .filter(|conn| conn.secret_id == Some(secret_id))
+        .filter(|conn| {
+            conn.secret_id == Some(secret_id)
+                || extract_tls_client_secret_id(&conn.config).ok().flatten() == Some(secret_id)
+        })
         .map(|conn| SecretUsageRef {
             resource_kind: "connection".to_owned(),
             resource_id: conn.id,
@@ -569,7 +661,11 @@ fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsag
                 .probe_jobs
                 .values()
                 .filter(|entry| {
-                    entry.target.secret_id == Some(secret_id)
+                    (entry.target.secret_id == Some(secret_id)
+                        || extract_tls_client_secret_id(&entry.target.config)
+                            .ok()
+                            .flatten()
+                            == Some(secret_id))
                         && matches!(
                             entry.job.status,
                             ProbeJobStatus::Pending | ProbeJobStatus::Leased
@@ -3573,10 +3669,40 @@ impl StoreInner {
                 })
         });
 
+        let wrapped_tls_secret = if target.target_kind == ProbeJobTargetKind::Connection
+            && target
+                .connector_kind
+                .trim()
+                .eq_ignore_ascii_case("postgres")
+        {
+            extract_tls_client_secret_id(&target.config)
+                .ok()
+                .flatten()
+                .and_then(|tls_sid| {
+                    self.secrets
+                        .get(&tls_sid)
+                        .filter(|stored| is_allowed_tls_client_secret_purpose(&stored.meta.purpose))
+                        .and_then(|stored| match &stored.material {
+                            StoredSecretMaterial::Envelope(wrapped)
+                                if is_allowed_tls_client_secret_purpose(
+                                    &wrapped.expose_secret().purpose,
+                                ) =>
+                            {
+                                Some(wrapped.expose_secret().clone())
+                            }
+                            StoredSecretMaterial::Envelope(_)
+                            | StoredSecretMaterial::PreWrapped { .. } => None,
+                        })
+                })
+        } else {
+            None
+        };
+
         Ok(Some(LeasedProbeJob {
             job,
             target,
             wrapped_secret,
+            wrapped_tls_secret,
         }))
     }
 
@@ -6079,6 +6205,17 @@ impl MetadataStore for InMemoryStore {
                 },
                 None,
             )?;
+            validate_and_record_tls_client_secret_binding(
+                guard,
+                actor,
+                CredentialSecretTarget {
+                    target_kind: ProbeJobTargetKind::Connection,
+                    connector_kind: &req.kind,
+                    object_store_url: None,
+                    config: &req.config,
+                },
+                None,
+            )?;
             let conn = Connection {
                 id: Uuid::new_v4(),
                 name: req.name,
@@ -6177,6 +6314,17 @@ impl MetadataStore for InMemoryStore {
                     config: &next_config,
                 },
                 Some(ExistingCredentialTarget::Connection(&existing)),
+            )?;
+            validate_and_record_tls_client_secret_binding(
+                guard,
+                actor,
+                CredentialSecretTarget {
+                    target_kind: ProbeJobTargetKind::Connection,
+                    connector_kind: &next_kind,
+                    object_store_url: None,
+                    config: &next_config,
+                },
+                Some(&existing),
             )?;
             let updated = Connection {
                 id: existing.id,

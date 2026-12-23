@@ -2535,7 +2535,8 @@ fn build_schemas() -> Value {
             "properties": {
                 "job": ref_schema("ProbeJob"),
                 "target": ref_schema("ProbeJobTargetSpec"),
-                "wrapped_secret": { "type": ["object", "null"], "additionalProperties": true }
+                "wrapped_secret": { "type": ["object", "null"], "additionalProperties": true },
+                "wrapped_tls_secret": { "type": ["object", "null"], "additionalProperties": true }
             }
         }),
     );

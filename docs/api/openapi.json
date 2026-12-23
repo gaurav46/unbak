@@ -2689,6 +2689,13 @@
               "object",
               "null"
             ]
+          },
+          "wrapped_tls_secret": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
           }
         },
         "required": [

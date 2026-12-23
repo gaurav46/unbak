@@ -2493,6 +2493,9 @@ export interface components {
             wrapped_secret?: {
                 [key: string]: unknown;
             } | null;
+            wrapped_tls_secret?: {
+                [key: string]: unknown;
+            } | null;
         };
         LeasedWork: {
             /** @enum {string} */

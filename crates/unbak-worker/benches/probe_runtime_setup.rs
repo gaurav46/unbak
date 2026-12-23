@@ -122,6 +122,7 @@ fn make_postgres_tls_lease(port: u16) -> LeasedProbeJob {
             secret_id: None,
         },
         wrapped_secret: None,
+        wrapped_tls_secret: None,
     }
 }
 
@@ -156,6 +157,7 @@ fn make_clickhouse_lease(url: &str) -> LeasedProbeJob {
             secret_id: None,
         },
         wrapped_secret: None,
+        wrapped_tls_secret: None,
     }
 }
 

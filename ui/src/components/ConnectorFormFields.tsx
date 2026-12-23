@@ -39,6 +39,13 @@ const PG_SSL_MODES = ['require', 'verify-full', 'verify-ca', 'prefer', 'disable'
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STORAGE_SCHEME_RE = /^(s3|s3a|gs|gcs|az|abfs|abfss|file):\/\//i;
 const HTTP_SCHEME_RE = /^https?:\/\//;
+const PRIVATE_KEY_PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i;
+const CERT_PEM_BEGIN = '-----BEGIN CERTIFICATE-----';
+const CERT_PEM_END = '-----END CERTIFICATE-----';
+
+function isPgVerifySslMode(sslMode: string): boolean {
+  return sslMode === 'verify-ca' || sslMode === 'verify-full';
+}
 
 function hasParentDirTraversal(input: string): boolean {
   if (input.includes('\\')) return true;
@@ -62,6 +69,8 @@ export interface ConnectionFormState {
   port: string;
   database: string;
   sslMode: string;
+  caCertificate: string;
+  tlsClientSecretId: string;
   secretId: string;
   advancedJson: string;
 }
@@ -87,6 +96,8 @@ const KNOWN_CONN_KEYS = new Set([
   'port',
   'database',
   'sslmode',
+  'ca_certificate',
+  'tls_client_secret_id',
 ]);
 const KNOWN_SINK_KEYS = new Set(['endpoint', 'database', 'namespace', 'catalog_uri']);
 
@@ -130,6 +141,8 @@ export function emptyConnectionForm(kind: string = SOURCE_KINDS[0].value): Conne
     port: '5432',
     database: '',
     sslMode: PG_SSL_MODES[0],
+    caCertificate: '',
+    tlsClientSecretId: '',
     secretId: '',
     advancedJson: '',
   };
@@ -152,13 +165,23 @@ export function connectionToForm(conn: Connection): ConnectionFormState {
     port: typeof cfg.port === 'number' || typeof cfg.port === 'string' ? String(cfg.port) : '5432',
     database: asString(cfg.database),
     sslMode: asString(cfg.sslmode) || PG_SSL_MODES[0],
+    caCertificate: asString(cfg.ca_certificate),
+    tlsClientSecretId: asString(cfg.tls_client_secret_id),
     secretId: conn.secret_id ?? '',
     advancedJson: Object.keys(customConfig).length > 0 ? JSON.stringify(customConfig, null, 2) : '',
   };
 }
 
 export type ConnectionFieldKey =
-  'name' | 'uri' | 'host' | 'port' | 'database' | 'advancedJson' | 'secretId';
+  | 'name'
+  | 'uri'
+  | 'host'
+  | 'port'
+  | 'database'
+  | 'caCertificate'
+  | 'tlsClientSecretId'
+  | 'advancedJson'
+  | 'secretId';
 
 export type ConnectionFieldErrors = Partial<Record<ConnectionFieldKey, string>>;
 
@@ -168,6 +191,8 @@ export const CONNECTION_FIELD_ID_SUFFIX: Record<ConnectionFieldKey, string> = {
   host: 'host',
   port: 'port',
   database: 'database',
+  caCertificate: 'ca-certificate',
+  tlsClientSecretId: 'tls-client-secret',
   advancedJson: 'advanced-json',
   secretId: 'secret',
 };
@@ -240,6 +265,9 @@ export function validateAndBuildConnectionPayload(
     const database = form.database.trim();
     const portText = form.port.trim() || '5432';
     const portNum = Number(portText);
+    const sslMode = form.sslMode || PG_SSL_MODES[0];
+    const caPem = form.caCertificate.trim();
+    const tlsClientSecretId = form.tlsClientSecretId.trim();
     if (!host) {
       recordError('host', 'Host is required for PostgreSQL sources.');
     }
@@ -249,11 +277,47 @@ export function validateAndBuildConnectionPayload(
     if (!database) {
       recordError('database', 'Database is required for PostgreSQL sources.');
     }
-    if (!fieldErrors.host && !fieldErrors.port && !fieldErrors.database) {
+    if (isPgVerifySslMode(sslMode)) {
+      if (!caPem) {
+        recordError(
+          'caCertificate',
+          `CA Certificate (PEM) is required when SSL Mode is ${sslMode}.`,
+        );
+      } else if (PRIVATE_KEY_PEM_RE.test(caPem)) {
+        recordError(
+          'caCertificate',
+          'CA Certificate must not contain a private key. Store client keys in an envelope-encrypted mTLS secret instead (ADR 0008).',
+        );
+      } else if (!caPem.includes(CERT_PEM_BEGIN) || !caPem.includes(CERT_PEM_END)) {
+        recordError(
+          'caCertificate',
+          'CA Certificate must contain at least one PEM certificate block (-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----).',
+        );
+      }
+      if (tlsClientSecretId && opts.validateUuid && !UUID_RE.test(tlsClientSecretId)) {
+        recordError(
+          'tlsClientSecretId',
+          'TLS Client Certificate Secret ID must be a valid UUID (e.g. xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).',
+        );
+      }
+    }
+    if (
+      !fieldErrors.host &&
+      !fieldErrors.port &&
+      !fieldErrors.database &&
+      !fieldErrors.caCertificate &&
+      !fieldErrors.tlsClientSecretId
+    ) {
       config.host = host;
       config.port = portNum;
       config.database = database;
-      config.sslmode = form.sslMode || PG_SSL_MODES[0];
+      config.sslmode = sslMode;
+      if (isPgVerifySslMode(sslMode)) {
+        config.ca_certificate = caPem;
+        if (tlsClientSecretId) {
+          config.tls_client_secret_id = tlsClientSecretId;
+        }
+      }
     }
   }
 
@@ -426,6 +490,7 @@ const CONNECTOR_SECRET_PURPOSE_LABELS: Record<string, string> = {
   sink_credential: 'Sink credential',
   backup_cert: 'Backup / TDE certificate',
   connection_auth: 'Connection auth',
+  tls_client_cert: 'TLS client certificate (mTLS)',
 };
 
 const ALL_CONNECTOR_SECRET_PURPOSES = Object.keys(CONNECTOR_SECRET_PURPOSE_LABELS);
@@ -642,6 +707,169 @@ function AdvancedJsonDisclosure({
   );
 }
 
+function PostgresTlsPanel({
+  idPrefix,
+  sslMode,
+  caCertificate,
+  tlsClientSecretId,
+  caCertificateError,
+  tlsClientSecretIdError,
+  canReadKeys,
+  canManageKeys,
+  keys,
+  onChangeCaCertificate,
+  onChangeTlsClientSecretId,
+  onCreateTlsSecret,
+}: {
+  idPrefix: string;
+  sslMode: string;
+  caCertificate: string;
+  tlsClientSecretId: string;
+  caCertificateError?: string;
+  tlsClientSecretIdError?: string;
+  canReadKeys: boolean;
+  canManageKeys: boolean;
+  keys: readonly SecretRef[];
+  onChangeCaCertificate: (next: string) => void;
+  onChangeTlsClientSecretId: (next: string) => void;
+  onCreateTlsSecret?: () => void;
+}) {
+  const [mtlsOpen, setMtlsOpen] = useState(() => tlsClientSecretId.trim().length > 0);
+  const isMtlsOpen =
+    mtlsOpen || Boolean(tlsClientSecretIdError) || tlsClientSecretId.trim().length > 0;
+  const caId = `${idPrefix}-ca-certificate`;
+  const caErrorId = `${caId}-error`;
+  const tlsSecretId = `${idPrefix}-tls-client-secret`;
+  const tlsSecretErrorId = `${tlsSecretId}-error`;
+  const tlsKeys = keys.filter((k) => k.purpose === 'tls_client_cert');
+  const selectedTlsKey =
+    tlsClientSecretId !== '' ? keys.find((k) => k.id === tlsClientSecretId) : undefined;
+  const hasUnknownSelectedTlsKey = tlsClientSecretId !== '' && !selectedTlsKey;
+  const hasDisallowedSelectedTlsKey = Boolean(
+    selectedTlsKey && selectedTlsKey.purpose !== 'tls_client_cert',
+  );
+
+  return (
+    <div className="sm:col-span-2 rounded-lg border border-slate-200 bg-white p-3.5 space-y-3">
+      <div>
+        <div className="flex items-center justify-between gap-2">
+          <label htmlFor={caId} className="block text-xs font-medium text-slate-700">
+            CA Certificate (PEM)
+          </label>
+          <span className="text-[11px] font-medium text-indigo-700">Required for {sslMode}</span>
+        </div>
+        <TextArea
+          id={caId}
+          rows={4}
+          required
+          spellCheck={false}
+          invalid={Boolean(caCertificateError)}
+          aria-describedby={caCertificateError ? caErrorId : undefined}
+          value={caCertificate}
+          onChange={(e) => onChangeCaCertificate(e.target.value)}
+          placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
+          className="mt-1.5 w-full rounded-md px-2.5 py-1.5 font-mono text-xs resize-y"
+        />
+        <FieldError id={caErrorId} error={caCertificateError} />
+      </div>
+
+      <div className="border-t border-slate-200 pt-2.5">
+        <button
+          type="button"
+          aria-expanded={isMtlsOpen}
+          onClick={() => setMtlsOpen((prev) => !prev)}
+          className="w-full flex items-center justify-between gap-2 text-left rounded-md py-1 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-indigo-600 focus-visible:outline-offset-2 transition-colors"
+        >
+          <div>
+            <div className="text-xs font-medium text-slate-800">
+              Client authentication (mTLS, optional)
+            </div>
+            <div className="text-[11px] text-slate-500">
+              Attach an envelope-encrypted client certificate secret
+            </div>
+          </div>
+          {isMtlsOpen ? (
+            <ChevronDown className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
+          )}
+        </button>
+
+        {isMtlsOpen && (
+          <div className="mt-2.5">
+            {canReadKeys ? (
+              <div>
+                <label htmlFor={tlsSecretId} className="block text-xs font-medium text-slate-700">
+                  TLS Client Certificate Secret
+                </label>
+                <div className="mt-1 flex items-center gap-2">
+                  <Select
+                    id={tlsSecretId}
+                    invalid={Boolean(tlsClientSecretIdError)}
+                    aria-describedby={tlsClientSecretIdError ? tlsSecretErrorId : undefined}
+                    value={tlsClientSecretId}
+                    onChange={(e) => onChangeTlsClientSecretId(e.target.value)}
+                    className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-sm"
+                  >
+                    <option value="">None (server TLS only)</option>
+                    {tlsKeys.map((k) => (
+                      <option key={k.id} value={k.id}>
+                        {k.name} ({CONNECTOR_SECRET_PURPOSE_LABELS[k.purpose] ?? k.purpose} · v
+                        {k.version})
+                      </option>
+                    ))}
+                    {hasDisallowedSelectedTlsKey && selectedTlsKey && (
+                      <option value={selectedTlsKey.id}>
+                        ⚠ {selectedTlsKey.name} ({selectedTlsKey.purpose} · v
+                        {selectedTlsKey.version} — not a tls_client_cert secret)
+                      </option>
+                    )}
+                    {hasUnknownSelectedTlsKey && (
+                      <option value={tlsClientSecretId}>{tlsClientSecretId}</option>
+                    )}
+                  </Select>
+                  {onCreateTlsSecret && (
+                    <OutlinedButton
+                      disabled={!canManageKeys}
+                      onClick={onCreateTlsSecret}
+                      title={
+                        canManageKeys
+                          ? 'Create a new envelope-encrypted mTLS client certificate secret'
+                          : 'Creating secrets requires keys:manage (Admin role)'
+                      }
+                      className="shrink-0 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+                    >
+                      + New mTLS Secret
+                    </OutlinedButton>
+                  )}
+                </div>
+                <FieldError id={tlsSecretErrorId} error={tlsClientSecretIdError} />
+              </div>
+            ) : (
+              <FormField
+                id={tlsSecretId}
+                label="TLS Client Certificate Secret ID (optional UUID)"
+                error={tlsClientSecretIdError}
+              >
+                {(controlProps) => (
+                  <TextInput
+                    {...controlProps}
+                    type="text"
+                    value={tlsClientSecretId}
+                    onChange={(e) => onChangeTlsClientSecretId(e.target.value)}
+                    placeholder="e.g. 00000000-0000-4000-8013-000000000002"
+                    className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                  />
+                )}
+              </FormField>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function ConnectionStructuredFields({
   idPrefix,
   value,
@@ -651,6 +879,7 @@ export function ConnectionStructuredFields({
   canManageKeys,
   keys,
   onCreateSecret,
+  onCreateTlsSecret,
 }: {
   idPrefix: string;
   value: ConnectionFormState;
@@ -660,6 +889,7 @@ export function ConnectionStructuredFields({
   canManageKeys: boolean;
   keys: readonly SecretRef[];
   onCreateSecret?: () => void;
+  onCreateTlsSecret?: () => void;
 }) {
   return (
     <div className="space-y-3">
@@ -814,6 +1044,24 @@ export function ConnectionStructuredFields({
               </Select>
             )}
           </FormField>
+          {isPgVerifySslMode(value.sslMode) && (
+            <PostgresTlsPanel
+              idPrefix={idPrefix}
+              sslMode={value.sslMode}
+              caCertificate={value.caCertificate}
+              tlsClientSecretId={value.tlsClientSecretId}
+              caCertificateError={fieldErrors.caCertificate}
+              tlsClientSecretIdError={fieldErrors.tlsClientSecretId}
+              canReadKeys={canReadKeys}
+              canManageKeys={canManageKeys}
+              keys={keys}
+              onChangeCaCertificate={(caCertificate) => onChange({ ...value, caCertificate })}
+              onChangeTlsClientSecretId={(tlsClientSecretId) =>
+                onChange({ ...value, tlsClientSecretId })
+              }
+              onCreateTlsSecret={onCreateTlsSecret}
+            />
+          )}
           <p className="sm:col-span-2 text-[11px] text-slate-500">
             Note: unbak-worker currently discovers local .bak files only. PostgreSQL sources can be
             registered and tested, but live PostgreSQL snapshot discovery is not yet enabled on

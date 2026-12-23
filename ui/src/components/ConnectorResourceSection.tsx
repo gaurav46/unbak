@@ -18,6 +18,7 @@ export interface ConnectorResourceItem {
 }
 
 interface ConnectorFieldRenderProps<TForm> {
+  mode: 'add' | 'edit';
   idPrefix: string;
   value: TForm;
   onChange: (next: TForm) => void;
@@ -75,7 +76,12 @@ function configSummary(config: unknown): string {
   const entries = Object.entries(config as Record<string, unknown>);
   if (entries.length === 0) return '—';
   return entries
-    .map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`)
+    .map(([k, v]) => {
+      if (k === 'ca_certificate' && typeof v === 'string' && v.trim().length > 0) {
+        return 'ca_certificate=PEM';
+      }
+      return `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`;
+    })
     .join(' · ');
 }
 
@@ -246,6 +252,7 @@ function ConnectorResourceRow<
                 className="mt-3.5 rounded-lg border border-slate-200 bg-slate-50/80 p-4 space-y-3.5"
               >
                 {renderFields({
+                  mode: 'edit',
                   idPrefix: `edit-${idPrefix}-${item.id}`,
                   value: crud.editForm,
                   onChange: crud.handleEditFormChange,
@@ -386,6 +393,7 @@ export function ConnectorResourceSection<
                   aria-label={addFormAriaLabel}
                 >
                   {renderFields({
+                    mode: 'add',
                     idPrefix: `add-${idPrefix}`,
                     value: crud.addForm,
                     onChange: crud.handleAddFormChange,

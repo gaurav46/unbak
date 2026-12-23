@@ -93,6 +93,7 @@ pub const ALLOWED_CREDENTIAL_SECRET_PURPOSES: &[&str] = &[
     "sink_credential",
     "backup_cert",
     "connection_auth",
+    "tls_client_cert",
 ];
 
 /// Returns `true` if `purpose` is in [`ALLOWED_CREDENTIAL_SECRET_PURPOSES`].
@@ -100,6 +101,17 @@ pub const ALLOWED_CREDENTIAL_SECRET_PURPOSES: &[&str] = &[
 pub fn is_allowed_credential_secret_purpose(purpose: &str) -> bool {
     let trimmed = purpose.trim();
     ALLOWED_CREDENTIAL_SECRET_PURPOSES.contains(&trimmed)
+}
+
+/// Explicit allow-list of secret `purpose` tags permitted for PostgreSQL mTLS client
+/// certificates and private keys (`config.tls_client_secret_id`, ADR 0008).
+pub const ALLOWED_TLS_CLIENT_SECRET_PURPOSES: &[&str] = &["tls_client_cert"];
+
+/// Returns `true` if `purpose` is in [`ALLOWED_TLS_CLIENT_SECRET_PURPOSES`].
+#[must_use]
+pub fn is_allowed_tls_client_secret_purpose(purpose: &str) -> bool {
+    let trimmed = purpose.trim();
+    ALLOWED_TLS_CLIENT_SECRET_PURPOSES.contains(&trimmed)
 }
 
 /// Explicit allow-list of secret `purpose` tags permitted for outbound notification webhook
@@ -123,8 +135,9 @@ pub fn is_allowed_webhook_secret_purpose(purpose: &str) -> bool {
 ///
 /// - `mssql-bak` source connections accept `connection_credential`, `backup_cert`, and
 ///   `connection_auth`.
-/// - Other source connections (such as `postgres`) accept `connection_credential` and
-///   `connection_auth`.
+/// - `postgres` source connections accept `connection_credential`, `connection_auth`, and
+///   `tls_client_cert`.
+/// - Other source connections accept `connection_credential` and `connection_auth`.
 /// - Target sinks (`clickhouse`, `iceberg`) accept `connection_credential`, `sink_credential`,
 ///   and `connection_auth`.
 #[must_use]
@@ -136,6 +149,12 @@ pub fn allowed_credential_secret_purposes_for_target(
         ProbeJobTargetKind::Connection => {
             if connector_kind.trim().eq_ignore_ascii_case("mssql-bak") {
                 &["connection_credential", "backup_cert", "connection_auth"]
+            } else if connector_kind.trim().eq_ignore_ascii_case("postgres") {
+                &[
+                    "connection_credential",
+                    "connection_auth",
+                    "tls_client_cert",
+                ]
             } else {
                 &["connection_credential", "connection_auth"]
             }
@@ -3268,6 +3287,141 @@ fn validate_mssql_bak_location(
     Ok(())
 }
 
+/// Maximum accepted byte length for a PEM CA certificate bundle in `config.ca_certificate`
+/// (256 KiB).
+const MAX_CA_CERTIFICATE_PEM_BYTES: usize = 256 * 1024;
+
+/// Extract the optional `tls_client_secret_id` UUID from a connector config JSON object.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if `tls_client_secret_id` is present and not a valid UUID
+/// string (or `null` / empty string).
+pub fn extract_tls_client_secret_id(config: &serde_json::Value) -> Result<Option<Uuid>> {
+    let Some(obj) = config.as_object() else {
+        return Ok(None);
+    };
+    let Some(val) = obj.get("tls_client_secret_id") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = val.as_str() else {
+        return Err(ServerError::Validation(
+            "postgres config `tls_client_secret_id` must be a UUID string".to_owned(),
+        ));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Uuid::parse_str(trimmed).map(Some).map_err(|_| {
+        ServerError::Validation(
+            "postgres config `tls_client_secret_id` must be a valid UUID".to_owned(),
+        )
+    })
+}
+
+/// Validate a PEM-encoded X.509 CA certificate (or multi-certificate CA bundle) supplied in
+/// `config.ca_certificate`.
+///
+/// Enforces ADR 0008 by rejecting any private key PEM block (`BEGIN ... PRIVATE KEY`) pasted into
+/// the public CA certificate field, and ensures at least one valid Base64-encoded ASN.1 SEQUENCE
+/// `CERTIFICATE` PEM block is present.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the PEM string is empty, exceeds 256 KiB, contains a
+/// private key or non-certificate PEM block, or has malformed PEM/Base64/DER encoding.
+pub fn validate_pem_ca_certificate(pem: &str) -> Result<()> {
+    use base64::Engine as _;
+
+    if pem.len() > MAX_CA_CERTIFICATE_PEM_BYTES {
+        return Err(ServerError::Validation(format!(
+            "`ca_certificate` exceeds the maximum allowed size of {MAX_CA_CERTIFICATE_PEM_BYTES} bytes"
+        )));
+    }
+    let trimmed = pem.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(
+            "`ca_certificate` must be a non-empty PEM-encoded X.509 certificate".to_owned(),
+        ));
+    }
+
+    let mut cert_count: usize = 0;
+    let mut in_cert = false;
+    let mut b64_buf = String::new();
+
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("-----BEGIN ") && line.ends_with("-----") {
+            if in_cert {
+                return Err(ServerError::Validation(
+                    "`ca_certificate` contains a nested or unclosed PEM block".to_owned(),
+                ));
+            }
+            let upper = line.to_ascii_uppercase();
+            if upper.contains("PRIVATE KEY") {
+                return Err(ServerError::Validation(
+                    "`ca_certificate` must not contain private key PEM blocks; store client keys in Keys & Secrets with purpose `tls_client_cert` (ADR 0008)"
+                        .to_owned(),
+                ));
+            }
+            if line != "-----BEGIN CERTIFICATE-----" {
+                return Err(ServerError::Validation(
+                    "`ca_certificate` must contain only `-----BEGIN CERTIFICATE-----` PEM blocks"
+                        .to_owned(),
+                ));
+            }
+            in_cert = true;
+            b64_buf.clear();
+        } else if line.starts_with("-----END ") && line.ends_with("-----") {
+            if !in_cert || line != "-----END CERTIFICATE-----" {
+                return Err(ServerError::Validation(
+                    "`ca_certificate` has a mismatched or unexpected PEM footer".to_owned(),
+                ));
+            }
+            if b64_buf.is_empty() {
+                return Err(ServerError::Validation(
+                    "`ca_certificate` contains an empty PEM certificate block".to_owned(),
+                ));
+            }
+            let der = base64::engine::general_purpose::STANDARD
+                .decode(&b64_buf)
+                .map_err(|_| {
+                    ServerError::Validation(
+                        "`ca_certificate` contains invalid Base64 data in a PEM certificate block"
+                            .to_owned(),
+                    )
+                })?;
+            // Valid X.509 DER certificates always begin with ASN.1 SEQUENCE tag 0x30.
+            if der.len() < 4 || der.first().copied() != Some(0x30) {
+                return Err(ServerError::Validation(
+                    "`ca_certificate` PEM block does not contain a valid DER X.509 certificate"
+                        .to_owned(),
+                ));
+            }
+            cert_count += 1;
+            in_cert = false;
+            b64_buf.clear();
+        } else if in_cert {
+            b64_buf.push_str(line);
+        }
+    }
+
+    if in_cert {
+        return Err(ServerError::Validation(
+            "`ca_certificate` has an unclosed `-----BEGIN CERTIFICATE-----` PEM block".to_owned(),
+        ));
+    }
+    if cert_count == 0 {
+        return Err(ServerError::Validation(
+            "`ca_certificate` must contain at least one `-----BEGIN CERTIFICATE-----` PEM block"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate connector-specific configuration fields before persisting a source connection.
 ///
 /// For `mssql-bak` connections, validates `config.uri` and `config.path` (when present) by
@@ -3275,20 +3429,38 @@ fn validate_mssql_bak_location(
 /// `file://` URIs and redundant slashes), unexpected URI schemes, and arbitrary absolute host
 /// paths outside `allowed_backup_prefix`.
 ///
+/// For `postgres` connections, validates optional `config.ca_certificate` (rejecting private key
+/// PEM blocks and malformed PEM) and optional `config.tls_client_secret_id` (valid UUID).
+///
 /// # Errors
-/// Returns [`ServerError::Validation`] if any `mssql-bak` location field violates confinement or
-/// syntax rules.
+/// Returns [`ServerError::Validation`] if any connector field violates confinement, PEM, or syntax
+/// rules.
 pub fn validate_connection_config(
     kind: &str,
     config: &serde_json::Value,
     allowed_backup_prefix: Option<&Path>,
 ) -> Result<()> {
-    if kind.trim() != "mssql-bak" {
-        return Ok(());
-    }
+    let trimmed_kind = kind.trim();
     let Some(obj) = config.as_object() else {
         return Ok(());
     };
+    if trimmed_kind == "postgres" {
+        if let Some(ca_val) = obj.get("ca_certificate")
+            && !ca_val.is_null()
+        {
+            let Some(ca_str) = ca_val.as_str() else {
+                return Err(ServerError::Validation(
+                    "postgres config `ca_certificate` must be a PEM string".to_owned(),
+                ));
+            };
+            validate_pem_ca_certificate(ca_str)?;
+        }
+        let _ = extract_tls_client_secret_id(config)?;
+        return Ok(());
+    }
+    if trimmed_kind != "mssql-bak" {
+        return Ok(());
+    }
     for key in ["uri", "backup_uri", "backup_path", "path"] {
         if let Some(val) = obj.get(key) {
             if val.is_null() {
@@ -3308,6 +3480,9 @@ pub fn validate_connection_config(
 /// Recursively reject credential-like field names inside non-secret JSON configuration objects
 /// (`Connection.config` and `SinkRecord.config`), enforcing ADR 0008 `secret_id` indirection.
 ///
+/// Permits top-level `tls_client_secret_id` solely when it holds `null` or a UUID secret reference
+/// (never raw key material), and rejects private-key PEM blocks pasted into `ca_certificate`.
+///
 /// # Errors
 /// Returns [`ServerError::Validation`] naming only the disallowed key path (never its value).
 pub fn reject_credential_keys_in_config(config: &serde_json::Value) -> Result<()> {
@@ -3316,6 +3491,19 @@ pub fn reject_credential_keys_in_config(config: &serde_json::Value) -> Result<()
             serde_json::Value::Object(map) => {
                 for (key, child) in map {
                     let normalized = key.to_ascii_lowercase().replace('-', "_");
+                    if path.is_empty() && normalized == "tls_client_secret_id" {
+                        let is_valid_ref = match child {
+                            serde_json::Value::Null => true,
+                            serde_json::Value::String(s) => {
+                                let t = s.trim();
+                                t.is_empty() || Uuid::parse_str(t).is_ok()
+                            }
+                            _ => false,
+                        };
+                        if is_valid_ref {
+                            continue;
+                        }
+                    }
                     if FORBIDDEN_CONFIG_CREDENTIAL_TOKENS
                         .iter()
                         .any(|tok| normalized.contains(tok))
@@ -3328,6 +3516,18 @@ pub fn reject_credential_keys_in_config(config: &serde_json::Value) -> Result<()
                         return Err(ServerError::Validation(format!(
                             "config key `{key_path}` appears to hold credentials; store credentials in `secrets` and reference via `secret_id` (ADR 0008)"
                         )));
+                    }
+                    if path.is_empty()
+                        && normalized == "ca_certificate"
+                        && let serde_json::Value::String(s) = child
+                    {
+                        let upper = s.to_ascii_uppercase();
+                        if upper.contains("-----BEGIN") && upper.contains("PRIVATE KEY") {
+                            return Err(ServerError::Validation(
+                                "config key `ca_certificate` must not contain private key PEM blocks; store client keys in `secrets` with purpose `tls_client_cert` (ADR 0008)"
+                                    .to_owned(),
+                            ));
+                        }
                     }
                     let next_path = if path.is_empty() {
                         key.clone()
