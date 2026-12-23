@@ -11567,22 +11567,61 @@ impl MetadataStore for InMemoryStore {
         run_id: Uuid,
         req: RetryFailedPartitionsRequest,
     ) -> Result<Run> {
+        struct ParsedPartitionTarget {
+            raw: String,
+            canonical_uuid: Option<Uuid>,
+        }
+
+        fn parse_canonical_uuid(input: &str) -> Option<Uuid> {
+            let uuid = Uuid::parse_str(input).ok()?;
+            let mut buf = Uuid::encode_buffer();
+            (uuid.hyphenated().encode_lower(&mut buf) == input).then_some(uuid)
+        }
+
         let additional_attempts = req.additional_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
         if additional_attempts == 0 || additional_attempts > MAX_ADDITIONAL_ATTEMPTS {
             return Err(ServerError::Validation(format!(
                 "additional_attempts must be between 1 and {MAX_ADDITIONAL_ATTEMPTS}"
             )));
         }
-        if let Some(ref ids) = req.partition_ids
-            && ids.is_empty()
-        {
-            return Err(ServerError::Validation(
-                "partition_ids must not be empty when specified".to_owned(),
-            ));
-        }
+        let parsed_targets = match req.partition_ids {
+            Some(ref ids) => {
+                if ids.is_empty() {
+                    return Err(ServerError::Validation(
+                        "partition_ids must not be empty when specified".to_owned(),
+                    ));
+                }
+                let mut targets = Vec::with_capacity(ids.len());
+                let mut seen_uuids = HashSet::new();
+                let mut seen_ids: HashSet<&str> = HashSet::new();
+                for raw_id in ids {
+                    let trimmed = raw_id.trim();
+                    if trimmed.is_empty() {
+                        return Err(ServerError::Validation(
+                            "partition_ids must not contain empty values".to_owned(),
+                        ));
+                    }
+                    if let Some(uuid) = parse_canonical_uuid(trimmed) {
+                        if seen_uuids.insert(uuid) {
+                            targets.push(ParsedPartitionTarget {
+                                raw: trimmed.to_owned(),
+                                canonical_uuid: Some(uuid),
+                            });
+                        }
+                    } else if seen_ids.insert(trimmed) {
+                        targets.push(ParsedPartitionTarget {
+                            raw: trimmed.to_owned(),
+                            canonical_uuid: None,
+                        });
+                    }
+                }
+                Some(targets)
+            }
+            None => None,
+        };
 
         self.audited_write(|guard| {
-                let policy_version_id = {
+                let (policy_version_id, initial_run_status) = {
                     let run = guard.runs.get(&run_id).ok_or(ServerError::NotFound {
                         resource: "run",
                         id: run_id.to_string(),
@@ -11602,7 +11641,7 @@ impl MetadataStore for InMemoryStore {
                             "cannot retry failed partitions for run `{run_id}`: no active stage_id"
                         )));
                     }
-                    run.policy_version_id
+                    (run.policy_version_id, run.status)
                 };
 
                 let pv = guard
@@ -11629,39 +11668,33 @@ impl MetadataStore for InMemoryStore {
                     )));
                 }
 
-                let run_part_entries: Vec<(String, Uuid)> = guard
-                    .partitions_by_run
-                    .get(&run_id)
-                    .map(|entries| entries.iter().cloned().collect())
-                    .unwrap_or_default();
-
-                let mut targeted_row_ids = BTreeSet::new();
-                if let Some(requested_ids) = req.partition_ids {
-                    for raw_id in requested_ids {
-                        let req_id = raw_id.trim();
-                        if req_id.is_empty() {
-                            return Err(ServerError::Validation(
-                                "partition_ids must not contain empty values".to_owned(),
-                            ));
-                        }
-                        let matched = run_part_entries.iter().find_map(|(_, row_id)| {
-                            let part = guard.partitions.get(row_id)?;
-                            if part.partition_id == req_id || part.id.to_string() == req_id {
-                                Some(*row_id)
-                            } else {
-                                None
-                            }
-                        });
-                        let Some(row_id) = matched else {
+                let mut targeted_entries: BTreeSet<(String, Uuid)> = BTreeSet::new();
+                if let Some(requested_targets) = parsed_targets {
+                    let run_parts = guard.partitions_by_run.get(&run_id);
+                    for target in requested_targets {
+                        let matched_part = target
+                            .canonical_uuid
+                            .and_then(|uuid| {
+                                guard
+                                    .partitions
+                                    .get(&uuid)
+                                    .filter(|part| part.run_id == run_id)
+                            })
+                            .or_else(|| {
+                                let run_parts = run_parts?;
+                                let lookup_key = (target.raw.clone(), Uuid::nil());
+                                let (_, row_id) = run_parts
+                                    .range((Bound::Included(lookup_key), Bound::Unbounded))
+                                    .next()
+                                    .filter(|(pid, _)| pid == &target.raw)?;
+                                guard.partitions.get(row_id)
+                            });
+                        let Some(part) = matched_part else {
                             return Err(ServerError::NotFound {
                                 resource: "run_partition",
-                                id: req_id.to_owned(),
+                                id: target.raw,
                             });
                         };
-                        let part = guard.partitions.get(&row_id).ok_or(ServerError::NotFound {
-                            resource: "run_partition",
-                            id: row_id.to_string(),
-                        })?;
                         let is_backed_off_pending = part.status == PartitionStatus::Pending
                             && part.next_attempt_at.is_some();
                         if part.status != PartitionStatus::Failed && !is_backed_off_pending {
@@ -11670,32 +11703,29 @@ impl MetadataStore for InMemoryStore {
                                 part.partition_id, part.status
                             )));
                         }
-                        targeted_row_ids.insert(row_id);
+                        targeted_entries.insert((part.partition_id.clone(), part.id));
                     }
-                } else {
-                    for (_, row_id) in &run_part_entries {
+                } else if let Some(run_parts) = guard.partitions_by_run.get(&run_id) {
+                    for (partition_id, row_id) in run_parts {
                         if let Some(part) = guard.partitions.get(row_id)
                             && part.status == PartitionStatus::Failed
                         {
-                            targeted_row_ids.insert(*row_id);
+                            targeted_entries.insert((partition_id.clone(), *row_id));
                         }
                     }
                 }
 
-                if targeted_row_ids.is_empty() {
+                if targeted_entries.is_empty() {
                     return Err(ServerError::Conflict(format!(
                         "run `{run_id}` has no failed partitions to retry"
                     )));
                 }
 
                 let explicit_additional_attempts = req.additional_attempts;
-                let mut retried_partition_ids = Vec::with_capacity(targeted_row_ids.len());
+                let mut retried_partition_ids = Vec::with_capacity(targeted_entries.len());
                 let mut stale_lease_expiries = Vec::new();
                 let mut stale_delayed_retries = Vec::new();
-                for (_, row_id) in &run_part_entries {
-                    if !targeted_row_ids.contains(row_id) {
-                        continue;
-                    }
+                for (_, row_id) in &targeted_entries {
                     let mut transitioned_from_failed = false;
                     if let Some(part) = guard.partitions.get_mut(row_id) {
                         let was_failed = part.status == PartitionStatus::Failed;
@@ -11736,50 +11766,62 @@ impl MetadataStore for InMemoryStore {
                     guard.delayed_retries.remove(&key);
                 }
 
-                // Re-index all pending partitions (both newly retried and previously deactivated)
-                // and restore lease expiry tracking for any still-leased partitions.
-                let mut pending_to_index = Vec::new();
-                let mut delayed_to_index = Vec::new();
-                let mut active_leases_to_index = Vec::new();
-                for (_, row_id) in &run_part_entries {
-                    if let Some(part) = guard.partitions.get(row_id) {
-                        match part.status {
-                            PartitionStatus::Pending => {
-                                if let Some(next_at) = part.next_attempt_at {
-                                    delayed_to_index.push((next_at, *row_id));
-                                } else {
-                                    pending_to_index.push((part.partition_id.clone(), *row_id));
-                                }
-                            }
-                            PartitionStatus::Leased => {
-                                if let Some(exp) = part.lease_expires_at
-                                    && part.attempts < part.max_attempts
-                                {
-                                    active_leases_to_index.push((exp, *row_id));
-                                }
-                            }
-                            PartitionStatus::Completed | PartitionStatus::Failed => {}
-                        }
-                    }
-                }
                 let pending_before = guard
                     .pending_by_run
                     .get(&run_id)
                     .map_or(0, BTreeSet::len);
-                for (partition_id, row_id) in pending_to_index {
-                    guard.index_pending_partition(run_id, partition_id, row_id);
-                }
-                for key in delayed_to_index {
-                    guard.delayed_retries.insert(key);
+                if initial_run_status == RunStatus::Running {
+                    // Existing pending, delayed, and leased partitions are already indexed while
+                    // the run is active; only index the newly retried targets.
+                    for (partition_id, row_id) in targeted_entries {
+                        guard.index_pending_partition(run_id, partition_id, row_id);
+                    }
+                } else {
+                    // Re-index all pending partitions (both newly retried and previously
+                    // deactivated) and restore lease expiry tracking for any still-leased
+                    // partitions when transitioning from RunStatus::Failed.
+                    let mut pending_to_index = Vec::new();
+                    let mut delayed_to_index = Vec::new();
+                    let mut active_leases_to_index = Vec::new();
+                    if let Some(run_parts) = guard.partitions_by_run.get(&run_id) {
+                        for (_, row_id) in run_parts {
+                            if let Some(part) = guard.partitions.get(row_id) {
+                                match part.status {
+                                    PartitionStatus::Pending => {
+                                        if let Some(next_at) = part.next_attempt_at {
+                                            delayed_to_index.push((next_at, *row_id));
+                                        } else {
+                                            pending_to_index
+                                                .push((part.partition_id.clone(), *row_id));
+                                        }
+                                    }
+                                    PartitionStatus::Leased => {
+                                        if let Some(exp) = part.lease_expires_at
+                                            && part.attempts < part.max_attempts
+                                        {
+                                            active_leases_to_index.push((exp, *row_id));
+                                        }
+                                    }
+                                    PartitionStatus::Completed | PartitionStatus::Failed => {}
+                                }
+                            }
+                        }
+                    }
+                    for (partition_id, row_id) in pending_to_index {
+                        guard.index_pending_partition(run_id, partition_id, row_id);
+                    }
+                    for key in delayed_to_index {
+                        guard.delayed_retries.insert(key);
+                    }
+                    for key in active_leases_to_index {
+                        guard.lease_expiries.insert(key);
+                    }
                 }
                 let requeued_pending_count = guard
                     .pending_by_run
                     .get(&run_id)
                     .map_or(0, BTreeSet::len)
                     .saturating_sub(pending_before);
-                for key in active_leases_to_index {
-                    guard.lease_expiries.insert(key);
-                }
 
                 if let Some(run) = guard.runs.get_mut(&run_id) {
                     run.finished_at = None;
@@ -23963,6 +24005,246 @@ mod tests {
         assert_eq!(committed.rows_in, 100);
         assert_eq!(committed.rows_out, 100);
         assert_eq!(committed.bytes_written, 1024);
+    }
+
+    #[tokio::test]
+    async fn retry_failed_partitions_indexed_matching_validation_and_audit_order() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-idx", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-idx", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "idx").await;
+        let t0 = Timestamp::now();
+
+        let run_a = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(3),
+                },
+            )
+            .await
+            .expect("start run_a");
+        let run_b = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                },
+            )
+            .await
+            .expect("start run_b");
+
+        let mut parts_a = Vec::new();
+        for idx in 0..3 {
+            let part = store
+                .lease_next_partition(
+                    LeasePartitionRequest {
+                        worker_id: format!("w-a-{idx}"),
+                        run_id: Some(run_a.id),
+                        lease_ttl_secs: Some(60),
+                    },
+                    t0,
+                )
+                .await
+                .expect("lease run_a partition")
+                .expect("partition available");
+            parts_a.push((part, format!("w-a-{idx}")));
+        }
+        for (part, worker_id) in &parts_a {
+            store
+                .fail_partition(
+                    part.id,
+                    FailPartitionRequest {
+                        worker_id: worker_id.clone(),
+                        error_kind: "transient".to_owned(),
+                        error_detail: "synthetic failure".to_owned(),
+                        retryable: false,
+                        log_entries: Vec::new(),
+                    },
+                )
+                .await
+                .expect("fail run_a partition");
+        }
+        let mut parts_a: Vec<RunPartition> = parts_a.into_iter().map(|(part, _)| part).collect();
+        parts_a.sort_by(|a, b| {
+            a.partition_id
+                .cmp(&b.partition_id)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let [p0, p1, p2] = [parts_a[0].clone(), parts_a[1].clone(), parts_a[2].clone()];
+
+        let other_part = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-b-0".to_owned(),
+                    run_id: Some(run_b.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease run_b partition")
+            .expect("run_b partition available");
+        store
+            .fail_partition(
+                other_part.id,
+                FailPartitionRequest {
+                    worker_id: "w-b-0".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "synthetic failure".to_owned(),
+                    retryable: false,
+                    log_entries: Vec::new(),
+                },
+            )
+            .await
+            .expect("fail run_b partition");
+
+        // Whitespace-only IDs are rejected with Validation before lock acquisition.
+        for bad_ids in [
+            vec!["   ".to_owned()],
+            vec![p0.partition_id.clone(), "\t\n".to_owned()],
+            vec!["does-not-exist".to_owned(), "  ".to_owned()],
+        ] {
+            let err = store
+                .retry_failed_partitions(
+                    &op,
+                    run_a.id,
+                    RetryFailedPartitionsRequest {
+                        partition_ids: Some(bad_ids),
+                        additional_attempts: None,
+                    },
+                )
+                .await
+                .expect_err("whitespace-only partition_id rejected");
+            assert!(matches!(err, ServerError::Validation(_)));
+        }
+
+        // Non-canonical UUID representations (uppercase, simple, braced, URN) are rejected.
+        for non_canonical in [
+            p0.id.to_string().to_uppercase(),
+            p0.id.simple().to_string(),
+            p0.id.braced().to_string(),
+            p0.id.urn().to_string(),
+        ] {
+            let err = store
+                .retry_failed_partitions(
+                    &op,
+                    run_a.id,
+                    RetryFailedPartitionsRequest {
+                        partition_ids: Some(vec![non_canonical]),
+                        additional_attempts: None,
+                    },
+                )
+                .await
+                .expect_err("non-canonical UUID rejected");
+            assert!(matches!(err, ServerError::NotFound { .. }));
+        }
+
+        // Cross-run UUID belonging to run_b is rejected for run_a with NotFound.
+        let err = store
+            .retry_failed_partitions(
+                &op,
+                run_a.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![other_part.id.to_string()]),
+                    additional_attempts: None,
+                },
+            )
+            .await
+            .expect_err("cross-run UUID rejected");
+        assert!(matches!(err, ServerError::NotFound { .. }));
+
+        // Targeted retry with reverse order, trimmed whitespace, canonical UUID + partition_id,
+        // and duplicate identifiers deduplicates cleanly and preserves (partition_id, row_id)
+        // audit order.
+        let retried = store
+            .retry_failed_partitions(
+                &op,
+                run_a.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![
+                        format!("  {}  ", p2.id),
+                        format!(" {} ", p0.partition_id),
+                        p2.partition_id.clone(),
+                        p0.id.to_string(),
+                        p2.id.to_string(),
+                    ]),
+                    additional_attempts: Some(2),
+                },
+            )
+            .await
+            .expect("retry p2 and p0");
+        assert_eq!(retried.status, RunStatus::Running);
+        let p0_after = retried.partitions.iter().find(|p| p.id == p0.id).unwrap();
+        let p1_after = retried.partitions.iter().find(|p| p.id == p1.id).unwrap();
+        let p2_after = retried.partitions.iter().find(|p| p.id == p2.id).unwrap();
+        assert_eq!(p0_after.status, PartitionStatus::Pending);
+        assert_eq!(p0_after.max_attempts, DEFAULT_MAX_ATTEMPTS + 2);
+        assert_eq!(p1_after.status, PartitionStatus::Failed);
+        assert_eq!(p2_after.status, PartitionStatus::Pending);
+        assert_eq!(p2_after.max_attempts, DEFAULT_MAX_ATTEMPTS + 2);
+
+        let audit = store
+            .list_audit(AuditListParams {
+                action: Some("run.retry_failed".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("list audit");
+        assert_eq!(audit.entries.len(), 1);
+        assert_eq!(
+            audit.entries[0].metadata["retried_partition_ids"],
+            json!([p0.partition_id, p2.partition_id])
+        );
+        assert_eq!(
+            audit.entries[0].metadata["requeued_pending_count"],
+            json!(2)
+        );
+
+        // While run_a is Running, retrying p1 by canonical UUID indexes only p1 without
+        // disturbing p0 or p2.
+        let retried_running = store
+            .retry_failed_partitions(
+                &op,
+                run_a.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![format!("  {}  ", p1.id)]),
+                    additional_attempts: Some(1),
+                },
+            )
+            .await
+            .expect("retry p1 by canonical uuid while running");
+        assert_eq!(retried_running.status, RunStatus::Running);
+        assert_eq!(
+            retried_running
+                .partitions
+                .iter()
+                .filter(|p| p.status == PartitionStatus::Pending)
+                .count(),
+            3
+        );
+        let audit_after = store
+            .list_audit(AuditListParams {
+                action: Some("run.retry_failed".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("list audit after second retry");
+        assert_eq!(audit_after.entries.len(), 2);
+        let latest = audit_after
+            .entries
+            .iter()
+            .max_by_key(|entry| entry.seq)
+            .expect("latest audit entry");
+        assert_eq!(
+            latest.metadata["retried_partition_ids"],
+            json!([p1.partition_id])
+        );
+        assert_eq!(latest.metadata["requeued_pending_count"], json!(1));
     }
 
     #[tokio::test]
