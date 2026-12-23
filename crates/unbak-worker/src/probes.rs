@@ -320,6 +320,18 @@ pub async fn poll_probe_once<C: ProbeLeaseClient>(
         return Ok(false);
     };
 
+    execute_leased_probe(client, worker_id, lease, runtime, cancel).await?;
+    Ok(true)
+}
+
+/// Execute an already-leased probe job, reporting stage progress and completion or timeout failure.
+pub(crate) async fn execute_leased_probe<C: ProbeLeaseClient>(
+    client: &C,
+    worker_id: &str,
+    lease: LeasedProbeJob,
+    runtime: &WorkerProbeRuntime,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let job_id = lease.job.id;
     let _permit = runtime
         .semaphore
@@ -337,7 +349,7 @@ pub async fn poll_probe_once<C: ProbeLeaseClient>(
                 probe_job_id = %job_id,
                 "probe execution cancelled; leaving lease to expire"
             );
-            return Ok(true);
+            return Ok(());
         }
         res = timeout(WORKER_PROBE_TIMEOUT, probe_fut) => res,
     };
@@ -417,7 +429,7 @@ pub async fn poll_probe_once<C: ProbeLeaseClient>(
         }
     }
 
-    Ok(true)
+    Ok(())
 }
 
 /// Execute a leased probe job directly and return the full [`ConnectionTestResponse`]

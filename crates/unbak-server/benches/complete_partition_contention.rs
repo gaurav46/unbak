@@ -264,6 +264,7 @@ async fn bench_case(table_count: usize, partitions_per_table: u32) {
                 artifact_ids: vec!["part-0001.parquet".to_owned()],
             },
             lineage_edges: vec![],
+            log_entries: Vec::new(),
         };
         let t = Instant::now();
         store

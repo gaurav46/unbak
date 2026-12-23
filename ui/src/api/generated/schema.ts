@@ -1742,6 +1742,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/worker/work/lease": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Atomically lease the next available probe job, discovery job, or run partition in strict priority order (runs:execute) */
+        post: operations["leaseWork"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/healthz": {
         parameters: {
             query?: never;
@@ -2049,6 +2066,7 @@ export interface components {
         };
         CompletePartitionRequest: {
             lineage_edges?: components["schemas"]["ReportedLineageEdge"][];
+            log_entries?: components["schemas"]["PushPartitionLogItem"][];
             worker_id: string;
             write_manifest: components["schemas"]["PartitionWriteManifest"];
         };
@@ -2334,6 +2352,7 @@ export interface components {
         FailPartitionRequest: {
             error_detail: string;
             error_kind: string;
+            log_entries?: components["schemas"]["PushPartitionLogItem"][];
             retryable: boolean;
             worker_id: string;
         };
@@ -2393,6 +2412,12 @@ export interface components {
         LeaseProbeJobResponse: {
             lease?: components["schemas"]["LeasedProbeJob"] | null;
         };
+        LeaseWorkRequest: {
+            lease_ttl_secs?: number | null;
+            /** Format: uuid */
+            run_id?: string | null;
+            worker_id: string;
+        };
         LeasedDiscoveryJob: {
             connection: components["schemas"]["Connection"];
             custom_rule_packs: components["schemas"]["RulePack"][];
@@ -2404,6 +2429,22 @@ export interface components {
             wrapped_secret?: {
                 [key: string]: unknown;
             } | null;
+        };
+        LeasedWork: {
+            /** @enum {string} */
+            kind: "probe";
+            lease: components["schemas"]["LeasedProbeJob"];
+        } | {
+            /** @enum {string} */
+            kind: "discovery";
+            lease: components["schemas"]["LeasedDiscoveryJob"];
+        } | {
+            /** @enum {string} */
+            kind: "partition";
+            partition: components["schemas"]["RunPartition"];
+        } | {
+            /** @enum {string} */
+            kind: "none";
         };
         LineageEdge: {
             /** Format: date-time */
@@ -12806,6 +12847,82 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProbeJob"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    leaseWork: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LeaseWorkRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LeasedWork"];
                 };
             };
             /** @description Unauthorized */

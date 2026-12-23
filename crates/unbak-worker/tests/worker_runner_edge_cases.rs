@@ -641,7 +641,7 @@ async fn run_lease_loop_executes_completes_fails_and_observes_idle_limit_and_can
         .expect("lease loop");
 
     assert_eq!(completed, 1);
-    assert_eq!(client.heartbeats.load(Ordering::SeqCst), 2);
+    assert_eq!(client.heartbeats.load(Ordering::SeqCst), 0);
     assert_eq!(client.completions.load(Ordering::SeqCst), 1);
     assert_eq!(client.failures.load(Ordering::SeqCst), 1);
 
@@ -933,7 +933,7 @@ async fn run_lease_loop_strict_propagates_errors_and_fails_on_cancelled() {
             ..
         }
     ));
-    assert_eq!(complete_err_client.heartbeats.load(Ordering::SeqCst), 1);
+    assert_eq!(complete_err_client.heartbeats.load(Ordering::SeqCst), 0);
 
     // 3. Error::Cancelled is reported via client.fail in strict mode.
     let cancel_err_client = MockDiscoveryLeaseClient::new()
@@ -949,7 +949,7 @@ async fn run_lease_loop_strict_propagates_errors_and_fails_on_cancelled() {
         .await
         .expect("strict loop exits on idle limit");
     assert_eq!(completed, 0);
-    assert_eq!(cancel_err_client.heartbeats.load(Ordering::SeqCst), 1);
+    assert_eq!(cancel_err_client.heartbeats.load(Ordering::SeqCst), 0);
     assert_eq!(cancel_err_client.failures.load(Ordering::SeqCst), 1);
 }
 
@@ -982,7 +982,7 @@ async fn run_lease_loop_with_discovery_retries_transient_discovery_and_lease_err
         .expect("discovery loop should recover from transient errors");
 
     assert_eq!(completed, 1);
-    assert_eq!(client.heartbeats.load(Ordering::SeqCst), 1);
+    assert_eq!(client.heartbeats.load(Ordering::SeqCst), 0);
     assert_eq!(client.complete_attempts.load(Ordering::SeqCst), 1);
     assert_eq!(client.failures.load(Ordering::SeqCst), 0);
     // 2 discovery errors + 1 lease error + 1 success + 4 idle polls = 8 discovery polls.
@@ -1038,7 +1038,7 @@ async fn run_lease_loop_with_discovery_handles_cancelled_and_complete_errors() {
 
     // Only part-ok counts as completed; part-complete-err logged and continued without incrementing.
     assert_eq!(completed, 1);
-    assert_eq!(client.heartbeats.load(Ordering::SeqCst), 4);
+    assert_eq!(client.heartbeats.load(Ordering::SeqCst), 0);
     assert_eq!(client.complete_attempts.load(Ordering::SeqCst), 2);
     // Only part-exec-err called fail; part-cancelled was left to expire without calling fail.
     assert_eq!(client.failures.load(Ordering::SeqCst), 1);
@@ -1150,11 +1150,12 @@ async fn worker_emits_redacted_lifecycle_logs_before_complete_and_fail_and_fails
     cfg.poll_interval = Duration::from_millis(1);
     let runner = WorkerRunner::new(cfg).expect("runner");
 
-    // Fail the first 2 log push attempts (1st flush exhausts its 2 retries and drops),
-    // then allow subsequent flushes to succeed so a synthetic WARN marker is prepended.
+    // Allow inline log fallback pushes to succeed (0 forced failures) so we verify that
+    // buffered startup + completion/failure logs are delivered before complete and fail with
+    // credentials scrubbed.
     let client = RecordingLogLeaseClient::new(
         vec![mk_run_partition("part-ok"), mk_run_partition("part-fail")],
-        2,
+        0,
     );
     let secret_pw = format!("pw_{}", Uuid::new_v4().simple());
     let secret_pw_clone = secret_pw.clone();
@@ -1175,37 +1176,55 @@ async fn worker_emits_redacted_lifecycle_logs_before_complete_and_fail_and_fails
             }
         })
         .await
-        .expect("lease loop should succeed despite initial log push failures");
+        .expect("lease loop should succeed");
 
-    // Partition execution was never aborted by log shipping failures.
     assert_eq!(completed, 1);
 
     let events = client.events.lock().expect("lock").clone();
-    // For part-ok: 1st push failed (2 retries), 2nd push succeeded BEFORE complete.
+    // For part-ok: buffered startup + completion logs delivered once on complete_with_logs.
     let complete_idx = events
         .iter()
         .position(|e| e == "complete")
         .expect("complete");
-    assert!(events[..complete_idx].iter().any(|e| e == "push_logs"));
-    // For part-fail: push_logs occurred BEFORE fail.
+    assert_eq!(
+        events[..complete_idx]
+            .iter()
+            .filter(|e| *e == "push_logs")
+            .count(),
+        1
+    );
+    // For part-fail: buffered startup + failure logs delivered once on fail_with_logs.
     let fail_idx = events.iter().position(|e| e == "fail").expect("fail");
-    assert!(
+    assert_eq!(
         events[complete_idx..fail_idx]
             .iter()
-            .any(|e| e == "push_logs")
+            .filter(|e| *e == "push_logs")
+            .count(),
+        1
     );
 
     let logs = client.pushed_logs.lock().expect("lock").clone();
-    // Synthetic truncation marker emitted after the dropped batch.
-    assert!(logs.iter().any(|l| {
-        l.level == unbak_server::models::RunLogLevel::Warn
-            && l.stage == "log_shipper"
-            && l.message.contains("dropped")
-    }));
-    // Complete and fail lifecycle logs present, and credentials scrubbed before shipping.
+    // Startup, complete, and fail lifecycle logs present, and credentials scrubbed before shipping.
+    assert!(logs.iter().any(|l| l.stage == "lease"));
+    assert!(logs.iter().any(|l| l.stage == "execute"));
     assert!(logs.iter().any(|l| l.stage == "complete"));
     let fail_log = logs.iter().find(|l| l.stage == "fail").expect("fail log");
     assert_eq!(fail_log.level, unbak_server::models::RunLogLevel::Error);
     assert!(!fail_log.message.contains(&secret_pw));
     assert!(fail_log.message.contains("<redacted>"));
+
+    // Fail-open check: transient log shipping failure never aborts partition completion.
+    let fail_open_client =
+        RecordingLogLeaseClient::new(vec![mk_run_partition("part-fail-open")], 1);
+    let fail_open_completed = runner
+        .run_lease_loop(
+            &fail_open_client,
+            None,
+            &cancel,
+            Some(1),
+            |part| async move { Ok((mk_manifest(part.partition_id), vec![])) },
+        )
+        .await
+        .expect("lease loop should succeed despite log push failure");
+    assert_eq!(fail_open_completed, 1);
 }

@@ -19,7 +19,7 @@ use unbak_core::{
 };
 use unbak_keys::KekProvider;
 use unbak_server::models::{
-    PartitionWriteManifest, PushPartitionLogItem, ReportedLineageEdge, RunLogLevel,
+    LeasedWork, PartitionWriteManifest, PushPartitionLogItem, ReportedLineageEdge, RunLogLevel,
 };
 use unbak_server::probes::ProbePolicy;
 use unbak_server::store::{
@@ -28,10 +28,12 @@ use unbak_server::store::{
 };
 
 use crate::client::{DiscoveryLeaseClient, PartitionLeaseClient, ProbeLeaseClient};
-use crate::discovery::poll_discovery_once;
+use crate::discovery::{execute_leased_discovery, poll_discovery_once};
 use crate::error::{Result, WorkerError};
 use crate::lineage::{PartitionExecutionReport, PartitionStats};
-use crate::probes::{DEFAULT_MAX_CONCURRENT_PROBES, WorkerProbeRuntime, poll_probe_once};
+use crate::probes::{
+    DEFAULT_MAX_CONCURRENT_PROBES, WorkerProbeRuntime, execute_leased_probe, poll_probe_once,
+};
 
 /// Default bounded channel capacity between `Source -> Transform` and `Sink::write`.
 pub const DEFAULT_CHANNEL_CAPACITY: usize = 8;
@@ -559,11 +561,12 @@ impl<'a> PartitionLogShipper<'a> {
         });
     }
 
-    pub(crate) async fn flush<C: PartitionLeaseClient>(&mut self, client: &C) {
-        if self.pending.is_empty() && self.dropped_batches == 0 {
-            return;
-        }
+    pub(crate) fn is_at_capacity(&self) -> bool {
+        self.pending.len() >= MAX_RUN_LOG_BATCH_ENTRIES
+            || self.pending_bytes >= MAX_RUN_LOG_BATCH_BYTES
+    }
 
+    fn build_batch(&mut self) -> Vec<PushPartitionLogItem> {
         let mut batch = std::mem::take(&mut self.pending);
         self.pending_bytes = 0;
 
@@ -593,6 +596,25 @@ impl<'a> PartitionLogShipper<'a> {
             }
             batch.insert(0, marker);
         }
+
+        batch
+    }
+
+    pub(crate) fn take_batch(&mut self) -> Vec<PushPartitionLogItem> {
+        if self.pending.is_empty() && self.dropped_batches == 0 {
+            return Vec::new();
+        }
+        let batch = self.build_batch();
+        self.dropped_batches = 0;
+        batch
+    }
+
+    pub(crate) async fn flush<C: PartitionLeaseClient>(&mut self, client: &C) {
+        if self.pending.is_empty() && self.dropped_batches == 0 {
+            return;
+        }
+
+        let batch = self.build_batch();
 
         // Bounded retry (at most 2 attempts); fail-open so log shipping never aborts execution.
         let mut last_err = None;
@@ -647,15 +669,6 @@ impl WorkerRunner {
         let attempt = part.attempts.max(1);
         let max_attempts = part.max_attempts.max(1);
 
-        let _ = client
-            .heartbeat(
-                row_id,
-                &self.config.worker_id,
-                self.config.lease_ttl_secs,
-                None,
-            )
-            .await;
-
         let mut log_shipper = PartitionLogShipper::new(row_id, &self.config.worker_id);
         log_shipper.record(
             RunLogLevel::Info,
@@ -670,9 +683,48 @@ impl WorkerRunner {
             "execute",
             &format!("Starting partition execution for {partition_id} ({table_ref})"),
         );
-        log_shipper.flush(client).await;
+        if log_shipper.is_at_capacity() {
+            log_shipper.flush(client).await;
+        }
 
-        match executor(part).await {
+        let exec_fut = executor(part);
+        tokio::pin!(exec_fut);
+
+        let heartbeat_secs = u64::try_from((self.config.lease_ttl_secs / 2).max(1)).unwrap_or(1);
+        let mut ticker = tokio::time::interval(Duration::from_secs(heartbeat_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate first tick so the first renewal fires after `heartbeat_secs`.
+        ticker.tick().await;
+
+        let outcome = loop {
+            tokio::select! {
+                res = &mut exec_fut => break res,
+                _ = ticker.tick() => {
+                    if let Err(hb_err) = client
+                        .heartbeat(
+                            row_id,
+                            &self.config.worker_id,
+                            self.config.lease_ttl_secs,
+                            None,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            worker_id = %self.config.worker_id,
+                            partition_row_id = %row_id,
+                            operation = hb_err.operation_context().unwrap_or("heartbeat"),
+                            status = hb_err.http_status(),
+                            detail = hb_err.detail_label(),
+                            error_kind = hb_err.kind_label(),
+                            error = %hb_err,
+                            "partition lease heartbeat failed"
+                        );
+                    }
+                }
+            }
+        };
+
+        match outcome {
             Ok((manifest, lineage)) => {
                 log_shipper.record(
                     RunLogLevel::Info,
@@ -686,10 +738,16 @@ impl WorkerRunner {
                         manifest.artifact_ids.len()
                     ),
                 );
-                log_shipper.flush(client).await;
+                let log_entries = log_shipper.take_batch();
 
                 match client
-                    .complete(row_id, &self.config.worker_id, manifest, lineage)
+                    .complete_with_logs(
+                        row_id,
+                        &self.config.worker_id,
+                        manifest,
+                        lineage,
+                        log_entries,
+                    )
                     .await
                 {
                     Ok(_) => Ok(true),
@@ -761,15 +819,16 @@ impl WorkerRunner {
                         sanitized_err
                     ),
                 );
-                log_shipper.flush(client).await;
+                let log_entries = log_shipper.take_batch();
 
                 if let Err(fail_err) = client
-                    .fail(
+                    .fail_with_logs(
                         row_id,
                         &self.config.worker_id,
                         err.kind_label(),
                         &err.to_string(),
                         err.is_retryable(),
+                        log_entries,
                     )
                     .await
                     && fail_err.is_fatal_auth()
@@ -874,6 +933,126 @@ impl WorkerRunner {
         let mut backoff = self.config.poll_interval;
 
         while !cancel.is_cancelled() {
+            match client
+                .lease_work(&self.config.worker_id, run_id, self.config.lease_ttl_secs)
+                .await
+            {
+                Ok(Some(LeasedWork::Probe { lease })) => {
+                    idle_polls = 0;
+                    backoff = self.config.poll_interval;
+                    if let Err(err) = execute_leased_probe(
+                        client,
+                        &self.config.worker_id,
+                        *lease,
+                        &probe_runtime,
+                        cancel,
+                    )
+                    .await
+                    {
+                        if !handle_poll_error(
+                            &self.config.worker_id,
+                            "lease_work",
+                            "probe execution",
+                            err,
+                            &mut idle_polls,
+                            max_idle_polls,
+                            &mut backoff,
+                            cancel,
+                        )
+                        .await?
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    completed = completed.saturating_add(1);
+                    continue;
+                }
+                Ok(Some(LeasedWork::Discovery { lease })) => {
+                    idle_polls = 0;
+                    backoff = self.config.poll_interval;
+                    if let Err(err) = execute_leased_discovery(
+                        client,
+                        &self.config.worker_id,
+                        self.config.lease_ttl_secs,
+                        *lease,
+                        Arc::clone(&budget),
+                        cancel.child_token(),
+                        self.config.allowed_backup_dir.as_deref(),
+                    )
+                    .await
+                    {
+                        if !handle_poll_error(
+                            &self.config.worker_id,
+                            "lease_work",
+                            "discovery execution",
+                            err,
+                            &mut idle_polls,
+                            max_idle_polls,
+                            &mut backoff,
+                            cancel,
+                        )
+                        .await?
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    completed = completed.saturating_add(1);
+                    continue;
+                }
+                Ok(Some(LeasedWork::Partition { partition })) => {
+                    idle_polls = 0;
+                    backoff = self.config.poll_interval;
+                    if self
+                        .execute_leased_partition(
+                            client,
+                            *partition,
+                            &mut executor,
+                            LeaseErrorPolicy::Resilient,
+                        )
+                        .await?
+                    {
+                        completed = completed.saturating_add(1);
+                    }
+                    continue;
+                }
+                Ok(Some(LeasedWork::None)) => {
+                    if !wait_for_next_poll(
+                        &mut idle_polls,
+                        max_idle_polls,
+                        self.config.poll_interval,
+                        cancel,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                Ok(None) => {
+                    // Unified endpoint unsupported (HTTP 404/405 during rolling upgrade or legacy
+                    // mock client); fall through to the legacy three-endpoint polling path.
+                }
+                Err(err) => {
+                    if !handle_poll_error(
+                        &self.config.worker_id,
+                        "lease_work",
+                        "unified work lease",
+                        err,
+                        &mut idle_polls,
+                        max_idle_polls,
+                        &mut backoff,
+                        cancel,
+                    )
+                    .await?
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
             match poll_probe_once(
                 client,
                 &self.config.worker_id,
@@ -1126,12 +1305,13 @@ mod tests {
         use crate::client::HttpLeaseClient;
 
         let secret_token = "synthetic_static_token_never_log_401_403";
+        let not_found = http_json("404 Not Found", r#"{"error":{"code":"not_found"}}"#);
         let empty_lease = http_json("200 OK", r#"{"lease":null}"#);
 
         // (expected_context, expected_status, mock responses)
         let cases = [
             (
-                "lease_next_probe",
+                "lease_work",
                 401u16,
                 vec![http_json(
                     "401 Unauthorized",
@@ -1139,7 +1319,7 @@ mod tests {
                 )],
             ),
             (
-                "lease_next_probe",
+                "lease_work",
                 403u16,
                 vec![http_json(
                     "403 Forbidden",
@@ -1147,9 +1327,26 @@ mod tests {
                 )],
             ),
             (
+                "lease_next_probe",
+                401u16,
+                vec![
+                    not_found.clone(),
+                    http_json("401 Unauthorized", r#"{"error":{"code":"unauthorized"}}"#),
+                ],
+            ),
+            (
+                "lease_next_probe",
+                403u16,
+                vec![
+                    not_found.clone(),
+                    http_json("403 Forbidden", r#"{"error":{"code":"forbidden"}}"#),
+                ],
+            ),
+            (
                 "lease_next_discovery",
                 401u16,
                 vec![
+                    not_found.clone(),
                     empty_lease.clone(),
                     http_json("401 Unauthorized", r#"{"error":{"code":"unauthorized"}}"#),
                 ],
@@ -1158,6 +1355,7 @@ mod tests {
                 "lease_next_discovery",
                 403u16,
                 vec![
+                    not_found.clone(),
                     empty_lease.clone(),
                     http_json("403 Forbidden", r#"{"error":{"code":"forbidden"}}"#),
                 ],
@@ -1166,6 +1364,7 @@ mod tests {
                 "lease_next",
                 401u16,
                 vec![
+                    not_found.clone(),
                     empty_lease.clone(),
                     empty_lease.clone(),
                     http_json("401 Unauthorized", r#"{"error":{"code":"unauthorized"}}"#),
@@ -1175,8 +1374,9 @@ mod tests {
                 "lease_next",
                 403u16,
                 vec![
+                    not_found,
                     empty_lease.clone(),
-                    empty_lease.clone(),
+                    empty_lease,
                     http_json("403 Forbidden", r#"{"error":{"code":"forbidden"}}"#),
                 ],
             ),
@@ -1247,17 +1447,14 @@ mod tests {
         use crate::client::HttpLeaseClient;
 
         let secret_pass = "synthetic-cred-pass-never-leak";
-        let empty_lease = http_json("200 OK", r#"{"lease":null}"#);
-        let empty_part = http_json("200 OK", r#"{"partition":null}"#);
+        let empty_work = http_json("200 OK", r#"{"kind":"none"}"#);
 
-        // 1. Credential mode refreshes once on 401 and continues polling cleanly.
+        // 1. Credential mode refreshes once on 401 and continues polling cleanly via unified claim.
         let (ok_url, ok_recorded, ok_handle) = spawn_mock_control_plane(vec![
             http_json("200 OK", r#"{"access_token":"unbak_pqt_initial"}"#),
             http_json("401 Unauthorized", r#"{"error":{"code":"unauthorized"}}"#),
             http_json("200 OK", r#"{"access_token":"unbak_pqt_refreshed"}"#),
-            empty_lease.clone(),
-            empty_lease.clone(),
-            empty_part.clone(),
+            empty_work,
         ])
         .await;
 
@@ -1283,7 +1480,7 @@ mod tests {
             .expect("credential refresh should allow loop to continue");
         assert_eq!(completed, 0);
         ok_handle.await.expect("server join");
-        assert_eq!(ok_recorded.lock().expect("lock").len(), 6);
+        assert_eq!(ok_recorded.lock().expect("lock").len(), 4);
 
         // 2. Credential mode exits immediately when re-login returns 401 or 403.
         for (relogin_status_line, relogin_status) in
@@ -1518,5 +1715,353 @@ mod tests {
             acc + item.stage.len() + item.message.len()
         });
         assert!(total_bytes <= MAX_RUN_LOG_BATCH_BYTES);
+    }
+
+    fn sample_run_partition(partition_id: &str) -> unbak_server::models::RunPartition {
+        unbak_server::models::RunPartition {
+            id: uuid::Uuid::new_v4(),
+            run_id: uuid::Uuid::new_v4(),
+            partition_id: partition_id.to_owned(),
+            table_schema: "dbo".to_owned(),
+            table_name: "patients".to_owned(),
+            spec: serde_json::json!({"kind": "range", "ordinal": 0}),
+            status: unbak_server::models::PartitionStatus::Leased,
+            lease_owner: Some("w-unified".to_owned()),
+            lease_expires_at: None,
+            attempts: 1,
+            max_attempts: 3,
+            checkpoint: None,
+            write_manifest: None,
+            error_kind: None,
+            error_detail: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn run_lease_loop_with_discovery_sends_two_posts_per_partition_plus_final_idle_claim() {
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{Sensitive, Zeroizing};
+
+        use crate::client::HttpLeaseClient;
+
+        let p = 4usize;
+        let mut responses = Vec::with_capacity(2 * p + 1);
+        let mut part_ids = Vec::with_capacity(p);
+        for idx in 0..p {
+            let part = sample_run_partition(&format!("part-{idx:02}"));
+            part_ids.push(part.id);
+            let mut completed_part = part.clone();
+            completed_part.status = unbak_server::models::PartitionStatus::Completed;
+            responses.push(http_json(
+                "200 OK",
+                &serde_json::to_string(&LeasedWork::Partition {
+                    partition: Box::new(part),
+                })
+                .expect("serialize work"),
+            ));
+            responses.push(http_json(
+                "200 OK",
+                &serde_json::to_string(&completed_part).expect("serialize completed"),
+            ));
+        }
+        responses.push(http_json(
+            "200 OK",
+            &serde_json::to_string(&LeasedWork::None).expect("serialize none"),
+        ));
+
+        let (base_url, recorded, handle) = spawn_mock_control_plane(responses).await;
+        let client = HttpLeaseClient::new(
+            &base_url,
+            Sensitive::new(Zeroizing::new("synthetic_unified_token".to_owned())),
+        )
+        .expect("client");
+        let runner = fast_runner("w-unified");
+        let completed = runner
+            .run_lease_loop_with_discovery(
+                &client,
+                None,
+                &CancellationToken::new(),
+                Some(1),
+                |part| async move {
+                    Ok((
+                        PartitionWriteManifest {
+                            partition_id: part.partition_id,
+                            rows_in: 10,
+                            rows_out: 10,
+                            bytes_written: 128,
+                            artifact_ids: vec!["art-1".to_owned()],
+                        },
+                        Vec::new(),
+                    ))
+                },
+            )
+            .await
+            .expect("unified loop should drain all queued partitions");
+
+        assert_eq!(completed, p);
+        handle.await.expect("server join");
+
+        let reqs = recorded.lock().expect("recorded lock");
+        assert_eq!(
+            reqs.len(),
+            2 * p + 1,
+            "expected exactly 2*P POSTs plus 1 final idle claim"
+        );
+        for (idx, row_id) in part_ids.iter().enumerate() {
+            let claim_req = &reqs[idx * 2];
+            assert!(
+                claim_req.starts_with("POST /api/worker/work/lease HTTP/"),
+                "expected unified claim POST at index {}, got: {claim_req}",
+                idx * 2
+            );
+            let complete_req = &reqs[idx * 2 + 1];
+            let expected_prefix = format!("POST /api/worker/partitions/{row_id}/complete HTTP/");
+            assert!(
+                complete_req.starts_with(&expected_prefix),
+                "expected complete POST at index {}, got: {complete_req}",
+                idx * 2 + 1
+            );
+            let body = complete_req
+                .split("\r\n\r\n")
+                .nth(1)
+                .expect("HTTP request body");
+            let payload: unbak_server::models::CompletePartitionRequest =
+                serde_json::from_str(body).expect("parse CompletePartitionRequest");
+            assert_eq!(payload.log_entries.len(), 3);
+            assert_eq!(payload.log_entries[0].stage, "lease");
+            assert_eq!(payload.log_entries[1].stage, "execute");
+            assert_eq!(payload.log_entries[2].stage, "complete");
+        }
+        assert!(
+            reqs[2 * p].starts_with("POST /api/worker/work/lease HTTP/"),
+            "expected final idle claim POST, got: {}",
+            reqs[2 * p]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_lease_loop_with_discovery_idle_poll_sends_one_post_and_falls_back_on_404() {
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{Sensitive, Zeroizing};
+
+        use crate::client::HttpLeaseClient;
+
+        // 1. Idle worker sends exactly 1 POST per poll_interval when unified endpoint is available.
+        let idle_none = http_json("200 OK", r#"{"kind":"none"}"#);
+        let (idle_url, idle_recorded, idle_handle) =
+            spawn_mock_control_plane(vec![idle_none.clone(), idle_none.clone(), idle_none]).await;
+        let idle_client = HttpLeaseClient::new(
+            &idle_url,
+            Sensitive::new(Zeroizing::new("synthetic_idle_token".to_owned())),
+        )
+        .expect("client");
+        let runner = fast_runner("w-idle");
+        let completed = runner
+            .run_lease_loop_with_discovery(
+                &idle_client,
+                None,
+                &CancellationToken::new(),
+                Some(3),
+                |_part| async { unreachable!("no partitions") },
+            )
+            .await
+            .expect("idle loop");
+        assert_eq!(completed, 0);
+        idle_handle.await.expect("server join");
+        {
+            let idle_reqs = idle_recorded.lock().expect("lock");
+            assert_eq!(idle_reqs.len(), 3);
+            assert!(
+                idle_reqs
+                    .iter()
+                    .all(|req| req.starts_with("POST /api/worker/work/lease HTTP/"))
+            );
+        }
+
+        // 2. HTTP 404 on /api/worker/work/lease falls back to legacy 3-endpoint polling and
+        //    caches the fallback so subsequent polls skip /api/worker/work/lease.
+        let not_found = http_json("404 Not Found", r#"{"error":{"code":"not_found"}}"#);
+        let empty_lease = http_json("200 OK", r#"{"lease":null}"#);
+        let empty_part = http_json("200 OK", r#"{"partition":null}"#);
+        let (fb_url, fb_recorded, fb_handle) = spawn_mock_control_plane(vec![
+            // Poll 1: unified returns 404 -> falls back to probe, discovery, partition
+            not_found,
+            empty_lease.clone(),
+            empty_lease.clone(),
+            empty_part.clone(),
+            // Poll 2: unified skipped -> directly polls probe, discovery, partition
+            empty_lease.clone(),
+            empty_lease,
+            empty_part,
+        ])
+        .await;
+        let fb_client = HttpLeaseClient::new(
+            &fb_url,
+            Sensitive::new(Zeroizing::new("synthetic_fallback_token".to_owned())),
+        )
+        .expect("client");
+        let fb_completed = runner
+            .run_lease_loop_with_discovery(
+                &fb_client,
+                None,
+                &CancellationToken::new(),
+                Some(2),
+                |_part| async { unreachable!("no partitions") },
+            )
+            .await
+            .expect("fallback loop");
+        assert_eq!(fb_completed, 0);
+        fb_handle.await.expect("server join");
+        let fb_reqs = fb_recorded.lock().expect("lock");
+        assert_eq!(fb_reqs.len(), 7);
+        assert!(fb_reqs[0].starts_with("POST /api/worker/work/lease HTTP/"));
+        assert!(fb_reqs[1].starts_with("POST /api/worker/probes/lease HTTP/"));
+        assert!(fb_reqs[2].starts_with("POST /api/worker/discovery/lease HTTP/"));
+        assert!(fb_reqs[3].starts_with("POST /api/worker/lease HTTP/"));
+        assert!(fb_reqs[4].starts_with("POST /api/worker/probes/lease HTTP/"));
+        assert!(fb_reqs[5].starts_with("POST /api/worker/discovery/lease HTTP/"));
+        assert!(fb_reqs[6].starts_with("POST /api/worker/lease HTTP/"));
+    }
+
+    #[tokio::test]
+    async fn execute_leased_partition_heartbeats_only_after_half_ttl_and_not_for_fast_partitions() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct HeartbeatCountingClient {
+            heartbeats: AtomicUsize,
+            on_heartbeat: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl PartitionLeaseClient for HeartbeatCountingClient {
+            async fn lease_next(
+                &self,
+                _worker_id: &str,
+                _run_id: Option<uuid::Uuid>,
+                _lease_ttl_secs: i64,
+            ) -> Result<Option<unbak_server::models::RunPartition>> {
+                Ok(None)
+            }
+
+            async fn heartbeat(
+                &self,
+                partition_row_id: uuid::Uuid,
+                _worker_id: &str,
+                _lease_ttl_secs: i64,
+                _checkpoint: Option<serde_json::Value>,
+            ) -> Result<unbak_server::models::RunPartition> {
+                self.heartbeats.fetch_add(1, Ordering::SeqCst);
+                self.on_heartbeat.notify_one();
+                let mut part = sample_run_partition("hb");
+                part.id = partition_row_id;
+                Ok(part)
+            }
+
+            async fn complete(
+                &self,
+                partition_row_id: uuid::Uuid,
+                _worker_id: &str,
+                _write_manifest: PartitionWriteManifest,
+                _lineage_edges: Vec<ReportedLineageEdge>,
+            ) -> Result<unbak_server::models::RunPartition> {
+                let mut part = sample_run_partition("done");
+                part.id = partition_row_id;
+                part.status = unbak_server::models::PartitionStatus::Completed;
+                Ok(part)
+            }
+
+            async fn fail(
+                &self,
+                _partition_row_id: uuid::Uuid,
+                _worker_id: &str,
+                _error_kind: &str,
+                _error_detail: &str,
+                _retryable: bool,
+            ) -> Result<unbak_server::models::RunPartition> {
+                unreachable!("unused")
+            }
+
+            async fn push_partition_logs(
+                &self,
+                _partition_row_id: uuid::Uuid,
+                _worker_id: &str,
+                entries: Vec<PushPartitionLogItem>,
+            ) -> Result<unbak_server::models::PushPartitionLogsResponse> {
+                let count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+                Ok(unbak_server::models::PushPartitionLogsResponse {
+                    accepted: count,
+                    truncated: false,
+                    total_retained: count,
+                })
+            }
+        }
+
+        let mut cfg = WorkerConfig::new("w-hb-timing");
+        cfg.lease_ttl_secs = 2; // half TTL = 1s
+        let runner = WorkerRunner::new(cfg).expect("runner");
+
+        // 1. Fast partition finishing within half TTL never sends a heartbeat.
+        let fast_client = HeartbeatCountingClient {
+            heartbeats: AtomicUsize::new(0),
+            on_heartbeat: Arc::new(Notify::new()),
+        };
+        let ok = runner
+            .execute_leased_partition(
+                &fast_client,
+                sample_run_partition("fast-part"),
+                &mut |part| async move {
+                    Ok((
+                        PartitionWriteManifest {
+                            partition_id: part.partition_id,
+                            rows_in: 1,
+                            rows_out: 1,
+                            bytes_written: 16,
+                            artifact_ids: vec![],
+                        },
+                        vec![],
+                    ))
+                },
+                LeaseErrorPolicy::Strict,
+            )
+            .await
+            .expect("fast partition");
+        assert!(ok);
+        assert_eq!(fast_client.heartbeats.load(Ordering::SeqCst), 0);
+
+        // 2. Long-running partition waiting until after half TTL receives a periodic heartbeat.
+        let hb_notify = Arc::new(Notify::new());
+        let slow_client = HeartbeatCountingClient {
+            heartbeats: AtomicUsize::new(0),
+            on_heartbeat: Arc::clone(&hb_notify),
+        };
+        let ok = runner
+            .execute_leased_partition(
+                &slow_client,
+                sample_run_partition("slow-part"),
+                &mut |part| {
+                    let wait_hb = Arc::clone(&hb_notify);
+                    async move {
+                        tokio::time::timeout(Duration::from_secs(5), wait_hb.notified())
+                            .await
+                            .expect("expected periodic heartbeat after lease_ttl_secs / 2");
+                        Ok((
+                            PartitionWriteManifest {
+                                partition_id: part.partition_id,
+                                rows_in: 1,
+                                rows_out: 1,
+                                bytes_written: 16,
+                                artifact_ids: vec![],
+                            },
+                            vec![],
+                        ))
+                    }
+                },
+                LeaseErrorPolicy::Strict,
+            )
+            .await
+            .expect("slow partition");
+        assert!(ok);
+        assert_eq!(slow_client.heartbeats.load(Ordering::SeqCst), 1);
     }
 }

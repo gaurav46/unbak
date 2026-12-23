@@ -270,16 +270,14 @@ mod tests {
         let discovery_empty = http_json(r#"{"lease":null}"#);
         let responses = Arc::new(Mutex::new(VecDeque::from(vec![
             http_json(
-                &serde_json::to_string(&LeasePartitionResponse {
-                    partition: Some(part.clone()),
-                })
+                &serde_json::to_string(&serde_json::json!({
+                    "kind": "partition",
+                    "partition": part.clone(),
+                }))
                 .expect("json"),
             ),
-            http_json(&serde_json::to_string(&part).expect("json")),
             http_json(&serde_json::to_string(&done_part).expect("json")),
-            http_json(
-                &serde_json::to_string(&LeasePartitionResponse { partition: None }).expect("json"),
-            ),
+            http_json(r#"{"kind":"none"}"#),
         ])));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -431,6 +429,13 @@ mod tests {
         done_part.status = PartitionStatus::Completed;
 
         let discovery_empty = http_json(r#"{"lease":null}"#);
+        let work_lease_not_found = concat!(
+            "HTTP/1.1 404 Not Found\r\n",
+            "Content-Type: application/json\r\n",
+            "Content-Length: 30\r\n",
+            "Connection: close\r\n\r\n",
+            r#"{"error":{"code":"not_found"}}"#,
+        );
         let responses = Arc::new(Mutex::new(VecDeque::from(vec![
             http_json(r#"{"access_token":"unbak_pqt_cli_minted"}"#),
             http_json(
@@ -439,7 +444,6 @@ mod tests {
                 })
                 .expect("json"),
             ),
-            http_json(&serde_json::to_string(&part).expect("json")),
             http_json(&serde_json::to_string(&done_part).expect("json")),
             http_json(
                 &serde_json::to_string(&LeasePartitionResponse { partition: None }).expect("json"),
@@ -459,7 +463,9 @@ mod tests {
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let resp = if req.contains("POST /api/worker/discovery/lease ")
+                let resp = if req.contains("POST /api/worker/work/lease ") {
+                    work_lease_not_found.to_owned()
+                } else if req.contains("POST /api/worker/discovery/lease ")
                     || req.contains("POST /api/worker/probes/lease ")
                 {
                     discovery_empty.clone()

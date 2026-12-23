@@ -1179,6 +1179,12 @@
             },
             "type": "array"
           },
+          "log_entries": {
+            "items": {
+              "$ref": "#/components/schemas/PushPartitionLogItem"
+            },
+            "type": "array"
+          },
           "worker_id": {
             "type": "string"
           },
@@ -2262,6 +2268,12 @@
           "error_kind": {
             "type": "string"
           },
+          "log_entries": {
+            "items": {
+              "$ref": "#/components/schemas/PushPartitionLogItem"
+            },
+            "type": "array"
+          },
           "retryable": {
             "type": "boolean"
           },
@@ -2540,6 +2552,32 @@
         },
         "type": "object"
       },
+      "LeaseWorkRequest": {
+        "properties": {
+          "lease_ttl_secs": {
+            "maximum": 3600,
+            "minimum": 5,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id"
+        ],
+        "type": "object"
+      },
       "LeasedDiscoveryJob": {
         "properties": {
           "connection": {
@@ -2583,6 +2621,78 @@
           "target"
         ],
         "type": "object"
+      },
+      "LeasedWork": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "probe"
+                ],
+                "type": "string"
+              },
+              "lease": {
+                "$ref": "#/components/schemas/LeasedProbeJob"
+              }
+            },
+            "required": [
+              "kind",
+              "lease"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "discovery"
+                ],
+                "type": "string"
+              },
+              "lease": {
+                "$ref": "#/components/schemas/LeasedDiscoveryJob"
+              }
+            },
+            "required": [
+              "kind",
+              "lease"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "partition"
+                ],
+                "type": "string"
+              },
+              "partition": {
+                "$ref": "#/components/schemas/RunPartition"
+              }
+            },
+            "required": [
+              "kind",
+              "partition"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "none"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "LineageEdge": {
         "properties": {
@@ -18319,6 +18429,95 @@
           }
         ],
         "summary": "Report intermediate stage progress for a leased probe job (runs:execute)",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/worker/work/lease": {
+      "post": {
+        "operationId": "leaseWork",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LeaseWorkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LeasedWork"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Atomically lease the next available probe job, discovery job, or run partition in strict priority order (runs:execute)",
         "tags": [
           "worker"
         ]

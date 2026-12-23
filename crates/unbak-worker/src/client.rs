@@ -1,5 +1,6 @@
 //! Control-plane partition lease client ([`PartitionLeaseClient`] and [`HttpLeaseClient`]).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,9 +15,10 @@ use unbak_server::models::{
     CompleteProbeJobRequest, DiscoveryJob, FailDiscoveryJobRequest, FailPartitionRequest,
     FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LeaseProbeJobRequest,
-    LeaseProbeJobResponse, LeasedDiscoveryJob, LeasedProbeJob, PartitionWriteManifest, ProbeJob,
-    ProbeStepResult, PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    ReportProbeProgressRequest, ReportedLineageEdge, RunPartition,
+    LeaseProbeJobResponse, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork,
+    PartitionWriteManifest, ProbeJob, ProbeStepResult, PushPartitionLogItem,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, ReportProbeProgressRequest,
+    ReportedLineageEdge, RunPartition,
 };
 use uuid::Uuid;
 
@@ -134,6 +136,71 @@ pub trait PartitionLeaseClient: Send + Sync {
         worker_id: &str,
         entries: Vec<PushPartitionLogItem>,
     ) -> Result<PushPartitionLogsResponse>;
+
+    /// Atomically lease the next available unit of work across probe, discovery, and partition
+    /// queues in strict priority order via `POST /api/worker/work/lease`.
+    ///
+    /// Returns `Ok(None)` when the client or server does not support the unified endpoint
+    /// (allowing the caller to fall back to the legacy three-endpoint polling path), or
+    /// `Ok(Some(work))` when the unified endpoint responded.
+    async fn lease_work(
+        &self,
+        _worker_id: &str,
+        _run_id: Option<Uuid>,
+        _lease_ttl_secs: i64,
+    ) -> Result<Option<LeasedWork>> {
+        Ok(None)
+    }
+
+    /// Idempotently report partition completion with its write manifest, lineage edges, and
+    /// optional inline execution logs.
+    ///
+    /// Default implementation pushes non-empty logs via [`Self::push_partition_logs`] before
+    /// calling [`Self::complete`] so existing mock clients remain compatible.
+    async fn complete_with_logs(
+        &self,
+        partition_row_id: Uuid,
+        worker_id: &str,
+        write_manifest: PartitionWriteManifest,
+        lineage_edges: Vec<ReportedLineageEdge>,
+        log_entries: Vec<PushPartitionLogItem>,
+    ) -> Result<RunPartition> {
+        if !log_entries.is_empty() {
+            let _ = self
+                .push_partition_logs(partition_row_id, worker_id, log_entries)
+                .await;
+        }
+        self.complete(partition_row_id, worker_id, write_manifest, lineage_edges)
+            .await
+    }
+
+    /// Report a partition failure (retryable or terminal) with optional inline execution logs.
+    ///
+    /// Default implementation pushes non-empty logs via [`Self::push_partition_logs`] before
+    /// calling [`Self::fail`] so existing mock clients remain compatible.
+    async fn fail_with_logs(
+        &self,
+        partition_row_id: Uuid,
+        worker_id: &str,
+        error_kind: &str,
+        error_detail: &str,
+        retryable: bool,
+        log_entries: Vec<PushPartitionLogItem>,
+    ) -> Result<RunPartition> {
+        if !log_entries.is_empty() {
+            let _ = self
+                .push_partition_logs(partition_row_id, worker_id, log_entries)
+                .await;
+        }
+        self.fail(
+            partition_row_id,
+            worker_id,
+            error_kind,
+            error_detail,
+            retryable,
+        )
+        .await
+    }
 }
 
 /// Control-plane asynchronous snapshot discovery lease API client contract.
@@ -200,6 +267,7 @@ pub struct HttpLeaseClient {
     base_url: String,
     auth: AuthMode,
     http: reqwest::Client,
+    unified_work_lease_supported: AtomicBool,
 }
 
 impl HttpLeaseClient {
@@ -223,6 +291,7 @@ impl HttpLeaseClient {
             base_url: normalized,
             auth: AuthMode::StaticToken(bearer_token),
             http,
+            unified_work_lease_supported: AtomicBool::new(true),
         })
     }
 
@@ -303,6 +372,7 @@ impl HttpLeaseClient {
                 retry_policy,
             })),
             http,
+            unified_work_lease_supported: AtomicBool::new(true),
         })
     }
 
@@ -697,10 +767,29 @@ impl PartitionLeaseClient for HttpLeaseClient {
         write_manifest: PartitionWriteManifest,
         lineage_edges: Vec<ReportedLineageEdge>,
     ) -> Result<RunPartition> {
+        self.complete_with_logs(
+            partition_row_id,
+            worker_id,
+            write_manifest,
+            lineage_edges,
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn complete_with_logs(
+        &self,
+        partition_row_id: Uuid,
+        worker_id: &str,
+        write_manifest: PartitionWriteManifest,
+        lineage_edges: Vec<ReportedLineageEdge>,
+        log_entries: Vec<PushPartitionLogItem>,
+    ) -> Result<RunPartition> {
         let req = CompletePartitionRequest {
             worker_id: worker_id.to_owned(),
             write_manifest,
             lineage_edges,
+            log_entries,
         };
         self.post_json(
             "complete",
@@ -718,11 +807,32 @@ impl PartitionLeaseClient for HttpLeaseClient {
         error_detail: &str,
         retryable: bool,
     ) -> Result<RunPartition> {
+        self.fail_with_logs(
+            partition_row_id,
+            worker_id,
+            error_kind,
+            error_detail,
+            retryable,
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn fail_with_logs(
+        &self,
+        partition_row_id: Uuid,
+        worker_id: &str,
+        error_kind: &str,
+        error_detail: &str,
+        retryable: bool,
+        log_entries: Vec<PushPartitionLogItem>,
+    ) -> Result<RunPartition> {
         let req = FailPartitionRequest {
             worker_id: worker_id.to_owned(),
             error_kind: error_kind.to_owned(),
             error_detail: error_detail.to_owned(),
             retryable,
+            log_entries,
         };
         self.post_json(
             "fail",
@@ -748,6 +858,41 @@ impl PartitionLeaseClient for HttpLeaseClient {
             &req,
         )
         .await
+    }
+
+    async fn lease_work(
+        &self,
+        worker_id: &str,
+        run_id: Option<Uuid>,
+        lease_ttl_secs: i64,
+    ) -> Result<Option<LeasedWork>> {
+        if !self.unified_work_lease_supported.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let req = LeaseWorkRequest {
+            worker_id: worker_id.to_owned(),
+            run_id,
+            lease_ttl_secs: Some(lease_ttl_secs),
+        };
+        match self
+            .post_json::<_, LeasedWork>("lease_work", "/api/worker/work/lease", &req)
+            .await
+        {
+            Ok(work) => Ok(Some(work)),
+            Err(err) if matches!(err.http_status(), Some(404 | 405)) => {
+                if self
+                    .unified_work_lease_supported
+                    .swap(false, Ordering::Relaxed)
+                {
+                    tracing::info!(
+                        status = err.http_status(),
+                        "server does not support POST /api/worker/work/lease; falling back to legacy worker polling endpoints"
+                    );
+                }
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
