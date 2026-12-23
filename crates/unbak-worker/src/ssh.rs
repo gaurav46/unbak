@@ -9,7 +9,7 @@
 //!   with automatic teardown on drop or [`CancellationToken`] cancellation.
 
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -353,19 +353,28 @@ impl SshTunnelSession {
 
     /// Open a `direct-tcpip` stream to `(target_host, target_port)` over the authenticated SSH
     /// session.
+    ///
+    /// `target_host` must be a canonical IPv4 or IPv6 literal so the remote bastion never
+    /// performs unverified DNS or non-canonical IPv4 resolution.
     pub async fn open_direct_tcpip(
         &self,
         target_host: &str,
         target_port: u16,
     ) -> std::result::Result<ChannelStream<russh::client::Msg>, SshTunnelError> {
+        let canonical_host = parse_canonical_tunnel_target_ip(target_host)?;
         let channel = self
             .handle
-            .channel_open_direct_tcpip(target_host, u32::from(target_port), "127.0.0.1", 0)
+            .channel_open_direct_tcpip(
+                canonical_host.as_str(),
+                u32::from(target_port),
+                "127.0.0.1",
+                0,
+            )
             .await
             .map_err(|err| {
                 SshTunnelError::new(
                     format!(
-                        "SSH bastion `{}:{}` failed to open `direct-tcpip` channel to `{target_host}:{target_port}`: {}",
+                        "SSH bastion `{}:{}` failed to open `direct-tcpip` channel to `{canonical_host}:{target_port}`: {}",
                         self.bastion_host,
                         self.bastion_port,
                         sanitize_ssh_error(&err.to_string())
@@ -379,6 +388,9 @@ impl SshTunnelSession {
     /// Start an ephemeral `127.0.0.1:0` loopback TCP forwarder that tunnels every accepted local
     /// connection through a fresh `direct-tcpip` channel to `(target_host, target_port)`.
     ///
+    /// `target_host` must be a canonical IPv4 or IPv6 literal so the remote bastion never
+    /// performs unverified DNS or non-canonical IPv4 resolution.
+    ///
     /// Dropping the returned [`SshLoopbackForwarder`] or cancelling `cancel` immediately stops
     /// accepting new connections and closes all active forwarded channels.
     pub async fn start_loopback_forwarder(
@@ -387,6 +399,7 @@ impl SshTunnelSession {
         target_port: u16,
         cancel: CancellationToken,
     ) -> std::result::Result<SshLoopbackForwarder, SshTunnelError> {
+        let canonical_host = parse_canonical_tunnel_target_ip(&target_host)?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|err| {
@@ -422,7 +435,7 @@ impl SshTunnelSession {
                         };
                         let _ = inbound.set_nodelay(true);
                         let conn_handle = Arc::clone(&handle);
-                        let conn_host = target_host.clone();
+                        let conn_host = canonical_host.clone();
                         let conn_cancel = task_cancel.clone();
                         tokio::spawn(async move {
                             let channel_fut = conn_handle.channel_open_direct_tcpip(
@@ -496,6 +509,25 @@ impl Drop for SshLoopbackForwarder {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
+}
+
+fn parse_canonical_tunnel_target_ip(
+    target_host: &str,
+) -> std::result::Result<String, SshTunnelError> {
+    let trimmed = target_host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let ip: IpAddr = unbracketed.parse().map_err(|_| {
+        SshTunnelError::new(
+            format!(
+                "SSH tunnel target `{target_host}` must be a canonical IPv4 or IPv6 literal"
+            ),
+            "Configure the tunneled database or sink target with a canonical IP address (for example `10.42.9.15`) rather than a hostname or non-canonical IPv4 literal.",
+        )
+    })?;
+    Ok(ip.to_string())
 }
 
 fn sanitize_ssh_error(raw: &str) -> String {

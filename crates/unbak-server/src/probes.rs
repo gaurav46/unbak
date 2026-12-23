@@ -245,8 +245,7 @@ async fn run_preflight_probe(
             }
             if !ssrf_fatal
                 && let Some(ProbeTarget { host, label }) = target
-                && let Err(rejection) =
-                    validate_probe_hostname_classified(&host, policy.for_tunneled_target())
+                && let Err(rejection) = validate_tunneled_target_host_classified(&host, policy)
             {
                 ssrf_fatal = true;
                 steps.push(ProbeStepResult {
@@ -1614,6 +1613,36 @@ pub fn validate_probe_hostname(
     validate_probe_hostname_classified(host, policy).map_err(|r| r.reason)
 }
 
+/// Return `true` when `part` is a numeric IPv4 component in decimal, octal (`0...`), or
+/// hexadecimal (`0x...`, including bare `"0x"` per WHATWG URL §3.5.3).
+fn is_numeric_ipv4_part(part: &str) -> bool {
+    if part.is_empty() {
+        return false;
+    }
+    if let Some(hex) = part.strip_prefix("0x") {
+        return hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    part.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Detect non-canonical IPv4 literal forms (hexadecimal, octal, decimal integer, leading-zero
+/// dotted quads, and 1-to-3-part dotted shorthand such as `127.1`, `0x7f000001`, `0177.0.0.1`,
+/// `2130706433`, `0xa9fea9fe`, and `2852039166`).
+///
+/// Assumes canonical dotted-quad IPv4 (`normalized.parse::<IpAddr>()`) has already been checked.
+/// Valid DNS hostnames containing numeric labels (for example `db.1234.example.com` or
+/// `host.123abc`) return `false` because at least one label is not purely numeric / `0x` hex.
+fn is_non_canonical_ipv4_literal(normalized: &str) -> bool {
+    let mut count = 0usize;
+    for part in normalized.split('.') {
+        count += 1;
+        if count > 4 || !is_numeric_ipv4_part(part) {
+            return false;
+        }
+    }
+    count > 0
+}
+
 /// Validate a probe target hostname or literal IP string against [`ProbePolicy`], returning a
 /// classified [`SsrfRejection`] when blocked.
 pub fn validate_probe_hostname_classified(
@@ -1656,8 +1685,51 @@ pub fn validate_probe_hostname_classified(
     }
     if let Ok(ip) = normalized.parse::<IpAddr>() {
         validate_probe_ip_classified(ip, policy)?;
+        return Ok(());
+    }
+    if normalized.contains(':') {
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "malformed or non-canonical IPv6 literal is not permitted",
+        ));
+    }
+    if is_non_canonical_ipv4_literal(&normalized) {
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "non-canonical IPv4 literal is not permitted",
+        ));
     }
     Ok(())
+}
+
+/// Validate a database or sink target host reached over an authenticated SSH bastion tunnel and
+/// return its canonical [`IpAddr`].
+///
+/// Unlike direct probes (where the worker resolves DNS locally and validates every returned
+/// address), SSH `direct-tcpip` forwarding delegates hostname resolution to the remote bastion.
+/// Requiring a canonical IP literal validated against [`ProbePolicy::for_tunneled_target`]
+/// prevents bastion-side DNS resolution and non-canonical IPv4 literals from reaching loopback or
+/// cloud metadata services.
+pub fn validate_tunneled_target_host_classified(
+    host: &str,
+    policy: ProbePolicy,
+) -> std::result::Result<IpAddr, SsrfRejection> {
+    let tunneled_policy = policy.for_tunneled_target();
+    validate_probe_hostname_classified(host, tunneled_policy)?;
+
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let Ok(ip) = unbracketed.parse::<IpAddr>() else {
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "SSH-tunneled targets must be canonical IPv4 or IPv6 literals (bastion-side DNS resolution is not permitted)",
+        ));
+    };
+    validate_probe_ip_classified(ip, tunneled_policy)?;
+    Ok(ip)
 }
 
 fn parse_optional_port(
@@ -2611,6 +2683,238 @@ mod tests {
         assert!(
             ssh_idx < tls_idx,
             "SSH Tunnel must precede TLS & Credentials"
+        );
+    }
+
+    #[test]
+    fn rejects_non_canonical_ipv4_and_malformed_ipv6_literals_while_allowing_numeric_dns_labels() {
+        let non_canonical_inputs = [
+            "127.1",
+            "127.0.1",
+            "0x7f000001",
+            "0X7F000001",
+            "0177.0.0.1",
+            "0177.1",
+            "2130706433",
+            "0xa9fea9fe",
+            "2852039166",
+            "0x7f.0.0.1",
+            "127.0.0.01",
+            "0",
+            "0x",
+            "::ffff:127.1",
+            "[::ffff:127.1]",
+        ];
+
+        for policy in [
+            ProbePolicy::strict(),
+            ProbePolicy::allow_loopback_for_tests(),
+            ProbePolicy::strict().for_tunneled_target(),
+        ] {
+            for host in non_canonical_inputs {
+                let err = validate_probe_hostname_classified(host, policy)
+                    .expect_err(&format!("expected `{host}` rejected under {policy:?}"));
+                assert_eq!(
+                    err.kind,
+                    SsrfBlockKind::AlwaysBlocked,
+                    "expected AlwaysBlocked for `{host}`, got {err:?}"
+                );
+            }
+        }
+
+        // Valid DNS hostnames whose labels contain or start with digits must remain allowed
+        // on direct (non-tunneled) probes.
+        for valid_dns in [
+            "db.1234.example.com",
+            "1234.example.com",
+            "host.123abc",
+            "10.0.0.1.example.com",
+            "clickhouse.example.com",
+        ] {
+            assert!(
+                validate_probe_hostname_classified(valid_dns, ProbePolicy::strict()).is_ok(),
+                "expected valid DNS hostname `{valid_dns}` to be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_tunneled_target_host_requires_canonical_ip_and_blocks_loopback_metadata_and_dns() {
+        let policy = ProbePolicy::strict();
+
+        for allowed in [
+            "10.42.9.15",
+            "172.16.0.10",
+            "192.168.1.50",
+            "100.64.0.1",
+            "fd12:3456::1",
+            "[fd12:3456::1]",
+        ] {
+            assert!(
+                validate_tunneled_target_host_classified(allowed, policy).is_ok(),
+                "expected canonical private tunneled target `{allowed}` to pass"
+            );
+        }
+
+        for blocked in [
+            "127.0.0.1",
+            "::1",
+            "169.254.169.254",
+            "fd00:ec2::254",
+            "fe80::1",
+            "127.1",
+            "0x7f000001",
+            "0177.0.0.1",
+            "2130706433",
+            "0xa9fea9fe",
+            "2852039166",
+            "db.example.com",
+            "db.1234.example.com",
+            "localhost",
+            "10.42.9.15.",
+        ] {
+            assert!(
+                validate_tunneled_target_host_classified(blocked, policy).is_err(),
+                "expected tunneled target `{blocked}` to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ssh_tunnel_preflight_blocks_non_canonical_ipv4_and_dns_for_postgres_and_clickhouse() {
+        use crate::auth::AuthUser;
+        use crate::models::{CreateSecretRequest, Role};
+        use crate::store::NewUser;
+
+        let store = InMemoryStore::new();
+        let profile = store
+            .create_user(NewUser {
+                username: "ssrf-test-admin".to_owned(),
+                display_name: "SSRF Test Admin".to_owned(),
+                password_hash: "not-used".to_owned(),
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create admin");
+        let admin = AuthUser::interactive(profile);
+        let ssh_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "bastion-key".to_owned(),
+                    purpose: "ssh_tunnel_credential".to_owned(),
+                    kek_id: None,
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create ssh secret");
+
+        let valid_fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let blocked_hosts = [
+            "127.0.0.1",
+            "169.254.169.254",
+            "127.1",
+            "0x7f000001",
+            "0177.0.0.1",
+            "2130706433",
+            "0xa9fea9fe",
+            "2852039166",
+            "db.example.com",
+        ];
+
+        for host in blocked_hosts {
+            let pg_req = TestConnectionRequest {
+                name: Some("tunneled-pg".to_owned()),
+                kind: "postgres".to_owned(),
+                config: json!({
+                    "host": host,
+                    "port": 5432,
+                    "database": "claims_prod",
+                    "ssh_tunnel_method": "ssh_key",
+                    "ssh_tunnel_host": "bastion.prod.example.com",
+                    "ssh_tunnel_port": 22,
+                    "ssh_tunnel_user": "unbak-tunnel",
+                    "ssh_tunnel_host_key_fingerprint": valid_fp
+                }),
+                secret_id: None,
+                ssh_tunnel_secret_id: Some(ssh_secret.id),
+            };
+            let pg_res =
+                preflight_connection_probe_for_user(&store, &pg_req, ProbePolicy::strict(), true)
+                    .await;
+            assert!(
+                pg_res.has_fatal,
+                "expected tunneled postgres host `{host}` to fail preflight"
+            );
+            assert!(
+                pg_res.steps.iter().any(|s| {
+                    s.status == ProbeStepStatus::Fatal
+                        && s.message.contains("Tunneled target")
+                        && s.message.contains("SSRF policy")
+                }),
+                "expected fatal Tunneled target SSRF policy step for postgres `{host}`, got {:?}",
+                pg_res.steps
+            );
+
+            let ch_req = TestSinkRequest {
+                name: Some("tunneled-ch".to_owned()),
+                kind: "clickhouse".to_owned(),
+                object_store_url: None,
+                config: json!({
+                    "endpoint": format!("http://{host}:8123"),
+                    "database": "analytics",
+                    "ssh_tunnel_method": "ssh_key",
+                    "ssh_tunnel_host": "bastion.prod.example.com",
+                    "ssh_tunnel_port": 22,
+                    "ssh_tunnel_user": "unbak-tunnel",
+                    "ssh_tunnel_host_key_fingerprint": valid_fp
+                }),
+                secret_id: None,
+                ssh_tunnel_secret_id: Some(ssh_secret.id),
+            };
+            let ch_res =
+                preflight_sink_probe_for_user(&store, &ch_req, ProbePolicy::strict(), true).await;
+            assert!(
+                ch_res.has_fatal,
+                "expected tunneled clickhouse host `{host}` to fail preflight"
+            );
+            assert!(
+                ch_res.steps.iter().any(|s| {
+                    s.status == ProbeStepStatus::Fatal
+                        && s.message.contains("Tunneled target")
+                        && s.message.contains("SSRF policy")
+                }),
+                "expected fatal Tunneled target SSRF policy step for clickhouse `{host}`, got {:?}",
+                ch_res.steps
+            );
+        }
+
+        // Valid canonical RFC 1918 ClickHouse target continues to pass preflight.
+        let ch_ok_req = TestSinkRequest {
+            name: Some("tunneled-ch-ok".to_owned()),
+            kind: "clickhouse".to_owned(),
+            object_store_url: None,
+            config: json!({
+                "endpoint": "http://10.42.9.20:8123",
+                "database": "analytics",
+                "ssh_tunnel_method": "ssh_key",
+                "ssh_tunnel_host": "bastion.prod.example.com",
+                "ssh_tunnel_port": 22,
+                "ssh_tunnel_user": "unbak-tunnel",
+                "ssh_tunnel_host_key_fingerprint": valid_fp
+            }),
+            secret_id: None,
+            ssh_tunnel_secret_id: Some(ssh_secret.id),
+        };
+        let ch_ok_res =
+            preflight_sink_probe_for_user(&store, &ch_ok_req, ProbePolicy::strict(), true).await;
+        assert!(
+            !ch_ok_res.has_fatal,
+            "expected canonical RFC 1918 clickhouse tunneled target to pass, got {:?}",
+            ch_ok_res.steps
         );
     }
 }

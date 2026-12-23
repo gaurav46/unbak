@@ -39,6 +39,7 @@ use unbak_server::models::{
 use unbak_server::probes::{
     ProbePolicy, finalize_response_with_meta, parse_http_host_port, ssrf_rejection_hint,
     validate_probe_hostname_classified, validate_probe_ip_classified,
+    validate_tunneled_target_host_classified,
 };
 use unbak_server::store::{
     ParsedSshTunnelConfig, connector_supports_ssh_tunnel, is_allowed_ssh_tunnel_secret_purpose,
@@ -1037,22 +1038,23 @@ async fn start_clickhouse_forwarder(
             latency_ms: Some(elapsed_ms(started)),
         });
     };
-    if let Err(rej) =
-        validate_probe_hostname_classified(&host, runtime.probe_policy.for_tunneled_target())
-    {
-        return Err(ProbeStepResult {
-            name: "TLS & Credentials".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: format!(
-                "Tunneled target `{host}:{port}` is blocked by SSRF policy ({})",
-                rej.reason
-            ),
-            hint: Some(ssrf_rejection_hint(rej.kind)),
-            latency_ms: Some(elapsed_ms(started)),
-        });
-    }
+    let target_ip = match validate_tunneled_target_host_classified(&host, runtime.probe_policy) {
+        Ok(ip) => ip,
+        Err(rej) => {
+            return Err(ProbeStepResult {
+                name: "TLS & Credentials".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: format!(
+                    "Tunneled target `{host}:{port}` is blocked by SSRF policy ({})",
+                    rej.reason
+                ),
+                hint: Some(ssrf_rejection_hint(rej.kind)),
+                latency_ms: Some(elapsed_ms(started)),
+            });
+        }
+    };
     session
-        .start_loopback_forwarder(host, port, cancel.clone())
+        .start_loopback_forwarder(target_ip.to_string(), port, cancel.clone())
         .await
         .map_err(|err| ProbeStepResult {
             name: "TLS & Credentials".to_owned(),
@@ -1783,24 +1785,28 @@ async fn probe_postgres_auth(
     }
 
     let mut tcp: Box<dyn PgTransport> = if let Some(session) = ssh_session {
-        if let Err(rej) =
-            validate_probe_hostname_classified(host, runtime.probe_policy.for_tunneled_target())
+        let target_ip = match validate_tunneled_target_host_classified(host, runtime.probe_policy) {
+            Ok(ip) => ip,
+            Err(rej) => {
+                return StageOneResult {
+                    step: ProbeStepResult {
+                        name: "TLS & Credentials".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: format!(
+                            "Tunneled target `{host}:{port}` is blocked by SSRF policy ({})",
+                            rej.reason
+                        ),
+                        hint: Some(ssrf_rejection_hint(rej.kind)),
+                        latency_ms: Some(elapsed_ms(started)),
+                    },
+                    pg_session: None,
+                };
+            }
+        };
+        match session
+            .open_direct_tcpip(&target_ip.to_string(), port)
+            .await
         {
-            return StageOneResult {
-                step: ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!(
-                        "Tunneled target `{host}:{port}` is blocked by SSRF policy ({})",
-                        rej.reason
-                    ),
-                    hint: Some(ssrf_rejection_hint(rej.kind)),
-                    latency_ms: Some(elapsed_ms(started)),
-                },
-                pg_session: None,
-            };
-        }
-        match session.open_direct_tcpip(host, port).await {
             Ok(channel_stream) => Box::new(channel_stream),
             Err(err) => {
                 return StageOneResult {
