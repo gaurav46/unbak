@@ -91,7 +91,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     (`pipelines:manage`) validate standard 5-field cron expressions
     (`minute hour day-of-month month day-of-week`, evaluated in optional IANA `schedule_timezone`
     with UTC fallback when omitted), rejecting malformed or unreachable schedules
-    with HTTP `400 Bad Request` and computing `next_run_at`. Operators can also duplicate existing
+    with HTTP `400 Bad Request` and computing `next_run_at`. `PATCH /api/pipelines/{id}` also
+    accepts optional `drift_policy` updates on `UpdatePipelineRequest` (omitted leaves unchanged).
+    Operators can also duplicate existing
     pipelines via `POST /api/pipelines/{id}/clone` (`pipelines:manage`, emitting `pipeline_created`)
     and pause or resume schedules across multiple pipelines via `POST /api/pipelines/bulk-schedule`
     (`pipelines:manage`, emitting `pipeline_updated`).
@@ -210,7 +212,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   in Postgres SQL.
 - **Immutable policy versions:** once approved, policy versions cannot be mutated.
   - `GET /api/policies/{id}/versions` (`catalog:read`) lists versions for a policy ordered by
-    `version DESC` with an optional `state` filter (`draft`, `in_review`, `approved`, `retired`, `rejected`).
+    `version DESC` as `PolicyVersionSummary` records, with an optional `state` filter (`draft`,
+    `in_review`, `approved`, `retired`, `rejected`) and `include_definition=false` (default `true`)
+    to omit `definition` from JSON when callers only need version metadata.
   - `GET /api/approvals/queue` (`catalog:read`) returns server-aggregated `ApprovalQueueEntry`
     records (`policy`, `current`, and optional `previous` `PolicyExport` bundles) under a single
     read lock, supporting `show_all`, repeatable `include_policy_id`, and `version_id` deep-link
@@ -313,7 +317,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `sink_updated`, `sink_deleted`). Deletion returns HTTP `409 Conflict` when snapshots, pipelines,
     or policies reference the resource. For `DELETE /api/connections/{id}`, the server also reaps
     expired `pending` discovery jobs, auto-cancels remaining `pending` discovery jobs to
-    `cancelled`, and returns HTTP `409 Conflict` only for `leased` discovery jobs.
+    `cancelled`, and returns HTTP `409 Conflict` only for `leased` discovery jobs. `Connection`
+    responses hydrate `Connection.latest_snapshot_id` with the most recently discovered snapshot ID
+    for the connection (when present) to support one-hop snapshot selection.
   - `POST /api/connections/test`, `POST /api/connections/{id}/test`, `POST /api/sinks/test`, and
     `POST /api/sinks/{id}/test` (`connections:manage`) run control-plane-only pre-flight validation
     (`preflight_connection_probe_for_user` and `preflight_sink_probe_for_user`: configuration
@@ -379,6 +385,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Health, runtime system status & startup storage warnings:**
   - `GET /healthz` is unauthenticated and returns `HealthResponse` (`{ status, version, storage_mode }`, with `storage_mode: "in_memory"`), intentionally omitting environment configuration flags.
   - `GET /api/system/status` requires `AuthUser` (returning HTTP `401 Unauthorized` when unauthenticated and allowing any authenticated role, including `viewer`) and returns `SystemStatusResponse` (`{ storage_mode, ephemeral, ignored_database_url }`).
+  - `GET /api/governance/readiness` (`catalog:read`) returns lightweight O(1) `GovernanceReadiness` flags (`{ has_connections, has_snapshots }`) for the governance workflow bar without loading full connection or snapshot lists.
   - On startup, `log_in_memory_storage_warnings` (`crates/unbak-server/src/main.rs`) emits a `WARN` log noting that `unbak-server` runs with ephemeral `InMemoryStore` (state resets on restart) and emits a second `WARN` log listing `ignored_env_vars` whenever `DATABASE_URL` or `UNBAK_DB_MAX_CONNECTIONS` is set to a non-empty value.
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
   `ui/` generates TypeScript types directly from the server contract.
