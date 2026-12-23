@@ -4,6 +4,10 @@ import { http, HttpResponse } from 'msw';
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RealtimeConnectionContext } from '../context/RealtimeContext';
+import {
+  clearClassificationReviewEchoRegistry,
+  hasClassificationReviewEcho,
+} from '../lib/realtime/classificationReviewEchoRegistry';
 import { PIPELINE_CLINICAL } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
@@ -12,6 +16,7 @@ import {
   PRIVACY_SUMMARY_GC_TIME_MS,
   REVIEW_CONCURRENCY_LIMIT,
   setRunPollIntervalMs,
+  useCatalog,
   useCreateConnection,
   useCreatePolicy,
   useCreatePolicyVersion,
@@ -27,7 +32,11 @@ import {
   useUpdatePipeline,
 } from './hooks';
 import * as privacySummaryLib from '../lib/privacySummary';
-import type { PolicyPrivacySummaryRequest, PolicyPrivacySummaryResponse } from './types';
+import type {
+  CatalogResponse,
+  PolicyPrivacySummaryRequest,
+  PolicyPrivacySummaryResponse,
+} from './types';
 
 function ActiveRunProbe({ runId }: { runId: string }) {
   const { data } = useRun(runId);
@@ -160,6 +169,10 @@ describe('useRun polling behavior with WebSocket connection state', () => {
 });
 
 describe('useReviewClassifications', () => {
+  afterEach(() => {
+    clearClassificationReviewEchoRegistry();
+  });
+
   it('bounds concurrent review requests and reports per-item failures in input order', async () => {
     let activeRequests = 0;
     let maxConcurrent = 0;
@@ -215,6 +228,250 @@ describe('useReviewClassifications', () => {
     expect(maxConcurrent).toBeLessThanOrEqual(REVIEW_CONCURRENCY_LIMIT);
     expect(outcome.reviewed).toBe(8);
     expect(outcome.failures.map((f) => f.suggestionId)).toEqual(['sug-2', 'sug-7']);
+  });
+
+  it('patches cached catalog labels in place for accept/override, invalidates only classifications, triggers zero catalog refetches, and records echo IDs', async () => {
+    const snapshotId = '00000000-0000-4000-8004-000000000301';
+    const otherSnapshotId = '00000000-0000-4000-8004-000000000302';
+    let catalogFetchCount = 0;
+
+    const initialCatalog: CatalogResponse = {
+      snapshot: {
+        id: snapshotId,
+        connection_id: '00000000-0000-4000-8002-000000000001',
+        snapshot_key: 'snap-301.bak',
+        discovered_at: '2026-12-14T00:00:00Z',
+        database_name: 'clinical',
+        backup_lsn: null,
+        content_hash: null,
+      },
+      tables: [
+        {
+          id: 'tbl-1',
+          schema_name: 'dbo',
+          table_name: 'patients',
+          description: null,
+          estimated_rows: 100,
+          estimated_bytes: 4096,
+          primary_key: ['patient_id'],
+          foreign_keys: [],
+          columns: [
+            {
+              id: 'col-ssn',
+              name: 'ssn',
+              ordinal: 1,
+              native_type: 'varchar(11)',
+              logical_type: 'string',
+              nullable: false,
+              is_primary_key: false,
+              classification_label: null,
+              description: null,
+              unsupported_reason: null,
+            },
+            {
+              id: 'col-zip',
+              name: 'zip_code',
+              ordinal: 2,
+              native_type: 'varchar(10)',
+              logical_type: 'string',
+              nullable: true,
+              is_primary_key: false,
+              classification_label: 'pii',
+              description: null,
+              unsupported_reason: null,
+            },
+            {
+              id: 'col-note',
+              name: 'note',
+              ordinal: 3,
+              native_type: 'nvarchar(max)',
+              logical_type: 'string',
+              nullable: true,
+              is_primary_key: false,
+              classification_label: 'public',
+              description: null,
+              unsupported_reason: null,
+            },
+          ],
+        },
+        {
+          id: 'tbl-untouched',
+          schema_name: 'dbo',
+          table_name: 'lookup_codes',
+          description: null,
+          estimated_rows: 10,
+          estimated_bytes: 512,
+          primary_key: ['code'],
+          foreign_keys: [],
+          columns: [
+            {
+              id: 'col-code',
+              name: 'code',
+              ordinal: 1,
+              native_type: 'varchar(16)',
+              logical_type: 'string',
+              nullable: false,
+              is_primary_key: true,
+              classification_label: 'public',
+              description: null,
+              unsupported_reason: null,
+            },
+          ],
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/snapshots/${snapshotId}/catalog`, () => {
+        catalogFetchCount += 1;
+        return HttpResponse.json(initialCatalog);
+      }),
+      http.post(`${API_BASE}/classifications/:id/review`, async ({ params, request }) => {
+        const suggestionId = String(params.id);
+        const body = (await request.json()) as { decision: string; label?: string };
+        const columnBySuggestion: Record<string, string> = {
+          'sug-accept': 'col-ssn',
+          'sug-override': 'col-zip',
+          'sug-reject': 'col-note',
+        };
+        const label =
+          body.decision === 'override'
+            ? (body.label ?? 'phi.quasi')
+            : body.decision === 'accept'
+              ? 'phi.direct'
+              : 'secret';
+        return HttpResponse.json({
+          id: `cls-${suggestionId}`,
+          column_id: columnBySuggestion[suggestionId] ?? 'col-unknown',
+          suggestion_id: suggestionId,
+          label,
+          rationale: null,
+          reviewed_by: 'user-1',
+          version: 1,
+          created_at: '2026-12-14T00:00:00Z',
+        });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(['snapshots', snapshotId, 'classifications'], []);
+    queryClient.setQueryData(['snapshots', otherSnapshotId, 'catalog'], { tables: [] });
+    queryClient.setQueryData(['snapshots', otherSnapshotId, 'classifications'], []);
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    // Mount an active catalog observer so any invalidation of ['snapshots', snapshotId, 'catalog'] would trigger a refetch.
+    const { result: catalogResult } = renderHook(() => useCatalog(snapshotId), { wrapper });
+    await waitFor(() => {
+      expect(catalogResult.current.isSuccess).toBe(true);
+    });
+    expect(catalogFetchCount).toBe(1);
+    const untouchedTableBefore = catalogResult.current.data?.tables[1];
+
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const { result: reviewResult } = renderHook(() => useReviewClassifications(snapshotId), {
+      wrapper,
+    });
+
+    await reviewResult.current.mutateAsync([
+      { suggestionId: 'sug-accept', body: { decision: 'accept' } },
+      { suggestionId: 'sug-override', body: { decision: 'override', label: 'phi.quasi' } },
+      { suggestionId: 'sug-reject', body: { decision: 'reject' } },
+    ]);
+
+    // Catalog cache is patched in place for accept + override, unchanged for reject, and untouched tables keep reference equality.
+    const patchedCatalog = queryClient.getQueryData<CatalogResponse>([
+      'snapshots',
+      snapshotId,
+      'catalog',
+    ]);
+    expect(patchedCatalog?.tables[0]?.columns.map((c) => c.classification_label)).toEqual([
+      'phi.direct',
+      'phi.quasi',
+      'public',
+    ]);
+    expect(patchedCatalog?.tables[1]).toBe(untouchedTableBefore);
+
+    // Only ['snapshots', snapshotId, 'classifications'] is invalidated; catalog and other snapshots stay fresh with zero catalog refetches.
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['snapshots', snapshotId, 'classifications'],
+    });
+    expect(queryClient.getQueryState(['snapshots', snapshotId, 'catalog'])?.isInvalidated).toBe(
+      false,
+    );
+    expect(
+      queryClient.getQueryState(['snapshots', snapshotId, 'classifications'])?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(['snapshots', otherSnapshotId, 'catalog'])?.isInvalidated,
+    ).toBe(false);
+    expect(
+      queryClient.getQueryState(['snapshots', otherSnapshotId, 'classifications'])?.isInvalidated,
+    ).toBe(false);
+    expect(catalogFetchCount).toBe(1);
+
+    // Returned ClassificationRecord IDs are recorded in the local echo registry.
+    expect(hasClassificationReviewEcho('cls-sug-accept')).toBe(true);
+    expect(hasClassificationReviewEcho('cls-sug-override')).toBe(true);
+    expect(hasClassificationReviewEcho('cls-sug-reject')).toBe(true);
+  });
+
+  it('skips invalidation when snapshotId is null or when all reviews fail', async () => {
+    const snapshotId = '00000000-0000-4000-8004-000000000303';
+    server.use(
+      http.post(`${API_BASE}/classifications/:id/review`, () =>
+        HttpResponse.json({ error: { code: 'conflict', message: 'stale' } }, { status: 409 }),
+      ),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(['snapshots', snapshotId, 'classifications'], []);
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result: failedReview } = renderHook(() => useReviewClassifications(snapshotId), {
+      wrapper,
+    });
+    const failedOutcome = await failedReview.current.mutateAsync([
+      { suggestionId: 'sug-fail', body: { decision: 'accept' } },
+    ]);
+    expect(failedOutcome.reviewed).toBe(0);
+    expect(failedOutcome.failures).toHaveLength(1);
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    // Null snapshotId with a succeeding review also skips snapshot invalidation.
+    server.use(
+      http.post(`${API_BASE}/classifications/:id/review`, ({ params }) =>
+        HttpResponse.json({
+          id: `cls-${String(params.id)}`,
+          column_id: 'col-1',
+          suggestion_id: String(params.id),
+          label: 'phi.direct',
+          rationale: null,
+          reviewed_by: 'user-1',
+          version: 1,
+          created_at: '2026-12-14T00:00:00Z',
+        }),
+      ),
+    );
+    const { result: nullSnapReview } = renderHook(() => useReviewClassifications(null), {
+      wrapper,
+    });
+    const nullOutcome = await nullSnapReview.current.mutateAsync([
+      { suggestionId: 'sug-null', body: { decision: 'accept' } },
+    ]);
+    expect(nullOutcome.reviewed).toBe(1);
+    expect(invalidateSpy).not.toHaveBeenCalled();
   });
 });
 
