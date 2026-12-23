@@ -6,6 +6,7 @@ import { diffPolicyDefinitions } from '../lib/policyDiff';
 import { ActionButton, OutlinedButton } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
+import { NoApproverCallout } from './NoApproverCallout';
 import { PolicyDiffTable } from './PolicyDiffTable';
 import { QueryErrorBanner } from './QueryErrorBanner';
 
@@ -15,6 +16,9 @@ export interface PreSubmitDiffDialogProps {
   candidate: PolicyVersion;
   submitting: boolean;
   submitError: string | null;
+  hasApprover?: boolean;
+  canManageUsers?: boolean;
+  onOpenUsers?: () => void;
   onClose: () => void;
   onConfirmSubmit: () => void;
 }
@@ -25,6 +29,9 @@ export function PreSubmitDiffDialog({
   candidate,
   submitting,
   submitError,
+  hasApprover,
+  canManageUsers = false,
+  onOpenUsers,
   onClose,
   onConfirmSubmit,
 }: PreSubmitDiffDialogProps) {
@@ -143,6 +150,21 @@ export function PreSubmitDiffDialog({
         </div>
       }
     >
+      {hasApprover === false && (
+        <NoApproverCallout
+          context="pre-submit"
+          canManageUsers={canManageUsers}
+          onOpenUsers={
+            onOpenUsers
+              ? () => {
+                  onClose();
+                  onOpenUsers();
+                }
+              : undefined
+          }
+          testId="pre-submit-no-approver-callout"
+        />
+      )}
       {isLoadingBaseline ? (
         <LoadingStatus as="p" className="text-xs text-slate-600">
           Loading baseline version for comparison…

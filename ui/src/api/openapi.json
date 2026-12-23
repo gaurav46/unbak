@@ -2355,6 +2355,9 @@
       },
       "GovernanceReadiness": {
         "properties": {
+          "has_approver": {
+            "type": "boolean"
+          },
           "has_connections": {
             "type": "boolean"
           },
@@ -2364,7 +2367,8 @@
         },
         "required": [
           "has_connections",
-          "has_snapshots"
+          "has_snapshots",
+          "has_approver"
         ],
         "type": "object"
       },

@@ -2230,10 +2230,11 @@ fn build_schemas() -> Value {
         "GovernanceReadiness",
         json!({
             "type": "object",
-            "required": ["has_connections", "has_snapshots"],
+            "required": ["has_connections", "has_snapshots", "has_approver"],
             "properties": {
                 "has_connections": { "type": "boolean" },
-                "has_snapshots": { "type": "boolean" }
+                "has_snapshots": { "type": "boolean" },
+                "has_approver": { "type": "boolean" }
             }
         }),
     );

@@ -5233,9 +5233,16 @@ impl MetadataStore for InMemoryStore {
 
     async fn governance_readiness(&self) -> Result<GovernanceReadiness> {
         let guard = self.read()?;
+        let has_approver = guard.users.values().any(|user| {
+            user.active
+                && guard
+                    .effective_permissions_for(&user.roles, &user.permission_overrides, None)
+                    .contains(&Permission::PoliciesApprove)
+        });
         Ok(GovernanceReadiness {
             has_connections: !guard.connections.is_empty(),
             has_snapshots: !guard.snapshots.is_empty(),
+            has_approver,
         })
     }
 
@@ -26293,6 +26300,7 @@ mod tests {
             GovernanceReadiness {
                 has_connections: false,
                 has_snapshots: false,
+                has_approver: false,
             }
         );
 
@@ -26396,6 +26404,7 @@ mod tests {
             GovernanceReadiness {
                 has_connections: true,
                 has_snapshots: true,
+                has_approver: false,
             }
         );
         assert!(
@@ -26410,5 +26419,126 @@ mod tests {
             readiness_elapsed < std::time::Duration::from_millis(1),
             "expected sub-millisecond O(1) readiness read, got {readiness_elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn governance_readiness_tracks_active_approvers_and_overrides() {
+        let store = InMemoryStore::new();
+        let admin = store
+            .create_user(NewUser {
+                username: "bootstrap.admin".to_owned(),
+                display_name: "Bootstrap Admin".to_owned(),
+                password_hash: "unused".to_owned(),
+                roles: vec![Role::Admin, Role::Operator, Role::DataSteward],
+            })
+            .await
+            .expect("bootstrap admin");
+        let admin_auth = AuthUser { profile: admin };
+
+        // Single-admin bootstrap has no active Approver.
+        let r0 = store.governance_readiness().await.expect("readiness 0");
+        assert!(!r0.has_approver);
+
+        // Creating an active user with Role::Approver flips has_approver to true.
+        let approver = store
+            .create_user(NewUser {
+                username: "second.approver".to_owned(),
+                display_name: "Second Approver".to_owned(),
+                password_hash: "unused".to_owned(),
+                roles: vec![Role::Approver],
+            })
+            .await
+            .expect("approver user");
+        let r1 = store.governance_readiness().await.expect("readiness 1");
+        assert!(r1.has_approver);
+
+        // Explicitly denying policies:approve on the only Approver flips has_approver to false.
+        store
+            .update_user(
+                &admin_auth,
+                approver.id,
+                UpdateUserRequest {
+                    display_name: None,
+                    active: None,
+                    roles: None,
+                    permission_overrides: Some(vec![PermissionOverride {
+                        permission: Permission::PoliciesApprove,
+                        effect: PermissionEffect::Deny,
+                        reason: "test deny".to_owned(),
+                    }]),
+                },
+            )
+            .await
+            .expect("deny override");
+        let r2 = store.governance_readiness().await.expect("readiness 2");
+        assert!(!r2.has_approver);
+
+        // Clearing the deny override restores has_approver, then deactivating flips it back to false.
+        store
+            .update_user(
+                &admin_auth,
+                approver.id,
+                UpdateUserRequest {
+                    display_name: None,
+                    active: None,
+                    roles: None,
+                    permission_overrides: Some(Vec::new()),
+                },
+            )
+            .await
+            .expect("clear override");
+        assert!(
+            store
+                .governance_readiness()
+                .await
+                .expect("readiness restored")
+                .has_approver
+        );
+
+        store
+            .update_user(
+                &admin_auth,
+                approver.id,
+                UpdateUserRequest {
+                    display_name: None,
+                    active: Some(false),
+                    roles: None,
+                    permission_overrides: None,
+                },
+            )
+            .await
+            .expect("deactivate approver");
+        let r3 = store.governance_readiness().await.expect("readiness 3");
+        assert!(!r3.has_approver);
+
+        // Granting policies:approve via per-user override on an active Viewer flips has_approver to true.
+        let viewer = store
+            .create_user(NewUser {
+                username: "delegated.viewer".to_owned(),
+                display_name: "Delegated Viewer".to_owned(),
+                password_hash: "unused".to_owned(),
+                roles: vec![Role::Viewer],
+            })
+            .await
+            .expect("viewer user");
+        store
+            .update_user(
+                &admin_auth,
+                viewer.id,
+                UpdateUserRequest {
+                    display_name: None,
+                    active: None,
+                    roles: None,
+                    permission_overrides: Some(vec![PermissionOverride {
+                        permission: Permission::PoliciesApprove,
+                        effect: PermissionEffect::Grant,
+                        reason: "test grant".to_owned(),
+                    }]),
+                },
+            )
+            .await
+            .expect("grant override");
+        let r4 = store.governance_readiness().await.expect("readiness 4");
+        assert!(r4.has_approver);
     }
 }

@@ -216,6 +216,12 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'user_created':
     case 'user_updated':
     case 'user_deleted':
+      return [
+        opTarget(['users']),
+        opTarget(['roles']),
+        opTarget(['governance', 'readiness'], { exact: true }),
+        auditTarget(),
+      ];
     case 'user_password_reset':
       return [opTarget(['users']), opTarget(['roles']), auditTarget()];
     case 'user_sessions_revoked':
@@ -226,9 +232,15 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         auditTarget(),
       ];
     case 'role_created':
+      return [opTarget(['roles']), opTarget(['users']), auditTarget()];
     case 'role_updated':
     case 'role_deleted':
-      return [opTarget(['roles']), opTarget(['users']), auditTarget()];
+      return [
+        opTarget(['roles']),
+        opTarget(['users']),
+        opTarget(['governance', 'readiness'], { exact: true }),
+        auditTarget(),
+      ];
     case 'key_created':
     case 'key_updated':
     case 'key_deleted':

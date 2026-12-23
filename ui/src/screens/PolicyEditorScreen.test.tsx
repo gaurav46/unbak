@@ -3047,4 +3047,51 @@ describe('PolicyEditorScreen', () => {
       transform_params: null,
     });
   });
+
+  it('shows zero-Approver callout in PolicyEditorScreen for admins and non-admins without calling /api/users, and hides it when has_approver is true', async () => {
+    const user = userEvent.setup();
+    let usersCalls = 0;
+    server.use(
+      http.get(`${API_BASE}/governance/readiness`, () =>
+        HttpResponse.json({
+          has_connections: true,
+          has_snapshots: true,
+          has_approver: false,
+        }),
+      ),
+      http.get(`${API_BASE}/users`, () => {
+        usersCalls += 1;
+        return HttpResponse.json([], { status: 403 });
+      }),
+    );
+
+    // Non-admin Data Steward sees zero-Approver guidance without an Open Users & Access button.
+    const stewardView = renderAppAs('alex.steward', 'policies');
+    const stewardCallout = await screen.findByTestId('policy-editor-no-approver-callout');
+    expect(stewardCallout).toHaveTextContent(/no active approver account exists/i);
+    expect(stewardCallout).toHaveTextContent(/ask an admin to provision an approver account/i);
+    expect(
+      within(stewardCallout).queryByRole('button', { name: /open users & access/i }),
+    ).not.toBeInTheDocument();
+    expect(usersCalls).toBe(0);
+    stewardView.unmount();
+
+    // Admin sees Open Users & Access button that navigates to Users & Access.
+    const adminView = renderAppAs('casey.admin', 'policies');
+    const adminCallout = await screen.findByTestId('policy-editor-no-approver-callout');
+    await user.click(within(adminCallout).getByRole('button', { name: /open users & access/i }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /users & access/i }),
+    ).toBeInTheDocument();
+    adminView.unmount();
+
+    // Hidden when an active Approver exists.
+    server.resetHandlers();
+    window.history.replaceState(null, '', '/');
+    renderAppAs('casey.admin', 'policies');
+    await screen.findByRole('heading', { level: 1, name: /policy editor/i });
+    await waitFor(() => {
+      expect(screen.queryByTestId('policy-editor-no-approver-callout')).not.toBeInTheDocument();
+    });
+  });
 });

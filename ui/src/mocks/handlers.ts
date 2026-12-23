@@ -2975,6 +2975,13 @@ export const handlers: HttpHandler[] = [
     return {
       has_connections: state.connections.length > 0,
       has_snapshots: state.snapshots.length > 0,
+      has_approver: state.users.some(
+        (u) =>
+          u.active &&
+          resolveEffectivePermissions(u.roles, u.permission_overrides, state.roles).includes(
+            'policies:approve',
+          ),
+      ),
     };
   }),
   route('get', '/connections/credential-keys', ({ caller }) => {

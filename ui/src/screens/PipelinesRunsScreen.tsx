@@ -757,6 +757,7 @@ export function PipelinesRunsScreen({
                 <div {...panelProps}>
                   <CreatePipelineForm
                     initialPolicyId={selectedPolicyId}
+                    hasApprover={governanceReadiness.hasApprover}
                     onNavigate={onNavigate}
                     onSelectScreen={onSelectScreen}
                     onDone={() => setShowCreate(false)}
@@ -2769,17 +2770,20 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
 
 function CreatePipelineForm({
   initialPolicyId = null,
+  hasApprover,
   onNavigate,
   onSelectScreen,
   onDone,
 }: {
   initialPolicyId?: string | null;
+  hasApprover?: boolean;
   onNavigate?: (route: AppRoute) => boolean;
   onSelectScreen?: (screen: ScreenId) => void;
   onDone: () => void;
 }) {
   const { hasPermission } = useSession();
   const canAuthorPolicies = hasPermission('policies:author');
+  const canManageUsers = hasPermission('users:manage');
   const policiesQuery = usePolicies();
   const policies = policiesQuery.data ?? [];
   const create = useCreatePipeline();
@@ -3001,22 +3005,53 @@ function CreatePipelineForm({
             An approved policy version is required before creating a pipeline. Submit and approve a
             version for this policy first.
           </p>
-          {onNavigate && (
+          {hasApprover === false && (
+            <p data-testid="pipeline-no-approver-note" className="text-xs text-amber-900">
+              No active Approver account exists in this workspace.{' '}
+              {canManageUsers
+                ? 'Create a second user with the delegated Approver role in Users & Access so submitted policy versions can be approved.'
+                : 'Ask an Admin to provision an Approver account in Users & Access before a policy version can be approved.'}
+            </p>
+          )}
+          {(onNavigate || onSelectScreen) && (
             <div className="flex flex-wrap items-center gap-2">
-              <OutlinedButton
-                tone="primary"
-                onClick={() => onNavigate({ screen: 'policies', params: { policyId: policy.id } })}
-                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
-              >
-                Open Policy Editor
-              </OutlinedButton>
-              <OutlinedButton
-                tone="neutral"
-                onClick={() => onNavigate({ screen: 'approvals', params: { policyId: policy.id } })}
-                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
-              >
-                Open Approvals
-              </OutlinedButton>
+              {onNavigate && (
+                <>
+                  <OutlinedButton
+                    tone="primary"
+                    onClick={() =>
+                      onNavigate({ screen: 'policies', params: { policyId: policy.id } })
+                    }
+                    className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
+                  >
+                    Open Policy Editor
+                  </OutlinedButton>
+                  <OutlinedButton
+                    tone="neutral"
+                    onClick={() =>
+                      onNavigate({ screen: 'approvals', params: { policyId: policy.id } })
+                    }
+                    className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
+                  >
+                    Open Approvals
+                  </OutlinedButton>
+                </>
+              )}
+              {hasApprover === false && canManageUsers && (
+                <OutlinedButton
+                  tone="primary"
+                  onClick={() => {
+                    if (onNavigate) {
+                      onNavigate({ screen: 'users', params: {} });
+                    } else {
+                      onSelectScreen?.('users');
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
+                >
+                  Open Users &amp; Access
+                </OutlinedButton>
+              )}
             </div>
           )}
         </div>

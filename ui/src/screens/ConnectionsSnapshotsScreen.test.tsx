@@ -1522,6 +1522,13 @@ describe('ConnectionsSnapshotsScreen', () => {
   it('renders Getting Started checklist and EmptyState panels on a fresh server and allows dismissing', async () => {
     const user = userEvent.setup();
     server.use(
+      http.get(`${API_BASE}/governance/readiness`, () =>
+        HttpResponse.json({
+          has_connections: false,
+          has_snapshots: false,
+          has_approver: false,
+        }),
+      ),
       http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
@@ -1530,13 +1537,15 @@ describe('ConnectionsSnapshotsScreen', () => {
     renderAppAs('riley.operator', 'connections');
 
     const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    expect(within(onboarding).getByText('0 of 5 complete')).toBeInTheDocument();
     expect(within(onboarding).getByText('1. Register a source')).toBeInTheDocument();
     expect(within(onboarding).getByText('2. Register a target sink')).toBeInTheDocument();
     expect(within(onboarding).getByText('3. Discover snapshots')).toBeInTheDocument();
-    expect(within(onboarding).getByText('4. Create policy & pipeline')).toBeInTheDocument();
+    expect(within(onboarding).getByText('4. Add an Approver')).toBeInTheDocument();
+    expect(within(onboarding).getByText('5. Create policy & pipeline')).toBeInTheDocument();
 
     const onboardingSteps = within(onboarding).getAllByRole('listitem');
-    expect(onboardingSteps).toHaveLength(4);
+    expect(onboardingSteps).toHaveLength(5);
     const [firstStep, ...pendingSteps] = onboardingSteps;
     expect(firstStep).toBeDefined();
     if (firstStep) {
@@ -1577,6 +1586,13 @@ describe('ConnectionsSnapshotsScreen', () => {
 
   it('exposes Complete, Current step, Not started, and aria-current="step" on Getting Started items as onboarding progresses', async () => {
     server.use(
+      http.get(`${API_BASE}/governance/readiness`, () =>
+        HttpResponse.json({
+          has_connections: true,
+          has_snapshots: false,
+          has_approver: false,
+        }),
+      ),
       http.get(`${API_BASE}/connections/overview`, () =>
         HttpResponse.json([
           {
@@ -1601,12 +1617,13 @@ describe('ConnectionsSnapshotsScreen', () => {
     renderAppAs('riley.operator', 'connections');
 
     const onboarding = await screen.findByRole('region', { name: /getting started/i });
-    const [step1, step2, step3, step4] = within(onboarding).getAllByRole('listitem');
+    const [step1, step2, step3, step4, step5] = within(onboarding).getAllByRole('listitem');
     expect(step1).toBeDefined();
     expect(step2).toBeDefined();
     expect(step3).toBeDefined();
     expect(step4).toBeDefined();
-    if (!step1 || !step2 || !step3 || !step4) return;
+    expect(step5).toBeDefined();
+    if (!step1 || !step2 || !step3 || !step4 || !step5) return;
 
     expect(step1).not.toHaveAttribute('aria-current');
     expect(within(step1).getByText('Complete')).toHaveClass('sr-only');
@@ -1621,6 +1638,9 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     expect(step4).not.toHaveAttribute('aria-current');
     expect(within(step4).getByText('Not started')).toHaveClass('sr-only');
+
+    expect(step5).not.toHaveAttribute('aria-current');
+    expect(within(step5).getByText('Not started')).toHaveClass('sr-only');
   });
 
   it('hides onboarding and empty-state registration actions for viewers without connections:manage', async () => {
@@ -1957,10 +1977,10 @@ describe('ConnectionsSnapshotsScreen', () => {
       http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
     );
 
-    // Admin sees 2 of 4 complete and Jump to Snapshot Discovery, which scrolls and focuses Scan for Snapshots.
+    // Admin sees 3 of 5 complete (source, sink, and seeded approver) and Jump to Snapshot Discovery.
     const { unmount } = renderAppAs('casey.admin', 'connections');
     const onboarding = await screen.findByRole('region', { name: /getting started/i });
-    expect(within(onboarding).getByText('2 of 4 complete')).toBeInTheDocument();
+    expect(within(onboarding).getByText('3 of 5 complete')).toBeInTheDocument();
 
     const jumpBtn = within(onboarding).getByRole('button', {
       name: /jump to snapshot discovery/i,
@@ -2012,19 +2032,61 @@ describe('ConnectionsSnapshotsScreen', () => {
     ).toBeInTheDocument();
   });
 
-  it('keeps Step 4 incomplete until both a policy and a pipeline exist and gates CTAs by role', async () => {
+  it('shows Step 4 Add an Approver with Open Users & Access for admins and a role note for non-admins when has_approver is false', async () => {
+    const user = userEvent.setup();
+    let usersCalls = 0;
+    server.use(
+      http.get(`${API_BASE}/governance/readiness`, () =>
+        HttpResponse.json({
+          has_connections: true,
+          has_snapshots: true,
+          has_approver: false,
+        }),
+      ),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/users`, () => {
+        usersCalls += 1;
+        return HttpResponse.json([], { status: 403 });
+      }),
+    );
+
+    // Non-admin Data Steward sees Step 4 active with Admin role note and zero GET /api/users requests.
+    const stewardView = renderAppAs('alex.steward', 'connections');
+    const stewardOnboarding = await screen.findByRole('region', { name: /getting started/i });
+    expect(within(stewardOnboarding).getByText('3 of 5 complete')).toBeInTheDocument();
+    expect(
+      within(stewardOnboarding).queryByRole('button', { name: /open users & access/i }),
+    ).not.toBeInTheDocument();
+    expect(within(stewardOnboarding).getByRole('note')).toHaveTextContent(
+      /requires admin role to provision an approver account/i,
+    );
+    expect(usersCalls).toBe(0);
+    stewardView.unmount();
+
+    // Admin sees Open Users & Access button that navigates directly to Users & Access.
+    renderAppAs('casey.admin', 'connections');
+    const adminOnboarding = await screen.findByRole('region', { name: /getting started/i });
+    expect(within(adminOnboarding).getByText('3 of 5 complete')).toBeInTheDocument();
+    await user.click(within(adminOnboarding).getByRole('button', { name: /open users & access/i }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /users & access/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('keeps Step 5 incomplete until both a policy and a pipeline exist and gates CTAs by role', async () => {
     const user = userEvent.setup();
 
-    // Case 1: Sources, sinks, snapshots exist, but 0 policies and 0 pipelines.
+    // Case 1: Sources, sinks, snapshots, and approver exist, but 0 policies and 0 pipelines.
     server.use(
       http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
     );
 
-    // Operator lacks policies:author -> sees role note on Step 4.
+    // Operator lacks policies:author -> sees role note on Step 5.
     const opView = renderAppAs('riley.operator', 'connections');
     const opOnboarding = await screen.findByRole('region', { name: /getting started/i });
-    expect(within(opOnboarding).getByText('3 of 4 complete')).toBeInTheDocument();
+    expect(within(opOnboarding).getByText('4 of 5 complete')).toBeInTheDocument();
     expect(
       within(opOnboarding).queryByRole('button', { name: /open policy editor/i }),
     ).not.toBeInTheDocument();
@@ -2033,7 +2095,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     );
     opView.unmount();
 
-    // Data Steward holds policies:author -> sees Open Policy Editor on Step 4.
+    // Data Steward holds policies:author -> sees Open Policy Editor on Step 5.
     const stewardView = renderAppAs('alex.steward', 'connections');
     const stewardOnboarding = await screen.findByRole('region', { name: /getting started/i });
     expect(
@@ -2041,26 +2103,26 @@ describe('ConnectionsSnapshotsScreen', () => {
     ).toBeInTheDocument();
     stewardView.unmount();
 
-    // Case 2: Policies exist, but 0 pipelines -> Step 4 remains incomplete!
+    // Case 2: Policies exist, but 0 pipelines -> Step 5 remains incomplete!
     server.resetHandlers();
     server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
 
-    // Data Steward lacks pipelines:manage -> sees role note on Step 4.
+    // Data Steward lacks pipelines:manage -> sees role note on Step 5.
     const stewardNoPipelines = renderAppAs('alex.steward', 'connections');
-    const stewardStep4 = await screen.findByRole('region', { name: /getting started/i });
-    expect(within(stewardStep4).getByText('3 of 4 complete')).toBeInTheDocument();
+    const stewardStep5 = await screen.findByRole('region', { name: /getting started/i });
+    expect(within(stewardStep5).getByText('4 of 5 complete')).toBeInTheDocument();
     expect(
-      within(stewardStep4).queryByRole('button', { name: /open pipelines/i }),
+      within(stewardStep5).queryByRole('button', { name: /open pipelines/i }),
     ).not.toBeInTheDocument();
-    expect(within(stewardStep4).getByRole('note')).toHaveTextContent(
+    expect(within(stewardStep5).getByRole('note')).toHaveTextContent(
       /requires operator or admin role to create pipelines/i,
     );
     stewardNoPipelines.unmount();
 
     // Operator holds pipelines:manage -> gets Open Pipelines CTA that navigates to Pipelines & Runs.
     renderAppAs('riley.operator', 'connections');
-    const opStep4 = await screen.findByRole('region', { name: /getting started/i });
-    await user.click(within(opStep4).getByRole('button', { name: /open pipelines/i }));
+    const opStep5 = await screen.findByRole('region', { name: /getting started/i });
+    await user.click(within(opStep5).getByRole('button', { name: /open pipelines/i }));
     expect(
       await screen.findByRole('heading', { level: 1, name: /pipelines & runs/i }),
     ).toBeInTheDocument();

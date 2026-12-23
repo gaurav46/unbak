@@ -1159,6 +1159,8 @@ pub struct GovernanceReadiness {
     pub has_connections: bool,
     /// `true` if at least one source snapshot has been discovered in the workspace.
     pub has_snapshots: bool,
+    /// `true` if at least one active user has effective permission `policies:approve`.
+    pub has_approver: bool,
 }
 
 /// Helper deserializer distinguishing omitted JSON fields (`None`), explicit `null`

@@ -27,6 +27,7 @@ import { EmptyState } from '../components/EmptyState';
 import { Checkbox, OutlinedButton, TextArea } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
+import { NoApproverCallout } from '../components/NoApproverCallout';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PolicyDiffTable } from '../components/PolicyDiffTable';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
@@ -85,6 +86,7 @@ export function ApprovalsScreen({
   const user = useCurrentUser();
   const { hasPermission } = useSession();
   const canReadCatalog = hasPermission('catalog:read');
+  const canManageUsers = hasPermission('users:manage');
   const canManagePipelines = hasPermission('pipelines:manage');
   const canPreview =
     hasPermission('samples:view_masked') &&
@@ -119,6 +121,16 @@ export function ApprovalsScreen({
   });
   const governanceReadiness = useGovernanceStageReadiness({ enabled: canReadCatalog });
   const handleSelectStage = resolveStageSelectHandler(onSelectScreen, onNavigate);
+  const handleOpenUsers =
+    onNavigate || onSelectScreen
+      ? () => {
+          if (onNavigate) {
+            onNavigate({ screen: 'users', params: {} });
+          } else {
+            onSelectScreen?.('users');
+          }
+        }
+      : undefined;
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [lastDecidedId, setLastDecidedId] = useState<string | null>(null);
   const [lastDecision, setLastDecision] = useState<{
@@ -276,6 +288,16 @@ export function ApprovalsScreen({
             Show decided and draft versions
           </label>
         </div>
+
+        {governanceReadiness.hasApprover === false && (
+          <NoApproverCallout
+            context="approvals"
+            canManageUsers={canManageUsers}
+            onOpenUsers={handleOpenUsers}
+            testId="approvals-no-approver-callout"
+            className="mt-4"
+          />
+        )}
 
         <LiveStatusRegion
           message={statusMessage}

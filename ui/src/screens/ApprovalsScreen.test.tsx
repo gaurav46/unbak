@@ -1066,4 +1066,51 @@ describe('ApprovalsScreen', () => {
       server.events.removeListener('request:start', onRequest);
     }
   });
+
+  it('shows zero-Approver callout with Open Users & Access for admins, plain guidance for non-admins without calling /api/users, and hides it when has_approver is true', async () => {
+    const user = userEvent.setup();
+    let usersCalls = 0;
+    server.use(
+      http.get(`${API_BASE}/governance/readiness`, () =>
+        HttpResponse.json({
+          has_connections: true,
+          has_snapshots: true,
+          has_approver: false,
+        }),
+      ),
+      http.get(`${API_BASE}/users`, () => {
+        usersCalls += 1;
+        return HttpResponse.json([], { status: 403 });
+      }),
+    );
+
+    // Non-admin Data Steward sees zero-Approver guidance without triggering 403 calls to /api/users.
+    const stewardView = renderAppAs('alex.steward', 'approvals');
+    const stewardCallout = await screen.findByTestId('approvals-no-approver-callout');
+    expect(stewardCallout).toHaveTextContent(/no active approver account exists/i);
+    expect(stewardCallout).toHaveTextContent(/ask an admin to provision an approver account/i);
+    expect(
+      within(stewardCallout).queryByRole('button', { name: /open users & access/i }),
+    ).not.toBeInTheDocument();
+    expect(usersCalls).toBe(0);
+    stewardView.unmount();
+
+    // Admin sees Open Users & Access button that navigates to Users & Access.
+    const adminView = renderAppAs('casey.admin', 'approvals');
+    const adminCallout = await screen.findByTestId('approvals-no-approver-callout');
+    await user.click(within(adminCallout).getByRole('button', { name: /open users & access/i }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /users & access/i }),
+    ).toBeInTheDocument();
+    adminView.unmount();
+
+    // Hidden when an active Approver exists.
+    server.resetHandlers();
+    window.history.replaceState(null, '', '/');
+    renderAppAs('casey.admin', 'approvals');
+    await screen.findByRole('heading', { level: 1, name: /approvals/i });
+    await waitFor(() => {
+      expect(screen.queryByTestId('approvals-no-approver-callout')).not.toBeInTheDocument();
+    });
+  });
 });
