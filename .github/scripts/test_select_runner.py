@@ -337,6 +337,10 @@ class CiWorkflowRoutingTest(unittest.TestCase):
             rust_job_cache_steps[0].get("if"),
             "needs.detect.outputs.use_self_hosted != 'true'",
         )
+        self.assertEqual(
+            rust_job_cache_steps[0]["with"]["save-if"],
+            "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
+        )
 
         smoke_steps = jobs["integration-smoke"]["steps"]
         rust_cache_steps = [
@@ -345,7 +349,33 @@ class CiWorkflowRoutingTest(unittest.TestCase):
         self.assertEqual(len(rust_cache_steps), 1)
         self.assertEqual(
             rust_cache_steps[0]["with"]["save-if"],
-            "${{ needs.detect.outputs.use_self_hosted == 'true' }}",
+            "${{ needs.detect.outputs.use_self_hosted == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
+        )
+
+        fuzz_steps = jobs["fuzz-smoke-target"]["steps"]
+        fuzz_cache_steps = [
+            step for step in fuzz_steps if str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
+        ]
+        self.assertEqual(len(fuzz_cache_steps), 1)
+        self.assertEqual(
+            fuzz_cache_steps[0]["with"]["save-if"],
+            "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
+        )
+
+        container_steps = jobs["containers"]["steps"]
+        build_push_steps = [
+            step
+            for step in container_steps
+            if str(step.get("uses", "")).startswith("docker/build-push-action@")
+        ]
+        self.assertEqual(len(build_push_steps), 1)
+        self.assertEqual(
+            build_push_steps[0]["with"]["cache-from"],
+            "type=gha,scope=ci-${{ matrix.target }}",
+        )
+        self.assertEqual(
+            build_push_steps[0]["with"]["cache-to"],
+            "${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && format('type=gha,mode=max,scope=ci-{0}', matrix.target) || '' }}",
         )
 
         for job_name in ("helm", "workflows"):
