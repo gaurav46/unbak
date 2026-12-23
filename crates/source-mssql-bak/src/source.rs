@@ -23,6 +23,7 @@ use async_trait::async_trait;
 use futures::stream;
 use tokio::sync::{OnceCell, mpsc};
 use tokio_util::sync::CancellationToken;
+use unbak_core::channel::{SendOutcome, send_cancellable_blocking};
 use unbak_core::{
     BudgetPermit, ByteBudget, Catalog, Ctx, Error as CoreError, Partition, PartitionSpec,
     Projection, ReadMode, ReadPlan, Result as CoreResult, SampleRequest, Selection,
@@ -1552,7 +1553,7 @@ impl DecodeContext {
                 let next_slot = slot.saturating_add(1);
                 let page_done = next_slot >= hdr.slot_count;
                 match try_acquire_or_split_batch_permit(&self.budget, batch_reserve, batch_bytes)? {
-                    Some(permit) => match send_cancellable(
+                    Some(permit) => match send_cancellable_blocking(
                         &self.rt_handle,
                         &self.tx,
                         &self.cancel,
@@ -1588,7 +1589,12 @@ impl DecodeContext {
             .rt_handle
             .block_on(self.budget.acquire_cancellable(batch_bytes, &self.cancel))
             .map_err(BakError::Core)?;
-        match send_cancellable(&self.rt_handle, &self.tx, &self.cancel, Ok((batch, permit))) {
+        match send_cancellable_blocking(
+            &self.rt_handle,
+            &self.tx,
+            &self.cancel,
+            Ok((batch, permit)),
+        ) {
             SendOutcome::Sent => Ok(true),
             SendOutcome::Closed => Ok(false),
             SendOutcome::Cancelled => Err(BakError::Core(CoreError::Cancelled)),
@@ -4274,37 +4280,6 @@ impl PageWindowSource for StreamingUncompressedSource<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SendOutcome {
-    Sent,
-    Closed,
-    Cancelled,
-}
-
-fn send_cancellable<T>(
-    rt_handle: &tokio::runtime::Handle,
-    tx: &mpsc::Sender<T>,
-    cancel: &tokio_util::sync::CancellationToken,
-    item: T,
-) -> SendOutcome {
-    if cancel.is_cancelled() {
-        return SendOutcome::Cancelled;
-    }
-    rt_handle.block_on(async {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => SendOutcome::Cancelled,
-            res = tx.send(item) => {
-                if res.is_ok() {
-                    SendOutcome::Sent
-                } else {
-                    SendOutcome::Closed
-                }
-            }
-        }
-    })
-}
-
 fn forward_stream_error(
     rt_handle: &tokio::runtime::Handle,
     tx: &mpsc::Sender<CoreResult<(RecordBatch, BudgetPermit)>>,
@@ -4315,7 +4290,7 @@ fn forward_stream_error(
         // Never block when already cancelled; deliver error if capacity exists, then drop permits.
         let _ = tx.try_send(Err(err));
     } else {
-        let _ = send_cancellable(rt_handle, tx, cancel, Err(err));
+        let _ = send_cancellable_blocking(rt_handle, tx, cancel, Err(err));
     }
 }
 
