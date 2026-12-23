@@ -2562,13 +2562,7 @@ SYSTEM REFRESH VIEW mv_two;
             }
         });
 
-        let ephemeral_pw = format!(
-            "ch-test-{}",
-            std::hash::BuildHasher::hash_one(
-                &std::collections::hash_map::RandomState::new(),
-                std::time::SystemTime::now()
-            )
-        );
+        let ephemeral_pw = ephemeral_test_credential();
         let cfg = ClickHouseConfig::new(format!("http://{addr}"), "staging_orders")
             .with_commit_credentials(ClickHouseCredentials::new("unbak_committer", &ephemeral_pw))
             .with_post_commit_credentials(ClickHouseCredentials::new(
@@ -2647,6 +2641,16 @@ SYSTEM REFRESH VIEW mv_two;
         assert_eq!(captured[1].1, "SYSTEM REFRESH VIEW staging_orders.mv_b");
     }
 
+    fn ephemeral_test_credential() -> String {
+        format!(
+            "ch-test-{}",
+            std::hash::BuildHasher::hash_one(
+                &std::collections::hash_map::RandomState::new(),
+                std::time::SystemTime::now()
+            )
+        )
+    }
+
     #[tokio::test]
     async fn execute_post_commit_sql_rejects_disabled_commit_creds_and_dangerous_sql() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2667,12 +2671,12 @@ SYSTEM REFRESH VIEW mv_two;
 
         let budget = Arc::new(ByteBudget::new(64 * 1024).expect("budget"));
         let ctx = Ctx::new(RunId::new("run-guard"), budget, CancellationToken::new());
+        let commit_pw = ephemeral_test_credential();
+        let post_commit_pw = ephemeral_test_credential();
 
         // 1. Default ClickHouseConfig has post_commit_sql_enabled = false and must reject.
-        let default_cfg =
-            ClickHouseConfig::new(format!("http://{addr}"), "analytics").with_commit_credentials(
-                ClickHouseCredentials::new("unbak_committer", "ephemeral-commit-key"),
-            );
+        let default_cfg = ClickHouseConfig::new(format!("http://{addr}"), "analytics")
+            .with_commit_credentials(ClickHouseCredentials::new("unbak_committer", &commit_pw));
         let default_sink = ClickHouseSink::new(default_cfg).expect("default sink");
         let disabled_err = default_sink
             .execute_post_commit_sql(
@@ -2691,10 +2695,7 @@ SYSTEM REFRESH VIEW mv_two;
         // 2. Opting into post_commit_sql_enabled without dedicated post_commit_credentials must
         //    refuse to reuse privileged commit_credentials by default.
         let commit_only_cfg = ClickHouseConfig::new(format!("http://{addr}"), "analytics")
-            .with_commit_credentials(ClickHouseCredentials::new(
-                "unbak_committer",
-                "ephemeral-commit-key",
-            ))
+            .with_commit_credentials(ClickHouseCredentials::new("unbak_committer", &commit_pw))
             .with_post_commit_sql_enabled(true);
         let commit_only_sink = ClickHouseSink::new(commit_only_cfg).expect("commit_only sink");
         let creds_err = commit_only_sink
@@ -2716,7 +2717,7 @@ SYSTEM REFRESH VIEW mv_two;
         let opted_in_cfg = ClickHouseConfig::new(format!("http://{addr}"), "analytics")
             .with_post_commit_credentials(ClickHouseCredentials::new(
                 "unbak_post_commit",
-                "ephemeral-post-commit-key",
+                &post_commit_pw,
             ))
             .with_post_commit_sql_enabled(true);
         let opted_in_sink = ClickHouseSink::new(opted_in_cfg).expect("opted_in sink");
