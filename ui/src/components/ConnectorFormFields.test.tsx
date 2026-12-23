@@ -1,7 +1,18 @@
+import { useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { API_BASE } from '../api/client';
+import {
+  DEFAULT_PROBE_POLL_INTERVAL_MS,
+  DEFAULT_PROBE_POLL_TIMEOUT_MS,
+  setProbePollIntervalMs,
+  setProbePollTimeoutMs,
+} from '../api/hooks';
 import type { ConnectionTestResponse } from '../api/types';
+import { server } from '../mocks/server';
 import {
   TestResultBox,
   emptyConnectionForm,
@@ -116,18 +127,30 @@ describe('ConnectorFormFields validation', () => {
   });
 });
 
-function renderTestResultBox(result: ConnectionTestResponse) {
+function renderTestResultBox(
+  result: ConnectionTestResponse,
+  props?: Partial<Parameters<typeof TestResultBox>[0]>,
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={queryClient}>
-      <TestResultBox result={result} />
+      <TestResultBox result={result} {...props} />
     </QueryClientProvider>,
   );
 }
 
 describe('TestResultBox', () => {
+  beforeEach(() => {
+    setProbePollIntervalMs(40);
+    setProbePollTimeoutMs(DEFAULT_PROBE_POLL_TIMEOUT_MS);
+  });
+
+  afterEach(() => {
+    setProbePollIntervalMs(DEFAULT_PROBE_POLL_INTERVAL_MS);
+    setProbePollTimeoutMs(DEFAULT_PROBE_POLL_TIMEOUT_MS);
+  });
   it('exposes accessible status text for pass, warning, fatal, and skipped probe steps', () => {
     renderTestResultBox({
       ok: false,
@@ -199,5 +222,251 @@ describe('TestResultBox', () => {
     expect(within(skippedItem).getByText('Skipped')).toHaveClass('sr-only');
     expect(skippedItem).toHaveTextContent('Read Access');
     expect(skippedItem.querySelector('svg[aria-hidden="true"]')).toBeInTheDocument();
+  });
+
+  it('stops polling on 404, removes worker spinner, shows expiry alert, and wires Retry check and Re-run connection test', async () => {
+    const user = userEvent.setup();
+    const jobId = '00000000-0000-4000-8099-000000000404';
+    let pollCount = 0;
+    const onRetry = vi.fn();
+    const onSaveWithoutLiveVerification = vi.fn();
+
+    server.use(
+      http.get(`${API_BASE}/probe-jobs/${jobId}`, () => {
+        pollCount += 1;
+        return HttpResponse.json(
+          { error: { code: 'not_found', message: 'Probe job not found' } },
+          { status: 404 },
+        );
+      }),
+    );
+
+    const { container } = renderTestResultBox(
+      {
+        ok: false,
+        status: 'warning',
+        total_latency_ms: 42,
+        job_id: jobId,
+        worker_id: 'worker-01',
+        steps: [
+          {
+            name: 'Config Validation',
+            status: 'pass',
+            message: 'Endpoint and secret reference verified',
+            latency_ms: 14,
+          },
+          {
+            name: 'Worker verification',
+            status: 'warning',
+            message: 'Queued for worker execution',
+            latency_ms: 28,
+          },
+        ],
+      },
+      { onRetry, onSaveWithoutLiveVerification },
+    );
+
+    const alert = await screen.findByRole('alert');
+    expect(await within(alert).findByText('Status check failed')).toBeInTheDocument();
+    expect(
+      within(alert).getByText(/verification job expired or the server restarted/i),
+    ).toBeInTheDocument();
+    expect(container.querySelector('.animate-spin')).toBeNull();
+    expect(within(alert).queryByText(/^queued for worker$/i)).not.toBeInTheDocument();
+    expect(pollCount).toBe(1);
+
+    await new Promise((r) => setTimeout(r, 150));
+    expect(pollCount).toBe(1);
+
+    // Save without live verification remains available for partial checks.
+    expect(
+      within(alert).getByRole('button', { name: /save without live verification/i }),
+    ).toBeInTheDocument();
+
+    // Clicking Retry check re-queries the same job_id.
+    await user.click(within(alert).getByRole('button', { name: /retry check/i }));
+    await waitFor(() => expect(pollCount).toBe(2));
+
+    // Clicking Re-run connection test calls onRetry.
+    await user.click(within(alert).getByRole('button', { name: /re-run connection test/i }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops polling immediately on 403 and renders plain-language permission copy', async () => {
+    const jobId = '00000000-0000-4000-8099-000000000403';
+    let pollCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/probe-jobs/${jobId}`, () => {
+        pollCount += 1;
+        return HttpResponse.json(
+          { error: { code: 'forbidden', message: 'Missing connections:manage permission' } },
+          { status: 403 },
+        );
+      }),
+    );
+
+    const { container } = renderTestResultBox({
+      ok: false,
+      status: 'warning',
+      total_latency_ms: 18,
+      job_id: jobId,
+      steps: [
+        { name: 'Config Validation', status: 'pass', message: 'Syntax valid', latency_ms: 2 },
+        { name: 'Worker verification', status: 'warning', message: 'Pending', latency_ms: 16 },
+      ],
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(await within(alert).findByText('Status check failed')).toBeInTheDocument();
+    expect(
+      within(alert).getByText(/permission is required to check verification status/i),
+    ).toBeInTheDocument();
+    expect(container.querySelector('.animate-spin')).toBeNull();
+    expect(pollCount).toBe(1);
+
+    await new Promise((r) => setTimeout(r, 150));
+    expect(pollCount).toBe(1);
+  });
+
+  it('stops polling after bounded retries on 500 and network errors and recovers via Retry check', async () => {
+    const user = userEvent.setup();
+    const jobId = '00000000-0000-4000-8099-000000000501';
+    let pollCount = 0;
+    let shouldSucceed = false;
+
+    server.use(
+      http.get(`${API_BASE}/probe-jobs/${jobId}`, () => {
+        pollCount += 1;
+        if (shouldSucceed) {
+          return HttpResponse.json({
+            id: jobId,
+            target_kind: 'connection',
+            connector_kind: 'postgres',
+            status: 'completed',
+            lease_owner: 'worker-01',
+            steps: [],
+            result: {
+              ok: true,
+              status: 'pass',
+              total_latency_ms: 55,
+              job_id: jobId,
+              worker_id: 'worker-01',
+              steps: [
+                { name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 5 },
+                { name: 'TLS & Credentials', status: 'pass', message: 'TLS OK', latency_ms: 20 },
+                { name: 'Read Access', status: 'pass', message: 'Read OK', latency_ms: 30 },
+              ],
+            },
+            created_at: '2026-12-21T00:00:00Z',
+            finished_at: '2026-12-21T00:00:01Z',
+          });
+        }
+        return HttpResponse.json(
+          { error: { code: 'internal', message: 'Server error' } },
+          { status: 500 },
+        );
+      }),
+    );
+
+    const { container } = renderTestResultBox({
+      ok: false,
+      status: 'warning',
+      total_latency_ms: 20,
+      job_id: jobId,
+      worker_id: 'worker-01',
+      steps: [
+        { name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 5 },
+        { name: 'Worker verification', status: 'warning', message: 'Pending', latency_ms: 15 },
+      ],
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(await within(alert).findByText('Status check failed')).toBeInTheDocument();
+    expect(
+      within(alert).getByText(/server could not return probe status after multiple attempts/i),
+    ).toBeInTheDocument();
+    expect(container.querySelector('.animate-spin')).toBeNull();
+    expect(pollCount).toBe(3);
+
+    await new Promise((r) => setTimeout(r, 150));
+    expect(pollCount).toBe(3);
+
+    shouldSucceed = true;
+    await user.click(within(alert).getByRole('button', { name: /retry check/i }));
+    expect(await screen.findByText('Verification passed')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toBeInTheDocument();
+  });
+
+  it('shows timeout recovery state when wall-clock timeout elapses and restores focus on Dismiss', async () => {
+    setProbePollTimeoutMs(80);
+    const user = userEvent.setup();
+    const jobId = '00000000-0000-4000-8099-000000000888';
+
+    server.use(
+      http.get(`${API_BASE}/probe-jobs/${jobId}`, () =>
+        HttpResponse.json({
+          id: jobId,
+          target_kind: 'connection',
+          connector_kind: 'postgres',
+          status: 'leased',
+          lease_owner: 'worker-01',
+          steps: [{ name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 4 }],
+          created_at: '2026-12-21T00:00:00Z',
+        }),
+      ),
+    );
+
+    function Harness() {
+      const triggerRef = useRef<HTMLButtonElement | null>(null);
+      const [open, setOpen] = useState(true);
+      return (
+        <>
+          <button ref={triggerRef} type="button">
+            Test row
+          </button>
+          {open && (
+            <TestResultBox
+              result={{
+                ok: false,
+                status: 'warning',
+                total_latency_ms: 25,
+                job_id: jobId,
+                worker_id: 'worker-01',
+                steps: [
+                  { name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 4 },
+                  {
+                    name: 'Worker verification',
+                    status: 'warning',
+                    message: 'Running',
+                    latency_ms: 21,
+                  },
+                ],
+              }}
+              onDismiss={() => setOpen(false)}
+              returnFocusRef={triggerRef}
+              onRetry={() => undefined}
+            />
+          )}
+        </>
+      );
+    }
+
+    const queryClient = new QueryClient();
+    const { container } = render(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('Status check timed out')).toBeInTheDocument();
+    expect(
+      screen.getByText(/automatic status checks stopped after waiting for a worker/i),
+    ).toBeInTheDocument();
+    expect(container.querySelector('.animate-spin')).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: /dismiss test result/i }));
+    expect(screen.queryByText('Status check timed out')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /test row/i })).toHaveFocus();
   });
 });

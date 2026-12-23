@@ -96,7 +96,27 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
 
     server.use(http.get(`${API_BASE}/connections/:id/snapshots`, () => HttpResponse.json([])));
     renderAppAs('alex.steward', 'catalog');
-    expect(await screen.findByText(/select a snapshot\./i)).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: /no snapshot selected/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/schemas and tables appear once a snapshot is discovered/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/tables and columns appear once a snapshot is discovered/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /go to connections & snapshots/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen
+        .getAllByRole('note')
+        .some((n) =>
+          /requires operator or admin role to register sources and run discovery scans/i.test(
+            n.textContent ?? '',
+          ),
+        ),
+    ).toBe(true);
     const snapSelect = screen.getByLabelText(/^snapshot$/i);
     expect(snapSelect).toBeDisabled();
     expect(within(snapSelect).getByText(/no snapshots discovered/i)).toBeInTheDocument();
@@ -638,5 +658,181 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     await waitFor(() => {
       expect(screen.getByLabelText(/^snapshot$/i)).toHaveValue('snap-one-hop');
     });
+  });
+
+  it('renders connection-aware onboarding CTA for operators when no connections exist', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/connections`, () => HttpResponse.json([])));
+
+    renderAppAs('riley.operator', 'catalog');
+
+    const treeAside = screen.getByRole('complementary', { name: /schema and table tree/i });
+    expect(
+      await within(treeAside).findByRole('heading', { name: /no snapshot selected/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(treeAside).getByText(
+        /register a source connection and discover a snapshot to browse schemas and tables\./i,
+      ),
+    ).toBeInTheDocument();
+
+    const grid = screen.getByTestId('virtualized-column-grid');
+    expect(
+      within(grid).getByText(
+        /register a source connection and discover a snapshot to inspect tables and columns\./i,
+      ),
+    ).toBeInTheDocument();
+
+    const goButton = within(treeAside).getByRole('button', {
+      name: /go to connections & snapshots/i,
+    });
+    await user.click(goButton);
+
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /connections & snapshots/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('renders read-only RBAC guidance without Connections CTA for viewers when no connections exist', async () => {
+    server.use(http.get(`${API_BASE}/connections`, () => HttpResponse.json([])));
+
+    renderAppAs('pat.viewer', 'catalog');
+
+    const treeAside = screen.getByRole('complementary', { name: /schema and table tree/i });
+    expect(
+      await within(treeAside).findByRole('heading', { name: /no snapshot selected/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(treeAside).getByText(
+        /schemas and tables appear once a source connection is registered and a snapshot is discovered\./i,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(treeAside).queryByRole('button', { name: /go to connections & snapshots/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(treeAside)
+        .getAllByRole('note')
+        .some((n) =>
+          /requires operator or admin role to register sources and run discovery scans/i.test(
+            n.textContent ?? '',
+          ),
+        ),
+    ).toBe(true);
+
+    const grid = screen.getByTestId('virtualized-column-grid');
+    expect(
+      within(grid).getByText(
+        /tables and columns appear once a source connection is registered and a snapshot is discovered\./i,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('renders permission-aware onboarding empty state in the Schema Changes tab when no connections exist', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/connections`, () => HttpResponse.json([])));
+
+    // Viewer sees RBAC guidance without CTA.
+    const { unmount } = renderAppAs('pat.viewer', 'catalog');
+    await screen.findByRole('heading', { name: /no snapshot selected/i });
+    await user.click(screen.getByRole('tab', { name: /schema changes/i }));
+
+    expect(
+      await screen.findByText(
+        /schema changes appear once a source connection is registered and a snapshot is discovered\./i,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /go to connections & snapshots/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen
+        .getAllByRole('note')
+        .some((n) =>
+          /requires operator or admin role to register sources and run discovery scans/i.test(
+            n.textContent ?? '',
+          ),
+        ),
+    ).toBe(true);
+    unmount();
+
+    // Operator gets working Go to Connections & Snapshots CTA.
+    renderAppAs('riley.operator', 'catalog');
+    await screen.findByRole('heading', { name: /no snapshot selected/i });
+    await user.click(screen.getByRole('tab', { name: /schema changes/i }));
+
+    expect(
+      await screen.findByText(
+        /register a source connection and discover a snapshot to review schema changes\./i,
+      ),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /go to connections & snapshots/i }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /connections & snapshots/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('does not flash the empty-deployment CTA while connections are still loading', async () => {
+    let releaseConnections: (() => void) | undefined;
+    const connectionsGate = new Promise<void>((resolve) => {
+      releaseConnections = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/connections`, async () => {
+        await connectionsGate;
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'catalog');
+
+    expect(
+      screen.queryByRole('heading', { name: /no snapshot selected/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /go to connections & snapshots/i }),
+    ).not.toBeInTheDocument();
+
+    releaseConnections?.();
+    expect(
+      await screen.findByRole('button', { name: /go to connections & snapshots/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('adds pl-3 gutter clearance after the sticky column in single-table and All Tables modes', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    const grid = screen.getByTestId('virtualized-column-grid');
+    const typesHeader = within(grid).getByRole('columnheader', { name: /logical \/ native type/i });
+    expect(typesHeader).toHaveClass('pl-3', 'pr-2');
+
+    const table = within(grid).getByRole('table', { name: 'dbo.Patients' });
+    const firstDataRow = within(within(table).getAllByRole('rowgroup')[1]!).getAllByRole('row')[0]!;
+    const firstRowCells = within(firstDataRow).getAllByRole('cell');
+    expect(firstRowCells[2]).toHaveClass('pl-3', 'pr-2', 'min-w-0');
+
+    // Switch to All Tables mode: sticky column becomes Table, so Column gets pl-3 pr-2 clearance.
+    const treeAside = screen.getByRole('complementary', { name: /schema and table tree/i });
+    await user.click(within(treeAside).getByRole('button', { name: /^all tables$/i }));
+    expect(screen.getByRole('heading', { name: 'All Tables' })).toBeInTheDocument();
+
+    const columnHeader = within(grid).getByRole('columnheader', { name: /^column$/i });
+    expect(columnHeader).toHaveClass('pl-3', 'pr-2');
+    const allTablesTypesHeader = within(grid).getByRole('columnheader', {
+      name: /logical \/ native type/i,
+    });
+    expect(allTablesTypesHeader).not.toHaveClass('pl-3');
+
+    const allTablesTable = within(grid).getByRole('table', { name: 'All Tables' });
+    const allTablesFirstRow = within(
+      within(allTablesTable).getAllByRole('rowgroup')[1]!,
+    ).getAllByRole('row')[0]!;
+    const allTablesCells = within(allTablesFirstRow).getAllByRole('cell');
+    expect(allTablesCells[1]).toHaveClass('pl-3', 'pr-2', 'min-w-0');
+    expect(allTablesCells[2]).not.toHaveClass('pl-3');
   });
 });

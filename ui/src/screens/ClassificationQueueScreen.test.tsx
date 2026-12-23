@@ -1717,4 +1717,84 @@ describe('ClassificationQueueScreen', () => {
       expect(screen.getByLabelText(/^snapshot$/i)).toHaveValue('snap-one-hop');
     });
   });
+
+  it('restores keyboard focus to the Accept button when dismissing a card review error via Enter', async () => {
+    const user = userEvent.setup();
+    const items = makeSyntheticSuggestions(1).map((item) => ({
+      ...item,
+      id: 'sug-focus-1',
+      table_ref: 'dbo.Patients',
+      column_name: 'ssn',
+    }));
+
+    server.use(
+      http.get(`${API_BASE}/snapshots/:snapshotId/classifications`, () => HttpResponse.json(items)),
+      http.post(`${API_BASE}/classifications/:id/review`, () =>
+        HttpResponse.json({ error: 'Review service unavailable' }, { status: 503 }),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+    const card = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.patients\.ssn/i,
+    });
+
+    const acceptBtn = within(card).getByRole('button', { name: /^accept$/i });
+    await user.click(acceptBtn);
+
+    const dismissBtn = await within(card).findByRole('button', {
+      name: 'Dismiss error for dbo.Patients.ssn',
+    });
+    dismissBtn.focus();
+    await user.keyboard('{Enter}');
+
+    expect(
+      within(card).queryByRole('button', { name: 'Dismiss error for dbo.Patients.ssn' }),
+    ).not.toBeInTheDocument();
+    expect(acceptBtn).toHaveFocus();
+  });
+
+  it('restores keyboard focus to the Enable switch when dismissing a rule-pack toggle error via Enter', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/classification-rules`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8020-000000000010',
+            name: 'clinical-custom-ids',
+            description: 'Hospital MRN and encounter identifiers',
+            built_in: false,
+            enabled: true,
+            version: 1,
+            rules: [],
+          },
+        ]),
+      ),
+      http.patch(`${API_BASE}/classification-rules/:id`, () =>
+        HttpResponse.json(
+          { error: { code: 'unavailable', message: 'Rule store unavailable' } },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+    await user.click(await screen.findByRole('tab', { name: /custom rules/i }));
+
+    const clinicalSwitch = await screen.findByRole('switch', {
+      name: /enable clinical-custom-ids/i,
+    });
+    await user.click(clinicalSwitch);
+
+    const dismissBtn = await screen.findByRole('button', {
+      name: 'Dismiss error for clinical-custom-ids',
+    });
+    dismissBtn.focus();
+    await user.keyboard('{Enter}');
+
+    expect(
+      screen.queryByRole('button', { name: 'Dismiss error for clinical-custom-ids' }),
+    ).not.toBeInTheDocument();
+    expect(clinicalSwitch).toHaveFocus();
+  });
 });

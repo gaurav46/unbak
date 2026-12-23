@@ -105,4 +105,40 @@ describe('RulePackEditorDrawer', () => {
     expect(pref1String).toHaveAttribute('aria-pressed', 'true');
     expect(req2String).toHaveAttribute('aria-pressed', 'false');
   });
+
+  it('keeps keyboard focus inside the dialog when removing rules via Enter', async () => {
+    const user = userEvent.setup();
+    render(
+      <main id="main-content" tabIndex={-1}>
+        <RulePackEditorDrawer
+          open
+          mode="create"
+          initialPack={null}
+          saving={false}
+          serverError={null}
+          onClose={() => {}}
+          onSubmit={() => {}}
+        />
+      </main>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const addRuleBtn = within(dialog).getByRole('button', { name: /add rule/i });
+    await user.click(addRuleBtn);
+    await user.click(addRuleBtn);
+
+    // 3 rules: remove middle rule (Rule 2) -> focus moves to surviving Remove rule 2 (was Rule 3).
+    const removeRule2 = within(dialog).getByRole('button', { name: 'Remove rule 2' });
+    removeRule2.focus();
+    await user.keyboard('{Enter}');
+    expect(within(dialog).getByRole('button', { name: 'Remove rule 2' })).toHaveFocus();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // 2 rules: remove last rule (Rule 2) -> only 1 rule remains and Remove buttons unmount;
+    // focus moves to Add Rule inside the open dialog, never to document.body or #main-content.
+    await user.keyboard('{Enter}');
+    expect(addRuleBtn).toHaveFocus();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.getElementById('main-content')).not.toHaveFocus();
+  });
 });

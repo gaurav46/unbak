@@ -5,6 +5,7 @@ import { Search } from 'lucide-react';
 import type { CatalogTable } from '../api/types';
 import { Checkbox, TextInput } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
+import type { CatalogEmptyContext } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
@@ -39,6 +40,8 @@ interface CatalogVirtualizedGridProps {
   error: unknown;
   snapshotId: string | null;
   tableCount: number;
+  emptyContext: CatalogEmptyContext;
+  canManageConnections: boolean;
 }
 
 function CatalogVirtualizedGrid({
@@ -51,6 +54,8 @@ function CatalogVirtualizedGrid({
   error,
   snapshotId,
   tableCount,
+  emptyContext,
+  canManageConnections,
 }: CatalogVirtualizedGridProps) {
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
   const rowVirtualizer = useVirtualizer({
@@ -111,6 +116,9 @@ function CatalogVirtualizedGrid({
               const isStickyColumn = allTablesMode
                 ? header.column.id === 'tableRef'
                 : header.column.id === 'name';
+              const isAfterStickyColumn = allTablesMode
+                ? header.column.id === 'name'
+                : header.column.id === 'types';
               return (
                 <div
                   key={header.id}
@@ -119,7 +127,9 @@ function CatalogVirtualizedGrid({
                   className={
                     isStickyColumn
                       ? 'sticky left-0 z-20 -my-2 -ml-3 py-2 pl-3 pr-2 bg-slate-50 shadow-[1px_0_0_0_var(--md-divider)]'
-                      : undefined
+                      : isAfterStickyColumn
+                        ? 'pl-3 pr-2'
+                        : undefined
                   }
                 >
                   {flexRender(header.column.columnDef.header, header.getContext())}
@@ -165,7 +175,23 @@ function CatalogVirtualizedGrid({
                 aria-colspan={columnCount}
                 className="px-5 py-8 text-sm text-slate-500"
               >
-                Select a snapshot to inspect its tables and columns.
+                {emptyContext.kind === 'loading' ? (
+                  <LoadingStatus>Loading columns…</LoadingStatus>
+                ) : emptyContext.kind === 'no-connections' ? (
+                  canManageConnections ? (
+                    'Register a source connection and discover a snapshot to inspect tables and columns.'
+                  ) : (
+                    'Tables and columns appear once a source connection is registered and a snapshot is discovered.'
+                  )
+                ) : emptyContext.kind === 'no-snapshots' ? (
+                  canManageConnections ? (
+                    'Discover a snapshot for this connection to inspect tables and columns.'
+                  ) : (
+                    'Tables and columns appear once a snapshot is discovered for this connection.'
+                  )
+                ) : (
+                  'Select a snapshot to inspect its tables and columns.'
+                )}
               </div>
             </div>
           </div>
@@ -224,6 +250,9 @@ function CatalogVirtualizedGrid({
                     const isStickyColumn = allTablesMode
                       ? cell.column.id === 'tableRef'
                       : cell.column.id === 'name';
+                    const isAfterStickyColumn = allTablesMode
+                      ? cell.column.id === 'name'
+                      : cell.column.id === 'types';
                     return (
                       <div
                         key={cell.id}
@@ -232,7 +261,9 @@ function CatalogVirtualizedGrid({
                         className={
                           isStickyColumn
                             ? 'sticky left-0 z-[1] -ml-3 flex h-full items-center bg-white group-hover:bg-slate-50 pl-3 pr-2 min-w-0 shadow-[1px_0_0_0_var(--md-divider)]'
-                            : 'pr-2 min-w-0'
+                            : isAfterStickyColumn
+                              ? 'pl-3 pr-2 min-w-0'
+                              : 'pr-2 min-w-0'
                         }
                       >
                         {flexRender(cell.column.columnDef.cell, cell.getContext())}
@@ -257,6 +288,8 @@ export interface CatalogColumnPanelProps {
   isLoading: boolean;
   error: unknown;
   announceDebounceMs: number;
+  emptyContext?: CatalogEmptyContext;
+  canManageConnections?: boolean;
   onSelectTable: (table: CatalogTable) => void;
   onInspectClassification?: (target: {
     connectionId: string | null;
@@ -274,6 +307,8 @@ export function CatalogColumnPanel({
   isLoading,
   error,
   announceDebounceMs,
+  emptyContext = { kind: 'select-snapshot' },
+  canManageConnections = false,
   onSelectTable,
   onInspectClassification,
 }: CatalogColumnPanelProps) {
@@ -465,6 +500,8 @@ export function CatalogColumnPanel({
             error={error}
             snapshotId={selection.snapshotId}
             tableCount={tables.length}
+            emptyContext={emptyContext}
+            canManageConnections={canManageConnections}
           />
         </PopoverResetKeyContext.Provider>
       </ScrollContainerRefContext.Provider>

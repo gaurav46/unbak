@@ -56,6 +56,10 @@ struct WorkerArgs {
     #[arg(long, default_value_t = 500)]
     poll_interval_ms: u64,
 
+    /// Optional partition lease heartbeat interval in milliseconds (must be > 0 and at most half the lease TTL).
+    #[arg(long)]
+    heartbeat_interval_ms: Option<u64>,
+
     /// Allowed root directory for local `mssql-bak` backup files (fails closed if omitted).
     #[arg(long)]
     allowed_backup_dir: Option<PathBuf>,
@@ -123,6 +127,7 @@ async fn run_worker(
     let mut cfg = WorkerConfig::new(args.worker_id.clone());
     cfg.byte_budget_bytes = args.memory_limit_bytes;
     cfg.poll_interval = Duration::from_millis(args.poll_interval_ms);
+    cfg.heartbeat_interval = args.heartbeat_interval_ms.map(Duration::from_millis);
     cfg.allowed_backup_dir = args.allowed_backup_dir;
     cfg.kek_provider =
         resolve_worker_kek_provider(args.kek_file.as_deref(), FileKekProvider::from_env)?;
@@ -139,17 +144,28 @@ async fn run_worker(
         "unbak-worker starting discovery and partition lease loop"
     );
     let completed = runner
-        .run_lease_loop_with_discovery(&client, None, &cancel, max_idle_polls, |part| async move {
-            tracing::info!(partition_id = %part.partition_id, table = %part.table_name, "leased partition");
-            let manifest = PartitionWriteManifest {
-                partition_id: part.partition_id.clone(),
-                rows_in: 0,
-                rows_out: 0,
-                bytes_written: 0,
-                artifact_ids: vec![format!("noop-{}", part.partition_id)],
-            };
-            Ok((manifest, Vec::new()))
-        })
+        .run_lease_loop_with_discovery(
+            &client,
+            None,
+            &cancel,
+            max_idle_polls,
+            |part, part_cancel| async move {
+                if part_cancel.is_cancelled() {
+                    return Err(unbak_worker::WorkerError::Core(
+                        unbak_core::Error::Cancelled,
+                    ));
+                }
+                tracing::info!(partition_id = %part.partition_id, table = %part.table_name, "leased partition");
+                let manifest = PartitionWriteManifest {
+                    partition_id: part.partition_id.clone(),
+                    rows_in: 0,
+                    rows_out: 0,
+                    bytes_written: 0,
+                    artifact_ids: vec![format!("noop-{}", part.partition_id)],
+                };
+                Ok((manifest, Vec::new()))
+            },
+        )
         .await?;
 
     tracing::info!(completed_items = completed, "unbak-worker stopped cleanly");
@@ -184,6 +200,27 @@ where
     }
 }
 
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -197,7 +234,7 @@ async fn main() -> anyhow::Result<()> {
     let cancel = CancellationToken::new();
     let cancel_signal = cancel.clone();
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        wait_for_shutdown_signal().await;
         tracing::info!("worker received shutdown signal");
         cancel_signal.cancel();
     });
@@ -656,5 +693,16 @@ mod tests {
                 allow_loopback: true,
             }
         );
+
+        let hb_args = WorkerArgs::try_parse_from([
+            "unbak-worker",
+            "--token-file",
+            "/tmp/worker.tok",
+            "--heartbeat-interval-ms",
+            "2000",
+        ])
+        .expect("parse heartbeat interval flag");
+        assert_eq!(hb_args.heartbeat_interval_ms, Some(2000));
+        assert_eq!(default_args.heartbeat_interval_ms, None);
     }
 }

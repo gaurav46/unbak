@@ -23,8 +23,9 @@ use unbak_server::{
 };
 use unbak_types::{LogicalType, NativeType};
 use unbak_worker::{
-    DiscoveryLeaseClient, HttpLeaseClient, UNIFORM_LOCAL_SOURCE_ERROR,
-    discover_and_classify_source, poll_discovery_once,
+    DiscoveryLeaseClient, HttpLeaseClient, UNIFORM_LOCAL_SOURCE_ERROR, WorkerConfig, WorkerRunner,
+    discover_and_classify_source, discover_and_classify_source_with_concurrency,
+    poll_discovery_once,
 };
 
 #[tokio::test]
@@ -1439,4 +1440,455 @@ async fn discover_and_classify_source_releases_byte_budget_sequentially_per_tabl
         tight_budget.stats().peak_in_use
     );
     assert_eq!(tight_budget.stats().in_use, 0);
+}
+
+struct DelayedConcurrentSource {
+    inner: PostgresSource,
+    sample_delay: std::time::Duration,
+    active_samplers: Arc<std::sync::atomic::AtomicUsize>,
+    peak_active_samplers: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl unbak_core::Source for DelayedConcurrentSource {
+    fn kind(&self) -> &'static str {
+        self.inner.kind()
+    }
+
+    async fn discover(&self, ctx: &Ctx) -> unbak_core::Result<unbak_core::Catalog> {
+        self.inner.discover(ctx).await
+    }
+
+    async fn sample(
+        &self,
+        ctx: &Ctx,
+        req: unbak_core::SampleRequest,
+    ) -> unbak_core::Result<unbak_core::SendableBatchStream> {
+        let now_active = self
+            .active_samplers
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        self.peak_active_samplers
+            .fetch_max(now_active, std::sync::atomic::Ordering::AcqRel);
+
+        let stream = self.inner.sample(ctx, req).await;
+        tokio::time::sleep(self.sample_delay).await;
+        self.active_samplers
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        stream
+    }
+
+    async fn plan(
+        &self,
+        ctx: &Ctx,
+        sel: &unbak_core::Selection,
+    ) -> unbak_core::Result<unbak_core::ReadPlan> {
+        self.inner.plan(ctx, sel).await
+    }
+
+    async fn read(
+        &self,
+        ctx: &Ctx,
+        part: &unbak_core::Partition,
+    ) -> unbak_core::Result<unbak_core::SendableBatchStream> {
+        self.inner.read(ctx, part).await
+    }
+
+    fn capabilities(&self) -> unbak_core::SourceCaps {
+        self.inner.capabilities()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discover_and_classify_source_runs_tables_concurrently_with_deterministic_order() {
+    let mut backend = InMemoryPostgresBackend::new();
+    for table_idx in 0..16 {
+        let (table_meta, batch) =
+            build_wide_synthetic_table(&format!("conc_table_{table_idx:02}"), 8, 64);
+        backend
+            .add_table_batches(table_meta, &[batch])
+            .expect("insert table");
+    }
+    let shared_backend: Arc<dyn source_postgres::PostgresBackend> = Arc::new(backend);
+
+    let conn = Connection {
+        id: uuid::Uuid::new_v4(),
+        name: "concurrent-pg".to_owned(),
+        kind: "postgres".to_owned(),
+        config: json!({ "host": "db.example.invalid" }),
+        secret_id: None,
+        created_by: None,
+        created_at: jiff::Timestamp::now(),
+        latest_snapshot_id: None,
+    };
+
+    let sample_delay = std::time::Duration::from_millis(20);
+
+    // Baseline: concurrency 1.
+    let serial_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let serial_peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let serial_source = DelayedConcurrentSource {
+        inner: PostgresSource::new(Arc::clone(&shared_backend)),
+        sample_delay,
+        active_samplers: Arc::clone(&serial_active),
+        peak_active_samplers: Arc::clone(&serial_peak),
+    };
+    let serial_budget = Arc::new(ByteBudget::new(64 * 1024 * 1024).expect("serial budget"));
+    let serial_ctx = Ctx::new(
+        RunId::new("conc-test-serial"),
+        Arc::clone(&serial_budget),
+        CancellationToken::new(),
+    );
+    let t_serial = std::time::Instant::now();
+    let serial_res = discover_and_classify_source_with_concurrency(
+        &serial_ctx,
+        "worker-serial",
+        &conn,
+        &serial_source,
+        &[],
+        1,
+    )
+    .await
+    .expect("serial discovery");
+    let serial_elapsed = t_serial.elapsed();
+    assert_eq!(serial_peak.load(std::sync::atomic::Ordering::Acquire), 1);
+    assert_eq!(serial_budget.stats().in_use, 0);
+
+    // Concurrent: concurrency 4.
+    let conc_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let conc_peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let conc_source = DelayedConcurrentSource {
+        inner: PostgresSource::new(shared_backend),
+        sample_delay,
+        active_samplers: Arc::clone(&conc_active),
+        peak_active_samplers: Arc::clone(&conc_peak),
+    };
+    let conc_budget = Arc::new(ByteBudget::new(64 * 1024 * 1024).expect("conc budget"));
+    let conc_ctx = Ctx::new(
+        RunId::new("conc-test-parallel"),
+        Arc::clone(&conc_budget),
+        CancellationToken::new(),
+    );
+    let t_conc = std::time::Instant::now();
+    let conc_res = discover_and_classify_source_with_concurrency(
+        &conc_ctx,
+        "worker-conc",
+        &conn,
+        &conc_source,
+        &[],
+        4,
+    )
+    .await
+    .expect("concurrent discovery");
+    let conc_elapsed = t_conc.elapsed();
+
+    assert_eq!(
+        conc_peak.load(std::sync::atomic::Ordering::Acquire),
+        4,
+        "expected 4 tables to sample concurrently"
+    );
+    assert!(
+        conc_elapsed < serial_elapsed,
+        "concurrent discovery ({conc_elapsed:?}) must finish faster than serial ({serial_elapsed:?})"
+    );
+    assert_eq!(conc_budget.stats().in_use, 0);
+    assert_eq!(conc_res.tables.len(), serial_res.tables.len());
+    let serial_table_names: Vec<(&str, &str)> = serial_res
+        .tables
+        .iter()
+        .map(|t| (t.schema_name.as_str(), t.table_name.as_str()))
+        .collect();
+    let conc_table_names: Vec<(&str, &str)> = conc_res
+        .tables
+        .iter()
+        .map(|t| (t.schema_name.as_str(), t.table_name.as_str()))
+        .collect();
+    assert_eq!(conc_table_names, serial_table_names);
+
+    let serial_sug: Vec<_> = serial_res
+        .suggestions
+        .iter()
+        .map(|s| {
+            (
+                s.table_ref.as_str(),
+                s.column_name.as_str(),
+                s.suggested_label,
+                s.detector.as_str(),
+                &s.masked_samples,
+            )
+        })
+        .collect();
+    let conc_sug: Vec<_> = conc_res
+        .suggestions
+        .iter()
+        .map(|s| {
+            (
+                s.table_ref.as_str(),
+                s.column_name.as_str(),
+                s.suggested_label,
+                s.detector.as_str(),
+                &s.masked_samples,
+            )
+        })
+        .collect();
+    assert_eq!(
+        conc_sug, serial_sug,
+        "concurrent discovery must preserve exact suggestion ordering and masked previews"
+    );
+}
+
+struct FailMidFlightSource {
+    inner: PostgresSource,
+    fail_table: String,
+    probe_table: String,
+    barrier: Arc<tokio::sync::Barrier>,
+    siblings_cancelled: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl unbak_core::Source for FailMidFlightSource {
+    fn kind(&self) -> &'static str {
+        self.inner.kind()
+    }
+
+    async fn discover(&self, ctx: &Ctx) -> unbak_core::Result<unbak_core::Catalog> {
+        self.inner.discover(ctx).await
+    }
+
+    async fn sample(
+        &self,
+        ctx: &Ctx,
+        req: unbak_core::SampleRequest,
+    ) -> unbak_core::Result<unbak_core::SendableBatchStream> {
+        if req.table.name == self.probe_table {
+            return self.inner.sample(ctx, req).await;
+        }
+
+        // Wait until all 3 concurrent siblings (2 healthy + 1 failing) are simultaneously in-flight.
+        self.barrier.wait().await;
+
+        if req.table.name == self.fail_table {
+            return Err(unbak_core::Error::data(
+                "synthetic_fail_source",
+                "simulated mid-flight decode failure",
+            ));
+        }
+
+        // Yield one batch so the sibling acquires a real ByteBudget permit, then wait for
+        // scoped child cancellation from the failing sibling.
+        let mut inner_stream = self.inner.sample(ctx, req).await?;
+        let first_batch = futures::StreamExt::next(&mut inner_stream).await;
+        let cancel = ctx.cancel().clone();
+        let siblings_cancelled = Arc::clone(&self.siblings_cancelled);
+        let stream = futures::stream::unfold(
+            (first_batch, cancel, siblings_cancelled),
+            |(mut first, cancel, siblings_cancelled)| async move {
+                if let Some(item) = first.take() {
+                    return Some((item, (None, cancel, siblings_cancelled)));
+                }
+                cancel.cancelled().await;
+                siblings_cancelled.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Some((
+                    Err(unbak_core::Error::Cancelled),
+                    (None, cancel, siblings_cancelled),
+                ))
+            },
+        );
+        Ok(Box::pin(stream))
+    }
+
+    async fn plan(
+        &self,
+        ctx: &Ctx,
+        sel: &unbak_core::Selection,
+    ) -> unbak_core::Result<unbak_core::ReadPlan> {
+        self.inner.plan(ctx, sel).await
+    }
+
+    async fn read(
+        &self,
+        ctx: &Ctx,
+        part: &unbak_core::Partition,
+    ) -> unbak_core::Result<unbak_core::SendableBatchStream> {
+        self.inner.read(ctx, part).await
+    }
+
+    fn capabilities(&self) -> unbak_core::SourceCaps {
+        self.inner.capabilities()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discover_and_classify_source_cancels_siblings_and_releases_permits_on_midflight_error() {
+    let mut backend = InMemoryPostgresBackend::new();
+    for table_idx in 0..6 {
+        let (table_meta, batch) =
+            build_wide_synthetic_table(&format!("fail_table_{table_idx:02}"), 8, 64);
+        backend
+            .add_table_batches(table_meta, &[batch])
+            .expect("insert table");
+    }
+
+    let siblings_cancelled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let source = FailMidFlightSource {
+        inner: PostgresSource::new(Arc::new(backend)),
+        probe_table: "fail_table_00".to_owned(),
+        fail_table: "fail_table_03".to_owned(),
+        barrier: Arc::new(tokio::sync::Barrier::new(3)),
+        siblings_cancelled: Arc::clone(&siblings_cancelled),
+    };
+
+    let budget = Arc::new(ByteBudget::new(64 * 1024 * 1024).expect("budget"));
+    let parent_cancel = CancellationToken::new();
+    let ctx = Ctx::new(
+        RunId::new("fail-midflight-test"),
+        Arc::clone(&budget),
+        parent_cancel.clone(),
+    );
+    let conn = Connection {
+        id: uuid::Uuid::new_v4(),
+        name: "fail-midflight-pg".to_owned(),
+        kind: "postgres".to_owned(),
+        config: json!({ "host": "db.example.invalid" }),
+        secret_id: None,
+        created_by: None,
+        created_at: jiff::Timestamp::now(),
+        latest_snapshot_id: None,
+    };
+
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        discover_and_classify_source_with_concurrency(&ctx, "worker-fail", &conn, &source, &[], 3),
+    )
+    .await
+    .expect("sibling cancellation must complete promptly without hanging")
+    .expect_err("mid-flight table decode failure must fail discovery");
+
+    assert!(
+        matches!(
+            err,
+            unbak_worker::WorkerError::Core(ref core_err)
+                if core_err.kind() == unbak_core::ErrorKind::Data
+        ),
+        "expected root Data error (not masked by sibling Cancelled), got {err:?}"
+    );
+    assert!(
+        !parent_cancel.is_cancelled(),
+        "sibling error cancellation must be scoped to a child token, not parent ctx"
+    );
+    assert_eq!(
+        budget.stats().in_use,
+        0,
+        "all ByteBudget permits must be released before returning on mid-flight error"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discover_and_classify_source_completes_multi_batch_tables_under_tight_single_table_budget()
+{
+    let conn = Connection {
+        id: uuid::Uuid::new_v4(),
+        name: "tight-multibatch-pg".to_owned(),
+        kind: "postgres".to_owned(),
+        config: json!({ "host": "db.example.invalid" }),
+        secret_id: None,
+        created_by: None,
+        created_at: jiff::Timestamp::now(),
+        latest_snapshot_id: None,
+    };
+
+    // Build a single multi-batch table (4 batches x 64 rows = 256 rows) to measure exact peak.
+    let (probe_meta, probe_batch) = build_wide_synthetic_table("mb_table_probe", 12, 64);
+    let mut probe_backend = InMemoryPostgresBackend::new();
+    probe_backend
+        .add_table_batches(
+            probe_meta,
+            &[
+                probe_batch.clone(),
+                probe_batch.clone(),
+                probe_batch.clone(),
+                probe_batch,
+            ],
+        )
+        .expect("insert multi-batch probe table");
+    let probe_source = PostgresSource::new(Arc::new(probe_backend));
+    let probe_budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("probe budget"));
+    let probe_ctx = Ctx::new(
+        RunId::new("tight-mb-probe"),
+        Arc::clone(&probe_budget),
+        CancellationToken::new(),
+    );
+    discover_and_classify_source_with_concurrency(
+        &probe_ctx,
+        "worker-probe",
+        &conn,
+        &probe_source,
+        &[],
+        4,
+    )
+    .await
+    .expect("single-table multi-batch probe");
+    let single_table_peak = probe_budget.stats().peak_in_use;
+    assert!(single_table_peak > 0);
+    assert_eq!(probe_budget.stats().in_use, 0);
+
+    // Run 4 identical multi-batch tables with concurrency=4 requested under a ByteBudget equal to
+    // a single table's peak. Headroom gating must drop concurrency to 1 and avoid FIFO deadlock.
+    let mut multi_backend = InMemoryPostgresBackend::new();
+    for table_idx in 0..4 {
+        let (table_meta, batch) =
+            build_wide_synthetic_table(&format!("mb_table_{table_idx}"), 12, 64);
+        multi_backend
+            .add_table_batches(
+                table_meta,
+                &[batch.clone(), batch.clone(), batch.clone(), batch],
+            )
+            .expect("insert multi-batch table");
+    }
+    let multi_source = PostgresSource::new(Arc::new(multi_backend));
+    let tight_budget = Arc::new(ByteBudget::new(single_table_peak).expect("tight budget"));
+    let multi_ctx = Ctx::new(
+        RunId::new("tight-mb-multi"),
+        Arc::clone(&tight_budget),
+        CancellationToken::new(),
+    );
+
+    let completed = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        discover_and_classify_source_with_concurrency(
+            &multi_ctx,
+            "worker-tight-mb",
+            &conn,
+            &multi_source,
+            &[],
+            4,
+        ),
+    )
+    .await
+    .expect("tight-budget multi-batch discovery must not deadlock or time out")
+    .expect("tight-budget multi-batch discovery must succeed");
+
+    assert_eq!(completed.tables.len(), 4);
+    assert!(
+        tight_budget.stats().peak_in_use <= single_table_peak,
+        "peak ByteBudget usage ({}) must stay within single-table cap ({single_table_peak})",
+        tight_budget.stats().peak_in_use
+    );
+    assert_eq!(tight_budget.stats().in_use, 0);
+}
+
+#[test]
+fn worker_config_validates_discovery_table_concurrency() {
+    let mut cfg = WorkerConfig::new("worker-disc-conc");
+    assert_eq!(cfg.discovery_table_concurrency, None);
+
+    cfg.discovery_table_concurrency = Some(0);
+    assert!(
+        WorkerRunner::new(cfg.clone()).is_err(),
+        "discovery_table_concurrency = Some(0) must be rejected"
+    );
+
+    cfg.discovery_table_concurrency = Some(4);
+    let runner = WorkerRunner::new(cfg).expect("valid discovery_table_concurrency");
+    assert_eq!(runner.config().discovery_table_concurrency, Some(4));
 }

@@ -58,6 +58,10 @@ name = "deid_pipeline_overlap"
 harness = false
 
 [[bench]]
+name = "discovery_table_concurrency"
+harness = false
+
+[[bench]]
 name = "kept_key_store_spilled_reads"
 harness = false
 

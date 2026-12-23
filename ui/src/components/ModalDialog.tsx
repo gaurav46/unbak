@@ -5,6 +5,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
+import { ScrollableRegion } from './ScrollableRegion';
 
 const FOCUSABLE_SELECTOR =
   'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), iframe, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])';
@@ -54,6 +55,13 @@ export interface ModalDialogProps {
   /** Optional classes applied to the scrollable body container when `header` or `footer` is set. */
   bodyClassName?: string;
   /**
+   * Optional accessible name for the slotted scrollable body region when `labelledBy` is too broad.
+   * Defaults to `aria-labelledby={labelledBy}`.
+   */
+  bodyAriaLabel?: string;
+  /** Optional `data-testid` applied directly to the `role="dialog"` container. */
+  dialogTestId?: string;
+  /**
    * Optional `<form>` props wrapping the scrollable body and pinned footer so submit buttons in
    * `footer` and Enter-key submission inside inputs work natively.
    */
@@ -79,7 +87,8 @@ function joinClasses(...classes: readonly (string | false | null | undefined)[])
 
 /**
  * Shared accessible modal dialog primitive with managed focus trap, Escape/backdrop dismissal,
- * and trigger focus restoration (WCAG 2.2 SC 2.4.3, SC 2.4.11, SC 2.1.2).
+ * trigger focus restoration, and keyboard-focusable slotted scroll bodies (WCAG 2.2 SC 2.1.1,
+ * SC 2.1.2, SC 2.4.3, SC 2.4.7, SC 2.4.11, ARIA11).
  */
 export function ModalDialog({
   open,
@@ -95,10 +104,13 @@ export function ModalDialog({
   header,
   footer,
   bodyClassName,
+  bodyAriaLabel,
+  dialogTestId,
   formProps,
   children,
 }: ModalDialogProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const bodyScrollRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
   const preventCloseRef = useRef(preventClose);
@@ -131,7 +143,10 @@ export function ModalDialog({
         requestedInitial.focus();
       } else {
         const focusable = getFocusableElements(dialog);
-        (focusable[0] ?? dialog).focus();
+        const bodyScrollEl = bodyScrollRef.current;
+        const firstInteractive =
+          bodyScrollEl !== null ? focusable.find((el) => el !== bodyScrollEl) : focusable[0];
+        (firstInteractive ?? focusable[0] ?? dialog).focus();
       }
     }
 
@@ -220,8 +235,19 @@ export function ModalDialog({
     'focus:outline-none',
   );
 
+  const bodyRegionProps = bodyAriaLabel
+    ? { ariaLabel: bodyAriaLabel }
+    : { ariaLabelledBy: labelledBy };
+
   const bodyNode = hasSlots ? (
-    <div className={joinClasses('flex-1 min-h-0 overflow-y-auto', bodyClassName)}>{children}</div>
+    <ScrollableRegion
+      ref={bodyScrollRef}
+      axis="y"
+      {...bodyRegionProps}
+      className={joinClasses('flex-1 min-h-0', bodyClassName)}
+    >
+      {children}
+    </ScrollableRegion>
   ) : (
     children
   );
@@ -241,6 +267,7 @@ export function ModalDialog({
     >
       <div
         ref={dialogRef}
+        data-testid={dialogTestId}
         tabIndex={-1}
         role="dialog"
         aria-modal="true"
