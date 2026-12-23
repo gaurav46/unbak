@@ -142,6 +142,36 @@ impl fmt::Display for PolicyState {
     }
 }
 
+/// Maximum length in bytes/characters for a [`ColumnRule::Fake`] `link_group` identifier.
+pub const MAX_LINK_GROUP_LEN: usize = 64;
+
+/// Validate and normalize a [`ColumnRule::Fake`] `link_group` name.
+///
+/// Link group names must contain only trimmed ASCII alphanumeric, underscore (`_`), or hyphen
+/// (`-`) characters, with length between 1 and [`MAX_LINK_GROUP_LEN`] characters.
+///
+/// # Errors
+/// Returns a static error reason string when the trimmed group name is empty, exceeds
+/// [`MAX_LINK_GROUP_LEN`], or contains disallowed characters.
+pub fn validate_link_group(raw: &str) -> std::result::Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`fake` link_group must be non-empty");
+    }
+    if trimmed.len() > MAX_LINK_GROUP_LEN {
+        return Err("`fake` link_group must be at most 64 characters");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(
+            "`fake` link_group must contain only ASCII alphanumeric, underscore, or hyphen characters",
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Synthetic data category produced by [`ColumnRule::Fake`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -178,6 +208,47 @@ pub enum GeneralizeMode {
     Bucket(i64),
 }
 
+/// Fallback behavior when a row's JSON or XML payload fails to parse during
+/// [`ColumnRule::JsonMask`] or [`ColumnRule::XmlMask`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParseErrorFallback {
+    /// Emit SQL `NULL` for the malformed row (default; safe for `lower-env`).
+    #[default]
+    Null,
+    /// Emit a fully redacted string for the malformed row (forbidden on `secret` in `lower-env`).
+    Redact,
+    /// Fail the pipeline run with a value-free parse error.
+    FailRun,
+    /// Pass the unmasked raw payload through unchanged (forbidden on `phi.direct`,
+    /// `free_text_possible_phi`, and `secret` in `lower-env`).
+    Keep,
+}
+
+impl ParseErrorFallback {
+    /// Canonical `snake_case` wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::Redact => "redact",
+            Self::FailRun => "fail_run",
+            Self::Keep => "keep",
+        }
+    }
+}
+
+/// A single path-targeted sub-rule inside [`ColumnRule::JsonMask`] or [`ColumnRule::XmlMask`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathMaskRule {
+    /// `JSONPath` (for `json_mask`, e.g. `$.patient.mrn`) or `XPath` (for `xml_mask`, e.g.
+    /// `//patient/mrn` or `//patient/@mrn`) expression targeting leaf values.
+    pub path: String,
+    /// Leaf scalar transformation rule applied to every matched value.
+    /// Nested [`ColumnRule::JsonMask`] and [`ColumnRule::XmlMask`] rules are forbidden.
+    pub rule: Box<ColumnRule>,
+}
+
 /// Transformation rule applied to an allow-listed column (plan §3.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -210,6 +281,9 @@ pub enum ColumnRule {
         key_ref: String,
         /// Synthetic generator kind.
         kind: FakeKind,
+        /// Optional intra-table column link group name so correlated columns share an entity seed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link_group: Option<String>,
     },
     /// Per-entity deterministic date/timestamp shift preserving exact intervals (`b - a`).
     DateShift {
@@ -231,6 +305,22 @@ pub enum ColumnRule {
     },
     /// Cast values to another canonical [`LogicalType`].
     Cast(#[serde(with = "logical_type_serde")] LogicalType),
+    /// Path-targeted masking of JSON payloads using ordered `JSONPath` sub-rules.
+    JsonMask {
+        /// Ordered `JSONPath` leaf transformation rules (at least one required).
+        path_rules: Vec<PathMaskRule>,
+        /// Fallback applied when a row's JSON payload fails to parse.
+        #[serde(default)]
+        on_parse_error: ParseErrorFallback,
+    },
+    /// Path-targeted masking of XML payloads using ordered `XPath` sub-rules.
+    XmlMask {
+        /// Ordered `XPath` leaf transformation rules (at least one required).
+        path_rules: Vec<PathMaskRule>,
+        /// Fallback applied when a row's XML payload fails to parse.
+        #[serde(default)]
+        on_parse_error: ParseErrorFallback,
+    },
 }
 
 /// Row-level filtering or conditional column override rule (plan §3.3).
@@ -352,6 +442,24 @@ pub struct CycleBreakEdge {
     pub constraint_name: String,
 }
 
+/// Policy-scoped virtual foreign-key relationship declared when source schemas omit physical
+/// foreign-key constraints (for example SQL Server `.bak` catalogs or constraint-free databases).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct VirtualForeignKey {
+    /// Unique edge name identifying this virtual foreign key within the policy.
+    pub name: String,
+    /// Referencing (child) table owning `child_columns`.
+    #[serde(with = "table_id_serde")]
+    pub child_table: TableId,
+    /// Ordered referencing column names on `child_table`.
+    pub child_columns: Vec<String>,
+    /// Referenced (parent) table owning `parent_columns`.
+    #[serde(with = "table_id_serde")]
+    pub parent_table: TableId,
+    /// Ordered referenced column names on `parent_table`.
+    pub parent_columns: Vec<String>,
+}
+
 /// Policy-level foreign-key graph percentage subsetting configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubsettingConfig {
@@ -371,6 +479,9 @@ pub struct SubsettingConfig {
     /// Steward-confirmed foreign-key edges excluded to break cyclic foreign-key references.
     #[serde(default)]
     pub cycle_break_edges: Vec<CycleBreakEdge>,
+    /// Policy-scoped virtual foreign-key relationships merged with physical catalog constraints.
+    #[serde(default)]
+    pub virtual_foreign_keys: Vec<VirtualForeignKey>,
 }
 
 /// Allow-listed table policy specification.

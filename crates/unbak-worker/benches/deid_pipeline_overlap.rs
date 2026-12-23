@@ -354,6 +354,7 @@ async fn build_deid_transform() -> Arc<dyn Transform> {
                     ColumnRule::Fake {
                         key_ref: KEY_FAKE.to_owned(),
                         kind: FakeKind::FirstName,
+                        link_group: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -361,6 +362,7 @@ async fn build_deid_transform() -> Arc<dyn Transform> {
                     ColumnRule::Fake {
                         key_ref: KEY_FAKE.to_owned(),
                         kind: FakeKind::LastName,
+                        link_group: None,
                     },
                 ),
                 ColumnPolicy::new(

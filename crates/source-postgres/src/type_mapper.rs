@@ -61,7 +61,7 @@ impl TypeMapper for PostgresTypeMapper {
                 Ok(LogicalType::Float64)
             }
             "numeric" | "decimal" => map_numeric(self.kind(), native, &parsed),
-            "text" | "name" => {
+            "text" | "name" | "json" | "jsonb" | "xml" => {
                 reject_unexpected_modifiers(self.kind(), native, &parsed)?;
                 Ok(LogicalType::Utf8)
             }
@@ -92,11 +92,6 @@ impl TypeMapper for PostgresTypeMapper {
                 validate_temporal_scale(self.kind(), native, &parsed)?;
                 Ok(LogicalType::TimestampMicrosecond)
             }
-            "json" | "jsonb" | "xml" => Err(TypeError::Unsupported {
-                source_kind: self.kind(),
-                native_type: native.name.clone(),
-                reason: "semi-structured PostgreSQL types (json/jsonb/xml) are not yet mapped",
-            }),
             "timetz" | "time with time zone" | "interval" => Err(TypeError::Unsupported {
                 source_kind: self.kind(),
                 native_type: native.name.clone(),
@@ -445,6 +440,12 @@ mod tests {
                 NativeType::new("timestamp(6) with time zone"),
                 LogicalType::TimestampMicrosecond,
             ),
+            (NativeType::new("json"), LogicalType::Utf8),
+            (NativeType::new("JSON"), LogicalType::Utf8),
+            (NativeType::new("jsonb"), LogicalType::Utf8),
+            (NativeType::new("JSONB"), LogicalType::Utf8),
+            (NativeType::new("xml"), LogicalType::Utf8),
+            (NativeType::new("XML"), LogicalType::Utf8),
         ];
 
         for (native, expected) in cases {
@@ -472,9 +473,6 @@ mod tests {
         let m = PostgresTypeMapper;
 
         for bad in [
-            NativeType::new("json"),
-            NativeType::new("jsonb"),
-            NativeType::new("xml"),
             NativeType::new("inet"),
             NativeType::new("interval"),
             NativeType::new("timetz"),

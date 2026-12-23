@@ -285,6 +285,7 @@ fn policy_spec_round_trips_json_and_yaml() {
                     ColumnRule::Fake {
                         key_ref: "fake-2026".to_owned(),
                         kind: FakeKind::FirstName,
+                        link_group: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -574,6 +575,7 @@ fn conditional_null_propagates_nullability_and_3vl_coalesce_and_entity_binding_c
                 ColumnRule::Fake {
                     key_ref: "fake-k".to_owned(),
                     kind: FakeKind::FirstName,
+                    link_group: None,
                 },
             )],
             row_rules: vec![

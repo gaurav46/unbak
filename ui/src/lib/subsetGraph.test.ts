@@ -393,4 +393,120 @@ describe('buildSubsetGraphPreview', () => {
     );
     expect(preview.waves[lookupDepth]?.steps[0]?.role).toBe('upstream_lookup');
   });
+
+  it('merges virtual_foreign_keys on a catalog with zero physical FKs and tags edge origins', () => {
+    const bakCatalog: CatalogTable[] = [
+      makeCatalogTable('dbo', 'customers'),
+      makeCatalogTable('dbo', 'orders'),
+      makeCatalogTable('dbo', 'order_items'),
+      makeCatalogTable('dbo', 'products'),
+    ];
+    const bakTables: PolicyTableRule[] = [
+      makeTableRule('dbo', 'customers'),
+      makeTableRule('dbo', 'orders'),
+      makeTableRule('dbo', 'order_items'),
+      makeTableRule('dbo', 'products'),
+    ];
+
+    const preview = buildSubsetGraphPreview(bakTables, bakCatalog, {
+      target_schema: 'dbo',
+      target_table: 'customers',
+      sample_percent: 10,
+      seed_ref: 'lower-env-seed-v1',
+      lookup_mode: 'referenced_only',
+      cycle_break_edges: [],
+      virtual_foreign_keys: [
+        {
+          name: 'vfk_orders_customers',
+          child_schema: 'dbo',
+          child_table: 'orders',
+          child_columns: ['customer_id'],
+          parent_schema: 'dbo',
+          parent_table: 'customers',
+          parent_columns: ['id'],
+        },
+        {
+          name: 'vfk_items_orders',
+          child_schema: 'dbo',
+          child_table: 'order_items',
+          child_columns: ['order_id'],
+          parent_schema: 'dbo',
+          parent_table: 'orders',
+          parent_columns: ['id'],
+        },
+        {
+          name: 'vfk_items_products',
+          child_schema: 'dbo',
+          child_table: 'order_items',
+          child_columns: ['product_id'],
+          parent_schema: 'dbo',
+          parent_table: 'products',
+          parent_columns: ['id'],
+        },
+      ],
+    });
+
+    expect(preview.valid).toBe(true);
+    expect(preview.waves.map((w) => w.steps.map((s) => s.table))).toEqual([
+      ['dbo.customers'],
+      ['dbo.orders'],
+      ['dbo.order_items'],
+      ['dbo.products'],
+    ]);
+    expect(preview.waves[1]?.steps[0]?.role).toBe('downstream');
+    expect(preview.waves[1]?.steps[0]?.incomingEdges[0]?.origin).toBe('virtual');
+    expect(preview.waves[2]?.steps[0]?.role).toBe('downstream');
+    expect(preview.waves[2]?.steps[0]?.incomingEdges[0]?.origin).toBe('virtual');
+    expect(preview.waves[3]?.steps[0]?.role).toBe('upstream_lookup');
+    expect(preview.waves[3]?.steps[0]?.incomingEdges[0]?.origin).toBe('virtual');
+  });
+
+  it('detects cycles involving virtual foreign keys and tags cycle edge origins', () => {
+    const mixedCatalog: CatalogTable[] = [
+      makeCatalogTable('dbo', 'customers'),
+      makeCatalogTable('dbo', 'orders', [
+        {
+          constraint_name: 'fk_orders_customers',
+          columns: ['customer_id'],
+          referenced_schema: 'dbo',
+          referenced_table: 'customers',
+          referenced_columns: ['id'],
+        },
+      ]),
+    ];
+    const mixedTables = [makeTableRule('dbo', 'customers'), makeTableRule('dbo', 'orders')];
+
+    const preview = buildSubsetGraphPreview(mixedTables, mixedCatalog, {
+      target_schema: 'dbo',
+      target_table: 'customers',
+      sample_percent: 10,
+      seed_ref: 'seed-1',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+      virtual_foreign_keys: [
+        {
+          name: 'vfk_customers_orders',
+          child_schema: 'dbo',
+          child_table: 'customers',
+          child_columns: ['latest_order_id'],
+          parent_schema: 'dbo',
+          parent_table: 'orders',
+          parent_columns: ['id'],
+        },
+      ],
+    });
+
+    expect(preview.valid).toBe(false);
+    expect(preview.cycle).not.toBeNull();
+    expect(preview.cycleEdgeCandidates).toEqual([
+      expect.objectContaining({
+        constraintName: 'fk_orders_customers',
+        origin: 'physical',
+      }),
+      expect.objectContaining({
+        constraintName: 'vfk_customers_orders',
+        origin: 'virtual',
+      }),
+    ]);
+  });
 });

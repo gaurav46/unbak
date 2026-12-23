@@ -822,4 +822,154 @@ describe('TransformPresetDrawer', () => {
     expect(items[0]).toHaveTextContent(warnings[0]);
     expect(items[1]).toHaveTextContent(warnings[1]);
   });
+
+  it('supports configuring fake link_group, shows sibling chips and coherent linked preview, validates input, and preserves link_group across kind changes', async () => {
+    const user = userEvent.setup();
+    const firstNameRule: PolicyColumnRule = {
+      column: 'first_name',
+      action: 'fake',
+      classification: 'phi.direct',
+      key_name: 'patient-token-key',
+      entity_type: 'patient',
+      transform_params: { kind: 'first_name', link_group: 'patient_identity' },
+    };
+    const lastNameRule: PolicyColumnRule = {
+      column: 'last_name',
+      action: 'fake',
+      classification: 'phi.direct',
+      key_name: 'patient-token-key',
+      entity_type: 'patient',
+      transform_params: { kind: 'last_name', link_group: 'patient_identity' },
+    };
+    const initialEmailRule: PolicyColumnRule = {
+      column: 'email',
+      action: 'fake',
+      classification: 'phi.direct',
+      key_name: 'patient-token-key',
+      entity_type: 'patient',
+      transform_params: { kind: 'email', link_group: 'patient_identity' },
+    };
+
+    function LinkedFakeHarness() {
+      const [emailRule, setEmailRule] = useState<PolicyColumnRule>(initialEmailRule);
+      const tableRule: PolicyTableRule = {
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        entity_type: 'patient',
+        entity_key_column: 'patient_id',
+        columns: [firstNameRule, lastNameRule, emailRule],
+        rows: [],
+      };
+      return (
+        <TransformPresetDrawer
+          policyId={POLICY_CLINICAL}
+          snapshotId={SNAP_CLINICAL_FULL}
+          environment="lower-env"
+          tableRule={tableRule}
+          columnRule={emailRule}
+          presets={SAMPLE_PRESETS}
+          editable
+          canAuthor
+          canPreview
+          onUpdateColumn={(patch) => setEmailRule((prev) => ({ ...prev, ...patch }))}
+          onClose={vi.fn()}
+        />
+      );
+    }
+
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <LinkedFakeHarness />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    const linkGroupInput = within(dialog).getByLabelText('Link group');
+    expect(linkGroupInput).toHaveValue('patient_identity');
+
+    // Sibling chips list the other columns in the same link group.
+    const siblings = within(dialog).getByTestId('link-group-siblings');
+    expect(siblings).toHaveTextContent(/shares entity seed with 2 other columns in dbo\.patients/i);
+    expect(within(siblings).getByText('first_name')).toBeInTheDocument();
+    expect(within(siblings).getByText('last_name')).toBeInTheDocument();
+
+    // Linked preview strip renders coherent row-aligned outputs across linked columns.
+    const linkedPreview = await within(dialog).findByTestId('transform-preset-linked-preview');
+    expect(linkedPreview).toHaveTextContent('Linked preview (patient_identity)');
+    expect(linkedPreview).toHaveTextContent('@synthetic.invalid');
+
+    // Changing Synthetic kind preserves link_group.
+    const kindSelect = within(dialog).getByRole('combobox', { name: 'Synthetic kind' });
+    await user.selectOptions(kindSelect, 'full_name');
+    expect(linkGroupInput).toHaveValue('patient_identity');
+    expect(within(dialog).getByTestId('link-group-siblings')).toBeInTheDocument();
+
+    // Invalid link_group shows inline validation error without clearing the draft text.
+    await user.clear(linkGroupInput);
+    await user.type(linkGroupInput, 'bad group!');
+    expect(
+      within(dialog).getByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).toBeInTheDocument();
+
+    // Clear button removes link_group and hides sibling chips.
+    await user.click(within(dialog).getByRole('button', { name: /clear link group/i }));
+    expect(linkGroupInput).toHaveValue('');
+    expect(within(dialog).queryByTestId('link-group-siblings')).not.toBeInTheDocument();
+  });
+
+  it('renders json_mask Path Rules editor with add, reorder, delete, and lower-env parse error guardrails', async () => {
+    const user = userEvent.setup();
+    const { onUpdateColumn } = renderDrawer({
+      column: 'clinical_payload',
+      action: 'json_mask',
+      classification: 'phi.direct',
+      transform_params: {
+        path_rules: [
+          {
+            path: '$.patient.ssn',
+            action: 'redact',
+            transform_params: { mask_char: '*', keep_last: 4 },
+          },
+          {
+            path: '$.patient.dob',
+            action: 'date_shift',
+            key_name: 'hipaa-token-key',
+            transform_params: { max_days: 90 },
+          },
+        ],
+        on_parse_error: 'null',
+      },
+    });
+
+    expect(screen.getByTestId('semi-structured-path-rules')).toBeInTheDocument();
+    expect(screen.getByTestId('path-rule-0')).toBeInTheDocument();
+    expect(screen.getByTestId('path-rule-1')).toBeInTheDocument();
+
+    // `keep` fallback must be disabled for phi.direct in lower-env.
+    const fallbackSelect = screen.getByTestId('parse-error-fallback-select');
+    const keepOption = Array.from(fallbackSelect.querySelectorAll('option')).find(
+      (opt) => opt.value === 'keep',
+    );
+    expect(keepOption).toBeDefined();
+    expect(keepOption?.disabled).toBe(true);
+
+    // Add a new path rule.
+    await user.click(screen.getByTestId('add-path-rule-button'));
+    const addCall = onUpdateColumn.mock.calls.at(-1)?.[0] as Partial<PolicyColumnRule> | undefined;
+    expect(addCall?.transform_params?.path_rules?.map((r) => r.path)).toEqual([
+      '$.patient.ssn',
+      '$.patient.dob',
+      '$.patient.name',
+    ]);
+
+    // Move second rule up.
+    await user.click(screen.getByRole('button', { name: 'Move path rule 2 up' }));
+    const moveCall = onUpdateColumn.mock.calls.at(-1)?.[0] as Partial<PolicyColumnRule> | undefined;
+    expect(moveCall?.transform_params?.path_rules?.[0]?.path).toBe('$.patient.dob');
+    expect(moveCall?.transform_params?.path_rules?.[1]?.path).toBe('$.patient.ssn');
+  });
 });

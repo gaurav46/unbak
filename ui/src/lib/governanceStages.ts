@@ -76,6 +76,8 @@ export interface UseGovernanceStageReadinessOptions {
   hasConnectionsOverride?: boolean;
   /** Optional live snapshot presence from screens that subscribe to per-connection snapshots. */
   hasSnapshotsOverride?: boolean;
+  /** Optional live Approver presence when already known by the caller. */
+  hasApproverOverride?: boolean;
 }
 
 export interface GovernanceStageReadiness {
@@ -84,14 +86,17 @@ export interface GovernanceStageReadiness {
   totalCount: number;
   hasConnections: boolean;
   hasSnapshots: boolean;
+  /** `true` when at least one active user holds `policies:approve`, `false` when none exist, or `undefined` while loading / disabled. */
+  hasApprover: boolean | undefined;
   isReady: boolean;
 }
 
 /**
- * Shared React Query hook deriving 6-stage governance completion booleans from
- * `GET /api/governance/readiness` (`['governance', 'readiness']`), `usePolicies`, and
- * `usePipelines`, skipping the readiness request when both connection and snapshot overrides are
- * supplied by the caller. Unloaded queries default to incomplete so no false checkmarks appear.
+ * Shared React Query hook deriving 6-stage governance completion booleans and Approver readiness
+ * from `GET /api/governance/readiness` (`['governance', 'readiness']`), `usePolicies`, and
+ * `usePipelines`, skipping the readiness request only when connection, snapshot, and Approver
+ * overrides are all supplied by the caller. Unloaded queries default to incomplete so no false
+ * checkmarks or false zero-Approver banners appear.
  */
 export function useGovernanceStageReadiness(
   options: UseGovernanceStageReadinessOptions = {},
@@ -101,7 +106,9 @@ export function useGovernanceStageReadiness(
 
   const needsReadinessFetch =
     enabled &&
-    (options.hasConnectionsOverride === undefined || options.hasSnapshotsOverride === undefined);
+    (options.hasConnectionsOverride === undefined ||
+      options.hasSnapshotsOverride === undefined ||
+      options.hasApproverOverride === undefined);
 
   const readinessQuery = useQuery({
     queryKey: ['governance', 'readiness'],
@@ -133,6 +140,12 @@ export function useGovernanceStageReadiness(
     (options.hasSnapshotsOverride !== undefined
       ? options.hasSnapshotsOverride
       : (readinessQuery.data?.has_snapshots ?? false));
+
+  const hasApprover: boolean | undefined = !enabled
+    ? undefined
+    : options.hasApproverOverride !== undefined
+      ? options.hasApproverOverride
+      : readinessQuery.data?.has_approver;
 
   const policies = policiesQuery.data ?? [];
   const pipelines = pipelinesQuery.data ?? [];
@@ -190,6 +203,7 @@ export function useGovernanceStageReadiness(
     totalCount: GOVERNANCE_STAGES.length,
     hasConnections,
     hasSnapshots,
+    hasApprover,
     isReady,
   };
 }

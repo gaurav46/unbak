@@ -20,6 +20,8 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   date_shift: 'Date Shift',
   generalize: 'Generalize',
   cast: 'Cast',
+  json_mask: 'JSON Mask',
+  xml_mask: 'XML Mask',
 };
 
 function isKnownClassification(label: string): label is ClassificationLabel {

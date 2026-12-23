@@ -502,6 +502,7 @@ fn build_patients_policy(keep_ssn: bool, state: PolicyState) -> PolicySpec {
                     ColumnRule::Fake {
                         key_ref: KEY_REF_FAKE.to_owned(),
                         kind: FakeKind::FirstName,
+                        link_group: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -509,6 +510,7 @@ fn build_patients_policy(keep_ssn: bool, state: PolicyState) -> PolicySpec {
                     ColumnRule::Fake {
                         key_ref: KEY_REF_FAKE.to_owned(),
                         kind: FakeKind::LastName,
+                        link_group: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -533,6 +535,7 @@ fn build_patients_policy(keep_ssn: bool, state: PolicyState) -> PolicySpec {
                     ColumnRule::Fake {
                         key_ref: KEY_REF_FAKE.to_owned(),
                         kind: FakeKind::Email,
+                        link_group: None,
                     },
                 ),
                 ColumnPolicy::new(

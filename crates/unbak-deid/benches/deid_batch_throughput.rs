@@ -207,6 +207,7 @@ async fn build_transform(
                     ColumnRule::Fake {
                         key_ref: KEY_FAKE.to_owned(),
                         kind: FakeKind::FirstName,
+                        link_group: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -214,6 +215,7 @@ async fn build_transform(
                     ColumnRule::Fake {
                         key_ref: KEY_FAKE.to_owned(),
                         kind: FakeKind::LastName,
+                        link_group: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -345,6 +347,7 @@ fn main() {
                 rule: ColumnRule::Fake {
                     key_ref: KEY_FAKE.to_owned(),
                     kind: FakeKind::FullName,
+                    link_group: None,
                 },
             },
         ];

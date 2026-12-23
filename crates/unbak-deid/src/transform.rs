@@ -23,6 +23,7 @@ use crate::entity::{EntityKeyColumn, EntityLinkMap};
 use crate::error::{DeidError, Result};
 use crate::fake::fake_array_with_keys;
 use crate::redact::{cast_array, generalize_array, null_array, redact_array};
+use crate::semi_structured::{SemiStructuredFormat, mask_semi_structured_array_with_keys};
 use crate::tokenize::tokenize_array;
 
 /// Cache key for per-batch date-shift offset vectors shared across date columns.
@@ -360,6 +361,7 @@ impl DeidTransform {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)]
     fn apply_column_rule<'a>(
         &'a self,
         col_plan: &CompiledColumnPlan,
@@ -392,7 +394,11 @@ impl DeidTransform {
                     *format_preserving,
                 )
             }
-            ColumnRule::Fake { key_ref, kind } => {
+            ColumnRule::Fake {
+                key_ref,
+                kind,
+                link_group,
+            } => {
                 let (key, ent, _key_col, keys) = self.resolve_entity_key_context(
                     &col_plan.name,
                     key_ref,
@@ -408,6 +414,7 @@ impl DeidTransform {
                     ent,
                     keys,
                     row_indices,
+                    link_group.as_deref(),
                     key,
                 )
             }
@@ -456,7 +463,78 @@ impl DeidTransform {
                 generalize_array(&col_plan.name, src_arr.as_ref(), *mode)
             }
             ColumnRule::Cast(target_type) => cast_column(src_arr, target_type),
+            ColumnRule::JsonMask {
+                path_rules,
+                on_parse_error,
+            } => self.apply_semi_structured(
+                col_plan,
+                src_arr,
+                SemiStructuredFormat::Json,
+                path_rules,
+                *on_parse_error,
+                entity_type,
+                entity_key_column,
+                row_indices,
+                ctx,
+            ),
+            ColumnRule::XmlMask {
+                path_rules,
+                on_parse_error,
+            } => self.apply_semi_structured(
+                col_plan,
+                src_arr,
+                SemiStructuredFormat::Xml,
+                path_rules,
+                *on_parse_error,
+                entity_type,
+                entity_key_column,
+                row_indices,
+                ctx,
+            ),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_semi_structured<'a>(
+        &'a self,
+        col_plan: &CompiledColumnPlan,
+        src_arr: &ArrayRef,
+        format: SemiStructuredFormat,
+        path_rules: &[unbak_policy::PathMaskRule],
+        on_parse_error: unbak_policy::ParseErrorFallback,
+        entity_type: Option<&'a EntityType>,
+        entity_key_column: Option<&'a str>,
+        row_indices: Option<&[usize]>,
+        ctx: &mut BatchDeidContext<'a>,
+    ) -> Result<ArrayRef> {
+        let ent = entity_type.unwrap_or(&EntityType::Patient);
+        let entity_keys = if let Some(key_col) = entity_key_column {
+            let ek = match ctx.entity_keys.entry(key_col) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(EntityKeyColumn::extract(ctx.batch, key_col)?),
+            };
+            Some(&*ek)
+        } else {
+            None
+        };
+        let date_ref_days = crate::date_shift::days_from_civil(
+            self.date_ref.ref_civil.0,
+            self.date_ref.ref_civil.1,
+            self.date_ref.ref_civil.2,
+        );
+        mask_semi_structured_array_with_keys(
+            &col_plan.name,
+            src_arr.as_ref(),
+            format,
+            path_rules,
+            on_parse_error,
+            ent,
+            entity_keys,
+            row_indices,
+            &self.keys,
+            date_ref_days,
+            self.entity_links.as_ref(),
+        )
     }
 
     fn resolve_entity_key_context<'a, 'b>(
@@ -739,6 +817,7 @@ mod tests {
                         ColumnRule::Fake {
                             key_ref: "k-fake".to_owned(),
                             kind: FakeKind::FirstName,
+                            link_group: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -766,6 +845,7 @@ mod tests {
                         rule: ColumnRule::Fake {
                             key_ref: "k-fake".to_owned(),
                             kind: FakeKind::FullName,
+                            link_group: None,
                         },
                     },
                     // Sparse override (3/30 rows, with NULLs in `tag`) on `name` using Fake.
@@ -775,6 +855,7 @@ mod tests {
                         rule: ColumnRule::Fake {
                             key_ref: "k-fake".to_owned(),
                             kind: FakeKind::LastName,
+                            link_group: None,
                         },
                     },
                     // Full-match single override on `ssn` (matches all 30 rows via != 'NOPE' on non-null col?

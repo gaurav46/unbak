@@ -4,18 +4,22 @@ import type {
   PolicyCycleBreakEdge,
   PolicySubsettingConfig,
   PolicyTableRule,
+  PolicyVirtualForeignKey,
   TableMode,
 } from '../api/types';
 
 export type SubsetPreviewRole = 'root' | 'downstream' | 'upstream_lookup' | 'full' | 'truncate';
 
-interface SubsetPreviewEdge {
+export type SubsetEdgeOrigin = 'physical' | 'virtual';
+
+export interface SubsetPreviewEdge {
   fromTable: string;
   toTable: string;
   constraintName: string;
   columns: string[];
   referencedColumns: string[];
   direction: 'parent_to_child' | 'child_to_lookup';
+  origin: SubsetEdgeOrigin;
 }
 
 interface SubsetPreviewStep {
@@ -31,11 +35,12 @@ interface SubsetPreviewWave {
   steps: SubsetPreviewStep[];
 }
 
-interface SubsetCycleEdgeCandidate {
+export interface SubsetCycleEdgeCandidate {
   fromSchema: string;
   fromTable: string;
   toTable: string;
   constraintName: string;
+  origin: SubsetEdgeOrigin;
 }
 
 export interface SubsetGraphPreview {
@@ -58,6 +63,7 @@ interface ActiveFk {
   constraintName: string;
   columns: string[];
   referencedColumns: string[];
+  origin: SubsetEdgeOrigin;
 }
 
 export type SubsetTableSummary = Pick<PolicyTableRule, 'schema_name' | 'table_name' | 'mode'>;
@@ -191,6 +197,7 @@ export function buildSubsetGraphPreview(
         constraintName: fk.constraint_name,
         columns: [...fk.columns],
         referencedColumns: [...fk.referenced_columns],
+        origin: 'physical',
       };
       activeEdges.push(edge);
       const ch = childrenOf.get(parentKey) ?? [];
@@ -200,6 +207,32 @@ export function buildSubsetGraphPreview(
       pa.push(edge);
       parentsOf.set(childKey, pa);
     }
+  }
+
+  for (const vfk of (subsetting.virtual_foreign_keys ?? []) as readonly PolicyVirtualForeignKey[]) {
+    const childKey = tableKey(vfk.child_schema, vfk.child_table);
+    const parentKey = tableKey(vfk.parent_schema, vfk.parent_table);
+    if (!activeTables.has(childKey) || !activeTables.has(parentKey)) continue;
+    if (vfk.child_columns.length === 0 || vfk.child_columns.length !== vfk.parent_columns.length) {
+      continue;
+    }
+    const edge: ActiveFk = {
+      child: childKey,
+      childSchema: vfk.child_schema,
+      childName: vfk.child_table,
+      parent: parentKey,
+      constraintName: vfk.name,
+      columns: [...vfk.child_columns],
+      referencedColumns: [...vfk.parent_columns],
+      origin: 'virtual',
+    };
+    activeEdges.push(edge);
+    const ch = childrenOf.get(parentKey) ?? [];
+    ch.push(edge);
+    childrenOf.set(parentKey, ch);
+    const pa = parentsOf.get(childKey) ?? [];
+    pa.push(edge);
+    parentsOf.set(childKey, pa);
   }
 
   // Cycle detection via DFS on active FK graph (child -> parent).
@@ -242,6 +275,7 @@ export function buildSubsetGraphPreview(
         fromTable: e.childName,
         toTable: e.parent,
         constraintName: e.constraintName,
+        origin: e.origin,
       }));
     return {
       valid: false,
@@ -303,6 +337,7 @@ export function buildSubsetGraphPreview(
         columns: edge.columns,
         referencedColumns: edge.referencedColumns,
         direction: 'parent_to_child',
+        origin: edge.origin,
       });
     } else if (
       lookupMode === 'referenced_only' &&
@@ -317,6 +352,7 @@ export function buildSubsetGraphPreview(
         columns: edge.columns,
         referencedColumns: edge.referencedColumns,
         direction: 'child_to_lookup',
+        origin: edge.origin,
       });
     }
   }

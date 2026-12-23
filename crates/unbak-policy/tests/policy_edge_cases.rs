@@ -503,6 +503,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
         rule: ColumnRule::Fake {
             key_ref: "fake-k".to_owned(),
             kind: FakeKind::FirstName,
+            link_group: None,
         },
     });
     let cond_plan = PolicyCompiler::compile(
@@ -522,6 +523,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
             ColumnRule::Fake {
                 key_ref: "fk".to_owned(),
                 kind: FakeKind::FirstName,
+                link_group: None,
             },
         )],
         row_rules: vec![],
@@ -543,6 +545,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
             ColumnRule::Fake {
                 key_ref: "fk".to_owned(),
                 kind: FakeKind::FirstName,
+                link_group: None,
             },
         )
         .with_entity(EntityType::custom("provider").unwrap()),
@@ -588,6 +591,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
             ColumnRule::Fake {
                 key_ref: "k".to_owned(),
                 kind: FakeKind::FirstName,
+                link_group: None,
             },
         ),
         ColumnPolicy::new(
@@ -1169,4 +1173,210 @@ fn in_list_covers_all_arrow_types_3vl_float_edge_cases_precision_and_errors() {
             "expected PredicateEvaluation error on empty batch for `{bad_in}`"
         );
     }
+}
+
+#[test]
+fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
+    let tid = TableId::new("dbo", "Patients");
+    let tbl = TableMeta {
+        id: tid.clone(),
+        columns: vec![
+            col(0, "patient_id", LogicalType::Int64, false),
+            col(1, "member_id", LogicalType::Int64, false),
+            col(2, "first_name", LogicalType::Utf8, true),
+            col(3, "last_name", LogicalType::Utf8, true),
+            col(4, "full_name", LogicalType::Utf8, true),
+            col(5, "email", LogicalType::Utf8, true),
+            col(6, "emergency_name", LogicalType::Utf8, true),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: None,
+        estimated_bytes: None,
+    };
+    let cls: BTreeMap<String, ClassificationLabel> = [
+        ("patient_id", ClassificationLabel::Public),
+        ("member_id", ClassificationLabel::Public),
+        ("first_name", ClassificationLabel::PhiDirect),
+        ("last_name", ClassificationLabel::PhiDirect),
+        ("full_name", ClassificationLabel::PhiDirect),
+        ("email", ClassificationLabel::PhiDirect),
+        ("emergency_name", ClassificationLabel::PhiDirect),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect();
+
+    let make_tp = |columns: Vec<ColumnPolicy>| TablePolicy {
+        mode: unbak_policy::TableMode::DeIdentify,
+        table: tid.clone(),
+        columns,
+        row_rules: vec![],
+        entity_binding: Some(EntityBinding {
+            table: tid.clone(),
+            primary_entity: EntityType::Patient,
+            key_column: "patient_id".to_owned(),
+            link_entity: None,
+        }),
+        extra_entity_keys: BTreeMap::from([(EntityType::Member, "member_id".to_owned())]),
+    };
+
+    // Valid: two distinct link groups on the same table (including whitespace trimming).
+    let valid_policy = PolicySpec {
+        subsetting: None,
+        id: "pol-link-groups".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![make_tp(vec![
+            ColumnPolicy::new(
+                "first_name",
+                ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::FirstName,
+                    link_group: Some(" patient_identity ".to_owned()),
+                },
+            ),
+            ColumnPolicy::new(
+                "last_name",
+                ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::LastName,
+                    link_group: Some("patient_identity".to_owned()),
+                },
+            ),
+            ColumnPolicy::new(
+                "full_name",
+                ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::FullName,
+                    link_group: Some("patient_identity".to_owned()),
+                },
+            ),
+            ColumnPolicy::new(
+                "email",
+                ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::Email,
+                    link_group: Some("patient_identity".to_owned()),
+                },
+            ),
+            ColumnPolicy::new(
+                "emergency_name",
+                ColumnRule::Fake {
+                    key_ref: "k-other".to_owned(),
+                    kind: FakeKind::FullName,
+                    link_group: Some("emergency-contact_1".to_owned()),
+                },
+            ),
+        ])],
+    };
+    let compiled = PolicyCompiler::compile(&valid_policy, &tbl, &cls).expect("valid link groups");
+    assert_eq!(
+        compiled.output_columns[0].link_group.as_deref(),
+        Some("patient_identity")
+    );
+    assert_eq!(
+        compiled.output_columns[4].link_group.as_deref(),
+        Some("emergency-contact_1")
+    );
+
+    // Invalid link_group names: empty, whitespace, space inside, invalid char, > 64 chars.
+    let too_long = "a".repeat(65);
+    for bad in [
+        "",
+        "   ",
+        "bad group",
+        "patient$id",
+        "a/b",
+        too_long.as_str(),
+    ] {
+        let p = PolicySpec {
+            subsetting: None,
+            id: "pol-bad-group".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![make_tp(vec![ColumnPolicy::new(
+                "first_name",
+                ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::FirstName,
+                    link_group: Some(bad.to_owned()),
+                },
+            )])],
+        };
+        assert!(
+            matches!(
+                PolicyCompiler::compile(&p, &tbl, &cls),
+                Err(PolicyError::InvalidRule { .. })
+            ),
+            "expected InvalidRule for bad link_group `{bad}`"
+        );
+    }
+
+    // Mismatched key_ref within same link_group.
+    let bad_key = PolicySpec {
+        subsetting: None,
+        id: "pol-bad-key".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![make_tp(vec![
+            ColumnPolicy::new(
+                "first_name",
+                ColumnRule::Fake {
+                    key_ref: "k-fake-1".to_owned(),
+                    kind: FakeKind::FirstName,
+                    link_group: Some("patient_identity".to_owned()),
+                },
+            ),
+            ColumnPolicy::new(
+                "last_name",
+                ColumnRule::Fake {
+                    key_ref: "k-fake-2".to_owned(),
+                    kind: FakeKind::LastName,
+                    link_group: Some("patient_identity".to_owned()),
+                },
+            ),
+        ])],
+    };
+    let err = PolicyCompiler::compile(&bad_key, &tbl, &cls).unwrap_err();
+    assert!(
+        matches!(err, PolicyError::InvalidRule { ref reason, .. } if reason.contains("key_ref")),
+        "expected mismatched key_ref error, got {err:?}"
+    );
+
+    // Mismatched entity_type within same link_group.
+    let bad_entity = PolicySpec {
+        subsetting: None,
+        id: "pol-bad-entity".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![make_tp(vec![
+            ColumnPolicy::new(
+                "first_name",
+                ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::FirstName,
+                    link_group: Some("patient_identity".to_owned()),
+                },
+            ),
+            ColumnPolicy::new(
+                "last_name",
+                ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::LastName,
+                    link_group: Some("patient_identity".to_owned()),
+                },
+            )
+            .with_entity(EntityType::Member),
+        ])],
+    };
+    let err = PolicyCompiler::compile(&bad_entity, &tbl, &cls).unwrap_err();
+    assert!(
+        matches!(err, PolicyError::InvalidRule { ref reason, .. } if reason.contains("entity_type")),
+        "expected mismatched entity_type error, got {err:?}"
+    );
 }

@@ -12,6 +12,7 @@ import {
   formatTransformParamsForDiff,
   sanitizeTransformParamsForAction,
   summarizeColumnParams,
+  validateLinkGroupName,
 } from './transformParams';
 
 const SAMPLE_PRESET: TransformPresetRecord = {
@@ -87,6 +88,49 @@ describe('transformParams helpers', () => {
         transform_params: { target_type: { decimal: { precision: 18, scale: 2 } } },
       }),
     ).toBe('Cast · decimal(18,2)');
+
+    expect(
+      summarizeColumnParams({
+        column: 'email',
+        action: 'fake',
+        transform_params: { kind: 'email', link_group: 'patient_identity' },
+      }),
+    ).toBe('Email · patient_identity');
+
+    expect(
+      summarizeColumnParams({
+        column: 'first_name',
+        action: 'fake',
+        transform_params: { link_group: 'patient_identity' },
+      }),
+    ).toBe('Auto · patient_identity');
+  });
+
+  it('validates and sanitizes fake link_group names', () => {
+    expect(validateLinkGroupName('patient_identity')).toBeNull();
+    expect(validateLinkGroupName('contact-01')).toBeNull();
+    expect(validateLinkGroupName('bad group!')).toMatch(
+      /ascii letters, numbers, underscores, and hyphens/i,
+    );
+    expect(validateLinkGroupName('a'.repeat(65))).toMatch(/at most 64/i);
+
+    expect(
+      sanitizeTransformParamsForAction('fake', {
+        kind: 'email',
+        link_group: '  patient_identity  ',
+      }),
+    ).toEqual({ kind: 'email', link_group: 'patient_identity' });
+
+    expect(
+      sanitizeTransformParamsForAction('tokenize', {
+        format_preserving: true,
+        link_group: 'patient_identity',
+      }),
+    ).toEqual({ format_preserving: true });
+
+    expect(
+      formatTransformParamsForDiff({ kind: 'full_name', link_group: 'patient_identity' }),
+    ).toEqual(['kind=full_name', 'link_group=patient_identity']);
   });
 
   it('sanitizes transform params when switching actions', () => {
@@ -182,6 +226,51 @@ describe('transformParams helpers', () => {
     ]);
     expect(formatTransformParamsForDiff({ mode: { bucket: 10 } })).toEqual(['mode=Bucket(10)']);
     expect(formatTransformParamsForDiff(null)).toEqual([]);
+  });
+
+  it('sanitizes, summarizes, and diffs json_mask and xml_mask path_rules and on_parse_error', () => {
+    const sanitized = sanitizeTransformParamsForAction('json_mask', {
+      mask_char: '*',
+      path_rules: [
+        {
+          path: '$.patient.ssn',
+          action: 'redact',
+          transform_params: { mask_char: '*', keep_last: 4, max_days: 90 },
+        },
+        {
+          path: '$.patient.nested',
+          action: 'json_mask',
+        },
+      ],
+      on_parse_error: 'fail_run',
+    });
+    expect(sanitized).toEqual({
+      path_rules: [
+        {
+          path: '$.patient.ssn',
+          action: 'redact',
+          transform_params: { mask_char: '*', keep_last: 4 },
+        },
+        {
+          path: '$.patient.nested',
+          action: 'null',
+        },
+      ],
+      on_parse_error: 'fail_run',
+    });
+
+    expect(
+      summarizeColumnParams({
+        column: 'payload',
+        action: 'json_mask',
+        transform_params: sanitized,
+      }),
+    ).toBe('2 paths · fallback: fail_run');
+
+    expect(formatTransformParamsForDiff(sanitized)).toEqual([
+      'paths=[$.patient.ssn:redact, $.patient.nested:null]',
+      'on_parse_error=fail_run',
+    ]);
   });
 });
 

@@ -5355,9 +5355,16 @@ impl MetadataStore for InMemoryStore {
 
     async fn governance_readiness(&self) -> Result<GovernanceReadiness> {
         let guard = self.read()?;
+        let has_approver = guard.users.values().any(|user| {
+            user.active
+                && guard
+                    .effective_permissions_for(&user.roles, &user.permission_overrides, None)
+                    .contains(&Permission::PoliciesApprove)
+        });
         Ok(GovernanceReadiness {
             has_connections: !guard.connections.is_empty(),
             has_snapshots: !guard.snapshots.is_empty(),
+            has_approver,
         })
     }
 
@@ -10516,43 +10523,64 @@ impl MetadataStore for InMemoryStore {
             });
         };
         let include_partitions = params.include_partitions.unwrap_or(true);
-        let (total, mut page): (usize, Vec<Run>) =
-            if params.status.is_none() && params.from.is_none() && params.to.is_none() {
-                // Fast path: `runs_by_started_at` and `runs_by_pipeline` stay in sync with
-                // `StoreInner.runs`, so `index.len()` gives the exact total in O(1) time and
-                // we only look up the requested page entries.
-                let total = index.len();
-                let page = if offset < total {
-                    let mut page = Vec::with_capacity(limit.min(total - offset));
-                    for (_, run_id) in index.iter().rev().skip(offset).take(limit) {
-                        if let Some(run) = guard.runs.get(run_id) {
-                            page.push(run.clone());
+        let query = params
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|q| {
+                let lower = q.to_lowercase();
+                lower.strip_prefix("run-").unwrap_or(&lower).to_owned()
+            })
+            .filter(|q| !q.is_empty());
+        let (total, mut page): (usize, Vec<Run>) = if params.status.is_none()
+            && query.is_none()
+            && params.from.is_none()
+            && params.to.is_none()
+        {
+            // Fast path: `runs_by_started_at` and `runs_by_pipeline` stay in sync with
+            // `StoreInner.runs`, so `index.len()` gives the exact total in O(1) time and
+            // we only look up the requested page entries.
+            let total = index.len();
+            let page = if offset < total {
+                let mut page = Vec::with_capacity(limit.min(total - offset));
+                for (_, run_id) in index.iter().rev().skip(offset).take(limit) {
+                    if let Some(run) = guard.runs.get(run_id) {
+                        page.push(run.clone());
+                    }
+                }
+                page
+            } else {
+                Vec::new()
+            };
+            (total, page)
+        } else {
+            // `params.normalized()?` guarantees `from <= to`, so `(lower, upper)` is
+            // always a valid `BTreeSet::range` bound. Using `Uuid::nil()` / `Uuid::max()`
+            // ensures runs sharing exact boundary timestamps are never dropped.
+            let lower = params.from.map_or(Bound::Unbounded, |from| {
+                Bound::Included((from, Uuid::nil()))
+            });
+            let upper = params
+                .to
+                .map_or(Bound::Unbounded, |to| Bound::Included((to, Uuid::max())));
+            let mut total: usize = 0;
+            let page_cap = if offset < index.len() {
+                limit.min(index.len() - offset)
+            } else {
+                0
+            };
+            let mut page: Vec<Run> = Vec::with_capacity(page_cap);
+            let mut id_buf = [0_u8; 36];
+            if params.status.is_some() || query.is_some() {
+                for (_, run_id) in index.range((lower, upper)).rev() {
+                    if let Some(ref needle) = query {
+                        let id_str = run_id.hyphenated().encode_lower(&mut id_buf);
+                        if !id_str.contains(needle.as_str()) {
+                            continue;
                         }
                     }
-                    page
-                } else {
-                    Vec::new()
-                };
-                (total, page)
-            } else {
-                // `params.normalized()?` guarantees `from <= to`, so `(lower, upper)` is
-                // always a valid `BTreeSet::range` bound. Using `Uuid::nil()` / `Uuid::max()`
-                // ensures runs sharing exact boundary timestamps are never dropped.
-                let lower = params.from.map_or(Bound::Unbounded, |from| {
-                    Bound::Included((from, Uuid::nil()))
-                });
-                let upper = params
-                    .to
-                    .map_or(Bound::Unbounded, |to| Bound::Included((to, Uuid::max())));
-                let mut total: usize = 0;
-                let page_cap = if offset < index.len() {
-                    limit.min(index.len() - offset)
-                } else {
-                    0
-                };
-                let mut page: Vec<Run> = Vec::with_capacity(page_cap);
-                if let Some(status) = params.status {
-                    for (_, run_id) in index.range((lower, upper)).rev() {
+                    if let Some(status) = params.status {
                         let Some(run) = guard.runs.get(run_id) else {
                             continue;
                         };
@@ -10562,21 +10590,27 @@ impl MetadataStore for InMemoryStore {
                         if total >= offset && page.len() < limit {
                             page.push(run.clone());
                         }
-                        total += 1;
+                    } else if total >= offset
+                        && page.len() < limit
+                        && let Some(run) = guard.runs.get(run_id)
+                    {
+                        page.push(run.clone());
                     }
-                } else {
-                    for (_, run_id) in index.range((lower, upper)).rev() {
-                        if total >= offset
-                            && page.len() < limit
-                            && let Some(run) = guard.runs.get(run_id)
-                        {
-                            page.push(run.clone());
-                        }
-                        total += 1;
-                    }
+                    total += 1;
                 }
-                (total, page)
-            };
+            } else {
+                for (_, run_id) in index.range((lower, upper)).rev() {
+                    if total >= offset
+                        && page.len() < limit
+                        && let Some(run) = guard.runs.get(run_id)
+                    {
+                        page.push(run.clone());
+                    }
+                    total += 1;
+                }
+            }
+            (total, page)
+        };
         if include_partitions {
             for run in &mut page {
                 run.partitions = guard.run_partitions_for(run.id);
@@ -19029,6 +19063,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_runs_q_filters_normalizes_and_paginates_across_history() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let base_ts = Timestamp::now();
+        let id_match_1 = Uuid::parse_str("7f3a9c12-1111-4000-8000-000000000001").unwrap();
+        let id_match_2 = Uuid::parse_str("7f3a41e0-2222-4000-8000-000000000002").unwrap();
+        let id_match_3 = Uuid::parse_str("7f3a0b88-3333-4000-8000-000000000003").unwrap();
+        let id_other = Uuid::parse_str("12345678-4444-4000-8000-000000000004").unwrap();
+        let policy_version_id = Uuid::new_v4();
+
+        let make_run = |id: Uuid, status: RunStatus, offset_secs: i64| Run {
+            id,
+            pipeline_id: Some(pipeline.id),
+            pipeline_name: Some(pipeline.name.clone()),
+            snapshot_id: None,
+            policy_version_id,
+            status,
+            read_mode: PlannedReadMode::Selective,
+            stage_id: None,
+            commit_id: None,
+            key_versions: BTreeMap::new(),
+            rows_in: 100,
+            rows_out: 100,
+            bytes_written: 1024,
+            triggered_by: op.id(),
+            started_at: base_ts + jiff::SignedDuration::from_secs(offset_secs),
+            finished_at: None,
+            partitions_total: 0,
+            partitions_completed: 0,
+            partitions: Vec::new(),
+        };
+
+        store
+            .seed_historical_run_for_bench(make_run(id_match_3, RunStatus::Committed, 1))
+            .unwrap();
+        store
+            .seed_historical_run_for_bench(make_run(id_other, RunStatus::Committed, 2))
+            .unwrap();
+        store
+            .seed_historical_run_for_bench(make_run(id_match_2, RunStatus::Failed, 3))
+            .unwrap();
+        store
+            .seed_historical_run_for_bench(make_run(id_match_1, RunStatus::Committed, 4))
+            .unwrap();
+
+        // Prefix with whitespace, uppercase, and leading `run-` strips prefix and matches all 3.
+        let page1 = store
+            .list_runs(RunListParams {
+                q: Some("  RUN-7F3A  ".to_owned()),
+                limit: Some(2),
+                offset: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect("list_runs q page 1");
+        assert_eq!(page1.total, 3);
+        assert!(page1.has_more);
+        assert_eq!(page1.runs.len(), 2);
+        assert_eq!(page1.runs[0].id, id_match_1);
+        assert_eq!(page1.runs[1].id, id_match_2);
+
+        let page2 = store
+            .list_runs(RunListParams {
+                q: Some("7f3a".to_owned()),
+                limit: Some(2),
+                offset: Some(2),
+                ..Default::default()
+            })
+            .await
+            .expect("list_runs q page 2");
+        assert_eq!(page2.total, 3);
+        assert!(!page2.has_more);
+        assert_eq!(page2.runs.len(), 1);
+        assert_eq!(page2.runs[0].id, id_match_3);
+
+        // Logical AND with status filter.
+        let failed_only = store
+            .list_runs(RunListParams {
+                q: Some("run-7f3a".to_owned()),
+                status: Some(RunStatus::Failed),
+                ..Default::default()
+            })
+            .await
+            .expect("list_runs q + status");
+        assert_eq!(failed_only.total, 1);
+        assert!(!failed_only.has_more);
+        assert_eq!(failed_only.runs[0].id, id_match_2);
+
+        // Full UUID match.
+        let full_uuid = store
+            .list_runs(RunListParams {
+                q: Some(id_other.to_string().to_uppercase()),
+                ..Default::default()
+            })
+            .await
+            .expect("list_runs full uuid");
+        assert_eq!(full_uuid.total, 1);
+        assert_eq!(full_uuid.runs[0].id, id_other);
+
+        // Blank or bare `run-` acts as no filter.
+        for blank in ["", "   ", "run-", "  RUN-  "] {
+            let all = store
+                .list_runs(RunListParams {
+                    q: Some(blank.to_owned()),
+                    ..Default::default()
+                })
+                .await
+                .expect("list_runs blank q");
+            assert_eq!(all.total, 4, "blank query `{blank}` should not filter");
+        }
+
+        // Non-matching query returns zero total and empty page.
+        let none = store
+            .list_runs(RunListParams {
+                q: Some("deadbeef".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("list_runs no match");
+        assert_eq!(none.total, 0);
+        assert!(!none.has_more);
+        assert!(none.runs.is_empty());
+    }
+
+    #[tokio::test]
     async fn bulk_schedule_rejects_resuming_pipeline_bound_to_archived_policy() {
         let store = InMemoryStore::new();
         let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
@@ -26850,6 +27010,7 @@ mod tests {
             GovernanceReadiness {
                 has_connections: false,
                 has_snapshots: false,
+                has_approver: false,
             }
         );
 
@@ -26953,6 +27114,7 @@ mod tests {
             GovernanceReadiness {
                 has_connections: true,
                 has_snapshots: true,
+                has_approver: false,
             }
         );
         assert!(
@@ -27562,5 +27724,126 @@ mod tests {
             .archive_policy(&op, policy_id)
             .await
             .expect("archive_policy succeeds once all active runs end");
+    }
+
+    #[tokio::test]
+    async fn governance_readiness_tracks_active_approvers_and_overrides() {
+        let store = InMemoryStore::new();
+        let admin = store
+            .create_user(NewUser {
+                username: "bootstrap.admin".to_owned(),
+                display_name: "Bootstrap Admin".to_owned(),
+                password_hash: "unused".to_owned(),
+                roles: vec![Role::Admin, Role::Operator, Role::DataSteward],
+            })
+            .await
+            .expect("bootstrap admin");
+        let admin_auth = AuthUser { profile: admin };
+
+        // Single-admin bootstrap has no active Approver.
+        let r0 = store.governance_readiness().await.expect("readiness 0");
+        assert!(!r0.has_approver);
+
+        // Creating an active user with Role::Approver flips has_approver to true.
+        let approver = store
+            .create_user(NewUser {
+                username: "second.approver".to_owned(),
+                display_name: "Second Approver".to_owned(),
+                password_hash: "unused".to_owned(),
+                roles: vec![Role::Approver],
+            })
+            .await
+            .expect("approver user");
+        let r1 = store.governance_readiness().await.expect("readiness 1");
+        assert!(r1.has_approver);
+
+        // Explicitly denying policies:approve on the only Approver flips has_approver to false.
+        store
+            .update_user(
+                &admin_auth,
+                approver.id,
+                UpdateUserRequest {
+                    display_name: None,
+                    active: None,
+                    roles: None,
+                    permission_overrides: Some(vec![PermissionOverride {
+                        permission: Permission::PoliciesApprove,
+                        effect: PermissionEffect::Deny,
+                        reason: "test deny".to_owned(),
+                    }]),
+                },
+            )
+            .await
+            .expect("deny override");
+        let r2 = store.governance_readiness().await.expect("readiness 2");
+        assert!(!r2.has_approver);
+
+        // Clearing the deny override restores has_approver, then deactivating flips it back to false.
+        store
+            .update_user(
+                &admin_auth,
+                approver.id,
+                UpdateUserRequest {
+                    display_name: None,
+                    active: None,
+                    roles: None,
+                    permission_overrides: Some(Vec::new()),
+                },
+            )
+            .await
+            .expect("clear override");
+        assert!(
+            store
+                .governance_readiness()
+                .await
+                .expect("readiness restored")
+                .has_approver
+        );
+
+        store
+            .update_user(
+                &admin_auth,
+                approver.id,
+                UpdateUserRequest {
+                    display_name: None,
+                    active: Some(false),
+                    roles: None,
+                    permission_overrides: None,
+                },
+            )
+            .await
+            .expect("deactivate approver");
+        let r3 = store.governance_readiness().await.expect("readiness 3");
+        assert!(!r3.has_approver);
+
+        // Granting policies:approve via per-user override on an active Viewer flips has_approver to true.
+        let viewer = store
+            .create_user(NewUser {
+                username: "delegated.viewer".to_owned(),
+                display_name: "Delegated Viewer".to_owned(),
+                password_hash: "unused".to_owned(),
+                roles: vec![Role::Viewer],
+            })
+            .await
+            .expect("viewer user");
+        store
+            .update_user(
+                &admin_auth,
+                viewer.id,
+                UpdateUserRequest {
+                    display_name: None,
+                    active: None,
+                    roles: None,
+                    permission_overrides: Some(vec![PermissionOverride {
+                        permission: Permission::PoliciesApprove,
+                        effect: PermissionEffect::Grant,
+                        reason: "test grant".to_owned(),
+                    }]),
+                },
+            )
+            .await
+            .expect("grant override");
+        let r4 = store.governance_readiness().await.expect("readiness 4");
+        assert!(r4.has_approver);
     }
 }

@@ -1531,7 +1531,7 @@ mod tests {
         ));
         assert!(matches!(
             load_oracle_json(
-                r#"{"format_version":1,"database":"d","source_backup":"b","schema":"dbo","table":"t","order_by":[],"row_count":0,"columns":[{"name":"x","sql_type":"XML","nullable":true,"encoding":"str"}],"rows":[]}"#
+                r#"{"format_version":1,"database":"d","source_backup":"b","schema":"dbo","table":"t","order_by":[],"row_count":0,"columns":[{"name":"x","sql_type":"GEOGRAPHY","nullable":true,"encoding":"str"}],"rows":[]}"#
             ),
             Err(TestkitError::TypeMapping { .. })
         ));

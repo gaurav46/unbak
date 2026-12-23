@@ -382,7 +382,11 @@ describe('Governance stage handoffs', () => {
   it('renders zero completion checkmarks on empty workspaces across downstream governance screens', async () => {
     server.use(
       http.get(`${API_BASE}/governance/readiness`, () =>
-        HttpResponse.json({ has_connections: false, has_snapshots: false }),
+        HttpResponse.json({
+          has_connections: false,
+          has_snapshots: false,
+          has_approver: false,
+        }),
       ),
       http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
@@ -737,7 +741,11 @@ describe('Governance stage handoffs', () => {
       server.use(
         http.get(`${API_BASE}/governance/readiness`, () => {
           readinessCalls += 1;
-          return HttpResponse.json({ has_connections: true, has_snapshots: true });
+          return HttpResponse.json({
+            has_connections: true,
+            has_snapshots: true,
+            has_approver: true,
+          });
         }),
         http.get(`${API_BASE}/connections/overview`, () => {
           overviewCalls += 1;
@@ -764,13 +772,22 @@ describe('Governance stage handoffs', () => {
     }
   });
 
-  it('issues zero GET /api/governance/readiness requests on ConnectionsSnapshotsScreen because it passes both overrides', async () => {
+  it('fetches GET /api/governance/readiness for has_approver on ConnectionsSnapshotsScreen without calling GET /api/users', async () => {
     let readinessCalls = 0;
     let overviewCalls = 0;
+    let usersCalls = 0;
     server.use(
       http.get(`${API_BASE}/governance/readiness`, () => {
         readinessCalls += 1;
-        return HttpResponse.json({ has_connections: true, has_snapshots: true });
+        return HttpResponse.json({
+          has_connections: true,
+          has_snapshots: true,
+          has_approver: true,
+        });
+      }),
+      http.get(`${API_BASE}/users`, () => {
+        usersCalls += 1;
+        return HttpResponse.json([], { status: 403 });
       }),
       http.get(`${API_BASE}/connections/overview`, () => {
         overviewCalls += 1;
@@ -800,10 +817,11 @@ describe('Governance stage handoffs', () => {
       }),
     );
 
-    renderAppAs('casey.admin', 'connections');
+    renderAppAs('alex.steward', 'connections');
     const bar = await screen.findByTestId('stage-handoff-bar');
     await waitFor(() => {
       expect(overviewCalls).toBeGreaterThanOrEqual(1);
+      expect(readinessCalls).toBeGreaterThanOrEqual(1);
       expect(bar.querySelector('[data-stage-id="connections"]')).toHaveAttribute(
         'data-stage-status',
         'complete',
@@ -813,6 +831,6 @@ describe('Governance stage handoffs', () => {
         'complete',
       );
     });
-    expect(readinessCalls).toBe(0);
+    expect(usersCalls).toBe(0);
   });
 });

@@ -1138,6 +1138,13 @@ fn build_paths() -> Value {
                 "schema": ref_schema("RunStatus")
             },
             {
+                "name": "q",
+                "in": "query",
+                "required": false,
+                "description": "Case-insensitive substring search against run UUID (an optional leading `run-` prefix is stripped)",
+                "schema": { "type": "string" }
+            },
+            {
                 "name": "limit",
                 "in": "query",
                 "required": false,
@@ -2252,10 +2259,11 @@ fn build_schemas() -> Value {
         "GovernanceReadiness",
         json!({
             "type": "object",
-            "required": ["has_connections", "has_snapshots"],
+            "required": ["has_connections", "has_snapshots", "has_approver"],
             "properties": {
                 "has_connections": { "type": "boolean" },
-                "has_snapshots": { "type": "boolean" }
+                "has_snapshots": { "type": "boolean" },
+                "has_approver": { "type": "boolean" }
             }
         }),
     );
@@ -2850,7 +2858,25 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask"] }),
+    );
+    add(
+        "ParseErrorFallback",
+        json!({ "type": "string", "enum": ["null", "redact", "fail_run", "keep"] }),
+    );
+    add(
+        "PathRuleParam",
+        json!({
+            "type": "object",
+            "required": ["path", "action"],
+            "additionalProperties": false,
+            "properties": {
+                "path": { "type": "string", "minLength": 1 },
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
     );
     add(
         "FakeKind",
@@ -2948,10 +2974,23 @@ fn build_schemas() -> Value {
                 "keep_last": { "type": ["integer", "null"], "minimum": 0, "maximum": 8 },
                 "format_preserving": { "type": ["boolean", "null"] },
                 "kind": { "oneOf": [ref_schema("FakeKind"), { "type": "null" }] },
+                "link_group": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 },
                 "max_days": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
                 "generalize_over_89": { "type": ["boolean", "null"] },
                 "mode": { "oneOf": [ref_schema("GeneralizeMode"), { "type": "null" }] },
-                "target_type": { "oneOf": [ref_schema("LogicalTypeParam"), { "type": "null" }] }
+                "target_type": { "oneOf": [ref_schema("LogicalTypeParam"), { "type": "null" }] },
+                "path_rules": {
+                    "oneOf": [
+                        {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 64,
+                            "items": ref_schema("PathRuleParam")
+                        },
+                        { "type": "null" }
+                    ]
+                },
+                "on_parse_error": { "oneOf": [ref_schema("ParseErrorFallback"), { "type": "null" }] }
             }
         }),
     );
@@ -3072,6 +3111,30 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "PolicyVirtualForeignKey",
+        json!({
+            "type": "object",
+            "required": [
+                "name",
+                "child_schema",
+                "child_table",
+                "child_columns",
+                "parent_schema",
+                "parent_table",
+                "parent_columns"
+            ],
+            "properties": {
+                "name": { "type": "string" },
+                "child_schema": { "type": "string" },
+                "child_table": { "type": "string" },
+                "child_columns": { "type": "array", "items": { "type": "string" } },
+                "parent_schema": { "type": "string" },
+                "parent_table": { "type": "string" },
+                "parent_columns": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
         "PolicySubsettingConfig",
         json!({
             "type": "object",
@@ -3083,7 +3146,8 @@ fn build_schemas() -> Value {
                 "root_predicate": { "type": ["string", "null"] },
                 "seed_ref": { "type": "string" },
                 "lookup_mode": ref_schema("LookupTableMode"),
-                "cycle_break_edges": { "type": "array", "items": ref_schema("PolicyCycleBreakEdge") }
+                "cycle_break_edges": { "type": "array", "items": ref_schema("PolicyCycleBreakEdge") },
+                "virtual_foreign_keys": { "type": "array", "items": ref_schema("PolicyVirtualForeignKey") }
             }
         }),
     );
