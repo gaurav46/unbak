@@ -16,13 +16,16 @@
 //! - Every byte assembled into [`ReassembledLob`] is reserved through [`unbak_core::ByteBudget`]
 //!   before growing the output buffer.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(test)]
+use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 
 use crate::error::{BakError, BakResult};
 use crate::page::{PAGE_SIZE, Page, PageType, is_zeroed_page};
+#[cfg(test)]
 use crate::selective::PageId;
 
 /// Fixed byte length of a SQL Server 24-byte `RowOverflowPointer` (`type == 0x02`).
@@ -496,6 +499,7 @@ impl<'a> LobPageStore<'a> {
     /// Enforces `MAX_LOB_TREE_DEPTH`, `MAX_LOB_CHAIN_NODES`, and cycle detection
     /// ([`BakError::LobCycle`]) on already-loaded nodes while descending multi-level
     /// `InRowLobRoot` / `LargeRoot` / `Internal` trees.
+    #[cfg(test)]
     pub(crate) fn collect_missing_lob_pages(
         &self,
         pointers: &[ParsedComplexPointer],
