@@ -2021,7 +2021,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask";
         ColumnPreviewResult: {
             action: components["schemas"]["ColumnAction"];
             classification: components["schemas"]["ClassificationLabel"] | null;
@@ -2535,6 +2535,8 @@ export interface components {
         /** @enum {string} */
         NotificationDeliveryStatus: "delivered" | "failed" | "blocked";
         /** @enum {string} */
+        ParseErrorFallback: "null" | "redact" | "fail_run" | "keep";
+        /** @enum {string} */
         PartitionStatus: "pending" | "leased" | "completed" | "failed";
         PartitionWriteManifest: {
             artifact_ids: string[];
@@ -2542,6 +2544,12 @@ export interface components {
             partition_id: string;
             rows_in: number;
             rows_out: number;
+        };
+        PathRuleParam: {
+            action: components["schemas"]["ColumnAction"];
+            key_name?: string | null;
+            path: string;
+            transform_params?: components["schemas"]["TransformParams"] | null;
         };
         /** @enum {string} */
         Permission: "catalog:read" | "connections:manage" | "docs:write" | "classifications:review" | "classifications:rules_manage" | "samples:view_masked" | "samples:unmask" | "policies:author" | "policies:approve" | "pipelines:manage" | "pipelines:dry_run" | "runs:execute" | "keys:read" | "keys:manage" | "audit:read" | "users:manage" | "roles:manage" | "notifications:manage";
@@ -3240,6 +3248,8 @@ export interface components {
             mask_char?: string | null;
             max_days?: number | null;
             mode?: components["schemas"]["GeneralizeMode"] | null;
+            on_parse_error?: components["schemas"]["ParseErrorFallback"] | null;
+            path_rules?: components["schemas"]["PathRuleParam"][] | null;
             target_type?: components["schemas"]["LogicalTypeParam"] | null;
         };
         TransformPresetRecord: {

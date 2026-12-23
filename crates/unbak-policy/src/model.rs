@@ -178,6 +178,47 @@ pub enum GeneralizeMode {
     Bucket(i64),
 }
 
+/// Fallback behavior when a row's JSON or XML payload fails to parse during
+/// [`ColumnRule::JsonMask`] or [`ColumnRule::XmlMask`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParseErrorFallback {
+    /// Emit SQL `NULL` for the malformed row (default; safe for `lower-env`).
+    #[default]
+    Null,
+    /// Emit a fully redacted string for the malformed row (forbidden on `secret` in `lower-env`).
+    Redact,
+    /// Fail the pipeline run with a value-free parse error.
+    FailRun,
+    /// Pass the unmasked raw payload through unchanged (forbidden on `phi.direct`,
+    /// `free_text_possible_phi`, and `secret` in `lower-env`).
+    Keep,
+}
+
+impl ParseErrorFallback {
+    /// Canonical `snake_case` wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::Redact => "redact",
+            Self::FailRun => "fail_run",
+            Self::Keep => "keep",
+        }
+    }
+}
+
+/// A single path-targeted sub-rule inside [`ColumnRule::JsonMask`] or [`ColumnRule::XmlMask`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathMaskRule {
+    /// `JSONPath` (for `json_mask`, e.g. `$.patient.mrn`) or `XPath` (for `xml_mask`, e.g.
+    /// `//patient/mrn` or `//patient/@mrn`) expression targeting leaf values.
+    pub path: String,
+    /// Leaf scalar transformation rule applied to every matched value.
+    /// Nested [`ColumnRule::JsonMask`] and [`ColumnRule::XmlMask`] rules are forbidden.
+    pub rule: Box<ColumnRule>,
+}
+
 /// Transformation rule applied to an allow-listed column (plan §3.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -231,6 +272,22 @@ pub enum ColumnRule {
     },
     /// Cast values to another canonical [`LogicalType`].
     Cast(#[serde(with = "logical_type_serde")] LogicalType),
+    /// Path-targeted masking of JSON payloads using ordered `JSONPath` sub-rules.
+    JsonMask {
+        /// Ordered `JSONPath` leaf transformation rules (at least one required).
+        path_rules: Vec<PathMaskRule>,
+        /// Fallback applied when a row's JSON payload fails to parse.
+        #[serde(default)]
+        on_parse_error: ParseErrorFallback,
+    },
+    /// Path-targeted masking of XML payloads using ordered `XPath` sub-rules.
+    XmlMask {
+        /// Ordered `XPath` leaf transformation rules (at least one required).
+        path_rules: Vec<PathMaskRule>,
+        /// Fallback applied when a row's XML payload fails to parse.
+        #[serde(default)]
+        on_parse_error: ParseErrorFallback,
+    },
 }
 
 /// Row-level filtering or conditional column override rule (plan §3.3).

@@ -3,10 +3,54 @@ import type {
   FakeKind,
   GeneralizeMode,
   LogicalTypeParam,
+  ParseErrorFallback,
+  PathRuleParam,
   PolicyColumnRule,
   TransformParams,
   TransformPresetRecord,
 } from '../api/types';
+
+export const LEAF_COLUMN_ACTIONS: readonly ColumnAction[] = [
+  'keep',
+  'drop',
+  'null',
+  'redact',
+  'tokenize',
+  'fake',
+  'date_shift',
+  'generalize',
+  'cast',
+];
+
+export const PARSE_ERROR_FALLBACKS: readonly ParseErrorFallback[] = [
+  'null',
+  'redact',
+  'fail_run',
+  'keep',
+];
+
+export function formatParseErrorFallback(fallback: ParseErrorFallback): string {
+  switch (fallback) {
+    case 'null':
+      return 'Nullify (safe default)';
+    case 'redact':
+      return 'Redact entire payload';
+    case 'fail_run':
+      return 'Fail run';
+    case 'keep':
+      return 'Keep raw payload';
+  }
+}
+
+export function defaultPathRulesForAction(action: 'json_mask' | 'xml_mask'): PathRuleParam[] {
+  return [
+    {
+      path: action === 'json_mask' ? '$.patient.ssn' : '/record/patient/ssn',
+      action: 'redact',
+      transform_params: { mask_char: '*', keep_last: 4 },
+    },
+  ];
+}
 
 export const FAKE_KINDS: readonly FakeKind[] = [
   'first_name',
@@ -127,6 +171,31 @@ export function sanitizeTransformParamsForAction(
         clean.target_type = params.target_type;
       }
       break;
+    case 'json_mask':
+    case 'xml_mask': {
+      if (Array.isArray(params.path_rules)) {
+        clean.path_rules = params.path_rules.map((sub) => {
+          const leafAction: ColumnAction =
+            sub.action === 'json_mask' || sub.action === 'xml_mask' ? 'null' : sub.action;
+          const nextSub: PathRuleParam = {
+            path: sub.path,
+            action: leafAction,
+          };
+          if (actionSupportsKeyName(leafAction) && sub.key_name?.trim()) {
+            nextSub.key_name = sub.key_name.trim();
+          }
+          const subParams = sanitizeTransformParamsForAction(leafAction, sub.transform_params);
+          if (subParams) {
+            nextSub.transform_params = subParams;
+          }
+          return nextSub;
+        });
+      }
+      if (params.on_parse_error !== undefined && params.on_parse_error !== null) {
+        clean.on_parse_error = params.on_parse_error;
+      }
+      break;
+    }
     case 'keep':
     case 'drop':
     case 'null':
@@ -164,10 +233,19 @@ export function applyRuleActionChange(
       ? options.keyName?.trim() || null
       : (current.key_name ?? null)
     : null;
+  const sanitized = sanitizeTransformParamsForAction(nextAction, current.transform_params);
+  const nextTransformParams =
+    (nextAction === 'json_mask' || nextAction === 'xml_mask') &&
+    (!sanitized?.path_rules || sanitized.path_rules.length === 0)
+      ? {
+          path_rules: defaultPathRulesForAction(nextAction),
+          on_parse_error: sanitized?.on_parse_error ?? 'null',
+        }
+      : sanitized;
   return {
     action: nextAction,
     key_name: nextKeyName,
-    transform_params: sanitizeTransformParamsForAction(nextAction, current.transform_params),
+    transform_params: nextTransformParams,
     preset_id: null,
   };
 }
@@ -221,6 +299,13 @@ export function summarizeColumnParams(
     case 'cast': {
       return params?.target_type ? `Cast · ${formatLogicalTypeParam(params.target_type)}` : 'Auto';
     }
+    case 'json_mask':
+    case 'xml_mask': {
+      const count = params?.path_rules?.length ?? 0;
+      const fallback = params?.on_parse_error ?? 'null';
+      const pathLabel = `${count} ${count === 1 ? 'path' : 'paths'}`;
+      return `${pathLabel} · fallback: ${fallback}`;
+    }
     case 'keep':
     case 'drop':
     case 'null':
@@ -257,6 +342,12 @@ export function formatTransformParamsForDiff(params: TransformParams | null | un
   }
   if (params.target_type !== undefined && params.target_type !== null) {
     parts.push(`target_type=${formatLogicalTypeParam(params.target_type)}`);
+  }
+  if (params.path_rules && params.path_rules.length > 0) {
+    parts.push(`paths=[${params.path_rules.map((r) => `${r.path}:${r.action}`).join(', ')}]`);
+  }
+  if (params.on_parse_error !== undefined && params.on_parse_error !== null) {
+    parts.push(`on_parse_error=${params.on_parse_error}`);
   }
   return parts;
 }

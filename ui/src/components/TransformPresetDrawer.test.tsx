@@ -386,4 +386,56 @@ describe('TransformPresetDrawer', () => {
     expect(screen.getByRole('spinbutton', { name: 'Precision' })).not.toHaveAttribute('aria-label');
     expect(screen.getByRole('spinbutton', { name: 'Scale' })).not.toHaveAttribute('aria-label');
   });
+
+  it('renders json_mask Path Rules editor with add, reorder, delete, and lower-env parse error guardrails', async () => {
+    const user = userEvent.setup();
+    const { onUpdateColumn } = renderDrawer({
+      column: 'clinical_payload',
+      action: 'json_mask',
+      classification: 'phi.direct',
+      transform_params: {
+        path_rules: [
+          {
+            path: '$.patient.ssn',
+            action: 'redact',
+            transform_params: { mask_char: '*', keep_last: 4 },
+          },
+          {
+            path: '$.patient.dob',
+            action: 'date_shift',
+            key_name: 'hipaa-token-key',
+            transform_params: { max_days: 90 },
+          },
+        ],
+        on_parse_error: 'null',
+      },
+    });
+
+    expect(screen.getByTestId('semi-structured-path-rules')).toBeInTheDocument();
+    expect(screen.getByTestId('path-rule-0')).toBeInTheDocument();
+    expect(screen.getByTestId('path-rule-1')).toBeInTheDocument();
+
+    // `keep` fallback must be disabled for phi.direct in lower-env.
+    const fallbackSelect = screen.getByTestId('parse-error-fallback-select');
+    const keepOption = Array.from(fallbackSelect.querySelectorAll('option')).find(
+      (opt) => opt.value === 'keep',
+    );
+    expect(keepOption).toBeDefined();
+    expect(keepOption?.disabled).toBe(true);
+
+    // Add a new path rule.
+    await user.click(screen.getByTestId('add-path-rule-button'));
+    const addCall = onUpdateColumn.mock.calls.at(-1)?.[0] as Partial<PolicyColumnRule> | undefined;
+    expect(addCall?.transform_params?.path_rules?.map((r) => r.path)).toEqual([
+      '$.patient.ssn',
+      '$.patient.dob',
+      '$.patient.name',
+    ]);
+
+    // Move second rule up.
+    await user.click(screen.getByRole('button', { name: 'Move path rule 2 up' }));
+    const moveCall = onUpdateColumn.mock.calls.at(-1)?.[0] as Partial<PolicyColumnRule> | undefined;
+    expect(moveCall?.transform_params?.path_rules?.[0]?.path).toBe('$.patient.dob');
+    expect(moveCall?.transform_params?.path_rules?.[1]?.path).toBe('$.patient.ssn');
+  });
 });

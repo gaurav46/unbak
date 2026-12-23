@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
 pub use unbak_keys::PqcEncryptedEnvelope;
-pub use unbak_policy::{FakeKind, GeneralizeMode};
+pub use unbak_policy::{FakeKind, GeneralizeMode, ParseErrorFallback};
 use unbak_types::LogicalType;
 
 /// Granular control-plane permissions evaluated deny-by-default (ADR 0006 & ADR 0012).
@@ -1925,6 +1925,10 @@ pub enum ColumnAction {
     Generalize,
     /// Type cast.
     Cast,
+    /// Path-targeted JSON document masking (`JSONPath` sub-rules).
+    JsonMask,
+    /// Path-targeted XML document masking (`XPath` sub-rules).
+    XmlMask,
 }
 
 impl ColumnAction {
@@ -1940,6 +1944,8 @@ impl ColumnAction {
             Self::DateShift => "date_shift",
             Self::Generalize => "generalize",
             Self::Cast => "cast",
+            Self::JsonMask => "json_mask",
+            Self::XmlMask => "xml_mask",
         }
     }
 }
@@ -2031,6 +2037,23 @@ impl LogicalTypeParam {
     }
 }
 
+/// Single ordered path-targeted sub-rule inside [`TransformParams::path_rules`] for
+/// [`ColumnAction::JsonMask`] (`JSONPath`) or [`ColumnAction::XmlMask`] (`XPath`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PathRuleParam {
+    /// `JSONPath` (for `json_mask`, e.g. `$.patient.ssn`) or `XPath` (for `xml_mask`, e.g. `/record/patient/ssn`).
+    pub path: String,
+    /// Leaf scalar transformation action (`json_mask` and `xml_mask` cannot be nested).
+    pub action: ColumnAction,
+    /// Optional logical key reference name for keyed leaf actions (`tokenize`, `fake`, `date_shift`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Optional typed transform parameters for the leaf `action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<Box<TransformParams>>,
+}
+
 /// Typed transform parameters for a [`PolicyColumnRule`] or [`TransformPresetRecord`].
 ///
 /// Only the fields matching the column's [`ColumnAction`] may be populated:
@@ -2040,6 +2063,7 @@ impl LogicalTypeParam {
 /// - `date_shift`: `max_days`, `generalize_over_89`
 /// - `generalize`: `mode`
 /// - `cast`: `target_type`
+/// - `json_mask` / `xml_mask`: `path_rules`, `on_parse_error`
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TransformParams {
@@ -2068,6 +2092,12 @@ pub struct TransformParams {
     /// Destination canonical logical type for `cast`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_type: Option<LogicalTypeParam>,
+    /// Ordered path-targeted leaf masking rules for `json_mask` / `xml_mask`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_rules: Option<Vec<PathRuleParam>>,
+    /// Fallback behavior when a non-null JSON or XML cell fails to parse (default: `null`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_parse_error: Option<ParseErrorFallback>,
 }
 
 impl TransformParams {
@@ -2082,6 +2112,8 @@ impl TransformParams {
             && self.generalize_over_89.is_none()
             && self.mode.is_none()
             && self.target_type.is_none()
+            && self.path_rules.is_none()
+            && self.on_parse_error.is_none()
     }
 }
 

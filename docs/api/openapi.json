@@ -967,7 +967,9 @@
           "fake",
           "date_shift",
           "generalize",
-          "cast"
+          "cast",
+          "json_mask",
+          "xml_mask"
         ],
         "type": "string"
       },
@@ -3056,6 +3058,15 @@
         ],
         "type": "string"
       },
+      "ParseErrorFallback": {
+        "enum": [
+          "null",
+          "redact",
+          "fail_run",
+          "keep"
+        ],
+        "type": "string"
+      },
       "PartitionStatus": {
         "enum": [
           "pending",
@@ -3095,6 +3106,39 @@
           "rows_out",
           "bytes_written",
           "artifact_ids"
+        ],
+        "type": "object"
+      },
+      "PathRuleParam": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "path",
+          "action"
         ],
         "type": "object"
       },
@@ -5983,6 +6027,31 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/GeneralizeMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "on_parse_error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ParseErrorFallback"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "path_rules": {
+            "oneOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/PathRuleParam"
+                },
+                "maxItems": 64,
+                "minItems": 1,
+                "type": "array"
               },
               {
                 "type": "null"

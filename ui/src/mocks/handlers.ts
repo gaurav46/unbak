@@ -4759,7 +4759,21 @@ export const handlers: HttpHandler[] = [
       }
       if (inputs.length === 0) {
         const masked = suggestion?.masked_samples ?? approvedMrn?.masked;
-        if (masked && masked.length > 0) {
+        if (colRule.action === 'json_mask') {
+          sampleSource = 'synthetic';
+          inputs = [
+            '{"patient":{"name":"Jane Doe","ssn":"123-45-6789","dob":"1984-06-15"},"encounter_id":"ENC-4012"}',
+            '{"patient":{"name":"John Smith","ssn":"987-65-4321","dob":"1971-11-03"},"encounter_id":"ENC-4013"}',
+            '{"patient":{"name":"Maria Garcia","ssn":"555-23-8901","dob":"1992-02-28"},"encounter_id":"ENC-4014"}',
+          ];
+        } else if (colRule.action === 'xml_mask') {
+          sampleSource = 'synthetic';
+          inputs = [
+            '<record><patient><name>Jane Doe</name><ssn>123-45-6789</ssn><dob>1984-06-15</dob></patient><encounter_id>ENC-4012</encounter_id></record>',
+            '<record><patient><name>John Smith</name><ssn>987-65-4321</ssn><dob>1971-11-03</dob></patient><encounter_id>ENC-4013</encounter_id></record>',
+            '<record><patient><name>Maria Garcia</name><ssn>555-23-8901</ssn><dob>1992-02-28</dob></patient><encounter_id>ENC-4014</encounter_id></record>',
+          ];
+        } else if (masked && masked.length > 0) {
           sampleSource = 'catalog_masked';
           inputs = masked.slice(0, 10);
         } else {
@@ -6987,6 +7001,125 @@ function mockTransformSamples(
       }
       case 'cast':
         return { input, output: String(input) };
+      case 'json_mask': {
+        const fallback = params?.on_parse_error ?? 'null';
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(input);
+        } catch {
+          if (fallback === 'keep') return { input, output: input };
+          if (fallback === 'redact') {
+            return { input, output: input.replace(/[a-zA-Z0-9]/g, '*') };
+          }
+          return { input, output: null };
+        }
+        const applyJsonPath = (
+          node: unknown,
+          segments: string[],
+          subAction: ColumnAction,
+          subKeyName: string,
+          subParams: TransformParams | null,
+        ): unknown => {
+          if (segments.length === 0) {
+            if (node === null || node === undefined) return node;
+            const rawStr = typeof node === 'string' ? node : JSON.stringify(node);
+            const [res] = mockTransformSamples(
+              policyId,
+              tableRef,
+              column,
+              subAction,
+              'utf8',
+              entityType,
+              subKeyName,
+              [rawStr],
+              subParams,
+            );
+            return res?.output ?? null;
+          }
+          const [head, ...rest] = segments;
+          if (Array.isArray(node) && (head === '*' || /^\d+$/.test(head ?? ''))) {
+            const items: unknown[] = node;
+            return items.map((item, i) =>
+              head === '*' || String(i) === head
+                ? applyJsonPath(item, rest, subAction, subKeyName, subParams)
+                : item,
+            );
+          }
+          if (node && typeof node === 'object' && !Array.isArray(node)) {
+            const obj = { ...(node as Record<string, unknown>) };
+            if (head === '*') {
+              for (const k of Object.keys(obj)) {
+                obj[k] = applyJsonPath(obj[k], rest, subAction, subKeyName, subParams);
+              }
+            } else if (head && head in obj) {
+              if (rest.length === 0 && subAction === 'drop') {
+                delete obj[head];
+              } else {
+                obj[head] = applyJsonPath(obj[head], rest, subAction, subKeyName, subParams);
+              }
+            }
+            return obj;
+          }
+          return node;
+        };
+        let doc = parsed;
+        for (const sub of params?.path_rules ?? []) {
+          const cleanedPath = sub.path.trim().replace(/^\$\.?/, '');
+          const segments = cleanedPath
+            .replace(/\[(\*|\d+)\]/g, '.$1')
+            .split('.')
+            .filter((s) => s.length > 0);
+          doc = applyJsonPath(
+            doc,
+            segments,
+            sub.action,
+            sub.key_name?.trim() || keyName,
+            sub.transform_params ?? null,
+          );
+        }
+        return { input, output: JSON.stringify(doc) };
+      }
+      case 'xml_mask': {
+        const fallback = params?.on_parse_error ?? 'null';
+        if (!input.trim().startsWith('<')) {
+          if (fallback === 'keep') return { input, output: input };
+          if (fallback === 'redact') {
+            return { input, output: input.replace(/[a-zA-Z0-9]/g, '*') };
+          }
+          return { input, output: null };
+        }
+        let xmlOut = input;
+        for (const sub of params?.path_rules ?? []) {
+          const leafTag = sub.path
+            .trim()
+            .split('/')
+            .filter((s) => s.length > 0)
+            .at(-1)
+            ?.replace(/\[.*\]$/, '');
+          if (!leafTag || leafTag.startsWith('@')) continue;
+          const escapedTag = leafTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const tagRegex = new RegExp(
+            `(<${escapedTag}(?:\\s[^>]*)?>)([^<]*)(</${escapedTag}>)`,
+            'g',
+          );
+          xmlOut = xmlOut.replace(tagRegex, (_m, open: string, text: string, close: string) => {
+            if (sub.action === 'drop') return '';
+            const [res] = mockTransformSamples(
+              policyId,
+              tableRef,
+              column,
+              sub.action,
+              'utf8',
+              entityType,
+              sub.key_name?.trim() || keyName,
+              [text],
+              sub.transform_params ?? null,
+            );
+            return `${open}${res?.output ?? ''}${close}`;
+          });
+        }
+        return { input, output: xmlOut };
+      }
     }
   });
 }

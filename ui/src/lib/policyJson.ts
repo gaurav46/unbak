@@ -4,6 +4,8 @@ import type {
   FakeKind,
   GeneralizeMode,
   LogicalTypeParam,
+  ParseErrorFallback,
+  PathRuleParam,
   PolicyColumnRule,
   PolicyDefinition,
   PolicyExport,
@@ -11,7 +13,12 @@ import type {
   PolicyTableRule,
   TransformParams,
 } from '../api/types';
-import { FAKE_KINDS, SIMPLE_CAST_TYPES } from './transformParams';
+import {
+  FAKE_KINDS,
+  LEAF_COLUMN_ACTIONS,
+  PARSE_ERROR_FALLBACKS,
+  SIMPLE_CAST_TYPES,
+} from './transformParams';
 
 export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'keep',
@@ -23,10 +30,12 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'date_shift',
   'generalize',
   'cast',
+  'json_mask',
+  'xml_mask',
 ];
 
 export const POLICY_ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
-  (action) => action !== 'drop',
+  (action) => action !== 'drop' && action !== 'json_mask' && action !== 'xml_mask',
 );
 
 export const POLICY_CLASSIFICATION_LABELS: readonly ClassificationLabel[] = [
@@ -52,6 +61,8 @@ const ROW_OVERRIDE_ACTION_SET: ReadonlySet<string> = new Set(POLICY_ROW_OVERRIDE
 const CLASSIFICATION_LABEL_SET: ReadonlySet<string> = new Set(POLICY_CLASSIFICATION_LABELS);
 const FAKE_KIND_SET: ReadonlySet<string> = new Set(FAKE_KINDS);
 const SIMPLE_CAST_TYPE_SET: ReadonlySet<string> = new Set(SIMPLE_CAST_TYPES);
+const LEAF_ACTION_SET: ReadonlySet<string> = new Set(LEAF_COLUMN_ACTIONS);
+const PARSE_ERROR_FALLBACK_SET: ReadonlySet<string> = new Set(PARSE_ERROR_FALLBACKS);
 const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'mask_char',
   'keep_last',
@@ -61,6 +72,14 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'generalize_over_89',
   'mode',
   'target_type',
+  'path_rules',
+  'on_parse_error',
+]);
+const ALLOWED_PATH_RULE_KEYS: ReadonlySet<string> = new Set([
+  'path',
+  'action',
+  'key_name',
+  'transform_params',
 ]);
 
 function validateGeneralizeMode(
@@ -206,6 +225,77 @@ function validateTransformParams(
     const typeRes = validateLogicalTypeParam(raw.target_type, context);
     if (!typeRes.ok) return typeRes;
     params.target_type = typeRes.value;
+  }
+  if (raw.path_rules !== undefined && raw.path_rules !== null) {
+    if (!Array.isArray(raw.path_rules) || raw.path_rules.length === 0) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.path_rules for ${context}: expected a non-empty array.`,
+      };
+    }
+    const rules: PathRuleParam[] = [];
+    for (let idx = 0; idx < raw.path_rules.length; idx += 1) {
+      const entry: unknown = raw.path_rules[idx];
+      const entryCtx = `${context}.path_rules[${idx}]`;
+      if (!isRecord(entry)) {
+        return {
+          ok: false,
+          error: `Invalid ${entryCtx}: expected an object.`,
+        };
+      }
+      for (const k of Object.keys(entry)) {
+        if (FORBIDDEN_OBJECT_KEYS.has(k) || !ALLOWED_PATH_RULE_KEYS.has(k)) {
+          return {
+            ok: false,
+            error: `Unknown field "${k}" in ${entryCtx}.`,
+          };
+        }
+      }
+      if (!isNonEmptyString(entry.path)) {
+        return {
+          ok: false,
+          error: `Invalid ${entryCtx}.path: expected a non-empty string.`,
+        };
+      }
+      if (typeof entry.action !== 'string' || !LEAF_ACTION_SET.has(entry.action)) {
+        return {
+          ok: false,
+          error: `Invalid ${entryCtx}.action "${describeValue(entry.action)}": expected a leaf scalar action.`,
+        };
+      }
+      if (!isOptionalNullableString(entry.key_name)) {
+        return {
+          ok: false,
+          error: `Invalid ${entryCtx}.key_name: expected a string or null.`,
+        };
+      }
+      const subParamsRes = validateTransformParams(entry.transform_params, entryCtx);
+      if (!subParamsRes.ok) return subParamsRes;
+      const rule: PathRuleParam = {
+        path: entry.path,
+        action: entry.action as ColumnAction,
+      };
+      if (entry.key_name !== undefined && entry.key_name !== null) {
+        rule.key_name = entry.key_name;
+      }
+      if (subParamsRes.value) {
+        rule.transform_params = subParamsRes.value;
+      }
+      rules.push(rule);
+    }
+    params.path_rules = rules;
+  }
+  if (raw.on_parse_error !== undefined && raw.on_parse_error !== null) {
+    if (
+      typeof raw.on_parse_error !== 'string' ||
+      !PARSE_ERROR_FALLBACK_SET.has(raw.on_parse_error)
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.on_parse_error "${describeValue(raw.on_parse_error)}" for ${context}.`,
+      };
+    }
+    params.on_parse_error = raw.on_parse_error as ParseErrorFallback;
   }
   return { ok: true, value: Object.keys(params).length > 0 ? params : null };
 }
