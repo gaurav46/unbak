@@ -269,4 +269,132 @@ describe('runMetrics', () => {
     expect(fullAtT2[0]!.rowsPerSec).toBe(activeT2.rowsPerSec);
     expect(fullAtT2[0]!.mbPerSec).toBe(activeT2.mbPerSec);
   });
+
+  it('freezes duration and throughput at runFinishedAt on aborted runs with unfinished partitions', () => {
+    const partitions: RunPartition[] = [
+      makePartition({
+        id: 'abort-1',
+        partition_id: 'orders-0',
+        table_schema: 'public',
+        table_name: 'orders',
+        status: 'completed',
+        started_at: '2026-12-23T10:00:00Z',
+        finished_at: '2026-12-23T10:00:30Z',
+        write_manifest: {
+          partition_id: 'orders-0',
+          rows_in: 600_000,
+          rows_out: 600_000,
+          bytes_written: 60 * 1024 * 1024,
+          artifact_ids: ['a1'],
+        },
+      }),
+      makePartition({
+        id: 'abort-2',
+        partition_id: 'orders-1',
+        table_schema: 'public',
+        table_name: 'orders',
+        status: 'pending',
+        started_at: '2026-12-23T10:00:20Z',
+        finished_at: null,
+      }),
+    ];
+
+    const runContext = {
+      runStatus: 'aborted' as const,
+      runFinishedAt: '2026-12-23T10:01:00Z',
+    };
+
+    const staticRollups = buildStaticTableRollups(partitions, runContext);
+    expect(staticRollups).toHaveLength(1);
+    expect(staticRollups[0]!.allTerminal).toBe(false);
+    expect(staticRollups[0]!.latestFinishedAt).toBe('2026-12-23T10:01:00Z');
+    expect(staticRollups[0]!.latestFinishMs).toBe(Date.parse('2026-12-23T10:01:00Z'));
+
+    // Evaluating metrics across widely spaced timestamps stays frozen at runFinishedAt.
+    const earlyMetrics = evaluateTableRollupMetrics(
+      staticRollups[0]!,
+      Date.parse('2026-12-23T10:02:00Z'),
+    );
+    const laterMetrics = evaluateTableRollupMetrics(
+      staticRollups[0]!,
+      Date.parse('2026-12-23T12:00:00Z'),
+    );
+    expect(earlyMetrics).toEqual(laterMetrics);
+    expect(earlyMetrics.elapsedSeconds).toBe(60);
+    expect(earlyMetrics.rowsPerSec).toBe('10,000 rows/s');
+    expect(earlyMetrics.mbPerSec).toBe('1.0 MB/s');
+
+    // buildTableRollups forwards runContext with identical behavior.
+    const laterRollups = buildTableRollups(
+      partitions,
+      Date.parse('2026-12-23T12:00:00Z'),
+      runContext,
+    );
+    expect(laterRollups[0]!.elapsedSeconds).toBe(60);
+    expect(laterRollups[0]!.rowsPerSec).toBe('10,000 rows/s');
+    expect(laterRollups[0]!.mbPerSec).toBe('1.0 MB/s');
+    expect(laterRollups[0]!.latestFinishedAt).toBe('2026-12-23T10:01:00Z');
+
+    // Uses latestFinishedAt if a partition finished after runFinishedAt.
+    const lateFinishRollups = buildTableRollups(partitions, Date.parse('2026-12-23T12:00:00Z'), {
+      runStatus: 'aborted',
+      runFinishedAt: '2026-12-23T10:00:20Z',
+    });
+    expect(lateFinishRollups[0]!.elapsedSeconds).toBe(30);
+    expect(lateFinishRollups[0]!.latestFinishedAt).toBe('2026-12-23T10:00:30Z');
+
+    // Clamps to 0 if runFinishedAt precedes earliestStartedAt.
+    const skewedRollups = buildTableRollups(
+      [
+        makePartition({
+          id: 'skew-1',
+          table_schema: 'public',
+          table_name: 'events',
+          status: 'pending',
+          started_at: '2026-12-23T10:00:30Z',
+          finished_at: null,
+        }),
+      ],
+      Date.parse('2026-12-23T10:05:00Z'),
+      {
+        runStatus: 'aborted',
+        runFinishedAt: '2026-12-23T10:00:10Z',
+      },
+    );
+    expect(skewedRollups[0]!.elapsedSeconds).toBe(0);
+  });
+
+  it('classifies tables with active backed-off pending partitions and zero failures as running', () => {
+    const partitions: RunPartition[] = [
+      makePartition({
+        id: 'backoff-1',
+        partition_id: 'patients-0',
+        table_schema: 'dbo',
+        table_name: 'Patients',
+        status: 'pending',
+        attempts: 2,
+        max_attempts: 5,
+        next_attempt_at: '2026-12-23T10:01:30Z',
+        error_kind: 'transient',
+        started_at: '2026-12-23T10:00:00Z',
+        finished_at: null,
+      }),
+    ];
+
+    const activeRollups = buildTableRollups(partitions, Date.parse('2026-12-23T10:01:00Z'), {
+      runStatus: 'running',
+      runFinishedAt: null,
+    });
+    expect(activeRollups).toHaveLength(1);
+    expect(activeRollups[0]!.status).toBe('running');
+    expect(activeRollups[0]!.elapsedSeconds).toBe(60);
+
+    // On an aborted run, a backed-off pending partition is no longer actively running.
+    const abortedRollups = buildTableRollups(partitions, Date.parse('2026-12-23T10:10:00Z'), {
+      runStatus: 'aborted',
+      runFinishedAt: '2026-12-23T10:01:15Z',
+    });
+    expect(abortedRollups[0]!.status).toBe('pending');
+    expect(abortedRollups[0]!.elapsedSeconds).toBe(75);
+  });
 });

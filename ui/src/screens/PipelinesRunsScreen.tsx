@@ -2985,10 +2985,10 @@ function formatBackoffSchedulePreview(
   return `Exponential backoff with jitter: ${delays.join(', ')}${suffix}`;
 }
 
-function formatRetryCountdown(nextAttemptAt: string, nowMs: number): string {
+function formatRetryCountdown(nextAttemptAt: string, nowMs?: number): string {
   const targetMs = Date.parse(nextAttemptAt);
   if (!Number.isFinite(targetMs)) return 'scheduled';
-  const remainingSecs = Math.ceil((targetMs - nowMs) / 1000);
+  const remainingSecs = Math.ceil((targetMs - (nowMs ?? Date.now())) / 1000);
   if (remainingSecs <= 0) return 'due now';
   if (remainingSecs < 60) return `in ${remainingSecs}s`;
   if (remainingSecs < 3600) {
@@ -4271,7 +4271,11 @@ const TableRollupDurationCell = memo(function TableRollupDurationCell({
   table: StaticTableRollup;
   runActive: boolean;
 }) {
-  const isLive = runActive && !table.allTerminal && table.earliestStartMs !== null;
+  const isLive =
+    runActive &&
+    !table.allTerminal &&
+    table.earliestStartMs !== null &&
+    table.latestFinishMs === null;
   const nowMs = useLiveClock(isLive);
   const { elapsedSeconds } = evaluateTableRollupMetrics(table, isLive ? nowMs : undefined);
   return (
@@ -4292,6 +4296,7 @@ const TableRollupThroughputCell = memo(function TableRollupThroughputCell({
     runActive &&
     !table.allTerminal &&
     table.earliestStartMs !== null &&
+    table.latestFinishMs === null &&
     (table.rowsOut > 0 || table.bytesWritten > 0);
   const nowMs = useLiveClock(isLive);
   const { rowsPerSec, mbPerSec } = evaluateTableRollupMetrics(table, isLive ? nowMs : undefined);
@@ -4326,11 +4331,13 @@ const PartitionDurationValue = memo(function PartitionDurationValue({
 
 const RetryCountdownLabel = memo(function RetryCountdownLabel({
   nextAttemptAt,
+  active,
 }: {
   nextAttemptAt: string;
+  active: boolean;
 }) {
-  const nowMs = useLiveClock(true);
-  return <>retrying · {formatRetryCountdown(nextAttemptAt, nowMs)}</>;
+  const nowMs = useLiveClock(active);
+  return <>retrying · {formatRetryCountdown(nextAttemptAt, active ? nowMs : undefined)}</>;
 });
 
 interface RunDetailProps {
@@ -4373,12 +4380,20 @@ function RunDetail({
   const [isPrinting, setIsPrinting] = useState(false);
   const runActive = run ? isRunActive(run) : false;
   const runPartitions = run?.partitions;
+  const runStatus = run?.status;
+  const runFinishedAt = run?.finished_at;
 
   const partitionSummary = useMemo(() => summarizeRunPartitions(runPartitions), [runPartitions]);
 
   const tableRollups = useMemo(
-    () => (runPartitions ? buildStaticTableRollups(runPartitions) : EMPTY_STATIC_TABLE_ROLLUPS),
-    [runPartitions],
+    () =>
+      runPartitions
+        ? buildStaticTableRollups(runPartitions, {
+            runStatus,
+            runFinishedAt,
+          })
+        : EMPTY_STATIC_TABLE_ROLLUPS,
+    [runPartitions, runStatus, runFinishedAt],
   );
 
   useEffect(() => {
@@ -5093,6 +5108,7 @@ function RunDetail({
                                                         {isRetrying && p.next_attempt_at ? (
                                                           <RetryCountdownLabel
                                                             nextAttemptAt={p.next_attempt_at}
+                                                            active={runActive}
                                                           />
                                                         ) : (
                                                           p.status
@@ -5106,7 +5122,9 @@ function RunDetail({
                                                     <td className="px-3 py-2 text-right tabular-nums whitespace-nowrap">
                                                       <PartitionDurationValue
                                                         startedAt={p.started_at}
-                                                        finishedAt={p.finished_at}
+                                                        finishedAt={
+                                                          p.finished_at ?? run.finished_at
+                                                        }
                                                         runActive={runActive}
                                                       />
                                                     </td>

@@ -6486,4 +6486,105 @@ describe('PipelinesRunsScreen', () => {
       vi.useRealTimers();
     }
   });
+
+  it('caps table and partition durations at run.finished_at with zero 1-second intervals on aborted runs', async () => {
+    setRunPollIntervalMs(60_000);
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    vi.setSystemTime(Date.parse('2026-12-23T12:00:00.000Z'));
+
+    const runId = '00000000-0000-4000-800d-000000009703';
+    const abortedRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      status: 'aborted',
+      read_mode: 'selective',
+      partitions_total: 2,
+      partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
+      rows_in: 60_000,
+      rows_out: 60_000,
+      bytes_written: 6 * 1024 * 1024,
+      key_versions: { hmac: 3 },
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-23T10:00:00.000Z',
+      finished_at: '2026-12-23T10:01:00.000Z',
+      commit_id: null,
+      stage_id: 'stage-9703',
+      partitions: [
+        {
+          id: '00000000-0000-4000-8008-000000009720',
+          run_id: runId,
+          partition_id: 'dbo.Claims#0',
+          table_schema: 'dbo',
+          table_name: 'Claims',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:00:00.000Z',
+          finished_at: '2026-12-23T10:00:25.000Z',
+          write_manifest: {
+            partition_id: 'dbo.Claims#0',
+            rows_in: 60_000,
+            rows_out: 60_000,
+            bytes_written: 6 * 1024 * 1024,
+            artifact_ids: ['claims-0'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-8008-000000009721',
+          run_id: runId,
+          partition_id: 'dbo.Claims#1',
+          table_schema: 'dbo',
+          table_name: 'Claims',
+          spec: {},
+          status: 'pending',
+          attempts: 2,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: '2026-12-23T10:01:30.000Z',
+          checkpoint: null,
+          error_kind: 'transient',
+          error_detail: 'aborted while waiting for retry backoff',
+          started_at: '2026-12-23T10:00:20.000Z',
+          finished_at: null,
+          write_manifest: null,
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([abortedRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(abortedRun)),
+    );
+
+    const setIntervalSpy = vi.spyOn(window, 'setInterval');
+    try {
+      renderAppAs('riley.operator', 'pipelines');
+
+      const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+      // Table rollup duration is capped at run.finished_at (1m 0s) and unfinished partition at 40s.
+      expect(await within(detail).findByText('dbo.Claims#1')).toBeInTheDocument();
+      expect(within(detail).getByText('40s')).toBeInTheDocument();
+      expect(within(detail).getAllByText('1,000 rows/s').length).toBeGreaterThan(0);
+
+      // Even with a backed-off pending partition, aborted runs register zero 1-second intervals.
+      const oneSecondIntervals = setIntervalSpy.mock.calls.filter(([, delay]) => delay === 1_000);
+      expect(oneSecondIntervals).toHaveLength(0);
+    } finally {
+      setIntervalSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });

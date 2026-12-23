@@ -133,7 +133,15 @@ export function formatRunThroughput(
   return formatThroughputValues(run.rows_out, run.bytes_written, elapsed);
 }
 
-export function buildStaticTableRollups(partitions: readonly RunPartition[]): StaticTableRollup[] {
+interface TableRollupRunContext {
+  runStatus?: Run['status'];
+  runFinishedAt?: string | null;
+}
+
+export function buildStaticTableRollups(
+  partitions: readonly RunPartition[],
+  runContext?: TableRollupRunContext,
+): StaticTableRollup[] {
   const groups = new Map<string, RunPartition[]>();
   for (const part of partitions) {
     const key = `${part.table_schema}.${part.table_name}`;
@@ -144,6 +152,10 @@ export function buildStaticTableRollups(partitions: readonly RunPartition[]): St
       groups.set(key, [part]);
     }
   }
+
+  const isRunAborted = runContext?.runStatus === 'aborted';
+  const runFinishedAt = runContext?.runFinishedAt ?? null;
+  const runFinishedMs = parseTimestampMs(runFinishedAt);
 
   const rollups: StaticTableRollup[] = [];
   for (const [tableKey, groupParts] of groups) {
@@ -200,7 +212,9 @@ export function buildStaticTableRollups(partitions: readonly RunPartition[]): St
     const status: TableRollupStatus =
       failedPartitions > 0
         ? 'failed'
-        : leasedPartitions > 0 || (completedPartitions > 0 && pendingPartitions > 0)
+        : leasedPartitions > 0 ||
+            (!isRunAborted && hasRetryingPartitions) ||
+            (completedPartitions > 0 && pendingPartitions > 0)
           ? 'running'
           : totalPartitions > 0 && completedPartitions === totalPartitions
             ? 'completed'
@@ -208,6 +222,21 @@ export function buildStaticTableRollups(partitions: readonly RunPartition[]): St
 
     const allTerminal =
       totalPartitions > 0 && completedPartitions + failedPartitions === totalPartitions;
+
+    const effectiveEndAt: string | null = allTerminal
+      ? latestFinishedAt
+      : runFinishedMs !== null
+        ? latestFinishMs !== null && latestFinishMs > runFinishedMs
+          ? latestFinishedAt
+          : runFinishedAt
+        : null;
+    const effectiveEndMs: number | null = allTerminal
+      ? latestFinishMs
+      : runFinishedMs !== null
+        ? latestFinishMs !== null && latestFinishMs > runFinishedMs
+          ? latestFinishMs
+          : runFinishedMs
+        : null;
 
     rollups.push({
       tableKey,
@@ -225,8 +254,8 @@ export function buildStaticTableRollups(partitions: readonly RunPartition[]): St
       bytesWritten,
       earliestStartedAt,
       earliestStartMs,
-      latestFinishedAt: allTerminal ? latestFinishedAt : null,
-      latestFinishMs: allTerminal ? latestFinishMs : null,
+      latestFinishedAt: effectiveEndAt,
+      latestFinishMs: effectiveEndMs,
       allTerminal,
       hasRetryingPartitions,
       failedPartitionIds,
@@ -256,6 +285,8 @@ export function evaluateTableRollupMetrics(
         rollup.latestFinishMs !== null
           ? Math.max(0, (rollup.latestFinishMs - rollup.earliestStartMs) / 1000)
           : null;
+    } else if (rollup.latestFinishMs !== null) {
+      elapsedSeconds = Math.max(0, (rollup.latestFinishMs - rollup.earliestStartMs) / 1000);
     } else {
       const endMs = nowMs ?? Date.now();
       elapsedSeconds = Number.isFinite(endMs)
@@ -280,8 +311,9 @@ export function evaluateTableRollupMetrics(
 export function buildTableRollups(
   partitions: readonly RunPartition[],
   nowMs?: number,
+  runContext?: TableRollupRunContext,
 ): TableRollup[] {
-  return buildStaticTableRollups(partitions).map((rollup) => {
+  return buildStaticTableRollups(partitions, runContext).map((rollup) => {
     const metrics = evaluateTableRollupMetrics(rollup, nowMs);
     return {
       tableKey: rollup.tableKey,
