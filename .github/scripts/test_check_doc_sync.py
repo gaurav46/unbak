@@ -39,6 +39,46 @@ def _create_valid_fixture(root: Path) -> None:
         "/SECURITY.md @maintainer\n",
     )
     _write(root, "SECURITY.md", "# Security\n")
+    _write(
+        root,
+        "Cargo.toml",
+        "[workspace]\n"
+        'members = [\n'
+        '  "crates/unbak-server",\n'
+        '  "crates/unbak-worker",\n'
+        "]\n"
+        'exclude = ["fuzz"]\n',
+    )
+    _write(
+        root,
+        "crates/unbak-server/Cargo.toml",
+        "[package]\n"
+        'name = "unbak-server"\n'
+        'version = "0.1.0"\n\n'
+        "[[bench]]\n"
+        'name = "list_runs_latency"\n'
+        "harness = false\n",
+    )
+    _write(
+        root,
+        "crates/unbak-worker/Cargo.toml",
+        "[package]\n"
+        'name = "unbak-worker"\n'
+        'version = "0.1.0"\n\n'
+        "[[bench]]\n"
+        'name = "deid_pipeline_overlap"\n'
+        "harness = false\n",
+    )
+    _write(
+        root,
+        "fuzz/Cargo.toml",
+        "[package]\n"
+        'name = "unbak-fuzz"\n'
+        'version = "0.1.0"\n\n'
+        "[[bench]]\n"
+        'name = "fuzz_only_bench"\n'
+        "harness = false\n",
+    )
     _write(root, "crates/source-postgres/src/lib.rs", "// postgres\n")
     _write(root, "crates/unbak-server/src/auth.rs", "// auth\n")
     _write(
@@ -147,7 +187,12 @@ def _create_valid_fixture(root: Path) -> None:
         "Start `unbak-server` with `--cors-origin http://localhost:5173` when using the Vite proxy.\n\n"
         "### 5.5 Local infrastructure (Docker Compose)\n\n"
         "#### The whole stack in containers\n\n"
-        "`deploy/docker-compose.yml` omits `--cors-origin`, so `/api/events/ws` upgrades return HTTP 403.\n",
+        "`deploy/docker-compose.yml` omits `--cors-origin`, so `/api/events/ws` upgrades return HTTP 403.\n\n"
+        "### 6.5 Benchmarks (optional)\n\n"
+        "```bash\n"
+        "cargo bench -p unbak-server --bench list_runs_latency\n"
+        "cargo bench -p unbak-worker --bench deid_pipeline_overlap\n"
+        "```\n",
     )
     _write(
         root,
@@ -544,6 +589,7 @@ class CheckDocSyncTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
         self.assertIn("Doc-sync contract check passed", proc.stdout)
         self.assertIn("17 migration(s)", proc.stdout)
+        self.assertIn("16 workspace benchmark(s)", proc.stdout)
 
     def test_valid_fixture_passes_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -571,6 +617,7 @@ class CheckDocSyncTest(unittest.TestCase):
             self.assertIn("3 UI proxy CORS doc(s)", proc.stdout)
             self.assertIn("8 UI CI command(s)", proc.stdout)
             self.assertIn("2 migration(s)", proc.stdout)
+            self.assertIn("2 workspace benchmark(s)", proc.stdout)
 
     def test_codeowners_missing_directory_pattern_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1810,6 +1857,75 @@ struct SampleArgs {
                 msg=f"unexpected errors: {errors}",
             )
 
+    def test_workspace_benchmarks_missing_target_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "crates/unbak-worker/Cargo.toml",
+                "[package]\n"
+                'name = "unbak-worker"\n'
+                'version = "0.1.0"\n\n'
+                "[[bench]]\n"
+                'name = "deid_pipeline_overlap"\n'
+                "harness = false\n\n"
+                "[[bench]]\n"
+                'name = "subset_hot_path"\n'
+                "harness = false\n",
+            )
+            count, errors = check_doc_sync.check_workspace_benchmarks(root)
+            self.assertEqual(count, 3)
+            self.assertEqual(len(errors), 1, msg=f"unexpected errors: {errors}")
+            self.assertIn("docs/DEVELOPMENT.md", errors[0])
+            self.assertIn("cargo bench -p unbak-worker --bench subset_hot_path", errors[0])
+
+    def test_workspace_benchmarks_stale_documented_target_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "docs/DEVELOPMENT.md",
+                "### 6.5 Benchmarks (optional)\n\n"
+                "```bash\n"
+                "cargo bench -p unbak-server --bench list_runs_latency\n"
+                "cargo bench -p unbak-worker --bench deid_pipeline_overlap\n"
+                "cargo bench -p unbak-worker --bench removed_bench\n"
+                "```\n",
+            )
+            count, errors = check_doc_sync.check_workspace_benchmarks(root)
+            self.assertEqual(count, 2)
+            self.assertEqual(len(errors), 1, msg=f"unexpected errors: {errors}")
+            self.assertIn("docs/DEVELOPMENT.md:6", errors[0])
+            self.assertIn("cargo bench -p unbak-worker --bench removed_bench", errors[0])
+
+    def test_workspace_benchmarks_ignores_non_workspace_and_other_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            # Non-workspace fuzz/Cargo.toml [[bench]] is ignored, and cargo bench examples
+            # outside section 6.5 neither satisfy missing targets nor report stale targets.
+            _write(
+                root,
+                "docs/DEVELOPMENT.md",
+                "### 6.4 Fuzzing (optional)\n\n"
+                "```bash\n"
+                "cargo bench -p unbak-worker --bench deid_pipeline_overlap\n"
+                "cargo bench -p unbak-server --bench unrelated_example\n"
+                "```\n\n"
+                "### 6.5 Benchmarks (optional)\n\n"
+                "```bash\n"
+                "cargo bench -p unbak-server --bench list_runs_latency\n"
+                "```\n",
+            )
+            count, errors = check_doc_sync.check_workspace_benchmarks(root)
+            self.assertEqual(count, 2)
+            self.assertEqual(len(errors), 1, msg=f"unexpected errors: {errors}")
+            self.assertIn("cargo bench -p unbak-worker --bench deid_pipeline_overlap", errors[0])
+            self.assertFalse(any("fuzz_only_bench" in e for e in errors))
+            self.assertFalse(any("unrelated_example" in e for e in errors))
+
 
 class PreCommitHookParityTest(unittest.TestCase):
     """Verify .githooks/pre-commit runs check_doc_sync.py for every input check_doc_sync.py inspects."""
@@ -1889,6 +2005,9 @@ class PreCommitHookParityTest(unittest.TestCase):
             "crates/unbak-server/src/events.rs",
             "crates/unbak-server/src/store.rs",
             "crates/unbak-worker/src/main.rs",
+            "Cargo.toml",
+            "crates/unbak-server/Cargo.toml",
+            "crates/unbak-worker/Cargo.toml",
             "docs/deck/source/slides/screens.html",
             "docs/deck/source/slides/deid.html",
             "ui/src/screens/SecurityAuditScreen.tsx",
