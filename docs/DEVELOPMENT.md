@@ -460,21 +460,26 @@ Manual benchmarks live in `crates/<crate>/benches/` as zero-dependency `[[bench]
 
 ```bash
 cargo bench -p source-mssql-bak --bench decode_throughput
+cargo bench -p source-mssql-bak --bench metadata_scan
 cargo bench -p source-mssql-bak --bench selective_planning
+cargo bench -p source-mssql-bak --bench selective_windowed_backpressure
 cargo bench -p source-mssql-bak --bench multi_partition_range_read
 cargo bench -p source-postgres --bench spawn_blocking_decode
 cargo bench -p sink-clickhouse --bench coalescing_throughput
+cargo bench -p sink-iceberg --bench partition_writer_throughput
 cargo bench -p unbak-deid --bench deid_batch_throughput
 cargo bench -p unbak-deid --bench deid_throughput_50k
 cargo bench -p unbak-server --bench active_runs_latency
 cargo bench -p unbak-server --bench list_runs_latency
 cargo bench -p unbak-server --bench lease_partition_contention
 cargo bench -p unbak-server --bench openapi_latency
+cargo bench -p unbak-server --bench retry_failed_partitions_latency
 cargo bench -p unbak-server --bench run_logs_contention
 cargo bench -p unbak-server --bench complete_partition_contention
 cargo bench -p unbak-worker --bench deid_pipeline_overlap
 cargo bench -p unbak-worker --bench discovery_table_concurrency
 cargo bench -p unbak-worker --bench kept_key_store_spilled_reads
+cargo bench -p unbak-worker --bench probe_runtime_setup
 cargo bench -p unbak-worker --bench subset_hot_path
 cargo bench -p unbak-worker --bench wave_shared_pool
 cargo bench -p unbak-worker --bench work_claim_roundtrips
