@@ -2372,6 +2372,7 @@ struct StoreInner {
     entity_types: Vec<EntityType>,
     policies: BTreeMap<Uuid, Policy>,
     policy_versions: BTreeMap<(Uuid, u32), PolicyVersion>,
+    policy_version_key_by_id: HashMap<Uuid, (Uuid, u32)>,
     policy_version_targets: HashMap<Uuid, PolicyTargetIndex>,
     policies_by_key_name: HashMap<String, BTreeMap<Uuid, usize>>,
     approvals: BTreeMap<Uuid, Vec<ApprovalRecord>>,
@@ -2649,6 +2650,7 @@ impl StoreInner {
             entity_types,
             policies: BTreeMap::new(),
             policy_versions: BTreeMap::new(),
+            policy_version_key_by_id: HashMap::new(),
             policy_version_targets: HashMap::new(),
             policies_by_key_name: HashMap::new(),
             approvals: BTreeMap::new(),
@@ -3227,18 +3229,26 @@ impl StoreInner {
         let target_index = PolicyTargetIndex::from_definition(&pv.definition);
         self.index_policy_version_key_names(policy_id, &pv.definition);
         if let Some(prev) = self.policy_versions.insert(key, pv) {
+            self.policy_version_key_by_id.remove(&prev.id);
             self.policy_version_targets.remove(&prev.id);
             self.unindex_policy_version_key_names(prev.policy_id, &prev.definition);
         }
+        self.policy_version_key_by_id.insert(pv_id, key);
         self.policy_version_targets.insert(pv_id, target_index);
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     fn remove_policy_version(&mut self, key: (Uuid, u32)) -> Option<PolicyVersion> {
         let prev = self.policy_versions.remove(&key)?;
+        self.policy_version_key_by_id.remove(&prev.id);
         self.policy_version_targets.remove(&prev.id);
         self.unindex_policy_version_key_names(prev.policy_id, &prev.definition);
         Some(prev)
+    }
+
+    fn policy_version_by_id(&self, version_id: Uuid) -> Option<&PolicyVersion> {
+        let key = self.policy_version_key_by_id.get(&version_id)?;
+        self.policy_versions.get(key)
     }
 
     fn references_change_with_index(
@@ -10771,11 +10781,11 @@ impl MetadataStore for InMemoryStore {
                 };
 
                 // Retire any previously approved version of the same policy.
-                for ((pid, ver), existing) in &mut guard.policy_versions {
-                    if *pid == policy_id
-                        && *ver != version
-                        && existing.state == PolicyVersionState::Approved
-                    {
+                for ((_, ver), existing) in guard
+                    .policy_versions
+                    .range_mut((policy_id, 0)..=(policy_id, u32::MAX))
+                {
+                    if *ver != version && existing.state == PolicyVersionState::Approved {
                         existing.state = PolicyVersionState::Retired;
                     }
                 }
@@ -11008,12 +11018,10 @@ impl MetadataStore for InMemoryStore {
             Some(v) => v,
             None => guard
                 .policy_versions
-                .iter()
-                .filter(|((pid, _), pv)| {
-                    *pid == policy_id && pv.state == PolicyVersionState::Approved
-                })
+                .range((policy_id, 0)..=(policy_id, u32::MAX))
+                .rev()
+                .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
                 .map(|((_, v), _)| *v)
-                .max()
                 .unwrap_or(policy.latest_version),
         };
         guard
@@ -11032,13 +11040,8 @@ impl MetadataStore for InMemoryStore {
     ) -> Result<Vec<ApprovalQueueEntry>> {
         let guard = self.read()?;
         let include_set: HashSet<Uuid> = include_policy_ids.iter().copied().collect();
-        let matched_version: Option<(Uuid, u32)> = version_id.and_then(|vid| {
-            guard
-                .policy_versions
-                .iter()
-                .find(|(_, pv)| pv.id == vid)
-                .map(|(&(pid, ver), _)| (pid, ver))
-        });
+        let matched_version: Option<(Uuid, u32)> =
+            version_id.and_then(|vid| guard.policy_version_key_by_id.get(&vid).copied());
 
         let mut entries = Vec::new();
         for policy in guard.policies.values() {
@@ -11050,6 +11053,16 @@ impl MetadataStore for InMemoryStore {
             let explicitly_requested =
                 include_set.contains(&policy.id) || matched_ver_for_policy.is_some();
             if policy.archived_at.is_some() && !explicitly_requested {
+                continue;
+            }
+
+            let include_latest = show_all
+                || policy.latest_version_state == Some(PolicyVersionState::InReview)
+                || include_set.contains(&policy.id)
+                || matched_ver_for_policy == Some(policy.latest_version);
+            let include_matched_non_latest =
+                matched_ver_for_policy.is_some_and(|ver| ver != policy.latest_version);
+            if !include_latest && !include_matched_non_latest {
                 continue;
             }
 
@@ -11067,11 +11080,6 @@ impl MetadataStore for InMemoryStore {
                     .or_else(|| (target_ver > 1).then_some(target_ver - 1))?;
                 guard.build_policy_export(&hydrated_policy, prev_ver)
             };
-
-            let include_latest = show_all
-                || hydrated_policy.latest_version_state == Some(PolicyVersionState::InReview)
-                || include_set.contains(&hydrated_policy.id)
-                || matched_ver_for_policy == Some(hydrated_policy.latest_version);
 
             if include_latest
                 && let Some(current) =
@@ -13435,22 +13443,29 @@ impl MetadataStore for InMemoryStore {
                     pipeline.failure_warning_sent_at = None;
                 }
 
-                let pv = guard
+                let inner = &mut *guard;
+                let pv_key = inner
+                    .policy_version_key_by_id
+                    .get(&policy_version_id)
+                    .copied()
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy_version",
+                        id: policy_version_id.to_string(),
+                    })?;
+                let pv = inner
                     .policy_versions
-                    .values()
-                    .find(|v| v.id == policy_version_id)
-                    .cloned()
+                    .get(&pv_key)
                     .ok_or(ServerError::NotFound {
                         resource: "policy_version",
                         id: policy_version_id.to_string(),
                     })?;
 
                 let snapshot_hash = snapshot_id
-                    .and_then(|sid| guard.snapshots.get(&sid))
+                    .and_then(|sid| inner.snapshots.get(&sid))
                     .and_then(|s| s.content_hash.clone())
                     .unwrap_or_else(|| pv.definition_hash.clone());
 
-                let approver_ids: Vec<Uuid> = guard
+                let approver_ids: Vec<Uuid> = inner
                     .approvals
                     .get(&policy_version_id)
                     .map(|list| {
@@ -13478,7 +13493,7 @@ impl MetadataStore for InMemoryStore {
                 }
 
                 // Ensure default lineage edges exist for every exported column if workers did not send them.
-                let lineage_entries = guard.lineage.entry(run_id).or_default();
+                let lineage_entries = inner.lineage.entry(run_id).or_default();
                 if lineage_entries.is_empty() {
                     for table in &pv.definition.tables {
                         let table_ref = format!("{}.{}", table.schema_name, table.table_name);
@@ -13831,9 +13846,7 @@ impl MetadataStore for InMemoryStore {
                 };
 
                 let pv = guard
-                    .policy_versions
-                    .values()
-                    .find(|v| v.id == policy_version_id)
+                    .policy_version_by_id(policy_version_id)
                     .ok_or_else(|| {
                         ServerError::Conflict(format!(
                             "cannot retry run `{run_id}`: policy version `{policy_version_id}` no longer exists"
@@ -35175,5 +35188,1083 @@ mod tests {
             refreshed[0].last_seen_at,
             stale_ts
         );
+    }
+
+    #[tokio::test]
+    async fn policy_version_index_and_bounded_lookups_scale_with_200_policies_and_10_versions() {
+        use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule, TableMode};
+        use std::time::{Duration, Instant};
+
+        let store = InMemoryStore::new();
+        let author = mk_fast_user(
+            &store,
+            "pv-scale-author",
+            vec![Role::DataSteward, Role::Operator],
+        )
+        .await;
+        let approver = mk_fast_user(&store, "pv-scale-approver", vec![Role::Approver]).await;
+
+        let conn_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_a001);
+        let sink_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_b001);
+        let target_policy_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0001_0000 + 199);
+        let mut target_v9_id = Uuid::nil();
+
+        // Seed 200 policies x 10 versions = 2,000 policy versions.
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.connections.insert(
+                conn_id,
+                Connection {
+                    id: conn_id,
+                    name: "Scale Source Conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    created_by: Some(author.id()),
+                    created_at: Timestamp::now(),
+                    latest_snapshot_id: None,
+                    is_sample: false,
+                },
+            );
+
+            for p_idx in 0..200u128 {
+                let policy_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0001_0000 + p_idx);
+                let is_target = p_idx == 199;
+                guard.policies.insert(
+                    policy_id,
+                    Policy {
+                        id: policy_id,
+                        name: format!("Scale Policy {p_idx:03}"),
+                        description: String::new(),
+                        connection_id: conn_id,
+                        sink_id,
+                        environment: PolicyEnvironment::ProdAnalytics,
+                        target_mode: TargetMode::Lake,
+                        created_by: author.id(),
+                        created_at: Timestamp::now(),
+                        latest_version: 10,
+                        latest_version_state: Some(if is_target {
+                            PolicyVersionState::InReview
+                        } else {
+                            PolicyVersionState::Approved
+                        }),
+                        latest_approved_version: Some(if is_target { 9 } else { 10 }),
+                        archived_at: None,
+                        archived_by: None,
+                    },
+                );
+                for version in 1..=10u32 {
+                    let state = if is_target {
+                        match version {
+                            9 => PolicyVersionState::Approved,
+                            10 => PolicyVersionState::InReview,
+                            _ => PolicyVersionState::Retired,
+                        }
+                    } else if version == 10 {
+                        PolicyVersionState::Approved
+                    } else {
+                        PolicyVersionState::Retired
+                    };
+                    let tables = (0..4usize)
+                        .map(|t_idx| PolicyTableRule {
+                            mode: TableMode::DeIdentify,
+                            schema_name: "dbo".to_owned(),
+                            table_name: format!("table_{t_idx}"),
+                            entity_type: None,
+                            entity_key_column: None,
+                            columns: (0..6usize)
+                                .map(|c_idx| PolicyColumnRule {
+                                    column: format!("col_{c_idx}"),
+                                    classification: Some(ClassificationLabel::Public),
+                                    action: ColumnAction::Keep,
+                                    entity_type: None,
+                                    key_name: None,
+                                    transform_params: None,
+                                    preset_id: None,
+                                })
+                                .collect(),
+                            rows: Vec::new(),
+                        })
+                        .collect();
+                    let pv_id = Uuid::from_u128(
+                        0x0000_0000_0000_0000_0000_0000_0002_0000
+                            + p_idx * 100
+                            + u128::from(version),
+                    );
+                    if is_target && version == 9 {
+                        target_v9_id = pv_id;
+                    }
+                    guard.insert_policy_version(PolicyVersion {
+                        id: pv_id,
+                        policy_id,
+                        version,
+                        state,
+                        author_id: author.id(),
+                        author_display_name: None,
+                        author_username: None,
+                        definition: PolicyDefinition {
+                            subsetting: None,
+                            tables,
+                        },
+                        definition_hash: format!("hash-{p_idx}-{version}"),
+                        created_at: Timestamp::now(),
+                        submitted_at: Some(Timestamp::now()),
+                        finalized_at: (state != PolicyVersionState::InReview).then(Timestamp::now),
+                    });
+                }
+            }
+        }
+
+        // 1. Measure export_policy (default approved version selection).
+        const READ_ITERS: u32 = 50;
+        let export_start = Instant::now();
+        for _ in 0..READ_ITERS {
+            let exported = store
+                .export_policy(target_policy_id, None)
+                .await
+                .expect("export_policy");
+            assert_eq!(exported.version.version, 9);
+        }
+        let export_elapsed = export_start.elapsed();
+
+        // 2. Measure list_approval_queue (default queue + version_id lookup).
+        let queue_start = Instant::now();
+        for _ in 0..READ_ITERS {
+            let queue = store
+                .list_approval_queue(false, &[], Some(target_v9_id))
+                .await
+                .expect("list_approval_queue");
+            assert_eq!(queue.len(), 2);
+            assert_eq!(queue[0].policy.id, target_policy_id);
+            assert_eq!(queue[0].current.version.version, 10);
+            assert_eq!(queue[1].current.version.version, 9);
+        }
+        let queue_elapsed = queue_start.elapsed();
+
+        // 3. Measure approve_policy_version (retire prior approved version of target policy).
+        const WRITE_ITERS: u32 = 20;
+        let mut approve_elapsed = Duration::ZERO;
+        for _ in 0..WRITE_ITERS {
+            {
+                let mut guard = store.write().expect("write lock");
+                guard
+                    .policy_versions
+                    .get_mut(&(target_policy_id, 9))
+                    .expect("v9")
+                    .state = PolicyVersionState::Approved;
+                guard
+                    .policy_versions
+                    .get_mut(&(target_policy_id, 10))
+                    .expect("v10")
+                    .state = PolicyVersionState::InReview;
+                let p = guard.policies.get_mut(&target_policy_id).expect("policy");
+                p.latest_version_state = Some(PolicyVersionState::InReview);
+                p.latest_approved_version = Some(9);
+            }
+            let t0 = Instant::now();
+            let res = store
+                .approve_policy_version(
+                    &approver,
+                    target_policy_id,
+                    10,
+                    ApprovalDecisionRequest {
+                        comment: String::new(),
+                    },
+                )
+                .await
+                .expect("approve_policy_version");
+            approve_elapsed += t0.elapsed();
+            assert_eq!(res.policy_version.state, PolicyVersionState::Approved);
+        }
+
+        // Restore v9 as Approved for run commit and retry measurements.
+        {
+            let mut guard = store.write().expect("write lock");
+            guard
+                .policy_versions
+                .get_mut(&(target_policy_id, 9))
+                .expect("v9")
+                .state = PolicyVersionState::Approved;
+            guard
+                .policy_versions
+                .get_mut(&(target_policy_id, 10))
+                .expect("v10")
+                .state = PolicyVersionState::InReview;
+            let p = guard.policies.get_mut(&target_policy_id).expect("policy");
+            p.latest_version_state = Some(PolicyVersionState::InReview);
+            p.latest_approved_version = Some(9);
+        }
+
+        // 4. Measure commit_run.
+        let mut commit_elapsed = Duration::ZERO;
+        for i in 0..WRITE_ITERS {
+            let run_id = Uuid::new_v4();
+            let part_id = Uuid::new_v4();
+            store
+                .seed_historical_run_for_bench(Run {
+                    id: run_id,
+                    pipeline_id: None,
+                    pipeline_name: None,
+                    policy_version_id: target_v9_id,
+                    snapshot_id: None,
+                    status: RunStatus::Running,
+                    stage_id: Some(format!("stage-commit-{i}")),
+                    commit_id: None,
+                    data_committed: false,
+                    rows_in: 10,
+                    rows_out: 10,
+                    bytes_written: 128,
+                    started_at: Timestamp::now(),
+                    finished_at: None,
+                    triggered_by: author.id(),
+                    partitions_total: 1,
+                    partitions_completed: 1,
+                    partitions: vec![RunPartition {
+                        id: part_id,
+                        run_id,
+                        partition_id: "p0".to_owned(),
+                        table_schema: "dbo".to_owned(),
+                        table_name: "table_0".to_owned(),
+                        spec: json!({}),
+                        status: PartitionStatus::Completed,
+                        lease_owner: Some("w0".to_owned()),
+                        lease_expires_at: None,
+                        next_attempt_at: None,
+                        attempts: 1,
+                        max_attempts: 3,
+                        checkpoint: None,
+                        write_manifest: None,
+                        error_kind: None,
+                        error_detail: None,
+                        started_at: Some(Timestamp::now()),
+                        finished_at: Some(Timestamp::now()),
+                    }],
+                    post_job_results: Vec::new(),
+                    key_versions: BTreeMap::new(),
+                    read_mode: PlannedReadMode::Streaming,
+                })
+                .expect("seed commit run");
+            let t0 = Instant::now();
+            let committed = store
+                .commit_run(
+                    &author,
+                    run_id,
+                    CommitRunRequest {
+                        commit_id: format!("commit-scale-{i}"),
+                        leak_scan_passed: true,
+                        fuzzy_pages_measured: 0,
+                        post_job_results: Vec::new(),
+                    },
+                )
+                .await
+                .expect("commit_run");
+            commit_elapsed += t0.elapsed();
+            assert_eq!(committed.status, RunStatus::Committed);
+        }
+
+        // 5. Measure retry_failed_partitions.
+        let mut retry_elapsed = Duration::ZERO;
+        for i in 0..WRITE_ITERS {
+            let run_id = Uuid::new_v4();
+            let part_id = Uuid::new_v4();
+            store
+                .seed_historical_run_for_bench(Run {
+                    id: run_id,
+                    pipeline_id: None,
+                    pipeline_name: None,
+                    policy_version_id: target_v9_id,
+                    snapshot_id: None,
+                    status: RunStatus::Failed,
+                    stage_id: Some(format!("stage-retry-{i}")),
+                    commit_id: None,
+                    data_committed: false,
+                    rows_in: 0,
+                    rows_out: 0,
+                    bytes_written: 0,
+                    started_at: Timestamp::now(),
+                    finished_at: Some(Timestamp::now()),
+                    triggered_by: author.id(),
+                    partitions_total: 1,
+                    partitions_completed: 0,
+                    partitions: vec![RunPartition {
+                        id: part_id,
+                        run_id,
+                        partition_id: "p0".to_owned(),
+                        table_schema: "dbo".to_owned(),
+                        table_name: "table_0".to_owned(),
+                        spec: json!({}),
+                        status: PartitionStatus::Failed,
+                        lease_owner: Some("w0".to_owned()),
+                        lease_expires_at: None,
+                        next_attempt_at: None,
+                        attempts: 1,
+                        max_attempts: 3,
+                        checkpoint: None,
+                        write_manifest: None,
+                        error_kind: Some("transient".to_owned()),
+                        error_detail: Some("synthetic failure".to_owned()),
+                        started_at: Some(Timestamp::now()),
+                        finished_at: Some(Timestamp::now()),
+                    }],
+                    post_job_results: Vec::new(),
+                    key_versions: BTreeMap::new(),
+                    read_mode: PlannedReadMode::Streaming,
+                })
+                .expect("seed retry run");
+            let t0 = Instant::now();
+            let retried = store
+                .retry_failed_partitions(
+                    &author,
+                    run_id,
+                    RetryFailedPartitionsRequest {
+                        partition_ids: None,
+                        additional_attempts: None,
+                    },
+                )
+                .await
+                .expect("retry_failed_partitions");
+            retry_elapsed += t0.elapsed();
+            assert_eq!(retried.status, RunStatus::Running);
+        }
+
+        // 6. Verify index invariant and measure in-lock lookup speedup (indexed vs legacy linear scan).
+        {
+            let guard = store.read().expect("read lock");
+            assert_eq!(
+                guard.policy_version_key_by_id.len(),
+                guard.policy_versions.len()
+            );
+            const LOOKUP_ITERS: u32 = 200;
+            let legacy_start = Instant::now();
+            for _ in 0..LOOKUP_ITERS {
+                let found = guard
+                    .policy_versions
+                    .values()
+                    .find(|v| v.id == target_v9_id)
+                    .expect("legacy find");
+                assert_eq!(found.version, 9);
+            }
+            let legacy_lookup_elapsed = legacy_start.elapsed();
+
+            let indexed_start = Instant::now();
+            for _ in 0..LOOKUP_ITERS {
+                let found = guard
+                    .policy_version_by_id(target_v9_id)
+                    .expect("indexed find");
+                assert_eq!(found.version, 9);
+            }
+            let indexed_lookup_elapsed = indexed_start.elapsed();
+
+            eprintln!(
+                "200 policies x 10 versions in-lock lookup ({LOOKUP_ITERS} iters): legacy_scan={legacy_lookup_elapsed:?}, indexed_lookup={indexed_lookup_elapsed:?}"
+            );
+        }
+
+        eprintln!(
+            "200 policies x 10 versions timings: export_policy({READ_ITERS})={export_elapsed:?}, list_approval_queue({READ_ITERS})={queue_elapsed:?}, approve_policy_version({WRITE_ITERS})={approve_elapsed:?}, commit_run({WRITE_ITERS})={commit_elapsed:?}, retry_failed_partitions({WRITE_ITERS})={retry_elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_version_key_by_id_index_lifecycle_tracks_insert_overwrite_and_remove() {
+        use crate::models::PolicyDefinition;
+
+        let store = InMemoryStore::new();
+        let author = mk_fast_user(&store, "pv-idx-author", vec![Role::DataSteward]).await;
+        let policy_id = Uuid::new_v4();
+        let v1_orig_id = Uuid::new_v4();
+        let v1_replaced_id = Uuid::new_v4();
+        let v2_id = Uuid::new_v4();
+
+        let mk_pv = |id: Uuid, version: u32, hash: &str| PolicyVersion {
+            id,
+            policy_id,
+            version,
+            state: PolicyVersionState::Draft,
+            author_id: author.id(),
+            author_display_name: None,
+            author_username: None,
+            definition: PolicyDefinition {
+                subsetting: None,
+                tables: Vec::new(),
+            },
+            definition_hash: hash.to_owned(),
+            created_at: Timestamp::now(),
+            submitted_at: None,
+            finalized_at: None,
+        };
+
+        let mut guard = store.write().expect("write lock");
+
+        // Initial inserts.
+        guard.insert_policy_version(mk_pv(v1_orig_id, 1, "hash-v1-orig"));
+        guard.insert_policy_version(mk_pv(v2_id, 2, "hash-v2"));
+        assert_eq!(guard.policy_version_key_by_id.len(), 2);
+        assert_eq!(
+            guard.policy_version_key_by_id.get(&v1_orig_id),
+            Some(&(policy_id, 1))
+        );
+        assert_eq!(
+            guard
+                .policy_version_by_id(v1_orig_id)
+                .map(|pv| pv.definition_hash.as_str()),
+            Some("hash-v1-orig")
+        );
+
+        // Overwrite (policy_id, 1) with a new UUID — stale UUID must be evicted.
+        guard.insert_policy_version(mk_pv(v1_replaced_id, 1, "hash-v1-new"));
+        assert_eq!(guard.policy_version_key_by_id.len(), 2);
+        assert!(!guard.policy_version_key_by_id.contains_key(&v1_orig_id));
+        assert!(guard.policy_version_by_id(v1_orig_id).is_none());
+        assert_eq!(
+            guard.policy_version_key_by_id.get(&v1_replaced_id),
+            Some(&(policy_id, 1))
+        );
+        assert_eq!(
+            guard
+                .policy_version_by_id(v1_replaced_id)
+                .map(|pv| pv.definition_hash.as_str()),
+            Some("hash-v1-new")
+        );
+
+        // Overwrite (policy_id, 1) keeping the same UUID — index stays consistent.
+        guard.insert_policy_version(mk_pv(v1_replaced_id, 1, "hash-v1-same-id"));
+        assert_eq!(guard.policy_version_key_by_id.len(), 2);
+        assert_eq!(
+            guard
+                .policy_version_by_id(v1_replaced_id)
+                .map(|pv| pv.definition_hash.as_str()),
+            Some("hash-v1-same-id")
+        );
+
+        // Remove (policy_id, 1) — removed UUID must not remain in the index.
+        let removed = guard.remove_policy_version((policy_id, 1));
+        assert_eq!(removed.map(|pv| pv.id), Some(v1_replaced_id));
+        assert_eq!(guard.policy_version_key_by_id.len(), 1);
+        assert!(!guard.policy_version_key_by_id.contains_key(&v1_replaced_id));
+        assert!(guard.policy_version_by_id(v1_replaced_id).is_none());
+        assert_eq!(
+            guard.policy_version_by_id(v2_id).map(|pv| pv.version),
+            Some(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn approve_policy_version_retires_only_same_policy_and_export_selects_latest_approved() {
+        use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule, TableMode};
+
+        let store = InMemoryStore::new();
+        let author = mk_fast_user(&store, "pv-iso-author", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "pv-iso-approver", vec![Role::Approver]).await;
+
+        let conn_id = Uuid::new_v4();
+        let sink_id = Uuid::new_v4();
+        let pol_a = Uuid::new_v4();
+        let pol_b = Uuid::new_v4();
+        let pol_c = Uuid::new_v4();
+
+        let mk_definition = || PolicyDefinition {
+            subsetting: None,
+            tables: vec![PolicyTableRule {
+                mode: TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "orders".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "order_id".to_owned(),
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                }],
+                rows: Vec::new(),
+            }],
+        };
+
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.connections.insert(
+                conn_id,
+                Connection {
+                    id: conn_id,
+                    name: "Iso Conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    created_by: Some(author.id()),
+                    created_at: Timestamp::now(),
+                    latest_snapshot_id: None,
+                    is_sample: false,
+                },
+            );
+            for (pid, name, latest_ver, latest_state, latest_approved) in [
+                (
+                    pol_a,
+                    "Policy A",
+                    2u32,
+                    Some(PolicyVersionState::InReview),
+                    Some(1u32),
+                ),
+                (
+                    pol_b,
+                    "Policy B",
+                    1u32,
+                    Some(PolicyVersionState::Approved),
+                    Some(1u32),
+                ),
+                (
+                    pol_c,
+                    "Policy C",
+                    1u32,
+                    Some(PolicyVersionState::Draft),
+                    None,
+                ),
+            ] {
+                guard.policies.insert(
+                    pid,
+                    Policy {
+                        id: pid,
+                        name: name.to_owned(),
+                        description: String::new(),
+                        connection_id: conn_id,
+                        sink_id,
+                        environment: PolicyEnvironment::ProdAnalytics,
+                        target_mode: TargetMode::Lake,
+                        created_by: author.id(),
+                        created_at: Timestamp::now(),
+                        latest_version: latest_ver,
+                        latest_version_state: latest_state,
+                        latest_approved_version: latest_approved,
+                        archived_at: None,
+                        archived_by: None,
+                    },
+                );
+            }
+
+            let mk_pv = |policy_id: Uuid, version: u32, state: PolicyVersionState| PolicyVersion {
+                id: Uuid::new_v4(),
+                policy_id,
+                version,
+                state,
+                author_id: author.id(),
+                author_display_name: None,
+                author_username: None,
+                definition: mk_definition(),
+                definition_hash: format!("hash-{policy_id}-{version}"),
+                created_at: Timestamp::now(),
+                submitted_at: (state != PolicyVersionState::Draft).then(Timestamp::now),
+                finalized_at: (state == PolicyVersionState::Approved).then(Timestamp::now),
+            };
+            guard.insert_policy_version(mk_pv(pol_a, 1, PolicyVersionState::Approved));
+            guard.insert_policy_version(mk_pv(pol_a, 2, PolicyVersionState::InReview));
+            guard.insert_policy_version(mk_pv(pol_b, 1, PolicyVersionState::Approved));
+            guard.insert_policy_version(mk_pv(pol_c, 1, PolicyVersionState::Draft));
+        }
+
+        // Approve Policy A v2 -> Policy A v1 retired, Policy B v1 stays Approved.
+        let decision = store
+            .approve_policy_version(
+                &approver,
+                pol_a,
+                2,
+                ApprovalDecisionRequest {
+                    comment: "looks good".to_owned(),
+                },
+            )
+            .await
+            .expect("approve A v2");
+        assert_eq!(decision.policy_version.state, PolicyVersionState::Approved);
+
+        {
+            let guard = store.read().expect("read lock");
+            assert_eq!(
+                guard.policy_versions.get(&(pol_a, 1)).map(|pv| pv.state),
+                Some(PolicyVersionState::Retired)
+            );
+            assert_eq!(
+                guard.policy_versions.get(&(pol_a, 2)).map(|pv| pv.state),
+                Some(PolicyVersionState::Approved)
+            );
+            assert_eq!(
+                guard.policy_versions.get(&(pol_b, 1)).map(|pv| pv.state),
+                Some(PolicyVersionState::Approved)
+            );
+        }
+
+        // Add Draft v3 to Policy A; default export_policy(None) must still choose highest Approved (v2).
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.insert_policy_version(PolicyVersion {
+                id: Uuid::new_v4(),
+                policy_id: pol_a,
+                version: 3,
+                state: PolicyVersionState::Draft,
+                author_id: author.id(),
+                author_display_name: None,
+                author_username: None,
+                definition: mk_definition(),
+                definition_hash: "hash-a-3".to_owned(),
+                created_at: Timestamp::now(),
+                submitted_at: None,
+                finalized_at: None,
+            });
+            let p = guard.policies.get_mut(&pol_a).expect("policy A");
+            p.latest_version = 3;
+            p.latest_version_state = Some(PolicyVersionState::Draft);
+        }
+
+        let export_a_default = store.export_policy(pol_a, None).await.expect("export A");
+        assert_eq!(export_a_default.version.version, 2);
+
+        let export_a_explicit = store
+            .export_policy(pol_a, Some(1))
+            .await
+            .expect("export A v1");
+        assert_eq!(export_a_explicit.version.version, 1);
+
+        let export_b_default = store.export_policy(pol_b, None).await.expect("export B");
+        assert_eq!(export_b_default.version.version, 1);
+
+        // Policy C has no Approved version -> falls back to latest_version (1).
+        let export_c_default = store.export_policy(pol_c, None).await.expect("export C");
+        assert_eq!(export_c_default.version.version, 1);
+    }
+
+    #[tokio::test]
+    async fn list_approval_queue_filters_default_show_all_include_ids_version_id_and_archived() {
+        use crate::models::PolicyDefinition;
+
+        let store = InMemoryStore::new();
+        let author = mk_fast_user(&store, "queue-filter-author", vec![Role::DataSteward]).await;
+        let conn_id = Uuid::new_v4();
+        let sink_id = Uuid::new_v4();
+
+        let pol_zero = Uuid::new_v4();
+        let pol_in_review = Uuid::new_v4();
+        let pol_approved_draft = Uuid::new_v4();
+        let pol_archived = Uuid::new_v4();
+
+        let in_review_v1_id = Uuid::new_v4();
+        let in_review_v2_id = Uuid::new_v4();
+        let approved_draft_v1_id = Uuid::new_v4();
+        let approved_draft_v2_id = Uuid::new_v4();
+        let archived_v1_id = Uuid::new_v4();
+
+        {
+            let mut guard = store.write().expect("write lock");
+            let mk_policy = |id: Uuid,
+                             name: &str,
+                             latest_version: u32,
+                             latest_version_state: Option<PolicyVersionState>,
+                             archived: bool| Policy {
+                id,
+                name: name.to_owned(),
+                description: String::new(),
+                connection_id: conn_id,
+                sink_id,
+                environment: PolicyEnvironment::ProdAnalytics,
+                target_mode: TargetMode::Lake,
+                created_by: author.id(),
+                created_at: Timestamp::now(),
+                latest_version,
+                latest_version_state,
+                latest_approved_version: None,
+                archived_at: archived.then(Timestamp::now),
+                archived_by: archived.then(|| author.id()),
+            };
+            guard
+                .policies
+                .insert(pol_zero, mk_policy(pol_zero, "Zero", 0, None, false));
+            guard.policies.insert(
+                pol_in_review,
+                mk_policy(
+                    pol_in_review,
+                    "InReview",
+                    2,
+                    Some(PolicyVersionState::InReview),
+                    false,
+                ),
+            );
+            guard.policies.insert(
+                pol_approved_draft,
+                mk_policy(
+                    pol_approved_draft,
+                    "ApprovedDraft",
+                    2,
+                    Some(PolicyVersionState::Draft),
+                    false,
+                ),
+            );
+            guard.policies.insert(
+                pol_archived,
+                mk_policy(
+                    pol_archived,
+                    "Archived",
+                    1,
+                    Some(PolicyVersionState::InReview),
+                    true,
+                ),
+            );
+
+            let mk_pv = |id: Uuid, policy_id: Uuid, version: u32, state: PolicyVersionState| {
+                PolicyVersion {
+                    id,
+                    policy_id,
+                    version,
+                    state,
+                    author_id: author.id(),
+                    author_display_name: None,
+                    author_username: None,
+                    definition: PolicyDefinition {
+                        subsetting: None,
+                        tables: Vec::new(),
+                    },
+                    definition_hash: format!("hash-{policy_id}-{version}"),
+                    created_at: Timestamp::now(),
+                    submitted_at: (state != PolicyVersionState::Draft).then(Timestamp::now),
+                    finalized_at: (state == PolicyVersionState::Approved).then(Timestamp::now),
+                }
+            };
+            guard.insert_policy_version(mk_pv(
+                in_review_v1_id,
+                pol_in_review,
+                1,
+                PolicyVersionState::Approved,
+            ));
+            guard.insert_policy_version(mk_pv(
+                in_review_v2_id,
+                pol_in_review,
+                2,
+                PolicyVersionState::InReview,
+            ));
+            guard.insert_policy_version(mk_pv(
+                approved_draft_v1_id,
+                pol_approved_draft,
+                1,
+                PolicyVersionState::Approved,
+            ));
+            guard.insert_policy_version(mk_pv(
+                approved_draft_v2_id,
+                pol_approved_draft,
+                2,
+                PolicyVersionState::Draft,
+            ));
+            guard.insert_policy_version(mk_pv(
+                archived_v1_id,
+                pol_archived,
+                1,
+                PolicyVersionState::InReview,
+            ));
+        }
+
+        // Default queue: only active InReview policy (skips zero-version, Draft, and Archived).
+        let default_q = store
+            .list_approval_queue(false, &[], None)
+            .await
+            .expect("default queue");
+        assert_eq!(default_q.len(), 1);
+        assert_eq!(default_q[0].policy.id, pol_in_review);
+        assert_eq!(default_q[0].current.version.version, 2);
+        assert_eq!(
+            default_q[0].previous.as_ref().map(|p| p.version.version),
+            Some(1)
+        );
+        assert_eq!(default_q[0].policy.latest_approved_version, Some(1));
+
+        // show_all: includes active non-zero policies (pol_in_review and pol_approved_draft), still skips zero and archived.
+        let show_all_q = store
+            .list_approval_queue(true, &[], None)
+            .await
+            .expect("show_all queue");
+        let show_all_ids: HashSet<Uuid> = show_all_q.iter().map(|e| e.policy.id).collect();
+        assert_eq!(
+            show_all_ids,
+            HashSet::from([pol_in_review, pol_approved_draft])
+        );
+
+        // include_policy_ids: explicitly requested archived policy is included; zero-version policy remains skipped.
+        let inc_q = store
+            .list_approval_queue(false, &[pol_archived, pol_zero], None)
+            .await
+            .expect("include_policy_ids queue");
+        let inc_ids: HashSet<Uuid> = inc_q.iter().map(|e| e.policy.id).collect();
+        assert_eq!(inc_ids, HashSet::from([pol_in_review, pol_archived]));
+
+        // version_id pointing to archived policy's version includes it.
+        let archived_ver_q = store
+            .list_approval_queue(false, &[], Some(archived_v1_id))
+            .await
+            .expect("archived version_id queue");
+        let archived_ver_ids: HashSet<Uuid> = archived_ver_q.iter().map(|e| e.policy.id).collect();
+        assert_eq!(
+            archived_ver_ids,
+            HashSet::from([pol_in_review, pol_archived])
+        );
+
+        // version_id pointing to non-latest v1 of pol_approved_draft includes only v1 (not Draft v2).
+        let non_latest_q = store
+            .list_approval_queue(false, &[], Some(approved_draft_v1_id))
+            .await
+            .expect("non-latest version_id queue");
+        let draft_entries: Vec<u32> = non_latest_q
+            .iter()
+            .filter(|e| e.policy.id == pol_approved_draft)
+            .map(|e| e.current.version.version)
+            .collect();
+        assert_eq!(draft_entries, vec![1]);
+
+        // version_id pointing to non-latest v1 of pol_in_review includes both latest v2 and matched v1.
+        let both_q = store
+            .list_approval_queue(false, &[], Some(in_review_v1_id))
+            .await
+            .expect("both latest and matched version_id queue");
+        let in_review_versions: Vec<u32> = both_q
+            .iter()
+            .filter(|e| e.policy.id == pol_in_review)
+            .map(|e| e.current.version.version)
+            .collect();
+        assert_eq!(in_review_versions, vec![2, 1]);
+    }
+
+    #[tokio::test]
+    async fn commit_run_and_retry_failed_partitions_resolve_policy_versions_via_index() {
+        use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule, TableMode};
+
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(
+            &store,
+            "idx-run-op",
+            vec![Role::DataSteward, Role::Operator],
+        )
+        .await;
+        let policy_id = Uuid::new_v4();
+        let pv_id = Uuid::new_v4();
+
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.policies.insert(
+                policy_id,
+                Policy {
+                    id: policy_id,
+                    name: "Indexed Run Policy".to_owned(),
+                    description: String::new(),
+                    connection_id: Uuid::new_v4(),
+                    sink_id: Uuid::new_v4(),
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                    created_by: op.id(),
+                    created_at: Timestamp::now(),
+                    latest_version: 1,
+                    latest_version_state: Some(PolicyVersionState::Approved),
+                    latest_approved_version: Some(1),
+                    archived_at: None,
+                    archived_by: None,
+                },
+            );
+            guard.insert_policy_version(PolicyVersion {
+                id: pv_id,
+                policy_id,
+                version: 1,
+                state: PolicyVersionState::Approved,
+                author_id: op.id(),
+                author_display_name: None,
+                author_username: None,
+                definition: PolicyDefinition {
+                    subsetting: None,
+                    tables: vec![PolicyTableRule {
+                        mode: TableMode::DeIdentify,
+                        schema_name: "dbo".to_owned(),
+                        table_name: "orders".to_owned(),
+                        entity_type: None,
+                        entity_key_column: None,
+                        columns: vec![
+                            PolicyColumnRule {
+                                column: "order_id".to_owned(),
+                                classification: Some(ClassificationLabel::Public),
+                                action: ColumnAction::Keep,
+                                entity_type: None,
+                                key_name: None,
+                                transform_params: None,
+                                preset_id: None,
+                            },
+                            PolicyColumnRule {
+                                column: "raw_note".to_owned(),
+                                classification: Some(ClassificationLabel::PhiDirect),
+                                action: ColumnAction::Drop,
+                                entity_type: None,
+                                key_name: None,
+                                transform_params: None,
+                                preset_id: None,
+                            },
+                        ],
+                        rows: Vec::new(),
+                    }],
+                },
+                definition_hash: "indexed-def-hash".to_owned(),
+                created_at: Timestamp::now(),
+                submitted_at: Some(Timestamp::now()),
+                finalized_at: Some(Timestamp::now()),
+            });
+        }
+
+        let seed_run = |run_id: Uuid, run_status: RunStatus, part_status: PartitionStatus| Run {
+            id: run_id,
+            pipeline_id: None,
+            pipeline_name: None,
+            policy_version_id: pv_id,
+            snapshot_id: None,
+            status: run_status,
+            stage_id: Some(format!("stage-{run_id}")),
+            commit_id: None,
+            data_committed: false,
+            rows_in: 10,
+            rows_out: 10,
+            bytes_written: 64,
+            started_at: Timestamp::now(),
+            finished_at: None,
+            triggered_by: op.id(),
+            partitions_total: 1,
+            partitions_completed: u32::from(part_status == PartitionStatus::Completed),
+            partitions: vec![RunPartition {
+                id: Uuid::new_v4(),
+                run_id,
+                partition_id: "p0".to_owned(),
+                table_schema: "dbo".to_owned(),
+                table_name: "orders".to_owned(),
+                spec: json!({}),
+                status: part_status,
+                lease_owner: Some("w0".to_owned()),
+                lease_expires_at: None,
+                next_attempt_at: None,
+                attempts: 1,
+                max_attempts: 3,
+                checkpoint: None,
+                write_manifest: None,
+                error_kind: (part_status == PartitionStatus::Failed)
+                    .then(|| "transient".to_owned()),
+                error_detail: (part_status == PartitionStatus::Failed).then(|| "failed".to_owned()),
+                started_at: Some(Timestamp::now()),
+                finished_at: Some(Timestamp::now()),
+            }],
+            post_job_results: Vec::new(),
+            key_versions: BTreeMap::new(),
+            read_mode: PlannedReadMode::Streaming,
+        };
+
+        // 1. commit_run succeeds via indexed lookup without cloning PolicyVersion.
+        let commit_run_id = Uuid::new_v4();
+        store
+            .seed_historical_run_for_bench(seed_run(
+                commit_run_id,
+                RunStatus::Running,
+                PartitionStatus::Completed,
+            ))
+            .expect("seed commit run");
+        let committed = store
+            .commit_run(
+                &op,
+                commit_run_id,
+                CommitRunRequest {
+                    commit_id: "commit-idx-1".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
+                },
+            )
+            .await
+            .expect("commit_run succeeds");
+        assert_eq!(committed.status, RunStatus::Committed);
+        let report = store
+            .get_compliance_report(commit_run_id)
+            .await
+            .expect("compliance report");
+        assert_eq!(report.snapshot_hash, "indexed-def-hash");
+        assert_eq!(report.column_summary.len(), 2);
+        let lineage = store.get_lineage(commit_run_id).await.expect("lineage");
+        assert_eq!(lineage.len(), 1);
+        assert_eq!(lineage[0].source_column, "order_id");
+
+        // 2. retry_failed_partitions succeeds via indexed lookup while version is Approved.
+        let retry_run_id = Uuid::new_v4();
+        store
+            .seed_historical_run_for_bench(seed_run(
+                retry_run_id,
+                RunStatus::Failed,
+                PartitionStatus::Failed,
+            ))
+            .expect("seed retry run");
+        let retried = store
+            .retry_failed_partitions(
+                &op,
+                retry_run_id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: None,
+                    additional_attempts: None,
+                },
+            )
+            .await
+            .expect("retry_failed_partitions succeeds");
+        assert_eq!(retried.status, RunStatus::Running);
+
+        // 3. Removing the policy version causes both commit_run (NotFound) and retry_failed_partitions (Conflict) to fail cleanly.
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.remove_policy_version((policy_id, 1));
+        }
+
+        let missing_commit_run = Uuid::new_v4();
+        store
+            .seed_historical_run_for_bench(seed_run(
+                missing_commit_run,
+                RunStatus::Running,
+                PartitionStatus::Completed,
+            ))
+            .expect("seed missing commit run");
+        let commit_err = store
+            .commit_run(
+                &op,
+                missing_commit_run,
+                CommitRunRequest {
+                    commit_id: "commit-idx-missing".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("commit_run must fail when policy version removed");
+        assert!(matches!(
+            commit_err,
+            ServerError::NotFound {
+                resource: "policy_version",
+                ..
+            }
+        ));
+
+        let missing_retry_run = Uuid::new_v4();
+        store
+            .seed_historical_run_for_bench(seed_run(
+                missing_retry_run,
+                RunStatus::Failed,
+                PartitionStatus::Failed,
+            ))
+            .expect("seed missing retry run");
+        let retry_err = store
+            .retry_failed_partitions(
+                &op,
+                missing_retry_run,
+                RetryFailedPartitionsRequest {
+                    partition_ids: None,
+                    additional_attempts: None,
+                },
+            )
+            .await
+            .expect_err("retry_failed_partitions must fail when policy version removed");
+        assert!(matches!(retry_err, ServerError::Conflict(_)));
     }
 }
