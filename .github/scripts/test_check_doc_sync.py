@@ -170,7 +170,8 @@ def _create_valid_fixture(root: Path) -> None:
         "`POST /api/notifications/deliveries/{id}/retry`, "
         "`POST /api/policies/{id}/privacy-summary`, `/api/transform-presets`, "
         "`/api/transform-presets/{id}`, `GET /api/runs/{id}/logs`, "
-        "`GET /api/runs/{id}/logs/download`, `POST /api/worker/partitions/{id}/logs`, "
+        "`GET /api/runs/{id}/logs/download`, `POST /api/worker/work/lease`, "
+        "`POST /api/worker/partitions/{id}/logs`, "
         "`PATCH /api/keys/{id}`, `GET /api/connections/credential-keys`.\n",
     )
     _write(
@@ -217,6 +218,7 @@ def _create_valid_fixture(root: Path) -> None:
         '        .route("/api/transform-presets/{id}", patch(update_transform_preset))\n'
         '        .route("/api/runs/{id}/logs", get(list_run_logs))\n'
         '        .route("/api/runs/{id}/logs/download", get(download_run_logs))\n'
+        '        .route("/api/worker/work/lease", post(lease_work))\n'
         '        .route("/api/worker/partitions/{id}/logs", post(push_partition_logs))\n'
         '        .route("/api/keys/{id}", patch(update_key).delete(delete_key))\n'
         '        .route("/api/connections/credential-keys", get(list_connection_credential_keys));\n'
@@ -564,7 +566,7 @@ class CheckDocSyncTest(unittest.TestCase):
             self.assertIn("4 PQC-challenged endpoint(s)", proc.stdout)
             self.assertIn("4 probe secret purpose(s)", proc.stdout)
             self.assertIn("1 webhook secret purpose(s)", proc.stdout)
-            self.assertIn("16 tracked server route(s)", proc.stdout)
+            self.assertIn("17 tracked server route(s)", proc.stdout)
             self.assertIn("1 deploy toolchain pin(s)", proc.stdout)
             self.assertIn("3 server flag(s)", proc.stdout)
             self.assertIn("3 worker flag(s)", proc.stdout)
@@ -1114,6 +1116,7 @@ struct SampleArgs {
                 "/api/policies/{id}/privacy-summary",
                 "/api/transform-presets",
                 "/api/runs/{id}/logs",
+                "/api/worker/work/lease",
                 "/api/worker/partitions/{id}/logs",
             ):
                 self.assertTrue(

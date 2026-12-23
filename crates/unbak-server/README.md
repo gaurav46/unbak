@@ -258,6 +258,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     keys.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres
   `FOR UPDATE SKIP LOCKED`), heartbeat renewal, expired-lease reclaim, and idempotent completion.
+  - `POST /api/worker/work/lease` (`runs:execute`) accepts `LeaseWorkRequest` (`worker_id`,
+    optional `run_id`, optional `lease_ttl_secs`) and returns tagged `LeasedWork` in strict
+    priority order (`probe` > `discovery` > `partition` > `none`), allowing workers to acquire
+    probes, discovery jobs, or run partitions in a single poll. Legacy `POST /api/worker/lease`
+    remains available as a partition-lease fallback for rolling upgrades.
   - `GET /api/runs` (`catalog:read`) lists persisted runs ordered by `started_at DESC, id DESC` with
     optional `pipeline_id`, `status`, and inclusive UTC `from`/`to` (`started_at`) filters,
     `include_partitions=false` to omit per-partition rows from list responses (default `true`),
@@ -265,8 +270,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     metadata (`RunListResponse`: `runs`, `total`, `limit`, `offset`, `has_more`).
   - `POST /api/runs/{id}/retry-failed` (`runs:execute`) requeues failed partitions on an existing
     run in place and broadcasts `run_updated`.
-  - **Bounded run logs:** workers ship value-free, sanitized partition log batches via
-    `POST /api/worker/partitions/{id}/logs` (`runs:execute`). Operators inspect bounded run logs
+  - **Bounded run logs:** `POST /api/worker/partitions/{id}/complete` (`CompletePartitionRequest`)
+    and `POST /api/worker/partitions/{id}/fail` (`FailPartitionRequest`) accept optional inline
+    `log_entries` (`runs:execute`) to ingest value-free, sanitized partition logs during completion
+    and failure, while `POST /api/worker/partitions/{id}/logs` (`runs:execute`) handles
+    buffer-capacity overflow and cancellation flushes. Operators inspect bounded run logs
     via `GET /api/runs/{id}/logs` (`catalog:read`, supporting `partition_id`, `attempt`, `level`
     (`info`, `warn`, `error`), `q`, `cursor`, and `limit` query filters) and download them via
     `GET /api/runs/{id}/logs/download` (`catalog:read`, supporting `text` or `jsonl` format,
@@ -286,10 +294,12 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `discovery_job_updated` warning event. Unknown IDs return HTTP `404 Not Found`, and terminal jobs
   return HTTP `409 Conflict`; cancelling an expired `pending` job reaps it to `failed` first and
   returns HTTP `409 Conflict`. Unleased `pending` jobs expire to `failed` after
-  `DISCOVERY_JOB_PENDING_TTL_SECS` (`300` seconds). Workers coordinate via
-  `POST /api/worker/discovery/lease`, `POST /api/worker/discovery/{job_id}/heartbeat`,
-  `POST /api/worker/discovery/{job_id}/complete`, and `POST /api/worker/discovery/{job_id}/fail`
-  (`runs:execute`). Active-job deduplication prevents concurrent scans for the same connection,
+  `DISCOVERY_JOB_PENDING_TTL_SECS` (`300` seconds). Workers primarily lease discovery work via
+  `POST /api/worker/work/lease` and report progress via
+  `POST /api/worker/discovery/{job_id}/heartbeat`, `POST /api/worker/discovery/{job_id}/complete`,
+  and `POST /api/worker/discovery/{job_id}/fail` (`runs:execute`); legacy
+  `POST /api/worker/discovery/lease` remains available as a fallback endpoint for rolling
+  upgrades. Active-job deduplication prevents concurrent scans for the same connection,
   queued/retained jobs enforce documented caps (`MAX_ACTIVE_DISCOVERY_JOBS`, `MAX_DISCOVERY_JOBS`),
   completion atomically verifies lease ownership and persists the snapshot, catalog, masked-only
   suggestions, and audit event (with idempotent retries), and error details are sanitized and
@@ -324,10 +334,12 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     When pre-flight passes, the server enqueues a `ProbeJob`, emits
     `RealtimeEventKind::ProbeJobUpdated`, and long-polls for up to `DEFAULT_PROBE_LONG_POLL_TIMEOUT`
     (`5 s`) for an active worker to finish before returning a partial response containing `job_id`
-    for follow-up via `GET /api/probe-jobs/{job_id}` (`connections:manage`). Workers execute live
-    authenticated data-plane probes and report status via `/api/worker/probes/lease`,
-    `/api/worker/probes/{job_id}/progress`, `/api/worker/probes/{job_id}/complete`, and
-    `/api/worker/probes/{job_id}/fail` (`runs:execute`).
+    for follow-up via `GET /api/probe-jobs/{job_id}` (`connections:manage`). Workers primarily
+    lease probe work via `POST /api/worker/work/lease`, execute live authenticated data-plane
+    probes, and report status via `/api/worker/probes/{job_id}/progress`,
+    `/api/worker/probes/{job_id}/complete`, and `/api/worker/probes/{job_id}/fail`
+    (`runs:execute`); legacy `/api/worker/probes/lease` remains available as a fallback endpoint
+    for rolling upgrades.
   - **Probe secret hardening (ADR 0008):** only secrets whose `purpose` is in
     `ALLOWED_CREDENTIAL_SECRET_PURPOSES` (`connection_credential`, `sink_credential`,
     `backup_cert`, `connection_auth`) may be attached to connections, sinks, or probes (blocking

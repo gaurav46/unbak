@@ -107,6 +107,7 @@ TRACKED_SERVER_README_ROUTES: tuple[str, ...] = (
     "/api/transform-presets/{id}",
     "/api/runs/{id}/logs",
     "/api/runs/{id}/logs/download",
+    "/api/worker/work/lease",
     "/api/worker/partitions/{id}/logs",
     "/api/keys/{id}",
     "/api/connections/credential-keys",
@@ -1448,7 +1449,7 @@ def extract_registered_routes_from_source(
 
 
 def check_server_readme_routes(repo_root: Path) -> tuple[int, list[str]]:
-    """Verify crates/unbak-server/README.md documents tracked Wave 7, Wave 9, and Wave 10 API routes."""
+    """Verify crates/unbak-server/README.md documents all tracked server and worker API routes."""
     api_rs = repo_root / "crates" / "unbak-server" / "src" / "api.rs"
     readme_rel = "crates/unbak-server/README.md"
     readme_path = repo_root / readme_rel
