@@ -45,8 +45,10 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
   fits in `budget_capacity` (or acquires `reserve_bytes` plus non-blocking available headroom when
   it exceeds `budget_capacity`, avoiding deadlocks with upstream bounded-channel producers) from
   `unbak_core::ByteBudget` before initializing `ArrowWriter`, keeps that reservation across batches
-  until the file rolls or finishes (moving every `BudgetPermit` into `spawn_blocking` closures),
-  and never calls blocking `acquire_cancellable` while holding an active permit. This eliminates
+  until the file rolls or finishes (moving every `BudgetPermit` into the persistent `spawn_blocking`
+  worker — `PersistentWorker` running `run_parquet_worker` — so dropping or cancelling an async
+  future mid-write never releases permits before the blocking thread frees its buffers), and never
+  calls blocking `acquire_cancellable` while holding an active permit. This eliminates
   both hold-and-wait ABBA deadlocks across concurrent partitions and reserve-after-allocate
   regressions; all permits are released cleanly on completion, error, or cancellation. When sharing
   a worker `ByteBudget` with an upstream bounded-channel producer (such as `WorkerRunner`), size
