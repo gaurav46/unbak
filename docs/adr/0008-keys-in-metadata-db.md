@@ -27,8 +27,9 @@ required.
   separate secret store with narrow access (risk R7).
 - Losing the KEK makes every secret unrecoverable, and with it the continuity of every token. The
   docs require a KEK backup procedure.
-- Approvers and admins can rotate keys from the UI. Rotating a tokenization key breaks join
-  continuity with earlier loads, and the UI warns about that.
+- Admins can rotate keys from the UI. KEK rotation re-wraps the DEK under the target KEK and
+  increments the key version while preserving the underlying key material and tokenization join
+  continuity with earlier loads.
 
 ## Implementation status
 The workspace `Cargo.toml` enforces `unsafe_code = "forbid"`, so `crates/unbak-keys/src/lib.rs`

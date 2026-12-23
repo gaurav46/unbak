@@ -4483,11 +4483,22 @@ export const handlers: HttpHandler[] = [
     if (rawState !== null && !validStates.includes(rawState as PolicyVersionState)) {
       throw validation(`invalid policy version state \`${rawState}\``);
     }
+    const rawIncludeDef = url.searchParams.get('include_definition');
+    if (rawIncludeDef !== null && rawIncludeDef !== 'true' && rawIncludeDef !== 'false') {
+      throw validation(`invalid include_definition \`${rawIncludeDef}\``);
+    }
+    const includeDefinition = rawIncludeDef !== 'false';
     const filterState = rawState as PolicyVersionState | null;
     return state.policyVersions
       .filter((pv) => pv.policy_id === policy.id && (!filterState || pv.state === filterState))
       .sort((a, b) => b.version - a.version)
-      .map(enrichMockPolicyVersion);
+      .map((pv) => {
+        const enriched = enrichMockPolicyVersion(pv);
+        if (includeDefinition) return enriched;
+        const { definition: _omitted, ...summary } = enriched;
+        void _omitted;
+        return summary;
+      });
   }),
   route(
     'post',
@@ -5652,6 +5663,7 @@ export const handlers: HttpHandler[] = [
     const nextPolicyId = body.policy_id ?? existing.policy_id;
     const nextPolicyVersion = body.policy_version ?? existing.policy_version;
     const nextTargetMode = body.target_mode ?? existing.target_mode;
+    const nextDriftPolicy = body.drift_policy ?? existing.drift_policy;
     let nextScheduleCron = existing.schedule_cron;
     let nextScheduleTimezone = existing.schedule_timezone ?? null;
     let nextScheduleEnabled = existing.schedule_enabled;
@@ -5737,6 +5749,7 @@ export const handlers: HttpHandler[] = [
     existing.policy_id = nextPolicyId;
     existing.policy_version = nextPolicyVersion;
     existing.target_mode = nextTargetMode;
+    existing.drift_policy = nextDriftPolicy;
     existing.schedule_cron = nextScheduleCron;
     existing.schedule_timezone = nextScheduleTimezone;
     existing.schedule_enabled = nextScheduleEnabled;
@@ -5753,6 +5766,7 @@ export const handlers: HttpHandler[] = [
         policy_id: existing.policy_id,
         policy_version: existing.policy_version,
         target_mode: existing.target_mode,
+        drift_policy: existing.drift_policy,
         schedule_cron: existing.schedule_cron,
       },
     });

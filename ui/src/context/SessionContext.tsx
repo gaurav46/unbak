@@ -49,6 +49,8 @@ export interface Session {
   user: UserProfile;
 }
 
+export type SessionEndKind = 'voluntary' | 'involuntary';
+
 interface SessionContextValue {
   user: UserProfile | null;
   /** Monotonic counter incremented when the active bearer token is rotated (e.g. password change). */
@@ -73,6 +75,12 @@ interface SessionContextValue {
   revokeSession: (reason: string) => void;
   /** Set when the server rejected the session (401), so the login screen can explain why. */
   sessionEndedReason: string | null;
+  /** Distinguishes voluntary sign-out from involuntary 401 expiry or revocation. */
+  sessionEndKind: SessionEndKind | null;
+  /** ID of the last signed-in user (retained across involuntary expiry for same-user restore). */
+  lastSignedInUserId: string | null;
+  /** Username of the last signed-in user (retained across involuntary expiry for re-auth context). */
+  lastSignedInUsername: string | null;
 }
 
 const SessionContext = createContext<SessionContextValue | null>(null);
@@ -92,6 +100,13 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
   });
   const [tokenVersion, setTokenVersion] = useState(0);
   const [sessionEndedReason, setSessionEndedReason] = useState<string | null>(null);
+  const [sessionEndKind, setSessionEndKind] = useState<SessionEndKind | null>(null);
+  const [lastSignedInUser, setLastSignedInUser] = useState<{
+    id: string;
+    username: string;
+  } | null>(() =>
+    initialSession ? { id: initialSession.user.id, username: initialSession.user.username } : null,
+  );
   const suppressRevocationRef = useRef(false);
   const suppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -108,10 +123,15 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
     (reason: string | null) => {
       clearSuppressTimer();
       suppressRevocationRef.current = false;
+      const endKind: SessionEndKind = reason === null ? 'voluntary' : 'involuntary';
       setBearerToken(null);
       setUser(null);
       setSessionEndedReason(reason);
-      clearAllPolicyDrafts();
+      setSessionEndKind(endKind);
+      if (endKind === 'voluntary') {
+        setLastSignedInUser(null);
+        clearAllPolicyDrafts();
+      }
       // Drop every cached response so nothing from this session is shown to the next one.
       queryClient.clear();
     },
@@ -141,6 +161,8 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       clearOtherUserPolicyDrafts(response.user.id);
       setBearerToken(response.access_token);
       setSessionEndedReason(null);
+      setSessionEndKind(null);
+      setLastSignedInUser({ id: response.user.id, username: response.user.username });
       setUser(response.user);
       setTokenVersion((v) => v + 1);
       return response.user;
@@ -249,6 +271,9 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       applyLiveProfileUpdate,
       revokeSession,
       sessionEndedReason,
+      sessionEndKind,
+      lastSignedInUserId: lastSignedInUser?.id ?? null,
+      lastSignedInUsername: lastSignedInUser?.username ?? null,
     }),
     [
       user,
@@ -262,6 +287,8 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       applyLiveProfileUpdate,
       revokeSession,
       sessionEndedReason,
+      sessionEndKind,
+      lastSignedInUser,
     ],
   );
 

@@ -3812,6 +3812,75 @@
         ],
         "type": "string"
       },
+      "PolicyVersionSummary": {
+        "properties": {
+          "author_display_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "author_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "author_username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "definition": {
+            "$ref": "#/components/schemas/PolicyDefinition"
+          },
+          "definition_hash": {
+            "type": "string"
+          },
+          "finalized_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/PolicyVersionState"
+          },
+          "submitted_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "policy_id",
+          "version",
+          "state",
+          "author_id",
+          "definition_hash",
+          "created_at"
+        ],
+        "type": "object"
+      },
       "PqcChallengeResponse": {
         "properties": {
           "challenge": {
@@ -6065,6 +6134,9 @@
           "connection_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "drift_policy": {
+            "$ref": "#/components/schemas/DriftPolicy"
           },
           "name": {
             "type": "string"
@@ -12943,6 +13015,16 @@
             "schema": {
               "$ref": "#/components/schemas/PolicyVersionState"
             }
+          },
+          {
+            "description": "Include full PolicyDefinition rule trees on each item (defaults to true; set to false for metadata-only summaries)",
+            "in": "query",
+            "name": "include_definition",
+            "required": false,
+            "schema": {
+              "default": true,
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -12951,7 +13033,7 @@
               "application/json": {
                 "schema": {
                   "items": {
-                    "$ref": "#/components/schemas/PolicyVersion"
+                    "$ref": "#/components/schemas/PolicyVersionSummary"
                   },
                   "type": "array"
                 }
@@ -13018,7 +13100,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List immutable versions of a policy sorted by version descending, optionally filtered by lifecycle state",
+        "summary": "List immutable versions of a policy sorted by version descending, optionally filtered by lifecycle state (pass include_definition=false for metadata-only summaries)",
         "tags": [
           "policies"
         ]

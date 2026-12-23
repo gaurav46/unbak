@@ -195,171 +195,33 @@ export function CreateSecretDialog({
       labelledBy="create-secret-dialog-title"
       initialFocusRef={nameInputRef}
       preventClose={isSubmitting}
-    >
-      <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
-        <div className="flex items-center gap-2">
-          <KeyRound className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-          <h2 id="create-secret-dialog-title" className="text-sm font-semibold text-slate-900">
-            {title}
-          </h2>
-        </div>
-        <button
-          type="button"
-          aria-label="Close dialog"
-          disabled={isSubmitting}
-          onClick={handleClose}
-          className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
-        >
-          <X className="h-4 w-4" aria-hidden="true" />
-        </button>
-      </div>
-
-      <form
-        noValidate
-        onSubmit={(e) => void handleSubmit(e)}
-        aria-label="Create envelope-encrypted key or secret"
-        className="space-y-3.5 px-5 py-4"
-      >
-        <FormField id="secret-name" label="Secret Name" error={fieldErrors.name}>
-          {(controlProps) => (
-            <TextInput
-              ref={nameInputRef}
-              {...controlProps}
-              type="text"
-              required
-              value={name}
-              onChange={(e) => {
-                setName(e.target.value);
-                if (fieldErrors.name) {
-                  setFieldErrors((prev) => ({ ...prev, name: undefined }));
-                }
-              }}
-              placeholder={
-                isServerGenerated
-                  ? 'e.g. clinical-token-key'
-                  : purpose === 'webhook_signing'
-                    ? 'e.g. pagerduty-hmac-secret'
-                    : 'e.g. s3-clinical-backups-cred'
-              }
-              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-            />
-          )}
-        </FormField>
-
-        <div>
-          <label htmlFor="secret-purpose" className="block text-xs font-medium text-slate-700">
-            Purpose
-          </label>
-          <Select
-            id="secret-purpose"
-            value={purpose}
-            onChange={(e) => {
-              setPurpose(e.target.value);
-              setFieldErrors({});
-              setServerError(null);
-            }}
-            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
+      header={
+        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <KeyRound className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+            <h2 id="create-secret-dialog-title" className="text-sm font-semibold text-slate-900">
+              {title}
+            </h2>
+          </div>
+          <button
+            type="button"
+            aria-label="Close dialog"
+            disabled={isSubmitting}
+            onClick={handleClose}
+            className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
           >
-            {availablePurposes.map((p) => (
-              <option key={p.value} value={p.value}>
-                {p.label}
-              </option>
-            ))}
-          </Select>
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
         </div>
-
-        <div>
-          <label htmlFor="secret-kek-id" className="block text-xs font-medium text-slate-700">
-            KEK ID
-          </label>
-          <TextInput
-            id="secret-kek-id"
-            type="text"
-            value={displayedKekId}
-            onChange={(e) => {
-              setKekIdTouched(true);
-              setKekId(e.target.value);
-            }}
-            placeholder={activeKekId || 'Server active KEK'}
-            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-          />
-          <p className="mt-1 text-[11px] text-slate-500">
-            {activeKekId ? (
-              <>
-                Server active KEK: <span className="font-mono">{activeKekId}</span>. Leave blank to
-                use the active KEK.
-              </>
-            ) : (
-              'Leave blank to use the server active KEK.'
-            )}
-          </p>
-        </div>
-
-        {isServerGenerated ? (
-          <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
-            A 256-bit key is generated on the server using the OS CSPRNG and stored wrapped under{' '}
-            <span className="font-mono">
-              {displayedKekId || activeKekId || 'the server active KEK'}
-            </span>{' '}
-            (AES-256-GCM). Plaintext is never returned.
-          </p>
-        ) : (
-          <FormField
-            id="secret-value"
-            label="Secret Value (write-only)"
-            hint={
-              <span className="flex items-center gap-1">
-                <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
-                Envelope-encrypted before storage (ADR 0008); plaintext is never shown again.
-              </span>
-            }
-            error={fieldErrors.secretValue}
-          >
-            {(controlProps) =>
-              isMultiLineCertificate ? (
-                <TextArea
-                  {...controlProps}
-                  rows={5}
-                  required
-                  spellCheck={false}
-                  value={secretValue}
-                  onChange={(e) => {
-                    setSecretValue(e.target.value);
-                    if (fieldErrors.secretValue) {
-                      setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
-                    }
-                  }}
-                  placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
-                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
-                />
-              ) : (
-                <TextInput
-                  {...controlProps}
-                  type="password"
-                  autoComplete="new-password"
-                  required
-                  value={secretValue}
-                  onChange={(e) => {
-                    setSecretValue(e.target.value);
-                    if (fieldErrors.secretValue) {
-                      setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
-                    }
-                  }}
-                  placeholder={
-                    purpose === 'webhook_signing'
-                      ? 'Shared HMAC-SHA256 signing secret'
-                      : 'Password, access key, or certificate secret'
-                  }
-                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                />
-              )
-            }
-          </FormField>
-        )}
-
-        <FormErrorSummary error={serverError} />
-
-        <div className="flex justify-end gap-2 pt-1">
+      }
+      formProps={{
+        noValidate: true,
+        onSubmit: (e) => void handleSubmit(e),
+        'aria-label': 'Create envelope-encrypted key or secret',
+      }}
+      bodyClassName="space-y-3.5 px-5 py-4"
+      footer={
+        <div className="flex justify-end gap-2 border-t border-slate-200 px-5 py-3.5">
           <OutlinedButton
             disabled={isSubmitting}
             onClick={handleClose}
@@ -375,7 +237,146 @@ export function CreateSecretDialog({
             {isSubmitting ? 'Encrypting…' : isServerGenerated ? 'Generate Key' : 'Save Secret'}
           </button>
         </div>
-      </form>
+      }
+    >
+      <FormField id="secret-name" label="Secret Name" error={fieldErrors.name}>
+        {(controlProps) => (
+          <TextInput
+            ref={nameInputRef}
+            {...controlProps}
+            type="text"
+            required
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value);
+              if (fieldErrors.name) {
+                setFieldErrors((prev) => ({ ...prev, name: undefined }));
+              }
+            }}
+            placeholder={
+              isServerGenerated
+                ? 'e.g. clinical-token-key'
+                : purpose === 'webhook_signing'
+                  ? 'e.g. pagerduty-hmac-secret'
+                  : 'e.g. s3-clinical-backups-cred'
+            }
+            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+          />
+        )}
+      </FormField>
+
+      <div>
+        <label htmlFor="secret-purpose" className="block text-xs font-medium text-slate-700">
+          Purpose
+        </label>
+        <Select
+          id="secret-purpose"
+          value={purpose}
+          onChange={(e) => {
+            setPurpose(e.target.value);
+            setFieldErrors({});
+            setServerError(null);
+          }}
+          className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
+        >
+          {availablePurposes.map((p) => (
+            <option key={p.value} value={p.value}>
+              {p.label}
+            </option>
+          ))}
+        </Select>
+      </div>
+
+      <div>
+        <label htmlFor="secret-kek-id" className="block text-xs font-medium text-slate-700">
+          KEK ID
+        </label>
+        <TextInput
+          id="secret-kek-id"
+          type="text"
+          value={displayedKekId}
+          onChange={(e) => {
+            setKekIdTouched(true);
+            setKekId(e.target.value);
+          }}
+          placeholder={activeKekId || 'Server active KEK'}
+          className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+        />
+        <p className="mt-1 text-[11px] text-slate-500">
+          {activeKekId ? (
+            <>
+              Server active KEK: <span className="font-mono">{activeKekId}</span>. Leave blank to
+              use the active KEK.
+            </>
+          ) : (
+            'Leave blank to use the server active KEK.'
+          )}
+        </p>
+      </div>
+
+      {isServerGenerated ? (
+        <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+          A 256-bit key is generated on the server using the OS CSPRNG and stored wrapped under{' '}
+          <span className="font-mono">
+            {displayedKekId || activeKekId || 'the server active KEK'}
+          </span>{' '}
+          (AES-256-GCM). Plaintext is never returned.
+        </p>
+      ) : (
+        <FormField
+          id="secret-value"
+          label="Secret Value (write-only)"
+          hint={
+            <span className="flex items-center gap-1">
+              <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
+              Envelope-encrypted before storage (ADR 0008); plaintext is never shown again.
+            </span>
+          }
+          error={fieldErrors.secretValue}
+        >
+          {(controlProps) =>
+            isMultiLineCertificate ? (
+              <TextArea
+                {...controlProps}
+                rows={5}
+                required
+                spellCheck={false}
+                value={secretValue}
+                onChange={(e) => {
+                  setSecretValue(e.target.value);
+                  if (fieldErrors.secretValue) {
+                    setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
+                  }
+                }}
+                placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
+              />
+            ) : (
+              <TextInput
+                {...controlProps}
+                type="password"
+                autoComplete="new-password"
+                required
+                value={secretValue}
+                onChange={(e) => {
+                  setSecretValue(e.target.value);
+                  if (fieldErrors.secretValue) {
+                    setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
+                  }
+                }}
+                placeholder={
+                  purpose === 'webhook_signing'
+                    ? 'Shared HMAC-SHA256 signing secret'
+                    : 'Password, access key, or certificate secret'
+                }
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+              />
+            )
+          }
+        </FormField>
+      )}
+
+      <FormErrorSummary error={serverError} />
     </ModalDialog>
   );
 }

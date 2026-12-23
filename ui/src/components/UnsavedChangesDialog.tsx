@@ -7,6 +7,7 @@ export interface UnsavedChangesDialogProps {
   open: boolean;
   title: string;
   description: ReactNode;
+  discardLabel?: string;
   saveLabel?: string;
   canSave?: boolean;
   saveDisabledReason?: string;
@@ -21,6 +22,7 @@ export function UnsavedChangesDialog({
   open,
   title,
   description,
+  discardLabel = 'Discard changes',
   saveLabel = 'Save & continue',
   canSave = true,
   saveDisabledReason,
@@ -106,7 +108,7 @@ export function UnsavedChangesDialog({
           onClick={handleDiscard}
           className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
         >
-          Discard changes
+          {discardLabel}
         </OutlinedButton>
         <button
           type="button"

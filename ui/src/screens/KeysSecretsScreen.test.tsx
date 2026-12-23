@@ -62,7 +62,7 @@ describe('KeysSecretsScreen', () => {
     );
   });
 
-  it('lets admin generate tokenization keys, create envelope-encrypted secrets, and rotate with join-continuity warning', async () => {
+  it('lets admin generate tokenization keys, create envelope-encrypted secrets, and rotate with accurate DEK re-wrap notice', async () => {
     const user = userEvent.setup();
     const capturedCreates: Array<Record<string, unknown>> = [];
     server.use(
@@ -155,19 +155,24 @@ describe('KeysSecretsScreen', () => {
     });
     expect(rotateTrigger).toHaveFocus();
 
-    // Reopen and confirm rotation -> displays join-continuity warning and increments version.
+    // Reopen and confirm rotation -> displays accurate DEK re-wrap notice and increments version.
     await user.click(rotateTrigger);
     const rotateDialog = await screen.findByRole('dialog');
+    expect(within(rotateDialog).getByText(/dek re-wrap notice/i)).toBeInTheDocument();
     expect(
       within(rotateDialog).getByText(
-        /warning: rotating a tokenization key breaks join continuity/i,
+        /underlying key material and tokenization join continuity remain unchanged/i,
       ),
     ).toBeInTheDocument();
+    expect(within(rotateDialog).getByText(/key\.rotate/i)).toBeInTheDocument();
+    expect(within(rotateDialog).queryByText(/breaks join continuity/i)).not.toBeInTheDocument();
+    const confirmBtn = within(rotateDialog).getByRole('button', { name: /confirm rotation/i });
+    expect(confirmBtn.className).not.toContain('bg-amber-700');
     const kekInput = within(rotateDialog).getByLabelText(/target kek id/i);
     await user.clear(kekInput);
     await user.type(kekInput, 'kek-2026-q4');
     await user.type(within(rotateDialog).getByLabelText(/rotation reason/i), 'Quarterly rotation');
-    await user.click(within(rotateDialog).getByRole('button', { name: /confirm rotation/i }));
+    await user.click(confirmBtn);
 
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
@@ -176,6 +181,122 @@ describe('KeysSecretsScreen', () => {
     expect(statusRegion).toHaveTextContent(
       /rotated "patient-token-key" to v2 under kek kek-2026-q4/i,
     );
+  });
+
+  it('queries /keys/metadata only when Rotate Key modal opens, shows active KEK status, and warns on same-KEK no-op rotation', async () => {
+    const user = userEvent.setup();
+    let metadataRequests = 0;
+    server.use(
+      http.get(`${API_BASE}/keys/metadata`, () => {
+        metadataRequests += 1;
+        return HttpResponse.json({ active_kek_id: 'kek-primary-2026' });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'keys');
+    expect(await screen.findByText('patient-token-key')).toBeInTheDocument();
+    expect(metadataRequests).toBe(0);
+
+    await user.click(screen.getByRole('button', { name: /rotate key patient-token-key/i }));
+    const dialog = await screen.findByRole('dialog');
+
+    await waitFor(() => {
+      expect(metadataRequests).toBe(1);
+    });
+    expect(within(dialog).getByText(/already on active kek/i)).toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole('button', { name: /use active kek/i }),
+    ).not.toBeInTheDocument();
+
+    const kekInput = within(dialog).getByLabelText(/target kek id/i);
+    expect(kekInput).toHaveValue('kek-primary-2026');
+    expect(kekInput).toHaveAttribute('placeholder', 'kek-primary-2026');
+    expect(
+      within(dialog).getByText(/increment the key version without changing the wrapping key/i),
+    ).toBeInTheDocument();
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+
+    // Intentional same-KEK rotation remains allowed when reason is supplied.
+    await user.type(within(dialog).getByLabelText(/rotation reason/i), 'Audited version bump');
+    await user.click(within(dialog).getByRole('button', { name: /confirm rotation/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('keys-status-region')).toHaveTextContent(
+      /rotated "patient-token-key" to v2 under kek kek-primary-2026/i,
+    );
+  });
+
+  it('defaults Target KEK ID to server active KEK when newer, and restores it with Use active KEK after manual edits', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/keys/metadata`, () =>
+        HttpResponse.json({ active_kek_id: 'kek-primary-2027' }),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'keys');
+    expect(await screen.findByText('patient-token-key')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /rotate key patient-token-key/i }));
+    const dialog = await screen.findByRole('dialog');
+
+    const kekInput = within(dialog).getByLabelText(/target kek id/i);
+    await waitFor(() => {
+      expect(kekInput).toHaveValue('kek-primary-2027');
+    });
+    expect(within(dialog).getByText(/active kek available/i)).toBeInTheDocument();
+    expect(kekInput).toHaveAttribute('placeholder', 'kek-primary-2027');
+    expect(
+      within(dialog).queryByRole('button', { name: /use active kek/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByText(/increment the key version without changing the wrapping key/i),
+    ).not.toBeInTheDocument();
+
+    // Manually editing Target KEK ID to the current KEK reveals Use active KEK and the same-KEK caution.
+    await user.clear(kekInput);
+    await user.type(kekInput, 'kek-primary-2026');
+    expect(
+      within(dialog).getByText(/increment the key version without changing the wrapping key/i),
+    ).toBeInTheDocument();
+
+    const useActiveBtn = within(dialog).getByRole('button', { name: /use active kek/i });
+    await user.click(useActiveBtn);
+
+    expect(kekInput).toHaveValue('kek-primary-2027');
+    expect(kekInput).toHaveFocus();
+    expect(
+      within(dialog).queryByRole('button', { name: /use active kek/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByText(/increment the key version without changing the wrapping key/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it('falls back to secret current KEK ID and generic placeholder when /keys/metadata is unavailable', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/keys/metadata`, () =>
+        HttpResponse.json({ error: 'metadata unavailable' }, { status: 500 }),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'keys');
+    expect(await screen.findByText('patient-token-key')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /rotate key patient-token-key/i }));
+    const dialog = await screen.findByRole('dialog');
+
+    const kekInput = within(dialog).getByLabelText(/target kek id/i);
+    expect(kekInput).toHaveValue('kek-primary-2026');
+    expect(kekInput).toHaveAttribute('placeholder', 'Server active KEK');
+    expect(
+      within(dialog).queryByRole('button', { name: /use active kek/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/increment the key version without changing the wrapping key/i),
+    ).toBeInTheDocument();
   });
 
   it('exposes LoadingStatus with role="status" while keys are loading', async () => {

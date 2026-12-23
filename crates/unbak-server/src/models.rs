@@ -2430,6 +2430,42 @@ pub struct PolicyVersion {
     pub finalized_at: Option<Timestamp>,
 }
 
+/// Policy version item returned by `GET /api/policies/{id}/versions`.
+///
+/// When `include_definition=true` (the default), `definition` is populated and the serialized
+/// JSON matches [`PolicyVersion`]. When `include_definition=false`, `definition` is `None`
+/// and omitted from JSON so version selectors avoid transferring full rule sets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyVersionSummary {
+    /// Unique policy version ID.
+    pub id: Uuid,
+    /// Owning policy ID.
+    pub policy_id: Uuid,
+    /// Monotonic version number (`>= 1`).
+    pub version: u32,
+    /// Lifecycle state.
+    pub state: PolicyVersionState,
+    /// Author user ID (enforced `author_id != approver_id` during approval).
+    pub author_id: Uuid,
+    /// Server-resolved author display name (`None` if the user account was deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_display_name: Option<String>,
+    /// Server-resolved author username (`None` if the user account was deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_username: Option<String>,
+    /// Policy table/column/row definition (omitted when `include_definition=false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<PolicyDefinition>,
+    /// SHA-256 hex digest of canonical serialized `definition`.
+    pub definition_hash: String,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Timestamp when submitted for review.
+    pub submitted_at: Option<Timestamp>,
+    /// Timestamp when approved or rejected.
+    pub finalized_at: Option<Timestamp>,
+}
+
 /// Request body for `POST /api/policies/{id}/versions`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreatePolicyVersionRequest {
@@ -2912,6 +2948,9 @@ pub struct UpdatePipelineRequest {
     /// Optional updated target write mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_mode: Option<TargetMode>,
+    /// Optional updated schema-drift gate policy (omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_policy: Option<DriftPolicy>,
     /// Optional updated 5-field cron schedule (`null` clears; omitted leaves unchanged).
     #[serde(
         default,
