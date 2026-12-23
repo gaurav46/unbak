@@ -2670,31 +2670,16 @@ pub fn validate_transform_params(
                 }
             }
 
-            if environment == Some(PolicyEnvironment::LowerEnv) {
-                match effective_label {
-                    Some(
-                        ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi,
-                    ) if sub.action == ColumnAction::Keep => {
-                        return Err(ServerError::Validation(format!(
-                            "lower-env policy forbids `keep` sub-rule in `{}` on {} {sub_desc}",
-                            action.as_str(),
-                            effective_label.map_or("phi", ClassificationLabel::as_str)
-                        )));
-                    }
-                    Some(ClassificationLabel::Secret)
-                        if is_lower_env_action_forbidden(
-                            ClassificationLabel::Secret,
-                            sub.action,
-                        ) =>
-                    {
-                        return Err(ServerError::Validation(format!(
-                            "lower-env policy forbids `{}` sub-rule in `{}` on secret {sub_desc}",
-                            sub.action.as_str(),
-                            action.as_str()
-                        )));
-                    }
-                    _ => {}
-                }
+            if environment == Some(PolicyEnvironment::LowerEnv)
+                && let Some(label) = effective_label
+                && is_lower_env_action_forbidden(label, sub.action)
+            {
+                return Err(ServerError::Validation(format!(
+                    "lower-env policy forbids `{}` sub-rule in `{}` on {} {sub_desc}",
+                    sub.action.as_str(),
+                    action.as_str(),
+                    label.as_str()
+                )));
             }
 
             if let Some(sub_params) = sub.transform_params.as_deref() {
@@ -6318,5 +6303,30 @@ mod tests {
             )
             .is_err()
         );
+
+        // lower-env forbids generalize and cast sub-rules on phi.direct / free_text_possible_phi.
+        for forbidden_action in [ColumnAction::Generalize, ColumnAction::Cast] {
+            let sub_params = TransformParams {
+                path_rules: Some(vec![PathRuleParam {
+                    path: "$.patient.field".to_owned(),
+                    action: forbidden_action,
+                    key_name: None,
+                    transform_params: None,
+                }]),
+                on_parse_error: Some(ParseErrorFallback::Null),
+                ..Default::default()
+            };
+            assert!(
+                validate_transform_params(
+                    ColumnAction::JsonMask,
+                    &sub_params,
+                    Some(PolicyEnvironment::LowerEnv),
+                    Some(ClassificationLabel::PhiDirect),
+                    "column `public.events.payload`",
+                )
+                .is_err(),
+                "lower-env must reject {forbidden_action:?} sub-rule on phi.direct"
+            );
+        }
     }
 }

@@ -38,7 +38,9 @@ pub use redact::{
     HIPAA_LOW_POP_ZIP3, cast_array, generalize_array, generalize_zip3_safe_harbor, null_array,
     redact_array, redact_str,
 };
-pub use semi_structured::{SemiStructuredFormat, mask_semi_structured_array};
+pub use semi_structured::{
+    SemiStructuredFormat, mask_semi_structured_array, mask_semi_structured_array_with_budget,
+};
 pub use tokenize::{tokenize_array, tokenize_str};
 pub use transform::DeidTransform;
 

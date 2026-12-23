@@ -552,7 +552,7 @@ fn is_lower_env_semi_structured_forbidden(
                 return true;
             }
             path_rules.iter().any(|pr| match pr.rule.as_ref() {
-                ColumnRule::Keep => true,
+                ColumnRule::Keep | ColumnRule::Cast(_) | ColumnRule::Generalize { .. } => true,
                 ColumnRule::Redact { keep_last, .. } => {
                     *keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
                 }
@@ -1358,6 +1358,52 @@ mod semi_structured_tests {
                 "doc",
                 "xml",
                 redact_secret_err
+            )
+            .is_err()
+        );
+
+        let generalize_phi = ColumnRule::JsonMask {
+            path_rules: vec![PathMaskRule {
+                path: "$.patient.zip".to_owned(),
+                rule: Box::new(ColumnRule::Generalize {
+                    mode: GeneralizeMode::Zip3SafeHarbor,
+                }),
+            }],
+            on_parse_error: ParseErrorFallback::Null,
+        };
+        assert!(
+            compile_rule(
+                EnvironmentTag::LowerEnv,
+                ClassificationLabel::PhiDirect,
+                "payload",
+                "jsonb",
+                generalize_phi.clone()
+            )
+            .is_err()
+        );
+        compile_rule(
+            EnvironmentTag::ProdAnalytics,
+            ClassificationLabel::PhiDirect,
+            "payload",
+            "jsonb",
+            generalize_phi,
+        )
+        .expect("prod-analytics allows generalize sub-rule on phi.direct");
+
+        let cast_free_text = ColumnRule::XmlMask {
+            path_rules: vec![PathMaskRule {
+                path: "/note/code".to_owned(),
+                rule: Box::new(ColumnRule::Cast(LogicalType::Utf8)),
+            }],
+            on_parse_error: ParseErrorFallback::Null,
+        };
+        assert!(
+            compile_rule(
+                EnvironmentTag::LowerEnv,
+                ClassificationLabel::FreeTextPossiblePhi,
+                "doc",
+                "xml",
+                cast_free_text
             )
             .is_err()
         );

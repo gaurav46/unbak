@@ -8,7 +8,7 @@
 //! Malformed rows never panic or leak raw cell bytes in error messages; they are handled strictly
 //! according to [`ParseErrorFallback`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ use arrow_array::builder::GenericStringBuilder;
 use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
 use arrow_schema::DataType;
 use serde_json::Value;
-use unbak_core::{SecretBytes, Sensitive};
+use unbak_core::{BudgetPermit, ByteBudget, SecretBytes, Sensitive};
 use unbak_policy::{
     ColumnRule, EntityType, GeneralizeMode, JsonPath, JsonPathSegment, ParseErrorFallback,
     PathMaskRule, XPath, XPathAxis, XPathNodeTest, XPathPredicate, XPathStep,
@@ -36,6 +36,10 @@ use crate::tokenize::tokenize_str;
 
 /// Maximum XML element nesting depth permitted by the clean-room DOM parser.
 const MAX_XML_NESTING_DEPTH: usize = 128;
+
+/// Conservative multiplier applied to raw semi-structured cell byte length when reserving
+/// transient [`ByteBudget`] capacity for JSON/XML DOM nodes and serialized output.
+const DOM_BUDGET_MULTIPLIER: usize = 4;
 
 /// Semi-structured document format targeted by [`mask_semi_structured_array`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +80,43 @@ pub fn mask_semi_structured_array(
     date_ref: i32,
     entity_links: Option<&EntityLinkMap>,
 ) -> Result<ArrayRef> {
+    mask_semi_structured_array_with_budget(
+        column,
+        array,
+        format,
+        path_rules,
+        on_parse_error,
+        entity_type,
+        entity_keys,
+        keys,
+        date_ref,
+        entity_links,
+        None,
+    )
+}
+
+/// Apply path-targeted JSON or XML masking to an Arrow `Utf8` or `LargeUtf8` array while charging
+/// transient DOM allocations for each cell against an optional [`ByteBudget`].
+///
+/// # Errors
+/// Returns [`DeidError`] if the array type is not `Utf8`/`LargeUtf8`, if a referenced key is
+/// missing, if a path expression is invalid, if `entity_keys` length mismatches, if a cell's
+/// estimated DOM footprint exceeds `budget`, or if a row fails to parse with
+/// `on_parse_error == ParseErrorFallback::FailRun`.
+#[allow(clippy::too_many_arguments)]
+pub fn mask_semi_structured_array_with_budget(
+    column: &str,
+    array: &dyn Array,
+    format: SemiStructuredFormat,
+    path_rules: &[PathMaskRule],
+    on_parse_error: ParseErrorFallback,
+    entity_type: &EntityType,
+    entity_keys: Option<&[Option<Sensitive<String>>]>,
+    keys: &BTreeMap<String, SecretBytes>,
+    date_ref: i32,
+    entity_links: Option<&EntityLinkMap>,
+    budget: Option<&ByteBudget>,
+) -> Result<ArrayRef> {
     let key_col = entity_keys.map(EntityKeyColumn::from_slice);
     mask_semi_structured_array_with_keys(
         column,
@@ -89,6 +130,7 @@ pub fn mask_semi_structured_array(
         keys,
         date_ref,
         entity_links,
+        budget,
     )
 }
 
@@ -105,6 +147,7 @@ pub(crate) fn mask_semi_structured_array_with_keys(
     keys: &BTreeMap<String, SecretBytes>,
     date_ref: i32,
     entity_links: Option<&EntityLinkMap>,
+    budget: Option<&ByteBudget>,
 ) -> Result<ArrayRef> {
     let n = array.len();
     if let Some(ek) = entity_keys {
@@ -133,6 +176,7 @@ pub(crate) fn mask_semi_structured_array_with_keys(
             keys,
             date_ref,
             entity_links,
+            budget,
         ),
         DataType::LargeUtf8 => mask_string_array::<i64>(
             column,
@@ -146,6 +190,7 @@ pub(crate) fn mask_semi_structured_array_with_keys(
             keys,
             date_ref,
             entity_links,
+            budget,
         ),
         other => Err(DeidError::UnsupportedType {
             column: column.to_owned(),
@@ -205,6 +250,23 @@ struct RowTransformCtx<'a> {
     entity_links: Option<&'a EntityLinkMap>,
 }
 
+fn reserve_dom_budget(budget: Option<&ByteBudget>, raw_len: usize) -> Result<Option<BudgetPermit>> {
+    let Some(budget) = budget else {
+        return Ok(None);
+    };
+    let estimated_bytes = raw_len.saturating_mul(DOM_BUDGET_MULTIPLIER);
+    if estimated_bytes == 0 {
+        return Ok(None);
+    }
+    match budget.try_acquire(estimated_bytes)? {
+        Some(permit) => Ok(Some(permit)),
+        None => Err(DeidError::Core(unbak_core::Error::BudgetExceeded {
+            requested: estimated_bytes,
+            capacity: budget.capacity(),
+        })),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mask_string_array<O: OffsetSizeTrait>(
     column: &str,
@@ -218,6 +280,7 @@ fn mask_string_array<O: OffsetSizeTrait>(
     keys: &BTreeMap<String, SecretBytes>,
     date_ref: i32,
     entity_links: Option<&EntityLinkMap>,
+    budget: Option<&ByteBudget>,
 ) -> Result<ArrayRef> {
     let op = match format {
         SemiStructuredFormat::Json => "json_mask",
@@ -233,6 +296,7 @@ fn mask_string_array<O: OffsetSizeTrait>(
             continue;
         }
         let raw = typed.value(i);
+        let _dom_permit = reserve_dom_budget(budget, raw.len())?;
         let key_row = row_indices
             .and_then(|rows| rows.get(i).copied())
             .unwrap_or(i);
@@ -479,6 +543,14 @@ fn cast_leaf_str(raw: &str, target: &LogicalType) -> String {
 // JSON masking
 // ---------------------------------------------------------------------------
 
+struct JsonEvalState<'a> {
+    segments: &'a [JsonPathSegment],
+    rule: &'a ColumnRule,
+    ctx: &'a RowTransformCtx<'a>,
+    visited: HashSet<(usize, usize)>,
+    mutated_leaves: HashSet<usize>,
+}
+
 /// Mask a JSON document string. Outer `Err` is a fatal de-id error (e.g. missing key);
 /// inner `Err(())` indicates malformed JSON triggering `on_parse_error`.
 fn mask_json_document(
@@ -492,7 +564,23 @@ fn mask_json_document(
 
     for compiled in compiled_rules {
         if let CompiledPath::Json(path, rule) = compiled {
-            apply_json_segments(&mut doc, path.segments(), rule, ctx)?;
+            if matches!(rule, ColumnRule::Drop) {
+                let mut visited = HashSet::new();
+                let mut to_drop = HashSet::new();
+                collect_json_drops(&doc, path.segments(), 0, &mut visited, &mut to_drop);
+                if !to_drop.is_empty() {
+                    prune_dropped_json_nodes(&mut doc, &to_drop);
+                }
+            } else {
+                let mut state = JsonEvalState {
+                    segments: path.segments(),
+                    rule,
+                    ctx,
+                    visited: HashSet::new(),
+                    mutated_leaves: HashSet::new(),
+                };
+                apply_json_segments(&mut doc, 0, &mut state)?;
+            }
         }
     }
 
@@ -504,16 +592,21 @@ fn mask_json_document(
 
 fn apply_json_segments(
     node: &mut Value,
-    segments: &[JsonPathSegment],
-    rule: &ColumnRule,
-    ctx: &RowTransformCtx<'_>,
+    seg_idx: usize,
+    state: &mut JsonEvalState<'_>,
 ) -> Result<()> {
-    let Some((first, rest)) = segments.split_first() else {
+    let node_id = std::ptr::from_ref(node) as usize;
+    if !state.visited.insert((node_id, seg_idx)) {
+        return Ok(());
+    }
+
+    let Some(first) = state.segments.get(seg_idx) else {
         return Ok(());
     };
+    let next_idx = seg_idx + 1;
 
-    if rest.is_empty() {
-        return apply_json_terminal(node, first, rule, ctx);
+    if next_idx == state.segments.len() {
+        return apply_json_terminal(node, first, seg_idx, state);
     }
 
     match first {
@@ -521,25 +614,25 @@ fn apply_json_segments(
             if let Value::Object(map) = node
                 && let Some(child) = map.get_mut(name)
             {
-                apply_json_segments(child, rest, rule, ctx)?;
+                apply_json_segments(child, next_idx, state)?;
             }
         }
         JsonPathSegment::Index(idx) => {
             if let Value::Array(arr) = node
                 && let Some(child) = arr.get_mut(*idx)
             {
-                apply_json_segments(child, rest, rule, ctx)?;
+                apply_json_segments(child, next_idx, state)?;
             }
         }
         JsonPathSegment::Wildcard => match node {
             Value::Object(map) => {
                 for child in map.values_mut() {
-                    apply_json_segments(child, rest, rule, ctx)?;
+                    apply_json_segments(child, next_idx, state)?;
                 }
             }
             Value::Array(arr) => {
                 for child in arr.iter_mut() {
-                    apply_json_segments(child, rest, rule, ctx)?;
+                    apply_json_segments(child, next_idx, state)?;
                 }
             }
             _ => {}
@@ -548,14 +641,14 @@ fn apply_json_segments(
             Value::Object(map) => {
                 for (k, child) in map.iter_mut() {
                     if k == name {
-                        apply_json_segments(child, rest, rule, ctx)?;
+                        apply_json_segments(child, next_idx, state)?;
                     }
-                    apply_json_segments(child, segments, rule, ctx)?;
+                    apply_json_segments(child, seg_idx, state)?;
                 }
             }
             Value::Array(arr) => {
                 for child in arr.iter_mut() {
-                    apply_json_segments(child, segments, rule, ctx)?;
+                    apply_json_segments(child, seg_idx, state)?;
                 }
             }
             _ => {}
@@ -563,14 +656,14 @@ fn apply_json_segments(
         JsonPathSegment::RecursiveWildcard => match node {
             Value::Object(map) => {
                 for child in map.values_mut() {
-                    apply_json_segments(child, rest, rule, ctx)?;
-                    apply_json_segments(child, segments, rule, ctx)?;
+                    apply_json_segments(child, next_idx, state)?;
+                    apply_json_segments(child, seg_idx, state)?;
                 }
             }
             Value::Array(arr) => {
                 for child in arr.iter_mut() {
-                    apply_json_segments(child, rest, rule, ctx)?;
-                    apply_json_segments(child, segments, rule, ctx)?;
+                    apply_json_segments(child, next_idx, state)?;
+                    apply_json_segments(child, seg_idx, state)?;
                 }
             }
             _ => {}
@@ -582,100 +675,304 @@ fn apply_json_segments(
 fn apply_json_terminal(
     node: &mut Value,
     segment: &JsonPathSegment,
-    rule: &ColumnRule,
-    ctx: &RowTransformCtx<'_>,
+    seg_idx: usize,
+    state: &mut JsonEvalState<'_>,
 ) -> Result<()> {
     match segment {
         JsonPathSegment::Field(name) => {
             if let Value::Object(map) = node
                 && let Some(target) = map.get_mut(name)
-                && mutate_json_leaf(target, rule, ctx)?
             {
-                map.remove(name);
+                mutate_json_leaf_once(target, state)?;
             }
         }
         JsonPathSegment::Index(idx) => {
             if let Value::Array(arr) = node
                 && let Some(target) = arr.get_mut(*idx)
-                && mutate_json_leaf(target, rule, ctx)?
             {
-                arr.remove(*idx);
+                mutate_json_leaf_once(target, state)?;
             }
         }
         JsonPathSegment::Wildcard => match node {
             Value::Object(map) => {
-                let mut to_remove = Vec::new();
-                for (k, v) in map.iter_mut() {
-                    if mutate_json_leaf(v, rule, ctx)? {
-                        to_remove.push(k.clone());
-                    }
-                }
-                for k in to_remove {
-                    map.remove(&k);
+                for v in map.values_mut() {
+                    mutate_json_leaf_once(v, state)?;
                 }
             }
             Value::Array(arr) => {
-                let mut keep = Vec::with_capacity(arr.len());
-                for mut item in arr.drain(..) {
-                    if !mutate_json_leaf(&mut item, rule, ctx)? {
-                        keep.push(item);
-                    }
+                for item in arr.iter_mut() {
+                    mutate_json_leaf_once(item, state)?;
                 }
-                *arr = keep;
             }
             _ => {}
         },
         JsonPathSegment::RecursiveField(name) => match node {
             Value::Object(map) => {
-                let mut to_remove = Vec::new();
                 for (k, v) in map.iter_mut() {
-                    if k == name && mutate_json_leaf(v, rule, ctx)? {
-                        to_remove.push(k.clone());
-                        continue;
+                    if k == name {
+                        mutate_json_leaf_once(v, state)?;
                     }
-                    apply_json_terminal(v, segment, rule, ctx)?;
-                }
-                for k in to_remove {
-                    map.remove(&k);
+                    let child_id = std::ptr::from_ref(v) as usize;
+                    if state.visited.insert((child_id, seg_idx)) {
+                        apply_json_terminal(v, segment, seg_idx, state)?;
+                    }
                 }
             }
             Value::Array(arr) => {
                 for item in arr.iter_mut() {
-                    apply_json_terminal(item, segment, rule, ctx)?;
+                    let child_id = std::ptr::from_ref(item) as usize;
+                    if state.visited.insert((child_id, seg_idx)) {
+                        apply_json_terminal(item, segment, seg_idx, state)?;
+                    }
                 }
             }
             _ => {}
         },
         JsonPathSegment::RecursiveWildcard => match node {
             Value::Object(map) => {
-                let mut to_remove = Vec::new();
-                for (k, v) in map.iter_mut() {
+                for v in map.values_mut() {
                     if matches!(v, Value::Object(_) | Value::Array(_)) {
-                        apply_json_terminal(v, segment, rule, ctx)?;
-                    } else if mutate_json_leaf(v, rule, ctx)? {
-                        to_remove.push(k.clone());
+                        let child_id = std::ptr::from_ref(v) as usize;
+                        if state.visited.insert((child_id, seg_idx)) {
+                            apply_json_terminal(v, segment, seg_idx, state)?;
+                        }
+                    } else {
+                        mutate_json_leaf_once(v, state)?;
                     }
-                }
-                for k in to_remove {
-                    map.remove(&k);
                 }
             }
             Value::Array(arr) => {
-                let mut keep = Vec::with_capacity(arr.len());
-                for mut item in arr.drain(..) {
+                for item in arr.iter_mut() {
                     if matches!(item, Value::Object(_) | Value::Array(_)) {
-                        apply_json_terminal(&mut item, segment, rule, ctx)?;
-                        keep.push(item);
-                    } else if !mutate_json_leaf(&mut item, rule, ctx)? {
-                        keep.push(item);
+                        let child_id = std::ptr::from_ref(item) as usize;
+                        if state.visited.insert((child_id, seg_idx)) {
+                            apply_json_terminal(item, segment, seg_idx, state)?;
+                        }
+                    } else {
+                        mutate_json_leaf_once(item, state)?;
                     }
                 }
-                *arr = keep;
             }
             _ => {}
         },
     }
     Ok(())
+}
+
+fn mutate_json_leaf_once(target: &mut Value, state: &mut JsonEvalState<'_>) -> Result<()> {
+    let leaf_id = std::ptr::from_ref(target) as usize;
+    if state.mutated_leaves.insert(leaf_id) {
+        let _ = mutate_json_leaf(target, state.rule, state.ctx)?;
+    }
+    Ok(())
+}
+
+fn collect_json_drops(
+    node: &Value,
+    segments: &[JsonPathSegment],
+    seg_idx: usize,
+    visited: &mut HashSet<(usize, usize)>,
+    to_drop: &mut HashSet<usize>,
+) {
+    let node_id = std::ptr::from_ref(node) as usize;
+    if !visited.insert((node_id, seg_idx)) {
+        return;
+    }
+
+    let Some(first) = segments.get(seg_idx) else {
+        return;
+    };
+    let next_idx = seg_idx + 1;
+
+    if next_idx == segments.len() {
+        collect_json_terminal_drops(node, first, seg_idx, visited, to_drop);
+        return;
+    }
+
+    match first {
+        JsonPathSegment::Field(name) => {
+            if let Value::Object(map) = node
+                && let Some(child) = map.get(name)
+            {
+                collect_json_drops(child, segments, next_idx, visited, to_drop);
+            }
+        }
+        JsonPathSegment::Index(idx) => {
+            if let Value::Array(arr) = node
+                && let Some(child) = arr.get(*idx)
+            {
+                collect_json_drops(child, segments, next_idx, visited, to_drop);
+            }
+        }
+        JsonPathSegment::Wildcard => match node {
+            Value::Object(map) => {
+                for child in map.values() {
+                    collect_json_drops(child, segments, next_idx, visited, to_drop);
+                }
+            }
+            Value::Array(arr) => {
+                for child in arr {
+                    collect_json_drops(child, segments, next_idx, visited, to_drop);
+                }
+            }
+            _ => {}
+        },
+        JsonPathSegment::RecursiveField(name) => match node {
+            Value::Object(map) => {
+                for (k, child) in map {
+                    if k == name {
+                        collect_json_drops(child, segments, next_idx, visited, to_drop);
+                    }
+                    collect_json_drops(child, segments, seg_idx, visited, to_drop);
+                }
+            }
+            Value::Array(arr) => {
+                for child in arr {
+                    collect_json_drops(child, segments, seg_idx, visited, to_drop);
+                }
+            }
+            _ => {}
+        },
+        JsonPathSegment::RecursiveWildcard => match node {
+            Value::Object(map) => {
+                for child in map.values() {
+                    collect_json_drops(child, segments, next_idx, visited, to_drop);
+                    collect_json_drops(child, segments, seg_idx, visited, to_drop);
+                }
+            }
+            Value::Array(arr) => {
+                for child in arr {
+                    collect_json_drops(child, segments, next_idx, visited, to_drop);
+                    collect_json_drops(child, segments, seg_idx, visited, to_drop);
+                }
+            }
+            _ => {}
+        },
+    }
+}
+
+fn collect_json_terminal_drops(
+    node: &Value,
+    segment: &JsonPathSegment,
+    seg_idx: usize,
+    visited: &mut HashSet<(usize, usize)>,
+    to_drop: &mut HashSet<usize>,
+) {
+    match segment {
+        JsonPathSegment::Field(name) => {
+            if let Value::Object(map) = node
+                && let Some(target) = map.get(name)
+            {
+                to_drop.insert(std::ptr::from_ref(target) as usize);
+            }
+        }
+        JsonPathSegment::Index(idx) => {
+            if let Value::Array(arr) = node
+                && let Some(target) = arr.get(*idx)
+            {
+                to_drop.insert(std::ptr::from_ref(target) as usize);
+            }
+        }
+        JsonPathSegment::Wildcard => match node {
+            Value::Object(map) => {
+                for v in map.values() {
+                    to_drop.insert(std::ptr::from_ref(v) as usize);
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    to_drop.insert(std::ptr::from_ref(item) as usize);
+                }
+            }
+            _ => {}
+        },
+        JsonPathSegment::RecursiveField(name) => match node {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    if k == name {
+                        to_drop.insert(std::ptr::from_ref(v) as usize);
+                    } else {
+                        let child_id = std::ptr::from_ref(v) as usize;
+                        if visited.insert((child_id, seg_idx)) {
+                            collect_json_terminal_drops(v, segment, seg_idx, visited, to_drop);
+                        }
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    let child_id = std::ptr::from_ref(item) as usize;
+                    if visited.insert((child_id, seg_idx)) {
+                        collect_json_terminal_drops(item, segment, seg_idx, visited, to_drop);
+                    }
+                }
+            }
+            _ => {}
+        },
+        JsonPathSegment::RecursiveWildcard => match node {
+            Value::Object(map) => {
+                for v in map.values() {
+                    if matches!(v, Value::Object(_) | Value::Array(_)) {
+                        let child_id = std::ptr::from_ref(v) as usize;
+                        if visited.insert((child_id, seg_idx)) {
+                            collect_json_terminal_drops(v, segment, seg_idx, visited, to_drop);
+                        }
+                    } else {
+                        to_drop.insert(std::ptr::from_ref(v) as usize);
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    if matches!(item, Value::Object(_) | Value::Array(_)) {
+                        let child_id = std::ptr::from_ref(item) as usize;
+                        if visited.insert((child_id, seg_idx)) {
+                            collect_json_terminal_drops(item, segment, seg_idx, visited, to_drop);
+                        }
+                    } else {
+                        to_drop.insert(std::ptr::from_ref(item) as usize);
+                    }
+                }
+            }
+            _ => {}
+        },
+    }
+}
+
+fn prune_dropped_json_nodes(node: &mut Value, to_drop: &HashSet<usize>) {
+    match node {
+        Value::Object(map) => {
+            let mut to_remove = Vec::new();
+            for (k, v) in map.iter_mut() {
+                if to_drop.contains(&(std::ptr::from_ref(v) as usize)) {
+                    to_remove.push(k.clone());
+                } else {
+                    prune_dropped_json_nodes(v, to_drop);
+                }
+            }
+            for k in to_remove {
+                map.remove(&k);
+            }
+        }
+        Value::Array(arr) => {
+            let keep_flags: Vec<bool> = arr
+                .iter()
+                .map(|v| !to_drop.contains(&(std::ptr::from_ref(v) as usize)))
+                .collect();
+            for (child, &keep) in arr.iter_mut().zip(keep_flags.iter()) {
+                if keep {
+                    prune_dropped_json_nodes(child, to_drop);
+                }
+            }
+            let mut idx = 0;
+            arr.retain(|_| {
+                let keep = keep_flags.get(idx).copied().unwrap_or(true);
+                idx += 1;
+                keep
+            });
+        }
+        _ => {}
+    }
 }
 
 /// Mutate a JSON leaf value in place. Returns `true` if the entry should be removed (`Drop`).
@@ -1513,5 +1810,137 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("clinical_xml"));
         assert!(!msg.contains("84920194"));
+    }
+
+    #[test]
+    fn json_multiple_recursive_descent_memoizes_and_masks_once() {
+        // Build a 24-level nested object where naive multi-`..` traversal would blow up
+        // combinatorially (C(24, 5) > 42,000+ redundant visits) and double-mask the leaf.
+        let mut doc = serde_json::json!({ "secret": "123-45-6789", "keep": "ok" });
+        for _ in 0..24 {
+            doc = serde_json::json!({ "n": doc });
+        }
+        let raw = serde_json::to_string(&doc).expect("serialize");
+        let arr = StringArray::from(vec![Some(raw.as_str())]);
+
+        let token_rule = vec![PathMaskRule {
+            path: "$..*..*..*..*..secret".to_owned(),
+            rule: Box::new(ColumnRule::Tokenize {
+                key_ref: "k-tok".to_owned(),
+                format_preserving: false,
+            }),
+        }];
+        let keys = test_keys();
+        let expected_tok = tokenize_str(
+            "123-45-6789",
+            &EntityType::Patient,
+            keys.get("k-tok").expect("k-tok"),
+            false,
+        );
+
+        let out = mask_semi_structured_array(
+            "payload",
+            &arr,
+            SemiStructuredFormat::Json,
+            &token_rule,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &keys,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("multi-recursive-descent tokenize succeeds");
+        let rendered = out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8")
+            .value(0);
+        // Leaf must be tokenized exactly once, not double-tokenized by overlapping branches.
+        assert!(rendered.contains(&expected_tok));
+        assert!(!rendered.contains("123-45-6789"));
+        assert!(rendered.contains(r#""keep":"ok""#));
+
+        // Verify Drop with multiple recursive-descent segments removes matched fields cleanly.
+        let drop_rule = vec![PathMaskRule {
+            path: "$..n..n..secret".to_owned(),
+            rule: Box::new(ColumnRule::Drop),
+        }];
+        let dropped = mask_semi_structured_array(
+            "payload",
+            &arr,
+            SemiStructuredFormat::Json,
+            &drop_rule,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &keys,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("multi-recursive-descent drop succeeds");
+        let dropped_str = dropped
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8")
+            .value(0);
+        assert!(!dropped_str.contains("secret"));
+        assert!(dropped_str.contains(r#""keep":"ok""#));
+    }
+
+    #[test]
+    fn semi_structured_dom_parsing_charges_and_enforces_byte_budget() {
+        let payload = r#"{"patient":{"ssn":"123-45-6789","note":"synthetic-lob-payload"}}"#;
+        let arr = StringArray::from(vec![Some(payload), Some(payload)]);
+        let rules = vec![PathMaskRule {
+            path: "$.patient.ssn".to_owned(),
+            rule: Box::new(ColumnRule::Null),
+        }];
+
+        // Budget large enough for one cell's DOM footprint (4x payload), reused across rows.
+        let adequate = ByteBudget::new(payload.len() * DOM_BUDGET_MULTIPLIER).expect("budget");
+        let out = mask_semi_structured_array_with_budget(
+            "payload",
+            &arr,
+            SemiStructuredFormat::Json,
+            &rules,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+            Some(&adequate),
+        )
+        .expect("adequate budget succeeds across multiple rows");
+        assert_eq!(out.len(), 2);
+        // Permit must be released after each row and peak usage must reflect the DOM charge.
+        assert_eq!(adequate.stats().in_use, 0);
+        assert_eq!(
+            adequate.stats().peak_in_use,
+            payload.len() * DOM_BUDGET_MULTIPLIER
+        );
+
+        // Budget smaller than a single cell's estimated DOM footprint must reject before parsing.
+        let tiny = ByteBudget::new(payload.len()).expect("tiny budget");
+        let err = mask_semi_structured_array_with_budget(
+            "payload",
+            &arr,
+            SemiStructuredFormat::Json,
+            &rules,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+            Some(&tiny),
+        )
+        .expect_err("tiny budget must reject oversized LOB cell");
+        assert!(matches!(
+            err,
+            DeidError::Core(unbak_core::Error::BudgetExceeded { .. })
+        ));
+        assert_eq!(tiny.stats().in_use, 0);
     }
 }

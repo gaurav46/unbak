@@ -11,7 +11,7 @@ use arrow_schema::SchemaRef;
 use arrow_select::filter::{filter, filter_record_batch};
 use arrow_select::interleave::interleave;
 use arrow_select::zip::zip;
-use unbak_core::{KeyProvider, SecretBytes, Transform};
+use unbak_core::{ByteBudget, KeyProvider, SecretBytes, Transform};
 use unbak_policy::{ColumnRule, CompiledColumnPlan, CompiledTablePlan, EntityType, TableMode};
 use unbak_types::LogicalType;
 use zeroize::Zeroizing;
@@ -83,6 +83,7 @@ pub struct DeidTransform {
     keys: BTreeMap<String, SecretBytes>,
     entity_links: Option<EntityLinkMap>,
     date_ref: DateShiftRef,
+    budget: Option<Arc<ByteBudget>>,
 }
 
 impl fmt::Debug for DeidTransform {
@@ -120,7 +121,16 @@ impl DeidTransform {
             keys,
             entity_links: None,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+            budget: None,
         })
+    }
+
+    /// Attach an optional [`ByteBudget`] used to bound transient DOM allocations during
+    /// semi-structured (`json_mask` / `xml_mask`) cell masking.
+    #[must_use]
+    pub fn with_budget(mut self, budget: Arc<ByteBudget>) -> Self {
+        self.budget = Some(budget);
+        self
     }
 
     /// Attach an optional `patient ↔ member` [`EntityLinkMap`] so `member` entities inherit their
@@ -529,6 +539,7 @@ impl DeidTransform {
             &self.keys,
             date_ref_days,
             self.entity_links.as_ref(),
+            self.budget.as_deref(),
         )
     }
 
