@@ -3,6 +3,7 @@ import type { components } from './generated/schema';
 type Schemas = components['schemas'];
 
 export type Role = Schemas['Role'];
+export type SystemStatusResponse = Schemas['SystemStatusResponse'];
 export type WorkerHealthStatus = Schemas['WorkerHealthStatus'];
 export type WorkerFleetStatus = Schemas['WorkerFleetStatus'];
 export type WorkerStatus = Schemas['WorkerStatus'];
