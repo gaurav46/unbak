@@ -155,7 +155,7 @@ function TokenScopesBadge({
         className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap ${
           isInactive
             ? 'border-outline-variant bg-surface-container-low text-on-surface-variant'
-            : 'border-amber-200 bg-amber-100 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/60 dark:text-amber-200'
+            : 'border-amber-200 bg-amber-100 text-amber-900'
         }`}
       >
         All permissions
@@ -1625,9 +1625,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                           ) : (
                             <span
                               className={
-                                isInactive
-                                  ? 'text-slate-500'
-                                  : 'font-medium text-amber-800 dark:text-amber-300'
+                                isInactive ? 'text-slate-500' : 'font-medium text-amber-800'
                               }
                             >
                               {lastUsed.label}
@@ -1863,7 +1861,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               </div>
 
               {scopesError && (
-                <p role="alert" className="text-xs font-medium text-rose-700 dark:text-rose-400">
+                <p role="alert" className="text-xs font-medium text-rose-700">
                   {scopesError}
                 </p>
               )}
