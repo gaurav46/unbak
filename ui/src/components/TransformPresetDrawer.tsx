@@ -47,6 +47,7 @@ import {
 import { LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 import { ClassificationBadge } from './StatusBadge';
+import { TransformPresetOptions } from './TransformPresetOptions';
 import { useColumnPreview } from './useColumnPreview';
 
 export interface TransformPresetDrawerProps {
@@ -127,9 +128,6 @@ export function TransformPresetDrawer({
   const [presetName, setPresetName] = useState('');
   const [presetDescription, setPresetDescription] = useState('');
   const [presetError, setPresetError] = useState<string | null>(null);
-
-  const builtInPresets = useMemo(() => presets.filter((p) => p.built_in), [presets]);
-  const customPresets = useMemo(() => presets.filter((p) => !p.built_in), [presets]);
 
   const activePreset = useMemo(
     () =>
@@ -360,24 +358,7 @@ export function TransformPresetDrawer({
                 className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-xs"
               >
                 <option value="">Custom / no preset</option>
-                {builtInPresets.length > 0 && (
-                  <optgroup label="Built-in presets">
-                    {builtInPresets.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-                {customPresets.length > 0 && (
-                  <optgroup label="Custom presets">
-                    {customPresets.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
+                <TransformPresetOptions presets={presets} />
               </Select>
               {canAuthor && editable && (
                 <OutlinedButton

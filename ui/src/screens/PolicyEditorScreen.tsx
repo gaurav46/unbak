@@ -78,6 +78,7 @@ import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
 import { ColumnPreviewDrawer } from '../components/ColumnPreviewDrawer';
 import { TransformPresetDrawer } from '../components/TransformPresetDrawer';
+import { TransformPresetOptions } from '../components/TransformPresetOptions';
 import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
@@ -3182,14 +3183,6 @@ function TableRuleEditor({
     () => new Map(transformPresets.map((p) => [p.id, p])),
     [transformPresets],
   );
-  const builtInPresets = useMemo(
-    () => transformPresets.filter((p) => p.built_in),
-    [transformPresets],
-  );
-  const customPresets = useMemo(
-    () => transformPresets.filter((p) => !p.built_in),
-    [transformPresets],
-  );
   const [filter, setFilter] = useState('');
   const [classificationFilter, setClassificationFilter] = useState<ClassificationFilterValue>('');
   const [allowStateFilter, setAllowStateFilter] = useState<AllowStateFilter>('all');
@@ -3787,24 +3780,7 @@ function TableRuleEditor({
                 className="rounded-md px-2 py-1 text-xs"
               >
                 <option value={UNCHANGED}>Apply preset…</option>
-                {builtInPresets.length > 0 && (
-                  <optgroup label="Built-in presets">
-                    {builtInPresets.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-                {customPresets.length > 0 && (
-                  <optgroup label="Custom presets">
-                    {customPresets.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
+                <TransformPresetOptions presets={transformPresets} />
               </Select>
             }
           />
