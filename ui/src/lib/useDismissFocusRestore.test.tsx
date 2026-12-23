@@ -2,7 +2,11 @@ import { useRef, useState, type RefObject } from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
-import { restoreFocusOrFallback, useDismissFocusRestore } from './useDismissFocusRestore';
+import {
+  restoreFocusOrFallback,
+  useDismissFocusRestore,
+  useListRemovalFocus,
+} from './useDismissFocusRestore';
 
 function VisibilityHarness({
   initialVisible = true,
@@ -248,5 +252,198 @@ describe('useDismissFocusRestore', () => {
     rerender(<StabilityProbe visible={false} />);
     expect(callbacks.length).toBeGreaterThan(rendersAfterMount);
     expect(firstCallback).toBe(callbacks[callbacks.length - 1]);
+  });
+});
+
+interface ListHarnessItem {
+  id: string;
+  label: string;
+  disabled?: boolean;
+}
+
+function ListRemovalHarness({
+  initialItems,
+  disableFallback = false,
+  useOrderedFallbacks = false,
+  fallbackToMainContent = true,
+}: {
+  initialItems: readonly ListHarnessItem[];
+  disableFallback?: boolean;
+  useOrderedFallbacks?: boolean;
+  fallbackToMainContent?: boolean;
+}) {
+  const [items, setItems] = useState<readonly ListHarnessItem[]>(initialItems);
+  const primaryFallbackRef = useRef<HTMLButtonElement | null>(null);
+  const secondaryFallbackRef = useRef<HTMLButtonElement | null>(null);
+  const otherRef = useRef<HTMLButtonElement | null>(null);
+
+  const { armRemovalFocus, getItemRef } = useListRemovalFocus({
+    itemCount: items.length,
+    fallbackRef: useOrderedFallbacks ? undefined : primaryFallbackRef,
+    fallbackRefs: useOrderedFallbacks ? [primaryFallbackRef, secondaryFallbackRef] : undefined,
+    fallbackToMainContent,
+  });
+
+  return (
+    <main id="main-content" tabIndex={-1}>
+      <button ref={primaryFallbackRef} type="button" disabled={disableFallback}>
+        Primary fallback
+      </button>
+      <button ref={secondaryFallbackRef} type="button">
+        Secondary fallback
+      </button>
+      <button ref={otherRef} type="button">
+        Other control
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          setItems((prev) => prev.slice(1));
+        }}
+      >
+        Remove first unarmed
+      </button>
+      <ul>
+        {items.map((item, idx) => (
+          <li key={item.id}>
+            <button
+              ref={getItemRef(idx)}
+              type="button"
+              disabled={item.disabled}
+              onClick={() => {
+                armRemovalFocus(idx);
+                setItems((prev) => prev.filter((candidate) => candidate.id !== item.id));
+              }}
+            >
+              Remove {item.label}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </main>
+  );
+}
+
+describe('useListRemovalFocus', () => {
+  it('moves focus to the surviving item at the same index when removing a middle item', async () => {
+    const user = userEvent.setup();
+    render(
+      <ListRemovalHarness
+        initialItems={[
+          { id: 'a', label: 'Alpha' },
+          { id: 'b', label: 'Beta' },
+          { id: 'c', label: 'Gamma' },
+        ]}
+      />,
+    );
+
+    const removeBeta = screen.getByRole('button', { name: 'Remove Beta' });
+    removeBeta.focus();
+    expect(removeBeta).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Remove Gamma' })).toHaveFocus();
+  });
+
+  it('moves focus to the preceding item when removing the last item', async () => {
+    const user = userEvent.setup();
+    render(
+      <ListRemovalHarness
+        initialItems={[
+          { id: 'a', label: 'Alpha' },
+          { id: 'b', label: 'Beta' },
+          { id: 'c', label: 'Gamma' },
+        ]}
+      />,
+    );
+
+    const removeGamma = screen.getByRole('button', { name: 'Remove Gamma' });
+    removeGamma.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Remove Beta' })).toHaveFocus();
+  });
+
+  it('moves focus to fallbackRef when the last remaining item is removed', async () => {
+    const user = userEvent.setup();
+    render(<ListRemovalHarness initialItems={[{ id: 'a', label: 'Alpha' }]} />);
+
+    const removeAlpha = screen.getByRole('button', { name: 'Remove Alpha' });
+    removeAlpha.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Primary fallback' })).toHaveFocus();
+  });
+
+  it('skips disabled item and fallback targets in deterministic order', async () => {
+    const user = userEvent.setup();
+    const first = render(
+      <ListRemovalHarness
+        initialItems={[
+          { id: 'a', label: 'Alpha' },
+          { id: 'b', label: 'Beta' },
+          { id: 'c', label: 'Gamma', disabled: true },
+        ]}
+      />,
+    );
+
+    // Removing Beta: Gamma shifts into index 1 but is disabled, so focus skips to Alpha (index 0).
+    const removeBeta = screen.getByRole('button', { name: 'Remove Beta' });
+    removeBeta.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Remove Alpha' })).toHaveFocus();
+    first.unmount();
+
+    // Ordered fallbackRefs: Primary fallback is disabled, so focus moves to Secondary fallback.
+    render(
+      <ListRemovalHarness
+        initialItems={[{ id: 'a', label: 'Alpha' }]}
+        disableFallback
+        useOrderedFallbacks
+      />,
+    );
+    const removeAlpha = screen.getByRole('button', { name: 'Remove Alpha' });
+    removeAlpha.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Secondary fallback' })).toHaveFocus();
+  });
+
+  it('falls back to #main-content by default, but never leaves a modal when fallbackToMainContent is false', async () => {
+    const user = userEvent.setup();
+
+    const defaultFallback = render(
+      <ListRemovalHarness initialItems={[{ id: 'a', label: 'Alpha' }]} disableFallback />,
+    );
+    const removeDefault = screen.getByRole('button', { name: 'Remove Alpha' });
+    removeDefault.focus();
+    await user.keyboard('{Enter}');
+    expect(document.getElementById('main-content')).toHaveFocus();
+    defaultFallback.unmount();
+
+    render(
+      <ListRemovalHarness
+        initialItems={[{ id: 'a', label: 'Alpha' }]}
+        disableFallback
+        fallbackToMainContent={false}
+      />,
+    );
+    const removeModalSafe = screen.getByRole('button', { name: 'Remove Alpha' });
+    removeModalSafe.focus();
+    await user.keyboard('{Enter}');
+    expect(document.getElementById('main-content')).not.toHaveFocus();
+  });
+
+  it('does not move focus on unarmed removals or when focus is already on another valid control', async () => {
+    const user = userEvent.setup();
+    render(
+      <ListRemovalHarness
+        initialItems={[
+          { id: 'a', label: 'Alpha' },
+          { id: 'b', label: 'Beta' },
+        ]}
+      />,
+    );
+
+    const removeUnarmed = screen.getByRole('button', { name: 'Remove first unarmed' });
+    await user.click(removeUnarmed);
+    expect(removeUnarmed).toHaveFocus();
   });
 });

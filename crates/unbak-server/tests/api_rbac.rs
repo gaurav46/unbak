@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, Request, StatusCode, header};
+use axum::http::{HeaderValue, Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use unbak_core::{Sensitive, Zeroizing};
@@ -164,8 +164,27 @@ async fn healthz_and_openapi_are_public_and_match_exported_spec() {
     assert_eq!(body["storage_mode"], "in_memory");
     assert!(body.get("ignored_database_url").is_none());
 
-    let (status, spec) = send_json(&h.app, Method::GET, "/api/openapi.json", None, None).await;
-    assert_eq!(status, StatusCode::OK);
+    let openapi_resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/openapi.json")
+                .body(Body::empty())
+                .expect("openapi request"),
+        )
+        .await
+        .expect("openapi oneshot");
+    assert_eq!(openapi_resp.status(), StatusCode::OK);
+    assert_eq!(
+        openapi_resp.headers().get(header::CONTENT_TYPE),
+        Some(&HeaderValue::from_static("application/json"))
+    );
+    let openapi_body = axum::body::to_bytes(openapi_resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("read openapi body");
+    let spec: Value = serde_json::from_slice(&openapi_body).expect("parse openapi json");
     assert_eq!(spec["openapi"], "3.1.0");
     assert!(spec["paths"]["/api/system/status"].is_object());
     assert!(spec["paths"]["/api/policies/{id}/versions/{v}/approve"].is_object());

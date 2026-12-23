@@ -475,6 +475,13 @@ impl HttpLeaseClient {
                     .to_owned(),
             });
         }
+        if status == StatusCode::CONFLICT || status == StatusCode::NOT_FOUND {
+            return Err(WorkerError::ControlPlaneLeaseLost {
+                context,
+                status: status.as_u16(),
+                detail: status.canonical_reason().unwrap_or("lease lost").to_owned(),
+            });
+        }
         if !status.is_success() {
             return Err(WorkerError::ControlPlaneHttp {
                 context,
@@ -1696,5 +1703,107 @@ mod tests {
         assert!(leased.is_none());
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn heartbeat_classifies_409_and_404_as_lease_lost_separately_from_transient_and_auth() {
+        let (base_url, _recorded, server_handle) = spawn_mock_http_server(vec![
+            http_response("409 Conflict", r#"{"error":{"code":"conflict"}}"#),
+            http_response("404 Not Found", r#"{"error":{"code":"not_found"}}"#),
+            http_response(
+                "503 Service Unavailable",
+                r#"{"error":{"code":"unavailable"}}"#,
+            ),
+            http_response(
+                "429 Too Many Requests",
+                r#"{"error":{"code":"rate_limited"}}"#,
+            ),
+            http_response("401 Unauthorized", r#"{"error":{"code":"unauthorized"}}"#),
+            http_response("403 Forbidden", r#"{"error":{"code":"forbidden"}}"#),
+        ])
+        .await;
+
+        let client = HttpLeaseClient::new(&base_url, dummy_token()).expect("client");
+        let row_id = Uuid::new_v4();
+
+        let err_409 = client
+            .heartbeat(row_id, "worker-1", 60, None)
+            .await
+            .expect_err("409 must fail as lease lost");
+        assert!(matches!(
+            err_409,
+            WorkerError::ControlPlaneLeaseLost {
+                context: "heartbeat",
+                status: 409,
+                ..
+            }
+        ));
+        assert!(err_409.is_lease_lost());
+        assert!(!err_409.is_retryable());
+        assert!(!err_409.is_fatal_auth());
+
+        let err_404 = client
+            .heartbeat(row_id, "worker-1", 60, None)
+            .await
+            .expect_err("404 must fail as lease lost");
+        assert!(matches!(
+            err_404,
+            WorkerError::ControlPlaneLeaseLost {
+                context: "heartbeat",
+                status: 404,
+                ..
+            }
+        ));
+        assert!(err_404.is_lease_lost());
+        assert!(!err_404.is_retryable());
+        assert!(!err_404.is_fatal_auth());
+
+        let err_503 = client
+            .heartbeat(row_id, "worker-1", 60, None)
+            .await
+            .expect_err("503 must fail as transient HTTP error");
+        assert!(matches!(
+            err_503,
+            WorkerError::ControlPlaneHttp {
+                context: "heartbeat",
+                ..
+            }
+        ));
+        assert!(!err_503.is_lease_lost());
+        assert!(err_503.is_retryable());
+        assert_eq!(err_503.http_status(), Some(503));
+
+        let err_429 = client
+            .heartbeat(row_id, "worker-1", 60, None)
+            .await
+            .expect_err("429 must fail as transient HTTP error");
+        assert!(matches!(
+            err_429,
+            WorkerError::ControlPlaneHttp {
+                context: "heartbeat",
+                ..
+            }
+        ));
+        assert!(!err_429.is_lease_lost());
+        assert!(err_429.is_retryable());
+        assert_eq!(err_429.http_status(), Some(429));
+
+        let err_401 = client
+            .heartbeat(row_id, "worker-1", 60, None)
+            .await
+            .expect_err("401 must fail as fatal auth");
+        assert!(err_401.is_fatal_auth());
+        assert!(!err_401.is_lease_lost());
+        assert_eq!(err_401.http_status(), Some(401));
+
+        let err_403 = client
+            .heartbeat(row_id, "worker-1", 60, None)
+            .await
+            .expect_err("403 must fail as fatal auth");
+        assert!(err_403.is_fatal_auth());
+        assert!(!err_403.is_lease_lost());
+        assert_eq!(err_403.http_status(), Some(403));
+
+        server_handle.await.expect("server join");
     }
 }

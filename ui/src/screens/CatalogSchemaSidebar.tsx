@@ -3,7 +3,10 @@ import type { CatalogTable } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
 import { EmptyState } from '../components/EmptyState';
 import { TextInput } from '../components/FormControls';
+import { LoadingStatus } from '../components/LiveStatusRegion';
+import type { CatalogEmptyContext } from '../components/SchemaChangesPanel';
 import { formatBytes, formatNumber } from '../lib/format';
+import { formatRbacRequirement } from '../lib/rbacGuidance';
 
 export function computeUnsupportedCountByTableId(
   tables: readonly CatalogTable[],
@@ -37,6 +40,9 @@ export interface CatalogSchemaSidebarProps {
   error: unknown;
   isFetching: boolean;
   onRetry: () => void;
+  emptyContext?: CatalogEmptyContext;
+  canManageConnections?: boolean;
+  onGoToConnections?: () => void;
 }
 
 export function CatalogSchemaSidebar({
@@ -55,6 +61,9 @@ export function CatalogSchemaSidebar({
   error,
   isFetching,
   onRetry,
+  emptyContext = { kind: 'select-snapshot' },
+  canManageConnections = false,
+  onGoToConnections,
 }: CatalogSchemaSidebarProps) {
   return (
     <aside
@@ -110,12 +119,50 @@ export function CatalogSchemaSidebar({
 
       <div className="p-3 space-y-3">
         {!snapshotId ? (
-          <EmptyState
-            compact
-            icon={<FolderTree className="h-4 w-4" />}
-            title="Select a snapshot."
-            description="Choose a source connection and snapshot above to browse schemas and tables."
-          />
+          emptyContext.kind === 'loading' ? (
+            <div className="px-2 py-4 text-xs text-slate-500">
+              <LoadingStatus>Loading catalog tree…</LoadingStatus>
+            </div>
+          ) : emptyContext.kind === 'no-connections' || emptyContext.kind === 'no-snapshots' ? (
+            <EmptyState
+              compact
+              icon={<FolderTree className="h-4 w-4" />}
+              title="No snapshot selected"
+              description={
+                emptyContext.kind === 'no-connections'
+                  ? canManageConnections
+                    ? 'Register a source connection and discover a snapshot to browse schemas and tables.'
+                    : 'Schemas and tables appear once a source connection is registered and a snapshot is discovered.'
+                  : canManageConnections
+                    ? 'Discover a snapshot for this connection to browse schemas and tables.'
+                    : 'Schemas and tables appear once a snapshot is discovered for this connection.'
+              }
+              note={
+                !canManageConnections
+                  ? formatRbacRequirement(
+                      'connections:manage',
+                      'register sources and run discovery scans',
+                    )
+                  : undefined
+              }
+              action={
+                canManageConnections && onGoToConnections
+                  ? {
+                      label: 'Go to Connections & Snapshots',
+                      onClick: onGoToConnections,
+                      variant: 'primary',
+                    }
+                  : undefined
+              }
+            />
+          ) : (
+            <EmptyState
+              compact
+              icon={<FolderTree className="h-4 w-4" />}
+              title="Select a snapshot."
+              description="Choose a source connection and snapshot above to browse schemas and tables."
+            />
+          )
         ) : (
           <AsyncSection
             isLoading={isLoading}

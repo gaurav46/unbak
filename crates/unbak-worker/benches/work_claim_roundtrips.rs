@@ -435,7 +435,7 @@ fn main() {
                 Some(unified_run_id),
                 &CancellationToken::new(),
                 Some(1),
-                |part| async move {
+                |part, _cancel| async move {
                     Ok((
                         PartitionWriteManifest {
                             partition_id: part.partition_id,
