@@ -59,14 +59,82 @@ pub fn resolve_effective_permissions(
     allowed.into_iter().collect()
 }
 
+/// Authenticated token metadata returned by [`crate::store::MetadataStore::authenticate_token`].
+#[derive(Debug, Clone)]
+pub struct AuthenticatedToken {
+    /// Authenticated user profile including all assigned roles and resolved effective permissions
+    /// (already intersected with `explicit_scopes` when present).
+    pub profile: UserProfile,
+    /// Personal API token ID when authenticated with a personal API token, or `None` for
+    /// interactive login sessions.
+    pub personal_token_id: Option<Uuid>,
+    /// Explicit permission scopes pinned on the authenticating token, or `None` for unscoped
+    /// tokens and interactive sessions.
+    pub explicit_scopes: Option<Vec<Permission>>,
+    /// Expiration timestamp of the authenticating bearer token.
+    pub expires_at: Timestamp,
+}
+
 /// Authenticated caller extracted from `Authorization: Bearer <token>`.
 #[derive(Debug, Clone)]
 pub struct AuthUser {
     /// Authenticated user profile including all assigned roles and resolved effective permissions.
     pub profile: UserProfile,
+    /// Personal API token ID when authenticated with a personal API token, or `None` for
+    /// interactive login sessions.
+    pub personal_token_id: Option<Uuid>,
+    /// Explicit permission scopes pinned on the authenticating token, or `None` for unscoped
+    /// tokens and interactive sessions.
+    pub explicit_scopes: Option<Vec<Permission>>,
+    /// Expiration timestamp of the authenticating bearer token, when authenticated via a token.
+    pub expires_at: Option<Timestamp>,
 }
 
 impl AuthUser {
+    /// Construct an [`AuthUser`] representing an interactive login session (not a personal API
+    /// token).
+    pub fn interactive(profile: UserProfile) -> Self {
+        Self {
+            profile,
+            personal_token_id: None,
+            explicit_scopes: None,
+            expires_at: None,
+        }
+    }
+
+    /// Construct an [`AuthUser`] from an [`AuthenticatedToken`] returned by
+    /// [`crate::store::MetadataStore::authenticate_token`].
+    pub fn from_authenticated_token(token: AuthenticatedToken) -> Self {
+        Self {
+            profile: token.profile,
+            personal_token_id: token.personal_token_id,
+            explicit_scopes: token.explicit_scopes,
+            expires_at: Some(token.expires_at),
+        }
+    }
+
+    /// Returns `true` when authenticated via a personal API token rather than an interactive login
+    /// session.
+    pub fn is_personal_api_token(&self) -> bool {
+        self.personal_token_id.is_some()
+    }
+
+    /// Enforce that the caller authenticated with an interactive login session rather than a
+    /// personal API token.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Forbidden`] when authenticated via a personal API token.
+    pub fn require_interactive_session(&self) -> Result<()> {
+        if self.personal_token_id.is_some() {
+            Err(ServerError::Forbidden(
+                "personal API tokens cannot manage personal API tokens; use an interactive login session"
+                    .to_owned(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     /// User UUID.
     pub fn id(&self) -> Uuid {
         self.profile.id
@@ -158,13 +226,13 @@ pub async fn authenticate_token_hash(
     store: &dyn crate::store::MetadataStore,
     token_hash: &[u8; 32],
 ) -> Result<AuthUser> {
-    let profile = store.authenticate_token(token_hash).await?;
-    if !profile.active {
+    let token = store.authenticate_token(token_hash).await?;
+    if !token.profile.active {
         return Err(ServerError::Unauthorized(
             "invalid or expired bearer token".to_owned(),
         ));
     }
-    Ok(AuthUser { profile })
+    Ok(AuthUser::from_authenticated_token(token))
 }
 
 /// Verify a raw bearer token (SHA-256 hash revocation state in [`crate::store::MetadataStore`]
@@ -674,19 +742,17 @@ mod tests {
 
     #[test]
     fn primary_role_fallback_permissions_malformed_hash_and_dummy_hash_cache() {
-        let user = AuthUser {
-            profile: UserProfile {
-                id: Uuid::new_v4(),
-                username: "empty_roles".to_owned(),
-                display_name: "Empty".to_owned(),
-                roles: vec![],
-                permissions: vec![Permission::CatalogRead],
-                permission_overrides: vec![],
-                active: true,
-                active_sessions: 0,
-                created_at: Timestamp::now(),
-            },
-        };
+        let user = AuthUser::interactive(UserProfile {
+            id: Uuid::new_v4(),
+            username: "empty_roles".to_owned(),
+            display_name: "Empty".to_owned(),
+            roles: vec![],
+            permissions: vec![Permission::CatalogRead],
+            permission_overrides: vec![],
+            active: true,
+            active_sessions: 0,
+            created_at: Timestamp::now(),
+        });
         assert_eq!(user.primary_role_label(), "viewer");
         assert!(user.require_permission(Permission::CatalogRead).is_ok());
         assert!(matches!(
@@ -834,9 +900,7 @@ mod tests {
             })
             .await
             .expect("create viewer");
-        let admin_actor = AuthUser {
-            profile: admin.clone(),
-        };
+        let admin_actor = AuthUser::interactive(admin.clone());
 
         // 1. Unknown forged unbak_pqt_ token fails at hash lookup without invoking verify_pqc_token.
         let keys = store.pqc_public_keys().await.expect("pqc keys");
@@ -1016,7 +1080,7 @@ mod tests {
             })
             .await
             .expect("create viewer");
-        let admin_actor = AuthUser { profile: admin };
+        let admin_actor = AuthUser::interactive(admin);
         let future = Timestamp::now() + SignedDuration::from_hours(1);
 
         let token = store

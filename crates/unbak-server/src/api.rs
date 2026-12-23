@@ -895,10 +895,7 @@ async fn login(
         .await?;
 
     let user = state.store.get_user(authenticated.id).await?;
-    let primary_role = AuthUser {
-        profile: user.clone(),
-    }
-    .primary_role_label();
+    let primary_role = AuthUser::interactive(user.clone()).primary_role_label();
     state
         .store
         .append_audit(AuditEvent {
@@ -933,6 +930,7 @@ async fn list_api_tokens(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ApiTokenSummary>>> {
+    user.require_interactive_session()?;
     Ok(Json(state.store.list_personal_api_tokens(user.id()).await?))
 }
 
@@ -941,6 +939,7 @@ async fn create_api_token(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<CreateApiTokenRequest>,
 ) -> Result<(StatusCode, Json<CreateApiTokenResponse>)> {
+    user.require_interactive_session()?;
     let created = state.store.create_personal_api_token(&user, req).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -950,6 +949,7 @@ async fn revoke_api_token(
     State(state): State<AppState>,
     ApiPath(token_id): ApiPath<Uuid>,
 ) -> Result<Json<RevokeApiTokenResponse>> {
+    user.require_interactive_session()?;
     let revoked = state
         .store
         .revoke_personal_api_token(&user, token_id)
