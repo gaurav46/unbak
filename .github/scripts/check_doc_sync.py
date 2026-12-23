@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify factual sync contracts across CODEOWNERS, UI screen docs, classification labels, RBAC permissions, realtime events, PQC endpoints and AAD prefixes, legacy engine/crate terms, probe/webhook secret purposes, tracked server routes, deploy toolchain pins, Rust CLI flags, UI CI commands, and PostgreSQL migrations."""
+"""Verify factual sync contracts across CODEOWNERS, UI screen docs, classification labels, RBAC permissions, realtime events, PQC endpoints and AAD prefixes, legacy engine/crate terms, probe/webhook secret purposes, tracked server routes, deploy toolchain pins, Rust CLI flags, UI CI commands, PostgreSQL migrations, and workspace benchmarks."""
 
 from __future__ import annotations
 
@@ -2214,6 +2214,109 @@ def check_migrations(repo_root: Path) -> tuple[int, list[str]]:
     return expected_count, errors
 
 
+BENCHMARKS_SECTION_HEADING_RE = re.compile(r"^###\s+6\.5\s+Benchmarks\b.*$")
+CARGO_BENCH_CMD_RE = re.compile(
+    r"^\s*cargo\s+bench\s+(?:-p|--package)\s+(?P<crate>[A-Za-z0-9_-]+)"
+    r"\s+--bench\s+(?P<bench>[A-Za-z0-9_-]+)(?:\s|$)"
+)
+
+
+def check_workspace_benchmarks(repo_root: Path) -> tuple[int, list[str]]:
+    """Verify every workspace [[bench]] target is documented in docs/DEVELOPMENT.md section 6.5."""
+    errors: list[str] = []
+    root_manifest_path = repo_root / "Cargo.toml"
+    if not root_manifest_path.is_file():
+        return 0, ["Cargo.toml: file does not exist"]
+
+    try:
+        root_manifest = tomllib.loads(root_manifest_path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        return 0, [f"Cargo.toml: failed to parse TOML: {exc}"]
+
+    workspace = root_manifest.get("workspace")
+    members = workspace.get("members") if isinstance(workspace, dict) else None
+    if not isinstance(members, list) or not all(isinstance(m, str) for m in members):
+        return 0, ["Cargo.toml: missing or invalid [workspace].members list"]
+
+    expected: set[tuple[str, str]] = set()
+    for member in members:
+        member_dirs: list[Path]
+        if any(ch in member for ch in "*?["):
+            member_dirs = sorted(p for p in repo_root.glob(member) if p.is_dir())
+        else:
+            member_dirs = [repo_root / member]
+        for member_dir in member_dirs:
+            manifest_path = member_dir / "Cargo.toml"
+            rel_manifest = manifest_path.relative_to(repo_root).as_posix()
+            if not manifest_path.is_file():
+                errors.append(f"{rel_manifest}: workspace member manifest does not exist")
+                continue
+            try:
+                manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+            except tomllib.TOMLDecodeError as exc:
+                errors.append(f"{rel_manifest}: failed to parse TOML: {exc}")
+                continue
+            package = manifest.get("package")
+            crate_name = package.get("name") if isinstance(package, dict) else None
+            if not isinstance(crate_name, str) or not crate_name:
+                errors.append(f"{rel_manifest}: missing [package].name")
+                continue
+            benches = manifest.get("bench", [])
+            if not isinstance(benches, list):
+                errors.append(f"{rel_manifest}: invalid [[bench]] table")
+                continue
+            for entry in benches:
+                bench_name = entry.get("name") if isinstance(entry, dict) else None
+                if not isinstance(bench_name, str) or not bench_name:
+                    errors.append(f"{rel_manifest}: [[bench]] entry is missing 'name'")
+                    continue
+                expected.add((crate_name, bench_name))
+
+    dev_rel = "docs/DEVELOPMENT.md"
+    dev_path = repo_root / dev_rel
+    if not dev_path.is_file():
+        errors.append(f"{dev_rel}: file does not exist")
+        return len(expected), errors
+
+    dev_text = dev_path.read_text(encoding="utf-8")
+    section = _extract_markdown_subsection(dev_text, BENCHMARKS_SECTION_HEADING_RE)
+    if section is None:
+        errors.append(f"{dev_rel}: missing '### 6.5 Benchmarks' section")
+        return len(expected), errors
+
+    start_line, section_body = section
+    documented_entries: list[tuple[int, str, str]] = []
+    in_code_block = False
+    for offset, line in enumerate(section_body.splitlines()):
+        stripped = line.lstrip()
+        if stripped.startswith("```"):
+            in_code_block = not in_code_block
+            continue
+        if not in_code_block:
+            continue
+        match = CARGO_BENCH_CMD_RE.match(line)
+        if match:
+            documented_entries.append(
+                (start_line + offset, match.group("crate"), match.group("bench"))
+            )
+
+    documented_set = {(crate, bench) for _, crate, bench in documented_entries}
+    for crate, bench in sorted(expected - documented_set):
+        errors.append(
+            f"{dev_rel}: section '### 6.5 Benchmarks' is missing workspace benchmark "
+            f"`cargo bench -p {crate} --bench {bench}`"
+        )
+    for lineno, crate, bench in documented_entries:
+        if (crate, bench) not in expected:
+            errors.append(
+                f"{dev_rel}:{lineno}: documents stale benchmark "
+                f"`cargo bench -p {crate} --bench {bench}` "
+                "(not declared as a workspace [[bench]] target)"
+            )
+
+    return len(expected), errors
+
+
 def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
     """Run all doc-sync contract checks against repo_root. Returns (stats, errors)."""
     errors: list[str] = []
@@ -2269,6 +2372,9 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
     migrations, migration_errors = check_migrations(repo_root)
     errors.extend(migration_errors)
 
+    workspace_benchmarks, benchmark_errors = check_workspace_benchmarks(repo_root)
+    errors.extend(benchmark_errors)
+
     stats = {
         "codeowners_rules": codeowners_rules,
         "ui_screens": ui_screens,
@@ -2288,6 +2394,7 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
         "ui_proxy_cors_docs": ui_proxy_cors_docs,
         "ui_ci_commands": ui_ci_commands,
         "migrations": migrations,
+        "workspace_benchmarks": workspace_benchmarks,
     }
     return stats, errors
 
@@ -2330,7 +2437,8 @@ def main(argv: list[str] | None = None) -> int:
         f"{stats['worker_flags']} worker flag(s), "
         f"{stats['ui_proxy_cors_docs']} UI proxy CORS doc(s), "
         f"{stats['ui_ci_commands']} UI CI command(s), "
-        f"{stats['migrations']} migration(s) verified."
+        f"{stats['migrations']} migration(s), "
+        f"{stats['workspace_benchmarks']} workspace benchmark(s) verified."
     )
     return 0
 
