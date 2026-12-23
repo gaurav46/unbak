@@ -6,7 +6,7 @@
 |---|---|---|---|
 | `ci.yml` · **detect** | PR, push to `main`, merge queue | Finds which parts exist (`Cargo.toml`, `fuzz/`, `ui/`), discovers `fuzz/Cargo.toml` targets so CI stays green on a docs-only tree, and selects `GPXMacbookProMax` (macOS ARM64) for **rust** when online, idle, and trusted, falling back to `ubuntu-latest` otherwise and exposing `use_self_hosted` | Yes |
 | `ci.yml` · **rust** | same | `cargo fmt --check`, `clippy -D warnings` (root and `fuzz/`), `cargo test`, `cargo doc -D warnings` (all `--locked`, pinned to Rust `1.100.1`) | Yes |
-| `ci.yml` · **integration-smoke** | same | Docker-backed `#[ignore]` tests named `smoke_*` (factory smoke set, ClickHouse round-trip); uses the shared `rust-workspace` `Swatinem/rust-cache` with `save-if: ${{ needs.detect.outputs.use_self_hosted == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}` (reading the warm `main` cache on PRs, refreshing the Linux x64 cache on `main` pushes when **rust** runs on macOS, and avoiding duplicate saves when **rust** runs on `ubuntu-latest`) and caches `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` | Yes |
+| `ci.yml` · **integration-smoke** | same | Runs in parallel with **rust** after `detect`; executes Docker-backed `#[ignore]` tests named `smoke_*` scoped to the `smoke_`-bearing crates (`-p sink-clickhouse -p unbak-testkit -p unbak-worker`, verified by `check_ignored_tests.py`); uses the shared `rust-workspace` `Swatinem/rust-cache` with `save-if: ${{ needs.detect.outputs.use_self_hosted == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}` (reading the warm `main` cache on PRs, refreshing the Linux x64 cache on `main` pushes when **rust** runs on macOS, and restoring read-only when **rust** runs on `ubuntu-latest`) and caches `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` | Yes |
 | `ci.yml` · **deny** | same | `cargo-deny` (root and `fuzz/`): licence allow-list (no GPL/AGPL), RustSec advisories, banned crates (`openssl`), crates.io only | Yes |
 | `ci.yml` · **fuzz-smoke-target** & **fuzz-smoke** | same | Runs each discovered `cargo-fuzz` target in a parallel `fail-fast: false` matrix for 60 s (`--target x86_64-unknown-linux-gnu`), uploading crash inputs per target as `fuzz-artifacts-<target>` (14-day retention), aggregated by the stable `Fuzz smoke (60 s per target)` summary check | Yes |
 | `ci.yml` · **ui-checks**, **ui-e2e** & **ui** | same | Runs **ui-checks** (`npm ci`, `npm run gen:api:check`, `npm run format:check`, `npm run lint`, `npm run check:unused`, `npm run typecheck`, `npm test`, `npm run build`) in parallel with **ui-e2e** (`npm ci`, cached Playwright Chromium install, `npm run test:e2e` with 2 CI workers, uploading `playwright-report` on failure with 14-day retention), aggregated by the stable `UI · lint, typecheck, test, build, e2e` summary check | Yes |
@@ -73,7 +73,8 @@ CI never hangs waiting for an unavailable runner.
   binary and uses GNU `install` flags), `deny` (`EmbarkStudios/cargo-deny-action` is a Linux-only
   Docker container action), `fuzz-smoke-target` (`--target x86_64-unknown-linux-gnu`),
   `fuzz-smoke`, `integration-smoke`, `compose`, and `containers` (Docker-backed jobs).
-- **Rust and BuildKit cache behavior**: CI writes Rust (`rust`, `integration-smoke`,
+- **Rust and BuildKit cache behavior**: `integration-smoke` starts in parallel with `rust`
+  immediately after `detect` (`needs: detect`). CI writes Rust (`rust`, `integration-smoke`,
   `fuzz-smoke-target`) and BuildKit (`containers`) caches only on `push` events to
   `refs/heads/main`, while pull requests restore warm `main` caches without writing branch-scoped
   entries (keeping repository cache usage safely below the 10 GiB quota so daily Nightly caches
@@ -85,10 +86,11 @@ CI never hangs waiting for an unavailable runner.
   `Swatinem/rust-cache` embeds runner OS and architecture in cache keys and macOS `rust` builds
   skip remote caching, `integration-smoke` sets
   `save-if: ${{ needs.detect.outputs.use_self_hosted == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}`
-  so it refreshes the Linux x64 cache on `main` pushes when `rust` runs on macOS and skips
-  duplicate saves when `rust` runs on `ubuntu-latest`. `fuzz-smoke-target` likewise sets
-  `save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}`, and
-  `containers` keeps `cache-from: type=gha,scope=ci-${{ matrix.target }}` for all events while
+  so the two parallel jobs remain mutually exclusive cache writers across both runner modes
+  (refreshing the Linux x64 cache on `main` pushes when `rust` runs on macOS, and restoring
+  read-only with `save-if: false` when `rust` runs on `ubuntu-latest`). `fuzz-smoke-target`
+  likewise sets `save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}`,
+  and `containers` keeps `cache-from: type=gha,scope=ci-${{ matrix.target }}` for all events while
   exporting `cache-to` only on `push` to `refs/heads/main`.
 - **Security on a public repo**: `select_runner.py` always routes fork PRs to `ubuntu-latest` and
   `ci.yml` withholds `RUNNER_CHECK_TOKEN` from them, but a fork PR can edit workflow files itself.
@@ -174,7 +176,7 @@ lychee --offline --no-progress './**/*.md'
 ### Docker-backed smoke tests and container builds (`integration-smoke` and `containers` jobs)
 
 ```bash
-cargo test --workspace --all-features --locked -- --ignored smoke_
+cargo test -p sink-clickhouse -p unbak-testkit -p unbak-worker --all-features --locked -- --ignored smoke_
 ```
 
 See [Release workflow and local container builds](#release-workflow-and-local-container-builds)

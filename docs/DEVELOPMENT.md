@@ -428,11 +428,12 @@ specification are in [testdata/README.md](../testdata/README.md).
 
 ### 6.3 Docker-backed integration tests
 
-These are `#[ignore]` tests. The fast ones are named `smoke_*` and run on every PR; the nightly
-workflow runs all of them. They start their own containers with the `docker` CLI:
+These are `#[ignore]` tests. The fast ones are named `smoke_*` and run on every PR (in parallel
+with `rust`, scoped to the `smoke_`-bearing crates enforced by `.github/scripts/check_ignored_tests.py`);
+the nightly workflow runs all of them. They start their own containers with the `docker` CLI:
 
 ```bash
-cargo test --workspace --all-features --locked -- --ignored smoke_
+cargo test -p sink-clickhouse -p unbak-testkit -p unbak-worker --all-features --locked -- --ignored smoke_
 ```
 
 ```bash

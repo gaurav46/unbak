@@ -136,6 +136,6 @@ python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v
 ### Integration smoke, commits & PR titles
 
 - Docker-backed tests are `#[ignore]` and named `smoke_*` when quick:
-  `cargo test --workspace --all-features --locked -- --ignored smoke_`
+  `cargo test -p sink-clickhouse -p unbak-testkit -p unbak-worker --all-features --locked -- --ignored smoke_`
 - PR titles must follow [Conventional Commits](https://www.conventionalcommits.org/) (checked by CI).
 - Sign off every commit (`git commit -s`, DCO).

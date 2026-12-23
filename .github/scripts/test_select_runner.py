@@ -342,7 +342,9 @@ class CiWorkflowRoutingTest(unittest.TestCase):
             "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
         )
 
-        smoke_steps = jobs["integration-smoke"]["steps"]
+        smoke_job = jobs["integration-smoke"]
+        self.assertEqual(smoke_job["needs"], "detect")
+        smoke_steps = smoke_job["steps"]
         rust_cache_steps = [
             step for step in smoke_steps if str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
         ]
