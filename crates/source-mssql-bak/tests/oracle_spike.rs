@@ -35,6 +35,7 @@ use source_mssql_bak::{
     XpressHuffmanDecoder, extract_mqda_pages, parse_record,
 };
 use tokio_util::sync::CancellationToken;
+use unbak_core::calendar::civil_from_unix_days;
 use unbak_core::{
     ByteBudget, Ctx, Error as CoreError, Projection, RunId, SampleRequest, Selection, Source,
     TableId,
@@ -296,28 +297,6 @@ fn make_ctx() -> Ctx {
         RunId::new("p0-oracle-spike"),
         budget,
         CancellationToken::new(),
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Exact proleptic Gregorian calendar formatting (Howard Hinnant algorithm)
-// ---------------------------------------------------------------------------
-
-fn civil_from_unix_days(days_since_1970: i64) -> (i64, u32, u32) {
-    let z = days_since_1970 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = u64::try_from(z.rem_euclid(146_097)).expect("doe >= 0");
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = i64::try_from(yoe).expect("yoe") + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (
-        year,
-        u32::try_from(m).expect("month"),
-        u32::try_from(d).expect("day"),
     )
 }
 

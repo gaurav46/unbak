@@ -1078,7 +1078,7 @@ mod tests {
             )
             .expect("parse slot");
             builder
-                .append_page_cd_record_ref_with_lob(rec, ci, None, 1024, None)
+                .append_page_cd_record_ref_with_lob_reserve(rec, ci, None, 1024, None, 0)
                 .expect("append page cd");
         }
         let batch = builder.finish_batch().expect("finish batch");

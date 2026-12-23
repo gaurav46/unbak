@@ -23,10 +23,10 @@ pub use client::{
     DiscoveryLeaseClient, HttpLeaseClient, LoginRetryPolicy, PartitionLeaseClient, ProbeLeaseClient,
 };
 pub use discovery::{
-    DEFAULT_DISCOVERY_SAMPLE_ROWS, DEFAULT_DISCOVERY_TABLE_CONCURRENCY,
-    MAX_DISCOVERY_TABLE_CONCURRENCY, UNIFORM_LOCAL_SOURCE_ERROR, discover_and_classify_source,
-    discover_and_classify_source_with_concurrency, execute_discovery_job, poll_discovery_once,
-    poll_discovery_once_with, sanitize_discovery_error,
+    DEFAULT_DISCOVERY_SAMPLE_ROWS, DEFAULT_DISCOVERY_TABLE_CONCURRENCY, DiscoveryOptions,
+    MAX_DISCOVERY_TABLE_CONCURRENCY, UNIFORM_LOCAL_SOURCE_ERROR,
+    discover_and_classify_source_with_concurrency, poll_discovery_once_with,
+    poll_discovery_once_with_options, sanitize_discovery_error,
 };
 pub use error::{Result, WorkerError};
 pub use lineage::{PartitionExecutionReport, PartitionStats};

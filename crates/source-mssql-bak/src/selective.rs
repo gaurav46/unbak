@@ -8,14 +8,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use tokio_util::sync::CancellationToken;
-use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
+use unbak_core::{BudgetPermit, Error as CoreError};
 
 use crate::container::{
     BakContainer, ChunkKind, DEFAULT_COALESCED_CHUNK_SPAN_BYTES, coalesced_chunk_scratch_bytes,
 };
 use crate::error::{BakError, BakResult};
-use crate::page::{PAGE_SIZE, Page, PageType, is_zeroed_page};
-use crate::reader::{BakReadAt, SliceReader};
+use crate::page::{PAGE_SIZE, Page, PageType};
+use crate::reader::BakReadAt;
 use crate::xpress::XpressHuffmanDecoder;
 
 /// Number of 8 KiB SQL Server database pages in one uniform extent.
@@ -661,46 +661,6 @@ impl AllocationIndexBuilder {
 }
 
 impl AllocationIndex {
-    /// Build an [`AllocationIndex`] by scanning `(mtf_offset, raw_page)` pairs from an MTF stream,
-    /// indexing every non-zero page's MTF offset.
-    ///
-    /// # Errors
-    /// Returns [`BakError::InvalidPage`] if any non-zero page header or IAM/PFS page is corrupt.
-    pub fn from_mtf_pages<'a, I>(pages: I) -> BakResult<Self>
-    where
-        I: IntoIterator<Item = (u64, &'a [u8])>,
-    {
-        Self::build_from_mtf_pages(pages, None)
-    }
-
-    /// Build a compact [`AllocationIndex`] that retains `page_mtf_offsets` ONLY for pages
-    /// belonging to `relevant_aus` (typically discovered user `IN_ROW_DATA` and
-    /// `LOB_DATA`/`ROW_OVERFLOW_DATA` allocation units), bounding metadata memory on large backups.
-    ///
-    /// # Errors
-    /// Returns [`BakError::InvalidPage`] if any non-zero page header or IAM/PFS page is corrupt.
-    pub fn from_mtf_pages_for_aus<'a, I>(pages: I, relevant_aus: &HashSet<u64>) -> BakResult<Self>
-    where
-        I: IntoIterator<Item = (u64, &'a [u8])>,
-    {
-        Self::build_from_mtf_pages(pages, Some(relevant_aus))
-    }
-
-    fn build_from_mtf_pages<'a, I>(pages: I, relevant_aus: Option<&HashSet<u64>>) -> BakResult<Self>
-    where
-        I: IntoIterator<Item = (u64, &'a [u8])>,
-    {
-        let mut builder = AllocationIndexBuilder::new();
-        for (mtf_off, raw_page) in pages {
-            if raw_page.len() != PAGE_SIZE || is_zeroed_page(raw_page) {
-                continue;
-            }
-            let page = Page::parse(raw_page)?;
-            builder.observe_page(mtf_off, &page)?;
-        }
-        Ok(builder.finish(relevant_aus))
-    }
-
     /// Build the target [`PageSet`] for `target_aus` using this index's IAM and PFS maps.
     #[must_use]
     pub fn page_set_for_aus(&self, target_aus: &HashSet<u64>) -> PageSet {
@@ -708,24 +668,12 @@ impl AllocationIndex {
     }
 
     /// Resolve the sorted, deduplicated list of compressed container chunk indices overlapping
-    /// all pages inside `[start_extent, end_extent)` of `file_id` (and optionally also filtered
-    /// by `page_set` if provided).
-    #[must_use]
-    pub fn chunks_for_extent_range(
-        &self,
-        container: &BakContainer,
-        range: ExtentRange,
-    ) -> Vec<usize> {
-        self.chunks_for_extent_range_cancellable(container, range, None)
-            .unwrap_or_default()
-    }
-
-    /// Cancellable variant of [`Self::chunks_for_extent_range`] for cooperative cancellation
-    /// inside blocking planning tasks.
+    /// all pages inside `[start_extent, end_extent)` of `file_id`, checking `cancel`
+    /// cooperatively while scanning pages.
     ///
     /// # Errors
     /// Returns [`CoreError::Cancelled`] if `cancel` is triggered while scanning pages.
-    pub(crate) fn chunks_for_extent_range_cancellable(
+    pub fn chunks_for_extent_range_cancellable(
         &self,
         container: &BakContainer,
         range: ExtentRange,
@@ -859,36 +807,11 @@ pub struct DecompressedChunkRun {
 }
 
 impl DecompressedChunkRun {
-    /// Bytes reserved in [`ByteBudget`] by this run's permit (`0` if unbudgeted).
+    /// Bytes reserved in [`unbak_core::ByteBudget`] by this run's permit (`0` if unbudgeted).
     #[must_use]
     pub fn permit_bytes(&self) -> usize {
         self.permit.as_ref().map_or(0, BudgetPermit::bytes)
     }
-}
-
-/// Decompress ONLY the requested `chunk_indices` from an `MSSQLBAK` v2 container, skipping all
-/// non-target compressed chunks, and return the contiguous decompressed runs along with
-/// [`SelectiveReadStats`].
-///
-/// # Errors
-/// Returns [`BakError`] if any chunk index is out of bounds, decompression fails, output exceeds
-/// `max_output_bytes`, or `budget` rejects the reservation.
-pub fn decompress_selected_chunks(
-    raw_bak: &[u8],
-    container: &BakContainer,
-    chunk_indices: &[usize],
-    max_output_bytes: usize,
-    budget: Option<&ByteBudget>,
-) -> BakResult<(Vec<DecompressedChunkRun>, SelectiveReadStats)> {
-    decompress_selected_chunks_from_reader(
-        &SliceReader(raw_bak),
-        container,
-        chunk_indices,
-        max_output_bytes,
-        budget,
-        None,
-        None,
-    )
 }
 
 /// Pre-computed budget and run plan for selectively decompressing a set of `MSSQLBAK` v2 chunks.
@@ -1109,80 +1032,6 @@ pub(crate) fn decompress_selected_chunks_with_permit<R: BakReadAt + ?Sized>(
     };
 
     Ok((out_runs, stats))
-}
-
-/// Range-read and decompress ONLY the requested `chunk_indices` from `reader` for an `MSSQLBAK` v2
-/// container, skipping all non-target compressed chunks, and return the contiguous decompressed
-/// runs along with [`SelectiveReadStats`].
-///
-/// Reserves the combined peak `ByteBudget` (`total_uncomp + scratch_bytes`) in a single atomic
-/// acquisition — waiting cooperatively via `rt_handle` when provided (preventing spurious
-/// [`CoreError::BudgetExceeded`] under shared-budget contention and eliminating sequential
-/// hold-and-wait across runs) — and releases the temporary scratch portion before returning.
-///
-/// # Errors
-/// Returns [`BakError`] if any chunk index is out of bounds, range reading fails, cancellation
-/// triggers, decompression fails, output exceeds `max_output_bytes`, or `budget` rejects the
-/// reservation.
-pub fn decompress_selected_chunks_from_reader<R: BakReadAt + ?Sized>(
-    reader: &R,
-    container: &BakContainer,
-    chunk_indices: &[usize],
-    max_output_bytes: usize,
-    budget: Option<&ByteBudget>,
-    cancel: Option<&CancellationToken>,
-    rt_handle: Option<&tokio::runtime::Handle>,
-) -> BakResult<(Vec<DecompressedChunkRun>, SelectiveReadStats)> {
-    let plan = plan_selected_chunks(
-        container,
-        chunk_indices,
-        max_output_bytes,
-        budget.map(ByteBudget::capacity),
-    )?;
-    if plan.runs.is_empty() {
-        return Ok((
-            Vec::new(),
-            SelectiveReadStats {
-                total_chunks: container.chunks.len(),
-                chunks_decompressed: 0,
-                compressed_bytes_read: 0,
-                total_compressed_bytes: plan.total_compressed_bytes,
-            },
-        ));
-    }
-
-    let peak_bytes = plan.peak_bytes()?;
-    let mut combined_permit = if let Some(b) = budget {
-        let p = if let Some(rt) = rt_handle {
-            if let Some(c) = cancel {
-                rt.block_on(b.acquire_cancellable(peak_bytes, c))?
-            } else {
-                rt.block_on(b.acquire(peak_bytes))?
-            }
-        } else {
-            b.try_acquire(peak_bytes)?
-                .ok_or(CoreError::BudgetExceeded {
-                    requested: peak_bytes,
-                    capacity: b.capacity(),
-                })?
-        };
-        Some(p)
-    } else {
-        None
-    };
-
-    let result = decompress_selected_chunks_with_permit(
-        reader,
-        container,
-        &plan,
-        combined_permit.as_mut(),
-        cancel,
-    )?;
-
-    // Drop the remaining `scratch_bytes` portion of `combined_permit` before returning.
-    drop(combined_permit);
-
-    Ok(result)
 }
 
 fn merge_contiguous_chunk_runs(sorted_unique: &[usize]) -> BakResult<Vec<(usize, usize)>> {
@@ -1579,5 +1428,70 @@ mod tests {
                 context: "iam_global_extent"
             }
         ));
+    }
+
+    #[test]
+    fn plan_and_decompress_selected_chunks_handles_empty_bomb_and_multi_run_slicing() {
+        use crate::container::{
+            CompressedChunkDesc, CompressionAlgorithm, ContainerFormat, SeekIndexEntry,
+        };
+        use crate::reader::SliceReader;
+
+        // Multi-chunk container with 4 uncompressed 4096-byte chunks so an 8 KiB page spans 2 chunks.
+        let mut bak_bytes = Vec::new();
+        let mut chunks = Vec::new();
+        let mut seek_index = Vec::new();
+        for i in 0..4usize {
+            let payload_offset = bak_bytes.len();
+            let uncomp_off = u64::try_from(i * 4096).expect("u64");
+            bak_bytes.extend(std::iter::repeat_n(
+                u8::try_from(0x10 + i).expect("u8"),
+                4096,
+            ));
+            chunks.push(CompressedChunkDesc {
+                index: i,
+                kind: ChunkKind::Uncompressed,
+                payload_offset,
+                payload_len: 4096,
+                uncompressed_offset: uncomp_off,
+                uncompressed_len: 4096,
+            });
+            seek_index.push(SeekIndexEntry {
+                compressed_offset: u64::try_from(payload_offset).expect("u64"),
+                uncompressed_offset: uncomp_off,
+            });
+        }
+        let container = BakContainer {
+            format: ContainerFormat::MssqlBakV2 {
+                version: 2,
+                algorithm: CompressionAlgorithm::Zstd,
+            },
+            chunks,
+            seek_index,
+            total_uncompressed_bytes: 16384,
+        };
+        let reader = SliceReader(&bak_bytes);
+
+        let empty_plan = plan_selected_chunks(&container, &[], 65536, None).expect("empty plan");
+        let (empty_runs, empty_st) =
+            decompress_selected_chunks_with_permit(&reader, &container, &empty_plan, None, None)
+                .expect("empty");
+        assert!(empty_runs.is_empty());
+        assert_eq!(empty_st.chunks_decompressed, 0);
+
+        assert!(matches!(
+            plan_selected_chunks(&container, &[0], 1000, None),
+            Err(BakError::DecompressionBomb { .. })
+        ));
+
+        let multi_plan =
+            plan_selected_chunks(&container, &[0, 1, 3], 65536, None).expect("multi plan");
+        let (runs, st) =
+            decompress_selected_chunks_with_permit(&reader, &container, &multi_plan, None, None)
+                .expect("runs");
+        assert_eq!(runs.len(), 2);
+        assert_eq!(st.chunks_decompressed, 3);
+        assert!(slice_page_from_runs(&runs, 0).is_some());
+        assert!(slice_page_from_runs(&runs, 8192).is_none());
     }
 }
