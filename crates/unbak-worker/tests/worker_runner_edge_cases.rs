@@ -1,5 +1,6 @@
 //! Thorough tests for `WorkerRunner` config validation, error handling, mid-stream cancellation,
-//! budget enforcement, early sink drop, worker panic recovery + sink abort, and `run_lease_loop`.
+//! budget enforcement, early sink drop, worker panic recovery + sink abort, and
+//! `run_lease_loop_with_discovery`.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
@@ -608,8 +609,90 @@ impl PartitionLeaseClient for MockLeaseClient {
     }
 }
 
+macro_rules! impl_noop_discovery_and_probe {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            #[async_trait]
+            impl DiscoveryLeaseClient for $ty {
+                async fn lease_next_discovery(
+                    &self,
+                    _worker_id: &str,
+                    _lease_ttl_secs: i64,
+                ) -> WorkerResult<Option<LeasedDiscoveryJob>> {
+                    Ok(None)
+                }
+
+                async fn heartbeat_discovery(
+                    &self,
+                    _job_id: Uuid,
+                    _worker_id: &str,
+                    _lease_ttl_secs: i64,
+                ) -> WorkerResult<DiscoveryJob> {
+                    unreachable!("unexpected heartbeat_discovery in partition lease loop test")
+                }
+
+                async fn complete_discovery(
+                    &self,
+                    _job_id: Uuid,
+                    _req: CompleteDiscoveryJobRequest,
+                ) -> WorkerResult<CompleteDiscoveryJobResponse> {
+                    unreachable!("unexpected complete_discovery in partition lease loop test")
+                }
+
+                async fn fail_discovery(
+                    &self,
+                    _job_id: Uuid,
+                    _worker_id: &str,
+                    _error_detail: &str,
+                ) -> WorkerResult<DiscoveryJob> {
+                    unreachable!("unexpected fail_discovery in partition lease loop test")
+                }
+            }
+
+            #[async_trait]
+            impl unbak_worker::ProbeLeaseClient for $ty {
+                async fn lease_next_probe(
+                    &self,
+                    _worker_id: &str,
+                    _lease_ttl_secs: i64,
+                ) -> WorkerResult<Option<unbak_server::models::LeasedProbeJob>> {
+                    Ok(None)
+                }
+
+                async fn report_probe_progress(
+                    &self,
+                    _job_id: Uuid,
+                    _worker_id: &str,
+                    _steps: Vec<unbak_server::models::ProbeStepResult>,
+                ) -> WorkerResult<unbak_server::models::ProbeJob> {
+                    unreachable!("unexpected report_probe_progress in partition lease loop test")
+                }
+
+                async fn complete_probe(
+                    &self,
+                    _job_id: Uuid,
+                    _req: unbak_server::models::CompleteProbeJobRequest,
+                ) -> WorkerResult<unbak_server::models::ProbeJob> {
+                    unreachable!("unexpected complete_probe in partition lease loop test")
+                }
+
+                async fn fail_probe(
+                    &self,
+                    _job_id: Uuid,
+                    _req: unbak_server::models::FailProbeJobRequest,
+                ) -> WorkerResult<unbak_server::models::ProbeJob> {
+                    unreachable!("unexpected fail_probe in partition lease loop test")
+                }
+            }
+        )+
+    };
+}
+
+impl_noop_discovery_and_probe!(MockLeaseClient);
+
 #[tokio::test]
-async fn run_lease_loop_executes_completes_fails_and_observes_idle_limit_and_cancel() {
+async fn run_lease_loop_with_discovery_executes_completes_fails_and_observes_idle_limit_and_cancel()
+{
     let mut cfg = WorkerConfig::new("w-loop");
     cfg.poll_interval = Duration::from_millis(5);
     let runner = WorkerRunner::new(cfg).expect("runner");
@@ -621,7 +704,7 @@ async fn run_lease_loop_executes_completes_fails_and_observes_idle_limit_and_can
     ]);
     let cancel = CancellationToken::new();
     let completed = runner
-        .run_lease_loop(&client, None, &cancel, Some(2), |part| async move {
+        .run_lease_loop_with_discovery(&client, None, &cancel, Some(2), |part| async move {
             if part.partition_id == "part-ok" {
                 Ok((
                     PartitionWriteManifest {
@@ -657,7 +740,7 @@ async fn run_lease_loop_executes_completes_fails_and_observes_idle_limit_and_can
         cancel_trigger.cancel();
     });
     let completed2 = slow_runner
-        .run_lease_loop(&empty_client, None, &cancel2, None, |_part| async move {
+        .run_lease_loop_with_discovery(&empty_client, None, &cancel2, None, |_part| async move {
             unreachable!("no partitions")
         })
         .await
@@ -885,75 +968,6 @@ fn transient_http_err(context: &'static str) -> WorkerError {
 }
 
 #[tokio::test]
-async fn run_lease_loop_strict_propagates_errors_and_fails_on_cancelled() {
-    let mut cfg = WorkerConfig::new("w-strict");
-    cfg.poll_interval = Duration::from_millis(1);
-    let runner = WorkerRunner::new(cfg).expect("runner");
-    let cancel = CancellationToken::new();
-
-    // 1. lease_next error propagates with `?`.
-    let lease_err_client =
-        MockDiscoveryLeaseClient::new().with_lease_outcomes(vec![Err(transient_http_err("lease"))]);
-    let err = runner
-        .run_lease_loop(
-            &lease_err_client,
-            None,
-            &cancel,
-            Some(2),
-            |_part| async move { unreachable!("no leased partition") },
-        )
-        .await
-        .expect_err("lease_next error should propagate");
-    assert!(matches!(
-        err,
-        WorkerError::ControlPlaneHttp {
-            context: "lease",
-            ..
-        }
-    ));
-
-    // 2. complete error propagates with `?`.
-    let complete_err_client = MockDiscoveryLeaseClient::new()
-        .with_lease_outcomes(vec![Ok(Some(mk_run_partition("part-complete-err")))])
-        .with_complete_outcomes(vec![Err(transient_http_err("complete"))]);
-    let err = runner
-        .run_lease_loop(
-            &complete_err_client,
-            None,
-            &cancel,
-            Some(2),
-            |part| async move { Ok((mk_manifest(part.partition_id), vec![])) },
-        )
-        .await
-        .expect_err("complete error should propagate");
-    assert!(matches!(
-        err,
-        WorkerError::ControlPlaneHttp {
-            context: "complete",
-            ..
-        }
-    ));
-    assert_eq!(complete_err_client.heartbeats.load(Ordering::SeqCst), 0);
-
-    // 3. Error::Cancelled is reported via client.fail in strict mode.
-    let cancel_err_client = MockDiscoveryLeaseClient::new()
-        .with_lease_outcomes(vec![Ok(Some(mk_run_partition("part-cancel")))]);
-    let completed = runner
-        .run_lease_loop(
-            &cancel_err_client,
-            None,
-            &cancel,
-            Some(1),
-            |_part| async move { Err(WorkerError::Core(Error::Cancelled)) },
-        )
-        .await
-        .expect("strict loop exits on idle limit");
-    assert_eq!(completed, 0);
-    assert_eq!(cancel_err_client.heartbeats.load(Ordering::SeqCst), 0);
-    assert_eq!(cancel_err_client.failures.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
 async fn run_lease_loop_with_discovery_retries_transient_discovery_and_lease_errors() {
     let mut cfg = WorkerConfig::new("w-disc-backoff");
     cfg.poll_interval = Duration::from_millis(1);
@@ -1144,6 +1158,8 @@ impl PartitionLeaseClient for RecordingLogLeaseClient {
     }
 }
 
+impl_noop_discovery_and_probe!(RecordingLogLeaseClient);
+
 #[tokio::test]
 async fn worker_emits_redacted_lifecycle_logs_before_complete_and_fail_and_fails_open() {
     let mut cfg = WorkerConfig::new("worker-log-test");
@@ -1162,7 +1178,7 @@ async fn worker_emits_redacted_lifecycle_logs_before_complete_and_fail_and_fails
 
     let cancel = CancellationToken::new();
     let completed = runner
-        .run_lease_loop(&client, None, &cancel, Some(1), move |part| {
+        .run_lease_loop_with_discovery(&client, None, &cancel, Some(1), move |part| {
             let pw = secret_pw_clone.clone();
             async move {
                 if part.partition_id == "part-ok" {
@@ -1217,7 +1233,7 @@ async fn worker_emits_redacted_lifecycle_logs_before_complete_and_fail_and_fails
     let fail_open_client =
         RecordingLogLeaseClient::new(vec![mk_run_partition("part-fail-open")], 1);
     let fail_open_completed = runner
-        .run_lease_loop(
+        .run_lease_loop_with_discovery(
             &fail_open_client,
             None,
             &cancel,
