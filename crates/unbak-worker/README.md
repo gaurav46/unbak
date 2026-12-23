@@ -11,8 +11,14 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
 - `#![forbid(unsafe_code)]`.
 - **Single bounded memory budget:** every Arrow `RecordBatch` flowing through `Source -> Transform -> Sink`
   reserves permits from [`unbak_core::ByteBudget`] and releases them promptly on drop or cancellation.
-- **Cancellation-aware:** every partition loop, batch boundary, and lease poll observes
-  [`tokio_util::sync::CancellationToken`].
+- **Cancellation-aware & lease-loss safe:** every partition loop, batch boundary, and lease poll
+  observes [`tokio_util::sync::CancellationToken`]. Leased partitions receive a child token derived
+  from the worker shutdown token (`SIGINT`/`SIGTERM`), and terminal heartbeat lease loss (HTTP
+  409/404) immediately cancels the active partition token, waits up to `cancel_grace_period` for
+  unwind before dropping the execution future, records a `"cancelled"` log entry, and skips
+  `complete`/`fail` reporting so the worker returns to polling. Transient heartbeat failures (5xx,
+  429, transport timeouts) never cancel execution, and operators can tighten abort latency via
+  `WorkerConfig::heartbeat_interval` / `--heartbeat-interval-ms` (up to half the lease TTL).
 - **Deterministic & idempotent:** N concurrent workers executing a partitioned source produce
   byte-identical sink output to a single worker, sorted deterministically by [`unbak_core::PartitionId`].
 - **Value-free diagnostics & bounded partition log shipping (`runner.rs`):** logs, errors,

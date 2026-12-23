@@ -621,22 +621,28 @@ async fn run_lease_loop_executes_completes_fails_and_observes_idle_limit_and_can
     ]);
     let cancel = CancellationToken::new();
     let completed = runner
-        .run_lease_loop(&client, None, &cancel, Some(2), |part| async move {
-            if part.partition_id == "part-ok" {
-                Ok((
-                    PartitionWriteManifest {
-                        partition_id: part.partition_id,
-                        rows_in: 5,
-                        rows_out: 5,
-                        bytes_written: 64,
-                        artifact_ids: vec!["a1".to_owned()],
-                    },
-                    vec![],
-                ))
-            } else {
-                Err(WorkerError::Core(Error::transient("exec", "transient err")))
-            }
-        })
+        .run_lease_loop(
+            &client,
+            None,
+            &cancel,
+            Some(2),
+            |part, _cancel| async move {
+                if part.partition_id == "part-ok" {
+                    Ok((
+                        PartitionWriteManifest {
+                            partition_id: part.partition_id,
+                            rows_in: 5,
+                            rows_out: 5,
+                            bytes_written: 64,
+                            artifact_ids: vec!["a1".to_owned()],
+                        },
+                        vec![],
+                    ))
+                } else {
+                    Err(WorkerError::Core(Error::transient("exec", "transient err")))
+                }
+            },
+        )
         .await
         .expect("lease loop");
 
@@ -657,9 +663,13 @@ async fn run_lease_loop_executes_completes_fails_and_observes_idle_limit_and_can
         cancel_trigger.cancel();
     });
     let completed2 = slow_runner
-        .run_lease_loop(&empty_client, None, &cancel2, None, |_part| async move {
-            unreachable!("no partitions")
-        })
+        .run_lease_loop(
+            &empty_client,
+            None,
+            &cancel2,
+            None,
+            |_part, _cancel| async move { unreachable!("no partitions") },
+        )
         .await
         .expect("cancelled idle loop");
     assert_eq!(completed2, 0);
@@ -900,7 +910,7 @@ async fn run_lease_loop_strict_propagates_errors_and_fails_on_cancelled() {
             None,
             &cancel,
             Some(2),
-            |_part| async move { unreachable!("no leased partition") },
+            |_part, _cancel| async move { unreachable!("no leased partition") },
         )
         .await
         .expect_err("lease_next error should propagate");
@@ -922,7 +932,7 @@ async fn run_lease_loop_strict_propagates_errors_and_fails_on_cancelled() {
             None,
             &cancel,
             Some(2),
-            |part| async move { Ok((mk_manifest(part.partition_id), vec![])) },
+            |part, _cancel| async move { Ok((mk_manifest(part.partition_id), vec![])) },
         )
         .await
         .expect_err("complete error should propagate");
@@ -944,7 +954,7 @@ async fn run_lease_loop_strict_propagates_errors_and_fails_on_cancelled() {
             None,
             &cancel,
             Some(1),
-            |_part| async move { Err(WorkerError::Core(Error::Cancelled)) },
+            |_part, _cancel| async move { Err(WorkerError::Core(Error::Cancelled)) },
         )
         .await
         .expect("strict loop exits on idle limit");
@@ -975,9 +985,13 @@ async fn run_lease_loop_with_discovery_retries_transient_discovery_and_lease_err
 
     let cancel = CancellationToken::new();
     let completed = runner
-        .run_lease_loop_with_discovery(&client, None, &cancel, Some(4), |part| async move {
-            Ok((mk_manifest(part.partition_id), vec![]))
-        })
+        .run_lease_loop_with_discovery(
+            &client,
+            None,
+            &cancel,
+            Some(4),
+            |part, _cancel| async move { Ok((mk_manifest(part.partition_id), vec![])) },
+        )
         .await
         .expect("discovery loop should recover from transient errors");
 
@@ -1001,7 +1015,7 @@ async fn run_lease_loop_with_discovery_retries_transient_discovery_and_lease_err
             None,
             &cancel,
             Some(2),
-            |_part| async move { unreachable!("no partitions") },
+            |_part, _cancel| async move { unreachable!("no partitions") },
         )
         .await
         .expect("loop should exit at max_idle_polls");
@@ -1026,13 +1040,19 @@ async fn run_lease_loop_with_discovery_handles_cancelled_and_complete_errors() {
 
     let cancel = CancellationToken::new();
     let completed = runner
-        .run_lease_loop_with_discovery(&client, None, &cancel, Some(1), |part| async move {
-            match part.partition_id.as_str() {
-                "part-cancelled" => Err(WorkerError::Core(Error::Cancelled)),
-                "part-exec-err" => Err(WorkerError::Core(Error::transient("exec", "boom"))),
-                _ => Ok((mk_manifest(part.partition_id), vec![])),
-            }
-        })
+        .run_lease_loop_with_discovery(
+            &client,
+            None,
+            &cancel,
+            Some(1),
+            |part, _cancel| async move {
+                match part.partition_id.as_str() {
+                    "part-cancelled" => Err(WorkerError::Core(Error::Cancelled)),
+                    "part-exec-err" => Err(WorkerError::Core(Error::transient("exec", "boom"))),
+                    _ => Ok((mk_manifest(part.partition_id), vec![])),
+                }
+            },
+        )
         .await
         .expect("resilient loop should continue after cancelled and complete errors");
 
@@ -1162,7 +1182,7 @@ async fn worker_emits_redacted_lifecycle_logs_before_complete_and_fail_and_fails
 
     let cancel = CancellationToken::new();
     let completed = runner
-        .run_lease_loop(&client, None, &cancel, Some(1), move |part| {
+        .run_lease_loop(&client, None, &cancel, Some(1), move |part, _cancel| {
             let pw = secret_pw_clone.clone();
             async move {
                 if part.partition_id == "part-ok" {
@@ -1222,7 +1242,7 @@ async fn worker_emits_redacted_lifecycle_logs_before_complete_and_fail_and_fails
             None,
             &cancel,
             Some(1),
-            |part| async move { Ok((mk_manifest(part.partition_id), vec![])) },
+            |part, _cancel| async move { Ok((mk_manifest(part.partition_id), vec![])) },
         )
         .await
         .expect("lease loop should succeed despite log push failure");
