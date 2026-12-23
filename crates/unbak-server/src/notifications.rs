@@ -21,20 +21,22 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::error::Error as StdError;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use jiff::Timestamp;
 use lettre::message::{Mailbox, MultiPart};
+use lettre::transport::smtp::PoolConfig;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{AsyncSmtpTransport, AsyncTransport as _, Message, Tokio1Executor};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 use tokio::net::lookup_host;
 use tokio::sync::{OnceCell, Semaphore, mpsc};
 use tokio::time::timeout;
@@ -67,8 +69,11 @@ const NOTIFICATION_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum time an idle pooled webhook connection is kept alive before eviction.
 const NOTIFICATION_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Maximum number of idle pooled webhook connections retained per target host.
+/// Maximum number of idle pooled webhook/SMTP connections retained per target host.
 const NOTIFICATION_POOL_MAX_IDLE_PER_HOST: usize = 8;
+
+/// Maximum number of distinct validated SMTP relay transports retained in the process-wide cache.
+const MAX_CACHED_SMTP_TRANSPORTS: usize = 16;
 
 /// Maximum number of exponential-backoff retries after an initial transient failure (4 attempts total).
 pub const NOTIFICATION_MAX_RETRIES: u32 = 3;
@@ -629,6 +634,118 @@ async fn shared_webhook_client(
     .await
 }
 
+type SharedSmtpTransport = Arc<AsyncSmtpTransport<Tokio1Executor>>;
+type SmtpTransportCacheEntry = (SmtpTransportCacheKey, Arc<OnceCell<SharedSmtpTransport>>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SmtpTransportCacheKey {
+    target_ip: IpAddr,
+    host: String,
+    port: u16,
+    tls_mode: SmtpTlsMode,
+    per_attempt_timeout: Duration,
+    allow_insecure_smtp_tls_for_tests: bool,
+    credentials_digest: Option<[u8; 32]>,
+}
+
+fn hash_smtp_credentials(username: &str, password: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((username.len() as u64).to_be_bytes());
+    hasher.update(username.as_bytes());
+    hasher.update((password.len() as u64).to_be_bytes());
+    hasher.update(password.as_bytes());
+    hasher.finalize().into()
+}
+
+static SHARED_SMTP_TRANSPORTS: OnceLock<StdMutex<VecDeque<SmtpTransportCacheEntry>>> =
+    OnceLock::new();
+
+fn smtp_transport_cache() -> &'static StdMutex<VecDeque<SmtpTransportCacheEntry>> {
+    SHARED_SMTP_TRANSPORTS.get_or_init(|| StdMutex::new(VecDeque::new()))
+}
+
+fn build_smtp_transport(
+    key: &SmtpTransportCacheKey,
+    credentials: Option<(String, Zeroizing<String>)>,
+) -> std::result::Result<SharedSmtpTransport, String> {
+    let tls_builder = TlsParameters::builder(key.host.clone());
+    let tls_builder = if key.allow_insecure_smtp_tls_for_tests {
+        tls_builder.dangerous_accept_invalid_certs(true)
+    } else {
+        tls_builder
+    };
+    let tls_params = tls_builder
+        .build()
+        .map_err(|_| "failed to initialize SMTP TLS parameters".to_owned())?;
+
+    #[cfg(test)]
+    let tls_config = if key.allow_insecure_smtp_tls_for_tests {
+        Tls::None
+    } else {
+        match key.tls_mode {
+            SmtpTlsMode::StartTls => Tls::Required(tls_params),
+            SmtpTlsMode::Tls => Tls::Wrapper(tls_params),
+        }
+    };
+    #[cfg(not(test))]
+    let tls_config = match key.tls_mode {
+        SmtpTlsMode::StartTls => Tls::Required(tls_params),
+        SmtpTlsMode::Tls => Tls::Wrapper(tls_params),
+    };
+
+    let pool_config = PoolConfig::new()
+        .max_size(NOTIFICATION_POOL_MAX_IDLE_PER_HOST as u32)
+        .idle_timeout(NOTIFICATION_POOL_IDLE_TIMEOUT);
+    let mut transport_builder =
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(key.target_ip.to_string())
+            .port(key.port)
+            .tls(tls_config)
+            .timeout(Some(key.per_attempt_timeout))
+            .pool_config(pool_config);
+    if let Some((username, password)) = credentials {
+        transport_builder =
+            transport_builder.credentials(Credentials::new(username, (*password).clone()));
+    }
+    Ok(Arc::new(transport_builder.build()))
+}
+
+async fn shared_smtp_transport(
+    key: SmtpTransportCacheKey,
+    credentials: Option<(String, Zeroizing<String>)>,
+) -> std::result::Result<SharedSmtpTransport, String> {
+    let cell = {
+        let mut cache = smtp_transport_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = cache.iter().position(|(existing, _)| *existing == key) {
+            if let Some(entry) = cache.remove(pos) {
+                let cell = Arc::clone(&entry.1);
+                cache.push_back(entry);
+                cell
+            } else {
+                let cell = Arc::new(OnceCell::new());
+                cache.push_back((key.clone(), Arc::clone(&cell)));
+                cell
+            }
+        } else {
+            while cache.len() >= MAX_CACHED_SMTP_TRANSPORTS {
+                cache.pop_front();
+            }
+            let cell = Arc::new(OnceCell::new());
+            cache.push_back((key.clone(), Arc::clone(&cell)));
+            cell
+        }
+    };
+
+    cell.get_or_try_init(|| async move {
+        tokio::task::spawn_blocking(move || build_smtp_transport(&key, credentials))
+            .await
+            .map_err(|err| format!("SMTP transport initialization task failed: {err}"))?
+    })
+    .await
+    .cloned()
+}
+
 fn validate_target_url(
     raw_url: &str,
     config: NotificationDispatcherConfig,
@@ -887,57 +1004,35 @@ async fn send_email_attempt(
                     };
                 }
             };
-            Some(Credentials::new(
-                username.unwrap_or_default().to_owned(),
-                (*password).clone(),
-            ))
+            Some((username.unwrap_or_default().to_owned(), password))
         }
-        (Some(username), None) => Some(Credentials::new(username.to_owned(), String::new())),
+        (Some(username), None) => Some((username.to_owned(), Zeroizing::new(String::new()))),
         (None, None) => None,
     };
 
-    let tls_builder = TlsParameters::builder(host.to_owned());
-    let tls_builder = if config.allow_insecure_smtp_tls_for_tests {
-        tls_builder.dangerous_accept_invalid_certs(true)
-    } else {
-        tls_builder
+    let per_attempt_timeout = config.request_timeout.min(NOTIFICATION_HTTP_TIMEOUT);
+    let credentials_digest = credentials
+        .as_ref()
+        .map(|(username, password)| hash_smtp_credentials(username, password));
+    let cache_key = SmtpTransportCacheKey {
+        target_ip,
+        host: host.to_owned(),
+        port,
+        tls_mode,
+        per_attempt_timeout,
+        allow_insecure_smtp_tls_for_tests: config.allow_insecure_smtp_tls_for_tests,
+        credentials_digest,
     };
-    let tls_params = match tls_builder.build() {
-        Ok(params) => params,
-        Err(_) => {
+    let transport = match shared_smtp_transport(cache_key, credentials).await {
+        Ok(transport) => transport,
+        Err(detail) => {
             return AttemptOutcome::FailedPermanent {
                 http_status: None,
-                detail: "failed to initialize SMTP TLS parameters".to_owned(),
+                detail,
                 response_snippet: None,
             };
         }
     };
-
-    #[cfg(test)]
-    let tls_config = if config.allow_insecure_smtp_tls_for_tests {
-        Tls::None
-    } else {
-        match tls_mode {
-            SmtpTlsMode::StartTls => Tls::Required(tls_params),
-            SmtpTlsMode::Tls => Tls::Wrapper(tls_params),
-        }
-    };
-    #[cfg(not(test))]
-    let tls_config = match tls_mode {
-        SmtpTlsMode::StartTls => Tls::Required(tls_params),
-        SmtpTlsMode::Tls => Tls::Wrapper(tls_params),
-    };
-
-    let per_attempt_timeout = config.request_timeout.min(NOTIFICATION_HTTP_TIMEOUT);
-    let mut transport_builder =
-        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(target_ip.to_string())
-            .port(port)
-            .tls(tls_config)
-            .timeout(Some(per_attempt_timeout));
-    if let Some(creds) = credentials {
-        transport_builder = transport_builder.credentials(creds);
-    }
-    let transport = transport_builder.build();
 
     match timeout(per_attempt_timeout, transport.send(message)).await {
         Ok(Ok(response)) => {
@@ -3649,28 +3744,32 @@ mod tests {
         data: String,
     }
 
-    /// Spawn a minimal async in-process mock SMTP server on `127.0.0.1:0`.
+    /// Spawn a minimal async in-process mock SMTP server on `listener`.
     /// Each entry in `data_responses` controls the response code/message returned after `DATA`
-    /// for successive connections (falls back to `"250 2.0.0 OK queued"` once exhausted).
-    async fn spawn_mock_smtp_server(
+    /// for successive messages (falls back to `"250 2.0.0 OK queued"` once exhausted).
+    async fn spawn_mock_smtp_server_with_listener(
+        listener: TcpListener,
         data_responses: Vec<String>,
     ) -> (
         std::net::SocketAddr,
         Arc<tokio::sync::Mutex<Vec<CapturedSmtpMessage>>>,
+        Arc<AtomicUsize>,
         tokio::task::JoinHandle<()>,
     ) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind smtp");
         let addr = listener.local_addr().expect("smtp local addr");
         let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let captured_clone = Arc::clone(&captured);
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let accepted_connections_clone = Arc::clone(&accepted_connections);
         let responses = Arc::new(tokio::sync::Mutex::new(std::collections::VecDeque::from(
             data_responses,
         )));
 
         let handle = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                accepted_connections_clone.fetch_add(1, Ordering::SeqCst);
                 let captured = Arc::clone(&captured_clone);
                 let responses = Arc::clone(&responses);
                 tokio::spawn(async move {
@@ -3709,10 +3808,15 @@ mod tests {
                             }
                         } else if upper.starts_with("MAIL FROM:") {
                             mail_from = line[10..].trim().to_owned();
+                            rcpt_to.clear();
                             let _ = writer.write_all(b"250 2.1.0 OK\r\n").await;
                         } else if upper.starts_with("RCPT TO:") {
                             rcpt_to.push(line[8..].trim().to_owned());
                             let _ = writer.write_all(b"250 2.1.5 OK\r\n").await;
+                        } else if upper == "RSET" {
+                            mail_from.clear();
+                            rcpt_to.clear();
+                            let _ = writer.write_all(b"250 2.0.0 OK\r\n").await;
                         } else if upper == "DATA" {
                             let _ = writer
                                 .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
@@ -3750,7 +3854,19 @@ mod tests {
             }
         });
 
-        (addr, captured, handle)
+        (addr, captured, accepted_connections, handle)
+    }
+
+    async fn spawn_mock_smtp_server(
+        data_responses: Vec<String>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<tokio::sync::Mutex<Vec<CapturedSmtpMessage>>>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind smtp");
+        spawn_mock_smtp_server_with_listener(listener, data_responses).await
     }
 
     fn fast_loopback_smtp_config() -> NotificationDispatcherConfig {
@@ -4130,7 +4246,7 @@ mod tests {
         );
 
         // 2. Spawn mock SMTP server: first DATA returns 451 (transient retry), second returns 250 OK, third returns 250 OK (replay)
-        let (addr, captured, smtp_handle) = spawn_mock_smtp_server(vec![
+        let (addr, captured, _accepted_connections, smtp_handle) = spawn_mock_smtp_server(vec![
             "451 4.3.0 Temporary local problem".to_owned(),
             "250 2.0.0 OK queued".to_owned(),
             "250 2.0.0 OK replayed".to_owned(),
@@ -4214,6 +4330,302 @@ mod tests {
         assert_eq!(replayed.http_status, Some(250));
         assert_eq!(replayed.replayed_from_delivery_id, Some(delivered.id));
         assert_eq!(captured.lock().await.len(), 2);
+
+        smtp_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn smtp_consecutive_deliveries_reuse_pooled_connection_and_isolate_changes() {
+        use crate::models::{CreateNotificationChannelRequest, SmtpTlsMode};
+        use base64::Engine as _;
+        use unbak_core::SecretBytes;
+
+        let store = Arc::new(InMemoryStore::new());
+        let (admin, _, _) = create_admin_and_secret(&store).await;
+        let channel = store
+            .create_notification_channel(
+                &admin,
+                CreateNotificationChannelRequest {
+                    name: "Pooled Email".to_owned(),
+                    kind: NotificationChannelKind::Email,
+                    url: String::new(),
+                    recipients: vec![
+                        "secops@example.com".to_owned(),
+                        "data-eng@example.com".to_owned(),
+                    ],
+                    events: vec![RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create email channel");
+
+        let initial_pw = format!("syn-init-{}", Uuid::new_v4());
+        let rotated_pw = format!("syn-rot-{}", Uuid::new_v4());
+
+        let (addr1, captured1, accepted1, handle1) = spawn_mock_smtp_server(Vec::new()).await;
+        store
+            .configure_startup_smtp_relay(
+                "127.0.0.1",
+                addr1.port(),
+                SmtpTlsMode::StartTls,
+                "alerts@unbak.local",
+                Some("relay-user"),
+                Some(SecretBytes::new(initial_pw.as_bytes().to_vec())),
+            )
+            .await
+            .expect("configure initial smtp");
+
+        let shutdown = CancellationToken::new();
+        let cfg = fast_loopback_smtp_config();
+
+        // 1. Consecutive deliveries reuse a single pooled TCP connection on the cached transport.
+        for _ in 0..5 {
+            let event = test_event(RealtimeEventKind::RunFailed);
+            let delivery =
+                deliver_to_channel(store.as_ref(), &channel, &event, false, cfg, &shutdown).await;
+            assert_eq!(delivery.status, NotificationDeliveryStatus::Delivered);
+            assert_eq!(delivery.http_status, Some(250));
+            assert_eq!(delivery.attempts, 1);
+            // Allow lettre's async PooledConnection::drop recycle task to park the socket.
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            accepted1.load(Ordering::SeqCst),
+            1,
+            "consecutive deliveries must reuse the pooled TCP connection on the shared SMTP transport"
+        );
+        {
+            let msgs = captured1.lock().await;
+            assert_eq!(msgs.len(), 5);
+            for msg in msgs.iter() {
+                assert_eq!(
+                    msg.rcpt_to.len(),
+                    2,
+                    "each pooled SMTP transaction must carry only its own recipients"
+                );
+            }
+        }
+
+        // 2. Rotating credentials misses the cache and opens a new transport & TCP connection.
+        store
+            .configure_startup_smtp_relay(
+                "127.0.0.1",
+                addr1.port(),
+                SmtpTlsMode::StartTls,
+                "alerts@unbak.local",
+                Some("relay-user"),
+                Some(SecretBytes::new(rotated_pw.as_bytes().to_vec())),
+            )
+            .await
+            .expect("rotate smtp credentials");
+
+        let event = test_event(RealtimeEventKind::RunFailed);
+        let rotated_delivery =
+            deliver_to_channel(store.as_ref(), &channel, &event, false, cfg, &shutdown).await;
+        assert_eq!(
+            rotated_delivery.status,
+            NotificationDeliveryStatus::Delivered
+        );
+        assert_eq!(
+            accepted1.load(Ordering::SeqCst),
+            2,
+            "rotating SMTP credentials must open a new pooled transport connection"
+        );
+        let expected_rotated_auth = base64::engine::general_purpose::STANDARD
+            .encode(format!("\0relay-user\0{rotated_pw}").as_bytes());
+        {
+            let msgs = captured1.lock().await;
+            assert_eq!(msgs.len(), 6);
+            assert_eq!(
+                msgs[5].auth_plain.as_deref(),
+                Some(expected_rotated_auth.as_str())
+            );
+        }
+
+        // 3. Changing port misses the cache and opens a new transport to the new port.
+        let (addr2, captured2, accepted2, handle2) = spawn_mock_smtp_server(Vec::new()).await;
+        assert_ne!(addr1.port(), addr2.port());
+        store
+            .configure_startup_smtp_relay(
+                "127.0.0.1",
+                addr2.port(),
+                SmtpTlsMode::StartTls,
+                "alerts@unbak.local",
+                Some("relay-user"),
+                Some(SecretBytes::new(rotated_pw.as_bytes().to_vec())),
+            )
+            .await
+            .expect("switch smtp port");
+
+        let port_delivery =
+            deliver_to_channel(store.as_ref(), &channel, &event, false, cfg, &shutdown).await;
+        assert_eq!(port_delivery.status, NotificationDeliveryStatus::Delivered);
+        assert_eq!(accepted2.load(Ordering::SeqCst), 1);
+        assert_eq!(captured2.lock().await.len(), 1);
+        assert_eq!(accepted1.load(Ordering::SeqCst), 2);
+
+        // 4. Changing target_ip misses the cache and opens a new transport to the new IP.
+        //    macOS loopback does not configure 127.0.0.2 by default, so fall back to ::1.
+        let secondary_loopback = match TcpListener::bind("127.0.0.2:0").await {
+            Ok(listener) => Some(("127.0.0.2", listener)),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                TcpListener::bind("[::1]:0")
+                    .await
+                    .ok()
+                    .map(|listener| ("::1", listener))
+            }
+            Err(err) => panic!("bind secondary loopback smtp: {err}"),
+        };
+        if let Some((secondary_ip, secondary_listener)) = secondary_loopback {
+            let (addr3, captured3, accepted3, handle3) =
+                spawn_mock_smtp_server_with_listener(secondary_listener, Vec::new()).await;
+            store
+                .configure_startup_smtp_relay(
+                    secondary_ip,
+                    addr3.port(),
+                    SmtpTlsMode::StartTls,
+                    "alerts@unbak.local",
+                    Some("relay-user"),
+                    Some(SecretBytes::new(rotated_pw.as_bytes().to_vec())),
+                )
+                .await
+                .expect("switch smtp target_ip");
+
+            let ip_delivery =
+                deliver_to_channel(store.as_ref(), &channel, &event, false, cfg, &shutdown).await;
+            assert_eq!(ip_delivery.status, NotificationDeliveryStatus::Delivered);
+            assert_eq!(accepted3.load(Ordering::SeqCst), 1);
+            assert_eq!(captured3.lock().await.len(), 1);
+            handle3.abort();
+        }
+
+        handle1.abort();
+        handle2.abort();
+    }
+
+    #[tokio::test]
+    async fn smtp_transport_cache_bounds_entries_and_reuses_across_20_email_burst() {
+        use crate::models::{CreateNotificationChannelRequest, SmtpTlsMode};
+        use std::net::Ipv4Addr;
+        use unbak_core::SecretBytes;
+
+        let synthetic_pw = format!("syn-{}", Uuid::new_v4());
+        let burst_pw = format!("syn-burst-{}", Uuid::new_v4());
+
+        // 1. Verify cache key isolation (credentials, port, target_ip) and bounded capacity.
+        let base_key = SmtpTransportCacheKey {
+            target_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            host: "127.0.0.1".to_owned(),
+            port: 2525,
+            tls_mode: SmtpTlsMode::StartTls,
+            per_attempt_timeout: Duration::from_secs(2),
+            allow_insecure_smtp_tls_for_tests: true,
+            credentials_digest: Some(hash_smtp_credentials("user", &synthetic_pw)),
+        };
+        let t1 = shared_smtp_transport(
+            base_key.clone(),
+            Some(("user".to_owned(), Zeroizing::new(synthetic_pw.clone()))),
+        )
+        .await
+        .expect("build t1");
+        let t1_again = shared_smtp_transport(
+            base_key.clone(),
+            Some(("user".to_owned(), Zeroizing::new(synthetic_pw.clone()))),
+        )
+        .await
+        .expect("reuse t1");
+        assert!(
+            Arc::ptr_eq(&t1, &t1_again),
+            "identical SmtpTransportCacheKey must return the same cached Arc<AsyncSmtpTransport>"
+        );
+
+        let mut diff_ip_key = base_key.clone();
+        diff_ip_key.target_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+        let t_diff_ip = shared_smtp_transport(
+            diff_ip_key,
+            Some(("user".to_owned(), Zeroizing::new(synthetic_pw.clone()))),
+        )
+        .await
+        .expect("build diff ip");
+        assert!(!Arc::ptr_eq(&t1, &t_diff_ip));
+
+        for idx in 0..(MAX_CACHED_SMTP_TRANSPORTS + 4) {
+            let mut key = base_key.clone();
+            key.port = 3000 + u16::try_from(idx).expect("port offset fits u16");
+            let _ = shared_smtp_transport(
+                key,
+                Some(("user".to_owned(), Zeroizing::new(synthetic_pw.clone()))),
+            )
+            .await
+            .expect("build bounded entry");
+        }
+        let cache_len = smtp_transport_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        assert!(
+            cache_len <= MAX_CACHED_SMTP_TRANSPORTS,
+            "SMTP transport cache must remain bounded at {MAX_CACHED_SMTP_TRANSPORTS}, got {cache_len}"
+        );
+
+        // 2. Send a burst of 20 consecutive emails and verify single-connection reuse.
+        let store = Arc::new(InMemoryStore::new());
+        let (admin, _, _) = create_admin_and_secret(&store).await;
+        let channel = store
+            .create_notification_channel(
+                &admin,
+                CreateNotificationChannelRequest {
+                    name: "Burst Email".to_owned(),
+                    kind: NotificationChannelKind::Email,
+                    url: String::new(),
+                    recipients: vec!["ops@example.com".to_owned()],
+                    events: vec![RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create email channel");
+
+        let (addr, captured, accepted_connections, smtp_handle) =
+            spawn_mock_smtp_server(Vec::new()).await;
+        store
+            .configure_startup_smtp_relay(
+                "127.0.0.1",
+                addr.port(),
+                SmtpTlsMode::StartTls,
+                "alerts@unbak.local",
+                Some("burst-user"),
+                Some(SecretBytes::new(burst_pw.as_bytes().to_vec())),
+            )
+            .await
+            .expect("configure smtp");
+
+        let shutdown = CancellationToken::new();
+        let cfg = fast_loopback_smtp_config();
+        let count = 20usize;
+        for _ in 0..count {
+            let event = test_event(RealtimeEventKind::RunFailed);
+            let delivery =
+                deliver_to_channel(store.as_ref(), &channel, &event, false, cfg, &shutdown).await;
+            assert_eq!(delivery.status, NotificationDeliveryStatus::Delivered);
+            assert_eq!(delivery.http_status, Some(250));
+            assert_eq!(delivery.attempts, 1);
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(captured.lock().await.len(), count);
+        assert_eq!(
+            accepted_connections.load(Ordering::SeqCst),
+            1,
+            "burst of 20 consecutive email deliveries must reuse 1 pooled TCP connection"
+        );
 
         smtp_handle.abort();
     }
