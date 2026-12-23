@@ -74,15 +74,32 @@ import type {
 } from './types';
 
 // ---------------------------------------------------------------------------------------------
-// System status
+// System status & worker fleet
 // ---------------------------------------------------------------------------------------------
 
+const SYSTEM_STATUS_FALLBACK_POLL_MS = 30_000;
+
 export function useSystemStatus(options?: { enabled?: boolean }) {
+  const connectionState = useRealtimeConnectionState();
+  const refetchInterval = connectionState === 'connected' ? false : SYSTEM_STATUS_FALLBACK_POLL_MS;
   return useQuery({
     queryKey: ['system', 'status'],
     enabled: options?.enabled ?? true,
-    staleTime: Infinity,
+    staleTime: 15_000,
+    refetchInterval,
     queryFn: ({ signal }) => apiCall('get', '/system/status', { signal }),
+  });
+}
+
+export function useSystemWorkers(options?: { enabled?: boolean }) {
+  const connectionState = useRealtimeConnectionState();
+  const refetchInterval = connectionState === 'connected' ? false : SYSTEM_STATUS_FALLBACK_POLL_MS;
+  return useQuery({
+    queryKey: ['system', 'workers'],
+    enabled: options?.enabled ?? true,
+    staleTime: 10_000,
+    refetchInterval,
+    queryFn: ({ signal }) => apiCall('get', '/system/workers', { signal }),
   });
 }
 

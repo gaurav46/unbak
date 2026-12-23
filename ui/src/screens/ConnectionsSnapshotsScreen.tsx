@@ -63,6 +63,7 @@ import {
   validateAndBuildSinkPayload,
 } from '../components/ConnectorFormFields';
 import { ConnectorResourceSection } from '../components/ConnectorResourceSection';
+import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
 import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
@@ -595,6 +596,14 @@ export function ConnectionsSnapshotsScreen({
                     ? 'Discover a snapshot on a registered source before opening the catalog'
                     : 'Register a source connection and discover a snapshot before opening the catalog',
               }
+            : undefined
+        }
+      />
+      <WorkerOfflineBanner
+        workflowContext="connection tests and snapshot discovery scans"
+        onOpenSystemStatus={
+          onNavigate
+            ? () => onNavigate({ screen: 'security', params: { tab: 'system' } })
             : undefined
         }
       />

@@ -201,6 +201,8 @@ pub enum RealtimeEventKind {
     NotificationChannelDeleted,
     /// An outbound alert notification delivery attempt finished and was recorded.
     NotificationDeliveryRecorded,
+    /// A tracked `unbak-worker` joined, became stale, went offline, or recovered.
+    WorkerFleetUpdated,
 }
 
 impl RealtimeEventKind {
@@ -256,7 +258,8 @@ impl RealtimeEventKind {
             | Self::NotificationChannelCreated
             | Self::NotificationChannelUpdated
             | Self::NotificationChannelDeleted
-            | Self::NotificationDeliveryRecorded => "security",
+            | Self::NotificationDeliveryRecorded
+            | Self::WorkerFleetUpdated => "security",
         }
     }
 
@@ -837,8 +840,9 @@ impl EventHub {
 /// Enforce deny-by-default per-subscriber RBAC filtering on every outgoing [`RealtimeEvent`].
 pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
     match event.kind {
-        // Every active session needs fresh ML-KEM-768 / ML-DSA-65 public keys immediately.
-        RealtimeEventKind::PqcKeysRotated => true,
+        // Every active session needs fresh ML-KEM-768 / ML-DSA-65 public keys and worker fleet
+        // liveness status immediately (matches authenticated access of /api/system/status).
+        RealtimeEventKind::PqcKeysRotated | RealtimeEventKind::WorkerFleetUpdated => true,
         RealtimeEventKind::SampleUnmasked => {
             user.has_any_permission(&[Permission::AuditRead, Permission::SamplesUnmask])
         }

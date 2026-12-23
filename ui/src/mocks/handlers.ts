@@ -111,6 +111,8 @@ import type {
   UpdateTransformPresetRequest,
   UpdateUserRequest,
   UserProfile,
+  WorkerFleetStatus,
+  WorkerStatus,
 } from '../api/types';
 import { isValidTimeZone, validateCronExpression } from '../lib/cron';
 import { toCsv } from '../lib/export';
@@ -369,6 +371,7 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   notification_channel_updated: 'security',
   notification_channel_deleted: 'security',
   notification_delivery_recorded: 'security',
+  worker_fleet_updated: 'security',
 };
 
 function computeMockSecretUsedBy(secretId: string): SecretUsageRef[] {
@@ -528,6 +531,40 @@ function scheduleMockRunProgress(runId: string, caller: UserProfile): void {
   mockRunTimers.set(runId, timer);
 }
 
+function createDefaultMockWorkers(): WorkerStatus[] {
+  const now = Date.now();
+  return [
+    {
+      worker_id: 'worker-prod-east-1',
+      status: 'online',
+      first_seen_at: new Date(now - (4 * 3600 + 18 * 60) * 1000).toISOString(),
+      last_seen_at: new Date(now - 2_000).toISOString(),
+      uptime_secs: 4 * 3600 + 18 * 60,
+      activity_kind: 'discovery',
+      active_job_id: 'disc-prod-postgres',
+    },
+    {
+      worker_id: 'worker-prod-east-2',
+      status: 'online',
+      first_seen_at: new Date(now - (4 * 3600 + 12 * 60) * 1000).toISOString(),
+      last_seen_at: new Date(now - 1_000).toISOString(),
+      uptime_secs: 4 * 3600 + 12 * 60,
+      activity_kind: 'idle',
+      active_job_id: null,
+    },
+  ];
+}
+
+let mockWorkers: WorkerStatus[] = createDefaultMockWorkers();
+
+/**
+ * Override the mock worker fleet list in unit tests.
+ * @testOnly
+ */
+export function setMockWorkers(workers: WorkerStatus[]): void {
+  mockWorkers = workers.map((w) => ({ ...w }));
+}
+
 export function resetMockState(): void {
   for (const timer of pendingMockTimers) {
     clearTimeout(timer);
@@ -535,6 +572,7 @@ export function resetMockState(): void {
   pendingMockTimers.clear();
   clearAllMockRunTimers();
   state = createInitialMockState();
+  mockWorkers = createDefaultMockWorkers();
   mockEventSeq = 0;
 }
 
@@ -2419,11 +2457,28 @@ export const handlers: HttpHandler[] = [
     { public: true },
   ),
   route('get', '/auth/me', ({ caller }) => caller),
-  route('get', '/system/status', () => ({
-    storage_mode: 'in_memory',
-    ephemeral: true,
-    ignored_database_url: false,
-  })),
+  route('get', '/system/status', () => {
+    const activeCount = mockWorkers.filter((w) => w.status === 'online').length;
+    const staleCount = mockWorkers.filter((w) => w.status === 'stale').length;
+    const fleetStatus: WorkerFleetStatus =
+      staleCount > 0 ? 'degraded' : activeCount > 0 ? 'healthy' : 'offline';
+    let lastWorkerSeenAt: string | null = null;
+    for (const worker of mockWorkers) {
+      if (!lastWorkerSeenAt || Date.parse(worker.last_seen_at) > Date.parse(lastWorkerSeenAt)) {
+        lastWorkerSeenAt = worker.last_seen_at;
+      }
+    }
+    return {
+      storage_mode: 'in_memory',
+      ephemeral: true,
+      ignored_database_url: false,
+      active_workers_count: activeCount,
+      stale_workers_count: staleCount,
+      fleet_status: fleetStatus,
+      last_worker_seen_at: lastWorkerSeenAt,
+    };
+  }),
+  route('get', '/system/workers', () => mockWorkers.map((w) => ({ ...w }))),
   route('get', '/auth/tokens', ({ caller }) => {
     const nowMs = Date.now();
     return state.personalTokens

@@ -221,7 +221,11 @@ fn build_paths() -> Value {
     );
     add(
         "/api/system/status",
-        json!({ "get": op("getSystemStatus", "system", "Return active runtime storage mode and ephemeral-state flags", true, json!([]), None, "200", ref_schema("SystemStatusResponse")) }),
+        json!({ "get": op("getSystemStatus", "system", "Return active runtime storage mode, ephemeral-state flags, and live worker fleet summary", true, json!([]), None, "200", ref_schema("SystemStatusResponse")) }),
+    );
+    add(
+        "/api/system/workers",
+        json!({ "get": op("listSystemWorkers", "system", "List passively tracked unbak-worker instances with health state, uptime, and active lease metadata", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("WorkerStatus") })) }),
     );
     add(
         "/api/events/ws",
@@ -1751,14 +1755,53 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "WorkerHealthStatus",
+        json!({ "type": "string", "enum": ["online", "stale", "offline"] }),
+    );
+    add(
+        "WorkerFleetStatus",
+        json!({ "type": "string", "enum": ["healthy", "degraded", "offline"] }),
+    );
+    add(
+        "WorkerActivityKind",
+        json!({ "type": "string", "enum": ["idle", "probe", "discovery", "partition"] }),
+    );
+    add(
+        "WorkerStatus",
+        json!({
+            "type": "object",
+            "required": ["worker_id", "status", "first_seen_at", "last_seen_at", "uptime_secs", "activity_kind"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "status": ref_schema("WorkerHealthStatus"),
+                "first_seen_at": { "type": "string", "format": "date-time" },
+                "last_seen_at": { "type": "string", "format": "date-time" },
+                "uptime_secs": { "type": "integer", "minimum": 0 },
+                "activity_kind": ref_schema("WorkerActivityKind"),
+                "active_job_id": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
         "SystemStatusResponse",
         json!({
             "type": "object",
-            "required": ["storage_mode", "ephemeral", "ignored_database_url"],
+            "required": [
+                "storage_mode",
+                "ephemeral",
+                "ignored_database_url",
+                "active_workers_count",
+                "stale_workers_count",
+                "fleet_status"
+            ],
             "properties": {
                 "storage_mode": { "type": "string" },
                 "ephemeral": { "type": "boolean" },
-                "ignored_database_url": { "type": "boolean" }
+                "ignored_database_url": { "type": "boolean" },
+                "active_workers_count": { "type": "integer", "minimum": 0 },
+                "stale_workers_count": { "type": "integer", "minimum": 0 },
+                "fleet_status": ref_schema("WorkerFleetStatus"),
+                "last_worker_seen_at": { "type": ["string", "null"], "format": "date-time" }
             }
         }),
     );
@@ -4629,7 +4672,8 @@ fn build_schemas() -> Value {
                 "notification_channel_created",
                 "notification_channel_updated",
                 "notification_channel_deleted",
-                "notification_delivery_recorded"
+                "notification_delivery_recorded",
+                "worker_fleet_updated"
             ]
         }),
     );

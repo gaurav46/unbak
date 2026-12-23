@@ -90,7 +90,8 @@ use crate::models::{
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
     UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    UpsertDocRequest, UserProfile, WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary,
+    WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::store::{
@@ -103,23 +104,24 @@ use crate::store::{
     MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
     MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, MAX_RUN_LOG_BYTES_PER_RUN,
     MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
-    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewUser, PasswordChangeRevocations,
-    PipelineListParams, RunListParams, RunLogListParams, SchemaChangeListParams,
-    SecretTargetBinding, allowed_credential_secret_purposes_for_target,
-    builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
-    extract_secret_target_binding, format_schema_drift_warning, has_full_admin_permissions,
-    hash_policy_definition, is_allowed_credential_secret_purpose,
-    is_allowed_credential_secret_purpose_for_target, is_allowed_webhook_secret_purpose,
-    is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_server_generated_secret_purpose,
-    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, sanitize_text_bounded_bytes, target_endpoint_changed,
-    validate_api_token_request, validate_api_token_scopes, validate_connection_config,
-    validate_custom_rule_pack, validate_custom_transform_preset,
-    validate_notification_channel_name, validate_notification_environments,
-    validate_notification_events, validate_notification_pipeline_ids,
-    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
-    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
-    validate_username,
+    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MAX_TRACKED_WORKERS, MetadataStore, NewUser,
+    PasswordChangeRevocations, PipelineListParams, RunListParams, RunLogListParams,
+    SchemaChangeListParams, SecretTargetBinding, WORKER_EVICTION_TTL_SECS,
+    WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
+    allowed_credential_secret_purposes_for_target, builtin_classification_rule_packs,
+    builtin_transform_presets, compute_schema_drift, extract_secret_target_binding,
+    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
+    is_allowed_credential_secret_purpose, is_allowed_credential_secret_purpose_for_target,
+    is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
+    is_server_generated_secret_purpose, policy_definition_references_change,
+    reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_error_detail,
+    sanitize_text_bounded_bytes, target_endpoint_changed, validate_api_token_request,
+    validate_api_token_scopes, validate_connection_config, validate_custom_rule_pack,
+    validate_custom_transform_preset, validate_notification_channel_name,
+    validate_notification_environments, validate_notification_events,
+    validate_notification_pipeline_ids, validate_notification_webhook_url,
+    validate_object_store_url, validate_password_strength, validate_policy_definition,
+    validate_policy_definition_with_lookup, validate_role_slug, validate_username,
 };
 
 struct CredentialSecretRefCheck<'a> {
@@ -4454,6 +4456,214 @@ async fn run_audit_worker(
 #[cfg(test)]
 type AuditVerifyBlockingGate = (Arc<std::sync::Barrier>, Arc<std::sync::Barrier>);
 
+/// Maximum length (in Unicode scalar values) retained for a tracked `worker_id`.
+const MAX_TRACKED_WORKER_ID_CHARS: usize = 128;
+
+#[derive(Debug, Clone)]
+struct TrackedWorker {
+    worker_id: String,
+    first_seen_at: Timestamp,
+    last_seen_at: Timestamp,
+    activity_kind: WorkerActivityKind,
+    active_job_id: Option<String>,
+    last_announced_status: WorkerHealthStatus,
+}
+
+#[derive(Debug, Default)]
+struct WorkerRegistry {
+    workers: BTreeMap<String, TrackedWorker>,
+}
+
+fn derive_worker_health(last_seen_at: Timestamp, now: Timestamp) -> WorkerHealthStatus {
+    let elapsed_secs = now.duration_since(last_seen_at).as_secs();
+    if elapsed_secs <= WORKER_ONLINE_THRESHOLD_SECS {
+        WorkerHealthStatus::Online
+    } else if elapsed_secs <= WORKER_STALE_THRESHOLD_SECS {
+        WorkerHealthStatus::Stale
+    } else {
+        WorkerHealthStatus::Offline
+    }
+}
+
+fn worker_status_sort_rank(status: WorkerHealthStatus) -> u8 {
+    match status {
+        WorkerHealthStatus::Online => 0,
+        WorkerHealthStatus::Stale => 1,
+        WorkerHealthStatus::Offline => 2,
+    }
+}
+
+impl WorkerRegistry {
+    fn evict_expired(&mut self, now: Timestamp) {
+        self.workers.retain(|_, worker| {
+            now.duration_since(worker.last_seen_at).as_secs() <= WORKER_EVICTION_TTL_SECS
+        });
+    }
+
+    fn record_activity(
+        &mut self,
+        raw_worker_id: &str,
+        activity_kind: WorkerActivityKind,
+        active_job_id: Option<String>,
+        now: Timestamp,
+    ) -> Option<WorkerFleetTransition> {
+        let trimmed = raw_worker_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let worker_id: String = trimmed.chars().take(MAX_TRACKED_WORKER_ID_CHARS).collect();
+        self.evict_expired(now);
+
+        if let Some(existing) = self.workers.get_mut(&worker_id) {
+            let derived_prev = derive_worker_health(existing.last_seen_at, now);
+            let was_offline = existing.last_announced_status == WorkerHealthStatus::Offline
+                || derived_prev == WorkerHealthStatus::Offline;
+            let recovered = existing.last_announced_status != WorkerHealthStatus::Online
+                || derived_prev != WorkerHealthStatus::Online;
+
+            if was_offline {
+                existing.first_seen_at = now;
+            }
+            existing.last_seen_at = now;
+            existing.activity_kind = activity_kind;
+            existing.active_job_id = active_job_id;
+            existing.last_announced_status = WorkerHealthStatus::Online;
+
+            return recovered.then_some(WorkerFleetTransition::Recovered { worker_id });
+        }
+
+        if self.workers.len() >= MAX_TRACKED_WORKERS
+            && let Some(evict_key) = self
+                .workers
+                .iter()
+                .max_by_key(|(_, w)| {
+                    let status = derive_worker_health(w.last_seen_at, now);
+                    (worker_status_sort_rank(status), Reverse(w.last_seen_at))
+                })
+                .map(|(k, _)| k.clone())
+        {
+            self.workers.remove(&evict_key);
+        }
+
+        self.workers.insert(
+            worker_id.clone(),
+            TrackedWorker {
+                worker_id: worker_id.clone(),
+                first_seen_at: now,
+                last_seen_at: now,
+                activity_kind,
+                active_job_id,
+                last_announced_status: WorkerHealthStatus::Online,
+            },
+        );
+        Some(WorkerFleetTransition::Joined { worker_id })
+    }
+
+    fn reconcile(&mut self, now: Timestamp) -> Vec<WorkerFleetTransition> {
+        let mut transitions = Vec::new();
+        for worker in self.workers.values_mut() {
+            let current = derive_worker_health(worker.last_seen_at, now);
+            if current != worker.last_announced_status {
+                match current {
+                    WorkerHealthStatus::Stale => {
+                        transitions.push(WorkerFleetTransition::BecameStale {
+                            worker_id: worker.worker_id.clone(),
+                        });
+                    }
+                    WorkerHealthStatus::Offline => {
+                        transitions.push(WorkerFleetTransition::WentOffline {
+                            worker_id: worker.worker_id.clone(),
+                        });
+                        worker.activity_kind = WorkerActivityKind::Idle;
+                        worker.active_job_id = None;
+                    }
+                    WorkerHealthStatus::Online => {}
+                }
+                worker.last_announced_status = current;
+            }
+        }
+        self.evict_expired(now);
+        transitions
+    }
+
+    fn summary(&self, now: Timestamp) -> WorkerFleetSummary {
+        let mut active_workers_count: u32 = 0;
+        let mut stale_workers_count: u32 = 0;
+        let mut last_worker_seen_at: Option<Timestamp> = None;
+
+        for worker in self.workers.values() {
+            if now.duration_since(worker.last_seen_at).as_secs() > WORKER_EVICTION_TTL_SECS {
+                continue;
+            }
+            match derive_worker_health(worker.last_seen_at, now) {
+                WorkerHealthStatus::Online => {
+                    active_workers_count = active_workers_count.saturating_add(1);
+                }
+                WorkerHealthStatus::Stale => {
+                    stale_workers_count = stale_workers_count.saturating_add(1);
+                }
+                WorkerHealthStatus::Offline => {}
+            }
+            last_worker_seen_at = Some(match last_worker_seen_at {
+                Some(prev) if prev >= worker.last_seen_at => prev,
+                _ => worker.last_seen_at,
+            });
+        }
+
+        let fleet_status = if stale_workers_count > 0 {
+            WorkerFleetStatus::Degraded
+        } else if active_workers_count > 0 {
+            WorkerFleetStatus::Healthy
+        } else {
+            WorkerFleetStatus::Offline
+        };
+
+        WorkerFleetSummary {
+            active_workers_count,
+            stale_workers_count,
+            fleet_status,
+            last_worker_seen_at,
+        }
+    }
+
+    fn list(&self, now: Timestamp) -> Vec<WorkerStatus> {
+        let mut out: Vec<WorkerStatus> = self
+            .workers
+            .values()
+            .filter(|w| now.duration_since(w.last_seen_at).as_secs() <= WORKER_EVICTION_TTL_SECS)
+            .map(|w| {
+                let status = derive_worker_health(w.last_seen_at, now);
+                let (uptime_secs, activity_kind, active_job_id) =
+                    if status == WorkerHealthStatus::Offline {
+                        (0, WorkerActivityKind::Idle, None)
+                    } else {
+                        let secs = now.duration_since(w.first_seen_at).as_secs().max(0);
+                        (
+                            u64::try_from(secs).unwrap_or(0),
+                            w.activity_kind,
+                            w.active_job_id.clone(),
+                        )
+                    };
+                WorkerStatus {
+                    worker_id: w.worker_id.clone(),
+                    status,
+                    first_seen_at: w.first_seen_at,
+                    last_seen_at: w.last_seen_at,
+                    uptime_secs,
+                    activity_kind,
+                    active_job_id,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            worker_status_sort_rank(a.status)
+                .cmp(&worker_status_sort_rank(b.status))
+                .then_with(|| a.worker_id.cmp(&b.worker_id))
+        });
+        out
+    }
+}
+
 /// Thread-safe in-memory implementation of [`MetadataStore`].
 #[derive(Clone)]
 pub struct InMemoryStore {
@@ -4474,6 +4684,7 @@ pub struct InMemoryStore {
     token_last_used_write_count: Arc<AtomicUsize>,
     allowed_backup_dir: Option<PathBuf>,
     notification_deliveries: Arc<StdMutex<VecDeque<NotificationDelivery>>>,
+    worker_registry: Arc<RwLock<WorkerRegistry>>,
     #[cfg(test)]
     audit_verify_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
     #[cfg(test)]
@@ -4599,6 +4810,7 @@ impl InMemoryStore {
             token_last_used_write_count: Arc::new(AtomicUsize::new(0)),
             allowed_backup_dir: None,
             notification_deliveries: Arc::new(StdMutex::new(VecDeque::new())),
+            worker_registry: Arc::new(RwLock::new(WorkerRegistry::default())),
             #[cfg(test)]
             audit_verify_blocking_gate: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -7273,6 +7485,44 @@ impl MetadataStore for InMemoryStore {
         }
         let mut guard = self.write()?;
         Ok(guard.reap_expired_pending_discovery_jobs(now))
+    }
+
+    async fn record_worker_activity(
+        &self,
+        worker_id: &str,
+        activity_kind: WorkerActivityKind,
+        active_job_id: Option<String>,
+        now: Timestamp,
+    ) -> Result<Option<WorkerFleetTransition>> {
+        let mut guard = self
+            .worker_registry
+            .write()
+            .map_err(|_| ServerError::Internal("worker registry lock poisoned".to_owned()))?;
+        Ok(guard.record_activity(worker_id, activity_kind, active_job_id, now))
+    }
+
+    async fn worker_fleet_summary(&self, now: Timestamp) -> Result<WorkerFleetSummary> {
+        let guard = self
+            .worker_registry
+            .read()
+            .map_err(|_| ServerError::Internal("worker registry lock poisoned".to_owned()))?;
+        Ok(guard.summary(now))
+    }
+
+    async fn list_workers(&self, now: Timestamp) -> Result<Vec<WorkerStatus>> {
+        let guard = self
+            .worker_registry
+            .read()
+            .map_err(|_| ServerError::Internal("worker registry lock poisoned".to_owned()))?;
+        Ok(guard.list(now))
+    }
+
+    async fn reconcile_worker_fleet(&self, now: Timestamp) -> Result<Vec<WorkerFleetTransition>> {
+        let mut guard = self
+            .worker_registry
+            .write()
+            .map_err(|_| ServerError::Internal("worker registry lock poisoned".to_owned()))?;
+        Ok(guard.reconcile(now))
     }
 
     async fn lease_next_discovery_job(

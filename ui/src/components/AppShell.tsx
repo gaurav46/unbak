@@ -12,6 +12,7 @@ import {
   Lock,
   LogOut,
   PlayCircle,
+  Server,
   Shield,
   ShieldCheck,
   SlidersHorizontal,
@@ -32,6 +33,7 @@ import { CountBadge } from './CountBadge';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { UserAvatar } from './UserAvatar';
+import { WorkerFleetHeaderControl } from './WorkerFleetStatus';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
@@ -132,6 +134,9 @@ export function AppShell({
   const systemStatusQuery = useSystemStatus();
   const isEphemeralStorage = systemStatusQuery.data?.ephemeral === true;
   const ignoredDatabaseUrl = systemStatusQuery.data?.ignored_database_url === true;
+  const activeWorkersCount = systemStatusQuery.data?.active_workers_count ?? 0;
+  const workerFleetStatus = systemStatusQuery.data?.fleet_status ?? 'offline';
+  const hasSystemStatus = systemStatusQuery.data !== undefined;
   const [ephemeralBannerDismissed, setEphemeralBannerDismissed] = useState<boolean>(
     readEphemeralBannerDismissed,
   );
@@ -475,6 +480,31 @@ export function AppShell({
                 In-memory
               </div>
             )}
+            {hasSystemStatus && (
+              <div
+                data-testid="rail-worker-fleet-indicator"
+                className={`flex flex-col items-center gap-1 text-center text-[10px] font-medium leading-tight ${
+                  workerFleetStatus === 'healthy' && activeWorkersCount > 0
+                    ? 'text-emerald-700 dark:text-emerald-300'
+                    : 'text-amber-700 dark:text-amber-300'
+                }`}
+                title={
+                  activeWorkersCount > 0
+                    ? `${activeWorkersCount} active unbak-worker ${activeWorkersCount === 1 ? 'instance' : 'instances'} online`
+                    : 'No active unbak-worker instances online'
+                }
+              >
+                <Server
+                  className={`h-3.5 w-3.5 ${
+                    workerFleetStatus === 'healthy' && activeWorkersCount > 0
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                  aria-hidden="true"
+                />
+                {activeWorkersCount === 1 ? '1 worker' : `${activeWorkersCount} workers`}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -494,7 +524,8 @@ export function AppShell({
               </p>
             </div>
 
-            <div className="flex shrink-0 sm:flex-wrap items-center gap-1.5 sm:gap-3">
+            <div className="flex flex-wrap min-w-0 max-w-full items-center gap-1.5 sm:gap-3">
+              <WorkerFleetHeaderControl onNavigate={handleRouteNavigate} />
               <RealtimeHeaderControls
                 onNavigate={handleRouteNavigate}
                 canManageAlerts={hasPermission('notifications:manage')}

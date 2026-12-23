@@ -58,7 +58,11 @@ pub use events::{
 };
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
 pub use probes::ProbePolicy;
-pub use scheduler::{DEFAULT_SCHEDULER_TICK_INTERVAL, run_scheduler_tick, spawn_scheduler};
+pub use scheduler::{
+    DEFAULT_SCHEDULER_TICK_INTERVAL, DEFAULT_WORKER_SWEEP_INTERVAL,
+    publish_worker_fleet_transition, run_scheduler_tick, spawn_scheduler,
+    spawn_worker_fleet_sweeper, sweep_worker_fleet,
+};
 pub use store::{
     ALLOWED_CREDENTIAL_SECRET_PURPOSES, ALLOWED_WEBHOOK_SECRET_PURPOSES, AuditExportResult,
     AuditListParams, AuditSortOrder, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,

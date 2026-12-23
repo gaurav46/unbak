@@ -496,6 +496,118 @@ pub struct HealthResponse {
     pub storage_mode: String,
 }
 
+/// Derived liveness state of a passively tracked `unbak-worker` instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerHealthStatus {
+    /// Worker polled or sent a heartbeat within the online threshold (`<= 15s`).
+    Online,
+    /// Worker has not been seen for more than 15 seconds and at most 60 seconds.
+    Stale,
+    /// Worker has not been seen for more than 60 seconds.
+    Offline,
+}
+
+/// Aggregated health state of the tracked `unbak-worker` fleet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerFleetStatus {
+    /// At least one worker is online and no workers are stale.
+    Healthy,
+    /// At least one worker is stale (whether or not other workers are online).
+    Degraded,
+    /// Zero workers are online or stale.
+    Offline,
+}
+
+/// Current work activity passively observed for a tracked `unbak-worker`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerActivityKind {
+    /// Worker polled for work and is currently idle.
+    Idle,
+    /// Worker is executing a connection or sink verification probe.
+    Probe,
+    /// Worker is executing a snapshot discovery scan.
+    Discovery,
+    /// Worker is executing a pipeline run partition.
+    Partition,
+}
+
+/// Public status record for a passively tracked `unbak-worker` instance returned by
+/// `GET /api/system/workers`.
+///
+/// Security invariant: exposes worker identifier, timestamps, health state, and opaque job IDs
+/// only — never secrets, bearer tokens, or host file paths.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerStatus {
+    /// Worker instance identifier reported on lease/heartbeat payloads.
+    pub worker_id: String,
+    /// Derived worker health state (`online`, `stale`, or `offline`).
+    pub status: WorkerHealthStatus,
+    /// UTC timestamp when the worker started its current online session.
+    pub first_seen_at: Timestamp,
+    /// UTC timestamp of the most recent authenticated worker poll or heartbeat.
+    pub last_seen_at: Timestamp,
+    /// Continuous uptime in whole seconds (`0` when `offline`).
+    pub uptime_secs: u64,
+    /// Most recently observed worker activity (`idle`, `probe`, `discovery`, or `partition`).
+    pub activity_kind: WorkerActivityKind,
+    /// Opaque active job or partition UUID when leased, or `null` when idle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_job_id: Option<String>,
+}
+
+/// Aggregated worker fleet summary computed from the passive worker registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerFleetSummary {
+    /// Count of workers currently `online` (`<= 15s` since last seen).
+    pub active_workers_count: u32,
+    /// Count of workers currently `stale` (`15s < elapsed <= 60s`).
+    pub stale_workers_count: u32,
+    /// Derived aggregate fleet status (`healthy`, `degraded`, or `offline`).
+    pub fleet_status: WorkerFleetStatus,
+    /// Most recent heartbeat timestamp across all tracked workers, if any.
+    pub last_worker_seen_at: Option<Timestamp>,
+}
+
+impl Default for WorkerFleetSummary {
+    fn default() -> Self {
+        Self {
+            active_workers_count: 0,
+            stale_workers_count: 0,
+            fleet_status: WorkerFleetStatus::Offline,
+            last_worker_seen_at: None,
+        }
+    }
+}
+
+/// Discrete worker liveness state transition emitted once per transition to avoid broadcasting on
+/// every 500 ms worker poll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerFleetTransition {
+    /// A previously unseen worker polled the control plane and became `online`.
+    Joined {
+        /// Worker identifier.
+        worker_id: String,
+    },
+    /// A previously `online` worker crossed the 15-second stale threshold.
+    BecameStale {
+        /// Worker identifier.
+        worker_id: String,
+    },
+    /// A previously `online` or `stale` worker crossed the 60-second offline threshold.
+    WentOffline {
+        /// Worker identifier.
+        worker_id: String,
+    },
+    /// A previously `stale` or `offline` worker resumed polling and returned to `online`.
+    Recovered {
+        /// Worker identifier.
+        worker_id: String,
+    },
+}
+
 /// Authenticated runtime system status returned by `GET /api/system/status`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SystemStatusResponse {
@@ -505,6 +617,15 @@ pub struct SystemStatusResponse {
     pub ephemeral: bool,
     /// Whether `DATABASE_URL` is configured in the server environment and ignored by the active store.
     pub ignored_database_url: bool,
+    /// Count of tracked `unbak-worker` instances seen within the 15-second online threshold.
+    pub active_workers_count: u32,
+    /// Count of tracked `unbak-worker` instances in the 15–60 second stale window.
+    pub stale_workers_count: u32,
+    /// Derived aggregate worker fleet status (`"healthy"`, `"degraded"`, or `"offline"`).
+    pub fleet_status: WorkerFleetStatus,
+    /// UTC timestamp of the most recent worker poll or heartbeat across the fleet, if any.
+    #[serde(default)]
+    pub last_worker_seen_at: Option<Timestamp>,
 }
 
 impl SystemStatusResponse {
@@ -515,6 +636,24 @@ impl SystemStatusResponse {
             storage_mode: STORAGE_MODE_IN_MEMORY.to_owned(),
             ephemeral: true,
             ignored_database_url,
+            active_workers_count: 0,
+            stale_workers_count: 0,
+            fleet_status: WorkerFleetStatus::Offline,
+            last_worker_seen_at: None,
+        }
+    }
+
+    /// Return a copy populated with live worker fleet summary metrics.
+    #[must_use]
+    pub fn with_worker_fleet(&self, fleet: WorkerFleetSummary) -> Self {
+        Self {
+            storage_mode: self.storage_mode.clone(),
+            ephemeral: self.ephemeral,
+            ignored_database_url: self.ignored_database_url,
+            active_workers_count: fleet.active_workers_count,
+            stale_workers_count: fleet.stale_workers_count,
+            fleet_status: fleet.fleet_status,
+            last_worker_seen_at: fleet.last_worker_seen_at,
         }
     }
 }
