@@ -1,41 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
+import { useCopyFeedback } from '../lib/useCopyFeedback';
 
 export const SSH_TUNNEL_COMMAND = 'ssh -L 5173:localhost:5173 <host>';
 
 export interface SecureContextBannerProps {
   /** Accessible label for the wrapping status region. */
   ariaLabel?: string;
-}
-
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall through to legacy textarea copy (commonly needed on non-HTTPS origins).
-    }
-  }
-  if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
-    const textarea = document.createElement('textarea');
-    textarea.value = text;
-    textarea.setAttribute('readonly', '');
-    textarea.style.position = 'fixed';
-    textarea.style.opacity = '0';
-    textarea.style.pointerEvents = 'none';
-    document.body.appendChild(textarea);
-    textarea.select();
-    try {
-      return document.execCommand('copy');
-    } catch {
-      return false;
-    } finally {
-      document.body.removeChild(textarea);
-    }
-  }
-  return false;
 }
 
 /**
@@ -46,33 +17,15 @@ export function SecureContextBanner({
   ariaLabel = 'Sign-in security status',
 }: SecureContextBannerProps) {
   const announce = useLiveAnnounce();
-  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
-  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { status: copyState, copy } = useCopyFeedback({
+    resetMs: 1500,
+    allowExecCommandFallback: true,
+    resetStatusOnTimeout: true,
+    onSuccess: () => announce('SSH tunnel command copied to clipboard.'),
+    onError: () => announce('Failed to copy SSH tunnel command to clipboard.'),
+  });
 
-  useEffect(() => {
-    return () => {
-      if (resetTimerRef.current !== null) {
-        clearTimeout(resetTimerRef.current);
-      }
-    };
-  }, []);
-
-  const handleCopy = async () => {
-    const ok = await copyTextToClipboard(SSH_TUNNEL_COMMAND);
-    setCopyState(ok ? 'copied' : 'failed');
-    announce(
-      ok
-        ? 'SSH tunnel command copied to clipboard.'
-        : 'Failed to copy SSH tunnel command to clipboard.',
-    );
-    if (resetTimerRef.current !== null) {
-      clearTimeout(resetTimerRef.current);
-    }
-    resetTimerRef.current = setTimeout(() => {
-      setCopyState('idle');
-      resetTimerRef.current = null;
-    }, 1500);
-  };
+  const handleCopy = () => copy(SSH_TUNNEL_COMMAND);
 
   return (
     <section

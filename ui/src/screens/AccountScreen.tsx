@@ -29,6 +29,7 @@ import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
+import { useCopyFeedback } from '../lib/useCopyFeedback';
 
 const TTL_PRESETS = [
   { days: 7, label: '7 days' },
@@ -432,7 +433,11 @@ export function AccountScreen() {
   const [serverUrl, setServerUrl] = useState<string>(defaultServerUrl);
   const [kekFile, setKekFile] = useState('');
   const [allowedBackupDir, setAllowedBackupDir] = useState('');
-  const [copiedMode, setCopiedMode] = useState<'token' | 'worker' | 'curl' | null>(null);
+  const {
+    copiedKey: copiedMode,
+    copy: copyValue,
+    reset: resetCopyFeedback,
+  } = useCopyFeedback<'token' | 'worker' | 'curl'>({ resetMs: 1800 });
   const [hasCopied, setHasCopied] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
   const [confirmingDismiss, setConfirmingDismiss] = useState(false);
@@ -484,16 +489,12 @@ export function AccountScreen() {
   const keepOpenButtonRef = useRef<HTMLButtonElement | null>(null);
   const tokensHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const restoreModalFocusRef = useRef(true);
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (copyTimerRef.current !== null) {
-        clearTimeout(copyTimerRef.current);
-      }
     };
   }, []);
 
@@ -509,14 +510,10 @@ export function AccountScreen() {
   const permCount = user.permissions.length;
 
   function clearRevealedToken() {
-    if (copyTimerRef.current !== null) {
-      clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = null;
-    }
+    resetCopyFeedback();
     setRevealedToken(null);
     setKekFile('');
     setAllowedBackupDir('');
-    setCopiedMode(null);
     setHasCopied(false);
     setCopyError(null);
     setConfirmingDismiss(false);
@@ -573,15 +570,11 @@ export function AccountScreen() {
           if (!mountedRef.current) return;
           restoreModalFocusRef.current = false;
           setCreateOpen(false);
-          if (copyTimerRef.current !== null) {
-            clearTimeout(copyTimerRef.current);
-            copyTimerRef.current = null;
-          }
+          resetCopyFeedback();
           setRevealedToken(created);
           setServerUrl(defaultServerUrl());
           setKekFile('');
           setAllowedBackupDir('');
-          setCopiedMode(null);
           setHasCopied(false);
           setCopyError(null);
           setConfirmingDismiss(false);
@@ -625,50 +618,21 @@ export function AccountScreen() {
       }
     }
 
-    if (copyTimerRef.current !== null) {
-      clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = null;
-    }
-
-    const writeText =
-      typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function'
-        ? navigator.clipboard.writeText.bind(navigator.clipboard)
-        : null;
-
-    if (!writeText) {
-      setCopiedMode(null);
-      const failureMsg =
-        'Clipboard unavailable. Select and copy the token below before dismissing.';
-      setCopyError(failureMsg);
-      selectRevealedTokenText();
-      announce(failureMsg);
-      return;
-    }
-
-    try {
-      await writeText(text);
-    } catch {
-      if (!mountedRef.current) return;
-      setCopiedMode(null);
-      const failureMsg =
-        'Clipboard unavailable. Select and copy the token below before dismissing.';
-      setCopyError(failureMsg);
-      selectRevealedTokenText();
-      announce(failureMsg);
-      return;
-    }
-
+    const ok = await copyValue(text, mode);
     if (!mountedRef.current) return;
+    if (!ok) {
+      const failureMsg =
+        'Clipboard unavailable. Select and copy the token below before dismissing.';
+      setCopyError(failureMsg);
+      selectRevealedTokenText();
+      announce(failureMsg);
+      return;
+    }
+
     setCopyError(null);
     setHasCopied(true);
     setConfirmingDismiss(false);
-    setCopiedMode(mode);
     announce(label);
-    copyTimerRef.current = setTimeout(() => {
-      if (mountedRef.current) {
-        setCopiedMode(null);
-      }
-    }, 1800);
   }
 
   function handleDismissBanner() {
@@ -952,7 +916,7 @@ export function AccountScreen() {
                     onChange={(nextValue) => {
                       setServerUrl(nextValue);
                       if (copiedMode === 'worker' || copiedMode === 'curl') {
-                        setCopiedMode(null);
+                        resetCopyFeedback();
                       }
                     }}
                     validation={serverUrlValidation}
@@ -984,7 +948,7 @@ export function AccountScreen() {
                         onChange={(e) => {
                           setKekFile(e.target.value);
                           if (copiedMode === 'worker') {
-                            setCopiedMode(null);
+                            resetCopyFeedback();
                           }
                         }}
                         aria-invalid={!kekFileValidation.ok}
@@ -1032,7 +996,7 @@ export function AccountScreen() {
                         onChange={(e) => {
                           setAllowedBackupDir(e.target.value);
                           if (copiedMode === 'worker') {
-                            setCopiedMode(null);
+                            resetCopyFeedback();
                           }
                         }}
                         aria-invalid={!allowedBackupDirValidation.ok}
@@ -1139,7 +1103,7 @@ export function AccountScreen() {
                     onChange={(nextValue) => {
                       setServerUrl(nextValue);
                       if (copiedMode === 'curl') {
-                        setCopiedMode(null);
+                        resetCopyFeedback();
                       }
                     }}
                     validation={serverUrlValidation}

@@ -58,6 +58,7 @@ import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
+import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { triggerBlobDownload } from '../lib/export';
 import { formatTimestamp } from '../lib/format';
 import { shortFingerprint } from '../lib/pqcCommon';
@@ -1778,10 +1779,25 @@ function AuditEventDetailDrawer({
 }) {
   const announce = useLiveAnnounce();
   const drawerRef = useRef<HTMLElement>(null);
-  const [copiedField, setCopiedField] = useState<'json' | 'actor_id' | 'resource_id' | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
-  const copyTimerRef = useRef<number | null>(null);
-  const mountedRef = useRef(true);
+
+  const formatFieldLabel = (field: 'json' | 'actor_id' | 'resource_id' | undefined) =>
+    field === 'json' ? 'Audit event JSON' : field === 'actor_id' ? 'Actor ID' : 'Resource ID';
+
+  const { copiedKey: copiedField, copy: copyField } = useCopyFeedback<
+    'json' | 'actor_id' | 'resource_id'
+  >({
+    resetMs: 2000,
+    onSuccess: (_value, field) => {
+      setCopyError(null);
+      announce(`${formatFieldLabel(field)} copied to clipboard.`);
+    },
+    onError: (_error, field) => {
+      const failureMsg = `Clipboard unavailable. Select and copy the ${formatFieldLabel(field).toLowerCase()} manually from the details below.`;
+      setCopyError(failureMsg);
+      announce(failureMsg);
+    },
+  });
 
   useEffect(() => {
     drawerRef.current?.focus();
@@ -1797,60 +1813,8 @@ function AuditEventDetailDrawer({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [onClose]);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-    };
-  }, []);
-
-  const copyText = async (field: 'json' | 'actor_id' | 'resource_id', value: string) => {
-    const fieldLabel =
-      field === 'json' ? 'Audit event JSON' : field === 'actor_id' ? 'Actor ID' : 'Resource ID';
-    const failureMsg = `Clipboard unavailable. Select and copy the ${fieldLabel.toLowerCase()} manually from the details below.`;
-    const successMsg = `${fieldLabel} copied to clipboard.`;
-
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = null;
-    }
-
-    const writeText =
-      typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function'
-        ? navigator.clipboard.writeText.bind(navigator.clipboard)
-        : null;
-
-    if (!writeText) {
-      setCopiedField(null);
-      setCopyError(failureMsg);
-      announce(failureMsg);
-      return;
-    }
-
-    try {
-      await writeText(value);
-    } catch {
-      if (!mountedRef.current) return;
-      setCopiedField(null);
-      setCopyError(failureMsg);
-      announce(failureMsg);
-      return;
-    }
-
-    if (!mountedRef.current) return;
-    setCopyError(null);
-    setCopiedField(field);
-    announce(successMsg);
-    copyTimerRef.current = window.setTimeout(() => {
-      if (mountedRef.current) {
-        setCopiedField(null);
-        copyTimerRef.current = null;
-      }
-    }, 2000);
-  };
+  const copyText = (field: 'json' | 'actor_id' | 'resource_id', value: string) =>
+    copyField(value, field);
 
   const hasMetadata =
     entry.metadata !== null &&
