@@ -66,3 +66,7 @@ harness = false
 [[bench]]
 name = "complete_partition_contention"
 harness = false
+
+[[bench]]
+name = "openapi_latency"
+harness = false
