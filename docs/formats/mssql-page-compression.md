@@ -83,7 +83,7 @@ Entry `i` spans `[prev_end .. end_offsets[i])` where `prev_end` for `i == 0` is
 
 ## 4. `CD` `0xB` (`PageSymbol`) Resolution
 
-In a `PAGE`-compressed `CD` record (`parse_cd_record_page`), a column with 4-bit CD nibble `0xB`
+In a `PAGE`-compressed `CD` record (`parse_cd_record_page_into`), a column with 4-bit CD nibble `0xB`
 stores its symbol token in the Long Data Region (with bit 15 complex flag cleared). Byte `0` of
 the symbol token identifies the resolution mode:
 
@@ -99,6 +99,6 @@ the symbol token identifies the resolution mode:
 - Every offset, dictionary index, and `prefix_len` is bounds-checked with checked arithmetic and
   `.get(a..b)` slicing.
 - Expanded column length is capped at `MAX_PAGE_EXPANDED_COLUMN_BYTES = 8192`.
-- `resolve_page_cd_column` is invoked strictly for projected columns; unselected columns are never
+- `resolve_page_cd_column_ref` is invoked strictly for projected columns; unselected columns are never
   looked up in the Page Dictionary or prefix-expanded against the Anchor Record.
 - Fuzz target: `fuzz/fuzz_targets/mssql_page_compression.rs`.

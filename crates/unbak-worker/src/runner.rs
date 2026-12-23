@@ -508,12 +508,6 @@ async fn handle_poll_error(
     Ok(wait_for_backoff_poll(idle_polls, max_idle_polls, backoff, cancel).await)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LeaseErrorPolicy {
-    Strict,
-    Resilient,
-}
-
 /// Bounded, value-free, fail-open structured log shipper for a single leased partition execution.
 ///
 /// Every recorded log message is scrubbed through `sanitize_run_log_message` before buffering,
@@ -656,7 +650,6 @@ impl WorkerRunner {
         client: &C,
         part: unbak_server::models::RunPartition,
         executor: &mut F,
-        policy: LeaseErrorPolicy,
     ) -> Result<bool>
     where
         C: PartitionLeaseClient,
@@ -751,37 +744,34 @@ impl WorkerRunner {
                     .await
                 {
                     Ok(_) => Ok(true),
-                    Err(err) => match policy {
-                        LeaseErrorPolicy::Strict => Err(err),
-                        LeaseErrorPolicy::Resilient if err.is_fatal_auth() => {
-                            tracing::error!(
-                                worker_id = %self.config.worker_id,
-                                partition_row_id = %row_id,
-                                operation = err.operation_context().unwrap_or("complete"),
-                                status = err.http_status(),
-                                error_kind = err.kind_label(),
-                                error = %err,
-                                "fatal control-plane auth error reporting partition completion; exiting"
-                            );
-                            Err(err)
-                        }
-                        LeaseErrorPolicy::Resilient => {
-                            tracing::warn!(
-                                worker_id = %self.config.worker_id,
-                                partition_row_id = %row_id,
-                                operation = err.operation_context().unwrap_or("complete"),
-                                status = err.http_status(),
-                                detail = err.detail_label(),
-                                error_kind = err.kind_label(),
-                                error = %err,
-                                "failed to report partition completion; continuing loop"
-                            );
-                            Ok(false)
-                        }
-                    },
+                    Err(err) if err.is_fatal_auth() => {
+                        tracing::error!(
+                            worker_id = %self.config.worker_id,
+                            partition_row_id = %row_id,
+                            operation = err.operation_context().unwrap_or("complete"),
+                            status = err.http_status(),
+                            error_kind = err.kind_label(),
+                            error = %err,
+                            "fatal control-plane auth error reporting partition completion; exiting"
+                        );
+                        Err(err)
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            worker_id = %self.config.worker_id,
+                            partition_row_id = %row_id,
+                            operation = err.operation_context().unwrap_or("complete"),
+                            status = err.http_status(),
+                            detail = err.detail_label(),
+                            error_kind = err.kind_label(),
+                            error = %err,
+                            "failed to report partition completion; continuing loop"
+                        );
+                        Ok(false)
+                    }
                 }
             }
-            Err(WorkerError::Core(Error::Cancelled)) if policy == LeaseErrorPolicy::Resilient => {
+            Err(WorkerError::Core(Error::Cancelled)) => {
                 log_shipper.record(
                     RunLogLevel::Warn,
                     "cancelled",
@@ -849,64 +839,16 @@ impl WorkerRunner {
         }
     }
 
-    /// Poll a control-plane [`PartitionLeaseClient`] in a loop, executing leased partitions via
-    /// `executor` until `cancel` is triggered (or `max_idle_polls` is reached when set).
-    pub async fn run_lease_loop<C, F, Fut>(
-        &self,
-        client: &C,
-        run_id: Option<uuid::Uuid>,
-        cancel: &tokio_util::sync::CancellationToken,
-        max_idle_polls: Option<usize>,
-        mut executor: F,
-    ) -> Result<usize>
-    where
-        C: PartitionLeaseClient,
-        F: FnMut(unbak_server::models::RunPartition) -> Fut,
-        Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
-    {
-        let mut completed = 0usize;
-        let mut idle_polls = 0usize;
-
-        while !cancel.is_cancelled() {
-            let leased = client
-                .lease_next(&self.config.worker_id, run_id, self.config.lease_ttl_secs)
-                .await?;
-            let Some(part) = leased else {
-                if !wait_for_next_poll(
-                    &mut idle_polls,
-                    max_idle_polls,
-                    self.config.poll_interval,
-                    cancel,
-                )
-                .await
-                {
-                    break;
-                }
-                continue;
-            };
-
-            idle_polls = 0;
-            if self
-                .execute_leased_partition(client, part, &mut executor, LeaseErrorPolicy::Strict)
-                .await?
-            {
-                completed = completed.saturating_add(1);
-            }
-        }
-
-        Ok(completed)
-    }
-
     /// Poll a control-plane client for both asynchronous snapshot discovery jobs and run
     /// partitions in a single resilient loop until `cancel` is triggered (or `max_idle_polls` is
     /// reached when set).
     ///
-    /// Unlike [`Self::run_lease_loop`], transient control-plane HTTP and transport errors are
-    /// logged with status/transport details and retried with bounded backoff instead of
-    /// terminating the worker process, while non-retryable fatal authentication/authorization
-    /// errors (HTTP 401/403) log at `error` level and return `Err` immediately. Partition
-    /// execution failures are still reported via [`PartitionLeaseClient::fail`] (except graceful
-    /// cancellation, which leaves leases to expire for reclaim).
+    /// Transient control-plane HTTP and transport errors are logged with status/transport details
+    /// and retried with bounded backoff instead of terminating the worker process, while
+    /// non-retryable fatal authentication/authorization errors (HTTP 401/403) log at `error` level
+    /// and return `Err` immediately. Partition execution failures are still reported via
+    /// [`PartitionLeaseClient::fail`] (except graceful cancellation, which leaves leases to expire
+    /// for reclaim).
     pub async fn run_lease_loop_with_discovery<C, F, Fut>(
         &self,
         client: &C,
@@ -1005,12 +947,7 @@ impl WorkerRunner {
                     idle_polls = 0;
                     backoff = self.config.poll_interval;
                     if self
-                        .execute_leased_partition(
-                            client,
-                            *partition,
-                            &mut executor,
-                            LeaseErrorPolicy::Resilient,
-                        )
+                        .execute_leased_partition(client, *partition, &mut executor)
                         .await?
                     {
                         completed = completed.saturating_add(1);
@@ -1166,7 +1103,7 @@ impl WorkerRunner {
             };
 
             if self
-                .execute_leased_partition(client, part, &mut executor, LeaseErrorPolicy::Resilient)
+                .execute_leased_partition(client, part, &mut executor)
                 .await?
             {
                 completed = completed.saturating_add(1);
@@ -2024,7 +1961,6 @@ mod tests {
                         vec![],
                     ))
                 },
-                LeaseErrorPolicy::Strict,
             )
             .await
             .expect("fast partition");
@@ -2059,7 +1995,6 @@ mod tests {
                         ))
                     }
                 },
-                LeaseErrorPolicy::Strict,
             )
             .await
             .expect("slow partition");

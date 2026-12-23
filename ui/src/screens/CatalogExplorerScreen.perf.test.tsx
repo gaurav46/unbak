@@ -1,0 +1,195 @@
+import { fireEvent, screen, within } from '@testing-library/react';
+import { http, HttpResponse } from 'msw';
+import { describe, expect, it, vi } from 'vitest';
+import { API_BASE } from '../api/client';
+import type { CatalogTable } from '../api/types';
+import { SNAP_CLINICAL_FULL } from '../mocks/data';
+import { server } from '../mocks/server';
+import { renderAppAs } from '../test/renderApp';
+import * as catalogColumnDefs from './catalogColumnDefs';
+import * as catalogSchemaSidebar from './CatalogSchemaSidebar';
+
+function buildSyntheticEnterpriseCatalog(): { snapshot_id: string; tables: CatalogTable[] } {
+  // 500 tables x 40 columns = 20,000 columns total.
+  const tables: CatalogTable[] = [];
+  for (let t = 0; t < 500; t += 1) {
+    const schemaName = `schema_${String(t % 10).padStart(2, '0')}`;
+    const tableName = `EnterpriseTable_${String(t).padStart(3, '0')}`;
+    const columns: CatalogTable['columns'] = [];
+    for (let c = 0; c < 40; c += 1) {
+      columns.push({
+        id: `00000000-0000-4000-8900-${String(t * 100 + c).padStart(12, '0')}`,
+        name: `col_${String(c).padStart(2, '0')}`,
+        ordinal: c + 1,
+        native_type: c === 39 ? 'hierarchyid' : 'nvarchar(128)',
+        logical_type: c === 39 ? 'unsupported' : 'string',
+        nullable: c > 0,
+        is_primary_key: c === 0,
+        classification_label: c % 4 === 0 ? 'phi.direct' : c % 4 === 1 ? 'phi.quasi' : 'public',
+        description: c % 5 === 0 ? `Documentation for ${tableName}.col_${c}` : null,
+        unsupported_reason: c === 39 ? 'hierarchyid is not decoded yet' : null,
+      });
+    }
+    tables.push({
+      id: `00000000-0000-4000-8800-${String(t).padStart(12, '0')}`,
+      schema_name: schemaName,
+      table_name: tableName,
+      estimated_rows: 100000 + t,
+      estimated_bytes: 1024 * 1024,
+      description: `Synthetic table ${t}`,
+      primary_key: ['col_00'],
+      foreign_keys: [],
+      columns,
+    });
+  }
+  return { snapshot_id: SNAP_CLINICAL_FULL, tables };
+}
+
+describe('CatalogExplorerScreen performance benchmark (500 tables, 20,000 columns)', () => {
+  it('isolates grid scroll and column filter edits from sidebar re-renders, unsupported count scans, and tableColumns rebuilds', async () => {
+    const catalog = buildSyntheticEnterpriseCatalog();
+    expect(catalog.tables).toHaveLength(500);
+    expect(catalog.tables.reduce((sum, tbl) => sum + tbl.columns.length, 0)).toBe(20000);
+
+    server.use(
+      http.get(`${API_BASE}/snapshots/:snapshotId/catalog`, () => HttpResponse.json(catalog)),
+    );
+
+    const sidebarRenderSpy = vi.spyOn(catalogSchemaSidebar, 'CatalogSchemaSidebar');
+    const unsupportedCountSpy = vi.spyOn(catalogSchemaSidebar, 'computeUnsupportedCountByTableId');
+    const buildColumnsSpy = vi.spyOn(catalogColumnDefs, 'buildCatalogTableColumns');
+
+    try {
+      renderAppAs('alex.steward', 'catalog');
+      await screen.findByRole('heading', { name: 'schema_00.EnterpriseTable_000' });
+
+      const grid = screen.getByTestId('virtualized-column-grid');
+      const filterInput = screen.getByLabelText(/filter columns by name, type, or label/i);
+      const unsupportedOnlyCheckbox = screen.getByLabelText(/unsupported types only/i);
+
+      // Prove spies observe initial catalog load before clearing for interactive measurements.
+      expect(sidebarRenderSpy.mock.calls.length).toBeGreaterThan(0);
+      expect(unsupportedCountSpy.mock.calls.length).toBeGreaterThan(0);
+      expect(buildColumnsSpy.mock.calls.length).toBeGreaterThan(0);
+
+      // Clear initial load calls before measuring interactive operations.
+      sidebarRenderSpy.mockClear();
+      unsupportedCountSpy.mockClear();
+      buildColumnsSpy.mockClear();
+
+      // 1. 20 scroll events on virtualized-column-grid.
+      const tScroll0 = performance.now();
+      for (let i = 1; i <= 20; i += 1) {
+        grid.scrollTop = i * 52;
+        fireEvent.scroll(grid, { target: { scrollTop: i * 52 } });
+      }
+      const scrollTotalMs = performance.now() - tScroll0;
+      const scrollSidebarRenders = sidebarRenderSpy.mock.calls.length;
+      const scrollUnsupportedScans = unsupportedCountSpy.mock.calls.length;
+      const scrollTableColumnRebuilds = buildColumnsSpy.mock.calls.length;
+
+      // 2. 10 keystrokes in columnFilter input.
+      sidebarRenderSpy.mockClear();
+      unsupportedCountSpy.mockClear();
+      buildColumnsSpy.mockClear();
+
+      const queries = ['c', 'co', 'col', 'col_', 'col_0', 'col_01', 'col_0', 'col_', 'col', ''];
+      const tFilter0 = performance.now();
+      for (const q of queries) {
+        fireEvent.change(filterInput, { target: { value: q } });
+      }
+      const filterTotalMs = performance.now() - tFilter0;
+      const filterSidebarRenders = sidebarRenderSpy.mock.calls.length;
+      const filterUnsupportedScans = unsupportedCountSpy.mock.calls.length;
+      const filterTableColumnRebuilds = buildColumnsSpy.mock.calls.length;
+
+      // 3. Toggling unsupportedOnly checkbox.
+      sidebarRenderSpy.mockClear();
+      unsupportedCountSpy.mockClear();
+      buildColumnsSpy.mockClear();
+
+      fireEvent.click(unsupportedOnlyCheckbox);
+      expect(screen.getByText('Showing 1 of 40 columns')).toBeInTheDocument();
+      const toggleSidebarRenders = sidebarRenderSpy.mock.calls.length;
+      const toggleUnsupportedScans = unsupportedCountSpy.mock.calls.length;
+      const toggleTableColumnRebuilds = buildColumnsSpy.mock.calls.length;
+
+      console.info(
+        JSON.stringify({
+          benchmark: '500-tables-20000-columns',
+          scrollEvents: {
+            events: 20,
+            totalMs: Number(scrollTotalMs.toFixed(2)),
+            msPerEvent: Number((scrollTotalMs / 20).toFixed(2)),
+            sidebarRenders: scrollSidebarRenders,
+            unsupportedCountScans: scrollUnsupportedScans,
+            tableColumnRebuilds: scrollTableColumnRebuilds,
+          },
+          filterKeystrokes: {
+            edits: 10,
+            totalMs: Number(filterTotalMs.toFixed(2)),
+            msPerEdit: Number((filterTotalMs / 10).toFixed(2)),
+            sidebarRenders: filterSidebarRenders,
+            unsupportedCountScans: filterUnsupportedScans,
+            tableColumnRebuilds: filterTableColumnRebuilds,
+          },
+          unsupportedToggle: {
+            sidebarRenders: toggleSidebarRenders,
+            unsupportedCountScans: toggleUnsupportedScans,
+            tableColumnRebuilds: toggleTableColumnRebuilds,
+          },
+        }),
+      );
+
+      // Post-fix invariants.
+      expect(scrollSidebarRenders).toBe(0);
+      expect(scrollUnsupportedScans).toBe(0);
+      expect(scrollTableColumnRebuilds).toBe(0);
+
+      expect(filterSidebarRenders).toBe(0);
+      expect(filterUnsupportedScans).toBe(0);
+      expect(filterTableColumnRebuilds).toBe(0);
+
+      expect(toggleSidebarRenders).toBe(0);
+      expect(toggleUnsupportedScans).toBe(0);
+      expect(toggleTableColumnRebuilds).toBe(0);
+
+      // 4. DetailPopover still dismisses when columnFilter or unsupportedOnly changes,
+      // without rebuilding tableColumns or re-rendering the sidebar.
+      const table = screen.getByRole('table', { name: 'schema_00.EnterpriseTable_000' });
+      const unsupportedButton = within(table).getByRole('button', { name: /^unsupported$/i });
+      fireEvent.click(unsupportedButton);
+      expect(
+        screen.getByRole('dialog', { name: /unsupported type details for col_39/i }),
+      ).toBeInTheDocument();
+
+      sidebarRenderSpy.mockClear();
+      buildColumnsSpy.mockClear();
+      fireEvent.change(filterInput, { target: { value: 'col_39' } });
+      expect(
+        screen.queryByRole('dialog', { name: /unsupported type details for col_39/i }),
+      ).not.toBeInTheDocument();
+      expect(sidebarRenderSpy).toHaveBeenCalledTimes(0);
+      expect(buildColumnsSpy).toHaveBeenCalledTimes(0);
+
+      // Open popover again and verify toggling unsupportedOnly also dismisses it.
+      fireEvent.click(within(table).getByRole('button', { name: /^unsupported$/i }));
+      expect(
+        screen.getByRole('dialog', { name: /unsupported type details for col_39/i }),
+      ).toBeInTheDocument();
+
+      sidebarRenderSpy.mockClear();
+      buildColumnsSpy.mockClear();
+      fireEvent.click(unsupportedOnlyCheckbox);
+      expect(
+        screen.queryByRole('dialog', { name: /unsupported type details for col_39/i }),
+      ).not.toBeInTheDocument();
+      expect(sidebarRenderSpy).toHaveBeenCalledTimes(0);
+      expect(buildColumnsSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      sidebarRenderSpy.mockRestore();
+      unsupportedCountSpy.mockRestore();
+      buildColumnsSpy.mockRestore();
+    }
+  });
+});
