@@ -1,8 +1,17 @@
 import { useState } from 'react';
-import { render, screen, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
-import type { CatalogTable, PolicySubsettingConfig, PolicyTableRule } from '../api/types';
+import { API_BASE } from '../api/client';
+import { server } from '../mocks/server';
+import type {
+  CatalogTable,
+  PolicySubsetEstimateResponse,
+  PolicySubsettingConfig,
+  PolicyTableRule,
+} from '../api/types';
 import * as subsetGraph from '../lib/subsetGraph';
 import { SubsettingPanel } from './SubsettingPanel';
 
@@ -1298,5 +1307,154 @@ describe('SubsettingPanel', () => {
     await user.keyboard('{Enter}');
     expect(screen.queryByTestId('virtual-fk-editor')).not.toBeInTheDocument();
     expect(addVfkBtn).toHaveFocus();
+  });
+
+  it('renders server-side subset volume estimates, provenance pill, caveats, Unknown stats, and sortable Table view', async () => {
+    const user = userEvent.setup();
+    const policyId = '00000000-0000-4000-8008-000000000099';
+    const estimateResponse: PolicySubsetEstimateResponse = {
+      policy_id: policyId,
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      provenance: 'run_calibrated',
+      calibrated_run_id: '00000000-0000-4000-800c-000000000042',
+      subsetting_enabled: true,
+      wave_count: 2,
+      tables_with_missing_stats: 1,
+      total_source_rows: 4000,
+      total_estimated_output_rows: 620,
+      total_source_bytes: 40000,
+      total_estimated_output_bytes: 6200,
+      row_reduction_pct: 84.5,
+      byte_reduction_pct: 84.5,
+      caveats: [
+        'Root predicate selectivity is not evaluated without reading source pages; root and downstream counts assume 100% predicate match before sampling.',
+        'Catalog row/byte counts are missing for 1 table (dbo.AuditLogs); totals reflect partial coverage.',
+      ],
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          table_ref: 'dbo.Patients',
+          wave_index: 0,
+          mode: 'de_identify',
+          role: 'root',
+          source_rows: 1000,
+          estimated_output_rows: 100,
+          source_bytes: 10000,
+          estimated_output_bytes: 1000,
+          row_retention_pct: 10.0,
+          calibrated: false,
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'AuditLogs',
+          table_ref: 'dbo.AuditLogs',
+          wave_index: 0,
+          mode: 'truncate',
+          role: 'truncate',
+          source_rows: null,
+          estimated_output_rows: 0,
+          source_bytes: null,
+          estimated_output_bytes: 0,
+          row_retention_pct: 0.0,
+          calibrated: false,
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'Encounters',
+          table_ref: 'dbo.Encounters',
+          wave_index: 1,
+          mode: 'de_identify',
+          role: 'downstream',
+          source_rows: 3000,
+          estimated_output_rows: 520,
+          source_bytes: 30000,
+          estimated_output_bytes: 5200,
+          row_retention_pct: 17.3,
+          calibrated: true,
+        },
+      ],
+    };
+
+    server.use(
+      http.post(`${API_BASE}/policies/${policyId}/subset-estimate`, () =>
+        HttpResponse.json(estimateResponse),
+      ),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <SubsettingPanel
+          policyId={policyId}
+          snapshotId="00000000-0000-4000-8003-000000000001"
+          tables={TABLES}
+          catalogTables={CATALOG}
+          subsetting={{
+            target_schema: 'dbo',
+            target_table: 'Patients',
+            sample_percent: 10,
+            root_predicate: "region_code = 'US'",
+            seed_ref: 'lower-env-seed-v1',
+            lookup_mode: 'full',
+            cycle_break_edges: [],
+          }}
+          editable={true}
+          onChange={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+
+    // Wait for server estimate to populate provenance pill, volume strip, and caveats.
+    await waitFor(() => {
+      expect(screen.getByTestId('subset-estimate-provenance')).toHaveTextContent(
+        'Calibrated from last run',
+      );
+    });
+
+    const summaryStrip = screen.getByTestId('subset-volume-summary');
+    expect(summaryStrip).toHaveTextContent('4,000 rows');
+    expect(summaryStrip).toHaveTextContent('620 rows');
+    expect(summaryStrip).toHaveTextContent('84.5%');
+
+    const caveatsBanner = screen.getByTestId('subset-estimate-caveats');
+    expect(caveatsBanner).toHaveTextContent(/Root predicate selectivity/i);
+    expect(caveatsBanner).toHaveTextContent(/partial coverage/i);
+    expect(caveatsBanner).not.toHaveAttribute('role', 'alert');
+
+    // Waves view shows right-aligned source -> output counts and Unknown for missing stats.
+    expect(preview).toHaveTextContent('1,000 → ~100 rows');
+    expect(preview).toHaveTextContent('3,000 → ~520 rows');
+    expect(preview).toHaveTextContent('Unknown → 0 rows');
+
+    // Switch to Table view and verify sorting.
+    const tableTab = within(preview).getByRole('button', { name: 'Table' });
+    await user.click(tableTab);
+
+    const table = within(preview).getByRole('table');
+    const getRowOrder = () =>
+      within(table)
+        .getAllByRole('row')
+        .slice(1)
+        .map((r) => within(r).getAllByRole('cell')[0]?.textContent ?? '');
+
+    // Default sort is Source rows descending: Encounters (3000), Patients (1000), AuditLogs (null last).
+    expect(getRowOrder()).toEqual(['dbo.Encounters', 'dbo.Patients', 'dbo.AuditLogs']);
+
+    // Click Est. output rows header once (desc), then again to flip to ascending.
+    const estRowsBtn = within(table).getByRole('button', { name: /est\. output rows/i });
+    await user.click(estRowsBtn);
+    expect(getRowOrder()).toEqual(['dbo.Encounters', 'dbo.Patients', 'dbo.AuditLogs']);
+    await user.click(estRowsBtn);
+    expect(getRowOrder()).toEqual(['dbo.AuditLogs', 'dbo.Patients', 'dbo.Encounters']);
+
+    // Click Source bytes header to sort descending (nulls last).
+    await user.click(within(table).getByRole('button', { name: /source bytes/i }));
+    expect(getRowOrder()).toEqual(['dbo.Encounters', 'dbo.Patients', 'dbo.AuditLogs']);
   });
 });

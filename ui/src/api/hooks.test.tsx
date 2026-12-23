@@ -34,6 +34,7 @@ import {
   usePipelines,
   usePolicyDecision,
   usePolicyPrivacySummary,
+  usePolicySubsetEstimate,
   usePolicyVersionSummaries,
   useProbeJob,
   useReviewClassifications,
@@ -1868,5 +1869,90 @@ describe('useProbeJob bounded error-aware polling', () => {
     await waitFor(() => expect(result.current.data?.status).toBe('completed'));
     expect(result.current.isTimedOut).toBe(false);
     unmount();
+  });
+});
+
+describe('usePolicySubsetEstimate', () => {
+  it('posts draft subsetting definitions to /policies/{id}/subset-estimate and returns server estimates', async () => {
+    let seenBody: unknown = null;
+    server.use(
+      http.post(`${API_BASE}/policies/${POLICY_CLINICAL}/subset-estimate`, async ({ request }) => {
+        seenBody = await request.json();
+        return HttpResponse.json({
+          policy_id: POLICY_CLINICAL,
+          snapshot_id: '00000000-0000-4000-8003-000000000001',
+          provenance: 'catalog_heuristic',
+          calibrated_run_id: null,
+          subsetting_enabled: true,
+          wave_count: 1,
+          tables_with_missing_stats: 0,
+          total_source_rows: 1000,
+          total_estimated_output_rows: 100,
+          total_source_bytes: 10000,
+          total_estimated_output_bytes: 1000,
+          row_reduction_pct: 90,
+          byte_reduction_pct: 90,
+          caveats: [],
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              wave_index: 0,
+              mode: 'de_identify',
+              role: 'root',
+              source_rows: 1000,
+              estimated_output_rows: 100,
+              source_bytes: 10000,
+              estimated_output_bytes: 1000,
+              row_retention_pct: 10,
+              calibrated: false,
+            },
+          ],
+        });
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(
+      () =>
+        usePolicySubsetEstimate(POLICY_CLINICAL, {
+          snapshot_id: '00000000-0000-4000-8003-000000000001',
+          definition: {
+            tables: [
+              {
+                schema_name: 'dbo',
+                table_name: 'Patients',
+                mode: 'de_identify',
+                columns: [],
+                rows: [],
+              },
+            ],
+            subsetting: {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+              seed_ref: 'seed-1',
+              lookup_mode: 'full',
+              cycle_break_edges: [],
+            },
+          },
+        }),
+      { wrapper },
+    );
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.data?.provenance).toBe('catalog_heuristic');
+    expect(result.current.data?.total_estimated_output_rows).toBe(100);
+    expect(seenBody).toMatchObject({
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+    });
   });
 });
