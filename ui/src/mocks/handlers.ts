@@ -45,6 +45,7 @@ import type {
   CreateSinkRequest,
   CreateTransformPresetRequest,
   CreateUserRequest,
+  DeleteSampleDatasetResponse,
   DiscoveryJob,
   EventSeverity,
   LoginRequest,
@@ -60,6 +61,7 @@ import type {
   PolicyPreviewRequest,
   PolicyPreviewResponse,
   PolicyPrivacySummaryRequest,
+  SeedSampleDatasetResponse,
   PolicyPrivacySummaryResponse,
   PolicySubsetEstimateRequest,
   PolicySubsetEstimateResponse,
@@ -3535,6 +3537,412 @@ export const handlers: HttpHandler[] = [
             'policies:approve',
           ),
       ),
+    };
+  }),
+  route('post', '/onboarding/sample-dataset', ({ caller }): SeedSampleDatasetResponse => {
+    requirePermission(caller, 'connections:manage');
+    const SAMPLE_CONN_ID = '5a000000-0000-4000-8000-000000000001';
+    const SAMPLE_SINK_ID = '5a000000-0000-4000-8000-000000000002';
+    const SAMPLE_SNAP_ID = '5a000000-0000-4000-8000-000000000003';
+    const SAMPLE_JOB_ID = '5a000000-0000-4000-8000-000000000004';
+    const now = new Date().toISOString();
+
+    let created = false;
+    let conn = state.connections.find((c) => c.id === SAMPLE_CONN_ID);
+    if (!conn) {
+      conn = {
+        id: SAMPLE_CONN_ID,
+        name: 'sample-clinical-bak',
+        kind: 'mssql-bak',
+        config: {
+          path: '/synthetic/ClinicalDW_full_20261201.bak',
+          description: 'Synthetic healthcare dataset · 4 tables · 5 classification suggestions',
+        },
+        secret_id: null,
+        created_by: caller.id,
+        created_at: now,
+        latest_snapshot_id: SAMPLE_SNAP_ID,
+        is_sample: true,
+      };
+      state.connections.push(conn);
+      created = true;
+    }
+
+    let sink = state.sinks.find((s) => s.id === SAMPLE_SINK_ID);
+    if (!sink) {
+      sink = {
+        id: SAMPLE_SINK_ID,
+        name: 'sample-clickhouse-sandbox',
+        kind: 'clickhouse',
+        object_store_url: null,
+        config: {
+          endpoint: 'http://clickhouse.synthetic.example:8123',
+          database: 'clinical_sandbox',
+        },
+        secret_id: null,
+        created_by: caller.id,
+        created_at: now,
+        is_sample: true,
+      };
+      state.sinks.push(sink);
+      created = true;
+    }
+
+    let snap = state.snapshots.find((s) => s.id === SAMPLE_SNAP_ID);
+    if (!snap) {
+      snap = {
+        id: SAMPLE_SNAP_ID,
+        connection_id: SAMPLE_CONN_ID,
+        snapshot_key: 'ClinicalDW_full_20261201.bak',
+        database_name: 'ClinicalDW',
+        backup_lsn: '42000000012400001',
+        content_hash: 'ae1c282b4f276eb20d75e3757904966a7e6ed12b27a4c1cea1938064cdfdfdc6',
+        discovered_at: now,
+        is_sample: true,
+      };
+      state.snapshots.push(snap);
+      created = true;
+    }
+
+    if (!state.discoveryJobs.some((j) => j.id === SAMPLE_JOB_ID)) {
+      state.discoveryJobs.push({
+        id: SAMPLE_JOB_ID,
+        connection_id: SAMPLE_CONN_ID,
+        status: 'completed',
+        requested_by: caller.id,
+        lease_owner: 'sample-seeder',
+        snapshot_id: SAMPLE_SNAP_ID,
+        tables_discovered: 4,
+        suggestions_registered: 5,
+        error_detail: null,
+        created_at: now,
+        started_at: now,
+        finished_at: now,
+      });
+    }
+
+    if (!state.catalogs.has(SAMPLE_SNAP_ID)) {
+      state.catalogs.set(SAMPLE_SNAP_ID, {
+        snapshotId: SAMPLE_SNAP_ID,
+        tables: [
+          {
+            id: '5a000000-0000-4000-8001-000000000001',
+            schema_name: 'dbo',
+            table_name: 'patients',
+            primary_key: ['patient_id'],
+            estimated_rows: 125000,
+            estimated_bytes: 64000000,
+            description: 'Synthetic patient demographics table',
+            columns: [
+              {
+                id: '5a000000-0000-4000-8002-000000000001',
+                ordinal: 0,
+                name: 'patient_id',
+                native_type: 'BIGINT',
+                logical_type: 'Int64',
+                nullable: false,
+                is_primary_key: true,
+                description: 'Surrogate patient primary key',
+                classification_label: null,
+              },
+              {
+                id: '5a000000-0000-4000-8002-000000000002',
+                ordinal: 1,
+                name: 'ssn',
+                native_type: 'CHAR(11)',
+                logical_type: 'Utf8',
+                nullable: true,
+                is_primary_key: false,
+                description: 'Synthetic SSN',
+                classification_label: 'phi.direct',
+              },
+              {
+                id: '5a000000-0000-4000-8002-000000000003',
+                ordinal: 2,
+                name: 'email',
+                native_type: 'NVARCHAR(256)',
+                logical_type: 'Utf8',
+                nullable: true,
+                is_primary_key: false,
+                description: 'Synthetic email',
+                classification_label: 'pii',
+              },
+              {
+                id: '5a000000-0000-4000-8002-000000000004',
+                ordinal: 3,
+                name: 'date_of_birth',
+                native_type: 'DATE',
+                logical_type: 'Date32',
+                nullable: false,
+                is_primary_key: false,
+                description: 'Synthetic date of birth',
+                classification_label: 'phi.quasi',
+              },
+              {
+                id: '5a000000-0000-4000-8002-000000000005',
+                ordinal: 4,
+                name: 'zip_code',
+                native_type: 'VARCHAR(10)',
+                logical_type: 'Utf8',
+                nullable: true,
+                is_primary_key: false,
+                description: 'Synthetic postal ZIP code',
+                classification_label: 'phi.quasi',
+              },
+            ],
+            foreign_keys: [],
+          },
+          {
+            id: '5a000000-0000-4000-8001-000000000002',
+            schema_name: 'dbo',
+            table_name: 'encounters',
+            primary_key: ['encounter_id'],
+            estimated_rows: 340000,
+            estimated_bytes: 192000000,
+            description: 'Synthetic clinical encounters',
+            columns: [
+              {
+                id: '5a000000-0000-4000-8002-000000000006',
+                ordinal: 0,
+                name: 'encounter_id',
+                native_type: 'BIGINT',
+                logical_type: 'Int64',
+                nullable: false,
+                is_primary_key: true,
+                description: 'Surrogate encounter primary key',
+                classification_label: null,
+              },
+              {
+                id: '5a000000-0000-4000-8002-000000000007',
+                ordinal: 1,
+                name: 'clinical_notes',
+                native_type: 'NVARCHAR(MAX)',
+                logical_type: 'Utf8',
+                nullable: true,
+                is_primary_key: false,
+                description: 'Synthetic free-text clinical notes',
+                classification_label: 'free_text_possible_phi',
+              },
+            ],
+            foreign_keys: [],
+          },
+          {
+            id: '5a000000-0000-4000-8001-000000000003',
+            schema_name: 'dbo',
+            table_name: 'lab_results',
+            primary_key: ['lab_result_id'],
+            estimated_rows: 890000,
+            estimated_bytes: 310000000,
+            description: 'Synthetic laboratory observations',
+            columns: [
+              {
+                id: '5a000000-0000-4000-8002-000000000008',
+                ordinal: 0,
+                name: 'lab_result_id',
+                native_type: 'BIGINT',
+                logical_type: 'Int64',
+                nullable: false,
+                is_primary_key: true,
+                description: 'Surrogate lab result primary key',
+                classification_label: null,
+              },
+            ],
+            foreign_keys: [],
+          },
+          {
+            id: '5a000000-0000-4000-8001-000000000004',
+            schema_name: 'dbo',
+            table_name: 'claims',
+            primary_key: ['claim_id'],
+            estimated_rows: 215000,
+            estimated_bytes: 98000000,
+            description: 'Synthetic billing claims',
+            columns: [
+              {
+                id: '5a000000-0000-4000-8002-000000000009',
+                ordinal: 0,
+                name: 'claim_id',
+                native_type: 'BIGINT',
+                logical_type: 'Int64',
+                nullable: false,
+                is_primary_key: true,
+                description: 'Surrogate claim primary key',
+                classification_label: null,
+              },
+            ],
+            foreign_keys: [],
+          },
+        ],
+      });
+    }
+
+    if (!state.suggestions.some((s) => s.snapshot_id === SAMPLE_SNAP_ID)) {
+      state.suggestions.push(
+        {
+          id: '5a000000-0000-4000-8003-000000000001',
+          snapshot_id: SAMPLE_SNAP_ID,
+          column_id: '5a000000-0000-4000-8002-000000000002',
+          table_ref: 'dbo.patients',
+          column_name: 'ssn',
+          suggested_label: 'phi.direct',
+          recommended_action: 'tokenize',
+          detector: 'hipaa18.ssn',
+          score: 0.99,
+          match_rate: 0.98,
+          evidence_hash: 'sample-ssn-hash',
+          masked_samples: ['***-**-6789', '***-**-4321'],
+          status: 'pending',
+          approved_classification: null,
+        },
+        {
+          id: '5a000000-0000-4000-8003-000000000002',
+          snapshot_id: SAMPLE_SNAP_ID,
+          column_id: '5a000000-0000-4000-8002-000000000003',
+          table_ref: 'dbo.patients',
+          column_name: 'email',
+          suggested_label: 'pii',
+          recommended_action: 'fake',
+          detector: 'hipaa18.email',
+          score: 0.96,
+          match_rate: 0.95,
+          evidence_hash: 'sample-email-hash',
+          masked_samples: ['j***@example.org', 'm***@example.org'],
+          status: 'pending',
+          approved_classification: null,
+        },
+        {
+          id: '5a000000-0000-4000-8003-000000000003',
+          snapshot_id: SAMPLE_SNAP_ID,
+          column_id: '5a000000-0000-4000-8002-000000000004',
+          table_ref: 'dbo.patients',
+          column_name: 'date_of_birth',
+          suggested_label: 'phi.quasi',
+          recommended_action: 'date_shift',
+          detector: 'hipaa18.dob',
+          score: 0.94,
+          match_rate: 1.0,
+          evidence_hash: 'sample-dob-hash',
+          masked_samples: ['1984-**-**', '1971-**-**'],
+          status: 'pending',
+          approved_classification: null,
+        },
+        {
+          id: '5a000000-0000-4000-8003-000000000004',
+          snapshot_id: SAMPLE_SNAP_ID,
+          column_id: '5a000000-0000-4000-8002-000000000005',
+          table_ref: 'dbo.patients',
+          column_name: 'zip_code',
+          suggested_label: 'phi.quasi',
+          recommended_action: 'generalize',
+          detector: 'hipaa18.zip',
+          score: 0.91,
+          match_rate: 0.97,
+          evidence_hash: 'sample-zip-hash',
+          masked_samples: ['021**', '941**'],
+          status: 'pending',
+          approved_classification: null,
+        },
+        {
+          id: '5a000000-0000-4000-8003-000000000005',
+          snapshot_id: SAMPLE_SNAP_ID,
+          column_id: '5a000000-0000-4000-8002-000000000007',
+          table_ref: 'dbo.encounters',
+          column_name: 'clinical_notes',
+          suggested_label: 'free_text_possible_phi',
+          recommended_action: 'redact',
+          detector: 'hipaa18.free_text',
+          score: 0.87,
+          match_rate: 0.42,
+          evidence_hash: 'sample-notes-hash',
+          masked_samples: ['[REDACTED FREE TEXT]'],
+          status: 'pending',
+          approved_classification: null,
+        },
+      );
+    }
+
+    if (created) {
+      emitMockEvent(caller, {
+        kind: 'connection_created',
+        resourceKind: 'connection',
+        resourceId: conn.id,
+        summary: `${caller.username} loaded sample source "${conn.name}"`,
+        severity: 'success',
+      });
+      emitMockEvent(caller, {
+        kind: 'sink_created',
+        resourceKind: 'sink',
+        resourceId: sink.id,
+        summary: `${caller.username} loaded sample sink "${sink.name}"`,
+        severity: 'success',
+      });
+      emitMockEvent(caller, {
+        kind: 'snapshot_discovered',
+        resourceKind: 'snapshot',
+        resourceId: snap.id,
+        parentId: conn.id,
+        summary: `${caller.username} seeded sample snapshot "${snap.snapshot_key}"`,
+        severity: 'success',
+      });
+    }
+
+    return {
+      created,
+      connection: conn,
+      sink,
+      snapshot: snap,
+      tables_count: 4,
+      suggestions_count: 5,
+    };
+  }),
+  route('delete', '/onboarding/sample-dataset', ({ caller }): DeleteSampleDatasetResponse => {
+    requirePermission(caller, 'connections:manage');
+    const sampleConnIds = new Set(
+      state.connections.filter((c) => c.is_sample === true).map((c) => c.id),
+    );
+    const sampleSinkIds = new Set(state.sinks.filter((s) => s.is_sample === true).map((s) => s.id));
+    const sampleSnapIds = new Set(
+      state.snapshots
+        .filter((s) => s.is_sample === true || sampleConnIds.has(s.connection_id))
+        .map((s) => s.id),
+    );
+
+    state.connections = state.connections.filter((c) => !sampleConnIds.has(c.id));
+    state.sinks = state.sinks.filter((s) => !sampleSinkIds.has(s.id));
+    state.snapshots = state.snapshots.filter((s) => !sampleSnapIds.has(s.id));
+    state.discoveryJobs = state.discoveryJobs.filter((j) => !sampleConnIds.has(j.connection_id));
+    state.suggestions = state.suggestions.filter((s) => !sampleSnapIds.has(s.snapshot_id));
+    for (const snapId of sampleSnapIds) {
+      state.catalogs.delete(snapId);
+    }
+
+    for (const connId of sampleConnIds) {
+      emitMockEvent(caller, {
+        kind: 'connection_deleted',
+        resourceKind: 'connection',
+        resourceId: connId,
+        summary: `${caller.username} removed sample source connection`,
+        severity: 'info',
+      });
+    }
+    for (const sinkId of sampleSinkIds) {
+      emitMockEvent(caller, {
+        kind: 'sink_deleted',
+        resourceKind: 'sink',
+        resourceId: sinkId,
+        summary: `${caller.username} removed sample target sink`,
+        severity: 'info',
+      });
+    }
+
+    const connectionsDeleted = sampleConnIds.size;
+    const sinksDeleted = sampleSinkIds.size;
+    const snapshotsDeleted = sampleSnapIds.size;
+    return {
+      deleted: connectionsDeleted > 0 || sinksDeleted > 0 || snapshotsDeleted > 0,
+      connections_deleted: connectionsDeleted,
+      sinks_deleted: sinksDeleted,
+      snapshots_deleted: snapshotsDeleted,
     };
   }),
   route('get', '/connections/credential-keys', ({ caller }) => {

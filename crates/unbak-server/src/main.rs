@@ -135,6 +135,10 @@ struct ServerArgs {
     /// `unbak-keys` under purpose `smtp_credential`. Requires `--smtp-host`.
     #[arg(long, requires = "smtp_host")]
     smtp_password_file: Option<std::path::PathBuf>,
+    /// Seed the built-in synthetic healthcare sample dataset (source connection, target sink,
+    /// discovered snapshot, 4 catalog tables, and 5 masked classification suggestions) at startup.
+    #[arg(long, default_value_t = false)]
+    seed_sample_dataset: bool,
 }
 
 async fn bootstrap_account(
@@ -392,6 +396,19 @@ where
                 );
             }
         }
+    if args.seed_sample_dataset {
+        let seeded = store
+            .seed_sample_dataset(None)
+            .await
+            .context("failed to seed synthetic sample dataset at startup")?;
+        tracing::info!(
+            connection_id = %seeded.connection.id,
+            sink_id = %seeded.sink.id,
+            snapshot_id = %seeded.snapshot.id,
+            tables = seeded.tables_count,
+            suggestions = seeded.suggestions_count,
+            "seeded built-in synthetic sample dataset at startup"
+        );
     }
 
     let events = EventHub::new().with_shutdown_token(shutdown);
@@ -752,6 +769,7 @@ mod tests {
             smtp_from: None,
             smtp_username: None,
             smtp_password_file: None,
+            seed_sample_dataset: false,
         };
 
         let cases = [
@@ -1606,6 +1624,81 @@ mod tests {
             .await
             .expect("unwrap startup smtp credential");
         assert_eq!(unwrapped.expose_secret(), b"startup-relay-secret");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn build_app_seeds_sample_dataset_before_first_http_request_when_flag_enabled() {
+        let tmp = std::env::temp_dir().join(format!("unbak-seed-sample-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let admin_pw_path = tmp.join("admin.pw");
+        let bootstrap_pw = format!("syn-{}", uuid::Uuid::new_v4());
+        std::fs::write(&admin_pw_path, format!("{bootstrap_pw}\n")).expect("write pw");
+
+        let args = ServerArgs::try_parse_from([
+            "unbak-server",
+            "--bind",
+            "127.0.0.1:0",
+            "--bootstrap-admin-user",
+            "seedadmin",
+            "--bootstrap-admin-password-file",
+            admin_pw_path.to_str().expect("str"),
+            "--seed-sample-dataset",
+        ])
+        .expect("parse --seed-sample-dataset args");
+        assert!(args.seed_sample_dataset);
+
+        let router = build_app(&args, CancellationToken::new())
+            .await
+            .expect("build_app with --seed-sample-dataset should succeed");
+
+        let login_resp = router
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/api/auth/login")
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "username": "seedadmin",
+                            "password": bootstrap_pw
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build login request"),
+            )
+            .await
+            .expect("login response");
+        assert_eq!(login_resp.status(), http::StatusCode::OK);
+        let login_bytes = axum::body::to_bytes(login_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read login body");
+        let login_json: serde_json::Value =
+            serde_json::from_slice(&login_bytes).expect("parse login json");
+        let token = login_json["access_token"].as_str().expect("access token");
+
+        let conns_resp = router
+            .oneshot(
+                http::Request::builder()
+                    .uri("/api/connections")
+                    .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .expect("build connections request"),
+            )
+            .await
+            .expect("connections response");
+        assert_eq!(conns_resp.status(), http::StatusCode::OK);
+        let conns_bytes = axum::body::to_bytes(conns_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read connections body");
+        let conns_json: serde_json::Value =
+            serde_json::from_slice(&conns_bytes).expect("parse connections json");
+        let conns = conns_json.as_array().expect("connections array");
+        assert_eq!(conns.len(), 1);
+        assert_eq!(conns[0]["name"], "sample-clinical-bak");
+        assert_eq!(conns[0]["is_sample"], true);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

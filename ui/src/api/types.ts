@@ -29,6 +29,8 @@ export type ConnectionTestResponse = Schemas['ConnectionTestResponse'];
 export type ProbeJob = Schemas['ProbeJob'];
 export type SourceSnapshot = Schemas['SourceSnapshot'];
 export type DiscoveryJob = Schemas['DiscoveryJob'];
+export type SeedSampleDatasetResponse = Schemas['SeedSampleDatasetResponse'];
+export type DeleteSampleDatasetResponse = Schemas['DeleteSampleDatasetResponse'];
 
 export type CatalogResponse = Schemas['CatalogResponse'];
 export type CatalogTable = Schemas['CatalogTableDto'];

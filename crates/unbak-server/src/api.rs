@@ -44,29 +44,31 @@ use crate::models::{
     CreateSinkRequest, CreateTransformPresetRequest, CreateUserRequest,
     DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
-    DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
-    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
-    FailProbeJobRequest, GovernanceReadiness, HealthResponse, HeartbeatDiscoveryJobRequest,
-    HeartbeatRequest, KeyMetadataResponse, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse,
-    LeasePartitionRequest, LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse,
-    LeaseWorkRequest, LeasedWork, LineageEdge, LoginRequest, LoginResponse, LogoutResponse,
-    NotificationChannel, NotificationDelivery, PartitionStatus, Permission, PermissionInfo,
-    Pipeline, PipelineFailureAlert, PipelineScheduleStatus, Policy, PolicyDecisionResponse,
-    PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
+    DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
+    DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
+    FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest, GovernanceReadiness,
+    HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, KeyMetadataResponse,
+    LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
+    LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LeaseWorkRequest,
+    LeasedWork, LineageEdge, LoginRequest, LoginResponse, LogoutResponse, NotificationChannel,
+    NotificationDelivery, PartitionStatus, Permission, PermissionInfo, Pipeline,
+    PipelineFailureAlert, PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyExport,
+    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
     PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
-    ProbeJobTargetSpec, ProbeStepStatus, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    RecordPostJobResultRequest, ReportProbeProgressRequest, ResetPasswordRequest,
-    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
-    RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SystemStatusResponse,
-    TestConnectionRequest, TestSinkRequest, TransformPresetRecord, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
-    UpsertDocRequest, UserProfile, WorkerActivityKind, WorkerStatus, WorkspaceSmtpSettings,
+    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogsRequest,
+    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
+    ResetPasswordRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel,
+    RunLogsResponse, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
+    SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot,
+    StartPostJobRequest, StartRunRequest, SystemStatusResponse, TestConnectionRequest,
+    TestSinkRequest, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
+    WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, publish_delivery_recorded_event, replay_notification_delivery,
@@ -78,6 +80,7 @@ use crate::probes::{
     partial_timeout_response_for_target, preflight_connection_probe_for_user,
     preflight_sink_probe_for_user,
 };
+use crate::sample_dataset::{SAMPLE_CONNECTION_ID, SAMPLE_SINK_ID};
 use crate::scheduler::publish_worker_fleet_transition;
 use crate::store::{
     AuditListParams, AuditSortOrder, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
@@ -527,6 +530,10 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/connections/overview", get(list_connections_overview))
         .route("/api/governance/readiness", get(get_governance_readiness))
+        .route(
+            "/api/onboarding/sample-dataset",
+            post(seed_sample_dataset).delete(delete_sample_dataset),
+        )
         .route(
             "/api/connections/credential-keys",
             get(list_connection_credential_keys),
@@ -1728,6 +1735,23 @@ async fn execute_probe(
             target_id,
         } => {
             let conn = state.store.get_connection(target_id).await?;
+            if conn.is_sample {
+                return Ok(ConnectionTestResponse {
+                    ok: true,
+                    status: ProbeStepStatus::Pass,
+                    total_latency_ms: 0,
+                    steps: vec![ProbeStepResult {
+                        name: "Synthetic Sample Dataset".to_owned(),
+                        status: ProbeStepStatus::Pass,
+                        message: "Built-in synthetic sample source is ready for local catalog, classification, and policy preview without external network probes."
+                            .to_owned(),
+                        hint: None,
+                        latency_ms: Some(0),
+                    }],
+                    job_id: None,
+                    worker_id: None,
+                });
+            }
             (
                 ProbeJobTargetKind::Connection,
                 Some(target_id),
@@ -1744,6 +1768,23 @@ async fn execute_probe(
             target_id,
         } => {
             let sink = state.store.get_sink(target_id).await?;
+            if sink.is_sample {
+                return Ok(ConnectionTestResponse {
+                    ok: true,
+                    status: ProbeStepStatus::Pass,
+                    total_latency_ms: 0,
+                    steps: vec![ProbeStepResult {
+                        name: "Synthetic Sample Dataset".to_owned(),
+                        status: ProbeStepStatus::Pass,
+                        message: "Built-in synthetic sample target sink is ready for local governance preview without external network probes."
+                            .to_owned(),
+                        hint: None,
+                        latency_ms: Some(0),
+                    }],
+                    job_id: None,
+                    worker_id: None,
+                });
+            }
             (
                 ProbeJobTargetKind::Sink,
                 Some(target_id),
@@ -1933,6 +1974,99 @@ async fn delete_sink(
         None,
         EventSeverity::Warning,
     );
+    Ok(Json(deleted))
+}
+
+async fn seed_sample_dataset(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<SeedSampleDatasetResponse>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let seeded = state.store.seed_sample_dataset(Some(&user)).await?;
+    if seeded.created {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::ConnectionCreated,
+            "connection",
+            seeded.connection.id.to_string(),
+            None,
+            format!(
+                "{} loaded sample source \"{}\"",
+                user.profile.username, seeded.connection.name
+            ),
+            None,
+            EventSeverity::Success,
+        );
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::SinkCreated,
+            "sink",
+            seeded.sink.id.to_string(),
+            None,
+            format!(
+                "{} loaded sample sink \"{}\"",
+                user.profile.username, seeded.sink.name
+            ),
+            None,
+            EventSeverity::Success,
+        );
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::SnapshotDiscovered,
+            "snapshot",
+            seeded.snapshot.id.to_string(),
+            Some(seeded.connection.id.to_string()),
+            format!(
+                "{} seeded sample snapshot \"{}\" ({} tables, {} classification suggestions)",
+                user.profile.username,
+                seeded.snapshot.snapshot_key,
+                seeded.tables_count,
+                seeded.suggestions_count,
+            ),
+            None,
+            EventSeverity::Success,
+        );
+    }
+    Ok(Json(seeded))
+}
+
+async fn delete_sample_dataset(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<DeleteSampleDatasetResponse>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let deleted = state.store.delete_sample_dataset(&user).await?;
+    if deleted.deleted {
+        if deleted.connections_deleted > 0 {
+            emit_event(
+                &state,
+                &user,
+                RealtimeEventKind::ConnectionDeleted,
+                "connection",
+                SAMPLE_CONNECTION_ID.to_string(),
+                None,
+                format!("{} removed the sample dataset", user.profile.username),
+                None,
+                EventSeverity::Info,
+            );
+        }
+        if deleted.sinks_deleted > 0 {
+            emit_event(
+                &state,
+                &user,
+                RealtimeEventKind::SinkDeleted,
+                "sink",
+                SAMPLE_SINK_ID.to_string(),
+                None,
+                format!("{} removed the sample target sink", user.profile.username),
+                None,
+                EventSeverity::Info,
+            );
+        }
+    }
     Ok(Json(deleted))
 }
 

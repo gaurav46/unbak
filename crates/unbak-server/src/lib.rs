@@ -22,6 +22,7 @@ pub mod openapi;
 pub mod preview;
 pub mod privacy;
 pub mod probes;
+pub mod sample_dataset;
 pub mod scheduler;
 pub mod sql;
 pub mod store;

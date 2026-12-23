@@ -495,6 +495,31 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/onboarding/sample-dataset",
+        json!({
+            "post": op(
+                "seedSampleDataset",
+                "onboarding",
+                "Idempotently seed a synthetic healthcare sample dataset (1 source, 1 sink, 1 snapshot, 4 tables, 5 masked classification suggestions; connections:manage)",
+                true,
+                json!([]),
+                None,
+                "200",
+                ref_schema("SeedSampleDatasetResponse")
+            ),
+            "delete": op(
+                "deleteSampleDataset",
+                "onboarding",
+                "Remove all synthetic sample dataset records while preserving user-created connections, sinks, snapshots, policies, and pipelines (connections:manage)",
+                true,
+                json!([]),
+                None,
+                "200",
+                ref_schema("DeleteSampleDatasetResponse")
+            )
+        }),
+    );
+    add(
         "/api/connections/credential-keys",
         json!({
             "get": op(
@@ -2361,7 +2386,8 @@ fn build_schemas() -> Value {
                 "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
-                "latest_snapshot_id": { "type": ["string", "null"], "format": "uuid" }
+                "latest_snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "is_sample": { "type": "boolean" }
             }
         }),
     );
@@ -2386,6 +2412,34 @@ fn build_schemas() -> Value {
                 "has_connections": { "type": "boolean" },
                 "has_snapshots": { "type": "boolean" },
                 "has_approver": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "SeedSampleDatasetResponse",
+        json!({
+            "type": "object",
+            "required": ["created", "connection", "sink", "snapshot", "tables_count", "suggestions_count"],
+            "properties": {
+                "created": { "type": "boolean" },
+                "connection": ref_schema("Connection"),
+                "sink": ref_schema("SinkRecord"),
+                "snapshot": ref_schema("SourceSnapshot"),
+                "tables_count": { "type": "integer", "minimum": 0 },
+                "suggestions_count": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "DeleteSampleDatasetResponse",
+        json!({
+            "type": "object",
+            "required": ["deleted", "connections_deleted", "sinks_deleted", "snapshots_deleted"],
+            "properties": {
+                "deleted": { "type": "boolean" },
+                "connections_deleted": { "type": "integer", "minimum": 0 },
+                "sinks_deleted": { "type": "integer", "minimum": 0 },
+                "snapshots_deleted": { "type": "integer", "minimum": 0 }
             }
         }),
     );
@@ -2441,7 +2495,8 @@ fn build_schemas() -> Value {
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
                 "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
-                "created_at": { "type": "string", "format": "date-time" }
+                "created_at": { "type": "string", "format": "date-time" },
+                "is_sample": { "type": "boolean" }
             }
         }),
     );
@@ -2684,7 +2739,8 @@ fn build_schemas() -> Value {
                 "database_name": { "type": ["string", "null"] },
                 "backup_lsn": { "type": ["string", "null"] },
                 "content_hash": { "type": ["string", "null"] },
-                "discovered_at": { "type": "string", "format": "date-time" }
+                "discovered_at": { "type": "string", "format": "date-time" },
+                "is_sample": { "type": "boolean" }
             }
         }),
     );

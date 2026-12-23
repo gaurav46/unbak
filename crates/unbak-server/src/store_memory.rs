@@ -61,31 +61,32 @@ use crate::models::{
     DEFAULT_RETRY_BACKOFF_MULTIPLIER, DEFAULT_RETRY_INITIAL_DELAY_SECS, DEFAULT_RETRY_MAX_ATTEMPTS,
     DEFAULT_RETRY_MAX_DELAY_SECS, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
-    DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
-    DiscoveryJob, DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse,
-    EntityType, FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest,
-    FailProbeJobRequest, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
-    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse,
-    MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
-    MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS,
-    MAX_RETRY_MAX_ATTEMPTS, MAX_RETRY_MAX_DELAY_SECS, MIN_RETRY_BACKOFF_MULTIPLIER,
-    MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS, NotificationChannel,
-    NotificationChannelKind, NotificationDelivery, PartitionStatus, Permission, PermissionEffect,
-    PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode,
-    Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
-    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy, PostJobScript,
-    PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob,
-    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
-    PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
-    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
-    RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TargetMode,
+    DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
+    DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry,
+    DocObjectKind, DriftPolicy, DryRunResponse, EntityType, FailDiscoveryJobRequest,
+    FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest, GovernanceReadiness,
+    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
+    LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse, MAX_POST_JOB_SCRIPT_SQL_BYTES,
+    MAX_POST_JOB_SCRIPT_TIMEOUT_SECS, MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
+    MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS, MAX_RETRY_MAX_ATTEMPTS,
+    MAX_RETRY_MAX_DELAY_SECS, MIN_RETRY_BACKOFF_MULTIPLIER, MIN_RETRY_INITIAL_DELAY_SECS,
+    MIN_RETRY_MAX_ATTEMPTS, NotificationChannel, NotificationChannelKind, NotificationDelivery,
+    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline,
+    PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode, Policy, PolicyDecisionResponse,
+    PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
+    PolicyVersionSummary, PostJobFailurePolicy, PostJobScript, PostJobScriptExecution,
+    PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
+    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogItem,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
+    ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
+    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogsResponse,
+    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef, SeedSampleDatasetResponse,
+    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TargetMode,
     TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
@@ -95,6 +96,12 @@ use crate::models::{
     WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
+use crate::sample_dataset::{
+    SAMPLE_CONNECTION_ID, SAMPLE_CONNECTION_NAME, SAMPLE_DISCOVERY_JOB_ID, SAMPLE_SINK_ID,
+    SAMPLE_SINK_NAME, SAMPLE_SNAPSHOT_ID, SAMPLE_SUGGESTIONS_COUNT, SAMPLE_TABLES_COUNT,
+    build_sample_catalog_tables, build_sample_connection, build_sample_discovery_job,
+    build_sample_sink, build_sample_snapshot, build_sample_suggestions,
+};
 use crate::store::{
     API_TOKEN_LAST_USED_THROTTLE_SECS, ActivePolicyContext, AuditExportResult, AuditListParams,
     AuditSortOrder, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_NOTIFICATION_DELIVERIES_LIMIT,
@@ -5384,6 +5391,7 @@ impl InMemoryStore {
             backup_lsn,
             content_hash: Some(content_hash),
             discovered_at: Timestamp::now(),
+            is_sample: false,
         };
         guard.insert_snapshot(snapshot.clone());
         guard.index_snapshot_catalog(&snapshot, &tables);
@@ -5466,6 +5474,7 @@ impl InMemoryStore {
                     created_by: Some(actor_id),
                     created_at: now,
                     latest_snapshot_id: None,
+                    is_sample: false,
                 },
             );
         }
@@ -5481,6 +5490,7 @@ impl InMemoryStore {
                 object_store_url: None,
                 created_by: Some(actor_id),
                 created_at: now,
+                is_sample: false,
             },
         );
 
@@ -6207,6 +6217,7 @@ impl InMemoryStore {
                 backup_lsn: req.backup_lsn,
                 content_hash: Some(content_hash),
                 discovered_at: now,
+                is_sample: false,
             };
             guard.insert_snapshot(snapshot.clone());
             guard.index_snapshot_catalog(&snapshot, &new_tables);
@@ -6671,6 +6682,7 @@ impl MetadataStore for InMemoryStore {
                 created_by: Some(actor.id()),
                 created_at: Timestamp::now(),
                 latest_snapshot_id: None,
+                is_sample: false,
             };
             guard.connections.insert(conn.id, conn.clone());
             let audit_event = AuditEvent {
@@ -6782,6 +6794,7 @@ impl MetadataStore for InMemoryStore {
                 created_by: existing.created_by,
                 created_at: existing.created_at,
                 latest_snapshot_id: None,
+                is_sample: existing.is_sample,
             };
             guard.connections.insert(connection_id, updated.clone());
             let hydrated = guard.connection_with_latest_snapshot(&updated);
@@ -6961,6 +6974,7 @@ impl MetadataStore for InMemoryStore {
                 ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
                 created_by: Some(actor.id()),
                 created_at: Timestamp::now(),
+                is_sample: false,
             };
             guard.sinks.insert(sink.id, sink.clone());
             let audit_event = AuditEvent {
@@ -7075,6 +7089,7 @@ impl MetadataStore for InMemoryStore {
                 ssh_tunnel_secret_id: next_ssh_tunnel_secret_id,
                 created_by: existing.created_by,
                 created_at: existing.created_at,
+                is_sample: existing.is_sample,
             };
             guard.sinks.insert(sink_id, updated.clone());
             let audit_event = AuditEvent {
@@ -7136,6 +7151,274 @@ impl MetadataStore for InMemoryStore {
                 DeleteSinkResponse {
                     sink_id,
                     deleted: true,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn seed_sample_dataset(
+        &self,
+        actor: Option<&AuthUser>,
+    ) -> Result<SeedSampleDatasetResponse> {
+        self.audited_write_optional(|guard| {
+            let now = Timestamp::now();
+            let actor_id = actor.map(AuthUser::id);
+
+            if guard
+                .connections
+                .values()
+                .any(|c| c.id != SAMPLE_CONNECTION_ID && c.name == SAMPLE_CONNECTION_NAME)
+            {
+                return Err(ServerError::Conflict(format!(
+                    "cannot seed sample dataset because a non-sample connection named `{SAMPLE_CONNECTION_NAME}` already exists"
+                )));
+            }
+            if guard
+                .sinks
+                .values()
+                .any(|s| s.id != SAMPLE_SINK_ID && s.name == SAMPLE_SINK_NAME)
+            {
+                return Err(ServerError::Conflict(format!(
+                    "cannot seed sample dataset because a non-sample sink named `{SAMPLE_SINK_NAME}` already exists"
+                )));
+            }
+
+            let mut created = false;
+
+            if !guard.connections.contains_key(&SAMPLE_CONNECTION_ID) {
+                let conn = build_sample_connection(now, actor_id);
+                guard.connections.insert(conn.id, conn);
+                created = true;
+            }
+
+            if !guard.sinks.contains_key(&SAMPLE_SINK_ID) {
+                let sink = build_sample_sink(now, actor_id);
+                guard.sinks.insert(sink.id, sink);
+                created = true;
+            }
+
+            if !guard.snapshots.contains_key(&SAMPLE_SNAPSHOT_ID) {
+                let snapshot = build_sample_snapshot(now);
+                let tables = build_sample_catalog_tables();
+                let suggestions = build_sample_suggestions(&tables);
+                guard.insert_snapshot(snapshot.clone());
+                guard.index_snapshot_catalog(&snapshot, &tables);
+                guard.catalog_tables.insert(snapshot.id, Arc::new(tables));
+                for (suggestion, unmasked) in suggestions {
+                    guard.insert_suggestion(suggestion, unmasked);
+                }
+                created = true;
+            }
+
+            if !guard.discovery_jobs.contains_key(&SAMPLE_DISCOVERY_JOB_ID) {
+                let job = build_sample_discovery_job(now, actor_id);
+                let job_key = (job.created_at, job.id);
+                guard.discovery_jobs.insert(job.id, job);
+                guard
+                    .discovery_jobs_by_connection
+                    .entry(SAMPLE_CONNECTION_ID)
+                    .or_default()
+                    .insert(job_key);
+                guard.terminal_discovery_jobs.insert(job_key);
+            }
+
+            let connection = guard
+                .connections
+                .get(&SAMPLE_CONNECTION_ID)
+                .map(|c| guard.connection_with_latest_snapshot(c))
+                .ok_or_else(|| ServerError::Internal("sample connection missing after seed".to_owned()))?;
+            let sink = guard
+                .sinks
+                .get(&SAMPLE_SINK_ID)
+                .cloned()
+                .ok_or_else(|| ServerError::Internal("sample sink missing after seed".to_owned()))?;
+            let snapshot = guard
+                .snapshots
+                .get(&SAMPLE_SNAPSHOT_ID)
+                .cloned()
+                .ok_or_else(|| ServerError::Internal("sample snapshot missing after seed".to_owned()))?;
+
+            let audit_event = if created {
+                Some(AuditEvent {
+                    actor_id,
+                    actor_role: actor.map_or_else(|| "system".to_owned(), AuthUser::primary_role_label),
+                    action: "onboarding.sample_dataset.seed".to_owned(),
+                    resource_kind: "sample_dataset".to_owned(),
+                    resource_id: SAMPLE_CONNECTION_ID.to_string(),
+                    metadata: json!({
+                        "connection_id": connection.id,
+                        "sink_id": sink.id,
+                        "snapshot_id": snapshot.id,
+                        "tables_count": SAMPLE_TABLES_COUNT,
+                        "suggestions_count": SAMPLE_SUGGESTIONS_COUNT,
+                    }),
+                })
+            } else {
+                None
+            };
+
+            Ok((
+                SeedSampleDatasetResponse {
+                    created,
+                    connection,
+                    sink,
+                    snapshot,
+                    tables_count: SAMPLE_TABLES_COUNT,
+                    suggestions_count: SAMPLE_SUGGESTIONS_COUNT,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn delete_sample_dataset(&self, actor: &AuthUser) -> Result<DeleteSampleDatasetResponse> {
+        self.audited_write_optional(|guard| {
+            let sample_conn_ids: Vec<Uuid> = guard
+                .connections
+                .values()
+                .filter(|c| c.is_sample)
+                .map(|c| c.id)
+                .collect();
+            let sample_sink_ids: Vec<Uuid> = guard
+                .sinks
+                .values()
+                .filter(|s| s.is_sample)
+                .map(|s| s.id)
+                .collect();
+            let sample_snap_ids: Vec<Uuid> = guard
+                .snapshots
+                .values()
+                .filter(|s| s.is_sample || sample_conn_ids.contains(&s.connection_id))
+                .map(|s| s.id)
+                .collect();
+
+            let mut suggestions_deleted: u32 = 0;
+
+            for snap_id in &sample_snap_ids {
+                if let Some(snap) = guard.snapshots.remove(snap_id) {
+                    if let Some(entries) =
+                        guard.snapshots_by_connection.get_mut(&snap.connection_id)
+                    {
+                        entries.remove(&(snap.discovered_at, snap.id));
+                        if entries.is_empty() {
+                            guard.snapshots_by_connection.remove(&snap.connection_id);
+                        }
+                    }
+                    guard
+                        .snapshot_keys_by_connection
+                        .remove(&(snap.connection_id, snap.snapshot_key));
+                }
+
+                if let Some(tables) = guard.catalog_tables.remove(snap_id) {
+                    for table in tables.iter() {
+                        for col in &table.columns {
+                            guard.column_locations.remove(&col.id);
+                            guard.classifications.remove(&col.id);
+                        }
+                    }
+                }
+
+                if let Some(order_keys) = guard.suggestions_by_snapshot.remove(snap_id) {
+                    for (_, _, sug_id) in order_keys {
+                        if guard.suggestions.remove(&sug_id).is_some() {
+                            suggestions_deleted = suggestions_deleted.saturating_add(1);
+                        }
+                        guard.unmasked_samples.remove(&sug_id);
+                        guard.classification_sample_secret_ids.remove(&sug_id);
+                    }
+                }
+
+                if let Some(change_ids) = guard.schema_changes_by_snapshot.remove(snap_id) {
+                    for change_id in change_ids {
+                        if let Some(change) = guard.schema_changes.remove(&change_id) {
+                            let key = schema_change_order_key(&change);
+                            guard.schema_changes_ordered.remove(&key);
+                            if let Some(entries) = guard
+                                .schema_changes_by_connection
+                                .get_mut(&change.connection_id)
+                            {
+                                entries.remove(&key);
+                                if entries.is_empty() {
+                                    guard
+                                        .schema_changes_by_connection
+                                        .remove(&change.connection_id);
+                                }
+                            }
+                            if let Some(unresolved) = guard
+                                .unresolved_schema_changes_by_connection
+                                .get_mut(&change.connection_id)
+                            {
+                                unresolved.remove(&change_id);
+                                if unresolved.is_empty() {
+                                    guard
+                                        .unresolved_schema_changes_by_connection
+                                        .remove(&change.connection_id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for conn_id in &sample_conn_ids {
+                guard.connections.remove(conn_id);
+                guard.latest_classifications_by_connection.remove(conn_id);
+                guard.active_discovery_by_connection.remove(conn_id);
+                if let Some(job_keys) = guard.discovery_jobs_by_connection.remove(conn_id) {
+                    for job_key @ (_, job_id) in job_keys {
+                        if let Some(job) = guard.discovery_jobs.remove(&job_id) {
+                            guard
+                                .pending_discovery_jobs
+                                .remove(&(job.created_at, job.id));
+                            if let Some(exp) = job.lease_expires_at {
+                                guard.discovery_lease_expiries.remove(&(exp, job.id));
+                            }
+                        }
+                        guard.terminal_discovery_jobs.remove(&job_key);
+                    }
+                }
+            }
+
+            for sink_id in &sample_sink_ids {
+                guard.sinks.remove(sink_id);
+            }
+
+            let connections_deleted = u32::try_from(sample_conn_ids.len()).unwrap_or(u32::MAX);
+            let sinks_deleted = u32::try_from(sample_sink_ids.len()).unwrap_or(u32::MAX);
+            let snapshots_deleted = u32::try_from(sample_snap_ids.len()).unwrap_or(u32::MAX);
+            let deleted = connections_deleted > 0
+                || sinks_deleted > 0
+                || snapshots_deleted > 0
+                || suggestions_deleted > 0;
+
+            let audit_event = if deleted {
+                Some(AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "onboarding.sample_dataset.delete".to_owned(),
+                    resource_kind: "sample_dataset".to_owned(),
+                    resource_id: SAMPLE_CONNECTION_ID.to_string(),
+                    metadata: json!({
+                        "connections_deleted": connections_deleted,
+                        "sinks_deleted": sinks_deleted,
+                        "snapshots_deleted": snapshots_deleted,
+                        "suggestions_deleted": suggestions_deleted,
+                    }),
+                })
+            } else {
+                None
+            };
+
+            Ok((
+                DeleteSampleDatasetResponse {
+                    deleted,
+                    connections_deleted,
+                    sinks_deleted,
+                    snapshots_deleted,
+                    suggestions_deleted,
                 },
                 audit_event,
             ))
@@ -7722,14 +8005,20 @@ impl MetadataStore for InMemoryStore {
         connection_id: Uuid,
     ) -> Result<DiscoveryJob> {
         self.audited_write(|guard| {
-            let connection_name = guard
+            let conn = guard
                 .connections
                 .get(&connection_id)
-                .map(|c| c.name.clone())
                 .ok_or(ServerError::NotFound {
                     resource: "connection",
                     id: connection_id.to_string(),
                 })?;
+            if conn.is_sample {
+                return Err(ServerError::Validation(
+                    "synthetic sample connections use pre-seeded snapshots and do not run external worker discovery scans"
+                        .to_owned(),
+                ));
+            }
+            let connection_name = conn.name.clone();
 
             let now = Timestamp::now();
             let _ = guard.reap_expired_pending_discovery_jobs(now);
@@ -20416,6 +20705,7 @@ mod tests {
             backup_lsn: None,
             content_hash: None,
             discovered_at: t0,
+            is_sample: false,
         };
         let snap1 = SourceSnapshot {
             id: Uuid::from_u128(20),
@@ -20425,6 +20715,7 @@ mod tests {
             backup_lsn: None,
             content_hash: None,
             discovered_at: t1,
+            is_sample: false,
         };
         let snap2 = SourceSnapshot {
             id: Uuid::from_u128(30),
@@ -20434,6 +20725,7 @@ mod tests {
             backup_lsn: None,
             content_hash: None,
             discovered_at: t2,
+            is_sample: false,
         };
 
         // Insert snap0 (Public) -> snap1 (PhiDirect) -> snap2 (unclassified).
@@ -20985,6 +21277,7 @@ mod tests {
                     content_hash: None,
                     discovered_at: Timestamp::from_second(base_ts + snap_idx as i64)
                         .expect("timestamp"),
+                    is_sample: false,
                 };
                 let label = if snap_idx + 1 == SNAPSHOT_COUNT {
                     Some("phi.direct")
@@ -23348,6 +23641,7 @@ mod tests {
                 backup_lsn: None,
                 content_hash: None,
                 discovered_at: same_ts,
+                is_sample: false,
             };
             let high_snap = SourceSnapshot {
                 id: high_id,
@@ -23357,6 +23651,7 @@ mod tests {
                 backup_lsn: None,
                 content_hash: None,
                 discovered_at: same_ts,
+                is_sample: false,
             };
             let low_tables = vec![mk_catalog_table(
                 "dbo",
@@ -29509,6 +29804,7 @@ mod tests {
                         created_at: now,
                         latest_snapshot_id: None,
                         ssh_tunnel_secret_id: None,
+                        is_sample: false,
                     },
                 );
             }
@@ -29524,6 +29820,7 @@ mod tests {
                     backup_lsn: Some(format!("000001:{i:06}:0001")),
                     content_hash: Some(format!("sha256:synthetic-{i:04}")),
                     discovered_at: now + jiff::SignedDuration::from_secs(i as i64),
+                    is_sample: false,
                 });
 
                 let job_id = Uuid::new_v4();

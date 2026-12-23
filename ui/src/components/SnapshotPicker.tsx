@@ -4,6 +4,7 @@ import { errorMessage } from '../api/client';
 import { latestSnapshot, useCatalog, useConnections, useSnapshots } from '../api/hooks';
 import { useOptionalSession } from '../context/SessionContext';
 import { OutlinedButton, Select } from './FormControls';
+import { SampleBadge } from './StatusBadge';
 
 export interface SnapshotSelection {
   connectionId: string | null;
@@ -172,6 +173,10 @@ export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: Sn
         }
       : null;
 
+  const selectedConnection = connections.find((c) => c.id === connectionId);
+  const selectedSnapshot = snapshots.find((s) => s.id === value.snapshotId);
+  const isSampleSelection = Boolean(selectedConnection?.is_sample || selectedSnapshot?.is_sample);
+
   return (
     <div className="space-y-2 max-w-full min-w-0">
       <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 max-w-full min-w-0">
@@ -253,6 +258,7 @@ export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: Sn
             ))}
           </Select>
         </div>
+        {isSampleSelection && <SampleBadge />}
       </div>
 
       {pickerError && (

@@ -1290,6 +1290,9 @@ pub struct Connection {
     /// Most recently discovered snapshot ID for this connection, if any.
     #[serde(default)]
     pub latest_snapshot_id: Option<Uuid>,
+    /// Whether this connection was seeded as part of the built-in synthetic sample dataset.
+    #[serde(default)]
+    pub is_sample: bool,
 }
 
 /// Source connection paired with its discovered snapshots and discovery jobs.
@@ -1402,6 +1405,9 @@ pub struct SinkRecord {
     pub created_by: Option<Uuid>,
     /// Creation timestamp.
     pub created_at: Timestamp,
+    /// Whether this sink was seeded as part of the built-in synthetic sample dataset.
+    #[serde(default)]
+    pub is_sample: bool,
 }
 
 /// Request body for `POST /api/sinks`.
@@ -1572,6 +1578,41 @@ pub struct SourceSnapshot {
     pub content_hash: Option<String>,
     /// Discovery timestamp.
     pub discovered_at: Timestamp,
+    /// Whether this snapshot was seeded as part of the built-in synthetic sample dataset.
+    #[serde(default)]
+    pub is_sample: bool,
+}
+
+/// Response returned by `POST /api/onboarding/sample-dataset`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SeedSampleDatasetResponse {
+    /// `true` when one or more synthetic sample records were newly created; `false` when already seeded.
+    pub created: bool,
+    /// Seeded synthetic source connection.
+    pub connection: Connection,
+    /// Seeded synthetic target sink.
+    pub sink: SinkRecord,
+    /// Seeded synthetic source snapshot.
+    pub snapshot: SourceSnapshot,
+    /// Number of catalog tables available in the sample snapshot.
+    pub tables_count: u32,
+    /// Number of masked classification suggestions available in the sample snapshot.
+    pub suggestions_count: u32,
+}
+
+/// Response returned by `DELETE /api/onboarding/sample-dataset`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteSampleDatasetResponse {
+    /// `true` if any sample records existed and were removed; `false` if already clean.
+    pub deleted: bool,
+    /// Number of sample source connections deleted.
+    pub connections_deleted: u32,
+    /// Number of sample target sinks deleted.
+    pub sinks_deleted: u32,
+    /// Number of sample snapshots deleted.
+    pub snapshots_deleted: u32,
+    /// Number of sample classification suggestions deleted.
+    pub suggestions_deleted: u32,
 }
 
 /// Catalog column representation returned by `GET /api/snapshots/{id}/catalog`.
