@@ -20,6 +20,10 @@ describe('RulePackEditorDrawer', () => {
     const backdrop = screen.getByRole('presentation');
     expect(backdrop).toHaveClass('justify-end', 'bg-scrim/40', 'dark:bg-scrim/60');
     expect(backdrop).not.toHaveClass('bg-slate-900/40');
+    expect(backdrop).not.toHaveClass('bg-slate-900/25');
+
+    const dialog = screen.getByRole('dialog', { name: /add rule pack/i });
+    expect(dialog).toHaveClass('max-w-[460px]', 'border-l', 'border-outline');
   });
 
   it('exposes named rule fieldsets without including Remove in the group name', async () => {
