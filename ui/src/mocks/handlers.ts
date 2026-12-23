@@ -4906,6 +4906,7 @@ export const handlers: HttpHandler[] = [
         id: nextMockId(MOCK_ID_KIND.discoveryJob),
         connection_id: id,
         status: 'pending',
+        trigger_source: 'manual',
         requested_by: caller.id,
         lease_owner: null,
         lease_expires_at: null,
@@ -6893,6 +6894,18 @@ export const handlers: HttpHandler[] = [
         nextRunAt = validated.nextRunIso;
       }
 
+      const preRunFreshnessLimitSecs =
+        body.pre_run_freshness_limit_secs ?? source.pre_run_freshness_limit_secs;
+      if (
+        !Number.isInteger(preRunFreshnessLimitSecs) ||
+        preRunFreshnessLimitSecs < 60 ||
+        preRunFreshnessLimitSecs > 86400
+      ) {
+        throw validation('pre_run_freshness_limit_secs must be between 60 and 86400');
+      }
+      const preRunFreshnessCheckEnabled =
+        body.pre_run_freshness_check_enabled ?? source.pre_run_freshness_check_enabled;
+
       const cloned: Pipeline = {
         id: nextMockId(MOCK_ID_KIND.pipeline),
         name: trimmedName,
@@ -6902,6 +6915,11 @@ export const handlers: HttpHandler[] = [
         policy_version: policyVersion,
         target_mode: targetMode,
         drift_policy: driftPolicy,
+        pre_run_freshness_check_enabled: preRunFreshnessCheckEnabled,
+        pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
+        pending_freshness_discovery_job_id: null,
+        pending_freshness_scheduled_for: null,
+        pending_freshness_snapshot_at: null,
         schedule_cron: nextCron,
         schedule_timezone: nextCron ? nextTimezone : null,
         schedule_enabled: desiredEnabled,
@@ -7007,7 +7025,17 @@ export const handlers: HttpHandler[] = [
       }
       const driftPolicy =
         body.drift_policy ?? (policy.environment === 'lower-env' ? 'block_breaking' : 'warn');
-      const created = {
+      const preRunFreshnessLimitSecs = body.pre_run_freshness_limit_secs ?? 900;
+      if (
+        !Number.isInteger(preRunFreshnessLimitSecs) ||
+        preRunFreshnessLimitSecs < 60 ||
+        preRunFreshnessLimitSecs > 86400
+      ) {
+        throw validation('pre_run_freshness_limit_secs must be between 60 and 86400');
+      }
+      const preRunFreshnessCheckEnabled =
+        body.pre_run_freshness_check_enabled ?? driftPolicy !== 'warn';
+      const created: Pipeline = {
         id: nextMockId(MOCK_ID_KIND.pipeline),
         name: body.name,
         connection_id: body.connection_id,
@@ -7016,6 +7044,11 @@ export const handlers: HttpHandler[] = [
         sink_id: body.sink_id,
         target_mode: body.target_mode,
         drift_policy: driftPolicy,
+        pre_run_freshness_check_enabled: preRunFreshnessCheckEnabled,
+        pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
+        pending_freshness_discovery_job_id: null,
+        pending_freshness_scheduled_for: null,
+        pending_freshness_snapshot_at: null,
         schedule_cron: normalizedCron,
         schedule_timezone: normalizedTimezone,
         schedule_enabled: scheduleEnabled,
@@ -7087,6 +7120,17 @@ export const handlers: HttpHandler[] = [
     const nextPolicyVersion = body.policy_version ?? existing.policy_version;
     const nextTargetMode = body.target_mode ?? existing.target_mode;
     const nextDriftPolicy = body.drift_policy ?? existing.drift_policy;
+    const nextPreRunFreshnessCheckEnabled =
+      body.pre_run_freshness_check_enabled ?? existing.pre_run_freshness_check_enabled;
+    const nextPreRunFreshnessLimitSecs =
+      body.pre_run_freshness_limit_secs ?? existing.pre_run_freshness_limit_secs;
+    if (
+      !Number.isInteger(nextPreRunFreshnessLimitSecs) ||
+      nextPreRunFreshnessLimitSecs < 60 ||
+      nextPreRunFreshnessLimitSecs > 86400
+    ) {
+      throw validation('pre_run_freshness_limit_secs must be between 60 and 86400');
+    }
     let nextScheduleCron = existing.schedule_cron;
     let nextScheduleTimezone = existing.schedule_timezone ?? null;
     let nextScheduleEnabled = existing.schedule_enabled;
@@ -7196,6 +7240,8 @@ export const handlers: HttpHandler[] = [
     existing.policy_version = nextPolicyVersion;
     existing.target_mode = nextTargetMode;
     existing.drift_policy = nextDriftPolicy;
+    existing.pre_run_freshness_check_enabled = nextPreRunFreshnessCheckEnabled;
+    existing.pre_run_freshness_limit_secs = nextPreRunFreshnessLimitSecs;
     existing.schedule_cron = nextScheduleCron;
     existing.schedule_timezone = nextScheduleTimezone;
     existing.schedule_enabled = nextScheduleEnabled;

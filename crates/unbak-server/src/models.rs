@@ -3617,6 +3617,19 @@ const fn default_retry_backoff_multiplier() -> f64 {
     DEFAULT_RETRY_BACKOFF_MULTIPLIER
 }
 
+/// Default pre-run schema freshness limit in seconds (`900` = 15 minutes).
+pub const DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS: u32 = 900;
+
+/// Minimum allowed pre-run schema freshness limit in seconds (`60` = 1 minute).
+pub const MIN_PRE_RUN_FRESHNESS_LIMIT_SECS: u32 = 60;
+
+/// Maximum allowed pre-run schema freshness limit in seconds (`86_400` = 24 hours).
+pub const MAX_PRE_RUN_FRESHNESS_LIMIT_SECS: u32 = 86_400;
+
+const fn default_pre_run_freshness_limit_secs() -> u32 {
+    DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS
+}
+
 /// Pipeline binding a connection, sink, and approved policy version.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Pipeline {
@@ -3636,6 +3649,23 @@ pub struct Pipeline {
     pub target_mode: TargetMode,
     /// Schema-drift gate enforced before starting runs (`warn`, `block_breaking`, or `block_all`).
     pub drift_policy: DriftPolicy,
+    /// Whether the scheduler verifies source schema freshness before starting scheduled runs.
+    /// Defaults to `true` when `drift_policy` is `block_breaking` or `block_all`.
+    #[serde(default)]
+    pub pre_run_freshness_check_enabled: bool,
+    /// Maximum allowed age (in seconds) of the latest completed snapshot before a scheduled run
+    /// queues a pre-run discovery scan (`60..=86400`, default: `900` / 15 minutes).
+    #[serde(default = "default_pre_run_freshness_limit_secs")]
+    pub pre_run_freshness_limit_secs: u32,
+    /// Active discovery job ID currently blocking a deferred scheduled run, if any.
+    #[serde(default)]
+    pub pending_freshness_discovery_job_id: Option<Uuid>,
+    /// Scheduled slot timestamp waiting on `pending_freshness_discovery_job_id`, if any.
+    #[serde(default)]
+    pub pending_freshness_scheduled_for: Option<Timestamp>,
+    /// Discovery timestamp of the stale snapshot observed when deferring the scheduled run (`None` if no snapshot existed yet).
+    #[serde(default)]
+    pub pending_freshness_snapshot_at: Option<Timestamp>,
     /// Optional 5-field cron schedule (evaluated in `schedule_timezone`, or UTC when `None`).
     pub schedule_cron: Option<String>,
     /// Optional IANA timezone identifier for evaluating `schedule_cron` (defaults to `UTC` when `None`).
@@ -3717,6 +3747,13 @@ pub struct CreatePipelineRequest {
     /// Defaults to `block_breaking` for `lower-env` policies and `warn` otherwise.
     #[serde(default)]
     pub drift_policy: Option<DriftPolicy>,
+    /// Optional pre-run schema freshness check toggle.
+    /// Defaults to `true` when effective `drift_policy` is `block_breaking` or `block_all`, and `false` otherwise.
+    #[serde(default)]
+    pub pre_run_freshness_check_enabled: Option<bool>,
+    /// Optional pre-run schema freshness limit in seconds (`60..=86400`, defaults to `900` / 15 minutes).
+    #[serde(default)]
+    pub pre_run_freshness_limit_secs: Option<u32>,
     /// Optional 5-field cron schedule.
     pub schedule_cron: Option<String>,
     /// Optional IANA timezone identifier for evaluating `schedule_cron` (defaults to `UTC` when `None`).
@@ -3763,6 +3800,12 @@ pub struct UpdatePipelineRequest {
     /// Optional updated schema-drift gate policy (omitted leaves unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift_policy: Option<DriftPolicy>,
+    /// Optional updated pre-run schema freshness check toggle (omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_run_freshness_check_enabled: Option<bool>,
+    /// Optional updated pre-run schema freshness limit in seconds (`60..=86400`, omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_run_freshness_limit_secs: Option<u32>,
     /// Optional updated 5-field cron schedule (`null` clears; omitted leaves unchanged).
     #[serde(
         default,
@@ -3928,6 +3971,12 @@ pub struct ClonePipelineRequest {
     /// Optional schema-drift gate override (defaults to source pipeline's drift policy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift_policy: Option<DriftPolicy>,
+    /// Optional pre-run schema freshness check toggle override (defaults to source pipeline's setting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_run_freshness_check_enabled: Option<bool>,
+    /// Optional pre-run schema freshness limit override in seconds (`60..=86400`, defaults to source pipeline's setting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_run_freshness_limit_secs: Option<u32>,
     /// Optional 5-field cron schedule override (`null` or empty clears to manual-only; omitted inherits source).
     #[serde(
         default,
@@ -4001,10 +4050,22 @@ pub enum ScheduledTickOutcome {
     Skipped {
         /// Updated pipeline with refreshed `next_run_at`.
         pipeline: Pipeline,
-        /// Stable machine-readable skip reason (e.g. `"active_run_overlap"`, `"policy_not_approved"`, or `"schema_drift_blocked"`).
+        /// Stable machine-readable skip reason (e.g. `"active_run_overlap"`, `"policy_not_approved"`,
+        /// `"schema_drift_blocked"`, `"freshness_check_timed_out"`, `"freshness_check_failed"`,
+        /// `"freshness_check_cancelled"`, or `"discovery_queue_full"`).
         reason: &'static str,
         /// Active run ID that caused an overlap skip, if applicable.
         active_run_id: Option<Uuid>,
+    },
+    /// The scheduler deferred run startup while waiting for a pre-run schema freshness discovery job.
+    Deferred {
+        /// Updated pipeline with `pending_freshness_discovery_job_id` set.
+        pipeline: Pipeline,
+        /// Active discovery job (newly queued or deduplicated onto an existing scan).
+        discovery_job: DiscoveryJob,
+        /// `true` if this tick enqueued a new scheduler-initiated discovery job; `false` if it
+        /// deduplicated onto an already-active scan for the connection.
+        queued_new_job: bool,
     },
 }
 
@@ -4545,6 +4606,28 @@ pub enum DiscoveryJobStatus {
     Cancelled,
 }
 
+/// Origin that initiated an asynchronous snapshot discovery job.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryJobTrigger {
+    /// Manually triggered by an authenticated operator via `POST /api/connections/{id}/discover`.
+    #[default]
+    Manual,
+    /// Automatically queued by the in-process scheduler for a pre-run schema freshness check.
+    Scheduler,
+}
+
+impl DiscoveryJobTrigger {
+    /// Canonical snake_case string representation matching SQL `CHECK` constraints.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Scheduler => "scheduler",
+        }
+    }
+}
+
 /// Asynchronous snapshot discovery job queued for a registered source connection.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiscoveryJob {
@@ -4554,7 +4637,10 @@ pub struct DiscoveryJob {
     pub connection_id: Uuid,
     /// Current lifecycle status.
     pub status: DiscoveryJobStatus,
-    /// User ID that requested the scan.
+    /// Origin that initiated the scan (`manual` operator request or `scheduler` pre-run freshness check).
+    #[serde(default)]
+    pub trigger_source: DiscoveryJobTrigger,
+    /// User ID that requested the scan (`None` for scheduler-initiated scans).
     pub requested_by: Option<Uuid>,
     /// Worker ID that currently holds or last held the lease.
     pub lease_owner: Option<String>,

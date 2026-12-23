@@ -2306,6 +2306,11 @@ async fn cancel_discovery_job(
         None,
         EventSeverity::Warning,
     );
+    let deferred_outcomes = state
+        .store
+        .resolve_deferred_pipelines_for_discovery_job(job.id, Timestamp::now())
+        .await?;
+    crate::scheduler::publish_scheduled_tick_outcomes(&state.events, &deferred_outcomes);
     Ok(Json(job))
 }
 
@@ -4151,6 +4156,11 @@ async fn complete_discovery_job(
                 severity,
             );
         }
+        let deferred_outcomes = state
+            .store
+            .resolve_deferred_pipelines_for_discovery_job(completed.job.id, Timestamp::now())
+            .await?;
+        crate::scheduler::publish_scheduled_tick_outcomes(&state.events, &deferred_outcomes);
     }
     Ok(Json(completed))
 }
@@ -4177,6 +4187,11 @@ async fn fail_discovery_job(
         None,
         EventSeverity::Warning,
     );
+    let deferred_outcomes = state
+        .store
+        .resolve_deferred_pipelines_for_discovery_job(job.id, Timestamp::now())
+        .await?;
+    crate::scheduler::publish_scheduled_tick_outcomes(&state.events, &deferred_outcomes);
     Ok(Json(job))
 }
 

@@ -161,6 +161,8 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
                 schedule_cron: None,
                 schedule_timezone: None,
                 drift_policy: None,
+                pre_run_freshness_check_enabled: None,
+                pre_run_freshness_limit_secs: None,
                 post_job_scripts: Vec::new(),
                 retry_max_attempts: None,
                 retry_initial_delay_secs: None,

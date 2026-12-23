@@ -7101,4 +7101,107 @@ describe('PipelinesRunsScreen', () => {
       await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
     ).toBeInTheDocument();
   });
+
+  it('displays Checking schema… badge, deferred freshness banner, and updates pre-run freshness settings in EditPipelineForm', async () => {
+    const user = userEvent.setup();
+    const patchPayloads: Array<Record<string, unknown>> = [];
+    const staleSnapshotAt = new Date(Date.now() - (3 * 60 + 12) * 60_000).toISOString();
+    let pipelines: Pipeline[] = [
+      {
+        id: PIPELINE_CLAIMS,
+        name: 'nightly-billing-mask',
+        connection_id: '00000000-0000-4000-8002-000000000002',
+        policy_id: POLICY_CLINICAL,
+        policy_version: 2,
+        sink_id: '00000000-0000-4000-8003-000000000002',
+        target_mode: 'lake',
+        drift_policy: 'block_breaking',
+        pre_run_freshness_check_enabled: true,
+        pre_run_freshness_limit_secs: 900,
+        pending_freshness_discovery_job_id: '00000000-0000-4000-8009-000000000099',
+        pending_freshness_scheduled_for: '2026-12-23T02:00:00Z',
+        pending_freshness_snapshot_at: staleSnapshotAt,
+        schedule_cron: '0 2 * * *',
+        schedule_timezone: null,
+        schedule_enabled: true,
+        next_run_at: '2026-12-23T02:00:00Z',
+        last_scheduled_at: null,
+        consecutive_failures: 0,
+        first_failure_at: null,
+        failure_warning_sent_at: null,
+        auto_disabled_at: null,
+        auto_disable_reason: null,
+        failure_warning_count: 20,
+        failure_warning_window_hours: 96,
+        failure_auto_disable_count: 30,
+        failure_auto_disable_window_hours: 168,
+        post_job_scripts: [],
+        retry_max_attempts: 5,
+        retry_initial_delay_secs: 10,
+        retry_max_delay_secs: 300,
+        retry_backoff_multiplier: 2,
+        created_by: '00000000-0000-4000-8001-000000000002',
+        created_at: '2026-11-19T09:00:00Z',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(pipelines)),
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLAIMS}`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        patchPayloads.push(body);
+        pipelines = pipelines.map((p) =>
+          p.id === PIPELINE_CLAIMS
+            ? {
+                ...p,
+                pre_run_freshness_check_enabled:
+                  typeof body.pre_run_freshness_check_enabled === 'boolean'
+                    ? body.pre_run_freshness_check_enabled
+                    : p.pre_run_freshness_check_enabled,
+                pre_run_freshness_limit_secs:
+                  typeof body.pre_run_freshness_limit_secs === 'number'
+                    ? body.pre_run_freshness_limit_secs
+                    : p.pre_run_freshness_limit_secs,
+              }
+            : p,
+        );
+        return HttpResponse.json(pipelines[0]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    expect(
+      await screen.findByTestId(`pipeline-checking-schema-${PIPELINE_CLAIMS}`),
+    ).toHaveTextContent('Checking schema…');
+    expect(screen.getByTestId(`pipeline-freshness-meta-${PIPELINE_CLAIMS}`)).toHaveTextContent(
+      /Pre-run check: 15m/i,
+    );
+    expect(screen.getByTestId(`pipeline-freshness-banner-${PIPELINE_CLAIMS}`)).toHaveTextContent(
+      /Pre-run freshness check queued \(snapshot 3h 12m old, limit 15m\)\. Run will start once unbak-worker completes scan\./i,
+    );
+
+    // Open EditPipelineForm, change freshness limit to 1 hour (3600s), and toggle off then on.
+    await user.click(screen.getByRole('button', { name: /edit nightly-billing-mask/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline nightly-billing-mask/i,
+    });
+    const limitSelect = within(editForm).getByLabelText(/freshness limit/i);
+    await user.selectOptions(limitSelect, '3600');
+    const toggle = within(editForm).getByRole('switch', { name: /pre-run schema check/i });
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+    expect(limitSelect).toBeDisabled();
+
+    await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
+    await waitFor(() => expect(patchPayloads).toHaveLength(1));
+    expect(patchPayloads[0]).toMatchObject({
+      pre_run_freshness_check_enabled: false,
+      pre_run_freshness_limit_secs: 3600,
+    });
+    expect(
+      await screen.findByTestId(`pipeline-freshness-meta-${PIPELINE_CLAIMS}`),
+    ).toHaveTextContent(/Pre-run check: Off/i);
+  });
 });

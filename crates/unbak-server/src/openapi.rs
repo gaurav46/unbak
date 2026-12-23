@@ -1831,6 +1831,11 @@ fn insert_pipeline_core_properties(props: &mut serde_json::Map<String, Value>) {
             ("policy_version", json!({ "type": "integer", "minimum": 1 })),
             ("target_mode", ref_schema("TargetMode")),
             ("drift_policy", ref_schema("DriftPolicy")),
+            ("pre_run_freshness_check_enabled", json!({ "type": "boolean" })),
+            (
+                "pre_run_freshness_limit_secs",
+                json!({ "type": "integer", "minimum": 60, "maximum": 86400 }),
+            ),
         ],
     );
     insert_pipeline_schedule_properties(props);
@@ -4202,6 +4207,23 @@ fn build_schemas() -> Value {
     insert_properties(
         &mut pipeline_props,
         [
+            (
+                "pending_freshness_discovery_job_id",
+                json!({ "type": ["string", "null"], "format": "uuid" }),
+            ),
+            (
+                "pending_freshness_scheduled_for",
+                json!({ "type": ["string", "null"], "format": "date-time" }),
+            ),
+            (
+                "pending_freshness_snapshot_at",
+                json!({ "type": ["string", "null"], "format": "date-time" }),
+            ),
+        ],
+    );
+    insert_properties(
+        &mut pipeline_props,
+        [
             ("id", json!({ "type": "string", "format": "uuid" })),
             ("schedule_enabled", json!({ "type": "boolean" })),
             (
@@ -4253,6 +4275,8 @@ fn build_schemas() -> Value {
                 "policy_version",
                 "target_mode",
                 "drift_policy",
+                "pre_run_freshness_check_enabled",
+                "pre_run_freshness_limit_secs",
                 "schedule_enabled",
                 "consecutive_failures",
                 "failure_warning_window_hours",
@@ -5157,6 +5181,13 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "DiscoveryJobTrigger",
+        json!({
+            "type": "string",
+            "enum": ["manual", "scheduler"]
+        }),
+    );
+    add(
         "DiscoveryJob",
         json!({
             "type": "object",
@@ -5164,6 +5195,7 @@ fn build_schemas() -> Value {
                 "id",
                 "connection_id",
                 "status",
+                "trigger_source",
                 "tables_discovered",
                 "suggestions_registered",
                 "created_at"
@@ -5172,6 +5204,7 @@ fn build_schemas() -> Value {
                 "id": { "type": "string", "format": "uuid" },
                 "connection_id": { "type": "string", "format": "uuid" },
                 "status": ref_schema("DiscoveryJobStatus"),
+                "trigger_source": ref_schema("DiscoveryJobTrigger"),
                 "requested_by": { "type": ["string", "null"], "format": "uuid" },
                 "lease_owner": { "type": ["string", "null"] },
                 "lease_expires_at": { "type": ["string", "null"], "format": "date-time" },

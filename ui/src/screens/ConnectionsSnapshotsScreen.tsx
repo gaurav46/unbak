@@ -1365,11 +1365,28 @@ function DiscoveryStatusStrip({
     );
   }
 
+  const isSchedulerTriggered = job.trigger_source === 'scheduler';
+  const triggerBadge = (
+    <span
+      data-testid="discovery-trigger-source"
+      className={
+        isSchedulerTriggered
+          ? 'inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-800 whitespace-nowrap shrink-0'
+          : 'inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 whitespace-nowrap shrink-0'
+      }
+    >
+      {isSchedulerTriggered ? 'System scheduler' : 'Manual scan'}
+    </span>
+  );
+
   return (
     <div onFocus={handleStripFocus} onBlur={handleStripBlur}>
       <div className={statusClassName}>
-        <div className={statusMessage ? 'inline-flex items-center gap-2 min-w-0' : undefined}>
+        <div
+          className={statusMessage ? 'inline-flex flex-wrap items-center gap-2 min-w-0' : undefined}
+        >
           {statusIcon}
+          {statusMessage && triggerBadge}
           <div
             role="status"
             aria-live="polite"
@@ -1383,10 +1400,13 @@ function DiscoveryStatusStrip({
       </div>
       {isFailed && (
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
-          <span role="alert" className="min-w-0 break-words">
-            <strong className="font-semibold">Discovery scan failed:</strong>{' '}
-            {job.error_detail ?? 'Worker reported an error while scanning this source.'}
-          </span>
+          <div className="inline-flex flex-wrap items-center gap-2 min-w-0">
+            {triggerBadge}
+            <span role="alert" className="min-w-0 break-words">
+              <strong className="font-semibold">Discovery scan failed:</strong>{' '}
+              {job.error_detail ?? 'Worker reported an error while scanning this source.'}
+            </span>
+          </div>
           {canScan && (
             <ActionButton
               ref={retryButtonRef}

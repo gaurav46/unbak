@@ -2220,10 +2220,18 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<BulkPipelineScheduleResponse>;
 
     /// Evaluate all due scheduled pipelines at `now`, enforcing approved-policy governance,
-    /// schema-drift gates, and single-active-run overlap protection, and return the recorded
-    /// outcomes.
+    /// schema-drift gates, pre-run freshness discovery gating, and single-active-run overlap
+    /// protection, and return the recorded outcomes.
     async fn evaluate_scheduled_pipelines(
         &self,
+        now: Timestamp,
+    ) -> Result<Vec<ScheduledTickOutcome>>;
+
+    /// Immediately resolve any scheduled pipelines deferred on `job_id` once that discovery job
+    /// reaches a terminal state (`completed`, `failed`, or `cancelled`).
+    async fn resolve_deferred_pipelines_for_discovery_job(
+        &self,
+        job_id: Uuid,
         now: Timestamp,
     ) -> Result<Vec<ScheduledTickOutcome>>;
 
