@@ -66,7 +66,7 @@ The UI talks to `unbak-server`'s control-plane API, served unversioned under `/a
   Never edit `src/api/generated/schema.ts` by hand. `src/api/contract.test.ts` fails if `src/api/openapi.json` differs from `docs/api/openapi.json`.
 - `API_BASE` in `src/api/client.ts` is the only place the `/api` prefix appears (a test enforces it), including `buildWsUrl('/events/ws')`.
 - Every REST call goes through `apiCall(method, route, …)`. The route, method, path/query parameters, request body and response are typed from the generated schema, so calling an endpoint the server does not serve does not compile. The MSW handlers in `src/mocks/handlers.ts` are registered the same way and execute real `@noble/post-quantum` ML-KEM-768 decapsulation and ML-DSA-65 signing in mock mode.
-- `useSystemStatus` calls `GET /api/system/status` directly, `useRuns` calls `GET /api/runs` directly, `usePolicyVersions` calls `GET /api/policies/{id}/versions` directly, and `useApprovalQueue` calls `GET /api/approvals/queue` directly (`src/api/hooks.ts`). Where the server has no single composite endpoint for a view, the UI composes existing ones: snapshots per connection and bulk review as one review call per suggestion.
+- `useSystemStatus` calls `GET /api/system/status` directly, `useRuns` calls `GET /api/runs` directly, `usePolicyVersionSummaries` calls `GET /api/policies/{id}/versions` directly, and `useApprovalQueue` calls `GET /api/approvals/queue` directly (`src/api/hooks.ts`). Where the server has no single composite endpoint for a view, the UI composes existing ones: snapshots per connection and bulk review as one review call per suggestion.
 
 ## Sign-in & Post-Quantum Transport
 
