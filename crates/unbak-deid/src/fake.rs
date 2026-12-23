@@ -1,5 +1,7 @@
 //! Deterministic, entity-consistent synthetic fake value generation (plan §3.4).
 
+use std::borrow::Cow;
+use std::fmt;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -8,6 +10,7 @@ use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
 use arrow_schema::DataType;
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::{EntityType, FakeKind};
+use zeroize::Zeroizing;
 
 use crate::downcast;
 use crate::entity::{
@@ -356,6 +359,136 @@ pub fn fake_array_with_link_group(
     )
 }
 
+/// Cache key for per-batch linked fake HMAC-SHA256 seed caches shared across columnar and
+/// semi-structured fake rules.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct LinkedFakeSeedCacheKey<'a> {
+    pub(crate) entity_key_column: &'a str,
+    pub(crate) entity_type: &'a EntityType,
+    pub(crate) key_ref: &'a str,
+    pub(crate) link_group: &'a str,
+}
+
+/// Zeroizing per-batch 32-byte seed cache for a single [`LinkedFakeSeedCacheKey`].
+///
+/// Uses an explicit presence bitmap (`populated`) rather than an all-zero sentinel so a genuine
+/// all-zero digest can never trigger a false cache miss.
+pub(crate) struct LinkedFakeSeedCache {
+    seeds: Zeroizing<Vec<[u8; 32]>>,
+    populated: Vec<bool>,
+}
+
+impl fmt::Debug for LinkedFakeSeedCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinkedFakeSeedCache")
+            .field("capacity", &self.populated.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LinkedFakeSeedCache {
+    pub(crate) fn new(batch_rows: usize) -> Self {
+        Self {
+            seeds: Zeroizing::new(vec![[0_u8; 32]; batch_rows]),
+            populated: vec![false; batch_rows],
+        }
+    }
+
+    pub(crate) fn get(&self, row: usize) -> Option<[u8; 32]> {
+        if self.populated.get(row).copied().unwrap_or(false) {
+            self.seeds.get(row).copied()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn insert(&mut self, row: usize, seed: [u8; 32]) {
+        if let (Some(slot), Some(flag)) = (self.seeds.get_mut(row), self.populated.get_mut(row)) {
+            *slot = seed;
+            *flag = true;
+        }
+    }
+}
+
+/// Test-only counters verifying per-batch linked fake seed caching.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FakeSeedLookupStats {
+    pub(crate) computations: usize,
+    pub(crate) cache_hits: usize,
+}
+
+struct FakeSeedLookup<'a> {
+    key: &'a SecretBytes,
+    domain: &'static [u8],
+    entity_tag: &'a [u8],
+    scope_bytes: &'a [u8],
+    linked: bool,
+    kind: FakeKind,
+    fake_prefix: Option<FramedHmacPrefix>,
+    present_prefix: Option<FramedHmacPrefix>,
+    absent_val: Option<Cow<'static, str>>,
+    cached_seeds: Option<&'a mut LinkedFakeSeedCache>,
+    #[cfg(test)]
+    stats: Option<&'a mut FakeSeedLookupStats>,
+}
+
+impl FakeSeedLookup<'_> {
+    fn seed_for_present(&mut self, key_row: usize, ekey: &str) -> [u8; 32] {
+        if self.linked {
+            if let Some(cache) = self.cached_seeds.as_deref_mut() {
+                if let Some(seed) = cache.get(key_row) {
+                    #[cfg(test)]
+                    if let Some(stats) = self.stats.as_deref_mut() {
+                        stats.cache_hits += 1;
+                    }
+                    return seed;
+                }
+                let present_prefix = self.present_prefix.get_or_insert_with(|| {
+                    let fake_prefix = self.fake_prefix.get_or_insert_with(|| {
+                        FramedHmacPrefix::new(self.key, self.domain).with_part(self.entity_tag)
+                    });
+                    fake_prefix.with_part(ENTITY_KEY_PRESENT_TAG)
+                });
+                let seed = present_prefix.finalize_with(&[ekey.as_bytes(), self.scope_bytes]);
+                cache.insert(key_row, seed);
+                #[cfg(test)]
+                if let Some(stats) = self.stats.as_deref_mut() {
+                    stats.computations += 1;
+                }
+                return seed;
+            }
+            #[cfg(test)]
+            if let Some(stats) = self.stats.as_deref_mut() {
+                stats.computations += 1;
+            }
+        }
+        let present_prefix = self.present_prefix.get_or_insert_with(|| {
+            let fake_prefix = self.fake_prefix.get_or_insert_with(|| {
+                FramedHmacPrefix::new(self.key, self.domain).with_part(self.entity_tag)
+            });
+            fake_prefix.with_part(ENTITY_KEY_PRESENT_TAG)
+        });
+        present_prefix.finalize_with(&[ekey.as_bytes(), self.scope_bytes])
+    }
+
+    fn absent_value(&mut self) -> &str {
+        if self.absent_val.is_none() {
+            let fake_prefix = self.fake_prefix.get_or_insert_with(|| {
+                FramedHmacPrefix::new(self.key, self.domain).with_part(self.entity_tag)
+            });
+            let absent_seed = fake_prefix.finalize_with(&[ENTITY_KEY_ABSENT_TAG, self.scope_bytes]);
+            let mut buf = String::new();
+            let val = match format_fake_into(self.kind, &absent_seed, self.linked, &mut buf) {
+                Some(static_val) => Cow::Borrowed(static_val),
+                None => Cow::Owned(buf),
+            };
+            self.absent_val = Some(val);
+        }
+        self.absent_val.as_deref().unwrap_or("")
+    }
+}
+
 /// Apply entity-consistent fake generation using a borrowed [`EntityKeyColumn`] view and optional
 /// sparse `row_indices` mapping each element of `array` to its original row in `entity_keys`.
 #[allow(clippy::too_many_arguments)]
@@ -368,6 +501,35 @@ pub(crate) fn fake_array_with_keys(
     row_indices: Option<&[usize]>,
     link_group: Option<&str>,
     key: &SecretBytes,
+) -> Result<ArrayRef> {
+    fake_array_with_cache(
+        column,
+        array,
+        kind,
+        entity_type,
+        entity_keys,
+        row_indices,
+        link_group,
+        key,
+        None,
+        #[cfg(test)]
+        None,
+    )
+}
+
+/// Apply entity-consistent fake generation with an optional per-batch [`LinkedFakeSeedCache`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fake_array_with_cache(
+    column: &str,
+    array: &dyn Array,
+    kind: FakeKind,
+    entity_type: &EntityType,
+    entity_keys: &EntityKeyColumn<'_>,
+    row_indices: Option<&[usize]>,
+    link_group: Option<&str>,
+    key: &SecretBytes,
+    cached_seeds: Option<&mut LinkedFakeSeedCache>,
+    #[cfg(test)] stats: Option<&mut FakeSeedLookupStats>,
 ) -> Result<ArrayRef> {
     let n = array.len();
     let actual_key_len = row_indices.map_or_else(|| entity_keys.len(), <[usize]>::len);
@@ -391,36 +553,28 @@ pub(crate) fn fake_array_with_keys(
         Some(group) => (DOMAIN_FAKE_LINKED, group.trim().as_bytes(), true),
         None => (DOMAIN_FAKE, column.as_bytes(), false),
     };
-    let fake_prefix = FramedHmacPrefix::new(key, domain).with_part(entity_tag);
-    let present_prefix = fake_prefix.with_part(ENTITY_KEY_PRESENT_TAG);
-    let absent_seed = fake_prefix.finalize_with(&[ENTITY_KEY_ABSENT_TAG, scope_bytes]);
-    let mut absent_buf = String::new();
-    let absent_static = format_fake_into(kind, &absent_seed, linked, &mut absent_buf);
-    let absent_val = absent_static.unwrap_or(absent_buf.as_str());
+    let mut lookup = FakeSeedLookup {
+        key,
+        domain,
+        entity_tag,
+        scope_bytes,
+        linked,
+        kind,
+        fake_prefix: None,
+        present_prefix: None,
+        absent_val: None,
+        cached_seeds,
+        #[cfg(test)]
+        stats,
+    };
 
     match array.data_type() {
-        DataType::Utf8 => fake_utf8_array::<i32>(
-            column,
-            scope_bytes,
-            linked,
-            array,
-            kind,
-            entity_keys,
-            row_indices,
-            &present_prefix,
-            absent_val,
-        ),
-        DataType::LargeUtf8 => fake_utf8_array::<i64>(
-            column,
-            scope_bytes,
-            linked,
-            array,
-            kind,
-            entity_keys,
-            row_indices,
-            &present_prefix,
-            absent_val,
-        ),
+        DataType::Utf8 => {
+            fake_utf8_array::<i32>(column, array, kind, entity_keys, row_indices, &mut lookup)
+        }
+        DataType::LargeUtf8 => {
+            fake_utf8_array::<i64>(column, array, kind, entity_keys, row_indices, &mut lookup)
+        }
         other => Err(DeidError::UnsupportedType {
             column: column.to_owned(),
             operation: "fake",
@@ -429,22 +583,19 @@ pub(crate) fn fake_array_with_keys(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn fake_utf8_array<O: OffsetSizeTrait>(
     column: &str,
-    scope_bytes: &[u8],
-    linked: bool,
     array: &dyn Array,
     kind: FakeKind,
     entity_keys: &EntityKeyColumn<'_>,
     row_indices: Option<&[usize]>,
-    present_prefix: &FramedHmacPrefix,
-    absent_val: &str,
+    lookup: &mut FakeSeedLookup<'_>,
 ) -> Result<ArrayRef> {
     let n = array.len();
     let typed = downcast::<GenericStringArray<O>>(array, column, "fake")?;
     let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(24));
     let mut row_buf = String::with_capacity(48);
+    let linked = lookup.linked;
     for i in 0..n {
         if typed.is_null(i) {
             builder.append_null();
@@ -453,12 +604,12 @@ fn fake_utf8_array<O: OffsetSizeTrait>(
                 .and_then(|rows| rows.get(i).copied())
                 .unwrap_or(i);
             if let Some(ekey) = entity_keys.get(key_row) {
-                let seed = present_prefix.finalize_with(&[ekey.as_bytes(), scope_bytes]);
+                let seed = lookup.seed_for_present(key_row, ekey);
                 let val =
                     format_fake_into(kind, &seed, linked, &mut row_buf).unwrap_or(row_buf.as_str());
                 builder.append_value(val);
             } else {
-                builder.append_value(absent_val);
+                builder.append_value(lookup.absent_value());
             }
         }
     }
