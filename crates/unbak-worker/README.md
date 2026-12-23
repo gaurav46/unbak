@@ -77,7 +77,9 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   `/api/worker/probes/{job_id}/complete`, and `/api/worker/probes/{job_id}/fail`. KEK-wrapped
   `WrappedSecret` envelopes delivered by `unbak-server` are first validated against
   `ALLOWED_CREDENTIAL_SECRET_PURPOSES` (`connection_credential`, `sink_credential`, `backup_cert`,
-  `connection_auth`) via `is_allowed_credential_secret_purpose` in `unwrap_lease_credentials`
+  `connection_auth`, `ssh_tunnel_credential`) via `is_allowed_credential_secret_purpose` (and
+  `is_allowed_ssh_tunnel_secret_purpose` for `wrapped_ssh_tunnel_secret`) in
+  `unwrap_lease_credentials`
   (`crates/unbak-worker/src/probes.rs`) before KEK unwrapping — rejecting non-credential purposes
   (such as de-identification or signing keys) fail-closed — and then unwrapped locally via
   `--kek-file` (or the `UNBAK_KEK_FILE` environment fallback) into zeroizing `SecretBytes` buffers

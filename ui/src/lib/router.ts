@@ -5,7 +5,7 @@ export type AccessTab = 'users' | 'roles';
 export type CatalogView = 'tree' | 'changes';
 export type ClassificationTab = 'queue' | 'rules';
 export type PolicyPanel = 'recommendations';
-export type SecurityTab = 'audit' | 'pqc' | 'notifications';
+export type SecurityTab = 'audit' | 'pqc' | 'notifications' | 'system';
 export type KeysUnusedParam = 'true';
 
 const MAX_ROUTE_PARAM_LENGTH = 256;
@@ -88,7 +88,7 @@ const VALID_SCREENS = new Set<ScreenId>([
 
 const VALID_ACCESS_TABS = new Set<AccessTab>(['users', 'roles']);
 const VALID_CLASSIFICATION_TABS = new Set<ClassificationTab>(['queue', 'rules']);
-const VALID_SECURITY_TABS = new Set<SecurityTab>(['audit', 'pqc', 'notifications']);
+const VALID_SECURITY_TABS = new Set<SecurityTab>(['audit', 'pqc', 'notifications', 'system']);
 const VALID_CATALOG_VIEWS = new Set<CatalogView>(['tree', 'changes']);
 const VALID_POLICY_PANELS = new Set<PolicyPanel>(['recommendations']);
 const VALID_KEYS_UNUSED = new Set<KeysUnusedParam>(['true']);
@@ -397,6 +397,9 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
     case 'security':
       if (event.kind === 'pqc_keys_rotated' || event.resource_kind === 'pqc_key') {
         return { screen: 'security', params: { tab: 'pqc' } };
+      }
+      if (event.kind === 'worker_fleet_updated' || event.resource_kind === 'worker') {
+        return { screen: 'security', params: { tab: 'system' } };
       }
       if (
         event.kind === 'notification_channel_created' ||

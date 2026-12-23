@@ -249,9 +249,11 @@ fn synthetic_connection() -> Connection {
         kind: "postgres".to_owned(),
         config: serde_json::json!({ "host": "db.example.invalid" }),
         secret_id: None,
+        ssh_tunnel_secret_id: None,
         created_by: None,
         created_at: jiff::Timestamp::UNIX_EPOCH,
         latest_snapshot_id: None,
+        is_sample: false,
     }
 }
 
