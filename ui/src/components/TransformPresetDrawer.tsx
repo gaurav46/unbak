@@ -33,17 +33,19 @@ import type {
   PolicyColumnRule,
   PolicyEnvironment,
   PolicyTableRule,
+  RowColumnOverrideSpec,
   TransformParams,
   TransformPresetRecord,
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { diffPathRules } from '../lib/policyDiff';
-import { POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
+import { POLICY_COLUMN_ACTIONS, POLICY_ROW_OVERRIDE_ACTIONS } from '../lib/policyJson';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   actionSupportsKeyName,
   applyRuleActionChange,
+  compactRowOverride,
   defaultPathRulesForAction,
   formatParseErrorFallback,
   LEAF_COLUMN_ACTIONS,
@@ -68,6 +70,17 @@ import { ClassificationBadge } from './StatusBadge';
 import { TransformPresetOptions } from './TransformPresetOptions';
 import { useColumnPreview } from './useColumnPreview';
 
+export interface ConditionalOverrideDrawerConfig {
+  /** 0-based index into `tableRule.rows` being edited. */
+  rowRuleIndex: number;
+  /** Current `when` predicate expression for the row rule. */
+  predicate: string;
+  /** Normalized override specification for `columnRule.column`. */
+  override: RowColumnOverrideSpec;
+  /** Commit the updated predicate and override spec back to the policy definition. */
+  onApply: (nextPredicate: string, nextOverride: RowColumnOverrideSpec) => void;
+}
+
 export interface TransformPresetDrawerProps {
   policyId: string;
   snapshotId: string | null;
@@ -82,6 +95,8 @@ export interface TransformPresetDrawerProps {
   onClose: () => void;
   /** Optional fallback element to focus on close when the original trigger is unavailable. */
   returnFocusRef?: RefObject<HTMLElement | null>;
+  /** When provided, opens the drawer in conditional row override mode. */
+  conditionalOverride?: ConditionalOverrideDrawerConfig;
 }
 
 const INVALID_LINK_GROUP_PRESET_ERROR = 'Fix the invalid link group before saving this preset.';
@@ -115,17 +130,66 @@ export function TransformPresetDrawer({
   onUpdateColumn,
   onClose,
   returnFocusRef,
+  conditionalOverride,
 }: TransformPresetDrawerProps) {
+  const isOverrideMode = Boolean(conditionalOverride);
   const titleId = useId();
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const presetSelectRef = useRef<HTMLSelectElement | null>(null);
   const savePresetButtonRef = useRef<HTMLButtonElement | null>(null);
   const editPresetButtonRef = useRef<HTMLButtonElement | null>(null);
   const addPathRuleButtonRef = useRef<HTMLButtonElement | null>(null);
+  const predicateInputId = useId();
   const presetSelectId = useId();
   const actionSelectId = useId();
   const keyInputId = useId();
   const linkGroupDatalistId = useId();
+
+  const [draftPredicate, setDraftPredicate] = useState(conditionalOverride?.predicate ?? '');
+  const [draftOverride, setDraftOverride] = useState<RowColumnOverrideSpec>(
+    () =>
+      conditionalOverride?.override ?? {
+        action: columnRule.action,
+        key_name: columnRule.key_name ?? null,
+        transform_params: cloneParams(columnRule.transform_params),
+        preset_id: columnRule.preset_id ?? null,
+      },
+  );
+  const [predicateError, setPredicateError] = useState<string | null>(null);
+
+  const effectiveRule: PolicyColumnRule = useMemo(
+    () =>
+      isOverrideMode
+        ? {
+            ...columnRule,
+            action: draftOverride.action,
+            key_name: draftOverride.key_name ?? null,
+            transform_params: draftOverride.transform_params ?? null,
+            preset_id: draftOverride.preset_id ?? null,
+          }
+        : columnRule,
+    [isOverrideMode, columnRule, draftOverride],
+  );
+
+  const applyRulePatch = (patch: Partial<PolicyColumnRule>) => {
+    if (isOverrideMode) {
+      setDraftOverride((prev) => ({
+        action: patch.action ?? prev.action,
+        key_name: patch.key_name !== undefined ? patch.key_name : prev.key_name,
+        transform_params:
+          patch.transform_params !== undefined ? patch.transform_params : prev.transform_params,
+        preset_id: patch.preset_id !== undefined ? patch.preset_id : prev.preset_id,
+      }));
+    } else {
+      onUpdateColumn(patch);
+    }
+  };
+
+  const availableActions = isOverrideMode ? POLICY_ROW_OVERRIDE_ACTIONS : POLICY_COLUMN_ACTIONS;
+  const availablePresets = useMemo(
+    () => (isOverrideMode ? presets.filter((p) => p.action !== 'drop') : presets),
+    [isOverrideMode, presets],
+  );
 
   const { hasPermission } = useSession();
   const announce = useLiveAnnounce();
@@ -156,8 +220,10 @@ export function TransformPresetDrawer({
 
   const activePreset = useMemo(
     () =>
-      columnRule.preset_id ? (presets.find((p) => p.id === columnRule.preset_id) ?? null) : null,
-    [columnRule.preset_id, presets],
+      effectiveRule.preset_id
+        ? (availablePresets.find((p) => p.id === effectiveRule.preset_id) ?? null)
+        : null,
+    [effectiveRule.preset_id, availablePresets],
   );
   const effectiveConfirmingDelete =
     isConfirmingDelete && Boolean(activePreset && !activePreset.built_in && canAuthor && editable);
@@ -190,13 +256,14 @@ export function TransformPresetDrawer({
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [effectiveConfirmingDelete]);
 
-  const params = columnRule.transform_params ?? null;
-  const columnIdentityKey = `${tableRule.schema_name}.${tableRule.table_name}.${columnRule.column}`;
-  const draftSourceKey = `${columnIdentityKey}:${columnRule.action}:${columnRule.preset_id ?? ''}:${draftResetVersion}`;
+  const params = effectiveRule.transform_params ?? null;
+  const columnIdentityKey = `${tableRule.schema_name}.${tableRule.table_name}.${effectiveRule.column}`;
+  const draftSourceKey = `${columnIdentityKey}:${effectiveRule.action}:${effectiveRule.preset_id ?? ''}:${draftResetVersion}`;
 
-  const activeLinkGroup = columnRule.action === 'fake' ? params?.link_group?.trim() || null : null;
+  const activeLinkGroup =
+    effectiveRule.action === 'fake' ? params?.link_group?.trim() || null : null;
   const activeInvalidLinkGroup =
-    columnRule.action === 'fake' &&
+    effectiveRule.action === 'fake' &&
     invalidLinkGroupDraft &&
     invalidLinkGroupDraft.source === draftSourceKey
       ? invalidLinkGroupDraft.value
@@ -204,7 +271,7 @@ export function TransformPresetDrawer({
   const linkGroupInputValue = activeInvalidLinkGroup ?? params?.link_group ?? '';
   const linkGroupError =
     activeInvalidLinkGroup !== null ? validateLinkGroupName(activeInvalidLinkGroup) : null;
-  const hasActiveLinkGroupError = columnRule.action === 'fake' && linkGroupError !== null;
+  const hasActiveLinkGroupError = effectiveRule.action === 'fake' && linkGroupError !== null;
   const formPresetError = hasActiveLinkGroupError ? INVALID_LINK_GROUP_PRESET_ERROR : presetError;
 
   const existingLinkGroups = useMemo(() => {
@@ -223,26 +290,42 @@ export function TransformPresetDrawer({
     return tableRule.columns
       .filter(
         (col) =>
-          col.column !== columnRule.column &&
+          col.column !== effectiveRule.column &&
           col.action === 'fake' &&
           col.transform_params?.link_group?.trim() === activeLinkGroup,
       )
       .map((col) => col.column);
-  }, [activeLinkGroup, columnRule.column, tableRule.columns]);
+  }, [activeLinkGroup, effectiveRule.column, tableRule.columns]);
 
   const linkedPreviewColumns = useMemo(() => {
-    if (!activeLinkGroup) return undefined;
+    if (!activeLinkGroup || isOverrideMode) return undefined;
     const groupCols = tableRule.columns.filter(
       (col) =>
-        col.column === columnRule.column ||
+        col.column === effectiveRule.column ||
         (col.action === 'fake' && col.transform_params?.link_group?.trim() === activeLinkGroup),
     );
-    const hasActive = groupCols.some((col) => col.column === columnRule.column);
+    const hasActive = groupCols.some((col) => col.column === effectiveRule.column);
     const merged = hasActive
-      ? groupCols.map((col) => (col.column === columnRule.column ? columnRule : col))
-      : [...groupCols, columnRule];
+      ? groupCols.map((col) => (col.column === effectiveRule.column ? effectiveRule : col))
+      : [...groupCols, effectiveRule];
     return merged.length > 1 ? merged : undefined;
-  }, [activeLinkGroup, columnRule, tableRule.columns]);
+  }, [activeLinkGroup, isOverrideMode, effectiveRule, tableRule.columns]);
+
+  const previewTableRule: PolicyTableRule = useMemo(() => {
+    if (!conditionalOverride) return tableRule;
+    const rows = (tableRule.rows ?? []).map((rr, idx) => {
+      if (idx !== conditionalOverride.rowRuleIndex) return rr;
+      return {
+        ...rr,
+        when: draftPredicate,
+        column_overrides: {
+          ...(rr.column_overrides ?? {}),
+          [columnRule.column]: compactRowOverride(draftOverride),
+        },
+      };
+    });
+    return { ...tableRule, rows };
+  }, [conditionalOverride, tableRule, draftPredicate, columnRule.column, draftOverride]);
 
   const {
     preview: previewResponse,
@@ -252,9 +335,10 @@ export function TransformPresetDrawer({
   } = useColumnPreview({
     policyId,
     snapshotId,
-    tableRule,
-    columnRule,
+    tableRule: previewTableRule,
+    columnRule: isOverrideMode ? columnRule : effectiveRule,
     linkedColumns: linkedPreviewColumns,
+    rowRuleIndex: conditionalOverride ? conditionalOverride.rowRuleIndex : null,
     enabled: canPreview,
   });
   const previewStatusMessage = useMemo(() => {
@@ -282,8 +366,8 @@ export function TransformPresetDrawer({
   }, [announce, canPreview, previewError, previewStatusMessage]);
   const isLowerEnvPhiDirect =
     environment === 'lower-env' &&
-    (columnRule.classification === 'phi.direct' ||
-      columnRule.classification === 'free_text_possible_phi');
+    (effectiveRule.classification === 'phi.direct' ||
+      effectiveRule.classification === 'free_text_possible_phi');
   const maxKeepLast = isLowerEnvPhiDirect ? 4 : 8;
 
   const clearNumericDrafts = () => {
@@ -301,8 +385,8 @@ export function TransformPresetDrawer({
 
   const updateParams = (nextParams: TransformParams | null) => {
     setIsConfirmingDelete(false);
-    const cleaned = sanitizeTransformParamsForAction(columnRule.action, nextParams);
-    onUpdateColumn({ transform_params: cleaned, preset_id: null });
+    const cleaned = sanitizeTransformParamsForAction(effectiveRule.action, nextParams);
+    applyRulePatch({ transform_params: cleaned, preset_id: null });
   };
 
   const handlePresetChange = (presetId: string) => {
@@ -312,18 +396,18 @@ export function TransformPresetDrawer({
     clearNumericDrafts();
     clearInvalidLinkGroupDraft();
     if (!presetId) {
-      onUpdateColumn({ preset_id: null });
+      applyRulePatch({ preset_id: null });
       return;
     }
-    const chosen = presets.find((p) => p.id === presetId);
+    const chosen = availablePresets.find((p) => p.id === presetId);
     if (!chosen) return;
     const nextAction = chosen.action;
     const nextKeyName = chosen.key_name
       ? chosen.key_name
       : actionSupportsKeyName(nextAction)
-        ? (columnRule.key_name ?? null)
+        ? (effectiveRule.key_name ?? null)
         : null;
-    onUpdateColumn({
+    applyRulePatch({
       action: nextAction,
       key_name: nextKeyName,
       transform_params: cloneParams(chosen.transform_params),
@@ -335,7 +419,34 @@ export function TransformPresetDrawer({
     setIsConfirmingDelete(false);
     clearNumericDrafts();
     clearInvalidLinkGroupDraft();
-    onUpdateColumn(applyRuleActionChange(columnRule, nextAction));
+    applyRulePatch(applyRuleActionChange(effectiveRule, nextAction));
+  };
+
+  const handleApplyOverride = () => {
+    if (!conditionalOverride) return;
+    const trimmedPredicate = draftPredicate.trim();
+    if (!trimmedPredicate) {
+      setPredicateError('Enter a row predicate expression.');
+      return;
+    }
+    if (hasActiveLinkGroupError) {
+      setPredicateError('Fix the invalid link group before applying this override.');
+      return;
+    }
+    setPredicateError(null);
+    const resolvedParams = resolvePendingNumericParams();
+    clearNumericDrafts();
+    const cleanedParams = sanitizeTransformParamsForAction(effectiveRule.action, resolvedParams);
+    const finalSpec: RowColumnOverrideSpec = {
+      action: effectiveRule.action,
+      ...(actionSupportsKeyName(effectiveRule.action) && effectiveRule.key_name?.trim()
+        ? { key_name: effectiveRule.key_name.trim() }
+        : {}),
+      ...(cleanedParams ? { transform_params: cleanedParams } : {}),
+      ...(effectiveRule.preset_id ? { preset_id: effectiveRule.preset_id } : {}),
+    };
+    conditionalOverride.onApply(trimmedPredicate, finalSpec);
+    onClose();
   };
 
   const openSavePresetForm = () => {
@@ -363,9 +474,9 @@ export function TransformPresetDrawer({
     }
     const resolvedParams = resolvePendingNumericParams();
     clearNumericDrafts();
-    const cleanedParams = sanitizeTransformParamsForAction(columnRule.action, resolvedParams);
+    const cleanedParams = sanitizeTransformParamsForAction(effectiveRule.action, resolvedParams);
     if (resolvedParams !== params) {
-      onUpdateColumn({ transform_params: cleanedParams });
+      applyRulePatch({ transform_params: cleanedParams });
     }
     const trimmedName = presetName.trim();
     if (!trimmedName) {
@@ -373,8 +484,8 @@ export function TransformPresetDrawer({
       return;
     }
     setPresetError(null);
-    const keyName = actionSupportsKeyName(columnRule.action)
-      ? columnRule.key_name?.trim() || null
+    const keyName = actionSupportsKeyName(effectiveRule.action)
+      ? effectiveRule.key_name?.trim() || null
       : null;
 
     try {
@@ -384,21 +495,21 @@ export function TransformPresetDrawer({
           body: {
             name: trimmedName,
             description: presetDescription.trim(),
-            action: columnRule.action,
+            action: effectiveRule.action,
             key_name: keyName,
             transform_params: cleanedParams,
           },
         });
-        onUpdateColumn({ preset_id: updated.id });
+        applyRulePatch({ preset_id: updated.id });
       } else {
         const created = await createPreset.mutateAsync({
           name: trimmedName,
           description: presetDescription.trim(),
-          action: columnRule.action,
+          action: effectiveRule.action,
           key_name: keyName,
           transform_params: cleanedParams,
         });
-        onUpdateColumn({ preset_id: created.id });
+        applyRulePatch({ preset_id: created.id });
       }
       const savedMode = presetFormMode;
       setPresetFormMode(null);
@@ -418,7 +529,7 @@ export function TransformPresetDrawer({
     setPresetError(null);
     try {
       await deletePreset.mutateAsync(activePreset.id);
-      onUpdateColumn({ preset_id: null });
+      applyRulePatch({ preset_id: null });
       setPresetFormMode(null);
       setIsConfirmingDelete(false);
     } catch (err: unknown) {
@@ -427,13 +538,14 @@ export function TransformPresetDrawer({
     }
   };
 
-  const isSemiStructured = columnRule.action === 'json_mask' || columnRule.action === 'xml_mask';
+  const isSemiStructured =
+    effectiveRule.action === 'json_mask' || effectiveRule.action === 'xml_mask';
   const isLowerEnvSensitive =
     environment === 'lower-env' &&
-    (columnRule.classification === 'phi.direct' ||
-      columnRule.classification === 'free_text_possible_phi' ||
-      columnRule.classification === 'secret');
-  const isLowerEnvSecret = environment === 'lower-env' && columnRule.classification === 'secret';
+    (effectiveRule.classification === 'phi.direct' ||
+      effectiveRule.classification === 'free_text_possible_phi' ||
+      effectiveRule.classification === 'secret');
+  const isLowerEnvSecret = environment === 'lower-env' && effectiveRule.classification === 'secret';
 
   const pathRulesParam = params?.path_rules;
   const currentPathRules: PathRuleParam[] = useMemo(
@@ -441,9 +553,9 @@ export function TransformPresetDrawer({
       isSemiStructured && pathRulesParam && pathRulesParam.length > 0
         ? pathRulesParam
         : isSemiStructured
-          ? defaultPathRulesForAction(columnRule.action as 'json_mask' | 'xml_mask')
+          ? defaultPathRulesForAction(effectiveRule.action as 'json_mask' | 'xml_mask')
           : [],
-    [isSemiStructured, pathRulesParam, columnRule.action],
+    [isSemiStructured, pathRulesParam, effectiveRule.action],
   );
   const [initialPathRulesState] = useState<{
     key: string;
@@ -483,7 +595,7 @@ export function TransformPresetDrawer({
   const handleAddPathRule = () => {
     if (!isSemiStructured) return;
     const defaultPath =
-      columnRule.action === 'json_mask' ? '$.patient.name' : '/record/patient/name';
+      effectiveRule.action === 'json_mask' ? '$.patient.name' : '/record/patient/name';
     updateSemiStructuredParams([
       ...currentPathRules,
       {
@@ -540,31 +652,63 @@ export function TransformPresetDrawer({
       preventClose={Boolean(presetFormMode) || effectiveConfirmingDelete}
       dialogTestId="transform-preset-drawer"
       backdropClassName="fixed inset-0 z-50 flex justify-end bg-slate-900/25"
-      className={`flex h-full w-full ${isSemiStructured ? 'max-w-[460px]' : 'max-w-[360px]'} flex-col border-l border-slate-200 bg-white shadow-2xl`}
+      className={`flex h-full w-full ${isSemiStructured || isOverrideMode ? 'max-w-[460px]' : 'max-w-[360px]'} flex-col border-l border-slate-200 bg-white shadow-2xl`}
       header={
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <div className="min-w-0">
-            <p
-              id={titleId}
-              className="text-[11px] font-semibold uppercase tracking-wider text-slate-500"
-            >
-              Transform &amp; Preset
-            </p>
-            <div className="mt-1 flex flex-wrap items-center gap-2">
-              <h2
-                data-testid="transform-preset-column-name"
-                className="truncate font-mono text-sm font-semibold text-slate-900"
-                title={`${tableRule.schema_name}.${tableRule.table_name}.${columnRule.column}`}
-              >
-                {columnRule.column}
-              </h2>
-              <ClassificationBadge label={columnRule.classification ?? null} />
-            </div>
+            {isOverrideMode ? (
+              <>
+                <h2
+                  id={titleId}
+                  data-testid="transform-preset-drawer-title"
+                  className="text-base font-semibold text-slate-900"
+                >
+                  Configure Conditional Override
+                </h2>
+                <p
+                  data-testid="transform-preset-override-subtitle"
+                  className="mt-1 truncate font-mono text-xs text-slate-600"
+                  title={`${tableRule.schema_name}.${tableRule.table_name} · ${columnRule.column} · when ${draftPredicate.trim() || '?'}`}
+                >
+                  {tableRule.schema_name}.{tableRule.table_name} · {columnRule.column} · when{' '}
+                  {draftPredicate.trim() || '?'}
+                </p>
+                <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                  <span data-testid="transform-preset-column-name" className="sr-only">
+                    {columnRule.column}
+                  </span>
+                  <ClassificationBadge label={columnRule.classification ?? null} />
+                </div>
+              </>
+            ) : (
+              <>
+                <p
+                  id={titleId}
+                  className="text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+                >
+                  Transform &amp; Preset
+                </p>
+                <div className="mt-1 flex flex-wrap items-center gap-2">
+                  <h2
+                    data-testid="transform-preset-column-name"
+                    className="truncate font-mono text-sm font-semibold text-slate-900"
+                    title={`${tableRule.schema_name}.${tableRule.table_name}.${columnRule.column}`}
+                  >
+                    {columnRule.column}
+                  </h2>
+                  <ClassificationBadge label={columnRule.classification ?? null} />
+                </div>
+              </>
+            )}
           </div>
           <button
             ref={closeButtonRef}
             type="button"
-            aria-label="Close transform and preset panel"
+            aria-label={
+              isOverrideMode
+                ? 'Close conditional override panel'
+                : 'Close transform and preset panel'
+            }
             onClick={onClose}
             className="rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
           >
@@ -574,256 +718,323 @@ export function TransformPresetDrawer({
       }
       bodyClassName="space-y-4 px-5 py-4"
       footer={
-        canPreview ? (
-          <div
-            data-testid="transform-preset-live-preview"
-            className="border-t border-slate-200 bg-slate-50 px-5 py-4"
-          >
-            <div className="rounded-lg border border-slate-200 bg-white p-3">
-              <div className="mb-2 flex items-center justify-between gap-2">
-                {isSemiStructured ? (
-                  <button
-                    type="button"
-                    aria-expanded={payloadPreviewOpen}
-                    onClick={() => setPayloadPreviewOpen((prev) => !prev)}
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-slate-600 hover:text-slate-900"
-                  >
-                    {payloadPreviewOpen ? (
-                      <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+        canPreview || isOverrideMode ? (
+          <div className="border-t border-slate-200 bg-slate-50">
+            {canPreview && (
+              <div data-testid="transform-preset-live-preview" className="px-5 py-4">
+                <div className="rounded-lg border border-slate-200 bg-white p-3">
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    {isSemiStructured ? (
+                      <button
+                        type="button"
+                        aria-expanded={payloadPreviewOpen}
+                        onClick={() => setPayloadPreviewOpen((prev) => !prev)}
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-slate-600 hover:text-slate-900"
+                      >
+                        {payloadPreviewOpen ? (
+                          <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                        {isOverrideMode ? 'Live Conditional Preview' : 'Live payload preview'}
+                      </button>
                     ) : (
-                      <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                        {isOverrideMode ? 'Live Conditional Preview' : 'Live preview'}
+                      </span>
                     )}
-                    Live payload preview
-                  </button>
-                ) : (
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600">
-                    Live preview
-                  </span>
-                )}
-                <div className="flex items-center gap-1.5">
-                  <span data-testid="transform-preset-preview-status" className="sr-only">
-                    {previewStatusMessage}
-                  </span>
-                  <span
-                    className={`h-2 w-2 rounded-full ${
-                      isPreviewLoading
-                        ? 'bg-amber-400 animate-pulse'
-                        : previewError
-                          ? 'bg-rose-500'
-                          : 'bg-emerald-500'
-                    }`}
-                    aria-hidden="true"
-                  />
-                </div>
-              </div>
-
-              {previewError ? (
-                <p role="alert" className="text-xs text-rose-700">
-                  {errorMessage(previewError)}
-                </p>
-              ) : previewColumnResult ? (
-                isSemiStructured ? (
-                  payloadPreviewOpen && (
-                    <div className="space-y-2.5" data-testid="semi-structured-payload-preview">
-                      {previewColumnResult.samples.slice(0, 1).map((pair, idx) => (
-                        <div
-                          key={`payload-${idx}`}
-                          className="grid grid-cols-1 gap-2 sm:grid-cols-2"
-                        >
-                          <div className="space-y-1">
-                            <span className="block text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                              Before
-                            </span>
-                            <ScrollableRegion
-                              axis="y"
-                              ariaLabel="Before masking payload preview"
-                              className="max-h-36 rounded-md border border-slate-200 bg-slate-50 p-2"
-                            >
-                              <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-slate-700">
-                                {formatPreviewPayload(pair.input, columnRule.action)}
-                              </pre>
-                            </ScrollableRegion>
-                          </div>
-                          <div className="space-y-1">
-                            <span className="block text-[10px] font-semibold uppercase tracking-wider text-indigo-700">
-                              After
-                            </span>
-                            <ScrollableRegion
-                              axis="y"
-                              ariaLabel="After masking payload preview"
-                              className="max-h-36 rounded-md border border-indigo-200 bg-indigo-50/50 p-2"
-                            >
-                              <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-indigo-900">
-                                {pair.output === null
-                                  ? 'NULL'
-                                  : formatPreviewPayload(pair.output, columnRule.action)}
-                              </pre>
-                            </ScrollableRegion>
-                          </div>
-                        </div>
-                      ))}
-                      {previewColumnResult.warnings.length > 0 && (
-                        <section
-                          aria-label="Policy validation warnings"
-                          data-testid="transform-preset-preview-warnings"
-                          className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
-                        >
-                          <div className="flex items-center gap-1.5 font-semibold text-amber-900">
-                            <AlertTriangle
-                              className="h-3.5 w-3.5 shrink-0 text-amber-700"
-                              aria-hidden="true"
-                            />
-                            <span>Policy validation warnings</span>
-                          </div>
-                          <ul className="list-disc space-y-1 pl-4 leading-relaxed">
-                            {previewColumnResult.warnings.map((warning, idx) => (
-                              <li key={`${idx}-${warning}`}>{warning}</li>
-                            ))}
-                          </ul>
-                        </section>
-                      )}
-                    </div>
-                  )
-                ) : (
-                  <div className="space-y-1.5">
-                    {previewColumnResult.samples.slice(0, 3).map((pair, idx) => (
-                      <div
-                        key={`${pair.input}-${idx}`}
-                        className="flex items-center justify-between gap-2 font-mono text-xs text-slate-700"
-                      >
-                        <span className="truncate" title={pair.input}>
-                          {pair.input}
-                        </span>
-                        <span className="shrink-0 text-slate-400" aria-hidden="true">
-                          →
-                        </span>
+                    <div className="flex items-center gap-1.5">
+                      <span data-testid="transform-preset-preview-status" className="sr-only">
+                        {previewStatusMessage}
+                      </span>
+                      {isOverrideMode &&
+                      !isPreviewLoading &&
+                      !previewError &&
+                      previewColumnResult ? (
                         <span
-                          className="truncate font-semibold text-indigo-800"
-                          title={pair.output ?? 'NULL'}
+                          data-testid="compiler-check-passed-badge"
+                          className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 border border-emerald-200"
                         >
-                          {previewColumnResult.dropped
-                            ? 'dropped'
-                            : pair.output === null
-                              ? 'NULL'
-                              : pair.output}
-                        </span>
-                      </div>
-                    ))}
-                    {previewColumnResult.warnings.length > 0 && (
-                      <section
-                        aria-label="Policy validation warnings"
-                        data-testid="transform-preset-preview-warnings"
-                        className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
-                      >
-                        <div className="flex items-center gap-1.5 font-semibold text-amber-900">
-                          <AlertTriangle
-                            className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                          <span
+                            className="h-1.5 w-1.5 rounded-full bg-emerald-600"
                             aria-hidden="true"
                           />
-                          <span>Policy validation warnings</span>
-                        </div>
-                        <ul className="list-disc space-y-1 pl-4 leading-relaxed">
-                          {previewColumnResult.warnings.map((warning, idx) => (
-                            <li key={`${idx}-${warning}`}>{warning}</li>
-                          ))}
-                        </ul>
-                      </section>
-                    )}
-                    {activeLinkGroup && previewResponse && previewResponse.columns.length > 1 && (
-                      <div
-                        data-testid="transform-preset-linked-preview"
-                        className="mt-3 border-t border-slate-200 pt-2.5"
-                      >
-                        <div className="mb-1.5 text-[11px] font-semibold text-slate-700">
-                          Linked preview ({activeLinkGroup})
-                        </div>
-                        <ScrollableRegion
-                          axis="x"
-                          ariaLabel={`Linked preview (${activeLinkGroup})`}
-                          className="rounded-md border border-slate-200 bg-slate-50/70"
-                        >
-                          <table
-                            aria-label={`Linked preview (${activeLinkGroup})`}
-                            className="w-full border-collapse text-left font-mono text-[11px]"
-                          >
-                            <thead>
-                              <tr className="border-b border-slate-200 bg-slate-100/70">
-                                {previewResponse.columns.map((colResult) => {
-                                  const isCurrent = colResult.column === columnRule.column;
-                                  return (
-                                    <th
-                                      key={colResult.column}
-                                      scope="col"
-                                      className={`whitespace-nowrap px-2 py-1 ${
-                                        isCurrent
-                                          ? 'font-semibold text-indigo-800'
-                                          : 'font-medium text-slate-600'
-                                      }`}
-                                    >
-                                      {colResult.column}
-                                      {isCurrent && (
-                                        <>
-                                          {' '}
-                                          <span className="sr-only">(current column)</span>
-                                        </>
-                                      )}
-                                    </th>
-                                  );
-                                })}
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-100">
-                              {Array.from(
-                                {
-                                  length: Math.min(
-                                    3,
-                                    previewResponse.columns[0]?.samples.length ?? 0,
-                                  ),
-                                },
-                                (_, rowIdx) => (
-                                  <tr key={rowIdx}>
-                                    {previewResponse.columns.map((colResult) => {
-                                      const sample = colResult.samples[rowIdx];
-                                      const display = colResult.dropped
-                                        ? 'dropped'
-                                        : sample?.output === null || sample?.output === undefined
-                                          ? 'NULL'
-                                          : sample.output;
-                                      const isCurrent = colResult.column === columnRule.column;
-                                      return (
-                                        <td
-                                          key={colResult.column}
-                                          className={`whitespace-nowrap px-2 py-1 ${
-                                            isCurrent
-                                              ? 'font-semibold text-indigo-800'
-                                              : 'text-slate-700'
-                                          }`}
-                                          title={`${colResult.column}: ${display}`}
-                                        >
-                                          {display}
-                                        </td>
-                                      );
-                                    })}
-                                  </tr>
-                                ),
-                              )}
-                            </tbody>
-                          </table>
-                        </ScrollableRegion>
-                      </div>
-                    )}
+                          Compiler check passed
+                        </span>
+                      ) : (
+                        <span
+                          className={`h-2 w-2 rounded-full ${
+                            isPreviewLoading
+                              ? 'bg-amber-400 animate-pulse'
+                              : previewError
+                                ? 'bg-rose-500'
+                                : 'bg-emerald-500'
+                          }`}
+                          aria-hidden="true"
+                        />
+                      )}
+                    </div>
                   </div>
-                )
-              ) : (
-                <LoadingStatus as="p" className="text-xs text-slate-500">
-                  Loading sample preview…
-                </LoadingStatus>
-              )}
-            </div>
+
+                  {previewError ? (
+                    <p role="alert" className="text-xs text-rose-700">
+                      {errorMessage(previewError)}
+                    </p>
+                  ) : previewColumnResult ? (
+                    isSemiStructured ? (
+                      payloadPreviewOpen && (
+                        <div className="space-y-2.5" data-testid="semi-structured-payload-preview">
+                          {previewColumnResult.samples.slice(0, 1).map((pair, idx) => (
+                            <div
+                              key={`payload-${idx}`}
+                              className="grid grid-cols-1 gap-2 sm:grid-cols-2"
+                            >
+                              <div className="space-y-1">
+                                <span className="block text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                                  Before
+                                </span>
+                                <ScrollableRegion
+                                  axis="y"
+                                  ariaLabel="Before masking payload preview"
+                                  className="max-h-36 rounded-md border border-slate-200 bg-slate-50 p-2"
+                                >
+                                  <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-slate-700">
+                                    {formatPreviewPayload(pair.input, effectiveRule.action)}
+                                  </pre>
+                                </ScrollableRegion>
+                              </div>
+                              <div className="space-y-1">
+                                <span className="block text-[10px] font-semibold uppercase tracking-wider text-indigo-700">
+                                  After
+                                </span>
+                                <ScrollableRegion
+                                  axis="y"
+                                  ariaLabel="After masking payload preview"
+                                  className="max-h-36 rounded-md border border-indigo-200 bg-indigo-50/50 p-2"
+                                >
+                                  <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-indigo-900">
+                                    {pair.output === null
+                                      ? 'NULL'
+                                      : formatPreviewPayload(pair.output, effectiveRule.action)}
+                                  </pre>
+                                </ScrollableRegion>
+                              </div>
+                            </div>
+                          ))}
+                          {previewColumnResult.warnings.length > 0 && (
+                            <section
+                              aria-label="Policy validation warnings"
+                              data-testid="transform-preset-preview-warnings"
+                              className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
+                            >
+                              <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+                                <AlertTriangle
+                                  className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                                  aria-hidden="true"
+                                />
+                                <span>Policy validation warnings</span>
+                              </div>
+                              <ul className="list-disc space-y-1 pl-4 leading-relaxed">
+                                {previewColumnResult.warnings.map((warning, idx) => (
+                                  <li key={`${idx}-${warning}`}>{warning}</li>
+                                ))}
+                              </ul>
+                            </section>
+                          )}
+                        </div>
+                      )
+                    ) : (
+                      <div className="space-y-1.5">
+                        {previewColumnResult.samples.slice(0, 3).map((pair, idx) => (
+                          <div
+                            key={`${pair.input}-${idx}`}
+                            className="flex items-center justify-between gap-2 font-mono text-xs text-slate-700"
+                          >
+                            <span className="truncate" title={pair.input}>
+                              {pair.input}
+                            </span>
+                            <span className="shrink-0 text-slate-400" aria-hidden="true">
+                              →
+                            </span>
+                            <span
+                              className="truncate font-semibold text-indigo-800"
+                              title={pair.output ?? 'NULL'}
+                            >
+                              {previewColumnResult.dropped
+                                ? 'dropped'
+                                : pair.output === null
+                                  ? 'NULL'
+                                  : pair.output}
+                            </span>
+                          </div>
+                        ))}
+                        {previewColumnResult.warnings.length > 0 && (
+                          <section
+                            aria-label="Policy validation warnings"
+                            data-testid="transform-preset-preview-warnings"
+                            className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
+                          >
+                            <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+                              <AlertTriangle
+                                className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                                aria-hidden="true"
+                              />
+                              <span>Policy validation warnings</span>
+                            </div>
+                            <ul className="list-disc space-y-1 pl-4 leading-relaxed">
+                              {previewColumnResult.warnings.map((warning, idx) => (
+                                <li key={`${idx}-${warning}`}>{warning}</li>
+                              ))}
+                            </ul>
+                          </section>
+                        )}
+                        {activeLinkGroup &&
+                          previewResponse &&
+                          previewResponse.columns.length > 1 && (
+                            <div
+                              data-testid="transform-preset-linked-preview"
+                              className="mt-3 border-t border-slate-200 pt-2.5"
+                            >
+                              <div className="mb-1.5 text-[11px] font-semibold text-slate-700">
+                                Linked preview ({activeLinkGroup})
+                              </div>
+                              <ScrollableRegion
+                                axis="x"
+                                ariaLabel={`Linked preview (${activeLinkGroup})`}
+                                className="rounded-md border border-slate-200 bg-slate-50/70"
+                              >
+                                <table
+                                  aria-label={`Linked preview (${activeLinkGroup})`}
+                                  className="w-full border-collapse text-left font-mono text-[11px]"
+                                >
+                                  <thead>
+                                    <tr className="border-b border-slate-200 bg-slate-100/70">
+                                      {previewResponse.columns.map((colResult) => {
+                                        const isCurrent = colResult.column === effectiveRule.column;
+                                        return (
+                                          <th
+                                            key={colResult.column}
+                                            scope="col"
+                                            className={`whitespace-nowrap px-2 py-1 ${
+                                              isCurrent
+                                                ? 'font-semibold text-indigo-800'
+                                                : 'font-medium text-slate-600'
+                                            }`}
+                                          >
+                                            {colResult.column}
+                                            {isCurrent && (
+                                              <>
+                                                {' '}
+                                                <span className="sr-only">(current column)</span>
+                                              </>
+                                            )}
+                                          </th>
+                                        );
+                                      })}
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-100">
+                                    {Array.from(
+                                      {
+                                        length: Math.min(
+                                          3,
+                                          previewResponse.columns[0]?.samples.length ?? 0,
+                                        ),
+                                      },
+                                      (_, rowIdx) => (
+                                        <tr key={rowIdx}>
+                                          {previewResponse.columns.map((colResult) => {
+                                            const sample = colResult.samples[rowIdx];
+                                            const display = colResult.dropped
+                                              ? 'dropped'
+                                              : sample?.output === null ||
+                                                  sample?.output === undefined
+                                                ? 'NULL'
+                                                : sample.output;
+                                            const isCurrent =
+                                              colResult.column === effectiveRule.column;
+                                            return (
+                                              <td
+                                                key={colResult.column}
+                                                className={`whitespace-nowrap px-2 py-1 ${
+                                                  isCurrent
+                                                    ? 'font-semibold text-indigo-800'
+                                                    : 'text-slate-700'
+                                                }`}
+                                                title={`${colResult.column}: ${display}`}
+                                              >
+                                                {display}
+                                              </td>
+                                            );
+                                          })}
+                                        </tr>
+                                      ),
+                                    )}
+                                  </tbody>
+                                </table>
+                              </ScrollableRegion>
+                            </div>
+                          )}
+                      </div>
+                    )
+                  ) : (
+                    <LoadingStatus as="p" className="text-xs text-slate-500">
+                      Loading sample preview…
+                    </LoadingStatus>
+                  )}
+                </div>
+              </div>
+            )}
+            {isOverrideMode && (
+              <div className="flex items-center justify-end gap-2.5 border-t border-slate-200 bg-white px-5 py-3">
+                <OutlinedButton
+                  type="button"
+                  onClick={onClose}
+                  className="rounded-lg px-3.5 py-1.5 text-xs font-medium"
+                >
+                  Cancel
+                </OutlinedButton>
+                {editable && (
+                  <ActionButton
+                    type="button"
+                    data-testid="apply-override-button"
+                    onClick={handleApplyOverride}
+                    className="rounded-lg px-4 py-1.5 text-xs font-semibold"
+                  >
+                    Apply Override
+                  </ActionButton>
+                )}
+              </div>
+            )}
           </div>
         ) : undefined
       }
     >
+      {/* Conditional predicate editor (conditional-override mode) */}
+      {isOverrideMode && (
+        <div className="space-y-1.5">
+          <label htmlFor={predicateInputId} className="block text-xs font-medium text-slate-700">
+            When condition
+          </label>
+          <TextInput
+            id={predicateInputId}
+            disabled={!editable}
+            value={draftPredicate}
+            onChange={(e) => {
+              setDraftPredicate(e.target.value);
+              setPredicateError(null);
+            }}
+            placeholder="diagnosis_code LIKE 'F%'"
+            className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+          />
+          {predicateError && (
+            <p role="alert" className="text-xs font-medium text-rose-700">
+              {predicateError}
+            </p>
+          )}
+        </div>
+      )}
+
       {/* Workspace Preset */}
       <div className="space-y-1.5">
         <label htmlFor={presetSelectId} className="block text-xs font-medium text-slate-700">
@@ -834,12 +1045,12 @@ export function TransformPresetDrawer({
             ref={presetSelectRef}
             id={presetSelectId}
             disabled={!editable}
-            value={columnRule.preset_id ?? ''}
+            value={effectiveRule.preset_id ?? ''}
             onChange={(e) => handlePresetChange(e.target.value)}
             className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-xs"
           >
             <option value="">Custom / no preset</option>
-            <TransformPresetOptions presets={presets} />
+            <TransformPresetOptions presets={availablePresets} />
           </Select>
           {canAuthor && editable && (
             <OutlinedButton
@@ -988,11 +1199,11 @@ export function TransformPresetDrawer({
         <Select
           id={actionSelectId}
           disabled={!editable}
-          value={columnRule.action}
+          value={effectiveRule.action}
           onChange={(e) => handleActionChange(e.target.value as ColumnAction)}
           className="w-full rounded-md px-2.5 py-1.5 text-xs"
         >
-          {POLICY_COLUMN_ACTIONS.map((a) => (
+          {availableActions.map((a) => (
             <option key={a} value={a}>
               {a}
             </option>
@@ -1001,24 +1212,24 @@ export function TransformPresetDrawer({
       </div>
 
       {/* Key name (tokenize, fake, date_shift) */}
-      {actionSupportsKeyName(columnRule.action) && (
+      {actionSupportsKeyName(effectiveRule.action) && (
         <KeyReferenceField
           id={keyInputId}
           label="Key name"
           emptyOptionLabel="Select key…"
           placeholder="patient-token-key"
-          value={columnRule.key_name}
+          value={effectiveRule.key_name}
           tokenizationKeys={tokenizationKeys}
           canReadKeys={canReadKeys}
           editable={editable}
-          onChange={(nextKey) => onUpdateColumn({ key_name: nextKey, preset_id: null })}
+          onChange={(nextKey) => applyRulePatch({ key_name: nextKey, preset_id: null })}
         />
       )}
 
       {/* Action-specific parameters (shared leaf parameter editor) */}
       {!isSemiStructured && (
         <LeafTransformParamsEditor
-          action={columnRule.action}
+          action={effectiveRule.action}
           params={params}
           editable={editable}
           maxKeepLast={maxKeepLast}
@@ -1147,7 +1358,7 @@ export function TransformPresetDrawer({
             </div>
             <p className="text-[11px] text-slate-500">
               Evaluated in order using{' '}
-              {columnRule.action === 'json_mask'
+              {effectiveRule.action === 'json_mask'
                 ? 'JSONPath (e.g. $.patient.ssn)'
                 : 'XPath (e.g. /record/patient/ssn)'}
               . Nested semi-structured rules are not allowed.
@@ -1162,9 +1373,9 @@ export function TransformPresetDrawer({
               const pathSyntaxHint =
                 trimmedPath.length === 0
                   ? 'Path expression is required.'
-                  : columnRule.action === 'json_mask' && !trimmedPath.startsWith('$')
+                  : effectiveRule.action === 'json_mask' && !trimmedPath.startsWith('$')
                     ? 'JSONPath must start with `$`.'
-                    : columnRule.action === 'xml_mask' && !trimmedPath.startsWith('/')
+                    : effectiveRule.action === 'xml_mask' && !trimmedPath.startsWith('/')
                       ? 'XPath must start with `/`.'
                       : null;
 
@@ -1214,14 +1425,14 @@ export function TransformPresetDrawer({
 
                   <div className="space-y-1">
                     <label className="block text-[11px] font-medium text-slate-700">
-                      {columnRule.action === 'json_mask'
+                      {effectiveRule.action === 'json_mask'
                         ? 'JSONPath expression'
                         : 'XPath expression'}
                       <TextInput
                         disabled={!editable}
                         value={sub.path}
                         placeholder={
-                          columnRule.action === 'json_mask'
+                          effectiveRule.action === 'json_mask'
                             ? '$.patient.ssn'
                             : '/record/patient/ssn'
                         }
@@ -1373,12 +1584,12 @@ export function TransformPresetDrawer({
           </div>
         </div>
       )}
-      {(columnRule.action === 'keep' ||
-        columnRule.action === 'null' ||
-        columnRule.action === 'drop') && (
+      {(effectiveRule.action === 'keep' ||
+        effectiveRule.action === 'null' ||
+        effectiveRule.action === 'drop') && (
         <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
           No additional transform parameters for action{' '}
-          <code className="font-mono font-semibold text-slate-800">{columnRule.action}</code>.
+          <code className="font-mono font-semibold text-slate-800">{effectiveRule.action}</code>.
         </p>
       )}
     </ModalDialog>

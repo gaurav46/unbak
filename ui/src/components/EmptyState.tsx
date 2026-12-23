@@ -28,6 +28,8 @@ export interface EmptyStateProps {
   note?: ReactNode;
   /** Optional primary call-to-action control (structured `EmptyStateAction` or custom JSX such as `ActionButton`). */
   action?: ReactNode | EmptyStateAction;
+  /** Optional secondary call-to-action control rendered beside `action`. */
+  secondaryAction?: ReactNode | EmptyStateAction;
   /** Heading element to render for `title`. Defaults to `'h3'`. */
   headingAs?: 'h2' | 'h3' | 'p';
   /** Alias for `headingAs` (`'h2' | 'h3'`). */
@@ -118,6 +120,7 @@ export function EmptyState({
   description,
   note,
   action,
+  secondaryAction,
   headingAs,
   headingLevel,
   headingRef,
@@ -197,7 +200,12 @@ export function EmptyState({
           {note}
         </p>
       )}
-      {action && <div className="mt-4">{renderEmptyStateAction(action)}</div>}
+      {(action || secondaryAction) && (
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+          {action && renderEmptyStateAction(action)}
+          {secondaryAction && renderEmptyStateAction(secondaryAction)}
+        </div>
+      )}
     </div>
   );
 }

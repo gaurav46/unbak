@@ -22,6 +22,7 @@ pub mod openapi;
 pub mod preview;
 pub mod privacy;
 pub mod probes;
+pub mod sample_dataset;
 pub mod scheduler;
 pub mod sql;
 pub mod store;
@@ -58,21 +59,29 @@ pub use events::{
 };
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
 pub use probes::ProbePolicy;
-pub use scheduler::{DEFAULT_SCHEDULER_TICK_INTERVAL, run_scheduler_tick, spawn_scheduler};
+pub use scheduler::{
+    DEFAULT_SCHEDULER_TICK_INTERVAL, DEFAULT_WORKER_SWEEP_INTERVAL,
+    publish_worker_fleet_transition, run_scheduler_tick, spawn_scheduler,
+    spawn_worker_fleet_sweeper, sweep_worker_fleet,
+};
 pub use store::{
-    ALLOWED_CREDENTIAL_SECRET_PURPOSES, ALLOWED_WEBHOOK_SECRET_PURPOSES, AuditExportResult,
+    ALLOWED_CREDENTIAL_SECRET_PURPOSES, ALLOWED_SMTP_SECRET_PURPOSES,
+    ALLOWED_SSH_TUNNEL_SECRET_PURPOSES, ALLOWED_WEBHOOK_SECRET_PURPOSES, AuditExportResult,
     AuditListParams, AuditSortOrder, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
     DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
-    MAX_AUDIT_PAGE_LIMIT, MAX_ERROR_DETAIL_CHARS, MAX_RUNS_PAGE_LIMIT,
-    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewUser, RunListParams, SecretTargetBinding,
-    allowed_credential_secret_purposes_for_target, extract_secret_target_binding,
-    has_full_admin_permissions, hash_policy_definition, is_allowed_credential_secret_purpose,
-    is_allowed_credential_secret_purpose_for_target, is_allowed_webhook_secret_purpose,
-    is_valid_object_store_bucket, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, target_endpoint_changed, validate_connection_config,
-    validate_object_store_url, validate_password_strength, validate_policy_definition,
-    validate_policy_definition_with_catalog, validate_role_slug, validate_sql_ident,
-    validate_username,
+    MAX_AUDIT_PAGE_LIMIT, MAX_ERROR_DETAIL_CHARS, MAX_NOTIFICATION_EMAIL_RECIPIENTS,
+    MAX_RUNS_PAGE_LIMIT, MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewUser,
+    ParsedSshTunnelConfig, RunListParams, SecretTargetBinding, SshTunnelMethod,
+    allowed_credential_secret_purposes_for_target, connector_supports_ssh_tunnel,
+    extract_secret_target_binding, has_full_admin_permissions, hash_policy_definition,
+    is_allowed_credential_secret_purpose, is_allowed_credential_secret_purpose_for_target,
+    is_allowed_smtp_secret_purpose, is_allowed_ssh_tunnel_secret_purpose,
+    is_allowed_webhook_secret_purpose, is_valid_object_store_bucket,
+    parse_ssh_host_key_fingerprint, parse_ssh_tunnel_config, reject_credential_keys_in_config,
+    render_duckdb_views_sql, sanitize_error_detail, target_endpoint_changed,
+    validate_connection_config, validate_object_store_url, validate_password_strength,
+    validate_policy_definition, validate_policy_definition_with_catalog, validate_role_slug,
+    validate_sql_ident, validate_username,
 };
 pub use store_memory::InMemoryStore;
 #[cfg(any(test, feature = "test-support"))]

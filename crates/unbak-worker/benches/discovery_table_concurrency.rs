@@ -219,9 +219,11 @@ fn main() {
             kind: "postgres".to_owned(),
             config: json!({ "host": "db.example.invalid" }),
             secret_id: None,
+            ssh_tunnel_secret_id: None,
             created_by: None,
             created_at: jiff::Timestamp::now(),
             latest_snapshot_id: None,
+            is_sample: false,
         };
 
         // Warm up the lazily initialized built-in classifier OnceCell before timing.

@@ -221,7 +221,11 @@ fn build_paths() -> Value {
     );
     add(
         "/api/system/status",
-        json!({ "get": op("getSystemStatus", "system", "Return active runtime storage mode and ephemeral-state flags", true, json!([]), None, "200", ref_schema("SystemStatusResponse")) }),
+        json!({ "get": op("getSystemStatus", "system", "Return active runtime storage mode, ephemeral-state flags, and live worker fleet summary", true, json!([]), None, "200", ref_schema("SystemStatusResponse")) }),
+    );
+    add(
+        "/api/system/workers",
+        json!({ "get": op("listSystemWorkers", "system", "List passively tracked unbak-worker instances with health state, uptime, and active lease metadata", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("WorkerStatus") })) }),
     );
     add(
         "/api/events/ws",
@@ -499,6 +503,31 @@ fn build_paths() -> Value {
                 None,
                 "200",
                 ref_schema("GovernanceReadiness")
+            )
+        }),
+    );
+    add(
+        "/api/onboarding/sample-dataset",
+        json!({
+            "post": op(
+                "seedSampleDataset",
+                "onboarding",
+                "Idempotently seed a synthetic healthcare sample dataset (1 source, 1 sink, 1 snapshot, 4 tables, 5 masked classification suggestions; connections:manage)",
+                true,
+                json!([]),
+                None,
+                "200",
+                ref_schema("SeedSampleDatasetResponse")
+            ),
+            "delete": op(
+                "deleteSampleDataset",
+                "onboarding",
+                "Remove all synthetic sample dataset records while preserving user-created connections, sinks, snapshots, policies, and pipelines (connections:manage)",
+                true,
+                json!([]),
+                None,
+                "200",
+                ref_schema("DeleteSampleDatasetResponse")
             )
         }),
     );
@@ -1635,12 +1664,47 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/notifications/smtp",
+        json!({
+            "get": op(
+                "getWorkspaceSmtpSettings",
+                "notifications",
+                "Get the workspace-level SMTP relay configuration for outbound email alert channels (notifications:manage)",
+                true,
+                json!([]),
+                None,
+                "200",
+                ref_schema("WorkspaceSmtpSettings")
+            ),
+            "put": op(
+                "updateWorkspaceSmtpSettings",
+                "notifications",
+                "Configure or update the workspace-level SMTP relay for outbound email alert channels (notifications:manage; keys:manage to attach or change an smtp_credential secret)",
+                true,
+                json!([]),
+                Some(json_content(ref_schema("UpdateWorkspaceSmtpSettingsRequest"))),
+                "200",
+                ref_schema("WorkspaceSmtpSettings")
+            ),
+            "delete": op(
+                "clearWorkspaceSmtpSettings",
+                "notifications",
+                "Clear the workspace-level SMTP relay configuration (notifications:manage)",
+                true,
+                json!([]),
+                None,
+                "200",
+                ref_schema("WorkspaceSmtpSettings")
+            )
+        }),
+    );
+    add(
         "/api/notifications/channels",
         json!({
             "get": op(
                 "listNotificationChannels",
                 "notifications",
-                "List configured outbound Slack and HTTPS webhook alert channels (notifications:manage)",
+                "List configured outbound Slack, HTTPS webhook, and email alert channels (notifications:manage)",
                 true,
                 json!([]),
                 None,
@@ -1650,7 +1714,7 @@ fn build_paths() -> Value {
             "post": op(
                 "createNotificationChannel",
                 "notifications",
-                "Create an outbound Slack or signed HTTPS webhook alert channel (notifications:manage)",
+                "Create an outbound Slack, signed HTTPS webhook, or email alert channel (notifications:manage)",
                 true,
                 json!([]),
                 Some(json_content(ref_schema("CreateNotificationChannelRequest"))),
@@ -1763,14 +1827,53 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "WorkerHealthStatus",
+        json!({ "type": "string", "enum": ["online", "stale", "offline"] }),
+    );
+    add(
+        "WorkerFleetStatus",
+        json!({ "type": "string", "enum": ["healthy", "degraded", "offline"] }),
+    );
+    add(
+        "WorkerActivityKind",
+        json!({ "type": "string", "enum": ["idle", "probe", "discovery", "partition"] }),
+    );
+    add(
+        "WorkerStatus",
+        json!({
+            "type": "object",
+            "required": ["worker_id", "status", "first_seen_at", "last_seen_at", "uptime_secs", "activity_kind"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "status": ref_schema("WorkerHealthStatus"),
+                "first_seen_at": { "type": "string", "format": "date-time" },
+                "last_seen_at": { "type": "string", "format": "date-time" },
+                "uptime_secs": { "type": "integer", "minimum": 0 },
+                "activity_kind": ref_schema("WorkerActivityKind"),
+                "active_job_id": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
         "SystemStatusResponse",
         json!({
             "type": "object",
-            "required": ["storage_mode", "ephemeral", "ignored_database_url"],
+            "required": [
+                "storage_mode",
+                "ephemeral",
+                "ignored_database_url",
+                "active_workers_count",
+                "stale_workers_count",
+                "fleet_status"
+            ],
             "properties": {
                 "storage_mode": { "type": "string" },
                 "ephemeral": { "type": "boolean" },
-                "ignored_database_url": { "type": "boolean" }
+                "ignored_database_url": { "type": "boolean" },
+                "active_workers_count": { "type": "integer", "minimum": 0 },
+                "stale_workers_count": { "type": "integer", "minimum": 0 },
+                "fleet_status": ref_schema("WorkerFleetStatus"),
+                "last_worker_seen_at": { "type": ["string", "null"], "format": "date-time" }
             }
         }),
     );
@@ -2329,9 +2432,11 @@ fn build_schemas() -> Value {
                 "kind": { "type": "string" },
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
-                "latest_snapshot_id": { "type": ["string", "null"], "format": "uuid" }
+                "latest_snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "is_sample": { "type": "boolean" }
             }
         }),
     );
@@ -2360,6 +2465,34 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "SeedSampleDatasetResponse",
+        json!({
+            "type": "object",
+            "required": ["created", "connection", "sink", "snapshot", "tables_count", "suggestions_count"],
+            "properties": {
+                "created": { "type": "boolean" },
+                "connection": ref_schema("Connection"),
+                "sink": ref_schema("SinkRecord"),
+                "snapshot": ref_schema("SourceSnapshot"),
+                "tables_count": { "type": "integer", "minimum": 0 },
+                "suggestions_count": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "DeleteSampleDatasetResponse",
+        json!({
+            "type": "object",
+            "required": ["deleted", "connections_deleted", "sinks_deleted", "snapshots_deleted"],
+            "properties": {
+                "deleted": { "type": "boolean" },
+                "connections_deleted": { "type": "integer", "minimum": 0 },
+                "sinks_deleted": { "type": "integer", "minimum": 0 },
+                "snapshots_deleted": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
         "CreateConnectionRequest",
         json!({
             "type": "object",
@@ -2368,7 +2501,8 @@ fn build_schemas() -> Value {
                 "name": { "type": "string" },
                 "kind": { "type": "string" },
                 "config": {},
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2380,7 +2514,8 @@ fn build_schemas() -> Value {
                 "name": { "type": ["string", "null"] },
                 "kind": { "type": ["string", "null"] },
                 "config": {},
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2407,8 +2542,10 @@ fn build_schemas() -> Value {
                 "object_store_url": { "type": ["string", "null"] },
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
-                "created_at": { "type": "string", "format": "date-time" }
+                "created_at": { "type": "string", "format": "date-time" },
+                "is_sample": { "type": "boolean" }
             }
         }),
     );
@@ -2422,7 +2559,8 @@ fn build_schemas() -> Value {
                 "kind": { "type": "string" },
                 "object_store_url": { "type": ["string", "null"] },
                 "config": {},
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2435,7 +2573,8 @@ fn build_schemas() -> Value {
                 "kind": { "type": ["string", "null"] },
                 "object_store_url": { "type": ["string", "null"] },
                 "config": {},
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2459,7 +2598,8 @@ fn build_schemas() -> Value {
                 "name": { "type": ["string", "null"] },
                 "kind": { "type": "string" },
                 "config": {},
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2473,7 +2613,8 @@ fn build_schemas() -> Value {
                 "kind": { "type": "string" },
                 "object_store_url": { "type": ["string", "null"] },
                 "config": {},
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2538,7 +2679,8 @@ fn build_schemas() -> Value {
                 "connector_kind": { "type": "string" },
                 "config": { "type": "object", "additionalProperties": true },
                 "object_store_url": { "type": ["string", "null"] },
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2584,7 +2726,8 @@ fn build_schemas() -> Value {
             "properties": {
                 "job": ref_schema("ProbeJob"),
                 "target": ref_schema("ProbeJobTargetSpec"),
-                "wrapped_secret": { "type": ["object", "null"], "additionalProperties": true }
+                "wrapped_secret": { "type": ["object", "null"], "additionalProperties": true },
+                "wrapped_ssh_tunnel_secret": { "type": ["object", "null"], "additionalProperties": true }
             }
         }),
     );
@@ -2645,7 +2788,8 @@ fn build_schemas() -> Value {
                 "database_name": { "type": ["string", "null"] },
                 "backup_lsn": { "type": ["string", "null"] },
                 "content_hash": { "type": ["string", "null"] },
-                "discovered_at": { "type": "string", "format": "date-time" }
+                "discovered_at": { "type": "string", "format": "date-time" },
+                "is_sample": { "type": "boolean" }
             }
         }),
     );
@@ -3169,6 +3313,29 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "RowColumnOverrideSpec",
+        json!({
+            "type": "object",
+            "required": ["action"],
+            "additionalProperties": false,
+            "properties": {
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] },
+                "preset_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "RowColumnOverride",
+        json!({
+            "oneOf": [
+                ref_schema("ColumnAction"),
+                ref_schema("RowColumnOverrideSpec")
+            ]
+        }),
+    );
+    add(
         "PolicyRowRule",
         json!({
             "type": "object",
@@ -3177,7 +3344,7 @@ fn build_schemas() -> Value {
                 "when": { "type": ["string", "null"] },
                 "column_overrides": {
                     "type": "object",
-                    "additionalProperties": ref_schema("ColumnAction")
+                    "additionalProperties": ref_schema("RowColumnOverride")
                 }
             }
         }),
@@ -3469,6 +3636,7 @@ fn build_schemas() -> Value {
                 "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
                 "table_rule": ref_schema("PolicyTableRule"),
                 "column": { "type": ["string", "null"] },
+                "row_rule_index": { "type": ["integer", "null"], "minimum": 0 },
                 "use_unmasked": { "type": "boolean" },
                 "reason": { "type": ["string", "null"] }
             }
@@ -4678,7 +4846,8 @@ fn build_schemas() -> Value {
                 "notification_channel_created",
                 "notification_channel_updated",
                 "notification_channel_deleted",
-                "notification_delivery_recorded"
+                "notification_delivery_recorded",
+                "worker_fleet_updated"
             ]
         }),
     );
@@ -4704,22 +4873,62 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "SmtpTlsMode",
+        json!({
+            "type": "string",
+            "enum": ["starttls", "tls"]
+        }),
+    );
+    add(
+        "WorkspaceSmtpSettings",
+        json!({
+            "type": "object",
+            "required": ["configured"],
+            "properties": {
+                "configured": { "type": "boolean" },
+                "host": { "type": ["string", "null"] },
+                "port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
+                "tls_mode": { "oneOf": [ref_schema("SmtpTlsMode"), { "type": "null" }] },
+                "from_address": { "type": ["string", "null"], "format": "email" },
+                "username": { "type": ["string", "null"] },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "updated_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "UpdateWorkspaceSmtpSettingsRequest",
+        json!({
+            "type": "object",
+            "required": ["host", "port", "tls_mode", "from_address"],
+            "properties": {
+                "host": { "type": "string" },
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                "tls_mode": ref_schema("SmtpTlsMode"),
+                "from_address": { "type": "string", "format": "email" },
+                "username": { "type": ["string", "null"] },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
         "NotificationChannelKind",
         json!({
             "type": "string",
-            "enum": ["generic_webhook", "slack_webhook"]
+            "enum": ["generic_webhook", "slack_webhook", "email"]
         }),
     );
     add(
         "NotificationChannel",
         json!({
             "type": "object",
-            "required": ["id", "name", "kind", "url", "events", "pipeline_ids", "environments", "enabled", "created_at", "updated_at"],
+            "required": ["id", "name", "kind", "url", "recipients", "events", "pipeline_ids", "environments", "enabled", "created_at", "updated_at"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "name": { "type": "string" },
                 "kind": ref_schema("NotificationChannelKind"),
                 "url": { "type": "string", "format": "uri" },
+                "recipients": { "type": "array", "items": { "type": "string", "format": "email" }, "maxItems": 20 },
                 "events": { "type": "array", "items": ref_schema("RealtimeEventKind") },
                 "pipeline_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } },
                 "environments": { "type": "array", "items": ref_schema("PolicyEnvironment") },
@@ -4734,11 +4943,12 @@ fn build_schemas() -> Value {
         "CreateNotificationChannelRequest",
         json!({
             "type": "object",
-            "required": ["name", "kind", "url", "events"],
+            "required": ["name", "kind", "events"],
             "properties": {
                 "name": { "type": "string" },
                 "kind": ref_schema("NotificationChannelKind"),
-                "url": { "type": "string", "format": "uri" },
+                "url": { "type": "string", "format": "uri", "default": "" },
+                "recipients": { "type": "array", "items": { "type": "string", "format": "email" }, "maxItems": 20, "default": [] },
                 "events": { "type": "array", "items": ref_schema("RealtimeEventKind"), "minItems": 1 },
                 "pipeline_ids": { "type": "array", "items": { "type": "string", "format": "uuid" }, "default": [] },
                 "environments": { "type": "array", "items": ref_schema("PolicyEnvironment"), "default": [] },
@@ -4755,6 +4965,7 @@ fn build_schemas() -> Value {
                 "name": { "type": ["string", "null"] },
                 "kind": { "oneOf": [ref_schema("NotificationChannelKind"), { "type": "null" }] },
                 "url": { "type": ["string", "null"], "format": "uri" },
+                "recipients": { "type": ["array", "null"], "items": { "type": "string", "format": "email" }, "maxItems": 20 },
                 "events": { "type": ["array", "null"], "items": ref_schema("RealtimeEventKind") },
                 "pipeline_ids": { "type": ["array", "null"], "items": { "type": "string", "format": "uuid" } },
                 "environments": { "type": ["array", "null"], "items": ref_schema("PolicyEnvironment") },

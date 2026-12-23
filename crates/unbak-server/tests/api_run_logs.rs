@@ -676,6 +676,7 @@ async fn unified_work_lease_enforces_priority_rbac_and_idle_none() {
                 connector_kind: "mssql_bak".to_owned(),
                 config: json!({ "backup_path": "/tmp/synthetic-logs.bak" }),
                 secret_id: None,
+                ssh_tunnel_secret_id: None,
                 object_store_url: None,
             },
             vec![],

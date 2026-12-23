@@ -71,18 +71,36 @@ import type {
   UpdateSinkRequest,
   UpdateTransformPresetRequest,
   UpdateUserRequest,
+  UpdateWorkspaceSmtpSettingsRequest,
 } from './types';
 
 // ---------------------------------------------------------------------------------------------
-// System status
+// System status & worker fleet
 // ---------------------------------------------------------------------------------------------
 
+const SYSTEM_STATUS_FALLBACK_POLL_MS = 30_000;
+
 export function useSystemStatus(options?: { enabled?: boolean }) {
+  const connectionState = useRealtimeConnectionState();
+  const refetchInterval = connectionState === 'connected' ? false : SYSTEM_STATUS_FALLBACK_POLL_MS;
   return useQuery({
     queryKey: ['system', 'status'],
     enabled: options?.enabled ?? true,
-    staleTime: Infinity,
+    staleTime: 15_000,
+    refetchInterval,
     queryFn: ({ signal }) => apiCall('get', '/system/status', { signal }),
+  });
+}
+
+export function useSystemWorkers(options?: { enabled?: boolean }) {
+  const connectionState = useRealtimeConnectionState();
+  const refetchInterval = connectionState === 'connected' ? false : SYSTEM_STATUS_FALLBACK_POLL_MS;
+  return useQuery({
+    queryKey: ['system', 'workers'],
+    enabled: options?.enabled ?? true,
+    staleTime: 10_000,
+    refetchInterval,
+    queryFn: ({ signal }) => apiCall('get', '/system/workers', { signal }),
   });
 }
 
@@ -225,6 +243,32 @@ export function useTestSink() {
 export function useTestSinkById() {
   return useMutation({
     mutationFn: (id: string) => apiCall('post', '/sinks/{id}/test', { path: { id } }),
+  });
+}
+
+export function useSeedSampleDataset() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => apiCall('post', '/onboarding/sample-dataset'),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['connections'] });
+      void queryClient.invalidateQueries({ queryKey: ['sinks'] });
+      void queryClient.invalidateQueries({ queryKey: ['governance-readiness'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useDeleteSampleDataset() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => apiCall('delete', '/onboarding/sample-dataset'),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['connections'] });
+      void queryClient.invalidateQueries({ queryKey: ['sinks'] });
+      void queryClient.invalidateQueries({ queryKey: ['governance-readiness'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
   });
 }
 
@@ -1814,8 +1858,41 @@ export function useRevokeApiToken() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Outbound notifications (webhook & Slack channels + recent deliveries)
+// Outbound notifications (SMTP relay, webhook, Slack, & email channels + recent deliveries)
 // ---------------------------------------------------------------------------------------------
+
+export function useWorkspaceSmtpSettings(enabled = true) {
+  return useQuery({
+    queryKey: ['notifications', 'smtp'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/notifications/smtp', { signal }),
+  });
+}
+
+export function useUpdateWorkspaceSmtpSettings() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: UpdateWorkspaceSmtpSettingsRequest) =>
+      apiCall('put', '/notifications/smtp', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications', 'smtp'] });
+      void queryClient.invalidateQueries({ queryKey: ['keys'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useClearWorkspaceSmtpSettings() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => apiCall('delete', '/notifications/smtp', {}),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications', 'smtp'] });
+      void queryClient.invalidateQueries({ queryKey: ['keys'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
 
 export function useNotificationChannels(enabled = true) {
   return useQuery({
