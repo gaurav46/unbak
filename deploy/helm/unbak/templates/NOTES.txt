@@ -66,12 +66,13 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      bytes_written=0, and artifact_ids=["noop-<id>"]. In `credentials` mode (default), workers mint
      ML-DSA-65 `unbak_pqt_` tokens via POST /api/auth/login and automatically re-authenticate on HTTP 401
      after 12-hour token expiry or server pod restarts.
-     Supported CLI flags (11): --server-url, --worker-id, --username + --password-file (or --token-file),
+     Supported CLI flags (12): --server-url, --worker-id, --username + --password-file (or --token-file),
      --memory-limit-bytes, --poll-interval-ms (all wired by the chart), optional
      --allow-private-probe-networks (wired when `probes.allowPrivateNetworks=true`, default false),
-     plus optional fail-closed --allowed-backup-dir, --kek-file (falls back to UNBAK_KEK_FILE), and
-     dev-only --allow-loopback-probes (intentionally not wired by the chart; local mssql-bak backup
-     reads fail closed if --allowed-backup-dir is omitted).
+     --heartbeat-interval-ms (supported by the binary, not yet wired by the chart), plus optional
+     fail-closed --allowed-backup-dir, --kek-file (falls back to UNBAK_KEK_FILE), and dev-only
+     --allow-loopback-probes (intentionally not wired by the chart; local mssql-bak backup reads fail
+     closed if --allowed-backup-dir is omitted).
    - Environment variables: unbak-server reads RUST_LOG (plain-text logs; defaults to
      unbak_server=info,warn when unset) and UNBAK_KEK_FILE (loaded via
      InMemoryStore::try_from_env() / FileKekProvider::from_env(); falls back to EphemeralKekProvider
@@ -83,8 +84,9 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      probes). Every other injected variable
      (DATABASE_URL, other UNBAK_*, and OTEL_EXPORTER_OTLP_ENDPOINT; UNBAK_WORKER_ID is only substituted
      by Kubernetes into --worker-id) is ignored.
-   - Shutdown signals: Neither binary handles SIGTERM (both listen only for SIGINT via ctrl_c()).
-     Kubernetes pod termination sends SIGTERM and will wait until terminationGracePeriodSeconds before SIGKILL.
+   - Shutdown signals: unbak-server handles only SIGINT (ctrl_c()), so server pods wait until
+     terminationGracePeriodSeconds before SIGKILL on Kubernetes SIGTERM. unbak-worker handles both
+     SIGINT and Unix SIGTERM for graceful shutdown.
    - Planned (not yet implemented): /metrics endpoint and ServiceMonitor scraping, OTLP tracing export,
      JSON log formatting (UNBAK_LOG_FORMAT), React UI asset serving, and the server DEK re-wrap job.
 
