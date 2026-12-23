@@ -74,7 +74,6 @@ export function defaultPathRulesForAction(action: 'json_mask' | 'xml_mask'): Pat
   ];
 }
 
-
 export const FAKE_KINDS: readonly FakeKind[] = [
   'first_name',
   'last_name',

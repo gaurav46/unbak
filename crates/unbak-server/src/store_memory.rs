@@ -10533,85 +10533,84 @@ impl MetadataStore for InMemoryStore {
                 lower.strip_prefix("run-").unwrap_or(&lower).to_owned()
             })
             .filter(|q| !q.is_empty());
-        let (total, mut page): (usize, Vec<Run>) =
-            if params.status.is_none()
-                && query.is_none()
-                && params.from.is_none()
-                && params.to.is_none()
-            {
-                // Fast path: `runs_by_started_at` and `runs_by_pipeline` stay in sync with
-                // `StoreInner.runs`, so `index.len()` gives the exact total in O(1) time and
-                // we only look up the requested page entries.
-                let total = index.len();
-                let page = if offset < total {
-                    let mut page = Vec::with_capacity(limit.min(total - offset));
-                    for (_, run_id) in index.iter().rev().skip(offset).take(limit) {
-                        if let Some(run) = guard.runs.get(run_id) {
-                            page.push(run.clone());
-                        }
-                    }
-                    page
-                } else {
-                    Vec::new()
-                };
-                (total, page)
-            } else {
-                // `params.normalized()?` guarantees `from <= to`, so `(lower, upper)` is
-                // always a valid `BTreeSet::range` bound. Using `Uuid::nil()` / `Uuid::max()`
-                // ensures runs sharing exact boundary timestamps are never dropped.
-                let lower = params.from.map_or(Bound::Unbounded, |from| {
-                    Bound::Included((from, Uuid::nil()))
-                });
-                let upper = params
-                    .to
-                    .map_or(Bound::Unbounded, |to| Bound::Included((to, Uuid::max())));
-                let mut total: usize = 0;
-                let page_cap = if offset < index.len() {
-                    limit.min(index.len() - offset)
-                } else {
-                    0
-                };
-                let mut page: Vec<Run> = Vec::with_capacity(page_cap);
-                let mut id_buf = [0_u8; 36];
-                if params.status.is_some() || query.is_some() {
-                    for (_, run_id) in index.range((lower, upper)).rev() {
-                        if let Some(ref needle) = query {
-                            let id_str = run_id.hyphenated().encode_lower(&mut id_buf);
-                            if !id_str.contains(needle.as_str()) {
-                                continue;
-                            }
-                        }
-                        if let Some(status) = params.status {
-                            let Some(run) = guard.runs.get(run_id) else {
-                                continue;
-                            };
-                            if run.status != status {
-                                continue;
-                            }
-                            if total >= offset && page.len() < limit {
-                                page.push(run.clone());
-                            }
-                        } else if total >= offset
-                            && page.len() < limit
-                            && let Some(run) = guard.runs.get(run_id)
-                        {
-                            page.push(run.clone());
-                        }
-                        total += 1;
-                    }
-                } else {
-                    for (_, run_id) in index.range((lower, upper)).rev() {
-                        if total >= offset
-                            && page.len() < limit
-                            && let Some(run) = guard.runs.get(run_id)
-                        {
-                            page.push(run.clone());
-                        }
-                        total += 1;
+        let (total, mut page): (usize, Vec<Run>) = if params.status.is_none()
+            && query.is_none()
+            && params.from.is_none()
+            && params.to.is_none()
+        {
+            // Fast path: `runs_by_started_at` and `runs_by_pipeline` stay in sync with
+            // `StoreInner.runs`, so `index.len()` gives the exact total in O(1) time and
+            // we only look up the requested page entries.
+            let total = index.len();
+            let page = if offset < total {
+                let mut page = Vec::with_capacity(limit.min(total - offset));
+                for (_, run_id) in index.iter().rev().skip(offset).take(limit) {
+                    if let Some(run) = guard.runs.get(run_id) {
+                        page.push(run.clone());
                     }
                 }
-                (total, page)
+                page
+            } else {
+                Vec::new()
             };
+            (total, page)
+        } else {
+            // `params.normalized()?` guarantees `from <= to`, so `(lower, upper)` is
+            // always a valid `BTreeSet::range` bound. Using `Uuid::nil()` / `Uuid::max()`
+            // ensures runs sharing exact boundary timestamps are never dropped.
+            let lower = params.from.map_or(Bound::Unbounded, |from| {
+                Bound::Included((from, Uuid::nil()))
+            });
+            let upper = params
+                .to
+                .map_or(Bound::Unbounded, |to| Bound::Included((to, Uuid::max())));
+            let mut total: usize = 0;
+            let page_cap = if offset < index.len() {
+                limit.min(index.len() - offset)
+            } else {
+                0
+            };
+            let mut page: Vec<Run> = Vec::with_capacity(page_cap);
+            let mut id_buf = [0_u8; 36];
+            if params.status.is_some() || query.is_some() {
+                for (_, run_id) in index.range((lower, upper)).rev() {
+                    if let Some(ref needle) = query {
+                        let id_str = run_id.hyphenated().encode_lower(&mut id_buf);
+                        if !id_str.contains(needle.as_str()) {
+                            continue;
+                        }
+                    }
+                    if let Some(status) = params.status {
+                        let Some(run) = guard.runs.get(run_id) else {
+                            continue;
+                        };
+                        if run.status != status {
+                            continue;
+                        }
+                        if total >= offset && page.len() < limit {
+                            page.push(run.clone());
+                        }
+                    } else if total >= offset
+                        && page.len() < limit
+                        && let Some(run) = guard.runs.get(run_id)
+                    {
+                        page.push(run.clone());
+                    }
+                    total += 1;
+                }
+            } else {
+                for (_, run_id) in index.range((lower, upper)).rev() {
+                    if total >= offset
+                        && page.len() < limit
+                        && let Some(run) = guard.runs.get(run_id)
+                    {
+                        page.push(run.clone());
+                    }
+                    total += 1;
+                }
+            }
+            (total, page)
+        };
         if include_partitions {
             for run in &mut page {
                 run.partitions = guard.run_partitions_for(run.id);

@@ -919,6 +919,7 @@ describe('TransformPresetDrawer', () => {
     await user.click(within(dialog).getByRole('button', { name: /clear link group/i }));
     expect(linkGroupInput).toHaveValue('');
     expect(within(dialog).queryByTestId('link-group-siblings')).not.toBeInTheDocument();
+  });
 
   it('renders json_mask Path Rules editor with add, reorder, delete, and lower-env parse error guardrails', async () => {
     const user = userEvent.setup();

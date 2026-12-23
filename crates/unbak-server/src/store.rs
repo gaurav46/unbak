@@ -2597,8 +2597,8 @@ pub fn validate_transform_params(
                 Some("mask_char/keep_last")
             } else if has_tokenize {
                 Some("format_preserving")
-            } else if has_fake {
-                Some("kind")
+            } else if fake_field.is_some() {
+                fake_field
             } else if has_date_shift {
                 Some("max_days/generalize_over_89")
             } else if has_generalize {

@@ -755,106 +755,109 @@ export function TransformPresetDrawer({
                     </div>
                   )
                 ) : (
-                <div className="space-y-1.5">
-                  {previewColumnResult.samples.slice(0, 3).map((pair, idx) => (
-                    <div
-                      key={`${pair.input}-${idx}`}
-                      className="flex items-center justify-between gap-2 font-mono text-xs text-slate-700"
-                    >
-                      <span className="truncate" title={pair.input}>
-                        {pair.input}
-                      </span>
-                      <span className="shrink-0 text-slate-400" aria-hidden="true">
-                        →
-                      </span>
-                      <span
-                        className="truncate font-semibold text-indigo-800"
-                        title={pair.output ?? 'NULL'}
+                  <div className="space-y-1.5">
+                    {previewColumnResult.samples.slice(0, 3).map((pair, idx) => (
+                      <div
+                        key={`${pair.input}-${idx}`}
+                        className="flex items-center justify-between gap-2 font-mono text-xs text-slate-700"
                       >
-                        {previewColumnResult.dropped
-                          ? 'dropped'
-                          : pair.output === null
-                            ? 'NULL'
-                            : pair.output}
-                      </span>
-                    </div>
-                  ))}
-                  {previewColumnResult.warnings.length > 0 && (
-                    <section
-                      aria-label="Policy validation warnings"
-                      data-testid="transform-preset-preview-warnings"
-                      className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
-                    >
-                      <div className="flex items-center gap-1.5 font-semibold text-amber-900">
-                        <AlertTriangle
-                          className="h-3.5 w-3.5 shrink-0 text-amber-700"
-                          aria-hidden="true"
-                        />
-                        <span>Policy validation warnings</span>
+                        <span className="truncate" title={pair.input}>
+                          {pair.input}
+                        </span>
+                        <span className="shrink-0 text-slate-400" aria-hidden="true">
+                          →
+                        </span>
+                        <span
+                          className="truncate font-semibold text-indigo-800"
+                          title={pair.output ?? 'NULL'}
+                        >
+                          {previewColumnResult.dropped
+                            ? 'dropped'
+                            : pair.output === null
+                              ? 'NULL'
+                              : pair.output}
+                        </span>
                       </div>
-                      <ul className="list-disc space-y-1 pl-4 leading-relaxed">
-                        {previewColumnResult.warnings.map((warning, idx) => (
-                          <li key={`${idx}-${warning}`}>{warning}</li>
-                        ))}
-                      </ul>
-                    </section>
-                  )}
-                  {activeLinkGroup && previewResponse && previewResponse.columns.length > 1 && (
-                    <div
-                      data-testid="transform-preset-linked-preview"
-                      className="mt-3 border-t border-slate-200 pt-2.5"
-                    >
-                      <div className="mb-1.5 text-[11px] font-semibold text-slate-700">
-                        Linked preview ({activeLinkGroup})
-                      </div>
-                      <div className="divide-y divide-slate-100 rounded-md border border-slate-200 bg-slate-50/70">
-                        {Array.from(
-                          {
-                            length: Math.min(3, previewResponse.columns[0]?.samples.length ?? 0),
-                          },
-                          (_, rowIdx) => (
-                            <div
-                              key={rowIdx}
-                              className="flex items-center gap-1.5 px-2 py-1 font-mono text-[11px] text-slate-700"
-                            >
-                              {previewResponse.columns.map((colResult, colIdx) => {
-                                const sample = colResult.samples[rowIdx];
-                                const display = colResult.dropped
-                                  ? 'dropped'
-                                  : sample?.output === null || sample?.output === undefined
-                                    ? 'NULL'
-                                    : sample.output;
-                                const isCurrent = colResult.column === columnRule.column;
-                                return (
-                                  <div
-                                    key={colResult.column}
-                                    className="flex min-w-0 flex-1 items-center gap-1.5"
-                                  >
-                                    {colIdx > 0 && (
-                                      <span className="shrink-0 text-slate-300" aria-hidden="true">
-                                        |
-                                      </span>
-                                    )}
-                                    <span
-                                      className={`truncate ${
-                                        isCurrent
-                                          ? 'font-semibold text-indigo-800'
-                                          : 'text-slate-700'
-                                      }`}
-                                      title={`${colResult.column}: ${display}`}
+                    ))}
+                    {previewColumnResult.warnings.length > 0 && (
+                      <section
+                        aria-label="Policy validation warnings"
+                        data-testid="transform-preset-preview-warnings"
+                        className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
+                      >
+                        <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+                          <AlertTriangle
+                            className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                            aria-hidden="true"
+                          />
+                          <span>Policy validation warnings</span>
+                        </div>
+                        <ul className="list-disc space-y-1 pl-4 leading-relaxed">
+                          {previewColumnResult.warnings.map((warning, idx) => (
+                            <li key={`${idx}-${warning}`}>{warning}</li>
+                          ))}
+                        </ul>
+                      </section>
+                    )}
+                    {activeLinkGroup && previewResponse && previewResponse.columns.length > 1 && (
+                      <div
+                        data-testid="transform-preset-linked-preview"
+                        className="mt-3 border-t border-slate-200 pt-2.5"
+                      >
+                        <div className="mb-1.5 text-[11px] font-semibold text-slate-700">
+                          Linked preview ({activeLinkGroup})
+                        </div>
+                        <div className="divide-y divide-slate-100 rounded-md border border-slate-200 bg-slate-50/70">
+                          {Array.from(
+                            {
+                              length: Math.min(3, previewResponse.columns[0]?.samples.length ?? 0),
+                            },
+                            (_, rowIdx) => (
+                              <div
+                                key={rowIdx}
+                                className="flex items-center gap-1.5 px-2 py-1 font-mono text-[11px] text-slate-700"
+                              >
+                                {previewResponse.columns.map((colResult, colIdx) => {
+                                  const sample = colResult.samples[rowIdx];
+                                  const display = colResult.dropped
+                                    ? 'dropped'
+                                    : sample?.output === null || sample?.output === undefined
+                                      ? 'NULL'
+                                      : sample.output;
+                                  const isCurrent = colResult.column === columnRule.column;
+                                  return (
+                                    <div
+                                      key={colResult.column}
+                                      className="flex min-w-0 flex-1 items-center gap-1.5"
                                     >
-                                      {display}
-                                    </span>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          ),
-                        )}
+                                      {colIdx > 0 && (
+                                        <span
+                                          className="shrink-0 text-slate-300"
+                                          aria-hidden="true"
+                                        >
+                                          |
+                                        </span>
+                                      )}
+                                      <span
+                                        className={`truncate ${
+                                          isCurrent
+                                            ? 'font-semibold text-indigo-800'
+                                            : 'text-slate-700'
+                                        }`}
+                                        title={`${colResult.column}: ${display}`}
+                                      >
+                                        {display}
+                                      </span>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            ),
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  )}
-                </div>
+                    )}
+                  </div>
                 )
               ) : (
                 <LoadingStatus as="p" className="text-xs text-slate-500">
@@ -1606,9 +1609,7 @@ export function TransformPresetDrawer({
               const subParams = sub.transform_params ?? null;
               const subGMode = generalizeModeKey(subParams?.mode);
               const subBucket =
-                subParams?.mode &&
-                typeof subParams.mode === 'object' &&
-                'bucket' in subParams.mode
+                subParams?.mode && typeof subParams.mode === 'object' && 'bucket' in subParams.mode
                   ? subParams.mode.bucket
                   : 10;
               const trimmedPath = sub.path.trim();
@@ -1933,17 +1934,13 @@ export function TransformPresetDrawer({
                 disabled={!editable}
                 value={currentParseErrorFallback}
                 onChange={(e) =>
-                  updateSemiStructuredParams(
-                    currentPathRules,
-                    e.target.value as ParseErrorFallback,
-                  )
+                  updateSemiStructuredParams(currentPathRules, e.target.value as ParseErrorFallback)
                 }
                 className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
               >
                 {PARSE_ERROR_FALLBACKS.map((fb) => {
                   const disabledOption =
-                    (isLowerEnvSensitive && fb === 'keep') ||
-                    (isLowerEnvSecret && fb === 'redact');
+                    (isLowerEnvSensitive && fb === 'keep') || (isLowerEnvSecret && fb === 'redact');
                   return (
                     <option key={fb} value={fb} disabled={disabledOption}>
                       {formatParseErrorFallback(fb)}
@@ -1955,8 +1952,8 @@ export function TransformPresetDrawer({
             </label>
             {isLowerEnvSensitive && (
               <p className="text-[11px] text-slate-500">
-                In <span className="font-mono">lower-env</span>, raw passthrough on parse errors
-                is blocked for sensitive columns.
+                In <span className="font-mono">lower-env</span>, raw passthrough on parse errors is
+                blocked for sensitive columns.
               </p>
             )}
           </div>
