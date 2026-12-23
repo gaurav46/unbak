@@ -5715,6 +5715,74 @@ describe('PipelinesRunsScreen', () => {
     ]);
   });
 
+  it('blocks invalid collapsed post-job script submissions in EditPipelineForm, auto-expands the invalid card, and focuses its first invalid field', async () => {
+    const user = userEvent.setup();
+    let patchCalled = false;
+    server.use(
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}`, () => {
+        patchCalled = true;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const editBtn = await screen.findByRole('button', {
+      name: /edit clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(editBtn);
+
+    const form = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+
+    // Add a 3rd script, leave it invalid, then collapse it before submitting.
+    await user.click(within(form).getByRole('button', { name: /add script/i }));
+    const collapseBtn = within(form).getByRole('button', { name: /untitled script #3/i });
+    await user.click(collapseBtn);
+    expect(collapseBtn).toHaveAttribute('aria-expanded', 'false');
+
+    await user.click(within(form).getByRole('button', { name: /save changes/i }));
+
+    expect(patchCalled).toBe(false);
+    expect(collapseBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(within(form).getByText('Script name is required.')).toBeInTheDocument();
+    expect(within(form).getByText('SQL statements are required.')).toBeInTheDocument();
+
+    const nameInputs = within(form).getAllByLabelText(/script name/i);
+    expect(nameInputs[nameInputs.length - 1]).toHaveFocus();
+  });
+
+  it('blocks invalid post-job scripts in CreatePipelineForm and focuses the invalid timeout input', async () => {
+    const user = userEvent.setup();
+    let postCalled = false;
+    server.use(
+      http.post(`${API_BASE}/pipelines`, () => {
+        postCalled = true;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    await user.click(await screen.findByRole('button', { name: /new pipeline/i }));
+    const form = await screen.findByRole('form', { name: /create pipeline/i });
+
+    await user.type(within(form).getByLabelText(/pipeline name/i), 'post-job-validation-pipeline');
+    await user.click(within(form).getByRole('button', { name: /add script/i }));
+
+    await user.type(within(form).getByLabelText(/script name/i), 'Refresh Views');
+    const timeoutInput = within(form).getByLabelText(/timeout \(secs\)/i);
+    await user.clear(timeoutInput);
+    await user.type(within(form).getByLabelText(/sql statements/i), 'SELECT 1;');
+
+    await user.click(within(form).getByRole('button', { name: /create pipeline/i }));
+
+    expect(postCalled).toBe(false);
+    expect(within(form).getByText(/timeout is required/i)).toBeInTheDocument();
+    expect(timeoutInput).toHaveFocus();
+  });
+
   it('renders Post-Job Scripts tab and separates data commit status from post-job failure in RunDetail', async () => {
     const user = userEvent.setup();
     const runId = '00000000-0000-4000-8000-000000009955';
