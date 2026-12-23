@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, Semaphore};
 use unbak_core::{Sensitive, Zeroizing};
 use unbak_keys::{MlDsa65Keypair, MlDsa65VerifyingKey, PQC_SIG_ALGORITHM, PQC_TOKEN_SIG_CONTEXT};
 use uuid::Uuid;
@@ -345,8 +345,9 @@ impl Argon2Limiter {
 }
 
 fn default_waiting_argon2_semaphore() -> &'static Arc<Semaphore> {
-    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(argon2_max_concurrency())))
+    static SEMAPHORE: LazyLock<Arc<Semaphore>> =
+        LazyLock::new(|| Arc::new(Semaphore::new(argon2_max_concurrency())));
+    &SEMAPHORE
 }
 
 async fn run_argon2_blocking_try<F, T>(
@@ -429,8 +430,7 @@ pub fn verify_password(password: &ZeroizingSecret, stored_phc_hash: &str) -> Res
         .map_err(|_| ServerError::Unauthorized("invalid credentials".to_owned()))
 }
 
-static DUMMY_PASSWORD_HASH: OnceLock<String> = OnceLock::new();
-static DUMMY_PASSWORD_HASH_ASYNC_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static DUMMY_PASSWORD_HASH: OnceCell<String> = OnceCell::const_new();
 
 /// Return a cached valid Argon2id PHC hash used for dummy verification when a username is missing
 /// or inactive, equalizing login timing against account-enumeration attacks.
@@ -441,17 +441,12 @@ static DUMMY_PASSWORD_HASH_ASYNC_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLo
 /// # Errors
 /// Returns [`ServerError::Crypto`] or [`ServerError::Internal`] on hashing failure.
 pub async fn dummy_password_hash_async() -> Result<ZeroizingSecret> {
-    if let Some(existing) = DUMMY_PASSWORD_HASH.get() {
-        return Ok(secret_string(existing.as_str()));
-    }
-    let lock = DUMMY_PASSWORD_HASH_ASYNC_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
-    let _guard = lock.lock().await;
-    if let Some(existing) = DUMMY_PASSWORD_HASH.get() {
-        return Ok(secret_string(existing.as_str()));
-    }
-    let dummy_secret = secret_string("unbak-dummy-timing-equalization-sentinel");
-    let computed = hash_password_async(dummy_secret).await?;
-    let stored = DUMMY_PASSWORD_HASH.get_or_init(|| computed);
+    let stored = DUMMY_PASSWORD_HASH
+        .get_or_try_init(|| async {
+            let dummy_secret = secret_string("unbak-dummy-timing-equalization-sentinel");
+            hash_password_async(dummy_secret).await
+        })
+        .await?;
     Ok(secret_string(stored.as_str()))
 }
 
@@ -781,6 +776,33 @@ mod tests {
         let d2 = dummy_password_hash_async().await.expect("dummy async 2");
         assert_eq!(d1.expose_secret().as_str(), d2.expose_secret().as_str());
         assert!(d1.expose_secret().starts_with("$argon2id$"));
+    }
+
+    #[tokio::test]
+    async fn dummy_password_hash_async_concurrent_callers_share_cached_value() {
+        const CALLERS: usize = 8;
+        let barrier = Arc::new(tokio::sync::Barrier::new(CALLERS));
+        let mut handles = Vec::with_capacity(CALLERS);
+        for _ in 0..CALLERS {
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                dummy_password_hash_async()
+                    .await
+                    .expect("concurrent dummy_password_hash_async must succeed")
+            }));
+        }
+
+        let mut results = Vec::with_capacity(CALLERS);
+        for handle in handles {
+            results.push(handle.await.expect("join dummy hash task"));
+        }
+
+        let first = results[0].expose_secret().as_str();
+        assert!(first.starts_with("$argon2id$"));
+        for result in &results[1..] {
+            assert_eq!(result.expose_secret().as_str(), first);
+        }
     }
 
     #[tokio::test]
