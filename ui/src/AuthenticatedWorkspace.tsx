@@ -93,6 +93,7 @@ interface PendingNavigation {
   execute: () => void;
   title: string;
   description: ReactNode;
+  discardLabel: string;
   saveLabel: string;
   canSave: boolean;
   saveDisabledReason?: string;
@@ -248,6 +249,7 @@ function AuthenticatedWorkspaceContent({
       execute,
       title: guard.title,
       description: guard.description,
+      discardLabel: guard.discardLabel ?? 'Discard changes',
       saveLabel: guard.saveLabel ?? 'Save & continue',
       canSave: guard.canSave ?? true,
       saveDisabledReason: guard.saveDisabledReason,
@@ -284,6 +286,7 @@ function AuthenticatedWorkspaceContent({
           execute: () => commitRoute(nextRoute, { replace: true }),
           title: guard.title,
           description: guard.description,
+          discardLabel: guard.discardLabel ?? 'Discard changes',
           saveLabel: guard.saveLabel ?? 'Save & continue',
           canSave: guard.canSave ?? true,
           saveDisabledReason: guard.saveDisabledReason,
@@ -730,7 +733,9 @@ function AuthenticatedWorkspaceContent({
               onRequestNavigation={requestNavigation}
             />
           )}
-          {activeScreen === 'account' && <AccountScreen />}
+          {activeScreen === 'account' && (
+            <AccountScreen onRegisterDirtyGuard={registerDirtyGuard} />
+          )}
         </Suspense>
       </ErrorBoundary>
 
@@ -740,6 +745,7 @@ function AuthenticatedWorkspaceContent({
             open={true}
             title={pendingNav.title}
             description={pendingNav.description}
+            discardLabel={pendingNav.discardLabel}
             saveLabel={pendingNav.saveLabel}
             canSave={pendingNav.canSave}
             saveDisabledReason={pendingNav.saveDisabledReason}

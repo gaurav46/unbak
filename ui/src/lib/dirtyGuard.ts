@@ -5,6 +5,8 @@ export interface WorkspaceDirtyGuard {
   title: string;
   /** Dialog body copy describing the active entity with unsaved edits. */
   description: ReactNode;
+  /** Label for the discard-and-continue action. Defaults to "Discard changes". */
+  discardLabel?: string;
   /** Label for the primary save-and-continue action. Defaults to "Save & continue". */
   saveLabel?: string;
   /** Whether the active form can currently be saved. Defaults to true. */

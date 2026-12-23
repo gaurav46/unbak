@@ -29,6 +29,7 @@ import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
+import type { RegisterDirtyGuard } from '../lib/dirtyGuard';
 
 const TTL_PRESETS = [
   { days: 7, label: '7 days' },
@@ -62,28 +63,36 @@ function formatDate(iso: string): string {
   });
 }
 
-interface ExpiryInfo {
+export interface ExpiryInfo {
   label: string;
   expiringSoon: boolean;
+  expired: boolean;
 }
 
-function getExpiryInfo(tok: ApiTokenSummary, nowMs = Date.now()): ExpiryInfo {
+export function getExpiryInfo(tok: ApiTokenSummary, nowMs = Date.now()): ExpiryInfo {
   const formatted = formatDate(tok.expires_at);
+  if (tok.status === 'expired') {
+    return { label: `${formatted} (Expired)`, expiringSoon: false, expired: true };
+  }
   if (tok.status !== 'active') {
-    return { label: formatted, expiringSoon: false };
+    return { label: formatted, expiringSoon: false, expired: false };
   }
   const expiresMs = Date.parse(tok.expires_at);
   if (Number.isNaN(expiresMs)) {
-    return { label: formatted, expiringSoon: false };
+    return { label: formatted, expiringSoon: false, expired: false };
   }
   const remainingMs = expiresMs - nowMs;
+  if (remainingMs <= 0) {
+    return { label: `${formatted} (Expired)`, expiringSoon: false, expired: true };
+  }
   if (remainingMs < MS_PER_DAY) {
-    return { label: `${formatted} (<1d left)`, expiringSoon: true };
+    return { label: `${formatted} (<1d left)`, expiringSoon: true, expired: false };
   }
   const remainingDays = Math.floor(remainingMs / MS_PER_DAY);
   return {
     label: `${formatted} (${remainingDays}d left)`,
     expiringSoon: remainingDays <= EXPIRING_SOON_DAYS,
+    expired: false,
   };
 }
 
@@ -298,7 +307,11 @@ export function buildCurlExampleSnippet(accessToken: string, serverUrl: string):
   return `curl -fsS -H 'Authorization: Bearer ${accessToken}' '${normalizedUrl}/api/auth/me'`;
 }
 
-export function AccountScreen() {
+interface AccountScreenProps {
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+}
+
+export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {}) {
   const user = useCurrentUser();
   const { hasPermission } = useSession();
   const canExecuteRuns = hasPermission('runs:execute');
@@ -322,6 +335,8 @@ export function AccountScreen() {
   const [confirmingDismiss, setConfirmingDismiss] = useState(false);
   const [permissionsExpanded, setPermissionsExpanded] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [revokedConfirmation, setRevokedConfirmation] = useState<string | null>(null);
+  const [revokedRevealNotice, setRevokedRevealNotice] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
 
   const modalTitleId = useId();
@@ -388,9 +403,63 @@ export function AccountScreen() {
   }, [confirmingDismiss]);
 
   const tokens = tokensQuery.data ?? [];
-  const activeCount = tokens.filter((t) => t.status === 'active').length;
+  const activeCount = tokens.filter(
+    (t) => t.status === 'active' && !getExpiryInfo(t).expired,
+  ).length;
   const atLimit = activeCount >= MAX_ACTIVE_TOKENS;
   const permCount = user.permissions.length;
+
+  // Reconcile any open one-time reveal banner against refreshed token state (e.g. after a
+  // password-change revocation) so a revoked/expired secret is never left on screen.
+  const matchedRevealedToken = revealedToken
+    ? tokensQuery.data?.find((t) => t.id === revealedToken.token.id)
+    : undefined;
+  if (
+    revealedToken !== null &&
+    revokingId !== revealedToken.token.id &&
+    matchedRevealedToken !== undefined &&
+    matchedRevealedToken.status !== 'active'
+  ) {
+    const inactiveName = revealedToken.token.name;
+    const notice =
+      matchedRevealedToken.status === 'expired'
+        ? `Token "${inactiveName}" has expired and is no longer valid.`
+        : `Token "${inactiveName}" was revoked and is no longer valid.`;
+    setRevealedToken(null);
+    setKekFile('');
+    setAllowedBackupDir('');
+    setCopiedMode(null);
+    setHasCopied(false);
+    setCopyError(null);
+    setConfirmingDismiss(false);
+    setRevokedRevealNotice(notice);
+  }
+
+  const hasUncopiedToken = revealedToken !== null && !hasCopied;
+
+  useEffect(() => {
+    if (revealedToken === null && copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  }, [revealedToken]);
+
+  useEffect(() => {
+    if (revokedRevealNotice) {
+      announce(revokedRevealNotice);
+    }
+  }, [announce, revokedRevealNotice]);
+
+  // Warn before closing or reloading the browser tab while an uncopied token secret is visible.
+  useEffect(() => {
+    if (!hasUncopiedToken) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasUncopiedToken]);
 
   function clearRevealedToken() {
     if (copyTimerRef.current !== null) {
@@ -405,6 +474,61 @@ export function AccountScreen() {
     setCopyError(null);
     setConfirmingDismiss(false);
   }
+
+  async function copyTokenForGuard(): Promise<void> {
+    if (!revealedToken) return;
+    const writeText =
+      typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function'
+        ? navigator.clipboard.writeText.bind(navigator.clipboard)
+        : null;
+    if (!writeText) {
+      throw new Error(
+        'Clipboard unavailable. Stay on this page to select and copy the token manually.',
+      );
+    }
+    try {
+      await writeText(revealedToken.access_token);
+    } catch {
+      throw new Error(
+        'Clipboard unavailable. Stay on this page to select and copy the token manually.',
+      );
+    }
+    if (!mountedRef.current) return;
+    setCopyError(null);
+    setHasCopied(true);
+    setConfirmingDismiss(false);
+    announce('API token copied to clipboard.');
+  }
+
+  const clearRevealedTokenRef = useRef(clearRevealedToken);
+  const copyTokenForGuardRef = useRef(copyTokenForGuard);
+  useEffect(() => {
+    clearRevealedTokenRef.current = clearRevealedToken;
+    copyTokenForGuardRef.current = copyTokenForGuard;
+  });
+
+  useEffect(() => {
+    if (!onRegisterDirtyGuard) return;
+    if (!hasUncopiedToken || !revealedToken) {
+      onRegisterDirtyGuard(null);
+      return;
+    }
+    onRegisterDirtyGuard({
+      title: 'Uncopied personal API token',
+      description: (
+        <>
+          You have not copied <strong>{revealedToken.token.name}</strong> yet. Once you leave this
+          page, the token secret will not be shown again.
+        </>
+      ),
+      discardLabel: 'Leave without copying',
+      saveLabel: 'Copy token & continue',
+      canSave: true,
+      discard: () => clearRevealedTokenRef.current(),
+      save: () => copyTokenForGuardRef.current(),
+    });
+    return () => onRegisterDirtyGuard(null);
+  }, [hasUncopiedToken, onRegisterDirtyGuard, revealedToken]);
 
   function selectRevealedTokenText() {
     const el = revealedTokenRef.current;
@@ -462,6 +586,7 @@ export function AccountScreen() {
             copyTimerRef.current = null;
           }
           setRevealedToken(created);
+          setRevokedRevealNotice(null);
           setServerUrl(defaultServerUrl());
           setKekFile('');
           setAllowedBackupDir('');
@@ -596,6 +721,7 @@ export function AccountScreen() {
         clearRevealedToken();
       }
       const msg = `Revoked API token "${tok.name}".`;
+      setRevokedConfirmation(msg);
       announce(msg);
     } catch (err) {
       if (!mountedRef.current) return;
@@ -738,6 +864,54 @@ export function AccountScreen() {
               className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-900"
             >
               {actionError}
+            </div>
+          )}
+
+          {revokedConfirmation && (
+            <div
+              data-testid="revoke-confirmation-banner"
+              className="flex items-center justify-between gap-4 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+                <span className="break-words">{revokedConfirmation}</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss revocation confirmation"
+                onClick={() => {
+                  setRevokedConfirmation(null);
+                  restoreFocusOrFallback(tokensHeadingRef);
+                }}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-emerald-900 hover:bg-emerald-100 transition-colors shrink-0"
+              >
+                <span>Dismiss</span>
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
+          {revokedRevealNotice && (
+            <div
+              data-testid="revoked-token-notice"
+              className="flex items-center justify-between gap-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-950"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-800" aria-hidden="true" />
+                <span className="break-words">{revokedRevealNotice}</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss revoked token notice"
+                onClick={() => {
+                  setRevokedRevealNotice(null);
+                  restoreFocusOrFallback(tokensHeadingRef);
+                }}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100 transition-colors shrink-0"
+              >
+                <span>Dismiss</span>
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
             </div>
           )}
 
@@ -1271,8 +1445,9 @@ export function AccountScreen() {
                 </thead>
                 <tbody className="divide-y divide-outline-variant text-sm">
                   {tokens.map((tok) => {
-                    const isInactive = tok.status !== 'active';
                     const expiry = getExpiryInfo(tok);
+                    const effectiveStatus: ApiTokenStatus = expiry.expired ? 'expired' : tok.status;
+                    const isInactive = effectiveStatus !== 'active';
                     return (
                       <tr
                         key={tok.id}
@@ -1294,7 +1469,9 @@ export function AccountScreen() {
                         </td>
                         <td className="py-4 px-4 text-slate-500">{formatDate(tok.created_at)}</td>
                         <td className="py-4 px-4">
-                          {expiry.expiringSoon ? (
+                          {expiry.expired ? (
+                            <span className="font-medium text-amber-700">{expiry.label}</span>
+                          ) : expiry.expiringSoon ? (
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="font-medium text-amber-700">{expiry.label}</span>
                               <span className="inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
@@ -1306,10 +1483,10 @@ export function AccountScreen() {
                           )}
                         </td>
                         <td className="py-4 px-4">
-                          <TokenStatusBadge status={tok.status} />
+                          <TokenStatusBadge status={effectiveStatus} />
                         </td>
                         <td className="py-4 pl-4 text-right">
-                          {tok.status === 'active' ? (
+                          {effectiveStatus === 'active' ? (
                             <div className="inline-flex justify-end">
                               <InlineConfirmAction
                                 triggerLabel="Revoke"
@@ -1322,7 +1499,7 @@ export function AccountScreen() {
                             </div>
                           ) : (
                             <span className="text-xs font-medium text-slate-500">
-                              {tok.status === 'revoked' ? 'Revoked' : 'Expired'}
+                              {effectiveStatus === 'revoked' ? 'Revoked' : 'Expired'}
                             </span>
                           )}
                         </td>

@@ -10,6 +10,7 @@ import {
   buildTokenFileSnippet,
   escapePosixSingleQuoted,
   formatExpiry,
+  getExpiryInfo,
   isViteDevProxyUrl,
   resolveDefaultServerUrl,
   validateServerUrl,
@@ -110,7 +111,17 @@ describe('AccountScreen', () => {
     await user.click(within(workerRow!).getByRole('button', { name: /^revoke$/i }));
     await user.click(within(workerRow!).getByRole('button', { name: /confirm revoke/i }));
 
-    await screen.findByText(/revoked api token "worker-local-1"/i);
+    const confirmationBanner = await screen.findByTestId('revoke-confirmation-banner');
+    expect(confirmationBanner).toBeVisible();
+    expect(confirmationBanner).toHaveTextContent(/revoked api token "worker-local-1"/i);
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /revoked api token "worker-local-1"/i,
+    );
+    await user.click(
+      within(confirmationBanner).getByRole('button', { name: /dismiss revocation confirmation/i }),
+    );
+    expect(screen.queryByTestId('revoke-confirmation-banner')).not.toBeInTheDocument();
+
     const refreshedWorkerRow = within(screen.getByRole('table'))
       .getByText('worker-local-1')
       .closest('tr');
@@ -711,5 +722,282 @@ describe('AccountScreen', () => {
     expect(within(banner).getByRole('button', { name: /^copy worker snippet$/i })).toBeDisabled();
     expect(within(banner).getByRole('button', { name: /^copy curl example$/i })).toBeEnabled();
     expect(within(banner).getByRole('button', { name: /^copy token$/i })).toBeEnabled();
+  });
+
+  it('guards sidebar navigation and browser Back while an uncopied token banner is open', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockRejectedValueOnce(new DOMException('Denied', 'NotAllowedError'));
+    writeText.mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    renderAppAs('riley.operator', 'account');
+    await screen.findByText('nightly-iceberg-ci');
+
+    // Create an uncopied token.
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const createDialog = screen.getByRole('dialog', { name: /create personal api token/i });
+    await user.type(within(createDialog).getByLabelText(/token name/i), 'guard-nav-token');
+    await user.click(within(createDialog).getByRole('button', { name: /^create token$/i }));
+
+    const banner = await screen.findByTestId('one-time-token-banner');
+    const revealedValue = within(banner).getByTestId('revealed-token-value').textContent ?? '';
+    expect(revealedValue).toMatch(/^unbak_pqt_/);
+
+    // Clicking a sidebar route opens UnsavedChangesDialog with token-specific labels.
+    await user.click(screen.getByRole('link', { name: /connections & snapshots/i }));
+    const guardDialog = await screen.findByRole('dialog', {
+      name: /uncopied personal api token/i,
+    });
+    expect(within(guardDialog).getByRole('button', { name: /^stay$/i })).toBeVisible();
+    expect(
+      within(guardDialog).getByRole('button', { name: /^leave without copying$/i }),
+    ).toBeVisible();
+    expect(
+      within(guardDialog).getByRole('button', { name: /^copy token & continue$/i }),
+    ).toBeVisible();
+
+    // Clipboard failure keeps the dialog open with an inline alert.
+    await user.click(within(guardDialog).getByRole('button', { name: /^copy token & continue$/i }));
+    expect(await within(guardDialog).findByRole('alert')).toHaveTextContent(
+      /clipboard unavailable/i,
+    );
+    expect(screen.getByRole('heading', { name: 'Account Settings', level: 1 })).toBeVisible();
+
+    // Stay keeps the user on Account Settings with the banner intact.
+    await user.click(within(guardDialog).getByRole('button', { name: /^stay$/i }));
+    expect(
+      screen.queryByRole('dialog', { name: /uncopied personal api token/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId('one-time-token-banner')).toBeVisible();
+
+    // Browser Back (popstate) also triggers the navigation guard.
+    window.history.replaceState(null, '', '/connections');
+    fireEvent(window, new PopStateEvent('popstate'));
+    const popstateGuard = await screen.findByRole('dialog', {
+      name: /uncopied personal api token/i,
+    });
+
+    // Copy token & continue copies the secret and completes navigation.
+    await user.click(
+      within(popstateGuard).getByRole('button', { name: /^copy token & continue$/i }),
+    );
+    expect(writeText).toHaveBeenLastCalledWith(revealedValue);
+    expect(await screen.findByRole('heading', { name: /connections/i, level: 2 })).toBeVisible();
+  });
+
+  it('allows Leave without copying and unblocks navigation after copying token, worker snippet, or curl example', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    renderAppAs('riley.operator', 'account');
+    await screen.findByText('nightly-iceberg-ci');
+
+    // Leave without copying clears the guard and navigates.
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    let createDialog = screen.getByRole('dialog', { name: /create personal api token/i });
+    await user.type(within(createDialog).getByLabelText(/token name/i), 'leave-uncopied-token');
+    await user.click(within(createDialog).getByRole('button', { name: /^create token$/i }));
+    await screen.findByTestId('one-time-token-banner');
+
+    await user.click(screen.getByRole('link', { name: /connections & snapshots/i }));
+    const guardDialog = await screen.findByRole('dialog', {
+      name: /uncopied personal api token/i,
+    });
+    await user.click(within(guardDialog).getByRole('button', { name: /^leave without copying$/i }));
+    expect(await screen.findByRole('heading', { name: /connections/i, level: 2 })).toBeVisible();
+    expect(writeText).not.toHaveBeenCalled();
+
+    // Copying via worker snippet or curl example immediately unblocks navigation.
+    for (const [tokenName, buttonName] of [
+      ['copied-worker-tok', /^copy worker snippet$/i],
+      ['copied-curl-tok', /^copy curl example$/i],
+    ] as const) {
+      const signedInRegion = screen.getByRole('region', { name: /signed-in user/i });
+      await user.click(
+        within(signedInRegion).getByRole('button', { name: /^riley\.operator account menu$/i }),
+      );
+      await user.click(
+        within(screen.getByRole('menu', { name: /^account menu$/i })).getByRole('menuitem', {
+          name: /account & api tokens/i,
+        }),
+      );
+      await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
+
+      await user.click(screen.getByRole('button', { name: /create api token/i }));
+      createDialog = screen.getByRole('dialog', { name: /create personal api token/i });
+      await user.type(within(createDialog).getByLabelText(/token name/i), tokenName);
+      await user.click(within(createDialog).getByRole('button', { name: /^create token$/i }));
+
+      const banner = await screen.findByTestId('one-time-token-banner');
+      await user.click(within(banner).getByRole('button', { name: buttonName }));
+      await within(banner).findByRole('button', { name: /^copied$/i });
+
+      await user.click(screen.getByRole('link', { name: /connections & snapshots/i }));
+      expect(
+        screen.queryByRole('dialog', { name: /uncopied personal api token/i }),
+      ).not.toBeInTheDocument();
+      expect(await screen.findByRole('heading', { name: /connections/i, level: 2 })).toBeVisible();
+    }
+  });
+
+  it('attaches a beforeunload warning only while an uncopied token banner is open', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const dispatchBeforeUnload = () => {
+      const event = new Event('beforeunload', { cancelable: true });
+      Object.defineProperty(event, 'returnValue', { writable: true, value: undefined });
+      window.dispatchEvent(event);
+      return event;
+    };
+
+    renderAppAs('riley.operator', 'account');
+    await screen.findByText('nightly-iceberg-ci');
+
+    // No unload warning before creating a token.
+    expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
+
+    // Uncopied token enables beforeunload guard.
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const createDialog = screen.getByRole('dialog', { name: /create personal api token/i });
+    await user.type(within(createDialog).getByLabelText(/token name/i), 'unload-guard-token');
+    await user.click(within(createDialog).getByRole('button', { name: /^create token$/i }));
+    const banner = await screen.findByTestId('one-time-token-banner');
+
+    const blockedEvent = dispatchBeforeUnload();
+    expect(blockedEvent.defaultPrevented).toBe(true);
+    expect(blockedEvent.returnValue).toBe('');
+
+    // Copying clears the beforeunload guard.
+    await user.click(within(banner).getByRole('button', { name: /^copy token$/i }));
+    await within(banner).findByRole('button', { name: /^copied$/i });
+    expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
+  });
+
+  it('clears the revealed token secret and shows a dismissible inline notice when revoked during a password change', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'account');
+    await screen.findByText('nightly-iceberg-ci');
+
+    // Create a token and keep the reveal banner open.
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const createDialog = screen.getByRole('dialog', { name: /create personal api token/i });
+    await user.type(within(createDialog).getByLabelText(/token name/i), 'pw-revoked-token');
+    await user.click(within(createDialog).getByRole('button', { name: /^create token$/i }));
+
+    const banner = await screen.findByTestId('one-time-token-banner');
+    const revealedSecret = within(banner).getByTestId('revealed-token-value').textContent ?? '';
+    expect(revealedSecret).toMatch(/^unbak_pqt_/);
+
+    // Open Change password dialog from the account menu and revoke active personal API tokens.
+    const signedInRegion = screen.getByRole('region', { name: /signed-in user/i });
+    await user.click(
+      within(signedInRegion).getByRole('button', { name: /^riley\.operator account menu$/i }),
+    );
+    await user.click(
+      within(screen.getByRole('menu', { name: /^account menu$/i })).getByRole('menuitem', {
+        name: /change password/i,
+      }),
+    );
+
+    const pwDialog = await screen.findByRole('dialog', { name: /^change password$/i });
+    await user.type(within(pwDialog).getByLabelText(/current password/i), 'demo-password');
+    await user.type(within(pwDialog).getByLabelText(/^new password$/i), 'NewStrongPassword123!');
+    await user.type(
+      within(pwDialog).getByLabelText(/confirm new password/i),
+      'NewStrongPassword123!',
+    );
+    await user.click(within(pwDialog).getByLabelText(/also revoke active personal api tokens/i));
+    await user.click(within(pwDialog).getByRole('button', { name: /update password/i }));
+
+    // Reveal banner clears and switches to a dismissible inline notice without retaining the secret.
+    const notice = await screen.findByTestId('revoked-token-notice');
+    expect(notice).toBeVisible();
+    expect(notice).toHaveTextContent(
+      /token "pw-revoked-token" was revoked and is no longer valid\./i,
+    );
+    expect(screen.queryByTestId('one-time-token-banner')).not.toBeInTheDocument();
+    expect(document.body.textContent ?? '').not.toContain(revealedSecret);
+
+    // Dismissing the notice removes it cleanly.
+    await user.click(within(notice).getByRole('button', { name: /dismiss revoked token notice/i }));
+    expect(screen.queryByTestId('revoked-token-notice')).not.toBeInTheDocument();
+  });
+
+  it('marks past-due active tokens as Expired instead of Expiring soon and hides Revoke', async () => {
+    const fixedNow = Date.parse('2026-12-22T12:00:00Z');
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+
+    const exactExpiryTok = {
+      id: 'tok-exact-expired',
+      name: 'exact-expired',
+      pqc_key_id: 'pqc-token-v1',
+      created_at: '2026-11-22T12:00:00Z',
+      expires_at: '2026-12-22T12:00:00Z',
+      revoked_at: null,
+      status: 'active' as const,
+    };
+    const pastExpiryTok = {
+      id: 'tok-past-expired',
+      name: 'staging-cli',
+      pqc_key_id: 'pqc-token-v1',
+      created_at: '2026-11-15T00:00:00Z',
+      expires_at: '2026-12-22T00:00:00Z',
+      revoked_at: null,
+      status: 'active' as const,
+    };
+
+    expect(getExpiryInfo(exactExpiryTok, fixedNow)).toEqual({
+      label: 'Dec 22, 2026 (Expired)',
+      expiringSoon: false,
+      expired: true,
+    });
+    expect(getExpiryInfo(pastExpiryTok, fixedNow)).toEqual({
+      label: 'Dec 22, 2026 (Expired)',
+      expiringSoon: false,
+      expired: true,
+    });
+    expect(formatExpiry(pastExpiryTok, fixedNow)).toBe('Dec 22, 2026 (Expired)');
+
+    server.use(
+      http.get(`${API_BASE}/auth/tokens`, () =>
+        HttpResponse.json([
+          {
+            id: 'tok-healthy',
+            name: 'prod-backup-worker',
+            pqc_key_id: 'pqc-token-v1',
+            created_at: '2026-12-01T00:00:00Z',
+            expires_at: '2027-03-01T00:00:00Z',
+            revoked_at: null,
+            status: 'active',
+          },
+          pastExpiryTok,
+        ]),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'account');
+    const table = await screen.findByRole('table');
+    const expiredRow = within(table).getByText('staging-cli').closest('tr');
+    expect(expiredRow).not.toBeNull();
+    expect(expiredRow).toHaveTextContent('Dec 22, 2026 (Expired)');
+    expect(expiredRow).not.toHaveTextContent('(<1d left)');
+    expect(within(expiredRow!).queryByText('Expiring soon')).not.toBeInTheDocument();
+    expect(within(expiredRow!).queryByRole('button', { name: /^revoke$/i })).toBeNull();
+    expect(within(expiredRow!).getAllByText('Expired')).toHaveLength(2);
+
+    // Active count excludes past-due expired tokens.
+    expect(screen.getByText(/\(1\/25 active\)/i)).toBeInTheDocument();
   });
 });
