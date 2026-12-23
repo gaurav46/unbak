@@ -2896,36 +2896,56 @@ pub(crate) fn validate_policy_definition_with_lookup(
     }
 
     if let Some(ref sub) = definition.subsetting {
-        if !(1..=100).contains(&sub.sample_percent) {
-            return Err(ServerError::Validation(format!(
-                "subsetting sample_percent must be between 1 and 100 (got {})",
-                sub.sample_percent
-            )));
+        if sub.targets.is_empty() {
+            return Err(ServerError::Validation(
+                "subsetting targets must be non-empty".to_owned(),
+            ));
         }
         if sub.seed_ref.trim().is_empty() {
             return Err(ServerError::Validation(
                 "subsetting seed_ref must be non-empty".to_owned(),
             ));
         }
-        if sub.target_schema.trim().is_empty() || sub.target_table.trim().is_empty() {
-            return Err(ServerError::Validation(
-                "subsetting target_schema and target_table must be non-empty".to_owned(),
-            ));
-        }
-        let target_key = format!("{}.{}", sub.target_schema, sub.target_table);
-        let Some(target_rule) = definition
-            .tables
-            .iter()
-            .find(|t| t.schema_name == sub.target_schema && t.table_name == sub.target_table)
-        else {
-            return Err(ServerError::Validation(format!(
-                "subsetting target table `{target_key}` must be selected in the policy"
-            )));
-        };
-        if target_rule.mode == crate::models::TableMode::Truncate {
-            return Err(ServerError::Validation(format!(
-                "subsetting target table `{target_key}` cannot use `truncate` mode"
-            )));
+        let mut seen_targets: BTreeSet<String> = BTreeSet::new();
+        for target in &sub.targets {
+            if !(1..=100).contains(&target.sample_percent) {
+                return Err(ServerError::Validation(format!(
+                    "subsetting sample_percent must be between 1 and 100 (got {})",
+                    target.sample_percent
+                )));
+            }
+            if target.target_schema.trim().is_empty() || target.target_table.trim().is_empty() {
+                return Err(ServerError::Validation(
+                    "subsetting target_schema and target_table must be non-empty".to_owned(),
+                ));
+            }
+            let target_key = format!("{}.{}", target.target_schema, target.target_table);
+            if !seen_targets.insert(target_key.clone()) {
+                return Err(ServerError::Validation(format!(
+                    "duplicate subsetting target table `{target_key}`"
+                )));
+            }
+            let Some(target_rule) = definition.tables.iter().find(|t| {
+                t.schema_name == target.target_schema && t.table_name == target.target_table
+            }) else {
+                return Err(ServerError::Validation(format!(
+                    "subsetting target table `{target_key}` must be selected in the policy"
+                )));
+            };
+            if target_rule.mode == crate::models::TableMode::Truncate {
+                return Err(ServerError::Validation(format!(
+                    "subsetting target table `{target_key}` cannot use `truncate` mode"
+                )));
+            }
+            if let Some(raw_pred) = target.root_predicate.as_deref().map(str::trim)
+                && !raw_pred.is_empty()
+            {
+                unbak_policy::RowPredicate::parse(raw_pred).map_err(|err| {
+                    ServerError::Validation(format!(
+                        "invalid subsetting root_predicate for `{target_key}`: {err}"
+                    ))
+                })?;
+            }
         }
         if target_rule.mode == crate::models::TableMode::PreserveDestination {
             return Err(ServerError::Validation(format!(
@@ -5611,10 +5631,12 @@ mod tests {
                     },
                 ],
                 subsetting: Some(PolicySubsettingConfig {
-                    target_schema: "dbo".to_owned(),
-                    target_table: "customers".to_owned(),
-                    sample_percent: 10,
-                    root_predicate: None,
+                    targets: vec![crate::models::PolicySubsetTarget {
+                        target_schema: "dbo".to_owned(),
+                        target_table: "customers".to_owned(),
+                        sample_percent: 10,
+                        root_predicate: None,
+                    }],
                     seed_ref: "staging-seed".to_owned(),
                     lookup_mode: LookupTableMode::Full,
                     cycle_break_edges: vec![],
@@ -5623,36 +5645,68 @@ mod tests {
             };
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_ok());
 
-            sub_def.subsetting.as_mut().unwrap().sample_percent = 0;
+            sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = 0;
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
-            sub_def.subsetting.as_mut().unwrap().sample_percent = 101;
+            sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = 101;
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
-            sub_def.subsetting.as_mut().unwrap().sample_percent = 10;
+            sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = 10;
 
             sub_def.subsetting.as_mut().unwrap().seed_ref = "   ".to_owned();
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
             sub_def.subsetting.as_mut().unwrap().seed_ref = "staging-seed".to_owned();
 
-            sub_def.subsetting.as_mut().unwrap().target_table = "audit_logs".to_owned();
+            sub_def.subsetting.as_mut().unwrap().targets[0].target_table = "audit_logs".to_owned();
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
 
-            // PreserveDestination is valid on non-root tables and rejected as the subsetting root.
+            // PreserveDestination is valid on non-root tables and rejected as a subsetting target.
             sub_def.tables[1].mode = TableMode::PreserveDestination;
-            sub_def.subsetting.as_mut().unwrap().target_table = "customers".to_owned();
+            sub_def.subsetting.as_mut().unwrap().targets[0].target_table = "customers".to_owned();
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_ok());
 
-            sub_def.subsetting.as_mut().unwrap().target_table = "audit_logs".to_owned();
+            sub_def.subsetting.as_mut().unwrap().targets[0].target_table = "audit_logs".to_owned();
             let err = validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def)
                 .expect_err("preserve_destination root must fail validation");
-            assert!(
-                err.to_string().contains("preserve_destination"),
-                "unexpected error: {err}"
-            );
+            assert!(err.to_string().contains("preserve_destination"));
+            sub_def.tables[1].mode = TableMode::DeIdentify;
 
-            sub_def.subsetting.as_mut().unwrap().target_table = "missing".to_owned();
+            sub_def.subsetting.as_mut().unwrap().targets[0].target_table = "missing".to_owned();
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
 
-            sub_def.subsetting.as_mut().unwrap().target_table = "customers".to_owned();
+            sub_def.subsetting.as_mut().unwrap().targets[0].target_table = "customers".to_owned();
+
+            // Duplicate target table must be rejected.
+            let dup = sub_def.subsetting.as_ref().unwrap().targets[0].clone();
+            sub_def.subsetting.as_mut().unwrap().targets.push(dup);
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
+            sub_def.subsetting.as_mut().unwrap().targets.pop();
+
+            // Empty targets must be rejected.
+            let saved_target = sub_def.subsetting.as_mut().unwrap().targets.pop().unwrap();
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
+            sub_def
+                .subsetting
+                .as_mut()
+                .unwrap()
+                .targets
+                .push(saved_target);
+
+            // Legacy single-target JSON payload must deserialize and pass validation.
+            let legacy_sub: PolicySubsettingConfig = serde_json::from_value(serde_json::json!({
+                "target_schema": "dbo",
+                "target_table": "customers",
+                "sample_percent": 10,
+                "root_predicate": "id > 0",
+                "seed_ref": "staging-seed",
+                "lookup_mode": "full"
+            }))
+            .expect("legacy payload deserializes");
+            assert_eq!(legacy_sub.targets.len(), 1);
+            assert_eq!(legacy_sub.targets[0].target_table, "customers");
+            assert_eq!(
+                legacy_sub.targets[0].root_predicate.as_deref(),
+                Some("id > 0")
+            );
+
             sub_def
                 .subsetting
                 .as_mut()

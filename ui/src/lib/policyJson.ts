@@ -840,28 +840,101 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
     if (!isRecord(rawSub)) {
       return { ok: false, error: 'Invalid subsetting configuration: expected an object or null.' };
     }
-    if (!isNonEmptyString(rawSub.target_schema) || !isNonEmptyString(rawSub.target_table)) {
+    const hasTargets = hasOwn(rawSub, 'targets') && rawSub.targets !== undefined;
+    const hasLegacy =
+      hasOwn(rawSub, 'target_schema') ||
+      hasOwn(rawSub, 'target_table') ||
+      hasOwn(rawSub, 'sample_percent') ||
+      hasOwn(rawSub, 'root_predicate');
+    if (hasTargets && hasLegacy) {
       return {
         ok: false,
-        error: 'Invalid subsetting: target_schema and target_table must be non-empty strings.',
+        error:
+          'Invalid subsetting: cannot specify both "targets" and legacy scalar fields (target_schema, target_table, sample_percent, root_predicate).',
       };
     }
-    if (
-      typeof rawSub.sample_percent !== 'number' ||
-      !Number.isInteger(rawSub.sample_percent) ||
-      rawSub.sample_percent < 1 ||
-      rawSub.sample_percent > 100
-    ) {
+
+    const targets: NonNullable<PolicyDefinition['subsetting']>['targets'] = [];
+    const seenTargetKeys = new Set<string>();
+
+    const validateAndPushTarget = (
+      rawTarget: Record<string, unknown>,
+      context: string,
+    ): { ok: true } | { ok: false; error: string } => {
+      if (!isNonEmptyString(rawTarget.target_schema) || !isNonEmptyString(rawTarget.target_table)) {
+        return {
+          ok: false,
+          error: `Invalid ${context}: target_schema and target_table must be non-empty strings.`,
+        };
+      }
+      if (
+        typeof rawTarget.sample_percent !== 'number' ||
+        !Number.isInteger(rawTarget.sample_percent) ||
+        rawTarget.sample_percent < 1 ||
+        rawTarget.sample_percent > 100
+      ) {
+        return {
+          ok: false,
+          error: `Invalid ${context}: sample_percent must be an integer between 1 and 100.`,
+        };
+      }
+      if (!isOptionalNullableString(rawTarget.root_predicate)) {
+        return {
+          ok: false,
+          error: `Invalid ${context}: root_predicate must be a string or null.`,
+        };
+      }
+      const targetSchema = rawTarget.target_schema.trim();
+      const targetTable = rawTarget.target_table.trim();
+      const key = `${targetSchema}.${targetTable}`;
+      if (seenTargetKeys.has(key)) {
+        return {
+          ok: false,
+          error: `Invalid subsetting: duplicate target table "${key}".`,
+        };
+      }
+      seenTargetKeys.add(key);
+      targets.push({
+        target_schema: targetSchema,
+        target_table: targetTable,
+        sample_percent: rawTarget.sample_percent,
+        ...(rawTarget.root_predicate !== undefined
+          ? { root_predicate: rawTarget.root_predicate }
+          : {}),
+      });
+      return { ok: true };
+    };
+
+    if (hasTargets) {
+      if (!Array.isArray(rawSub.targets) || rawSub.targets.length === 0) {
+        return {
+          ok: false,
+          error: 'Invalid subsetting: targets must be a non-empty array.',
+        };
+      }
+      for (let i = 0; i < rawSub.targets.length; i += 1) {
+        const entry: unknown = rawSub.targets[i];
+        if (!isRecord(entry)) {
+          return {
+            ok: false,
+            error: `Invalid subsetting.targets[${i}]: expected an object.`,
+          };
+        }
+        const res = validateAndPushTarget(entry, `subsetting.targets[${i}]`);
+        if (!res.ok) return res;
+      }
+    } else if (hasLegacy) {
+      const res = validateAndPushTarget(rawSub, 'subsetting');
+      if (!res.ok) return res;
+    } else {
       return {
         ok: false,
-        error: 'Invalid subsetting: sample_percent must be an integer between 1 and 100.',
+        error: 'Invalid subsetting: targets must be a non-empty array.',
       };
     }
+
     if (!isNonEmptyString(rawSub.seed_ref)) {
       return { ok: false, error: 'Invalid subsetting: seed_ref must be a non-empty string.' };
-    }
-    if (!isOptionalNullableString(rawSub.root_predicate)) {
-      return { ok: false, error: 'Invalid subsetting: root_predicate must be a string or null.' };
     }
     const lookupMode =
       rawSub.lookup_mode === undefined
@@ -957,11 +1030,8 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
       }
     }
     subsetting = {
-      target_schema: rawSub.target_schema.trim(),
-      target_table: rawSub.target_table.trim(),
-      sample_percent: rawSub.sample_percent,
+      targets,
       seed_ref: rawSub.seed_ref.trim(),
-      ...(rawSub.root_predicate !== undefined ? { root_predicate: rawSub.root_predicate } : {}),
       lookup_mode: lookupMode,
       cycle_break_edges: cycleBreakEdges,
       ...(rawSub.virtual_foreign_keys !== undefined

@@ -28,7 +28,7 @@ use unbak_core::{
 use unbak_deid::DeidTransform;
 use unbak_policy::{
     ClassificationLabel, ColumnPolicy, ColumnRule, EnvironmentTag, LookupTableMode, PolicyCompiler,
-    PolicySpec, PolicyState, SubsettingConfig, TableMode, TablePolicy,
+    PolicySpec, PolicyState, RowPredicate, SubsetTarget, SubsettingConfig, TableMode, TablePolicy,
 };
 use unbak_testkit::{CompareOrder, batches_to_ipc_stream, compare_batch_slices};
 use unbak_types::{LogicalType, NativeType, TypeError};
@@ -577,9 +577,11 @@ fn build_policy_and_cls(
             },
         ],
         subsetting: Some(SubsettingConfig {
-            target_table: TableId::new("dbo", "customers"),
-            sample_percent: 10,
-            root_predicate: None,
+            targets: vec![SubsetTarget {
+                target_table: TableId::new("dbo", "customers"),
+                sample_percent: 10,
+                root_predicate: None,
+            }],
             seed_ref: "deterministic-seed-v1".to_owned(),
             lookup_mode,
             cycle_break_edges: vec![],
@@ -1557,4 +1559,223 @@ async fn preserve_destination_skips_source_and_sink_completely_and_reports_zero_
             .unwrap()
             .contains_key(&TableId::new("dbo", "customers"))
     );
+}
+
+#[tokio::test]
+async fn related_parent_and_child_targets_retain_union_and_cascade_to_grandchildren() {
+    let source = Arc::new(MultiTableSyntheticSource::new(4));
+    let policy = PolicySpec {
+        id: "pol-union-e2e".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![
+            TablePolicy {
+                table: TableId::new("dbo", "customers"),
+                mode: TableMode::DeIdentify,
+                columns: vec![
+                    ColumnPolicy::new("customer_id", ColumnRule::Keep),
+                    ColumnPolicy::new("email", ColumnRule::Null),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            },
+            TablePolicy {
+                table: TableId::new("dbo", "orders"),
+                mode: TableMode::DeIdentify,
+                columns: vec![
+                    ColumnPolicy::new("order_id", ColumnRule::Keep),
+                    ColumnPolicy::new("customer_id", ColumnRule::Keep),
+                    ColumnPolicy::new("total_cents", ColumnRule::Keep),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            },
+            TablePolicy {
+                table: TableId::new("dbo", "order_items"),
+                mode: TableMode::DeIdentify,
+                columns: vec![
+                    ColumnPolicy::new("item_id", ColumnRule::Keep),
+                    ColumnPolicy::new("order_id", ColumnRule::Keep),
+                    ColumnPolicy::new("product_id", ColumnRule::Keep),
+                    ColumnPolicy::new("qty", ColumnRule::Keep),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            },
+            TablePolicy {
+                table: TableId::new("dbo", "products"),
+                mode: TableMode::DeIdentify,
+                columns: vec![
+                    ColumnPolicy::new("product_id", ColumnRule::Keep),
+                    ColumnPolicy::new("sku", ColumnRule::Keep),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            },
+        ],
+        // Target 1: 10% of customers.
+        // Target 2: 100% of high-value orders (total_cents >= 15000).
+        // Orders should retain the UNION of orders belonging to kept customers AND orders with total_cents >= 15000.
+        subsetting: Some(SubsettingConfig {
+            targets: vec![
+                SubsetTarget {
+                    target_table: TableId::new("dbo", "customers"),
+                    sample_percent: 10,
+                    root_predicate: None,
+                },
+                SubsetTarget {
+                    target_table: TableId::new("dbo", "orders"),
+                    sample_percent: 100,
+                    root_predicate: Some(RowPredicate::parse("total_cents >= 15000").unwrap()),
+                },
+            ],
+            seed_ref: "union-e2e-seed".to_owned(),
+            lookup_mode: LookupTableMode::ReferencedOnly,
+            cycle_break_edges: vec![],
+            virtual_foreign_keys: vec![],
+        }),
+    };
+    let cls = BTreeMap::from([
+        (
+            TableId::new("dbo", "customers"),
+            BTreeMap::from([
+                ("customer_id".to_owned(), ClassificationLabel::Public),
+                ("email".to_owned(), ClassificationLabel::Pii),
+            ]),
+        ),
+        (
+            TableId::new("dbo", "orders"),
+            BTreeMap::from([
+                ("order_id".to_owned(), ClassificationLabel::Public),
+                ("customer_id".to_owned(), ClassificationLabel::Public),
+                ("total_cents".to_owned(), ClassificationLabel::Public),
+            ]),
+        ),
+        (
+            TableId::new("dbo", "order_items"),
+            BTreeMap::from([
+                ("item_id".to_owned(), ClassificationLabel::Public),
+                ("order_id".to_owned(), ClassificationLabel::Public),
+                ("product_id".to_owned(), ClassificationLabel::Public),
+                ("qty".to_owned(), ClassificationLabel::Public),
+            ]),
+        ),
+        (
+            TableId::new("dbo", "products"),
+            BTreeMap::from([
+                ("product_id".to_owned(), ClassificationLabel::Public),
+                ("sku".to_owned(), ClassificationLabel::Public),
+            ]),
+        ),
+    ]);
+
+    let plan =
+        PolicyCompiler::compile_policy(&policy, &source.catalog, &cls).expect("compile union plan");
+    // Wave 0: customers, Wave 1: orders (union), Wave 2: order_items, Wave 3: products
+    assert_eq!(plan.waves.len(), 4);
+    assert_eq!(
+        plan.waves[0].tables[0].table,
+        TableId::new("dbo", "customers")
+    );
+    assert_eq!(plan.waves[1].tables[0].table, TableId::new("dbo", "orders"));
+
+    let sink = Arc::new(MemoryMultiTableSink::new());
+    let ctx = Ctx::new(
+        RunId::new("run-union-e2e"),
+        Arc::new(ByteBudget::new(16 * 1024 * 1024).unwrap()),
+        CancellationToken::new(),
+    );
+
+    let _report = WorkerRunner::run_policy_plan(
+        &ctx,
+        2,
+        2 * 1024 * 1024,
+        DEFAULT_KEPT_KEY_MEMORY_BUDGET,
+        Arc::clone(&source) as Arc<dyn Source>,
+        Arc::clone(&sink) as Arc<dyn Sink>,
+        &plan,
+        WriteMode::Raw,
+        &BTreeMap::new(),
+    )
+    .await
+    .expect("run union plan");
+
+    let committed = sink.committed.lock().unwrap();
+    let kept_customers =
+        collect_i64_col(&committed[&TableId::new("dbo", "customers")], "customer_id");
+    assert!(!kept_customers.is_empty() && kept_customers.len() < 200);
+
+    let kept_order_ids = collect_i64_col(&committed[&TableId::new("dbo", "orders")], "order_id");
+
+    // Compute expected union directly from source orders data:
+    // keep order if (customer_id in kept_customers) OR (total_cents >= 15000).
+    let mut expected_order_ids = BTreeSet::new();
+    let mut only_from_parent = 0usize;
+    let mut only_from_child_rule = 0usize;
+    let orders_batch = &source.batches_by_table[&TableId::new("dbo", "orders")];
+    let oid = orders_batch
+        .column_by_name("order_id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let cid = orders_batch
+        .column_by_name("customer_id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let total = orders_batch
+        .column_by_name("total_cents")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    for i in 0..orders_batch.num_rows() {
+        let from_parent = kept_customers.contains(&cid.value(i));
+        let from_rule = total.value(i) >= 15_000;
+        if from_parent || from_rule {
+            expected_order_ids.insert(oid.value(i));
+            if from_parent && !from_rule {
+                only_from_parent += 1;
+            } else if from_rule && !from_parent {
+                only_from_child_rule += 1;
+            }
+        }
+    }
+    assert!(
+        only_from_parent > 0,
+        "test must exercise parent-referenced rows not matching child rule"
+    );
+    assert!(
+        only_from_child_rule > 0,
+        "test must exercise child-targeted rows whose parent was not sampled"
+    );
+    assert_eq!(kept_order_ids, expected_order_ids);
+
+    // Grandchild order_items must cascade from the full union set of kept_order_ids.
+    let kept_item_order_ids =
+        collect_i64_col(&committed[&TableId::new("dbo", "order_items")], "order_id");
+    assert!(!kept_item_order_ids.is_empty());
+    assert!(kept_item_order_ids.is_subset(&kept_order_ids));
+    // Verify at least one grandchild item came from a child-rule-only order.
+    let mut expected_item_order_ids = BTreeSet::new();
+    let items_batch = &source.batches_by_table[&TableId::new("dbo", "order_items")];
+    let item_oid = items_batch
+        .column_by_name("order_id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    for i in 0..items_batch.num_rows() {
+        if expected_order_ids.contains(&item_oid.value(i)) {
+            expected_item_order_ids.insert(item_oid.value(i));
+        }
+    }
+    assert_eq!(kept_item_order_ids, expected_item_order_ids);
 }

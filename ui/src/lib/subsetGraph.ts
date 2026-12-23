@@ -29,6 +29,12 @@ interface SubsetPreviewStep {
   role: SubsetPreviewRole;
   waveIndex: number;
   incomingEdges: SubsetPreviewEdge[];
+  /** Configured sample percentage when `role === 'root'`. */
+  samplePercent?: number;
+  /** True when a root target also receives parent FK edges (union semantics). */
+  isUnionTarget?: boolean;
+  /** Parent tables feeding this root target via FK union edges. */
+  unionParentTables?: string[];
 }
 
 interface SubsetPreviewWave {
@@ -173,39 +179,67 @@ export function buildSubsetGraphPreview(
     }
   }
 
-  const targetKey = tableKey(subsetting.target_schema, subsetting.target_table);
-  const targetRule = policyMap.get(targetKey);
-  if (!targetRule) {
+  const targets = subsetting.targets ?? [];
+  if (targets.length === 0) {
     return {
       valid: false,
-      error: `Target table "${targetKey}" is not included in the policy allow-list.`,
+      error: 'Subsetting requires at least one target table.',
       cycle: null,
       cycleEdgeCandidates: [],
       orphanedVirtualFks,
       waves: [],
     };
   }
-  const targetMode = targetRule.mode ?? 'de_identify';
-  if (targetMode === 'truncate') {
-    return {
-      valid: false,
-      error: `Target table "${targetKey}" cannot use Truncate mode.`,
-      cycle: null,
-      cycleEdgeCandidates: [],
-      orphanedVirtualFks,
-      waves: [],
-    };
+
+  const targetMap = new Map<string, { samplePercent: number }>();
+  const targetKeys: string[] = [];
+  for (const target of targets) {
+    const targetKey = tableKey(target.target_schema, target.target_table);
+    if (targetMap.has(targetKey)) {
+      return {
+        valid: false,
+        error: `Duplicate target table "${targetKey}". Each target table can only be listed once.`,
+        cycle: null,
+        cycleEdgeCandidates: [],
+        orphanedVirtualFks,
+        waves: [],
+      };
+    }
+    const targetRule = policyMap.get(targetKey);
+    if (!targetRule) {
+      return {
+        valid: false,
+        error: `Target table "${targetKey}" is not included in the policy allow-list.`,
+        cycle: null,
+        cycleEdgeCandidates: [],
+        orphanedVirtualFks,
+        waves: [],
+      };
+    }
+    if ((targetRule.mode ?? 'de_identify') === 'truncate') {
+      return {
+        valid: false,
+        error: `Target table "${targetKey}" cannot use Truncate mode.`,
+        cycle: null,
+        cycleEdgeCandidates: [],
+        orphanedVirtualFks,
+        waves: [],
+      };
+    }
+    if ((targetRule.mode ?? 'de_identify') === 'preserve_destination') {
+      return {
+        valid: false,
+        error: `Target table "${targetKey}" cannot use Preserve destination mode.`,
+        cycle: null,
+        cycleEdgeCandidates: [],
+        orphanedVirtualFks,
+        waves: [],
+      };
+    }
+    targetMap.set(targetKey, { samplePercent: target.sample_percent });
+    targetKeys.push(targetKey);
   }
-  if (targetMode === 'preserve_destination') {
-    return {
-      valid: false,
-      error: `Target table "${targetKey}" cannot use Preserve destination mode.`,
-      cycle: null,
-      cycleEdgeCandidates: [],
-      orphanedVirtualFks,
-      waves: [],
-    };
-  }
+  const targetSet = new Set<string>(targetKeys);
 
   if (orphanedVirtualFks.length > 0) {
     let error: string;
@@ -367,22 +401,26 @@ export function buildSubsetGraphPreview(
     };
   }
 
-  // Downstream reachability from targetKey (parent -> child).
+  // Downstream reachability from all targetKeys (parent -> child).
   const downstream = new Set<string>();
-  const queue: string[] = [targetKey];
+  const visitedReachable = new Set<string>(targetKeys);
+  const queue: string[] = [...targetKeys];
   let head = 0;
   while (head < queue.length) {
     const curr = queue[head]!;
     head += 1;
     for (const edge of childrenOf.get(curr) ?? []) {
-      if (edge.child !== targetKey && !downstream.has(edge.child)) {
+      if (!targetSet.has(edge.child)) {
         downstream.add(edge.child);
+      }
+      if (!visitedReachable.has(edge.child)) {
+        visitedReachable.add(edge.child);
         queue.push(edge.child);
       }
     }
   }
 
-  const subsetted = new Set<string>([targetKey, ...downstream]);
+  const subsetted = new Set<string>([...targetKeys, ...downstream]);
   const lookupMode: LookupTableMode = subsetting.lookup_mode ?? 'full';
 
   const upstreamLookups = new Set<string>();
@@ -409,7 +447,7 @@ export function buildSubsetGraphPreview(
   }
 
   for (const edge of activeEdges) {
-    if (subsetted.has(edge.parent) && downstream.has(edge.child)) {
+    if (subsetted.has(edge.parent) && subsetted.has(edge.child)) {
       execDeps.get(edge.child)!.add(edge.parent);
       incomingEdges.get(edge.child)!.push({
         fromTable: edge.parent,
@@ -475,7 +513,7 @@ export function buildSubsetGraphPreview(
         role = 'truncate';
       } else if (mode === 'preserve_destination') {
         role = 'preserve_destination';
-      } else if (k === targetKey) {
+      } else if (targetSet.has(k)) {
         role = 'root';
       } else if (downstream.has(k)) {
         role = 'downstream';
@@ -489,12 +527,30 @@ export function buildSubsetGraphPreview(
           nextFrontier.push(dependent);
         }
       }
+      const stepIncoming = incomingEdges.get(k) ?? [];
+      const unionParentTables =
+        role === 'root'
+          ? [
+              ...new Set(
+                stepIncoming
+                  .filter((e) => e.direction === 'parent_to_child')
+                  .map((e) => e.fromTable),
+              ),
+            ].sort()
+          : undefined;
       return {
         table: k,
         mode,
         role,
         waveIndex,
-        incomingEdges: incomingEdges.get(k) ?? [],
+        incomingEdges: stepIncoming,
+        ...(role === 'root'
+          ? {
+              samplePercent: targetMap.get(k)?.samplePercent,
+              isUnionTarget: (unionParentTables?.length ?? 0) > 0,
+              unionParentTables,
+            }
+          : {}),
       };
     });
 

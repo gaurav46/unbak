@@ -365,6 +365,13 @@ describe('parsePolicyImportJson', () => {
     );
     expect(valid.ok).toBe(true);
     if (valid.ok) {
+      expect(valid.definition.subsetting?.targets).toEqual([
+        {
+          target_schema: 'dbo',
+          target_table: 'customers',
+          sample_percent: 10,
+        },
+      ]);
       expect(valid.definition.subsetting?.virtual_foreign_keys).toEqual([
         {
           name: 'vfk_orders_customers',
@@ -377,6 +384,60 @@ describe('parsePolicyImportJson', () => {
         },
       ]);
     }
+
+    const multiTarget = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          { schema_name: 'dbo', table_name: 'customers', columns: [] },
+          { schema_name: 'dbo', table_name: 'orders', columns: [] },
+        ],
+        subsetting: {
+          targets: [
+            { target_schema: 'dbo', target_table: 'customers', sample_percent: 10 },
+            {
+              target_schema: 'dbo',
+              target_table: 'orders',
+              sample_percent: 50,
+              root_predicate: 'total_cents >= 5000',
+            },
+          ],
+          seed_ref: 'seed-multi',
+          lookup_mode: 'full',
+        },
+      }),
+    );
+    expect(multiTarget.ok).toBe(true);
+    if (multiTarget.ok) {
+      expect(multiTarget.definition.subsetting?.targets).toHaveLength(2);
+    }
+
+    const dupTargets = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [{ schema_name: 'dbo', table_name: 'customers', columns: [] }],
+        subsetting: {
+          targets: [
+            { target_schema: 'dbo', target_table: 'customers', sample_percent: 10 },
+            { target_schema: 'dbo', target_table: 'customers', sample_percent: 25 },
+          ],
+          seed_ref: 'seed-dup',
+        },
+      }),
+    );
+    expect(dupTargets.ok).toBe(false);
+
+    const mixedLegacy = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [{ schema_name: 'dbo', table_name: 'customers', columns: [] }],
+        subsetting: {
+          targets: [{ target_schema: 'dbo', target_table: 'customers', sample_percent: 10 }],
+          target_schema: 'dbo',
+          target_table: 'customers',
+          sample_percent: 10,
+          seed_ref: 'seed-mixed',
+        },
+      }),
+    );
+    expect(mixedLegacy.ok).toBe(false);
 
     const mismatched = parsePolicyImportJson(
       JSON.stringify({
