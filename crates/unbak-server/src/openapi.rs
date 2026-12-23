@@ -3,7 +3,7 @@
 //! Served live at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so `ui/`
 //! generates TypeScript types directly from the server contract.
 
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use axum::body::Bytes;
 use serde_json::{Value, json};
@@ -49,7 +49,7 @@ pub fn openapi_json_pretty() -> serde_json::Result<String> {
 }
 
 /// Return the compact OpenAPI 3.1.0 specification as pre-serialized JSON bytes cached in a
-/// process-wide [`OnceLock`].
+/// process-wide [`LazyLock`].
 ///
 /// Subsequent calls return an O(1) reference-counted clone of the shared [`axum::body::Bytes`]
 /// buffer without rebuilding or re-serializing the specification tree.
@@ -57,14 +57,12 @@ pub fn openapi_json_pretty() -> serde_json::Result<String> {
 /// # Errors
 /// Returns an error string only if JSON serialization of the static OpenAPI specification fails.
 pub fn openapi_json_bytes() -> std::result::Result<Bytes, String> {
-    static OPENAPI_JSON_BYTES: OnceLock<std::result::Result<Bytes, String>> = OnceLock::new();
-    OPENAPI_JSON_BYTES
-        .get_or_init(|| {
-            serde_json::to_vec(&build_openapi_spec())
-                .map(Bytes::from)
-                .map_err(|err| err.to_string())
-        })
-        .clone()
+    static OPENAPI_JSON_BYTES: LazyLock<std::result::Result<Bytes, String>> = LazyLock::new(|| {
+        serde_json::to_vec(&build_openapi_spec())
+            .map(Bytes::from)
+            .map_err(|err| err.to_string())
+    });
+    OPENAPI_JSON_BYTES.clone()
 }
 
 fn ref_schema(name: &str) -> Value {
