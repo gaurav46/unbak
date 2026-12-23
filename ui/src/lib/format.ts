@@ -25,7 +25,8 @@ export function formatDuration(seconds: number): string {
   return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
 }
 
-export function formatShortHash(hash: string): string {
+export function formatShortHash(hash: string | null | undefined): string {
+  if (!hash) return '—';
   return hash.length > 16 ? `${hash.slice(0, 12)}…${hash.slice(-4)}` : hash;
 }
 

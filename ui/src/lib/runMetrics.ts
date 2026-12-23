@@ -110,7 +110,7 @@ export function buildTableRollups(
 ): TableRollup[] {
   const groups = new Map<string, RunPartition[]>();
   for (const part of partitions) {
-    const key = `${part.table_schema}.${part.table_name}`;
+    const key = part.table_schema ? `${part.table_schema}.${part.table_name}` : part.table_name;
     const existing = groups.get(key);
     if (existing) {
       existing.push(part);

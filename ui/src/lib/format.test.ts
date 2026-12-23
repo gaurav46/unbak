@@ -77,5 +77,11 @@ describe('format utilities', () => {
         formatShortHash('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'),
       ).toBe('e3b0c44298fc…b855');
     });
+
+    it('returns an em dash for missing or empty hashes', () => {
+      expect(formatShortHash(undefined)).toBe('—');
+      expect(formatShortHash(null)).toBe('—');
+      expect(formatShortHash('')).toBe('—');
+    });
   });
 });

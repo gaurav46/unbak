@@ -3261,6 +3261,8 @@ const RunPartitionRow = memo(function RunPartitionRow({
   const isFailed = p.status === 'failed';
   const canRetryRow = isFailed && canRetryStatus;
   const partElapsed = computeElapsedSeconds(p.started_at, p.finished_at, nowMs);
+  const partitionLabel = p.partition_id || p.id;
+  const tableLabel = p.table_schema ? `${p.table_schema}.${p.table_name}` : p.table_name;
 
   return (
     <div
@@ -3281,12 +3283,13 @@ const RunPartitionRow = memo(function RunPartitionRow({
       }`}
     >
       <div role="cell" aria-colindex={1} className="px-3 py-2 min-w-0">
-        <div className="font-mono font-medium text-slate-900 truncate" title={p.partition_id}>
-          {formatShortHash(p.partition_id)}
+        <div
+          className="font-mono font-medium text-slate-900 truncate"
+          title={partitionLabel || undefined}
+        >
+          {formatShortHash(partitionLabel)}
         </div>
-        <div className="font-mono text-[11px] text-slate-500 truncate">
-          {p.table_schema}.{p.table_name}
-        </div>
+        <div className="font-mono text-[11px] text-slate-500 truncate">{tableLabel}</div>
       </div>
       <div role="cell" aria-colindex={2} className="px-3 py-2 whitespace-nowrap">
         <span
