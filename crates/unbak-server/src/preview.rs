@@ -788,6 +788,9 @@ fn collect_compiler_warnings(
             mode: match table_rule.mode {
                 crate::models::TableMode::DeIdentify => unbak_policy::TableMode::DeIdentify,
                 crate::models::TableMode::Truncate => unbak_policy::TableMode::Truncate,
+                crate::models::TableMode::PreserveDestination => {
+                    unbak_policy::TableMode::PreserveDestination
+                }
             },
             table: table_id,
             entity_binding,

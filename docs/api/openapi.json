@@ -6376,7 +6376,8 @@
           "downstream",
           "upstream_lookup",
           "full",
-          "truncate"
+          "truncate",
+          "preserve_destination"
         ],
         "type": "string"
       },
@@ -6411,7 +6412,8 @@
       "TableMode": {
         "enum": [
           "de_identify",
-          "truncate"
+          "truncate",
+          "preserve_destination"
         ],
         "type": "string"
       },

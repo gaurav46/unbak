@@ -1470,3 +1470,91 @@ async fn wave_prepare_error_aborts_already_prepared_peer_stages() {
         "already-prepared peer stage p1 must be aborted, got {aborted_tables:?}"
     );
 }
+
+#[tokio::test]
+async fn preserve_destination_skips_source_and_sink_completely_and_reports_zero_rows() {
+    let source = Arc::new(MultiTableSyntheticSource::new(2));
+    let sink = Arc::new(MemoryMultiTableSink::new());
+    let (mut policy, cls) = build_policy_and_cls(LookupTableMode::Full);
+
+    let audit_id = TableId::new("dbo", "audit_logs");
+    let audit_policy = policy
+        .tables
+        .iter_mut()
+        .find(|t| t.table == audit_id)
+        .expect("audit_logs policy");
+    audit_policy.mode = TableMode::PreserveDestination;
+
+    let plan = PolicyCompiler::compile_policy(&policy, &source.catalog, &cls).expect("compile");
+
+    let kp = NoopKeyProvider;
+    let mut table_transforms: BTreeMap<TableId, Vec<Arc<dyn Transform>>> = BTreeMap::new();
+    for (tid, tplan) in &plan.tables {
+        let deid = DeidTransform::from_plan(tplan.clone(), &kp)
+            .await
+            .expect("deid");
+        table_transforms.insert(tid.clone(), vec![Arc::new(deid)]);
+    }
+
+    let ctx = Ctx::new(
+        RunId::new("run-preserve-destination-e2e"),
+        Arc::new(ByteBudget::new(16 * 1024 * 1024).unwrap()),
+        CancellationToken::new(),
+    );
+
+    let report = WorkerRunner::run_policy_plan(
+        &ctx,
+        2,
+        8 * 1024 * 1024,
+        DEFAULT_KEPT_KEY_MEMORY_BUDGET,
+        Arc::clone(&source) as Arc<dyn Source>,
+        Arc::clone(&sink) as Arc<dyn Sink>,
+        &plan,
+        WriteMode::Raw,
+        &table_transforms,
+    )
+    .await
+    .expect("run_policy_plan");
+
+    // Zero source.plan and source.read calls for the preserved table.
+    assert_eq!(source.audit_plan_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(source.audit_read_calls.load(Ordering::SeqCst), 0);
+
+    // Zero sink.prepare, sink.write, and sink.commit calls for the preserved table.
+    assert!(
+        !sink.schemas.lock().unwrap().contains_key(&audit_id),
+        "sink.prepare must not be called for PreserveDestination table"
+    );
+    assert!(
+        !sink
+            .staged
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(tid, _)| tid == &audit_id),
+        "sink.write must not be called for PreserveDestination table"
+    );
+    assert!(
+        !sink.committed.lock().unwrap().contains_key(&audit_id),
+        "sink.commit must not be called for PreserveDestination table"
+    );
+
+    // Execution report records PreserveDestination with zero rows, bytes, and partitions.
+    let audit_report = report
+        .table_reports
+        .get(&audit_id)
+        .expect("TableExecutionReport for preserved table");
+    assert_eq!(audit_report.mode, TableMode::PreserveDestination);
+    assert_eq!(audit_report.commit_info.total_rows, 0);
+    assert_eq!(audit_report.commit_info.total_bytes, 0);
+    assert_eq!(audit_report.commit_info.partitions_committed, 0);
+    assert!(audit_report.partition_reports.is_empty());
+
+    // Non-preserved tables still executed and committed normally.
+    assert!(
+        sink.committed
+            .lock()
+            .unwrap()
+            .contains_key(&TableId::new("dbo", "customers"))
+    );
+}

@@ -194,7 +194,10 @@ impl DeidTransform {
     ) -> Result<RecordBatch> {
         self.validate_input_schema(&batch.schema())?;
 
-        if self.plan.mode == TableMode::Truncate {
+        if matches!(
+            self.plan.mode,
+            TableMode::Truncate | TableMode::PreserveDestination
+        ) {
             return Ok(RecordBatch::new_empty(Arc::clone(&self.output_schema)));
         }
 
@@ -1583,5 +1586,61 @@ mod tests {
             DeidTransform::from_plan(bad_cond_plan, &keys).await,
             Err(DeidError::Policy(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn preserve_destination_mode_returns_empty_batch() {
+        use std::collections::BTreeSet;
+        use unbak_core::{Projection, Selection};
+
+        let keys = test_keys().await;
+        let table = TableId::new("dbo", "billing_archive");
+        let plan = CompiledTablePlan {
+            policy_id: "pol-preserve".to_owned(),
+            policy_version: 1,
+            environment: EnvironmentTag::LowerEnv,
+            table: table.clone(),
+            mode: TableMode::PreserveDestination,
+            selection: Selection {
+                table,
+                projection: Projection::new(vec!["invoice_id".to_owned()]).expect("projection"),
+                row_predicate: None,
+            },
+            output_columns: vec![CompiledColumnPlan {
+                name: "invoice_id".to_owned(),
+                source_type: LogicalType::Utf8,
+                output_type: LogicalType::Utf8,
+                nullable: false,
+                classification: ClassificationLabel::Public,
+                rule: ColumnRule::Keep,
+                entity_type: None,
+                entity_key_column: None,
+                link_group: None,
+            }],
+            hidden_columns: vec![],
+            exclude_predicates: vec![],
+            conditional_rules: vec![],
+            entity_binding: None,
+            required_key_refs: BTreeSet::new(),
+        };
+
+        let transform = DeidTransform::from_plan(plan, &keys)
+            .await
+            .expect("from_plan");
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "invoice_id",
+            DataType::Utf8,
+            false,
+        )]));
+        let input = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringArray::from(vec!["inv-1", "inv-2"]))],
+        )
+        .expect("input batch");
+
+        let out = transform.apply_inner(&input).expect("apply_inner");
+        assert_eq!(out.num_rows(), 0);
+        assert_eq!(out.num_columns(), 1);
+        assert_eq!(out.schema().field(0).name(), "invoice_id");
     }
 }

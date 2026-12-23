@@ -2232,13 +2232,13 @@ impl Transform for ForeignKeyFilterTransform {
 pub struct TableExecutionReport {
     /// Table identifier.
     pub table: TableId,
-    /// Execution mode (`DeIdentify` or `Truncate`).
+    /// Execution mode (`DeIdentify`, `Truncate`, or `PreserveDestination`).
     pub mode: TableMode,
     /// Wave index in which this table executed.
     pub wave_index: usize,
-    /// Sink commit metadata.
+    /// Sink commit metadata (zeroed for `PreserveDestination` tables, which skip sink commits).
     pub commit_info: CommitInfo,
-    /// Per-partition execution reports (empty for `Truncate` tables).
+    /// Per-partition execution reports (empty for `Truncate` and `PreserveDestination` tables).
     pub partition_reports: Vec<PartitionExecutionReport>,
 }
 
@@ -2260,6 +2260,9 @@ enum ValidatedWaveStep {
         table: TableId,
         target_schema: TargetSchema,
     },
+    PreserveDestination {
+        table: TableId,
+    },
     DeIdentify {
         table: TableId,
         selection: Selection,
@@ -2279,6 +2282,7 @@ struct PreparedDeIdentifyTable {
 
 enum PrepareStepOutcome {
     Truncated(TableExecutionReport),
+    Preserved(TableExecutionReport),
     DeIdentify {
         step_idx: usize,
         prepared: PreparedDeIdentifyTable,
@@ -2325,6 +2329,12 @@ fn validate_wave_steps(
             });
             continue;
         }
+        if step.mode == TableMode::PreserveDestination {
+            validated.push(ValidatedWaveStep::PreserveDestination {
+                table: step.table.clone(),
+            });
+            continue;
+        }
 
         let mut chain: Vec<Arc<dyn Transform>> = Vec::new();
         match &step.role {
@@ -2363,7 +2373,9 @@ fn validate_wave_steps(
                     Arc::clone(key_store),
                 )));
             }
-            SubsetTableRole::Full | SubsetTableRole::Truncate => {}
+            SubsetTableRole::Full
+            | SubsetTableRole::Truncate
+            | SubsetTableRole::PreserveDestination => {}
         }
 
         if let Some(extra) = table_transforms.get(&step.table) {
@@ -2545,6 +2557,20 @@ async fn prepare_wave_steps(
                             partition_reports: Vec::new(),
                         }));
                     }
+                    ValidatedWaveStep::PreserveDestination { table } => {
+                        outcomes.push(PrepareStepOutcome::Preserved(TableExecutionReport {
+                            table,
+                            mode: TableMode::PreserveDestination,
+                            wave_index,
+                            commit_info: CommitInfo {
+                                commit_id: String::new(),
+                                partitions_committed: 0,
+                                total_rows: 0,
+                                total_bytes: 0,
+                            },
+                            partition_reports: Vec::new(),
+                        }));
+                    }
                     ValidatedWaveStep::DeIdentify {
                         table,
                         selection,
@@ -2589,7 +2615,8 @@ async fn prepare_wave_steps(
         |outcomes| {
             for outcome in outcomes {
                 match outcome {
-                    PrepareStepOutcome::Truncated(report) => truncated_reports.push(report),
+                    PrepareStepOutcome::Truncated(report)
+                    | PrepareStepOutcome::Preserved(report) => truncated_reports.push(report),
                     PrepareStepOutcome::DeIdentify { step_idx, prepared } => {
                         prepared_indexed.push((step_idx, prepared));
                     }
@@ -2868,6 +2895,9 @@ impl WorkerRunner {
     ///
     /// - Tables in [`TableMode::Truncate`] skip `source.plan` and `source.read` entirely,
     ///   preparing the sink with the exact compiled Arrow output schema and committing zero rows.
+    /// - Tables in [`TableMode::PreserveDestination`] skip `source.plan`, `source.read`,
+    ///   `sink.prepare`, `sink.write`, and `sink.commit` entirely, leaving existing destination
+    ///   rows untouched and emitting a zero-row [`TableExecutionReport`].
     /// - Independent tables within each [`unbak_policy::ExecutionWave`] overlap planning, sink
     ///   preparation, truncate commits, partition execution, table commits, and key-set sealing
     ///   across a shared bounded pool of `worker_count` workers while preserving deterministic

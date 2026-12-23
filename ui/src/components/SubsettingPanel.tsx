@@ -92,6 +92,8 @@ function roleBadgeClass(role: SubsetPreviewRole): string {
       return 'bg-emerald-100 text-emerald-800 border-emerald-200';
     case 'truncate':
       return 'bg-amber-100 text-amber-900 border-amber-200';
+    case 'preserve_destination':
+      return 'bg-sky-100 text-sky-900 border-sky-200';
     case 'full':
       return 'bg-slate-100 text-slate-700 border-slate-200';
   }
@@ -107,6 +109,8 @@ function roleLabel(role: SubsetPreviewRole, samplePercent: number): string {
       return 'Lookup (referenced)';
     case 'truncate':
       return 'Truncate (0 rows)';
+    case 'preserve_destination':
+      return 'Preserved';
     case 'full':
       return 'Full copy';
   }
@@ -130,7 +134,10 @@ function provenanceLabel(provenance: PolicySubsetEstimateResponse['provenance'])
 }
 
 function formatTableRowFlow(est: TableSubsetEstimate): string {
-  const approx = est.role === 'full' || est.role === 'truncate' ? '' : '~';
+  const approx =
+    est.role === 'full' || est.role === 'truncate' || est.role === 'preserve_destination'
+      ? ''
+      : '~';
   const src = est.source_rows != null ? formatNumber(est.source_rows) : 'Unknown';
   const out =
     est.estimated_output_rows != null
@@ -143,7 +150,10 @@ function formatTableRowFlow(est: TableSubsetEstimate): string {
 }
 
 function formatTableByteFlow(est: TableSubsetEstimate): string {
-  const approx = est.role === 'full' || est.role === 'truncate' ? '' : '~';
+  const approx =
+    est.role === 'full' || est.role === 'truncate' || est.role === 'preserve_destination'
+      ? ''
+      : '~';
   const src = est.source_bytes != null ? formatBytes(est.source_bytes) : 'Unknown';
   const out =
     est.estimated_output_bytes != null
@@ -604,7 +614,12 @@ function CascadePreviewBody({
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {tableRows.map((row) => {
-                    const approx = row.role === 'full' || row.role === 'truncate' ? '' : '~';
+                    const approx =
+                      row.role === 'full' ||
+                      row.role === 'truncate' ||
+                      row.role === 'preserve_destination'
+                        ? ''
+                        : '~';
                     return (
                       <tr key={row.table_ref} className="hover:bg-slate-50/60">
                         <td className="px-3 py-2 font-mono font-medium text-slate-900">
@@ -738,7 +753,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
   snapshotId = null,
 }: SubsettingPanelProps) {
   const eligibleTargets = useMemo(
-    () => tables.filter((t) => (t.mode ?? 'de_identify') !== 'truncate'),
+    () => tables.filter((t) => (t.mode ?? 'de_identify') === 'de_identify'),
     [tables],
   );
 
@@ -1053,14 +1068,17 @@ export const SubsettingPanel = memo(function SubsettingPanel({
     ? `${subsetting.target_schema}.${subsetting.target_table}`
     : '';
 
-  const invalidTargetReason = useMemo<'removed' | 'truncated' | null>(() => {
+  const invalidTargetReason = useMemo<'removed' | 'truncated' | 'preserved' | null>(() => {
     if (!subsetting) return null;
     const targetKey = `${subsetting.target_schema}.${subsetting.target_table}`;
     if (eligibleTargets.some((t) => tableKey(t) === targetKey)) {
       return null;
     }
     const matchingTable = tables.find((t) => tableKey(t) === targetKey);
-    return (matchingTable?.mode ?? 'de_identify') === 'truncate' ? 'truncated' : 'removed';
+    const mode = matchingTable?.mode ?? 'de_identify';
+    if (mode === 'truncate') return 'truncated';
+    if (mode === 'preserve_destination') return 'preserved';
+    return 'removed';
   }, [subsetting, eligibleTargets, tables]);
 
   const isDraftChildMissing = Boolean(vfkDraft && !policyTableKeys.has(vfkDraft.childTableKey));

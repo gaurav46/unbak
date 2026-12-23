@@ -3371,7 +3371,7 @@ export interface components {
         /** @enum {string} */
         SubsetEstimateProvenance: "catalog_heuristic" | "run_calibrated";
         /** @enum {string} */
-        SubsetEstimateRole: "root" | "downstream" | "upstream_lookup" | "full" | "truncate";
+        SubsetEstimateRole: "root" | "downstream" | "upstream_lookup" | "full" | "truncate" | "preserve_destination";
         /** @enum {string} */
         SuggestionStatus: "pending" | "accepted" | "rejected" | "overridden";
         SystemStatusResponse: {
@@ -3380,7 +3380,7 @@ export interface components {
             storage_mode: string;
         };
         /** @enum {string} */
-        TableMode: "de_identify" | "truncate";
+        TableMode: "de_identify" | "truncate" | "preserve_destination";
         TablePrivacySummary: {
             at_risk_column_names: string[];
             at_risk_columns: number;

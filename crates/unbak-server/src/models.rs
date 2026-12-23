@@ -2249,6 +2249,8 @@ pub enum TableMode {
     DeIdentify,
     /// Skip source row scanning and emit an empty table matching the allow-listed output schema.
     Truncate,
+    /// Skip source row scanning and sink writes, leaving existing destination rows untouched.
+    PreserveDestination,
 }
 
 /// Strategy for upstream lookup tables referenced by subsetted tables.
@@ -2325,7 +2327,7 @@ pub struct PolicyTableRule {
     pub schema_name: String,
     /// Source table name.
     pub table_name: String,
-    /// Table execution mode (`de_identify` by default, or `truncate` for schema-only zero rows).
+    /// Table execution mode (`de_identify` by default, `truncate` for schema-only zero rows, or `preserve_destination` to leave destination rows untouched).
     #[serde(default)]
     pub mode: TableMode,
     /// Optional primary entity type name.
@@ -2883,6 +2885,8 @@ pub enum SubsetEstimateRole {
     Full,
     /// Truncated table (schema-only, zero output rows).
     Truncate,
+    /// Preserved destination table (source reads and sink writes skipped, zero output rows).
+    PreserveDestination,
 }
 
 /// Request body for `POST /api/policies/{id}/subset-estimate`.
@@ -2915,7 +2919,7 @@ pub struct TableSubsetEstimate {
     pub table_ref: String,
     /// Zero-based topological execution wave index.
     pub wave_index: u32,
-    /// Table execution mode (`de_identify` or `truncate`).
+    /// Table execution mode (`de_identify`, `truncate`, or `preserve_destination`).
     pub mode: TableMode,
     /// Canonical subsetting role for this table.
     pub role: SubsetEstimateRole,
