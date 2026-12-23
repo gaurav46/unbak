@@ -109,18 +109,7 @@ export function ApprovalsScreen({
     versionId: selectedVersionId,
     enabled: canReadCatalog,
   });
-  const queuePolicies = useMemo(() => entries.map((entry) => entry.policy), [entries]);
-  const hasApprovedQueueEntry = useMemo(
-    () => entries.some((entry) => entry.current.version.state === 'approved'),
-    [entries],
-  );
-  const governanceReadiness = useGovernanceStageReadiness({
-    enabled: canReadCatalog,
-    fetchPolicies: false,
-    policiesOverride: queuePolicies,
-    hasApprovedPolicyOverride: hasApprovedQueueEntry,
-    policiesReadyOverride: !isLoading,
-  });
+  const governanceReadiness = useGovernanceStageReadiness({ enabled: canReadCatalog });
   const handleSelectStage = resolveStageSelectHandler(onSelectScreen, onNavigate);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [lastDecidedId, setLastDecidedId] = useState<string | null>(null);
