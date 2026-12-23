@@ -7,7 +7,18 @@ import {
   type RefObject,
   type SubmitEvent,
 } from 'react';
-import { AlertTriangle, BookmarkPlus, Pencil, Trash2, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  BookmarkPlus,
+  ChevronDown,
+  ChevronRight,
+  Pencil,
+  Plus,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
   useCreateTransformPreset,
@@ -20,6 +31,8 @@ import type {
   FakeKind,
   GeneralizeMode,
   LogicalTypeParam,
+  ParseErrorFallback,
+  PathRuleParam,
   PolicyColumnRule,
   PolicyEnvironment,
   PolicyTableRule,
@@ -31,8 +44,12 @@ import { POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
 import {
   actionSupportsKeyName,
   applyRuleActionChange,
+  defaultPathRulesForAction,
   FAKE_KINDS,
   formatFakeKind,
+  formatParseErrorFallback,
+  LEAF_COLUMN_ACTIONS,
+  PARSE_ERROR_FALLBACKS,
   sanitizeTransformParamsForAction,
   SIMPLE_CAST_TYPES,
   validateLinkGroupName,
@@ -104,6 +121,17 @@ function cloneParams(params: TransformParams | null | undefined): TransformParam
   return JSON.parse(JSON.stringify(params)) as TransformParams;
 }
 
+function formatPreviewPayload(raw: string, action: ColumnAction): string {
+  if (action === 'json_mask') {
+    try {
+      return JSON.stringify(JSON.parse(raw), null, 2);
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+}
+
 export function TransformPresetDrawer({
   policyId,
   snapshotId,
@@ -145,6 +173,7 @@ export function TransformPresetDrawer({
   const [presetDescription, setPresetDescription] = useState('');
   const [presetError, setPresetError] = useState<string | null>(null);
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
+  const [payloadPreviewOpen, setPayloadPreviewOpen] = useState(true);
   const [invalidLinkGroupDraft, setInvalidLinkGroupDraft] = useState<{
     column: string;
     value: string;
@@ -502,6 +531,81 @@ export function TransformPresetDrawer({
     }
   };
 
+  const isSemiStructured = columnRule.action === 'json_mask' || columnRule.action === 'xml_mask';
+  const isLowerEnvSensitive =
+    environment === 'lower-env' &&
+    (columnRule.classification === 'phi.direct' ||
+      columnRule.classification === 'free_text_possible_phi' ||
+      columnRule.classification === 'secret');
+  const isLowerEnvSecret = environment === 'lower-env' && columnRule.classification === 'secret';
+
+  const currentPathRules: PathRuleParam[] =
+    isSemiStructured && params?.path_rules && params.path_rules.length > 0
+      ? params.path_rules
+      : isSemiStructured
+        ? defaultPathRulesForAction(columnRule.action as 'json_mask' | 'xml_mask')
+        : [];
+  const currentParseErrorFallback: ParseErrorFallback = params?.on_parse_error ?? 'null';
+
+  const updateSemiStructuredParams = (
+    nextRules: PathRuleParam[],
+    nextFallback: ParseErrorFallback = currentParseErrorFallback,
+  ) => {
+    updateParams({
+      path_rules: nextRules,
+      on_parse_error: nextFallback,
+    });
+  };
+
+  const handleAddPathRule = () => {
+    if (!isSemiStructured) return;
+    const defaultPath =
+      columnRule.action === 'json_mask' ? '$.patient.name' : '/record/patient/name';
+    updateSemiStructuredParams([
+      ...currentPathRules,
+      {
+        path: defaultPath,
+        action: 'redact',
+        transform_params: { mask_char: '*', keep_last: 4 },
+      },
+    ]);
+  };
+
+  const handleUpdatePathRule = (index: number, patch: Partial<PathRuleParam>) => {
+    const next = currentPathRules.map((rule, i) => {
+      if (i !== index) return rule;
+      const merged: PathRuleParam = { ...rule, ...patch };
+      if (patch.action && patch.action !== rule.action) {
+        const sanitizedSub = sanitizeTransformParamsForAction(
+          patch.action,
+          merged.transform_params,
+        );
+        merged.transform_params = sanitizedSub ?? undefined;
+        if (!actionSupportsKeyName(patch.action)) {
+          delete merged.key_name;
+        }
+      }
+      return merged;
+    });
+    updateSemiStructuredParams(next);
+  };
+
+  const handleMovePathRule = (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= currentPathRules.length) return;
+    const next = [...currentPathRules];
+    const [moved] = next.splice(index, 1);
+    if (!moved) return;
+    next.splice(target, 0, moved);
+    updateSemiStructuredParams(next);
+  };
+
+  const handleDeletePathRule = (index: number) => {
+    if (currentPathRules.length <= 1) return;
+    const next = currentPathRules.filter((_, i) => i !== index);
+    updateSemiStructuredParams(next);
+  };
+
   return (
     <ModalDialog
       open
@@ -512,7 +616,7 @@ export function TransformPresetDrawer({
       preventClose={Boolean(presetFormMode) || effectiveConfirmingDelete}
       dialogTestId="transform-preset-drawer"
       backdropClassName="fixed inset-0 z-50 flex justify-end bg-slate-900/25"
-      className="flex h-full w-full max-w-[360px] flex-col border-l border-slate-200 bg-white shadow-2xl"
+      className={`flex h-full w-full ${isSemiStructured ? 'max-w-[460px]' : 'max-w-[360px]'} flex-col border-l border-slate-200 bg-white shadow-2xl`}
       header={
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <div className="min-w-0">
@@ -553,9 +657,25 @@ export function TransformPresetDrawer({
           >
             <div className="rounded-lg border border-slate-200 bg-white p-3">
               <div className="mb-2 flex items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600">
-                  Live preview
-                </span>
+                {isSemiStructured ? (
+                  <button
+                    type="button"
+                    aria-expanded={payloadPreviewOpen}
+                    onClick={() => setPayloadPreviewOpen((prev) => !prev)}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-slate-600 hover:text-slate-900"
+                  >
+                    {payloadPreviewOpen ? (
+                      <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    Live payload preview
+                  </button>
+                ) : (
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                    Live preview
+                  </span>
+                )}
                 <div className="flex items-center gap-1.5">
                   <span
                     role="status"
@@ -584,6 +704,57 @@ export function TransformPresetDrawer({
                   {errorMessage(previewError)}
                 </p>
               ) : previewColumnResult ? (
+                isSemiStructured ? (
+                  payloadPreviewOpen && (
+                    <div className="space-y-2.5" data-testid="semi-structured-payload-preview">
+                      {previewColumnResult.samples.slice(0, 1).map((pair, idx) => (
+                        <div
+                          key={`payload-${idx}`}
+                          className="grid grid-cols-1 gap-2 sm:grid-cols-2"
+                        >
+                          <div className="space-y-1">
+                            <span className="block text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                              Before
+                            </span>
+                            <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap break-all rounded-md border border-slate-200 bg-slate-50 p-2 font-mono text-[11px] leading-relaxed text-slate-700">
+                              {formatPreviewPayload(pair.input, columnRule.action)}
+                            </pre>
+                          </div>
+                          <div className="space-y-1">
+                            <span className="block text-[10px] font-semibold uppercase tracking-wider text-indigo-700">
+                              After
+                            </span>
+                            <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap break-all rounded-md border border-indigo-200 bg-indigo-50/50 p-2 font-mono text-[11px] leading-relaxed text-indigo-900">
+                              {pair.output === null
+                                ? 'NULL'
+                                : formatPreviewPayload(pair.output, columnRule.action)}
+                            </pre>
+                          </div>
+                        </div>
+                      ))}
+                      {previewColumnResult.warnings.length > 0 && (
+                        <section
+                          aria-label="Policy validation warnings"
+                          data-testid="transform-preset-preview-warnings"
+                          className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
+                        >
+                          <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+                            <AlertTriangle
+                              className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                              aria-hidden="true"
+                            />
+                            <span>Policy validation warnings</span>
+                          </div>
+                          <ul className="list-disc space-y-1 pl-4 leading-relaxed">
+                            {previewColumnResult.warnings.map((warning, idx) => (
+                              <li key={`${idx}-${warning}`}>{warning}</li>
+                            ))}
+                          </ul>
+                        </section>
+                      )}
+                    </div>
+                  )
+                ) : (
                 <div className="space-y-1.5">
                   {previewColumnResult.samples.slice(0, 3).map((pair, idx) => (
                     <div
@@ -684,6 +855,7 @@ export function TransformPresetDrawer({
                     </div>
                   )}
                 </div>
+                )
               ) : (
                 <LoadingStatus as="p" className="text-xs text-slate-500">
                   Loading sample preview…
@@ -1394,6 +1566,402 @@ export function TransformPresetDrawer({
         </div>
       )}
 
+      {isSemiStructured && (
+        <div data-testid="semi-structured-path-rules" className="space-y-4">
+          {/* Path Rules Header */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                  Path rules
+                </span>
+                <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
+                  {currentPathRules.length} {currentPathRules.length === 1 ? 'rule' : 'rules'}
+                </span>
+              </div>
+              {editable && (
+                <OutlinedButton
+                  type="button"
+                  data-testid="add-path-rule-button"
+                  onClick={handleAddPathRule}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium"
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  Add rule
+                </OutlinedButton>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Evaluated in order using{' '}
+              {columnRule.action === 'json_mask'
+                ? 'JSONPath (e.g. $.patient.ssn)'
+                : 'XPath (e.g. /record/patient/ssn)'}
+              . Nested semi-structured rules are not allowed.
+            </p>
+          </div>
+
+          {/* Ordered Path Rule Cards */}
+          <div className="space-y-2.5">
+            {currentPathRules.map((sub, idx) => {
+              const subParams = sub.transform_params ?? null;
+              const subGMode = generalizeModeKey(subParams?.mode);
+              const subBucket =
+                subParams?.mode &&
+                typeof subParams.mode === 'object' &&
+                'bucket' in subParams.mode
+                  ? subParams.mode.bucket
+                  : 10;
+              const trimmedPath = sub.path.trim();
+              const pathSyntaxHint =
+                trimmedPath.length === 0
+                  ? 'Path expression is required.'
+                  : columnRule.action === 'json_mask' && !trimmedPath.startsWith('$')
+                    ? 'JSONPath must start with `$`.'
+                    : columnRule.action === 'xml_mask' && !trimmedPath.startsWith('/')
+                      ? 'XPath must start with `/`.'
+                      : null;
+
+              return (
+                <div
+                  key={`path-rule-${idx}`}
+                  data-testid={`path-rule-${idx}`}
+                  className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+                      #{idx + 1}
+                    </span>
+                    {editable && (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          aria-label={`Move path rule ${idx + 1} up`}
+                          disabled={idx === 0}
+                          onClick={() => handleMovePathRule(idx, -1)}
+                          className="rounded p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 disabled:opacity-35"
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Move path rule ${idx + 1} down`}
+                          disabled={idx === currentPathRules.length - 1}
+                          onClick={() => handleMovePathRule(idx, 1)}
+                          className="rounded p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 disabled:opacity-35"
+                        >
+                          <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Delete path rule ${idx + 1}`}
+                          disabled={currentPathRules.length <= 1}
+                          onClick={() => handleDeletePathRule(idx)}
+                          className="rounded p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-35"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-slate-700">
+                      {columnRule.action === 'json_mask'
+                        ? 'JSONPath expression'
+                        : 'XPath expression'}
+                      <TextInput
+                        disabled={!editable}
+                        value={sub.path}
+                        placeholder={
+                          columnRule.action === 'json_mask'
+                            ? '$.patient.ssn'
+                            : '/record/patient/ssn'
+                        }
+                        onChange={(e) => handleUpdatePathRule(idx, { path: e.target.value })}
+                        className="mt-1 w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
+                      />
+                    </label>
+                    {pathSyntaxHint && (
+                      <p role="alert" className="text-[11px] text-rose-700">
+                        {pathSyntaxHint}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <label className="block text-[11px] font-medium text-slate-700">
+                      Leaf action
+                      <Select
+                        disabled={!editable}
+                        value={sub.action}
+                        onChange={(e) =>
+                          handleUpdatePathRule(idx, {
+                            action: e.target.value as ColumnAction,
+                          })
+                        }
+                        className="mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs"
+                      >
+                        {LEAF_COLUMN_ACTIONS.map((leaf) => (
+                          <option key={leaf} value={leaf}>
+                            {leaf}
+                          </option>
+                        ))}
+                      </Select>
+                    </label>
+
+                    {actionSupportsKeyName(sub.action) && (
+                      <label className="block text-[11px] font-medium text-slate-700">
+                        Key reference
+                        {tokenizationKeys.length > 0 ? (
+                          <Select
+                            disabled={!editable}
+                            value={sub.key_name ?? ''}
+                            onChange={(e) =>
+                              handleUpdatePathRule(idx, {
+                                key_name: e.target.value || undefined,
+                              })
+                            }
+                            className="mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs"
+                          >
+                            <option value="">Default preview key</option>
+                            {tokenizationKeys.map((k) => (
+                              <option key={k.id} value={k.name}>
+                                {k.name}
+                              </option>
+                            ))}
+                          </Select>
+                        ) : (
+                          <TextInput
+                            disabled={!editable}
+                            value={sub.key_name ?? ''}
+                            placeholder="patient-key"
+                            onChange={(e) =>
+                              handleUpdatePathRule(idx, {
+                                key_name: e.target.value.trim() || undefined,
+                              })
+                            }
+                            className="mt-1 w-full rounded-md bg-white px-2 py-1.5 font-mono text-xs"
+                          />
+                        )}
+                      </label>
+                    )}
+                  </div>
+
+                  {/* Leaf-specific inline parameters */}
+                  {sub.action === 'redact' && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="block text-[11px] font-medium text-slate-700">
+                        Mask char
+                        <TextInput
+                          disabled={!editable}
+                          maxLength={1}
+                          value={subParams?.mask_char ?? '*'}
+                          onChange={(e) =>
+                            handleUpdatePathRule(idx, {
+                              transform_params: {
+                                ...subParams,
+                                mask_char: e.target.value || undefined,
+                              },
+                            })
+                          }
+                          className="mt-1 w-full rounded-md bg-white px-2 py-1 font-mono text-xs"
+                        />
+                      </label>
+                      <label className="block text-[11px] font-medium text-slate-700">
+                        Keep last (0–{maxKeepLast})
+                        <TextInput
+                          disabled={!editable}
+                          type="number"
+                          min={0}
+                          max={maxKeepLast}
+                          value={subParams?.keep_last ?? 4}
+                          onChange={(e) => {
+                            const parsed = Number.parseInt(e.target.value, 10);
+                            handleUpdatePathRule(idx, {
+                              transform_params: {
+                                ...subParams,
+                                keep_last: Number.isNaN(parsed) ? 0 : parsed,
+                              },
+                            });
+                          }}
+                          className="mt-1 w-full rounded-md bg-white px-2 py-1 text-xs"
+                        />
+                      </label>
+                    </div>
+                  )}
+
+                  {sub.action === 'tokenize' && (
+                    <label className="flex items-center gap-2 text-xs text-slate-700">
+                      <Checkbox
+                        disabled={!editable}
+                        checked={Boolean(subParams?.format_preserving)}
+                        onChange={(e) =>
+                          handleUpdatePathRule(idx, {
+                            transform_params: {
+                              format_preserving: e.target.checked,
+                            },
+                          })
+                        }
+                      />
+                      Format-preserving (FPE)
+                    </label>
+                  )}
+
+                  {sub.action === 'fake' && (
+                    <label className="block text-[11px] font-medium text-slate-700">
+                      Fake category
+                      <Select
+                        disabled={!editable}
+                        value={subParams?.kind ?? ''}
+                        onChange={(e) =>
+                          handleUpdatePathRule(idx, {
+                            transform_params: e.target.value
+                              ? { kind: e.target.value as FakeKind }
+                              : undefined,
+                          })
+                        }
+                        className="mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs"
+                      >
+                        <option value="">Auto (infer from path)</option>
+                        {FAKE_KINDS.map((k) => (
+                          <option key={k} value={k}>
+                            {formatFakeKind(k)}
+                          </option>
+                        ))}
+                      </Select>
+                    </label>
+                  )}
+
+                  {sub.action === 'date_shift' && (
+                    <div className="space-y-2">
+                      <label className="block text-[11px] font-medium text-slate-700">
+                        Max shift days
+                        <TextInput
+                          disabled={!editable}
+                          type="number"
+                          min={1}
+                          max={3650}
+                          value={subParams?.max_days ?? 180}
+                          onChange={(e) => {
+                            const parsed = Number.parseInt(e.target.value, 10);
+                            handleUpdatePathRule(idx, {
+                              transform_params: {
+                                ...subParams,
+                                max_days: Number.isNaN(parsed) ? 180 : parsed,
+                              },
+                            });
+                          }}
+                          className="mt-1 w-full rounded-md bg-white px-2 py-1 text-xs"
+                        />
+                      </label>
+                      <label className="flex items-center gap-2 text-xs text-slate-700">
+                        <Checkbox
+                          disabled={!editable}
+                          checked={Boolean(subParams?.generalize_over_89)}
+                          onChange={(e) =>
+                            handleUpdatePathRule(idx, {
+                              transform_params: {
+                                ...subParams,
+                                generalize_over_89: e.target.checked,
+                              },
+                            })
+                          }
+                        />
+                        HIPAA Safe Harbor age &gt; 89 top-coding
+                      </label>
+                    </div>
+                  )}
+
+                  {sub.action === 'generalize' && (
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <label className="block text-[11px] font-medium text-slate-700">
+                        Mode
+                        <Select
+                          disabled={!editable}
+                          value={subGMode}
+                          onChange={(e) => {
+                            const val = e.target.value as GeneralizeModeKey;
+                            handleUpdatePathRule(idx, {
+                              transform_params: !val
+                                ? undefined
+                                : val === 'bucket'
+                                  ? { mode: { bucket: subBucket } }
+                                  : { mode: val },
+                            });
+                          }}
+                          className="mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs"
+                        >
+                          <option value="">Auto</option>
+                          <option value="zip3_safe_harbor">ZIP3 Safe Harbor</option>
+                          <option value="year_only">Year only</option>
+                          <option value="bucket">Numeric bucket</option>
+                        </Select>
+                      </label>
+                      {subGMode === 'bucket' && (
+                        <label className="block text-[11px] font-medium text-slate-700">
+                          Bucket width
+                          <TextInput
+                            disabled={!editable}
+                            type="number"
+                            min={2}
+                            value={subBucket}
+                            onChange={(e) => {
+                              const parsed = Number.parseInt(e.target.value, 10);
+                              handleUpdatePathRule(idx, {
+                                transform_params: {
+                                  mode: { bucket: Number.isNaN(parsed) ? 2 : parsed },
+                                },
+                              });
+                            }}
+                            className="mt-1 w-full rounded-md bg-white px-2 py-1 text-xs"
+                          />
+                        </label>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Parse Error Fallback Selector */}
+          <div className="space-y-1.5 border-t border-slate-200 pt-3">
+            <label className="block text-xs font-medium text-slate-700">
+              Parse error fallback
+              <Select
+                data-testid="parse-error-fallback-select"
+                disabled={!editable}
+                value={currentParseErrorFallback}
+                onChange={(e) =>
+                  updateSemiStructuredParams(
+                    currentPathRules,
+                    e.target.value as ParseErrorFallback,
+                  )
+                }
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+              >
+                {PARSE_ERROR_FALLBACKS.map((fb) => {
+                  const disabledOption =
+                    (isLowerEnvSensitive && fb === 'keep') ||
+                    (isLowerEnvSecret && fb === 'redact');
+                  return (
+                    <option key={fb} value={fb} disabled={disabledOption}>
+                      {formatParseErrorFallback(fb)}
+                      {disabledOption ? ' (blocked in lower-env)' : ''}
+                    </option>
+                  );
+                })}
+              </Select>
+            </label>
+            {isLowerEnvSensitive && (
+              <p className="text-[11px] text-slate-500">
+                In <span className="font-mono">lower-env</span>, raw passthrough on parse errors
+                is blocked for sensitive columns.
+              </p>
+            )}
+          </div>
+        </div>
+      )}
       {(columnRule.action === 'keep' ||
         columnRule.action === 'null' ||
         columnRule.action === 'drop') && (

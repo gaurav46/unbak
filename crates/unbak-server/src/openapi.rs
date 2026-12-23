@@ -2858,7 +2858,25 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask"] }),
+    );
+    add(
+        "ParseErrorFallback",
+        json!({ "type": "string", "enum": ["null", "redact", "fail_run", "keep"] }),
+    );
+    add(
+        "PathRuleParam",
+        json!({
+            "type": "object",
+            "required": ["path", "action"],
+            "additionalProperties": false,
+            "properties": {
+                "path": { "type": "string", "minLength": 1 },
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
     );
     add(
         "FakeKind",
@@ -2960,7 +2978,19 @@ fn build_schemas() -> Value {
                 "max_days": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
                 "generalize_over_89": { "type": ["boolean", "null"] },
                 "mode": { "oneOf": [ref_schema("GeneralizeMode"), { "type": "null" }] },
-                "target_type": { "oneOf": [ref_schema("LogicalTypeParam"), { "type": "null" }] }
+                "target_type": { "oneOf": [ref_schema("LogicalTypeParam"), { "type": "null" }] },
+                "path_rules": {
+                    "oneOf": [
+                        {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 64,
+                            "items": ref_schema("PathRuleParam")
+                        },
+                        { "type": "null" }
+                    ]
+                },
+                "on_parse_error": { "oneOf": [ref_schema("ParseErrorFallback"), { "type": "null" }] }
             }
         }),
     );

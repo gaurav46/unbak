@@ -1375,6 +1375,8 @@ export function validateTransformParams(
   const hasDateShift = params.max_days !== undefined || params.generalize_over_89 !== undefined;
   const hasGeneralize = params.mode !== undefined;
   const hasCast = params.target_type !== undefined;
+  const hasSemiStructured = params.path_rules !== undefined || params.on_parse_error !== undefined;
+  const isSemiStructured = action === 'json_mask' || action === 'xml_mask';
 
   if (hasRedact && action !== 'redact') {
     return `${context}: redact parameters (\`mask_char\`, \`keep_last\`) are only valid for action \`redact\`, not \`${action}\``;
@@ -1393,6 +1395,47 @@ export function validateTransformParams(
   }
   if (hasCast && action !== 'cast') {
     return `${context}: cast parameter (\`target_type\`) is only valid for action \`cast\`, not \`${action}\``;
+  }
+  if (hasSemiStructured && !isSemiStructured) {
+    return `${context}: semi-structured parameters (\`path_rules\`, \`on_parse_error\`) are only valid for \`json_mask\` or \`xml_mask\`, not \`${action}\``;
+  }
+  if (isSemiStructured) {
+    if (!params.path_rules || params.path_rules.length === 0) {
+      return `${context}: \`${action}\` requires at least one path rule`;
+    }
+    const fallback = params.on_parse_error ?? 'null';
+    if (
+      environment === 'lower-env' &&
+      (classification === 'phi.direct' ||
+        classification === 'free_text_possible_phi' ||
+        classification === 'secret') &&
+      fallback === 'keep'
+    ) {
+      return `${context}: lower-env policy forbids \`on_parse_error: keep\` on ${classification} columns`;
+    }
+    for (let i = 0; i < params.path_rules.length; i += 1) {
+      const sub = params.path_rules[i]!;
+      if (!sub.path.trim()) {
+        return `${context}: path_rules[${i}] path must be non-empty`;
+      }
+      if (action === 'json_mask' && !sub.path.trim().startsWith('$')) {
+        return `${context}: path_rules[${i}] JSONPath must start with \`$\``;
+      }
+      if (action === 'xml_mask' && !sub.path.trim().startsWith('/')) {
+        return `${context}: path_rules[${i}] XPath must start with \`/\``;
+      }
+      if (sub.action === 'json_mask' || sub.action === 'xml_mask') {
+        return `${context}: path_rules[${i}] cannot nest \`${sub.action}\` inside \`${action}\``;
+      }
+      const subErr = validateTransformParams(
+        sub.action,
+        environment,
+        classification,
+        sub.transform_params ?? null,
+        `${context}.path_rules[${i}]`,
+      );
+      if (subErr) return subErr;
+    }
   }
 
   if (params.mask_char !== undefined && params.mask_char !== null) {

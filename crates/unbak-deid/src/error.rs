@@ -52,6 +52,17 @@ pub enum DeidError {
         actual: usize,
     },
 
+    /// Semi-structured JSON or XML payload failed to parse with `on_parse_error = fail_run`.
+    #[error("failed to parse {format} payload in column `{column}` at row {row_index}")]
+    ParseError {
+        /// Column name.
+        column: String,
+        /// Payload format (`"json"` or `"xml"`).
+        format: &'static str,
+        /// Zero-based row index within the current Arrow batch.
+        row_index: usize,
+    },
+
     /// Policy evaluation or schema error.
     #[error(transparent)]
     Policy(#[from] unbak_policy::PolicyError),

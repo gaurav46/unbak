@@ -15,14 +15,14 @@ use arrow_schema::DataType;
 use sha2::{Digest, Sha256};
 use unbak_core::{ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta, Zeroizing};
 use unbak_deid::{
-    DEFAULT_REFERENCE_DATE_DAYS, MICROS_PER_DAY, cast_array, civil_from_days, date_shift_array,
-    days_from_civil, fake_array_with_link_group, generalize_array, null_array, redact_array,
-    tokenize_array,
+    DEFAULT_REFERENCE_DATE_DAYS, DeidError, MICROS_PER_DAY, SemiStructuredFormat, cast_array,
+    civil_from_days, date_shift_array, days_from_civil, fake_array_with_link_group,
+    generalize_array, mask_semi_structured_array, null_array, redact_array, tokenize_array,
 };
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
     ColumnPolicy, ColumnRule, EntityBinding, EntityType, EnvironmentTag, FakeKind, GeneralizeMode,
-    PolicyCompiler, PolicySpec, PolicyState, TablePolicy,
+    ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec, PolicyState, TablePolicy,
 };
 use unbak_types::LogicalType;
 use uuid::Uuid;
@@ -30,9 +30,9 @@ use uuid::Uuid;
 use crate::error::{Result, ServerError};
 use crate::models::{
     CatalogColumnDto, ClassificationLabel, ColumnAction, ColumnPreviewResult, MAX_PREVIEW_COLUMNS,
-    MAX_PREVIEW_IDENTIFIER_BYTES, MAX_PREVIEW_REASON_BYTES, MAX_PREVIEW_SAMPLES, PolicyColumnRule,
-    PolicyEnvironment, PolicyPreviewRequest, PolicyPreviewResponse, PolicyTableRule,
-    PreviewSamplePair, PreviewSampleSource,
+    MAX_PREVIEW_IDENTIFIER_BYTES, MAX_PREVIEW_REASON_BYTES, MAX_PREVIEW_SAMPLES, PathRuleParam,
+    PolicyColumnRule, PolicyEnvironment, PolicyPreviewRequest, PolicyPreviewResponse,
+    PolicyTableRule, PreviewSamplePair, PreviewSampleSource, TransformParams,
 };
 
 /// Default ephemeral key reference name when a keyed action has no explicit `key_name`.
@@ -221,6 +221,14 @@ pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
                 col.classification,
                 &format!("column `{}`", col.column),
             )?;
+        } else if matches!(col.action, ColumnAction::JsonMask | ColumnAction::XmlMask) {
+            crate::store::validate_transform_params(
+                col.action,
+                &TransformParams::default(),
+                None,
+                col.classification,
+                &format!("column `{}`", col.column),
+            )?;
         }
     }
 
@@ -398,7 +406,15 @@ fn preview_single_column(
         ),
         _ => (
             PreviewSampleSource::Synthetic,
-            synthesize_preview_samples(&col_rule.column, &logical_type, effective_classification),
+            match col_rule.action {
+                ColumnAction::JsonMask => synthesize_json_preview_samples(),
+                ColumnAction::XmlMask => synthesize_xml_preview_samples(),
+                _ => synthesize_preview_samples(
+                    &col_rule.column,
+                    &logical_type,
+                    effective_classification,
+                ),
+            },
         ),
     };
 
@@ -530,17 +546,15 @@ fn is_dob_column(column: &str) -> bool {
     lower.contains("dob") || lower.contains("birth")
 }
 
-fn to_policy_column_rule(
-    col_rule: &PolicyColumnRule,
+fn to_policy_scalar_rule(
+    action: ColumnAction,
+    params: Option<&TransformParams>,
+    hint_name: &str,
     logical_type: &LogicalType,
     entity_type: &EntityType,
-    effective_key_name: Option<&str>,
+    key_ref: String,
 ) -> ColumnRule {
-    let key_ref = effective_key_name
-        .unwrap_or(DEFAULT_PREVIEW_KEY_NAME)
-        .to_owned();
-    let params = col_rule.transform_params.as_ref();
-    match col_rule.action {
+    match action {
         ColumnAction::Keep => ColumnRule::Keep,
         ColumnAction::Drop => ColumnRule::Drop,
         ColumnAction::Null => ColumnRule::Null,
@@ -565,7 +579,7 @@ fn to_policy_column_rule(
             key_ref,
             kind: params
                 .and_then(|p| p.kind)
-                .unwrap_or_else(|| infer_fake_kind(&col_rule.column)),
+                .unwrap_or_else(|| infer_fake_kind(hint_name)),
             link_group: params
                 .and_then(|p| p.link_group.as_deref())
                 .map(str::trim)
@@ -580,18 +594,91 @@ fn to_policy_column_rule(
             entity_type: Some(entity_type.clone()),
             generalize_over_89: params
                 .and_then(|p| p.generalize_over_89)
-                .unwrap_or_else(|| is_dob_column(&col_rule.column)),
+                .unwrap_or_else(|| is_dob_column(hint_name)),
         },
         ColumnAction::Generalize => ColumnRule::Generalize {
             mode: params
                 .and_then(|p| p.mode)
-                .unwrap_or_else(|| infer_generalize_mode(&col_rule.column, logical_type)),
+                .unwrap_or_else(|| infer_generalize_mode(hint_name, logical_type)),
         },
         ColumnAction::Cast => ColumnRule::Cast(
             params
                 .and_then(|p| p.target_type.as_ref())
                 .and_then(|t| t.to_logical_type().ok())
                 .unwrap_or_else(|| infer_cast_target(logical_type)),
+        ),
+        ColumnAction::JsonMask | ColumnAction::XmlMask => ColumnRule::Null,
+    }
+}
+
+fn to_policy_path_rule(sub: &PathRuleParam, entity_type: &EntityType) -> PathMaskRule {
+    let key_ref = sub
+        .key_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_PREVIEW_KEY_NAME)
+        .to_owned();
+    let rule = to_policy_scalar_rule(
+        sub.action,
+        sub.transform_params.as_deref(),
+        &sub.path,
+        &LogicalType::Utf8,
+        entity_type,
+        key_ref,
+    );
+    PathMaskRule {
+        path: sub.path.clone(),
+        rule: Box::new(rule),
+    }
+}
+
+fn to_policy_column_rule(
+    col_rule: &PolicyColumnRule,
+    logical_type: &LogicalType,
+    entity_type: &EntityType,
+    effective_key_name: Option<&str>,
+) -> ColumnRule {
+    let key_ref = effective_key_name
+        .unwrap_or(DEFAULT_PREVIEW_KEY_NAME)
+        .to_owned();
+    let params = col_rule.transform_params.as_ref();
+    match col_rule.action {
+        ColumnAction::JsonMask => ColumnRule::JsonMask {
+            path_rules: params
+                .and_then(|p| p.path_rules.as_ref())
+                .map(|rules| {
+                    rules
+                        .iter()
+                        .map(|sub| to_policy_path_rule(sub, entity_type))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            on_parse_error: params
+                .and_then(|p| p.on_parse_error)
+                .unwrap_or(ParseErrorFallback::Null),
+        },
+        ColumnAction::XmlMask => ColumnRule::XmlMask {
+            path_rules: params
+                .and_then(|p| p.path_rules.as_ref())
+                .map(|rules| {
+                    rules
+                        .iter()
+                        .map(|sub| to_policy_path_rule(sub, entity_type))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            on_parse_error: params
+                .and_then(|p| p.on_parse_error)
+                .unwrap_or(ParseErrorFallback::Null),
+        },
+        action => to_policy_scalar_rule(
+            action,
+            params,
+            &col_rule.column,
+            logical_type,
+            entity_type,
+            key_ref,
         ),
     }
 }
@@ -896,6 +983,78 @@ fn apply_preview_transform(
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {
                     warnings.push(format!("cast to `{target_type}` failed: {err}"));
+                    Ok(inputs
+                        .iter()
+                        .map(|input| PreviewSamplePair {
+                            input: input.clone(),
+                            output: None,
+                        })
+                        .collect())
+                }
+            }
+        }
+        ColumnRule::JsonMask {
+            path_rules,
+            on_parse_error,
+        }
+        | ColumnRule::XmlMask {
+            path_rules,
+            on_parse_error,
+        } => {
+            let format = if matches!(rule, ColumnRule::JsonMask { .. }) {
+                SemiStructuredFormat::Json
+            } else {
+                SemiStructuredFormat::Xml
+            };
+            let mut keys = BTreeMap::new();
+            for sub in path_rules {
+                let maybe_key = match sub.rule.as_ref() {
+                    ColumnRule::Tokenize { key_ref, .. }
+                    | ColumnRule::Fake { key_ref, .. }
+                    | ColumnRule::DateShift { key_ref, .. } => Some(key_ref.as_str()),
+                    _ => None,
+                };
+                if let Some(key_ref) = maybe_key
+                    && !keys.contains_key(key_ref)
+                {
+                    let derived =
+                        derive_ephemeral_preview_key(policy_id, table_ref, column, key_ref)?;
+                    keys.insert(key_ref.to_owned(), derived);
+                }
+            }
+            let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
+            let entity_keys = preview_entity_keys(inputs);
+            match mask_semi_structured_array(
+                column,
+                arr.as_ref(),
+                format,
+                path_rules,
+                *on_parse_error,
+                entity_type,
+                Some(&entity_keys),
+                &keys,
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            ) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(DeidError::ParseError {
+                    format: fmt_name,
+                    row_index,
+                    ..
+                }) => {
+                    warnings.push(format!(
+                        "{fmt_name} parse error at sample row {row_index} triggered `on_parse_error: fail_run`"
+                    ));
+                    Ok(inputs
+                        .iter()
+                        .map(|input| PreviewSamplePair {
+                            input: input.clone(),
+                            output: None,
+                        })
+                        .collect())
+                }
+                Err(err) => {
+                    warnings.push(format!("preview {}_mask failed: {err}", format.as_str()));
                     Ok(inputs
                         .iter()
                         .map(|input| PreviewSamplePair {
@@ -1226,6 +1385,22 @@ pub fn parse_logical_type(raw: &str) -> (LogicalType, Option<String>) {
             )),
         ),
     }
+}
+
+fn synthesize_json_preview_samples() -> Vec<String> {
+    vec![
+        r#"{"patient":{"name":"Jane Doe","ssn":"123-45-6789","dob":"1984-06-15"},"encounter_id":"ENC-4012"}"#.to_owned(),
+        r#"{"patient":{"name":"John Smith","ssn":"987-65-4321","dob":"1971-11-03"},"encounter_id":"ENC-4013"}"#.to_owned(),
+        r#"{"patient":{"name":"Maria Garcia","ssn":"555-23-8901","dob":"1992-02-28"},"encounter_id":"ENC-4014"}"#.to_owned(),
+    ]
+}
+
+fn synthesize_xml_preview_samples() -> Vec<String> {
+    vec![
+        "<record><patient><name>Jane Doe</name><ssn>123-45-6789</ssn><dob>1984-06-15</dob></patient><encounter_id>ENC-4012</encounter_id></record>".to_owned(),
+        "<record><patient><name>John Smith</name><ssn>987-65-4321</ssn><dob>1971-11-03</dob></patient><encounter_id>ENC-4013</encounter_id></record>".to_owned(),
+        "<record><patient><name>Maria Garcia</name><ssn>555-23-8901</ssn><dob>1992-02-28</dob></patient><encounter_id>ENC-4014</encounter_id></record>".to_owned(),
+    ]
 }
 
 /// Generate 5 deterministic, type- and classification-matched synthetic preview inputs when a
@@ -2019,5 +2194,121 @@ mod tests {
             }
         }
         assert!(distinct_emergency > 0);
+    }
+
+    #[test]
+    fn preview_executes_json_mask_and_xml_mask_on_synthetic_samples() {
+        let ctx = sample_context(PolicyEnvironment::LowerEnv);
+
+        let json_req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![PolicyColumnRule {
+                    column: "clinical_payload".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::JsonMask,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        path_rules: Some(vec![
+                            PathRuleParam {
+                                path: "$.patient.ssn".to_owned(),
+                                action: ColumnAction::Redact,
+                                key_name: None,
+                                transform_params: Some(Box::new(TransformParams {
+                                    mask_char: Some("*".to_owned()),
+                                    keep_last: Some(4),
+                                    ..Default::default()
+                                })),
+                            },
+                            PathRuleParam {
+                                path: "$.patient.name".to_owned(),
+                                action: ColumnAction::Fake,
+                                key_name: Some("patient-key".to_owned()),
+                                transform_params: Some(Box::new(TransformParams {
+                                    kind: Some(FakeKind::FullName),
+                                    ..Default::default()
+                                })),
+                            },
+                        ]),
+                        on_parse_error: Some(ParseErrorFallback::Null),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                }],
+                rows: Vec::new(),
+            },
+            column: Some("clinical_payload".to_owned()),
+            use_unmasked: false,
+            reason: None,
+        };
+        let json_resp =
+            execute_policy_preview(&json_req, &ctx).expect("json_mask preview succeeds");
+        let json_col = &json_resp.columns[0];
+        assert!(
+            json_col.warnings.is_empty(),
+            "warnings: {:?}",
+            json_col.warnings
+        );
+        assert_eq!(json_col.samples.len(), 3);
+        let first_out = json_col.samples[0].output.as_deref().expect("json output");
+        assert!(first_out.contains("***-**-6789"), "got: {first_out}");
+        assert!(!first_out.contains("Jane Doe"), "got: {first_out}");
+        assert!(first_out.contains("ENC-4012"), "got: {first_out}");
+
+        let xml_req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![PolicyColumnRule {
+                    column: "cda_document".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::XmlMask,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        path_rules: Some(vec![PathRuleParam {
+                            path: "/record/patient/ssn".to_owned(),
+                            action: ColumnAction::Redact,
+                            key_name: None,
+                            transform_params: Some(Box::new(TransformParams {
+                                mask_char: Some("*".to_owned()),
+                                keep_last: Some(4),
+                                ..Default::default()
+                            })),
+                        }]),
+                        on_parse_error: Some(ParseErrorFallback::Null),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                }],
+                rows: Vec::new(),
+            },
+            column: Some("cda_document".to_owned()),
+            use_unmasked: false,
+            reason: None,
+        };
+        let xml_resp = execute_policy_preview(&xml_req, &ctx).expect("xml_mask preview succeeds");
+        let xml_col = &xml_resp.columns[0];
+        assert!(
+            xml_col.warnings.is_empty(),
+            "warnings: {:?}",
+            xml_col.warnings
+        );
+        let xml_out = xml_col.samples[0].output.as_deref().expect("xml output");
+        assert!(xml_out.contains("<ssn>***-**-6789</ssn>"), "got: {xml_out}");
+        assert!(
+            xml_out.contains("<encounter_id>ENC-4012</encounter_id>"),
+            "got: {xml_out}"
+        );
     }
 }

@@ -11,8 +11,10 @@ use unbak_types::LogicalType;
 use crate::error::{PolicyError, Result};
 use crate::model::{
     ClassificationLabel, ColumnRule, EntityBinding, EntityType, EnvironmentTag, GeneralizeMode,
-    PolicySpec, PolicyState, RowRule, TableMode, TablePolicy, validate_link_group,
+    ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RowRule, TableMode, TablePolicy,
+    validate_link_group,
 };
+use crate::path::{JsonPath, MAX_PATH_RULES, XPath};
 use crate::predicate::RowPredicate;
 use crate::subset::{CompiledPolicyPlan, compile_policy_inner};
 
@@ -589,6 +591,48 @@ fn build_entity_key_map(
     Ok(map)
 }
 
+fn is_lower_env_semi_structured_forbidden(
+    label: ClassificationLabel,
+    path_rules: &[PathMaskRule],
+    on_parse_error: ParseErrorFallback,
+) -> bool {
+    match label {
+        ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => {
+            if matches!(on_parse_error, ParseErrorFallback::Keep) {
+                return true;
+            }
+            path_rules.iter().any(|pr| match pr.rule.as_ref() {
+                ColumnRule::Keep => true,
+                ColumnRule::Redact { keep_last, .. } => {
+                    *keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
+                }
+                _ => false,
+            })
+        }
+        ClassificationLabel::Secret => {
+            if matches!(
+                on_parse_error,
+                ParseErrorFallback::Keep | ParseErrorFallback::Redact
+            ) {
+                return true;
+            }
+            path_rules.iter().any(|pr| {
+                matches!(
+                    pr.rule.as_ref(),
+                    ColumnRule::Keep
+                        | ColumnRule::Cast(_)
+                        | ColumnRule::Redact { .. }
+                        | ColumnRule::Generalize { .. }
+                )
+            })
+        }
+        ClassificationLabel::PhiQuasi
+        | ClassificationLabel::Pii
+        | ClassificationLabel::Confidential
+        | ClassificationLabel::Public => false,
+    }
+}
+
 fn enforce_lower_env_rule(
     environment: EnvironmentTag,
     table_name: &str,
@@ -603,15 +647,31 @@ fn enforce_lower_env_rule(
         ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => match rule {
             ColumnRule::Keep | ColumnRule::Cast(_) | ColumnRule::Generalize { .. } => true,
             ColumnRule::Redact { keep_last, .. } => *keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST,
+            ColumnRule::JsonMask {
+                path_rules,
+                on_parse_error,
+            }
+            | ColumnRule::XmlMask {
+                path_rules,
+                on_parse_error,
+            } => is_lower_env_semi_structured_forbidden(label, path_rules, *on_parse_error),
             _ => false,
         },
-        ClassificationLabel::Secret => matches!(
-            rule,
+        ClassificationLabel::Secret => match rule {
             ColumnRule::Keep
-                | ColumnRule::Cast(_)
-                | ColumnRule::Redact { .. }
-                | ColumnRule::Generalize { .. }
-        ),
+            | ColumnRule::Cast(_)
+            | ColumnRule::Redact { .. }
+            | ColumnRule::Generalize { .. } => true,
+            ColumnRule::JsonMask {
+                path_rules,
+                on_parse_error,
+            }
+            | ColumnRule::XmlMask {
+                path_rules,
+                on_parse_error,
+            } => is_lower_env_semi_structured_forbidden(label, path_rules, *on_parse_error),
+            _ => false,
+        },
         ClassificationLabel::PhiQuasi
         | ClassificationLabel::Pii
         | ClassificationLabel::Confidential
@@ -793,6 +853,7 @@ fn plain_rule(ty: LogicalType, nullable: bool) -> ValidatedColumnRule {
     (ty, nullable, None, None, None)
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_column_rule(
     table_name: &str,
     col_meta: &ColumnMeta,
@@ -893,6 +954,36 @@ fn validate_column_rule(
             target.validate()?;
             Ok(plain_rule(target.clone(), col_meta.nullable))
         }
+        ColumnRule::JsonMask {
+            path_rules,
+            on_parse_error,
+        } => validate_semi_structured_mask(
+            table_name,
+            col_meta,
+            "json_mask",
+            true,
+            path_rules,
+            *on_parse_error,
+            entity_override,
+            default_entity.as_ref(),
+            entity_keys,
+            required_key_refs,
+        ),
+        ColumnRule::XmlMask {
+            path_rules,
+            on_parse_error,
+        } => validate_semi_structured_mask(
+            table_name,
+            col_meta,
+            "xml_mask",
+            false,
+            path_rules,
+            *on_parse_error,
+            entity_override,
+            default_entity.as_ref(),
+            entity_keys,
+            required_key_refs,
+        ),
     }
 }
 
@@ -937,6 +1028,171 @@ fn validate_fake(
         Some(effective),
         Some(key_col),
         normalized_group,
+    ))
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn validate_semi_structured_mask(
+    table_name: &str,
+    col_meta: &ColumnMeta,
+    rule_label: &'static str,
+    is_json: bool,
+    path_rules: &[PathMaskRule],
+    on_parse_error: ParseErrorFallback,
+    entity_override: Option<&EntityType>,
+    default_entity: Option<&EntityType>,
+    entity_keys: &BTreeMap<EntityType, String>,
+    required_key_refs: &mut BTreeSet<String>,
+) -> Result<ValidatedColumnRule> {
+    require_utf8(table_name, col_meta, rule_label)?;
+
+    if path_rules.is_empty() {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_meta.name.clone(),
+            reason: format!("`{rule_label}` requires at least one path rule"),
+        });
+    }
+    if path_rules.len() > MAX_PATH_RULES {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_meta.name.clone(),
+            reason: format!("`{rule_label}` exceeds maximum of {MAX_PATH_RULES} path rules"),
+        });
+    }
+
+    let mut resolved_entity: Option<EntityType> = None;
+    let mut resolved_key_col: Option<String> = None;
+
+    for (idx, path_rule) in path_rules.iter().enumerate() {
+        if is_json {
+            JsonPath::parse(&path_rule.path).map_err(|reason| PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_meta.name.clone(),
+                reason: format!("invalid JSONPath at path_rules[{idx}]: {reason}"),
+            })?;
+        } else {
+            XPath::parse(&path_rule.path).map_err(|reason| PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_meta.name.clone(),
+                reason: format!("invalid XPath at path_rules[{idx}]: {reason}"),
+            })?;
+        }
+
+        match path_rule.rule.as_ref() {
+            ColumnRule::JsonMask { .. } | ColumnRule::XmlMask { .. } => {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "nested `json_mask` or `xml_mask` is forbidden at path_rules[{idx}]"
+                    ),
+                });
+            }
+            ColumnRule::Keep | ColumnRule::Drop | ColumnRule::Null => {}
+            ColumnRule::Redact { keep_last, .. } => {
+                if *keep_last > MAX_REDACT_KEEP_LAST {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_meta.name.clone(),
+                        reason: format!(
+                            "`redact` keep_last at path_rules[{idx}] must be <= {MAX_REDACT_KEEP_LAST} (got {keep_last})"
+                        ),
+                    });
+                }
+            }
+            ColumnRule::Tokenize { key_ref, .. } => {
+                require_key_ref(
+                    table_name,
+                    &col_meta.name,
+                    "tokenize",
+                    key_ref,
+                    required_key_refs,
+                )?;
+                if resolved_entity.is_none() {
+                    resolved_entity = Some(
+                        entity_override
+                            .cloned()
+                            .or_else(|| default_entity.cloned())
+                            .unwrap_or(EntityType::Patient),
+                    );
+                }
+            }
+            ColumnRule::Fake { key_ref, .. } => {
+                require_key_ref(
+                    table_name,
+                    &col_meta.name,
+                    "fake",
+                    key_ref,
+                    required_key_refs,
+                )?;
+                let (effective, key_col) = resolve_entity_key(
+                    table_name,
+                    &col_meta.name,
+                    entity_override.cloned().or_else(|| default_entity.cloned()),
+                    entity_keys,
+                )?;
+                resolved_entity = Some(effective);
+                resolved_key_col = Some(key_col);
+            }
+            ColumnRule::DateShift {
+                key_ref,
+                max_days,
+                entity_type,
+                ..
+            } => {
+                require_key_ref(
+                    table_name,
+                    &col_meta.name,
+                    "date_shift",
+                    key_ref,
+                    required_key_refs,
+                )?;
+                if *max_days == 0 {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_meta.name.clone(),
+                        reason: format!("`date_shift` at path_rules[{idx}] requires max_days >= 1"),
+                    });
+                }
+                if let Some(ent) = entity_type {
+                    ent.validate()?;
+                }
+                let preferred = entity_type
+                    .clone()
+                    .or_else(|| entity_override.cloned())
+                    .or_else(|| default_entity.cloned());
+                let (effective, key_col) =
+                    resolve_entity_key(table_name, &col_meta.name, preferred, entity_keys)?;
+                resolved_entity = Some(effective);
+                resolved_key_col = Some(key_col);
+            }
+            ColumnRule::Generalize { mode } => {
+                if let GeneralizeMode::Bucket(width) = mode
+                    && *width < 2
+                {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_meta.name.clone(),
+                        reason: format!(
+                            "`generalize(bucket)` width at path_rules[{idx}] must be at least 2"
+                        ),
+                    });
+                }
+            }
+            ColumnRule::Cast(target) => {
+                target.validate()?;
+            }
+        }
+    }
+
+    let nullable = col_meta.nullable || matches!(on_parse_error, ParseErrorFallback::Null);
+    Ok((
+        col_meta.logical_type.clone(),
+        nullable,
+        resolved_entity,
+        resolved_key_col,
+        None,
     ))
 }
 
@@ -1008,4 +1264,245 @@ fn validate_generalize(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod semi_structured_tests {
+    use std::collections::BTreeMap;
+
+    use unbak_core::{ClassificationLabel, ColumnMeta, TableId, TableMeta};
+    use unbak_types::{LogicalType, NativeType};
+
+    use super::*;
+    use crate::model::{
+        ColumnPolicy, ColumnRule, EntityBinding, EntityType, EnvironmentTag, ParseErrorFallback,
+        PathMaskRule, PolicySpec, PolicyState, TableMode, TablePolicy,
+    };
+
+    fn sample_table(col_name: &str, native: &str) -> TableMeta {
+        let table_id = TableId::new("public", "events");
+        TableMeta {
+            id: table_id,
+            columns: vec![
+                ColumnMeta {
+                    name: "patient_id".to_owned(),
+                    logical_type: LogicalType::Int64,
+                    native_type: NativeType::new("bigint"),
+                    nullable: false,
+                    is_primary_key: true,
+                    ordinal: 0,
+                },
+                ColumnMeta {
+                    name: col_name.to_owned(),
+                    logical_type: LogicalType::Utf8,
+                    native_type: NativeType::new(native),
+                    nullable: true,
+                    is_primary_key: false,
+                    ordinal: 1,
+                },
+            ],
+            primary_key: vec!["patient_id".to_owned()],
+            foreign_keys: Vec::new(),
+            estimated_rows: None,
+            estimated_bytes: None,
+        }
+    }
+
+    fn compile_rule(
+        env: EnvironmentTag,
+        label: ClassificationLabel,
+        col_name: &str,
+        native: &str,
+        rule: ColumnRule,
+    ) -> Result<()> {
+        let table_id = TableId::new("public", "events");
+        let meta = sample_table(col_name, native);
+        let spec = PolicySpec {
+            subsetting: None,
+            id: "pol-semi".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: env,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table: table_id.clone(),
+                entity_binding: Some(EntityBinding {
+                    table: table_id,
+                    primary_entity: EntityType::Patient,
+                    key_column: "patient_id".to_owned(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+                columns: vec![
+                    ColumnPolicy {
+                        name: "patient_id".to_owned(),
+                        rule: ColumnRule::Tokenize {
+                            key_ref: "k1".to_owned(),
+                            format_preserving: false,
+                        },
+                        entity_override: None,
+                    },
+                    ColumnPolicy {
+                        name: col_name.to_owned(),
+                        rule,
+                        entity_override: None,
+                    },
+                ],
+                row_rules: Vec::new(),
+            }],
+        };
+        let classifications = BTreeMap::from([
+            ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
+            (col_name.to_owned(), label),
+        ]);
+        PolicyCompiler::compile(&spec, &meta, &classifications).map(|_| ())
+    }
+
+    #[test]
+    fn json_mask_and_xml_mask_compile_valid_rules() {
+        let json_rule = ColumnRule::JsonMask {
+            path_rules: vec![PathMaskRule {
+                path: "$.patient.ssn".to_owned(),
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 4,
+                }),
+            }],
+            on_parse_error: ParseErrorFallback::Null,
+        };
+        compile_rule(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::PhiDirect,
+            "payload",
+            "jsonb",
+            json_rule,
+        )
+        .expect("valid json_mask compiles");
+
+        let xml_rule = ColumnRule::XmlMask {
+            path_rules: vec![PathMaskRule {
+                path: "/record/patient/ssn".to_owned(),
+                rule: Box::new(ColumnRule::Tokenize {
+                    key_ref: "k1".to_owned(),
+                    format_preserving: true,
+                }),
+            }],
+            on_parse_error: ParseErrorFallback::FailRun,
+        };
+        compile_rule(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::PhiDirect,
+            "doc",
+            "xml",
+            xml_rule,
+        )
+        .expect("valid xml_mask compiles");
+    }
+
+    #[test]
+    fn rejects_empty_invalid_and_nested_path_rules() {
+        let empty = ColumnRule::JsonMask {
+            path_rules: Vec::new(),
+            on_parse_error: ParseErrorFallback::Null,
+        };
+        assert!(
+            compile_rule(
+                EnvironmentTag::ProdAnalytics,
+                ClassificationLabel::Public,
+                "payload",
+                "jsonb",
+                empty
+            )
+            .is_err()
+        );
+
+        let bad_path = ColumnRule::JsonMask {
+            path_rules: vec![PathMaskRule {
+                path: "patient.ssn".to_owned(),
+                rule: Box::new(ColumnRule::Null),
+            }],
+            on_parse_error: ParseErrorFallback::Null,
+        };
+        assert!(
+            compile_rule(
+                EnvironmentTag::ProdAnalytics,
+                ClassificationLabel::Public,
+                "payload",
+                "jsonb",
+                bad_path
+            )
+            .is_err()
+        );
+
+        let nested = ColumnRule::JsonMask {
+            path_rules: vec![PathMaskRule {
+                path: "$.nested".to_owned(),
+                rule: Box::new(ColumnRule::JsonMask {
+                    path_rules: vec![PathMaskRule {
+                        path: "$.a".to_owned(),
+                        rule: Box::new(ColumnRule::Null),
+                    }],
+                    on_parse_error: ParseErrorFallback::Null,
+                }),
+            }],
+            on_parse_error: ParseErrorFallback::Null,
+        };
+        assert!(
+            compile_rule(
+                EnvironmentTag::ProdAnalytics,
+                ClassificationLabel::Public,
+                "payload",
+                "jsonb",
+                nested
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn enforces_lower_env_parse_error_and_secret_guardrails() {
+        let keep_on_err = ColumnRule::JsonMask {
+            path_rules: vec![PathMaskRule {
+                path: "$.patient.ssn".to_owned(),
+                rule: Box::new(ColumnRule::Null),
+            }],
+            on_parse_error: ParseErrorFallback::Keep,
+        };
+        assert!(
+            compile_rule(
+                EnvironmentTag::LowerEnv,
+                ClassificationLabel::PhiDirect,
+                "payload",
+                "jsonb",
+                keep_on_err.clone()
+            )
+            .is_err()
+        );
+        compile_rule(
+            EnvironmentTag::ProdAnalytics,
+            ClassificationLabel::PhiDirect,
+            "payload",
+            "jsonb",
+            keep_on_err,
+        )
+        .expect("prod-analytics allows on_parse_error: keep");
+
+        let redact_secret_err = ColumnRule::XmlMask {
+            path_rules: vec![PathMaskRule {
+                path: "/secrets/api_key".to_owned(),
+                rule: Box::new(ColumnRule::Null),
+            }],
+            on_parse_error: ParseErrorFallback::Redact,
+        };
+        assert!(
+            compile_rule(
+                EnvironmentTag::LowerEnv,
+                ClassificationLabel::Secret,
+                "doc",
+                "xml",
+                redact_secret_err
+            )
+            .is_err()
+        );
+    }
 }

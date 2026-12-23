@@ -8,7 +8,9 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use unbak_core::{SecretBytes, Sensitive, Zeroizing};
-use unbak_policy::{MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST, MAX_REDACT_KEEP_LAST};
+use unbak_policy::{
+    JsonPath, MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST, MAX_PATH_RULES, MAX_REDACT_KEEP_LAST, XPath,
+};
 use uuid::Uuid;
 
 use crate::audit::AuditEvent;
@@ -35,17 +37,17 @@ use crate::models::{
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
     LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse, NotificationChannel,
-    NotificationDelivery, Permission, PermissionOverride, Pipeline, PipelineScheduleStatus, Policy,
-    PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion,
-    PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult,
-    PushPartitionLogsRequest, PushPartitionLogsResponse, ReportProbeProgressRequest,
-    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
-    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
-    StartRunRequest, TransformParams, TransformPresetRecord, UnmaskSampleRequest,
+    NotificationDelivery, ParseErrorFallback, Permission, PermissionOverride, Pipeline,
+    PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
+    PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
+    ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    ReportProbeProgressRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
+    RunLogLevel, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
+    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord,
+    SourceSnapshot, StartRunRequest, TransformParams, TransformPresetRecord, UnmaskSampleRequest,
     UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
     UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
     UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
@@ -2301,6 +2303,12 @@ pub(crate) fn validate_policy_definition_with_lookup(
                         link_groups.insert(group, (col.column.clone(), eff_key, eff_entity));
                     }
                 }
+            } else if matches!(col.action, ColumnAction::JsonMask | ColumnAction::XmlMask) {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `{}` requires `transform_params.path_rules` with at least one path rule",
+                    col.column,
+                    col.action.as_str()
+                )));
             }
 
             col_info.insert(col.column.as_str(), (effective_label, col.action));
@@ -2322,6 +2330,16 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 if *override_action == ColumnAction::Drop {
                     return Err(ServerError::Validation(format!(
                         "row rule override on `{table_key}.{col_name}` cannot use `drop`; use `null` instead"
+                    )));
+                }
+                if matches!(
+                    *override_action,
+                    ColumnAction::JsonMask | ColumnAction::XmlMask
+                ) {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override on `{table_key}.{col_name}` cannot use `{}`; configure `{}` at the column level with `path_rules`",
+                        override_action.as_str(),
+                        override_action.as_str()
                     )));
                 }
                 if environment == PolicyEnvironment::LowerEnv
@@ -2462,6 +2480,7 @@ pub fn validate_transform_params(
     let has_date_shift = params.max_days.is_some() || params.generalize_over_89.is_some();
     let has_generalize = params.mode.is_some();
     let has_cast = params.target_type.is_some();
+    let has_semi_structured = params.path_rules.is_some() || params.on_parse_error.is_some();
 
     let wrong_field = match action {
         ColumnAction::Keep | ColumnAction::Drop | ColumnAction::Null => {
@@ -2482,6 +2501,8 @@ pub fn validate_transform_params(
                 Some("mode")
             } else if has_cast {
                 Some("target_type")
+            } else if has_semi_structured {
+                Some("path_rules/on_parse_error")
             } else {
                 None
             }
@@ -2497,6 +2518,8 @@ pub fn validate_transform_params(
                 Some("mode")
             } else if has_cast {
                 Some("target_type")
+            } else if has_semi_structured {
+                Some("path_rules/on_parse_error")
             } else {
                 None
             }
@@ -2512,6 +2535,8 @@ pub fn validate_transform_params(
                 Some("mode")
             } else if has_cast {
                 Some("target_type")
+            } else if has_semi_structured {
+                Some("path_rules/on_parse_error")
             } else {
                 None
             }
@@ -2527,6 +2552,8 @@ pub fn validate_transform_params(
                 Some("mode")
             } else if has_cast {
                 Some("target_type")
+            } else if has_semi_structured {
+                Some("path_rules/on_parse_error")
             } else {
                 None
             }
@@ -2542,6 +2569,8 @@ pub fn validate_transform_params(
                 Some("max_days/generalize_over_89")
             } else if has_cast {
                 Some("target_type")
+            } else if has_semi_structured {
+                Some("path_rules/on_parse_error")
             } else {
                 None
             }
@@ -2557,6 +2586,25 @@ pub fn validate_transform_params(
                 Some("max_days/generalize_over_89")
             } else if has_generalize {
                 Some("mode")
+            } else if has_semi_structured {
+                Some("path_rules/on_parse_error")
+            } else {
+                None
+            }
+        }
+        ColumnAction::JsonMask | ColumnAction::XmlMask => {
+            if has_redact {
+                Some("mask_char/keep_last")
+            } else if has_tokenize {
+                Some("format_preserving")
+            } else if has_fake {
+                Some("kind")
+            } else if has_date_shift {
+                Some("max_days/generalize_over_89")
+            } else if has_generalize {
+                Some("mode")
+            } else if has_cast {
+                Some("target_type")
             } else {
                 None
             }
@@ -2631,6 +2679,136 @@ pub fn validate_transform_params(
         return Err(ServerError::Validation(format!(
             "{target_desc} invalid `cast` target_type: {reason}"
         )));
+    }
+
+    if matches!(action, ColumnAction::JsonMask | ColumnAction::XmlMask) {
+        let Some(path_rules) = params.path_rules.as_ref() else {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `{}` requires `path_rules` with at least one path rule",
+                action.as_str()
+            )));
+        };
+        if path_rules.is_empty() {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `{}` requires at least one entry in `path_rules`",
+                action.as_str()
+            )));
+        }
+        if path_rules.len() > MAX_PATH_RULES {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `{}` exceeds maximum of {MAX_PATH_RULES} path rules (got {})",
+                action.as_str(),
+                path_rules.len()
+            )));
+        }
+
+        let fallback = params.on_parse_error.unwrap_or_default();
+        if environment == Some(PolicyEnvironment::LowerEnv) {
+            match effective_label {
+                Some(ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi)
+                    if fallback == ParseErrorFallback::Keep =>
+                {
+                    return Err(ServerError::Validation(format!(
+                        "lower-env policy forbids `on_parse_error: keep` for `{}` on {} {target_desc}",
+                        action.as_str(),
+                        effective_label.map_or("phi", ClassificationLabel::as_str)
+                    )));
+                }
+                Some(ClassificationLabel::Secret)
+                    if matches!(
+                        fallback,
+                        ParseErrorFallback::Keep | ParseErrorFallback::Redact
+                    ) =>
+                {
+                    return Err(ServerError::Validation(format!(
+                        "lower-env policy forbids `on_parse_error: {}` for `{}` on secret {target_desc}",
+                        fallback.as_str(),
+                        action.as_str()
+                    )));
+                }
+                _ => {}
+            }
+        }
+
+        for (idx, sub) in path_rules.iter().enumerate() {
+            let sub_desc = format!("{target_desc} path_rules[{idx}]");
+            match action {
+                ColumnAction::JsonMask => {
+                    if let Err(err) = JsonPath::parse(&sub.path) {
+                        return Err(ServerError::Validation(format!(
+                            "{sub_desc} invalid JSONPath: {err}"
+                        )));
+                    }
+                }
+                ColumnAction::XmlMask => {
+                    if let Err(err) = XPath::parse(&sub.path) {
+                        return Err(ServerError::Validation(format!(
+                            "{sub_desc} invalid XPath: {err}"
+                        )));
+                    }
+                }
+                _ => {}
+            }
+
+            if matches!(sub.action, ColumnAction::JsonMask | ColumnAction::XmlMask) {
+                return Err(ServerError::Validation(format!(
+                    "{sub_desc} cannot nest `{}` inside `{}`",
+                    sub.action.as_str(),
+                    action.as_str()
+                )));
+            }
+
+            if let Some(key) = sub.key_name.as_deref() {
+                if !action_supports_key_name(sub.action) {
+                    return Err(ServerError::Validation(format!(
+                        "{sub_desc} `key_name` is only supported for `tokenize`, `fake`, or `date_shift` (got `{}`)",
+                        sub.action.as_str()
+                    )));
+                }
+                if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
+                    return Err(ServerError::Validation(format!(
+                        "{sub_desc} `key_name` exceeds maximum of {MAX_TRANSFORM_PRESET_KEY_NAME_LEN} bytes"
+                    )));
+                }
+            }
+
+            if environment == Some(PolicyEnvironment::LowerEnv) {
+                match effective_label {
+                    Some(
+                        ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi,
+                    ) if sub.action == ColumnAction::Keep => {
+                        return Err(ServerError::Validation(format!(
+                            "lower-env policy forbids `keep` sub-rule in `{}` on {} {sub_desc}",
+                            action.as_str(),
+                            effective_label.map_or("phi", ClassificationLabel::as_str)
+                        )));
+                    }
+                    Some(ClassificationLabel::Secret)
+                        if is_lower_env_action_forbidden(
+                            ClassificationLabel::Secret,
+                            sub.action,
+                        ) =>
+                    {
+                        return Err(ServerError::Validation(format!(
+                            "lower-env policy forbids `{}` sub-rule in `{}` on secret {sub_desc}",
+                            sub.action.as_str(),
+                            action.as_str()
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some(sub_params) = sub.transform_params.as_deref() {
+                validate_transform_params(
+                    sub.action,
+                    sub_params,
+                    environment,
+                    effective_label,
+                    &sub_desc,
+                )?;
+            }
+        }
     }
 
     Ok(())
@@ -4311,6 +4489,11 @@ pub fn validate_custom_transform_preset(
     }
     if let Some(params) = transform_params {
         validate_transform_params(action, params, None, None, "transform preset")?;
+    } else if matches!(action, ColumnAction::JsonMask | ColumnAction::XmlMask) {
+        return Err(ServerError::Validation(format!(
+            "transform preset action `{}` requires `transform_params.path_rules` with at least one path rule",
+            action.as_str()
+        )));
     }
     Ok(())
 }
@@ -6211,5 +6394,99 @@ mod tests {
             None,
             &json!({"url": "https://127.0.0.1:9999", "database": "default"}),
         ));
+    }
+
+    #[test]
+    fn json_mask_and_xml_mask_validation_enforces_rules_and_deny_unknown_fields() {
+        use crate::models::{PathRuleParam, TransformParams};
+
+        // Unknown fields on TransformParams and PathRuleParam are rejected.
+        assert!(
+            serde_json::from_str::<TransformParams>(r#"{"unknown_key": true}"#).is_err(),
+            "TransformParams must reject unknown fields"
+        );
+        assert!(
+            serde_json::from_str::<PathRuleParam>(r#"{"path":"$.a","action":"null","bogus":123}"#)
+                .is_err(),
+            "PathRuleParam must reject unknown fields"
+        );
+
+        let valid_json = TransformParams {
+            path_rules: Some(vec![PathRuleParam {
+                path: "$.patient.ssn".to_owned(),
+                action: ColumnAction::Redact,
+                key_name: None,
+                transform_params: Some(Box::new(TransformParams {
+                    mask_char: Some("*".to_owned()),
+                    keep_last: Some(4),
+                    ..Default::default()
+                })),
+            }]),
+            on_parse_error: Some(ParseErrorFallback::Null),
+            ..Default::default()
+        };
+        validate_transform_params(
+            ColumnAction::JsonMask,
+            &valid_json,
+            Some(PolicyEnvironment::LowerEnv),
+            Some(ClassificationLabel::PhiDirect),
+            "column `public.events.payload`",
+        )
+        .expect("valid json_mask passes lower-env validation");
+
+        // Missing path_rules rejected.
+        assert!(
+            validate_transform_params(
+                ColumnAction::JsonMask,
+                &TransformParams::default(),
+                Some(PolicyEnvironment::ProdAnalytics),
+                Some(ClassificationLabel::Public),
+                "column `public.events.payload`",
+            )
+            .is_err()
+        );
+
+        // Nested json_mask rejected.
+        let nested = TransformParams {
+            path_rules: Some(vec![PathRuleParam {
+                path: "$.nested".to_owned(),
+                action: ColumnAction::JsonMask,
+                key_name: None,
+                transform_params: None,
+            }]),
+            ..Default::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::JsonMask,
+                &nested,
+                Some(PolicyEnvironment::ProdAnalytics),
+                Some(ClassificationLabel::Public),
+                "column `public.events.payload`",
+            )
+            .is_err()
+        );
+
+        // lower-env forbids on_parse_error: keep on phi.direct.
+        let keep_fallback = TransformParams {
+            path_rules: Some(vec![PathRuleParam {
+                path: "/record/patient/ssn".to_owned(),
+                action: ColumnAction::Null,
+                key_name: None,
+                transform_params: None,
+            }]),
+            on_parse_error: Some(ParseErrorFallback::Keep),
+            ..Default::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::XmlMask,
+                &keep_fallback,
+                Some(PolicyEnvironment::LowerEnv),
+                Some(ClassificationLabel::PhiDirect),
+                "column `public.events.doc`",
+            )
+            .is_err()
+        );
     }
 }

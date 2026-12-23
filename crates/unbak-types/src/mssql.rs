@@ -16,7 +16,7 @@ const DEFAULT_DECIMAL_SCALE: i8 = 0;
 /// Canonical P0 SQL Server type mapper.
 ///
 /// Maps supported SQL Server native types (case-insensitive, trimmed) into [`LogicalType`].
-/// Unsupported types (`datetimeoffset`, `xml`, `hierarchyid`, `geometry`, `geography`,
+/// Unsupported types (`datetimeoffset`, `hierarchyid`, `geometry`, `geography`,
 /// `(max)` LOB columns, `text`, `ntext`, `image`, and unrecognized types) fail explicitly
 /// with [`TypeError::Unsupported`].
 #[derive(Debug, Default, Clone, Copy)]
@@ -93,11 +93,7 @@ impl TypeMapper for MssqlTypeMapper {
                 native_type: native.name.clone(),
                 reason: "datetimeoffset is not supported in P0",
             }),
-            "xml" => Err(TypeError::Unsupported {
-                source_kind: self.kind(),
-                native_type: native.name.clone(),
-                reason: "xml is not supported in P0",
-            }),
+            "xml" => Ok(LogicalType::Utf8),
             "hierarchyid" | "geometry" | "geography" => Err(TypeError::Unsupported {
                 source_kind: self.kind(),
                 native_type: native.name.clone(),
@@ -269,6 +265,8 @@ mod tests {
                 NativeType::new("datetime2"),
                 LogicalType::TimestampNanosecond,
             ),
+            (NativeType::new("xml"), LogicalType::Utf8),
+            (NativeType::new("XML"), LogicalType::Utf8),
         ];
 
         for (native, expected) in cases {
@@ -283,7 +281,6 @@ mod tests {
 
         let unsupported = vec![
             NativeType::new("datetimeoffset"),
-            NativeType::new("xml"),
             NativeType::new("hierarchyid"),
             NativeType::new("geometry"),
             NativeType::new("geography"),
