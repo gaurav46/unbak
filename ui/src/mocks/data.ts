@@ -1477,7 +1477,7 @@ export function validatePolicyDefinition(
     const labels = new Map<string, ClassificationLabel | null | undefined>();
     const linkGroups = new Map<
       string,
-      { firstCol: string; keyName: string | null; entityType: string }
+      { firstCol: string; keyName: string | null; entityType: string | null }
     >();
     for (const col of table.columns) {
       if (!col.column.trim()) return `empty column name in table \`${key}\``;
@@ -1505,7 +1505,7 @@ export function validatePolicyDefinition(
       if (col.action === 'fake' && col.transform_params?.link_group) {
         const group = col.transform_params.link_group.trim();
         const effKey = col.key_name?.trim() || null;
-        const effEntity = col.entity_type?.trim() || table.entity_type?.trim() || 'patient';
+        const effEntity = col.entity_type?.trim() || table.entity_type?.trim() || null;
         const existing = linkGroups.get(group);
         if (existing) {
           if (existing.keyName !== effKey) {

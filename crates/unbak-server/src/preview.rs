@@ -374,8 +374,9 @@ fn preview_single_column(
                 ));
                 break;
             }
-            let sibling_entity = resolve_entity_type(sibling, table_rule);
-            if sibling_entity != entity_type {
+            let col_eff_entity = effective_entity_type_opt(col_rule, table_rule);
+            let sibling_eff_entity = effective_entity_type_opt(sibling, table_rule);
+            if sibling_eff_entity != col_eff_entity {
                 warnings.push(format!(
                     "Link group `{group}` has mismatched `entity_type` with sibling column `{}`",
                     sibling.column
@@ -454,14 +455,26 @@ fn effective_key_name_for_action(col_rule: &PolicyColumnRule) -> (Option<String>
     }
 }
 
-fn resolve_entity_type(col_rule: &PolicyColumnRule, table_rule: &PolicyTableRule) -> EntityType {
-    let raw = col_rule
+fn effective_entity_type_opt<'a>(
+    col_rule: &'a PolicyColumnRule,
+    table_rule: &'a PolicyTableRule,
+) -> Option<&'a str> {
+    col_rule
         .entity_type
         .as_deref()
-        .or(table_rule.entity_type.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("patient");
+        .or_else(|| {
+            table_rule
+                .entity_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn resolve_entity_type(col_rule: &PolicyColumnRule, table_rule: &PolicyTableRule) -> EntityType {
+    let raw = effective_entity_type_opt(col_rule, table_rule).unwrap_or("patient");
     EntityType::custom(raw).unwrap_or(EntityType::Patient)
 }
 

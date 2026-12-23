@@ -2200,7 +2200,8 @@ pub(crate) fn validate_policy_definition_with_lookup(
         let mut seen_cols = BTreeSet::new();
         let mut col_info: BTreeMap<&str, (Option<ClassificationLabel>, ColumnAction)> =
             BTreeMap::new();
-        let mut link_groups: BTreeMap<String, (String, Option<String>, String)> = BTreeMap::new();
+        let mut link_groups: BTreeMap<String, (String, Option<String>, Option<String>)> =
+            BTreeMap::new();
         for col in &table.columns {
             if col.column.trim().is_empty() {
                 return Err(ServerError::Validation(format!(
@@ -2275,11 +2276,16 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     let eff_entity = col
                         .entity_type
                         .as_deref()
-                        .or(table.entity_type.as_deref())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .unwrap_or("patient")
-                        .to_owned();
+                        .or_else(|| {
+                            table
+                                .entity_type
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .map(str::to_owned);
                     if let Some((first_col, expected_key, expected_entity)) =
                         link_groups.get(&group)
                     {
@@ -2291,7 +2297,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
                         }
                         if eff_entity != *expected_entity {
                             return Err(ServerError::Validation(format!(
-                                "link_group `{group}` on `{table_key}` requires matching `entity_type`: `{}` uses `{eff_entity}`, but `{first_col}` uses `{expected_entity}`",
+                                "link_group `{group}` on `{table_key}` requires matching `entity_type`: `{}` uses {eff_entity:?}, but `{first_col}` uses {expected_entity:?}",
                                 col.column
                             )));
                         }
@@ -4915,6 +4921,77 @@ mod tests {
         assert!(
             empty_sql.contains("No published Iceberg tables registered yet for sink `lake-empty`")
         );
+    }
+
+    #[test]
+    fn validate_policy_definition_aligns_link_group_entity_type_with_compiler() {
+        let make_col = |name: &str, entity_type: Option<&str>| PolicyColumnRule {
+            column: name.to_owned(),
+            classification: Some(ClassificationLabel::PhiDirect),
+            action: ColumnAction::Fake,
+            entity_type: entity_type.map(str::to_owned),
+            key_name: Some("patient-token-key".to_owned()),
+            transform_params: Some(TransformParams {
+                kind: Some(unbak_policy::FakeKind::FirstName),
+                link_group: Some("patient_identity".to_owned()),
+                ..TransformParams::default()
+            }),
+            preset_id: None,
+        };
+        let make_def = |table_entity: Option<&str>, cols: Vec<PolicyColumnRule>| PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: table_entity.map(str::to_owned),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: cols,
+                rows: Vec::new(),
+            }],
+            subsetting: None,
+        };
+
+        // When table entity_type is unset, `None` and `Some("patient")` must NOT be treated as equal.
+        let unset_vs_explicit = make_def(
+            None,
+            vec![
+                make_col("first_name", None),
+                make_col("last_name", Some("patient")),
+            ],
+        );
+        let err = validate_policy_definition(PolicyEnvironment::LowerEnv, &unset_vs_explicit)
+            .expect_err("unset vs explicit patient entity_type must fail");
+        assert!(err.to_string().contains("requires matching `entity_type`"));
+
+        // When both column and table entity_type are unset, columns agree on `None`.
+        let both_unset = make_def(
+            None,
+            vec![make_col("first_name", None), make_col("last_name", None)],
+        );
+        validate_policy_definition(PolicyEnvironment::LowerEnv, &both_unset)
+            .expect("both unset entity_type should pass");
+
+        // When table entity_type is set, omitted or whitespace-only column entity_type inherits it.
+        let inherited = make_def(
+            Some("patient"),
+            vec![
+                make_col("first_name", None),
+                make_col("last_name", Some("patient")),
+                make_col("full_name", Some("   ")),
+            ],
+        );
+        validate_policy_definition(PolicyEnvironment::LowerEnv, &inherited)
+            .expect("inherited table entity_type should match explicit");
+
+        // Explicit override disagreeing with table default is rejected.
+        let mismatch = make_def(
+            Some("patient"),
+            vec![
+                make_col("first_name", None),
+                make_col("last_name", Some("member")),
+            ],
+        );
+        assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &mismatch).is_err());
     }
 
     #[test]
