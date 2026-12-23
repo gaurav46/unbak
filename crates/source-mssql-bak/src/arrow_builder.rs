@@ -24,16 +24,18 @@ use crate::lob::{
 };
 use crate::page::Page;
 use crate::page_compression::{
-    PageCompressionInfo, ResolvedPageColumn, is_page_compressed, resolve_page_cd_column,
+    PageCompressionInfo, PageCompressionInfoRef, ResolvedPageColumn, is_page_compressed,
+    resolve_page_cd_column_ref,
 };
 use crate::record::{ParsedRecord, parse_record};
 use crate::record_cd::{
-    CdColumnValue, ParsedCdRecord, decode_cd_bigint, decode_cd_char_into, decode_cd_date,
-    decode_cd_datetime_us, decode_cd_datetime2_ns, decode_cd_datetime2_us, decode_cd_decimal,
-    decode_cd_fixed_binary, decode_cd_float, decode_cd_int, decode_cd_money, decode_cd_nchar_into,
-    decode_cd_real, decode_cd_smalldatetime_us, decode_cd_smallint, decode_cd_smallmoney,
-    decode_cd_time_ns, decode_cd_tinyint, decode_cd_uniqueidentifier, is_cd_record,
-    parse_cd_record, parse_cd_record_page,
+    CdColumnValue, CdRecordScratch, ParsedCdRecord, ParsedCdRecordRef, decode_cd_bigint,
+    decode_cd_char_into, decode_cd_date, decode_cd_datetime_us, decode_cd_datetime2_ns,
+    decode_cd_datetime2_us, decode_cd_decimal, decode_cd_fixed_binary, decode_cd_float,
+    decode_cd_int, decode_cd_money, decode_cd_nchar_into, decode_cd_real,
+    decode_cd_smalldatetime_us, decode_cd_smallint, decode_cd_smallmoney, decode_cd_time_ns,
+    decode_cd_tinyint, decode_cd_uniqueidentifier, is_cd_record, parse_cd_record_into,
+    parse_cd_record_page_into,
 };
 use crate::values::{
     decode_bigint, decode_bit, decode_cp1252_into, decode_date, decode_datetime_us,
@@ -121,6 +123,7 @@ struct ProjectedColumnSlot {
 pub struct ProjectedBatchBuilder {
     schema: SchemaRef,
     slots: Vec<ProjectedColumnSlot>,
+    max_cd_ordinal: Option<usize>,
     row_count: usize,
     estimated_bytes: usize,
     string_scratch: String,
@@ -135,10 +138,12 @@ impl ProjectedBatchBuilder {
     /// Returns [`BakError`] if any projected column's type combination is unsupported.
     pub fn new(schema: SchemaRef, projected_columns: &[PhysicalColumn]) -> BakResult<Self> {
         let mut slots = Vec::with_capacity(projected_columns.len());
+        let mut max_cd_ordinal: Option<usize> = None;
 
         for col in projected_columns {
             let encoding = resolve_encoding(col)?;
             let builder = make_builder(&col.logical_type)?;
+            max_cd_ordinal = Some(max_cd_ordinal.map_or(col.cd_ordinal, |m| m.max(col.cd_ordinal)));
             slots.push(ProjectedColumnSlot {
                 meta: col.clone(),
                 encoding,
@@ -149,12 +154,20 @@ impl ProjectedBatchBuilder {
         Ok(Self {
             schema,
             slots,
+            max_cd_ordinal,
             row_count: 0,
             estimated_bytes: 0,
             string_scratch: String::with_capacity(256),
             binary_scratch: Vec::new(),
             page_symbol_scratch: Vec::new(),
         })
+    }
+
+    /// Highest 0-based CD column ordinal across all projected columns, or `None` if no columns are
+    /// projected.
+    #[must_use]
+    pub(crate) const fn max_projected_cd_ordinal(&self) -> Option<usize> {
+        self.max_cd_ordinal
     }
 
     /// Number of rows currently buffered in this batch builder.
@@ -299,6 +312,7 @@ impl ProjectedBatchBuilder {
     ///
     /// Does not mutate Arrow column builders or row counts. Returns the number of live rows
     /// inspected on `page`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn collect_complex_pointers_in_page(
         &mut self,
         page: &Page<'_>,
@@ -306,10 +320,18 @@ impl ProjectedBatchBuilder {
         resume_slot: Option<u16>,
         max_live_rows: Option<usize>,
         out: &mut Vec<ParsedComplexPointer>,
+        cd_row_scratch: &mut CdRecordScratch,
+        cd_anchor_scratch: &mut CdRecordScratch,
     ) -> BakResult<usize> {
         let hdr = page.header();
+        let max_cd_col = self.max_projected_cd_ordinal();
         let page_ci = if is_page_compressed(page) {
-            Some(PageCompressionInfo::parse(page, cd_bit_mask)?)
+            Some(PageCompressionInfo::parse_into(
+                page,
+                cd_bit_mask,
+                max_cd_col,
+                cd_anchor_scratch,
+            )?)
         } else {
             None
         };
@@ -324,15 +346,22 @@ impl ProjectedBatchBuilder {
             let Some(rec_slice) = page.record_slice(slot)? else {
                 continue;
             };
-            if let Some(ci) = page_ci.as_ref() {
-                let cd =
-                    parse_cd_record_page(rec_slice, cd_bit_mask, hdr.file_id, hdr.page_id, slot)?;
+            if let Some(ci) = page_ci {
+                let cd = parse_cd_record_page_into(
+                    rec_slice,
+                    cd_bit_mask,
+                    hdr.file_id,
+                    hdr.page_id,
+                    slot,
+                    max_cd_col,
+                    cd_row_scratch,
+                )?;
                 if !cd.is_live_data() {
                     continue;
                 }
                 for col_slot in &self.slots {
-                    if let ResolvedPageColumn::Complex(var_slice) = resolve_page_cd_column(
-                        &cd,
+                    if let ResolvedPageColumn::Complex(var_slice) = resolve_page_cd_column_ref(
+                        cd,
                         ci,
                         col_slot.meta.cd_ordinal,
                         &mut self.page_symbol_scratch,
@@ -341,7 +370,15 @@ impl ProjectedBatchBuilder {
                     }
                 }
             } else if is_cd_record(rec_slice) {
-                let cd = parse_cd_record(rec_slice, cd_bit_mask, hdr.file_id, hdr.page_id, slot)?;
+                let cd = parse_cd_record_into(
+                    rec_slice,
+                    cd_bit_mask,
+                    hdr.file_id,
+                    hdr.page_id,
+                    slot,
+                    max_cd_col,
+                    cd_row_scratch,
+                )?;
                 if !cd.is_live_data() {
                     continue;
                 }
@@ -406,13 +443,54 @@ impl ProjectedBatchBuilder {
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
     ) -> BakResult<()> {
-        let mut store_ref = lob_store.map(LobStoreRef::Borrowed);
-        self.append_cd_record_with_lob_reserve(record, store_ref.as_mut(), max_lob_bytes, budget, 0)
+        self.append_cd_record_ref_with_lob(record.as_ref(), lob_store, max_lob_bytes, budget)
     }
 
+    /// Decode ONLY the projected columns of a borrowed SQL Server `ROW`-compressed (`CD`) record
+    /// backed by a reusable [`CdRecordScratch`], resolving any projected complex long-region
+    /// row-overflow/LOB pointers through `lob_store`.
+    ///
+    /// # Errors
+    /// Returns [`BakError`] if a projected column fails CD parsing, LOB resolution, or wire
+    /// decoding.
+    pub fn append_cd_record_ref_with_lob(
+        &mut self,
+        record: ParsedCdRecordRef<'_, '_>,
+        lob_store: Option<&LobPageStore<'_>>,
+        max_lob_bytes: usize,
+        budget: Option<&ByteBudget>,
+    ) -> BakResult<()> {
+        let mut store_ref = lob_store.map(LobStoreRef::Borrowed);
+        self.append_cd_record_ref_with_lob_reserve(
+            record,
+            store_ref.as_mut(),
+            max_lob_bytes,
+            budget,
+            0,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn append_cd_record_with_lob_reserve(
         &mut self,
         record: &ParsedCdRecord<'_>,
+        lob_store: Option<&mut LobStoreRef<'_>>,
+        max_lob_bytes: usize,
+        budget: Option<&ByteBudget>,
+        lob_reserved_bytes: usize,
+    ) -> BakResult<()> {
+        self.append_cd_record_ref_with_lob_reserve(
+            record.as_ref(),
+            lob_store,
+            max_lob_bytes,
+            budget,
+            lob_reserved_bytes,
+        )
+    }
+
+    pub(crate) fn append_cd_record_ref_with_lob_reserve(
+        &mut self,
+        record: ParsedCdRecordRef<'_, '_>,
         lob_store: Option<&mut LobStoreRef<'_>>,
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
@@ -446,8 +524,32 @@ impl ProjectedBatchBuilder {
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
     ) -> BakResult<()> {
+        self.append_page_cd_record_ref_with_lob(
+            record.as_ref(),
+            ci.as_ref(),
+            lob_store,
+            max_lob_bytes,
+            budget,
+        )
+    }
+
+    /// Decode ONLY the projected columns of a borrowed SQL Server `PAGE`-compressed `CD` record
+    /// against a borrowed [`PageCompressionInfoRef`], resolving `0xB` symbols and optional complex
+    /// pointers through `lob_store`.
+    ///
+    /// # Errors
+    /// Returns [`BakError`] if a projected column fails PAGE symbol expansion, LOB resolution, or
+    /// wire decoding.
+    pub fn append_page_cd_record_ref_with_lob(
+        &mut self,
+        record: ParsedCdRecordRef<'_, '_>,
+        ci: PageCompressionInfoRef<'_, '_>,
+        lob_store: Option<&LobPageStore<'_>>,
+        max_lob_bytes: usize,
+        budget: Option<&ByteBudget>,
+    ) -> BakResult<()> {
         let mut store_ref = lob_store.map(LobStoreRef::Borrowed);
-        self.append_page_cd_record_with_lob_reserve(
+        self.append_page_cd_record_ref_with_lob_reserve(
             record,
             ci,
             store_ref.as_mut(),
@@ -457,10 +559,30 @@ impl ProjectedBatchBuilder {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn append_page_cd_record_with_lob_reserve(
         &mut self,
         record: &ParsedCdRecord<'_>,
         ci: &PageCompressionInfo<'_>,
+        lob_store: Option<&mut LobStoreRef<'_>>,
+        max_lob_bytes: usize,
+        budget: Option<&ByteBudget>,
+        lob_reserved_bytes: usize,
+    ) -> BakResult<()> {
+        self.append_page_cd_record_ref_with_lob_reserve(
+            record.as_ref(),
+            ci.as_ref(),
+            lob_store,
+            max_lob_bytes,
+            budget,
+            lob_reserved_bytes,
+        )
+    }
+
+    pub(crate) fn append_page_cd_record_ref_with_lob_reserve(
+        &mut self,
+        record: ParsedCdRecordRef<'_, '_>,
+        ci: PageCompressionInfoRef<'_, '_>,
         lob_store: Option<&mut LobStoreRef<'_>>,
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
@@ -478,8 +600,8 @@ impl ProjectedBatchBuilder {
 
     fn append_cd_record_inner(
         &mut self,
-        record: &ParsedCdRecord<'_>,
-        page_ci: Option<&PageCompressionInfo<'_>>,
+        record: ParsedCdRecordRef<'_, '_>,
+        page_ci: Option<PageCompressionInfoRef<'_, '_>>,
         mut lob_store: Option<&mut LobStoreRef<'_>>,
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
@@ -494,7 +616,7 @@ impl ProjectedBatchBuilder {
 
         for slot in &mut self.slots {
             let resolved = match page_ci {
-                Some(ci) => resolve_page_cd_column(
+                Some(ci) => resolve_page_cd_column_ref(
                     record,
                     ci,
                     slot.meta.cd_ordinal,
@@ -603,7 +725,7 @@ impl ProjectedBatchBuilder {
 }
 
 fn resolve_row_cd_column<'a>(
-    record: &ParsedCdRecord<'a>,
+    record: ParsedCdRecordRef<'a, '_>,
     slot: &ProjectedColumnSlot,
 ) -> BakResult<ResolvedPageColumn<'a>> {
     match record.column_value(slot.meta.cd_ordinal)? {
@@ -997,6 +1119,7 @@ mod tests {
     };
     use crate::page::PAGE_SIZE;
     use crate::record::parse_record;
+    use crate::record_cd::{parse_cd_record, parse_cd_record_page};
 
     #[allow(clippy::too_many_arguments)]
     fn make_col(
