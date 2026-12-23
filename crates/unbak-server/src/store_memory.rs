@@ -1701,6 +1701,11 @@ enum ScheduledSkipReason {
     PolicyNotApproved,
 }
 
+enum DiscoveryCompletionValidation {
+    Proceed { connection_id: Uuid },
+    IdempotentRetry(Box<CompleteDiscoveryJobResponse>),
+}
+
 impl StoreInner {
     fn new() -> Self {
         let now = Timestamp::now();
@@ -2530,6 +2535,68 @@ impl StoreInner {
             }
         }
         (total, breaking)
+    }
+
+    fn validate_discovery_completion(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        snapshot_key: &str,
+    ) -> Result<DiscoveryCompletionValidation> {
+        let job = self
+            .discovery_jobs
+            .get(&job_id)
+            .ok_or(ServerError::NotFound {
+                resource: "discovery_job",
+                id: job_id.to_string(),
+            })?;
+
+        // Support idempotent completion retries from the same worker for the same snapshot key.
+        if job.status == DiscoveryJobStatus::Completed
+            && job.lease_owner.as_deref() == Some(worker_id)
+            && let Some(existing_snap_id) = job.snapshot_id
+            && let Some(existing_snap) = self.snapshots.get(&existing_snap_id)
+            && existing_snap.snapshot_key == snapshot_key
+        {
+            let (existing_total, existing_breaking) =
+                self.count_snapshot_schema_changes(existing_snap_id);
+            return Ok(DiscoveryCompletionValidation::IdempotentRetry(Box::new(
+                CompleteDiscoveryJobResponse {
+                    job: job.clone(),
+                    snapshot: existing_snap.clone(),
+                    schema_changes_detected: existing_total,
+                    breaking_changes_detected: existing_breaking,
+                    idempotent_retry: true,
+                },
+            )));
+        }
+
+        if job.status != DiscoveryJobStatus::Leased || job.lease_owner.as_deref() != Some(worker_id)
+        {
+            return Err(ServerError::Conflict(
+                "discovery job lease is not owned by this worker".to_owned(),
+            ));
+        }
+        let connection_id = job.connection_id;
+
+        if !self.connections.contains_key(&connection_id) {
+            return Err(ServerError::NotFound {
+                resource: "connection",
+                id: connection_id.to_string(),
+            });
+        }
+
+        // Enforce PostgreSQL `UNIQUE (connection_id, snapshot_key)`.
+        if self
+            .snapshot_keys_by_connection
+            .contains_key(&(connection_id, snapshot_key.to_owned()))
+        {
+            return Err(ServerError::Conflict(format!(
+                "snapshot `{snapshot_key}` is already registered for connection `{connection_id}`"
+            )));
+        }
+
+        Ok(DiscoveryCompletionValidation::Proceed { connection_id })
     }
 
     fn blocking_schema_change_ids(&self, pipeline: &Pipeline, pv: &PolicyVersion) -> Vec<Uuid> {
@@ -4657,58 +4724,16 @@ impl InMemoryStore {
         // computation can run without holding the global write lock.
         let (connection_id, precompute_inputs) = {
             let guard = self.read()?;
-            let job = guard
-                .discovery_jobs
-                .get(&job_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "discovery_job",
-                    id: job_id.to_string(),
-                })?;
-
-            // Support idempotent completion retries from the same worker for the same snapshot key.
-            if job.status == DiscoveryJobStatus::Completed
-                && job.lease_owner.as_deref() == Some(req.worker_id.as_str())
-                && let Some(existing_snap_id) = job.snapshot_id
-                && let Some(existing_snap) = guard.snapshots.get(&existing_snap_id)
-                && existing_snap.snapshot_key == req.snapshot_key
-            {
-                let (existing_total, existing_breaking) =
-                    guard.count_snapshot_schema_changes(existing_snap_id);
-                return Ok(CompleteDiscoveryJobResponse {
-                    job: job.clone(),
-                    snapshot: existing_snap.clone(),
-                    schema_changes_detected: existing_total,
-                    breaking_changes_detected: existing_breaking,
-                    idempotent_retry: true,
-                });
-            }
-
-            if job.status != DiscoveryJobStatus::Leased
-                || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
-            {
-                return Err(ServerError::Conflict(
-                    "discovery job lease is not owned by this worker".to_owned(),
-                ));
-            }
-            let connection_id = job.connection_id;
-
-            if !guard.connections.contains_key(&connection_id) {
-                return Err(ServerError::NotFound {
-                    resource: "connection",
-                    id: connection_id.to_string(),
-                });
-            }
-
-            // Enforce PostgreSQL `UNIQUE (connection_id, snapshot_key)` early before doing work.
-            if guard
-                .snapshot_keys_by_connection
-                .contains_key(&(connection_id, req.snapshot_key.clone()))
-            {
-                return Err(ServerError::Conflict(format!(
-                    "snapshot `{}` is already registered for connection `{connection_id}`",
-                    req.snapshot_key
-                )));
-            }
+            let connection_id = match guard.validate_discovery_completion(
+                job_id,
+                &req.worker_id,
+                &req.snapshot_key,
+            )? {
+                DiscoveryCompletionValidation::Proceed { connection_id } => connection_id,
+                DiscoveryCompletionValidation::IdempotentRetry(response) => {
+                    return Ok(*response);
+                }
+            };
 
             let previous_snapshot_id = guard.latest_snapshot_id_for_connection(connection_id);
             let precompute_inputs = previous_snapshot_id.map(|prev_snap_id| {
@@ -4801,63 +4826,16 @@ impl InMemoryStore {
         // a single write lock so a losing worker in a lease-expiry race can never persist
         // orphaned snapshots, drift records, or suggestions.
         self.audited_write_optional(|guard| {
-            let connection_id = {
-                let job = guard
-                    .discovery_jobs
-                    .get(&job_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "discovery_job",
-                        id: job_id.to_string(),
-                    })?;
-
-                // Re-check idempotent completion retries from the same worker for the same snapshot key.
-                if job.status == DiscoveryJobStatus::Completed
-                    && job.lease_owner.as_deref() == Some(req.worker_id.as_str())
-                    && let Some(existing_snap_id) = job.snapshot_id
-                    && let Some(existing_snap) = guard.snapshots.get(&existing_snap_id)
-                    && existing_snap.snapshot_key == req.snapshot_key
-                {
-                    let (existing_total, existing_breaking) =
-                        guard.count_snapshot_schema_changes(existing_snap_id);
-                    return Ok((
-                        CompleteDiscoveryJobResponse {
-                            job: job.clone(),
-                            snapshot: existing_snap.clone(),
-                            schema_changes_detected: existing_total,
-                            breaking_changes_detected: existing_breaking,
-                            idempotent_retry: true,
-                        },
-                        None,
-                    ));
+            let connection_id = match guard.validate_discovery_completion(
+                job_id,
+                &req.worker_id,
+                &req.snapshot_key,
+            )? {
+                DiscoveryCompletionValidation::Proceed { connection_id } => connection_id,
+                DiscoveryCompletionValidation::IdempotentRetry(response) => {
+                    return Ok((*response, None));
                 }
-
-                if job.status != DiscoveryJobStatus::Leased
-                    || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
-                {
-                    return Err(ServerError::Conflict(
-                        "discovery job lease is not owned by this worker".to_owned(),
-                    ));
-                }
-                job.connection_id
             };
-
-            if !guard.connections.contains_key(&connection_id) {
-                return Err(ServerError::NotFound {
-                    resource: "connection",
-                    id: connection_id.to_string(),
-                });
-            }
-
-            // Enforce PostgreSQL `UNIQUE (connection_id, snapshot_key)` before mutating any state.
-            if guard
-                .snapshot_keys_by_connection
-                .contains_key(&(connection_id, req.snapshot_key.clone()))
-            {
-                return Err(ServerError::Conflict(format!(
-                    "snapshot `{}` is already registered for connection `{connection_id}`",
-                    req.snapshot_key
-                )));
-            }
 
             let now = Timestamp::now();
             // Revalidate previous snapshot and active approved policy versions before committing.
@@ -23229,6 +23207,182 @@ mod tests {
         assert_eq!(changes[0].affected_policies[0].policy_id, policy.id);
         assert_eq!(changes[0].affected_policies[0].policy_version, pv.version);
         assert_schema_change_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn complete_discovery_job_phase2_concurrent_idempotent_retry() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op", vec![Role::Operator]).await;
+        let conn = mk_discovery_connection(&store, &op, "phase2-retry-conn").await;
+
+        let job = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue");
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "w1".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease")
+            .expect("leased");
+        assert_eq!(leased.job.id, job.id);
+
+        let req = CompleteDiscoveryJobRequest {
+            worker_id: "w1".to_owned(),
+            snapshot_key: "snap-race.bak".to_owned(),
+            database_name: Some("clinical_synth".to_owned()),
+            backup_lsn: None,
+            tables: vec![mk_catalog_table(
+                "dbo",
+                "patients",
+                vec![(Uuid::new_v4(), "id", Some("public"))],
+            )],
+            suggestions: Vec::new(),
+        };
+
+        let mut audit_count_after_first = 0usize;
+        let mut first_snapshot_id = None;
+        let retry_res = store
+            .complete_discovery_job_inner(&op, job.id, req.clone(), || async {
+                let first = store
+                    .complete_discovery_job(&op, job.id, req.clone())
+                    .await
+                    .expect("concurrent completion succeeds");
+                assert!(!first.idempotent_retry);
+                first_snapshot_id = Some(first.snapshot.id);
+                audit_count_after_first = store
+                    .list_audit(AuditListParams::default())
+                    .await
+                    .expect("list audit")
+                    .entries
+                    .len();
+            })
+            .await
+            .expect("Phase 2 idempotent retry succeeds");
+
+        assert!(retry_res.idempotent_retry);
+        assert_eq!(Some(retry_res.snapshot.id), first_snapshot_id);
+        let audit_count_after_retry = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("list audit")
+            .entries
+            .len();
+        assert_eq!(
+            audit_count_after_retry, audit_count_after_first,
+            "Phase 2 idempotent retry must not emit an extra audit event"
+        );
+        assert_discovery_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn complete_discovery_job_phase2_concurrent_conflicts() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op", vec![Role::Operator]).await;
+        let conn = mk_discovery_connection(&store, &op, "phase2-conflict-conn").await;
+
+        // Case 1: Lease is lost (cancelled) during the unlocked window before Phase 2.
+        let job1 = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue job1");
+        store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "w1".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease job1")
+            .expect("leased job1");
+
+        let err_lease_lost = store
+            .complete_discovery_job_inner(
+                &op,
+                job1.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "w1".to_owned(),
+                    snapshot_key: "snap-lease-lost.bak".to_owned(),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    tables: Vec::new(),
+                    suggestions: Vec::new(),
+                },
+                || async {
+                    store
+                        .cancel_discovery_job(&op, conn.id, job1.id)
+                        .await
+                        .expect("cancel during unlocked window");
+                },
+            )
+            .await
+            .expect_err("Phase 2 must reject lost lease");
+        assert!(matches!(
+            err_lease_lost,
+            ServerError::Conflict(ref msg) if msg == "discovery job lease is not owned by this worker"
+        ));
+
+        // Case 2: Duplicate snapshot_key is registered during the unlocked window before Phase 2.
+        let job2 = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue job2");
+        store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "w2".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease job2")
+            .expect("leased job2");
+
+        let err_dup = store
+            .complete_discovery_job_inner(
+                &op,
+                job2.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "w2".to_owned(),
+                    snapshot_key: "snap-dup-race.bak".to_owned(),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    tables: Vec::new(),
+                    suggestions: Vec::new(),
+                },
+                || async {
+                    store
+                        .register_snapshot(
+                            conn.id,
+                            "snap-dup-race.bak".to_owned(),
+                            Some("clinical_synth".to_owned()),
+                            None,
+                            Vec::new(),
+                        )
+                        .await
+                        .expect("register duplicate snapshot during unlocked window");
+                },
+            )
+            .await
+            .expect_err("Phase 2 must reject duplicate snapshot_key");
+        assert!(matches!(
+            err_dup,
+            ServerError::Conflict(ref msg)
+                if msg == &format!(
+                    "snapshot `snap-dup-race.bak` is already registered for connection `{}`",
+                    conn.id
+                )
+        ));
+        assert_discovery_indexes_consistent(&store);
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
     }
 
     #[tokio::test]
