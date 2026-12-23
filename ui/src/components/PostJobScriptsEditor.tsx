@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { PostJobFailurePolicy, PostJobScriptInput } from '../api/types';
+import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   focusFieldById,
   FormErrorSummary,
@@ -347,6 +348,12 @@ export function PostJobScriptsEditor({
   headingLevel = 'h3',
 }: PostJobScriptsEditorProps) {
   const HeadingTag = headingLevel;
+  const addScriptBtnRef = useRef<HTMLButtonElement | null>(null);
+  const { armRemovalFocus, getItemRef } = useListRemovalFocus({
+    itemCount: scripts.length,
+    fallbackRef: addScriptBtnRef,
+  });
+
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>(() => {
     const initial: Record<string, boolean> = {};
     if (scripts[0]) {
@@ -406,6 +413,7 @@ export function PostJobScriptsEditor({
   }
 
   function removeScript(index: number) {
+    armRemovalFocus(index);
     onChange(scripts.filter((_, idx) => idx !== index));
   }
 
@@ -430,6 +438,7 @@ export function PostJobScriptsEditor({
           </p>
         </div>
         <button
+          ref={addScriptBtnRef}
           type="button"
           onClick={addScript}
           disabled={disabled || atScriptLimit}
@@ -554,6 +563,7 @@ export function PostJobScriptsEditor({
                       <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
                     <button
+                      ref={getItemRef(index)}
                       type="button"
                       disabled={disabled}
                       onClick={() => removeScript(index)}
