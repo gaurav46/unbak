@@ -63,6 +63,8 @@ while IFS= read -r -d '' path; do
         | crates/unbak-server/src/events.rs \
         | crates/unbak-server/src/store.rs \
         | crates/unbak-worker/src/main.rs \
+        | Cargo.toml \
+        | crates/*/Cargo.toml \
         | docs/deck/source/slides/*.html \
         | deploy/docker-compose.yml \
         | deploy/helm/unbak/values.yaml \

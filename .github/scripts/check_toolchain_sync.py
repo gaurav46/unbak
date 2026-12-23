@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Rust toolchain parity across manifests, containers, and workflows, plus Compose SQL migration mounts."""
+"""Verify Rust toolchain parity across manifests, containers, and workflows, pinned Zig setup steps, plus Compose SQL migration mounts."""
 
 from __future__ import annotations
 
@@ -24,7 +24,9 @@ MIGRATIONS_REL = Path("migrations")
 
 RUST_IMAGE_REPOS = frozenset({"rust", "library/rust", "docker.io/library/rust"})
 SEMVER_TAG_RE = re.compile(r"^(?P<version>\d+\.\d+\.\d+)(?:$|-)")
+EXACT_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 RUST_TOOLCHAIN_ACTION_RE = re.compile(r"^dtolnay/rust-toolchain(?:@.*)?$")
+ZIG_SETUP_ACTION_RE = re.compile(r"^mlugg/setup-zig(?:@.*)?$")
 INITDB_PREFIX = "/docker-entrypoint-initdb.d/"
 COMPOSE_MIGRATIONS_PREFIX = "../migrations/"
 
@@ -241,7 +243,7 @@ def check_compose_rust_sync(root: Path, expected: str) -> tuple[int, list[str]]:
 
 
 def check_workflow_toolchains(root: Path, expected: str) -> tuple[int, list[str]]:
-    """Verify all non-nightly dtolnay/rust-toolchain steps across .github/workflows/*.yml."""
+    """Verify all non-nightly dtolnay/rust-toolchain steps and mlugg/setup-zig pins across .github/workflows/*.yml."""
     workflows_dir = root / WORKFLOWS_REL
     if not workflows_dir.is_dir():
         return 0, [f"{WORKFLOWS_REL}: directory does not exist"]
@@ -279,32 +281,49 @@ def check_workflow_toolchains(root: Path, expected: str) -> tuple[int, list[str]
                 if not isinstance(step, dict):
                     continue
                 uses = step.get("uses")
-                if not isinstance(uses, str) or not RUST_TOOLCHAIN_ACTION_RE.match(uses.strip()):
+                if not isinstance(uses, str):
                     continue
-
-                with_cfg = step.get("with")
-                raw_toolchain = with_cfg.get("toolchain") if isinstance(with_cfg, dict) else None
-                toolchain = _coerce_scalar_str(raw_toolchain)
-
-                if toolchain is not None and (
-                    toolchain == "nightly" or toolchain.startswith("nightly-")
-                ):
-                    continue
-
-                checked += 1
+                uses_str = uses.strip()
                 step_label = step.get("name") or f"step #{idx}"
-                if toolchain is None:
-                    errors.append(
-                        f"{rel_wf} (job '{job_id}', {step_label}): "
-                        f"dtolnay/rust-toolchain is missing pinned 'with.toolchain' "
-                        f"(expected {expected!r} from {RUST_TOOLCHAIN_REL})"
-                    )
-                elif toolchain != expected:
-                    errors.append(
-                        f"{rel_wf} (job '{job_id}', {step_label}): "
-                        f"expected toolchain {expected!r} (from {RUST_TOOLCHAIN_REL}), "
-                        f"found {toolchain!r}"
-                    )
+                with_cfg = step.get("with")
+
+                if RUST_TOOLCHAIN_ACTION_RE.match(uses_str):
+                    raw_toolchain = with_cfg.get("toolchain") if isinstance(with_cfg, dict) else None
+                    toolchain = _coerce_scalar_str(raw_toolchain)
+
+                    if toolchain is not None and (
+                        toolchain == "nightly" or toolchain.startswith("nightly-")
+                    ):
+                        continue
+
+                    checked += 1
+                    if toolchain is None:
+                        errors.append(
+                            f"{rel_wf} (job '{job_id}', {step_label}): "
+                            f"dtolnay/rust-toolchain is missing pinned 'with.toolchain' "
+                            f"(expected {expected!r} from {RUST_TOOLCHAIN_REL})"
+                        )
+                    elif toolchain != expected:
+                        errors.append(
+                            f"{rel_wf} (job '{job_id}', {step_label}): "
+                            f"expected toolchain {expected!r} (from {RUST_TOOLCHAIN_REL}), "
+                            f"found {toolchain!r}"
+                        )
+                elif ZIG_SETUP_ACTION_RE.match(uses_str):
+                    raw_version = with_cfg.get("version") if isinstance(with_cfg, dict) else None
+                    version = _coerce_scalar_str(raw_version)
+                    if version is None:
+                        errors.append(
+                            f"{rel_wf} (job '{job_id}', {step_label}): "
+                            "mlugg/setup-zig is missing pinned 'with.version' "
+                            "(expected an exact X.Y.Z release such as '0.17.0')"
+                        )
+                    elif not EXACT_SEMVER_RE.fullmatch(version):
+                        errors.append(
+                            f"{rel_wf} (job '{job_id}', {step_label}): "
+                            "mlugg/setup-zig 'with.version' must be an exact X.Y.Z release "
+                            f"(found {version!r})"
+                        )
 
     if checked == 0:
         errors.append(
@@ -421,7 +440,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Verify that Cargo.toml, Dockerfile, deploy/docker-compose.yml, and non-nightly "
-            "dtolnay/rust-toolchain workflow steps match rust-toolchain.toml, and that every "
+            "dtolnay/rust-toolchain workflow steps match rust-toolchain.toml, that every "
+            "mlugg/setup-zig workflow step pins an exact X.Y.Z release, and that every "
             "migrations/*.up.sql file is mounted in deploy/docker-compose.yml."
         )
     )
