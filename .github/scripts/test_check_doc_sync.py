@@ -172,7 +172,8 @@ def _create_valid_fixture(root: Path) -> None:
         "`/api/transform-presets/{id}`, `GET /api/runs/{id}/logs`, "
         "`GET /api/runs/{id}/logs/download`, `POST /api/worker/work/lease`, "
         "`POST /api/worker/partitions/{id}/logs`, "
-        "`PATCH /api/keys/{id}`, `GET /api/connections/credential-keys`.\n",
+        "`PATCH /api/keys/{id}`, `GET /api/connections/credential-keys`, "
+        "`GET /api/governance/readiness`.\n",
     )
     _write(
         root,
@@ -221,7 +222,8 @@ def _create_valid_fixture(root: Path) -> None:
         '        .route("/api/worker/work/lease", post(lease_work))\n'
         '        .route("/api/worker/partitions/{id}/logs", post(push_partition_logs))\n'
         '        .route("/api/keys/{id}", patch(update_key).delete(delete_key))\n'
-        '        .route("/api/connections/credential-keys", get(list_connection_credential_keys));\n'
+        '        .route("/api/connections/credential-keys", get(list_connection_credential_keys))\n'
+        '        .route("/api/governance/readiness", get(get_governance_readiness));\n'
         "}\n"
         "fn auth_aads() {\n"
         '    let aad = format!("auth.login:{}", req.username);\n'
@@ -566,7 +568,7 @@ class CheckDocSyncTest(unittest.TestCase):
             self.assertIn("4 PQC-challenged endpoint(s)", proc.stdout)
             self.assertIn("4 probe secret purpose(s)", proc.stdout)
             self.assertIn("1 webhook secret purpose(s)", proc.stdout)
-            self.assertIn("17 tracked server route(s)", proc.stdout)
+            self.assertIn("18 tracked server route(s)", proc.stdout)
             self.assertIn("1 deploy toolchain pin(s)", proc.stdout)
             self.assertIn("3 server flag(s)", proc.stdout)
             self.assertIn("3 worker flag(s)", proc.stdout)
@@ -1118,6 +1120,7 @@ struct SampleArgs {
                 "/api/runs/{id}/logs",
                 "/api/worker/work/lease",
                 "/api/worker/partitions/{id}/logs",
+                "/api/governance/readiness",
             ):
                 self.assertTrue(
                     any(
