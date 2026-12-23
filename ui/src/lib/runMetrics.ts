@@ -3,6 +3,35 @@ import { formatDuration, formatNumber } from './format';
 
 export type TableRollupStatus = 'failed' | 'running' | 'pending' | 'completed';
 
+export interface StaticTableRollup {
+  tableKey: string;
+  tableSchema: string;
+  tableName: string;
+  status: TableRollupStatus;
+  partitions: RunPartition[];
+  totalPartitions: number;
+  completedPartitions: number;
+  failedPartitions: number;
+  leasedPartitions: number;
+  pendingPartitions: number;
+  rowsIn: number;
+  rowsOut: number;
+  bytesWritten: number;
+  earliestStartedAt: string | null;
+  earliestStartMs: number | null;
+  latestFinishedAt: string | null;
+  latestFinishMs: number | null;
+  allTerminal: boolean;
+  hasRetryingPartitions: boolean;
+  failedPartitionIds: string[];
+}
+
+export interface TableRollupClockMetrics {
+  elapsedSeconds: number | null;
+  rowsPerSec: string | null;
+  mbPerSec: string | null;
+}
+
 export interface TableRollup {
   tableKey: string;
   tableSchema: string;
@@ -104,16 +133,15 @@ export function formatRunThroughput(
   return formatThroughputValues(run.rows_out, run.bytes_written, elapsed);
 }
 
-interface TableRollupRunContext {
+export interface TableRollupRunContext {
   runStatus?: Run['status'];
   runFinishedAt?: string | null;
 }
 
-export function buildTableRollups(
+export function buildStaticTableRollups(
   partitions: readonly RunPartition[],
-  nowMs?: number,
   runContext?: TableRollupRunContext,
-): TableRollup[] {
+): StaticTableRollup[] {
   const groups = new Map<string, RunPartition[]>();
   for (const part of partitions) {
     const key = `${part.table_schema}.${part.table_name}`;
@@ -129,7 +157,7 @@ export function buildTableRollups(
   const runFinishedAt = runContext?.runFinishedAt ?? null;
   const runFinishedMs = parseTimestampMs(runFinishedAt);
 
-  const rollups: TableRollup[] = [];
+  const rollups: StaticTableRollup[] = [];
   for (const [tableKey, groupParts] of groups) {
     const first = groupParts[0];
     if (!first) continue;
@@ -146,14 +174,21 @@ export function buildTableRollups(
     let earliestStartedAt: string | null = null;
     let latestFinishMs: number | null = null;
     let latestFinishedAt: string | null = null;
+    let hasRetryingPartitions = false;
+    const failedPartitionIds: string[] = [];
 
     for (const part of groupParts) {
       if (part.status === 'completed') completedPartitions += 1;
-      else if (part.status === 'failed') failedPartitions += 1;
-      else if (part.status === 'leased') leasedPartitions += 1;
+      else if (part.status === 'failed') {
+        failedPartitions += 1;
+        failedPartitionIds.push(part.partition_id);
+      } else if (part.status === 'leased') leasedPartitions += 1;
       else {
         pendingPartitions += 1;
-        if (part.next_attempt_at) retryingPartitions += 1;
+        if (part.next_attempt_at) {
+          retryingPartitions += 1;
+          hasRetryingPartitions = true;
+        }
       }
 
       if (part.write_manifest) {
@@ -197,22 +232,13 @@ export function buildTableRollups(
           ? latestFinishedAt
           : runFinishedAt
         : null;
-
-    let elapsedSeconds: number | null = null;
-    if (earliestStartedAt !== null) {
-      if (allTerminal) {
-        elapsedSeconds =
-          latestFinishedAt !== null
-            ? computeElapsedSeconds(earliestStartedAt, latestFinishedAt, nowMs)
-            : null;
-      } else if (effectiveEndAt !== null) {
-        elapsedSeconds = computeElapsedSeconds(earliestStartedAt, effectiveEndAt, nowMs);
-      } else {
-        elapsedSeconds = computeElapsedSeconds(earliestStartedAt, null, nowMs);
-      }
-    }
-
-    const throughput = formatThroughputValues(rowsOut, bytesWritten, elapsedSeconds);
+    const effectiveEndMs: number | null = allTerminal
+      ? latestFinishMs
+      : runFinishedMs !== null
+        ? latestFinishMs !== null && latestFinishMs > runFinishedMs
+          ? latestFinishMs
+          : runFinishedMs
+        : null;
 
     rollups.push({
       tableKey,
@@ -229,10 +255,12 @@ export function buildTableRollups(
       rowsOut,
       bytesWritten,
       earliestStartedAt,
+      earliestStartMs,
       latestFinishedAt: allTerminal ? latestFinishedAt : effectiveEndAt,
-      elapsedSeconds,
-      rowsPerSec: throughput.rowsPerSec,
-      mbPerSec: throughput.mbPerSec,
+      latestFinishMs: allTerminal ? latestFinishMs : effectiveEndMs,
+      allTerminal,
+      hasRetryingPartitions,
+      failedPartitionIds,
     });
   }
 
@@ -243,4 +271,69 @@ export function buildTableRollups(
   });
 
   return rollups;
+}
+
+export function evaluateTableRollupMetrics(
+  rollup: Pick<
+    StaticTableRollup,
+    'allTerminal' | 'earliestStartMs' | 'latestFinishMs' | 'rowsOut' | 'bytesWritten'
+  >,
+  nowMs?: number,
+): TableRollupClockMetrics {
+  let elapsedSeconds: number | null = null;
+  if (rollup.earliestStartMs !== null) {
+    if (rollup.allTerminal || rollup.latestFinishMs !== null) {
+      elapsedSeconds =
+        rollup.latestFinishMs !== null
+          ? Math.max(0, (rollup.latestFinishMs - rollup.earliestStartMs) / 1000)
+          : null;
+    } else {
+      const endMs = nowMs ?? Date.now();
+      elapsedSeconds = Number.isFinite(endMs)
+        ? Math.max(0, (endMs - rollup.earliestStartMs) / 1000)
+        : null;
+    }
+  }
+
+  const throughput = formatThroughputValues(rollup.rowsOut, rollup.bytesWritten, elapsedSeconds);
+  return {
+    elapsedSeconds,
+    rowsPerSec: throughput.rowsPerSec,
+    mbPerSec: throughput.mbPerSec,
+  };
+}
+
+/**
+ * Convenience composition of {@link buildStaticTableRollups} and {@link evaluateTableRollupMetrics}
+ * retained for compatibility with unit tests and callers that evaluate a snapshot at a single timestamp.
+ * @testOnly
+ */
+export function buildTableRollups(
+  partitions: readonly RunPartition[],
+  nowMs?: number,
+  runContext?: TableRollupRunContext,
+): TableRollup[] {
+  return buildStaticTableRollups(partitions, runContext).map((rollup) => {
+    const metrics = evaluateTableRollupMetrics(rollup, nowMs);
+    return {
+      tableKey: rollup.tableKey,
+      tableSchema: rollup.tableSchema,
+      tableName: rollup.tableName,
+      status: rollup.status,
+      partitions: rollup.partitions,
+      totalPartitions: rollup.totalPartitions,
+      completedPartitions: rollup.completedPartitions,
+      failedPartitions: rollup.failedPartitions,
+      leasedPartitions: rollup.leasedPartitions,
+      pendingPartitions: rollup.pendingPartitions,
+      rowsIn: rollup.rowsIn,
+      rowsOut: rollup.rowsOut,
+      bytesWritten: rollup.bytesWritten,
+      earliestStartedAt: rollup.earliestStartedAt,
+      latestFinishedAt: rollup.latestFinishedAt,
+      elapsedSeconds: metrics.elapsedSeconds,
+      rowsPerSec: metrics.rowsPerSec,
+      mbPerSec: metrics.mbPerSec,
+    };
+  });
 }
