@@ -598,6 +598,48 @@ const MAX_LEASE_TTL_SECS: i64 = 3600;
 const DEFAULT_MAX_ATTEMPTS: u32 = DEFAULT_RETRY_MAX_ATTEMPTS;
 const MAX_ADDITIONAL_ATTEMPTS: u32 = 100;
 
+#[derive(Debug, Clone, Copy)]
+struct ResolvedRetryPolicy {
+    max_attempts: u32,
+    initial_delay_secs: u32,
+    max_delay_secs: u32,
+    backoff_multiplier: f64,
+}
+
+fn resolve_retry_policy(
+    max_attempts: Option<u32>,
+    initial_delay_secs: Option<u32>,
+    max_delay_secs: Option<u32>,
+    backoff_multiplier: Option<f64>,
+    existing: Option<&Pipeline>,
+) -> Result<ResolvedRetryPolicy> {
+    let resolved = ResolvedRetryPolicy {
+        max_attempts: max_attempts.unwrap_or_else(|| {
+            existing.map_or(DEFAULT_RETRY_MAX_ATTEMPTS, |p| p.retry_max_attempts)
+        }),
+        initial_delay_secs: initial_delay_secs.unwrap_or_else(|| {
+            existing.map_or(DEFAULT_RETRY_INITIAL_DELAY_SECS, |p| {
+                p.retry_initial_delay_secs
+            })
+        }),
+        max_delay_secs: max_delay_secs.unwrap_or_else(|| {
+            existing.map_or(DEFAULT_RETRY_MAX_DELAY_SECS, |p| p.retry_max_delay_secs)
+        }),
+        backoff_multiplier: backoff_multiplier.unwrap_or_else(|| {
+            existing.map_or(DEFAULT_RETRY_BACKOFF_MULTIPLIER, |p| {
+                p.retry_backoff_multiplier
+            })
+        }),
+    };
+    validate_retry_policy(
+        resolved.max_attempts,
+        resolved.initial_delay_secs,
+        resolved.max_delay_secs,
+        resolved.backoff_multiplier,
+    )?;
+    Ok(resolved)
+}
+
 fn validate_retry_policy(
     retry_max_attempts: u32,
     retry_initial_delay_secs: u32,
@@ -9890,49 +9932,24 @@ impl MetadataStore for InMemoryStore {
                 "pipeline name must be non-empty".to_owned(),
             ));
         }
-        let retry_max_attempts = req.retry_max_attempts.unwrap_or(DEFAULT_RETRY_MAX_ATTEMPTS);
-        let retry_initial_delay_secs = req
-            .retry_initial_delay_secs
-            .unwrap_or(DEFAULT_RETRY_INITIAL_DELAY_SECS);
-        let retry_max_delay_secs = req
-            .retry_max_delay_secs
-            .unwrap_or(DEFAULT_RETRY_MAX_DELAY_SECS);
-        let retry_backoff_multiplier = req
-            .retry_backoff_multiplier
-            .unwrap_or(DEFAULT_RETRY_BACKOFF_MULTIPLIER);
-        validate_retry_policy(
-            retry_max_attempts,
-            retry_initial_delay_secs,
-            retry_max_delay_secs,
-            retry_backoff_multiplier,
+        let retry_policy = resolve_retry_policy(
+            req.retry_max_attempts,
+            req.retry_initial_delay_secs,
+            req.retry_max_delay_secs,
+            req.retry_backoff_multiplier,
+            None,
         )?;
         let now = Timestamp::now();
-        let incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone.map(Some))?;
-        let (schedule_cron, schedule_timezone, schedule_enabled, next_run_at) = match req
-            .schedule_cron
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw_cron) => {
-                let parsed = CronSchedule::parse(raw_cron)
-                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-                let (tz_name, tz) = match incoming_tz {
-                    Some(Some((name, tz))) => (Some(name), tz),
-                    _ => (None, TimeZone::UTC),
-                };
-                let next = parsed
-                    .next_run_after_in_tz(now, &tz)
-                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-                (
-                    Some(parsed.expression().to_owned()),
-                    tz_name,
-                    true,
-                    Some(next),
-                )
-            }
-            None => (None, None, false, None),
-        };
+        let parsed_incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone.map(Some))?;
+        let parsed_incoming_cron = parse_incoming_schedule_cron(req.schedule_cron.map(Some))?;
+        let resolved_schedule = resolve_pipeline_schedule(
+            None,
+            parsed_incoming_cron,
+            parsed_incoming_tz,
+            ScheduleEnablePolicy::InheritOrOverride(None),
+            false,
+            now,
+        )?;
         let post_job_scripts = validate_and_normalize_post_job_scripts(&req.post_job_scripts)?;
         let pipeline = self
             .audited_write(|guard| {
@@ -9958,23 +9975,6 @@ impl MetadataStore for InMemoryStore {
                     }
                 });
 
-                let retry_max_attempts =
-                    req.retry_max_attempts.unwrap_or(DEFAULT_RETRY_MAX_ATTEMPTS);
-                let retry_initial_delay_secs = req
-                    .retry_initial_delay_secs
-                    .unwrap_or(DEFAULT_RETRY_INITIAL_DELAY_SECS);
-                let retry_max_delay_secs = req
-                    .retry_max_delay_secs
-                    .unwrap_or(DEFAULT_RETRY_MAX_DELAY_SECS);
-                let retry_backoff_multiplier = req
-                    .retry_backoff_multiplier
-                    .unwrap_or(DEFAULT_RETRY_BACKOFF_MULTIPLIER);
-                validate_retry_policy(
-                    retry_max_attempts,
-                    retry_initial_delay_secs,
-                    retry_max_delay_secs,
-                    retry_backoff_multiplier,
-                )?;
                 let pipeline = Pipeline {
                     id: Uuid::new_v4(),
                     name: req.name,
@@ -9984,10 +9984,10 @@ impl MetadataStore for InMemoryStore {
                     policy_version: req.policy_version,
                     target_mode: req.target_mode,
                     drift_policy,
-                    schedule_cron,
-                    schedule_timezone,
-                    schedule_enabled,
-                    next_run_at,
+                    schedule_cron: resolved_schedule.cron,
+                    schedule_timezone: resolved_schedule.timezone,
+                    schedule_enabled: resolved_schedule.enabled,
+                    next_run_at: resolved_schedule.next_run_at,
                     last_scheduled_at: None,
                     consecutive_failures: 0,
                     first_failure_at: None,
@@ -9998,10 +9998,10 @@ impl MetadataStore for InMemoryStore {
                     failure_warning_window_hours: DEFAULT_FAILURE_WARNING_WINDOW_HOURS,
                     failure_auto_disable_count: Some(DEFAULT_FAILURE_AUTO_DISABLE_COUNT),
                     failure_auto_disable_window_hours: DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
-                    retry_max_attempts,
-                    retry_initial_delay_secs,
-                    retry_max_delay_secs,
-                    retry_backoff_multiplier,
+                    retry_max_attempts: retry_policy.max_attempts,
+                    retry_initial_delay_secs: retry_policy.initial_delay_secs,
+                    retry_max_delay_secs: retry_policy.max_delay_secs,
+                    retry_backoff_multiplier: retry_policy.backoff_multiplier,
                     post_job_scripts: post_job_scripts.clone(),
                     created_by: actor.id(),
                     created_at: now,
@@ -10089,72 +10089,14 @@ impl MetadataStore for InMemoryStore {
             }
 
             // Default schedule_enabled to false on clones unless explicitly enabled.
-            let desired_enabled = req.schedule_enabled.unwrap_or(false);
-            let (effective_tz_name, effective_tz) = match parsed_incoming_tz {
-                Some(None) => (None, TimeZone::UTC),
-                Some(Some((name, tz))) => (Some(name), tz),
-                None => {
-                    let tz = resolve_stored_timezone(source.schedule_timezone.as_deref())?;
-                    (source.schedule_timezone.clone(), tz)
-                }
-            };
-            let (schedule_cron, schedule_timezone, schedule_enabled, next_run_at) =
-                match parsed_incoming_cron {
-                    Some(None) => {
-                        if desired_enabled {
-                            return Err(ServerError::BadRequest(
-                                "cannot enable schedule without a cron expression".to_owned(),
-                            ));
-                        }
-                        (None, None, false, None)
-                    }
-                    Some(Some(parsed)) => {
-                        let next = if desired_enabled {
-                            Some(
-                                parsed
-                                    .next_run_after_in_tz(now, &effective_tz)
-                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?,
-                            )
-                        } else {
-                            None
-                        };
-                        (
-                            Some(parsed.expression().to_owned()),
-                            effective_tz_name,
-                            desired_enabled,
-                            next,
-                        )
-                    }
-                    None => match source.schedule_cron.as_deref() {
-                        Some(existing_cron) => {
-                            let next = if desired_enabled {
-                                let parsed = CronSchedule::parse(existing_cron)
-                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-                                Some(
-                                    parsed
-                                        .next_run_after_in_tz(now, &effective_tz)
-                                        .map_err(|err| ServerError::BadRequest(err.to_string()))?,
-                                )
-                            } else {
-                                None
-                            };
-                            (
-                                Some(existing_cron.to_owned()),
-                                effective_tz_name,
-                                desired_enabled,
-                                next,
-                            )
-                        }
-                        None => {
-                            if desired_enabled {
-                                return Err(ServerError::BadRequest(
-                                    "cannot enable schedule without a cron expression".to_owned(),
-                                ));
-                            }
-                            (None, None, false, None)
-                        }
-                    },
-                };
+            let resolved_schedule = resolve_pipeline_schedule(
+                Some(&source),
+                parsed_incoming_cron,
+                parsed_incoming_tz,
+                ScheduleEnablePolicy::Force(req.schedule_enabled.unwrap_or(false)),
+                true,
+                now,
+            )?;
 
             let pipeline = Pipeline {
                 id: Uuid::new_v4(),
@@ -10165,10 +10107,10 @@ impl MetadataStore for InMemoryStore {
                 policy_version,
                 target_mode,
                 drift_policy,
-                schedule_cron,
-                schedule_timezone,
-                schedule_enabled,
-                next_run_at,
+                schedule_cron: resolved_schedule.cron,
+                schedule_timezone: resolved_schedule.timezone,
+                schedule_enabled: resolved_schedule.enabled,
+                next_run_at: resolved_schedule.next_run_at,
                 last_scheduled_at: None,
                 consecutive_failures: 0,
                 first_failure_at: None,
@@ -10271,74 +10213,14 @@ impl MetadataStore for InMemoryStore {
                 let next_policy_version = req.policy_version.unwrap_or(existing.policy_version);
                 let next_target_mode = req.target_mode.unwrap_or(existing.target_mode);
                 let next_drift_policy = req.drift_policy.unwrap_or(existing.drift_policy);
-                let tz_updated = parsed_incoming_tz.is_some();
-                let (effective_tz_name, effective_tz) = match parsed_incoming_tz {
-                    Some(None) => (None, TimeZone::UTC),
-                    Some(Some((name, tz))) => (Some(name), tz),
-                    None => {
-                        let tz = resolve_stored_timezone(existing.schedule_timezone.as_deref())?;
-                        (existing.schedule_timezone.clone(), tz)
-                    }
-                };
-                let (
-                    next_schedule_cron,
-                    next_schedule_timezone,
-                    next_schedule_enabled,
-                    next_run_at,
-                ) = match parsed_incoming_cron {
-                    Some(None) => (None, None, false, None),
-                    Some(Some(parsed)) => {
-                        let was_manual = existing.schedule_cron.is_none();
-                        let enabled = if was_manual {
-                            true
-                        } else {
-                            existing.schedule_enabled
-                        };
-                        let next = if enabled {
-                            Some(
-                                parsed
-                                    .next_run_after_in_tz(now, &effective_tz)
-                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?,
-                            )
-                        } else {
-                            None
-                        };
-                        (
-                            Some(parsed.expression().to_owned()),
-                            effective_tz_name,
-                            enabled,
-                            next,
-                        )
-                    }
-                    None => match existing.schedule_cron.as_deref() {
-                        Some(existing_cron) if tz_updated => {
-                            let next = if existing.schedule_enabled {
-                                let parsed = CronSchedule::parse(existing_cron)
-                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-                                Some(
-                                    parsed
-                                        .next_run_after_in_tz(now, &effective_tz)
-                                        .map_err(|err| ServerError::BadRequest(err.to_string()))?,
-                                )
-                            } else {
-                                None
-                            };
-                            (
-                                Some(existing_cron.to_owned()),
-                                effective_tz_name,
-                                existing.schedule_enabled,
-                                next,
-                            )
-                        }
-                        Some(existing_cron) => (
-                            Some(existing_cron.to_owned()),
-                            existing.schedule_timezone.clone(),
-                            existing.schedule_enabled,
-                            existing.next_run_at,
-                        ),
-                        None => (None, None, false, None),
-                    },
-                };
+                let resolved_schedule = resolve_pipeline_schedule(
+                    Some(&existing),
+                    parsed_incoming_cron,
+                    parsed_incoming_tz,
+                    ScheduleEnablePolicy::InheritOrOverride(None),
+                    false,
+                    now,
+                )?;
 
                 guard.validate_pipeline_write_bindings(
                     next_connection_id,
@@ -10348,23 +10230,12 @@ impl MetadataStore for InMemoryStore {
                     next_target_mode,
                 )?;
 
-                let next_retry_max_attempts = req
-                    .retry_max_attempts
-                    .unwrap_or(existing.retry_max_attempts);
-                let next_retry_initial_delay_secs = req
-                    .retry_initial_delay_secs
-                    .unwrap_or(existing.retry_initial_delay_secs);
-                let next_retry_max_delay_secs = req
-                    .retry_max_delay_secs
-                    .unwrap_or(existing.retry_max_delay_secs);
-                let next_retry_backoff_multiplier = req
-                    .retry_backoff_multiplier
-                    .unwrap_or(existing.retry_backoff_multiplier);
-                validate_retry_policy(
-                    next_retry_max_attempts,
-                    next_retry_initial_delay_secs,
-                    next_retry_max_delay_secs,
-                    next_retry_backoff_multiplier,
+                let retry_policy = resolve_retry_policy(
+                    req.retry_max_attempts,
+                    req.retry_initial_delay_secs,
+                    req.retry_max_delay_secs,
+                    req.retry_backoff_multiplier,
+                    Some(&existing),
                 )?;
                 let next_post_job_scripts = validated_incoming_scripts
                     .clone()
@@ -10380,7 +10251,7 @@ impl MetadataStore for InMemoryStore {
                     Vec::new()
                 };
 
-                let cleared_to_manual = next_schedule_cron.is_none();
+                let cleared_to_manual = resolved_schedule.cron.is_none();
                 let updated = Pipeline {
                     id: existing.id,
                     name: next_name,
@@ -10390,10 +10261,10 @@ impl MetadataStore for InMemoryStore {
                     policy_version: next_policy_version,
                     target_mode: next_target_mode,
                     drift_policy: next_drift_policy,
-                    schedule_cron: next_schedule_cron,
-                    schedule_timezone: next_schedule_timezone,
-                    schedule_enabled: next_schedule_enabled,
-                    next_run_at,
+                    schedule_cron: resolved_schedule.cron,
+                    schedule_timezone: resolved_schedule.timezone,
+                    schedule_enabled: resolved_schedule.enabled,
+                    next_run_at: resolved_schedule.next_run_at,
                     last_scheduled_at: existing.last_scheduled_at,
                     consecutive_failures: existing.consecutive_failures,
                     first_failure_at: existing.first_failure_at,
@@ -10412,10 +10283,10 @@ impl MetadataStore for InMemoryStore {
                     failure_warning_window_hours: existing.failure_warning_window_hours,
                     failure_auto_disable_count: existing.failure_auto_disable_count,
                     failure_auto_disable_window_hours: existing.failure_auto_disable_window_hours,
-                    retry_max_attempts: next_retry_max_attempts,
-                    retry_initial_delay_secs: next_retry_initial_delay_secs,
-                    retry_max_delay_secs: next_retry_max_delay_secs,
-                    retry_backoff_multiplier: next_retry_backoff_multiplier,
+                    retry_max_attempts: retry_policy.max_attempts,
+                    retry_initial_delay_secs: retry_policy.initial_delay_secs,
+                    retry_max_delay_secs: retry_policy.max_delay_secs,
+                    retry_backoff_multiplier: retry_policy.backoff_multiplier,
                     post_job_scripts: next_post_job_scripts,
                     created_by: existing.created_by,
                     created_at: existing.created_at,
@@ -10589,108 +10460,44 @@ impl MetadataStore for InMemoryStore {
                 ));
             }
 
-            let next_retry_max_attempts = req
-                .retry_max_attempts
-                .unwrap_or(pipeline.retry_max_attempts);
-            let next_retry_initial_delay_secs = req
-                .retry_initial_delay_secs
-                .unwrap_or(pipeline.retry_initial_delay_secs);
-            let next_retry_max_delay_secs = req
-                .retry_max_delay_secs
-                .unwrap_or(pipeline.retry_max_delay_secs);
-            let next_retry_backoff_multiplier = req
-                .retry_backoff_multiplier
-                .unwrap_or(pipeline.retry_backoff_multiplier);
-            validate_retry_policy(
-                next_retry_max_attempts,
-                next_retry_initial_delay_secs,
-                next_retry_max_delay_secs,
-                next_retry_backoff_multiplier,
+            let retry_policy = resolve_retry_policy(
+                req.retry_max_attempts,
+                req.retry_initial_delay_secs,
+                req.retry_max_delay_secs,
+                req.retry_backoff_multiplier,
+                Some(pipeline),
             )?;
 
             let was_enabled = pipeline.schedule_enabled;
             let was_auto_disabled = pipeline.auto_disabled_at.is_some();
+            let clearing_cron = matches!(parsed_incoming, Some(None));
 
-            let (effective_tz_name, effective_tz) = match parsed_incoming_tz {
-                Some(None) => (None, TimeZone::UTC),
-                Some(Some((name, tz))) => (Some(name), tz),
-                None => {
-                    let tz = resolve_stored_timezone(pipeline.schedule_timezone.as_deref())?;
-                    (pipeline.schedule_timezone.clone(), tz)
-                }
-            };
+            let resolved_schedule = resolve_pipeline_schedule(
+                Some(pipeline),
+                parsed_incoming,
+                parsed_incoming_tz,
+                ScheduleEnablePolicy::InheritOrOverride(req.schedule_enabled),
+                true,
+                now,
+            )?;
 
-            match parsed_incoming {
-                Some(None) => {
-                    if req.schedule_enabled == Some(true) {
-                        return Err(ServerError::BadRequest(
-                            "cannot enable schedule without a cron expression".to_owned(),
-                        ));
-                    }
-                    pipeline.schedule_cron = None;
-                    pipeline.schedule_timezone = None;
-                    pipeline.schedule_enabled = false;
-                    pipeline.next_run_at = None;
-                    pipeline.auto_disabled_at = None;
-                    pipeline.auto_disable_reason = None;
-                }
-                Some(Some(parsed)) => {
-                    let was_manual = pipeline.schedule_cron.is_none();
-                    let enabled = req.schedule_enabled.unwrap_or(if was_manual {
-                        true
-                    } else {
-                        pipeline.schedule_enabled
-                    });
-                    let next_run_at = if enabled {
-                        Some(
-                            parsed
-                                .next_run_after_in_tz(now, &effective_tz)
-                                .map_err(|err| ServerError::BadRequest(err.to_string()))?,
-                        )
-                    } else {
-                        None
-                    };
-                    pipeline.schedule_cron = Some(parsed.expression().to_owned());
-                    pipeline.schedule_timezone = effective_tz_name;
-                    pipeline.schedule_enabled = enabled;
-                    pipeline.next_run_at = next_run_at;
-                }
-                None => {
-                    let enabled = req.schedule_enabled.unwrap_or(pipeline.schedule_enabled);
-                    if enabled {
-                        let existing = pipeline.schedule_cron.as_deref().ok_or_else(|| {
-                            ServerError::BadRequest(
-                                "cannot enable schedule without a cron expression".to_owned(),
-                            )
-                        })?;
-                        let parsed = CronSchedule::parse(existing)
-                            .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-                        let next_run_at = parsed
-                            .next_run_after_in_tz(now, &effective_tz)
-                            .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-                        pipeline.schedule_timezone = effective_tz_name;
-                        pipeline.schedule_enabled = true;
-                        pipeline.next_run_at = Some(next_run_at);
-                    } else {
-                        if pipeline.schedule_cron.is_some() {
-                            pipeline.schedule_timezone = effective_tz_name;
-                        } else {
-                            pipeline.schedule_timezone = None;
-                        }
-                        pipeline.schedule_enabled = false;
-                        pipeline.next_run_at = None;
-                    }
-                }
+            pipeline.schedule_cron = resolved_schedule.cron;
+            pipeline.schedule_timezone = resolved_schedule.timezone;
+            pipeline.schedule_enabled = resolved_schedule.enabled;
+            pipeline.next_run_at = resolved_schedule.next_run_at;
+            if clearing_cron {
+                pipeline.auto_disabled_at = None;
+                pipeline.auto_disable_reason = None;
             }
 
             pipeline.failure_warning_count = next_warn_count;
             pipeline.failure_warning_window_hours = next_warn_window_hours;
             pipeline.failure_auto_disable_count = next_auto_disable_count;
             pipeline.failure_auto_disable_window_hours = next_auto_disable_window_hours;
-            pipeline.retry_max_attempts = next_retry_max_attempts;
-            pipeline.retry_initial_delay_secs = next_retry_initial_delay_secs;
-            pipeline.retry_max_delay_secs = next_retry_max_delay_secs;
-            pipeline.retry_backoff_multiplier = next_retry_backoff_multiplier;
+            pipeline.retry_max_attempts = retry_policy.max_attempts;
+            pipeline.retry_initial_delay_secs = retry_policy.initial_delay_secs;
+            pipeline.retry_max_delay_secs = retry_policy.max_delay_secs;
+            pipeline.retry_backoff_multiplier = retry_policy.backoff_multiplier;
 
             if pipeline.schedule_enabled && (!was_enabled || was_auto_disabled) {
                 pipeline.consecutive_failures = 0;
@@ -10816,14 +10623,11 @@ impl MetadataStore for InMemoryStore {
                     let Some(existing_cron) = pipeline.schedule_cron.as_deref() else {
                         continue;
                     };
-                    let tz_res = match pipeline.schedule_timezone.as_deref() {
-                        Some(name) => parse_timezone(name),
-                        None => Ok(TimeZone::UTC),
-                    };
-                    match tz_res.and_then(|tz| {
-                        CronSchedule::parse(existing_cron)
-                            .and_then(|parsed| parsed.next_run_after_in_tz(now, &tz))
-                    }) {
+                    match compute_next_run_in_tz(
+                        existing_cron,
+                        pipeline.schedule_timezone.as_deref(),
+                        now,
+                    ) {
                         Ok(next_run_at) => {
                             pipeline.schedule_enabled = true;
                             pipeline.next_run_at = Some(next_run_at);
@@ -14801,6 +14605,112 @@ fn parse_incoming_schedule_cron(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ScheduleEnablePolicy {
+    Force(bool),
+    InheritOrOverride(Option<bool>),
+}
+
+struct ResolvedSchedule {
+    cron: Option<String>,
+    timezone: Option<String>,
+    enabled: bool,
+    next_run_at: Option<Timestamp>,
+}
+
+fn resolve_pipeline_schedule(
+    existing: Option<&Pipeline>,
+    parsed_incoming_cron: Option<Option<CronSchedule>>,
+    parsed_incoming_tz: Option<Option<(String, TimeZone)>>,
+    enable_policy: ScheduleEnablePolicy,
+    recompute_unchanged_active: bool,
+    now: Timestamp,
+) -> Result<ResolvedSchedule> {
+    let tz_updated = parsed_incoming_tz.is_some();
+    let existing_tz = existing.and_then(|p| p.schedule_timezone.as_deref());
+    let existing_cron = existing.and_then(|p| p.schedule_cron.as_deref());
+    let existing_enabled = existing.is_some_and(|p| p.schedule_enabled);
+    let (effective_tz_name, effective_tz) =
+        resolve_effective_timezone(parsed_incoming_tz, existing_tz)?;
+
+    let (cron, timezone, enabled, next_run_at) = match parsed_incoming_cron {
+        Some(None) => {
+            if matches!(
+                enable_policy,
+                ScheduleEnablePolicy::Force(true)
+                    | ScheduleEnablePolicy::InheritOrOverride(Some(true))
+            ) {
+                return Err(ServerError::BadRequest(
+                    "cannot enable schedule without a cron expression".to_owned(),
+                ));
+            }
+            (None, None, false, None)
+        }
+        Some(Some(parsed)) => {
+            let enabled = match enable_policy {
+                ScheduleEnablePolicy::Force(desired) => desired,
+                ScheduleEnablePolicy::InheritOrOverride(opt) => {
+                    opt.unwrap_or(existing_cron.is_none() || existing_enabled)
+                }
+            };
+            let next = if enabled {
+                Some(
+                    parsed
+                        .next_run_after_in_tz(now, &effective_tz)
+                        .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                )
+            } else {
+                None
+            };
+            (
+                Some(parsed.expression().to_owned()),
+                effective_tz_name,
+                enabled,
+                next,
+            )
+        }
+        None => {
+            let enabled = match enable_policy {
+                ScheduleEnablePolicy::Force(desired) => desired,
+                ScheduleEnablePolicy::InheritOrOverride(opt) => opt.unwrap_or(existing_enabled),
+            };
+            match existing_cron {
+                Some(cron_expr) => {
+                    let next = if !recompute_unchanged_active && !tz_updated {
+                        existing.and_then(|p| p.next_run_at)
+                    } else if enabled {
+                        let parsed = CronSchedule::parse(cron_expr)
+                            .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                        Some(
+                            parsed
+                                .next_run_after_in_tz(now, &effective_tz)
+                                .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                        )
+                    } else {
+                        None
+                    };
+                    (Some(cron_expr.to_owned()), effective_tz_name, enabled, next)
+                }
+                None => {
+                    if enabled {
+                        return Err(ServerError::BadRequest(
+                            "cannot enable schedule without a cron expression".to_owned(),
+                        ));
+                    }
+                    (None, None, false, None)
+                }
+            }
+        }
+    };
+
+    Ok(ResolvedSchedule {
+        cron,
+        timezone,
+        enabled,
+        next_run_at,
+    })
+}
+
 fn format_auto_disable_reason(
     consecutive_failures: u32,
     window_hours: u32,
@@ -14859,6 +14769,33 @@ fn resolve_stored_timezone(schedule_timezone: Option<&str>) -> Result<TimeZone> 
         Some(name) => parse_timezone(name).map_err(|err| ServerError::BadRequest(err.to_string())),
         None => Ok(TimeZone::UTC),
     }
+}
+
+fn resolve_effective_timezone(
+    parsed_incoming_tz: Option<Option<(String, TimeZone)>>,
+    existing_timezone: Option<&str>,
+) -> Result<(Option<String>, TimeZone)> {
+    match parsed_incoming_tz {
+        Some(None) => Ok((None, TimeZone::UTC)),
+        Some(Some((name, tz))) => Ok((Some(name), tz)),
+        None => {
+            let tz = resolve_stored_timezone(existing_timezone)?;
+            Ok((existing_timezone.map(str::to_owned), tz))
+        }
+    }
+}
+
+fn compute_next_run_in_tz(
+    cron_expr: &str,
+    schedule_timezone: Option<&str>,
+    now: Timestamp,
+) -> std::result::Result<Timestamp, crate::cron::CronError> {
+    let tz = match schedule_timezone {
+        Some(name) => parse_timezone(name)?,
+        None => TimeZone::UTC,
+    };
+    let parsed = CronSchedule::parse(cron_expr)?;
+    parsed.next_run_after_in_tz(now, &tz)
 }
 
 fn validate_policy_bindings(
