@@ -166,6 +166,7 @@ pub struct NotificationDispatcherConfig {
     /// Test-only escape hatch allowing self-signed/untrusted TLS certificates on ephemeral
     /// localhost mock SMTP servers (still enforces TLS/STARTTLS handshake). Always `false` in
     /// production.
+    #[cfg(any(test, feature = "test-support"))]
     pub allow_insecure_smtp_tls_for_tests: bool,
 }
 
@@ -187,6 +188,7 @@ impl NotificationDispatcherConfig {
             max_concurrency: DEFAULT_NOTIFICATION_MAX_CONCURRENCY,
             request_timeout: NOTIFICATION_HTTP_TIMEOUT,
             allow_http_for_tests: false,
+            #[cfg(any(test, feature = "test-support"))]
             allow_insecure_smtp_tls_for_tests: false,
         }
     }
@@ -897,6 +899,7 @@ async fn send_email_attempt(
     };
 
     let tls_builder = TlsParameters::builder(host.to_owned());
+    #[cfg(any(test, feature = "test-support"))]
     let tls_builder = if config.allow_insecure_smtp_tls_for_tests {
         tls_builder.dangerous_accept_invalid_certs(true)
     } else {
@@ -913,7 +916,7 @@ async fn send_email_attempt(
         }
     };
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let tls_config = if config.allow_insecure_smtp_tls_for_tests {
         Tls::None
     } else {
@@ -922,7 +925,7 @@ async fn send_email_attempt(
             SmtpTlsMode::Tls => Tls::Wrapper(tls_params),
         }
     };
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     let tls_config = match tls_mode {
         SmtpTlsMode::StartTls => Tls::Required(tls_params),
         SmtpTlsMode::Tls => Tls::Wrapper(tls_params),
@@ -4112,6 +4115,7 @@ mod tests {
         ])
         .await;
 
+        let smtp_password = format!("smtp-pw-{}", Uuid::new_v4());
         store
             .configure_startup_smtp_relay(
                 "127.0.0.1",
@@ -4119,7 +4123,7 @@ mod tests {
                 SmtpTlsMode::StartTls,
                 "alerts@unbak.local",
                 Some("unbak-relay"),
-                Some(SecretBytes::new(b"s3cr3t-smtp-pw".to_vec())),
+                Some(SecretBytes::new(smtp_password.as_bytes().to_vec())),
             )
             .await
             .expect("configure smtp");
@@ -4169,9 +4173,9 @@ mod tests {
         assert_eq!(msgs[0].rcpt_to.len(), 2);
         assert!(msgs[0].rcpt_to[0].contains("secops@example.com"));
         assert!(msgs[0].rcpt_to[1].contains("data-eng@example.com"));
-        // Verify unwrapped SMTP AUTH PLAIN credential matches \0unbak-relay\0s3cr3t-smtp-pw
-        let expected_auth =
-            base64::engine::general_purpose::STANDARD.encode(b"\0unbak-relay\0s3cr3t-smtp-pw");
+        // Verify unwrapped SMTP AUTH PLAIN credential matches \0unbak-relay\0<smtp_password>
+        let expected_auth = base64::engine::general_purpose::STANDARD
+            .encode(format!("\0unbak-relay\0{smtp_password}").as_bytes());
         assert_eq!(msgs[0].auth_plain.as_deref(), Some(expected_auth.as_str()));
         assert!(msgs[0].data.contains("text/plain"));
         assert!(msgs[0].data.contains("text/html"));
