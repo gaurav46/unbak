@@ -34,7 +34,6 @@ use uuid::Uuid;
 
 use crate::audit::{
     AuditEvent, GENESIS_PREV_HASH, build_signed_entry, verify_chain_segment_with_pqc_decoded,
-    verify_chain_with_pqc_decoded,
 };
 use crate::auth::{
     Argon2Limiter, AuthUser, ZeroizingSecret, dummy_password_hash_async, enforce_four_eyes,
@@ -1702,6 +1701,11 @@ enum ScheduledSkipReason {
     PolicyNotApproved,
 }
 
+enum DiscoveryCompletionValidation {
+    Proceed { connection_id: Uuid },
+    IdempotentRetry(Box<CompleteDiscoveryJobResponse>),
+}
+
 impl StoreInner {
     fn new() -> Self {
         let now = Timestamp::now();
@@ -2531,6 +2535,68 @@ impl StoreInner {
             }
         }
         (total, breaking)
+    }
+
+    fn validate_discovery_completion(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        snapshot_key: &str,
+    ) -> Result<DiscoveryCompletionValidation> {
+        let job = self
+            .discovery_jobs
+            .get(&job_id)
+            .ok_or(ServerError::NotFound {
+                resource: "discovery_job",
+                id: job_id.to_string(),
+            })?;
+
+        // Support idempotent completion retries from the same worker for the same snapshot key.
+        if job.status == DiscoveryJobStatus::Completed
+            && job.lease_owner.as_deref() == Some(worker_id)
+            && let Some(existing_snap_id) = job.snapshot_id
+            && let Some(existing_snap) = self.snapshots.get(&existing_snap_id)
+            && existing_snap.snapshot_key == snapshot_key
+        {
+            let (existing_total, existing_breaking) =
+                self.count_snapshot_schema_changes(existing_snap_id);
+            return Ok(DiscoveryCompletionValidation::IdempotentRetry(Box::new(
+                CompleteDiscoveryJobResponse {
+                    job: job.clone(),
+                    snapshot: existing_snap.clone(),
+                    schema_changes_detected: existing_total,
+                    breaking_changes_detected: existing_breaking,
+                    idempotent_retry: true,
+                },
+            )));
+        }
+
+        if job.status != DiscoveryJobStatus::Leased || job.lease_owner.as_deref() != Some(worker_id)
+        {
+            return Err(ServerError::Conflict(
+                "discovery job lease is not owned by this worker".to_owned(),
+            ));
+        }
+        let connection_id = job.connection_id;
+
+        if !self.connections.contains_key(&connection_id) {
+            return Err(ServerError::NotFound {
+                resource: "connection",
+                id: connection_id.to_string(),
+            });
+        }
+
+        // Enforce PostgreSQL `UNIQUE (connection_id, snapshot_key)`.
+        if self
+            .snapshot_keys_by_connection
+            .contains_key(&(connection_id, snapshot_key.to_owned()))
+        {
+            return Err(ServerError::Conflict(format!(
+                "snapshot `{snapshot_key}` is already registered for connection `{connection_id}`"
+            )));
+        }
+
+        Ok(DiscoveryCompletionValidation::Proceed { connection_id })
     }
 
     fn blocking_schema_change_ids(&self, pipeline: &Pipeline, pv: &PolicyVersion) -> Vec<Uuid> {
@@ -4285,6 +4351,71 @@ impl InMemoryStore {
         }
     }
 
+    async fn verify_audit_segment_and_update_checkpoint(
+        &self,
+        permit: OwnedSemaphorePermit,
+        entries: Vec<AuditEntry>,
+        checkpoint: AuditVerifyCheckpoint,
+        captured_epoch: u64,
+    ) -> Result<(AuditVerifyResponse, bool, bool)> {
+        let keys = {
+            let pqc = self.pqc_read()?;
+            pqc.audit_verifying_keys()
+        };
+        let start_seq = u64::try_from(checkpoint.verified_len)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| ServerError::Internal("audit sequence overflow".to_owned()))?;
+        let start_prev_hash = checkpoint.last_entry_hash;
+        let new_last_hash = entries
+            .last()
+            .map(|e| e.entry_hash.clone())
+            .unwrap_or_else(|| start_prev_hash.clone());
+        let new_verified_len = checkpoint.verified_len.saturating_add(entries.len());
+        #[cfg(test)]
+        let gate = self
+            .audit_verify_blocking_gate
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+
+        let verify = tokio::task::spawn_blocking(move || {
+            // Keep the permit alive for the full duration of the blocking
+            // ML-DSA-65 verification even if the caller's future is dropped.
+            let _permit = permit;
+            #[cfg(test)]
+            if let Some((entered, release)) = gate {
+                entered.wait();
+                release.wait();
+            }
+            verify_chain_segment_with_pqc_decoded(&entries, start_seq, &start_prev_hash, &keys)
+        })
+        .await
+        .map_err(|e| ServerError::Internal(format!("audit verification task failed: {e}")))?;
+
+        let combined_chain_valid = checkpoint.chain_valid && verify.chain_valid;
+        let combined_pqc_verified =
+            combined_chain_valid && checkpoint.pqc_verified && verify.pqc_signatures_valid;
+
+        {
+            let mut log = self.audit_write()?;
+            if log.mutation_epoch == captured_epoch
+                && log.entries.len() >= new_verified_len
+                && (log.checkpoint.verified_len > log.entries.len()
+                    || log.checkpoint.verified_len < new_verified_len)
+            {
+                log.checkpoint = AuditVerifyCheckpoint {
+                    verified_len: new_verified_len,
+                    last_entry_hash: new_last_hash,
+                    chain_valid: combined_chain_valid,
+                    pqc_verified: combined_pqc_verified,
+                };
+            }
+        }
+
+        Ok((verify, combined_chain_valid, combined_pqc_verified))
+    }
+
     fn read(&self) -> Result<RwLockReadGuard<'_, StoreInner>> {
         self.inner
             .read()
@@ -4593,58 +4724,16 @@ impl InMemoryStore {
         // computation can run without holding the global write lock.
         let (connection_id, precompute_inputs) = {
             let guard = self.read()?;
-            let job = guard
-                .discovery_jobs
-                .get(&job_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "discovery_job",
-                    id: job_id.to_string(),
-                })?;
-
-            // Support idempotent completion retries from the same worker for the same snapshot key.
-            if job.status == DiscoveryJobStatus::Completed
-                && job.lease_owner.as_deref() == Some(req.worker_id.as_str())
-                && let Some(existing_snap_id) = job.snapshot_id
-                && let Some(existing_snap) = guard.snapshots.get(&existing_snap_id)
-                && existing_snap.snapshot_key == req.snapshot_key
-            {
-                let (existing_total, existing_breaking) =
-                    guard.count_snapshot_schema_changes(existing_snap_id);
-                return Ok(CompleteDiscoveryJobResponse {
-                    job: job.clone(),
-                    snapshot: existing_snap.clone(),
-                    schema_changes_detected: existing_total,
-                    breaking_changes_detected: existing_breaking,
-                    idempotent_retry: true,
-                });
-            }
-
-            if job.status != DiscoveryJobStatus::Leased
-                || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
-            {
-                return Err(ServerError::Conflict(
-                    "discovery job lease is not owned by this worker".to_owned(),
-                ));
-            }
-            let connection_id = job.connection_id;
-
-            if !guard.connections.contains_key(&connection_id) {
-                return Err(ServerError::NotFound {
-                    resource: "connection",
-                    id: connection_id.to_string(),
-                });
-            }
-
-            // Enforce PostgreSQL `UNIQUE (connection_id, snapshot_key)` early before doing work.
-            if guard
-                .snapshot_keys_by_connection
-                .contains_key(&(connection_id, req.snapshot_key.clone()))
-            {
-                return Err(ServerError::Conflict(format!(
-                    "snapshot `{}` is already registered for connection `{connection_id}`",
-                    req.snapshot_key
-                )));
-            }
+            let connection_id = match guard.validate_discovery_completion(
+                job_id,
+                &req.worker_id,
+                &req.snapshot_key,
+            )? {
+                DiscoveryCompletionValidation::Proceed { connection_id } => connection_id,
+                DiscoveryCompletionValidation::IdempotentRetry(response) => {
+                    return Ok(*response);
+                }
+            };
 
             let previous_snapshot_id = guard.latest_snapshot_id_for_connection(connection_id);
             let precompute_inputs = previous_snapshot_id.map(|prev_snap_id| {
@@ -4737,63 +4826,16 @@ impl InMemoryStore {
         // a single write lock so a losing worker in a lease-expiry race can never persist
         // orphaned snapshots, drift records, or suggestions.
         self.audited_write_optional(|guard| {
-            let connection_id = {
-                let job = guard
-                    .discovery_jobs
-                    .get(&job_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "discovery_job",
-                        id: job_id.to_string(),
-                    })?;
-
-                // Re-check idempotent completion retries from the same worker for the same snapshot key.
-                if job.status == DiscoveryJobStatus::Completed
-                    && job.lease_owner.as_deref() == Some(req.worker_id.as_str())
-                    && let Some(existing_snap_id) = job.snapshot_id
-                    && let Some(existing_snap) = guard.snapshots.get(&existing_snap_id)
-                    && existing_snap.snapshot_key == req.snapshot_key
-                {
-                    let (existing_total, existing_breaking) =
-                        guard.count_snapshot_schema_changes(existing_snap_id);
-                    return Ok((
-                        CompleteDiscoveryJobResponse {
-                            job: job.clone(),
-                            snapshot: existing_snap.clone(),
-                            schema_changes_detected: existing_total,
-                            breaking_changes_detected: existing_breaking,
-                            idempotent_retry: true,
-                        },
-                        None,
-                    ));
+            let connection_id = match guard.validate_discovery_completion(
+                job_id,
+                &req.worker_id,
+                &req.snapshot_key,
+            )? {
+                DiscoveryCompletionValidation::Proceed { connection_id } => connection_id,
+                DiscoveryCompletionValidation::IdempotentRetry(response) => {
+                    return Ok((*response, None));
                 }
-
-                if job.status != DiscoveryJobStatus::Leased
-                    || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
-                {
-                    return Err(ServerError::Conflict(
-                        "discovery job lease is not owned by this worker".to_owned(),
-                    ));
-                }
-                job.connection_id
             };
-
-            if !guard.connections.contains_key(&connection_id) {
-                return Err(ServerError::NotFound {
-                    resource: "connection",
-                    id: connection_id.to_string(),
-                });
-            }
-
-            // Enforce PostgreSQL `UNIQUE (connection_id, snapshot_key)` before mutating any state.
-            if guard
-                .snapshot_keys_by_connection
-                .contains_key(&(connection_id, req.snapshot_key.clone()))
-            {
-                return Err(ServerError::Conflict(format!(
-                    "snapshot `{}` is already registered for connection `{connection_id}`",
-                    req.snapshot_key
-                )));
-            }
 
             let now = Timestamp::now();
             // Revalidate previous snapshot and active approved policy versions before committing.
@@ -10403,37 +10445,77 @@ impl MetadataStore for InMemoryStore {
                 lower.strip_prefix("run-").unwrap_or(&lower).to_owned()
             })
             .filter(|q| !q.is_empty());
-        let mut total: usize = 0;
-        let mut page: Vec<Run> = Vec::with_capacity(limit.min(index.len()));
-        for (_, run_id) in index.iter().rev() {
-            let Some(run) = guard.runs.get(run_id) else {
-                continue;
+        let (total, mut page): (usize, Vec<Run>) = if params.status.is_none()
+            && params.from.is_none()
+            && params.to.is_none()
+            && query.is_none()
+        {
+            // Fast path: `runs_by_started_at` and `runs_by_pipeline` stay in sync with
+            // `StoreInner.runs`, so `index.len()` gives the exact total in O(1) time and
+            // we only look up the requested page entries.
+            let total = index.len();
+            let page = if offset < total {
+                let mut page = Vec::with_capacity(limit.min(total - offset));
+                for (_, run_id) in index.iter().rev().skip(offset).take(limit) {
+                    if let Some(run) = guard.runs.get(run_id) {
+                        page.push(run.clone());
+                    }
+                }
+                page
+            } else {
+                Vec::new()
             };
-            if let Some(status) = params.status
-                && run.status != status
-            {
-                continue;
+            (total, page)
+        } else {
+            // `params.normalized()?` guarantees `from <= to`, so `(lower, upper)` is
+            // always a valid `BTreeSet::range` bound. Using `Uuid::nil()` / `Uuid::max()`
+            // ensures runs sharing exact boundary timestamps are never dropped.
+            let lower = params.from.map_or(Bound::Unbounded, |from| {
+                Bound::Included((from, Uuid::nil()))
+            });
+            let upper = params
+                .to
+                .map_or(Bound::Unbounded, |to| Bound::Included((to, Uuid::max())));
+            let mut total: usize = 0;
+            let page_cap = if offset < index.len() {
+                limit.min(index.len() - offset)
+            } else {
+                0
+            };
+            let mut page: Vec<Run> = Vec::with_capacity(page_cap);
+            if params.status.is_some() || query.is_some() {
+                for (_, run_id) in index.range((lower, upper)).rev() {
+                    if let Some(ref needle) = query
+                        && !run_id.to_string().contains(needle)
+                    {
+                        continue;
+                    }
+                    let Some(run) = guard.runs.get(run_id) else {
+                        continue;
+                    };
+                    if let Some(status) = params.status
+                        && run.status != status
+                    {
+                        continue;
+                    }
+                    if total >= offset && page.len() < limit {
+                        page.push(run.clone());
+                    }
+                    total += 1;
+                }
+            } else {
+                for (_, run_id) in index.range((lower, upper)).rev() {
+                    if total >= offset
+                        && page.len() < limit
+                        && let Some(run) = guard.runs.get(run_id)
+                    {
+                        page.push(run.clone());
+                    }
+                    total += 1;
+                }
             }
-            if let Some(ref needle) = query
-                && !run.id.to_string().contains(needle)
-            {
-                continue;
-            }
-            if let Some(from) = params.from
-                && run.started_at < from
-            {
-                continue;
-            }
-            if let Some(to) = params.to
-                && run.started_at > to
-            {
-                continue;
-            }
-            if total >= offset && page.len() < limit {
-                page.push(run.clone());
-            }
-            total += 1;
-        }
+            (total, page)
+        };
         if include_partitions {
             for run in &mut page {
                 run.partitions = guard.run_partitions_for(run.id);
@@ -11773,61 +11855,14 @@ impl MetadataStore for InMemoryStore {
             (checkpoint.chain_valid, checkpoint.pqc_verified)
         } else {
             let permit = self.acquire_audit_verify_permit().await?;
-            let keys = {
-                let pqc = self.pqc_read()?;
-                pqc.audit_verifying_keys()
-            };
-            let start_seq = u64::try_from(checkpoint.verified_len)
-                .ok()
-                .and_then(|n| n.checked_add(1))
-                .ok_or_else(|| ServerError::Internal("audit sequence overflow".to_owned()))?;
-            let start_prev_hash = checkpoint.last_entry_hash.clone();
-            let new_last_hash = suffix
-                .last()
-                .map(|e| e.entry_hash.clone())
-                .unwrap_or_else(|| start_prev_hash.clone());
-            let new_verified_len = checkpoint.verified_len.saturating_add(suffix.len());
-            #[cfg(test)]
-            let gate = self
-                .audit_verify_blocking_gate
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
-
-            let verify = tokio::task::spawn_blocking(move || {
-                // Keep the permit alive for the full duration of the blocking
-                // ML-DSA-65 verification even if the caller's future is dropped.
-                let _permit = permit;
-                #[cfg(test)]
-                if let Some((entered, release)) = gate {
-                    entered.wait();
-                    release.wait();
-                }
-                verify_chain_segment_with_pqc_decoded(&suffix, start_seq, &start_prev_hash, &keys)
-            })
-            .await
-            .map_err(|e| ServerError::Internal(format!("audit verification task failed: {e}")))?;
-
-            let combined_chain_valid = checkpoint.chain_valid && verify.chain_valid;
-            let combined_pqc_verified =
-                combined_chain_valid && checkpoint.pqc_verified && verify.pqc_signatures_valid;
-
-            {
-                let mut log = self.audit_write()?;
-                if log.mutation_epoch == captured_epoch
-                    && log.entries.len() >= new_verified_len
-                    && (log.checkpoint.verified_len > log.entries.len()
-                        || log.checkpoint.verified_len < new_verified_len)
-                {
-                    log.checkpoint = AuditVerifyCheckpoint {
-                        verified_len: new_verified_len,
-                        last_entry_hash: new_last_hash,
-                        chain_valid: combined_chain_valid,
-                        pqc_verified: combined_pqc_verified,
-                    };
-                }
-            }
-
+            let (_, combined_chain_valid, combined_pqc_verified) = self
+                .verify_audit_segment_and_update_checkpoint(
+                    permit,
+                    suffix,
+                    checkpoint,
+                    captured_epoch,
+                )
+                .await?;
             (combined_chain_valid, combined_pqc_verified)
         };
 
@@ -11885,52 +11920,14 @@ impl MetadataStore for InMemoryStore {
             let log = self.audit_read()?;
             (log.entries.clone(), log.mutation_epoch)
         };
-        let keys = {
-            let pqc = self.pqc_read()?;
-            pqc.audit_verifying_keys()
-        };
-
-        let checked_len = entries.len();
-        let last_hash = entries
-            .last()
-            .map(|e| e.entry_hash.clone())
-            .unwrap_or_else(|| GENESIS_PREV_HASH.to_owned());
-        #[cfg(test)]
-        let gate = self
-            .audit_verify_blocking_gate
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone());
-
-        let verify = tokio::task::spawn_blocking(move || {
-            // Keep the permit alive for the full duration of the blocking
-            // ML-DSA-65 verification even if the caller's future is dropped.
-            let _permit = permit;
-            #[cfg(test)]
-            if let Some((entered, release)) = gate {
-                entered.wait();
-                release.wait();
-            }
-            verify_chain_with_pqc_decoded(&entries, &keys)
-        })
-        .await
-        .map_err(|e| ServerError::Internal(format!("audit verification task failed: {e}")))?;
-
-        {
-            let mut log = self.audit_write()?;
-            if log.mutation_epoch == captured_epoch
-                && log.entries.len() >= checked_len
-                && (log.checkpoint.verified_len > log.entries.len()
-                    || log.checkpoint.verified_len < checked_len)
-            {
-                log.checkpoint = AuditVerifyCheckpoint {
-                    verified_len: checked_len,
-                    last_entry_hash: last_hash,
-                    chain_valid: verify.chain_valid,
-                    pqc_verified: verify.pqc_signatures_valid,
-                };
-            }
-        }
+        let (verify, _, _) = self
+            .verify_audit_segment_and_update_checkpoint(
+                permit,
+                entries,
+                AuditVerifyCheckpoint::default(),
+                captured_epoch,
+            )
+            .await?;
 
         Ok(verify)
     }
@@ -19588,6 +19585,314 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_runs_unfiltered_pagination_and_offset_past_end() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let base_ts = Timestamp::now();
+        let other_pipeline_id = Uuid::new_v4();
+        let mut expected_all_newest_first = Vec::with_capacity(7);
+        let mut expected_pipe_newest_first = Vec::with_capacity(5);
+        {
+            let mut guard = store.write().expect("write");
+            for idx in 0..7u32 {
+                let run_id = Uuid::new_v4();
+                let ts = base_ts + SignedDuration::from_secs(i64::from(idx));
+                let pipe_id = if idx % 3 == 0 {
+                    other_pipeline_id
+                } else {
+                    pipeline.id
+                };
+                guard.insert_run(Run {
+                    id: run_id,
+                    pipeline_id: Some(pipe_id),
+                    pipeline_name: Some(pipeline.name.clone()),
+                    snapshot_id: None,
+                    policy_version_id: Uuid::new_v4(),
+                    status: RunStatus::Committed,
+                    read_mode: PlannedReadMode::Selective,
+                    stage_id: None,
+                    commit_id: None,
+                    key_versions: BTreeMap::new(),
+                    rows_in: 10,
+                    rows_out: 10,
+                    bytes_written: 64,
+                    triggered_by: op.id(),
+                    started_at: ts,
+                    finished_at: Some(ts),
+                    partitions_total: 0,
+                    partitions_completed: 0,
+                    partitions: Vec::new(),
+                });
+                expected_all_newest_first.push(run_id);
+                if pipe_id == pipeline.id {
+                    expected_pipe_newest_first.push(run_id);
+                }
+            }
+        }
+        expected_all_newest_first.reverse();
+        expected_pipe_newest_first.reverse();
+
+        // Walk all pages of size 3 (unfiltered global index).
+        let mut collected = Vec::new();
+        for (offset, expected_has_more) in [(0, true), (3, true), (6, false)] {
+            let page = store
+                .list_runs(RunListParams {
+                    limit: Some(3),
+                    offset: Some(offset),
+                    include_partitions: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .expect("unfiltered page");
+            assert_eq!(page.total, 7);
+            assert_eq!(page.limit, 3);
+            assert_eq!(page.offset, u64::try_from(offset).expect("offset u64"));
+            assert_eq!(page.has_more, expected_has_more);
+            collected.extend(page.runs.into_iter().map(|r| r.id));
+        }
+        assert_eq!(collected, expected_all_newest_first);
+
+        // offset == total, offset > total, and offset == usize::MAX all return empty runs
+        // with accurate total and has_more = false.
+        for past_offset in [7usize, 100, usize::MAX] {
+            let empty = store
+                .list_runs(RunListParams {
+                    limit: Some(3),
+                    offset: Some(past_offset),
+                    include_partitions: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .expect("offset past end");
+            assert!(empty.runs.is_empty());
+            assert_eq!(empty.total, 7);
+            assert!(!empty.has_more);
+        }
+
+        // Pipeline-filtered unfiltered fast path + offset >= total.
+        let pipe_page = store
+            .list_runs(RunListParams {
+                pipeline_id: Some(pipeline.id),
+                limit: Some(2),
+                offset: Some(1),
+                include_partitions: Some(false),
+                ..Default::default()
+            })
+            .await
+            .expect("pipeline unfiltered page");
+        let pipe_ids: Vec<Uuid> = pipe_page.runs.iter().map(|r| r.id).collect();
+        assert_eq!(pipe_ids, expected_pipe_newest_first[1..3]);
+        assert_eq!(pipe_page.total, expected_pipe_newest_first.len() as u64);
+        assert!(pipe_page.has_more);
+
+        let pipe_past = store
+            .list_runs(RunListParams {
+                pipeline_id: Some(pipeline.id),
+                limit: Some(2),
+                offset: Some(expected_pipe_newest_first.len()),
+                include_partitions: Some(false),
+                ..Default::default()
+            })
+            .await
+            .expect("pipeline offset == total");
+        assert!(pipe_past.runs.is_empty());
+        assert_eq!(pipe_past.total, expected_pipe_newest_first.len() as u64);
+        assert!(!pipe_past.has_more);
+    }
+
+    #[tokio::test]
+    async fn list_runs_boundary_timestamp_ties_and_combined_status_window_filters() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let t0 = Timestamp::now();
+        let t_before = t0 - SignedDuration::from_secs(1);
+        let t_mid = t0 + SignedDuration::from_secs(5);
+        let t_end = t0 + SignedDuration::from_secs(10);
+        let t_after = t0 + SignedDuration::from_secs(11);
+
+        let id_nil = Uuid::nil();
+        let id_mid_a = Uuid::from_u128(1);
+        let id_mid_b = Uuid::from_u128(0x0000_ffff_0000_0001);
+        let id_max = Uuid::max();
+        let id_before = Uuid::from_u128(10);
+        let id_t_mid_failed = Uuid::from_u128(20);
+        let id_t_mid_committed = Uuid::from_u128(21);
+        let id_t_end_nil = Uuid::from_u128(30);
+        let id_t_end_high = Uuid::from_u128(31);
+        let id_after = Uuid::from_u128(40);
+
+        let entries = [
+            (id_before, t_before, RunStatus::Failed),
+            (id_nil, t0, RunStatus::Committed),
+            (id_mid_a, t0, RunStatus::Failed),
+            (id_mid_b, t0, RunStatus::Committed),
+            (id_max, t0, RunStatus::Failed),
+            (id_t_mid_failed, t_mid, RunStatus::Failed),
+            (id_t_mid_committed, t_mid, RunStatus::Committed),
+            (id_t_end_nil, t_end, RunStatus::Aborted),
+            (id_t_end_high, t_end, RunStatus::Failed),
+            (id_after, t_after, RunStatus::Failed),
+        ];
+
+        {
+            let mut guard = store.write().expect("write");
+            for (run_id, ts, status) in entries {
+                guard.insert_run(Run {
+                    id: run_id,
+                    pipeline_id: Some(pipeline.id),
+                    pipeline_name: Some(pipeline.name.clone()),
+                    snapshot_id: None,
+                    policy_version_id: Uuid::new_v4(),
+                    status,
+                    read_mode: PlannedReadMode::Selective,
+                    stage_id: None,
+                    commit_id: None,
+                    key_versions: BTreeMap::new(),
+                    rows_in: 1,
+                    rows_out: 1,
+                    bytes_written: 16,
+                    triggered_by: op.id(),
+                    started_at: ts,
+                    finished_at: Some(ts),
+                    partitions_total: 0,
+                    partitions_completed: 0,
+                    partitions: Vec::new(),
+                });
+            }
+        }
+
+        // 1. Exact single-timestamp window (`from == to == t0`) includes Uuid::nil() through
+        //    Uuid::max() in `Uuid DESC` tie-breaking order.
+        let exact = store
+            .list_runs(RunListParams {
+                from: Some(t0),
+                to: Some(t0),
+                limit: Some(10),
+                offset: Some(0),
+                include_partitions: Some(false),
+                ..Default::default()
+            })
+            .await
+            .expect("exact boundary timestamp ties");
+        let exact_ids: Vec<Uuid> = exact.runs.iter().map(|r| r.id).collect();
+        assert_eq!(exact_ids, vec![id_max, id_mid_b, id_mid_a, id_nil]);
+        assert_eq!(exact.total, 4);
+        assert!(!exact.has_more);
+
+        // 2. Time-windowed pagination without status filter (offset inside window and past end).
+        let win_page = store
+            .list_runs(RunListParams {
+                from: Some(t0),
+                to: Some(t_end),
+                limit: Some(3),
+                offset: Some(2),
+                include_partitions: Some(false),
+                ..Default::default()
+            })
+            .await
+            .expect("windowed page");
+        let win_ids: Vec<Uuid> = win_page.runs.iter().map(|r| r.id).collect();
+        assert_eq!(win_ids, vec![id_t_mid_committed, id_t_mid_failed, id_max]);
+        assert_eq!(win_page.total, 8);
+        assert!(win_page.has_more);
+
+        let win_past = store
+            .list_runs(RunListParams {
+                from: Some(t0),
+                to: Some(t_end),
+                limit: Some(3),
+                offset: Some(8),
+                include_partitions: Some(false),
+                ..Default::default()
+            })
+            .await
+            .expect("windowed offset == total");
+        assert!(win_past.runs.is_empty());
+        assert_eq!(win_past.total, 8);
+        assert!(!win_past.has_more);
+
+        // 3. One-sided bounds (`from` only and `to` only).
+        let from_only = store
+            .list_runs(RunListParams {
+                from: Some(t_end),
+                limit: Some(10),
+                offset: Some(0),
+                include_partitions: Some(false),
+                ..Default::default()
+            })
+            .await
+            .expect("from-only bound");
+        let from_only_ids: Vec<Uuid> = from_only.runs.iter().map(|r| r.id).collect();
+        assert_eq!(from_only_ids, vec![id_after, id_t_end_high, id_t_end_nil]);
+        assert_eq!(from_only.total, 3);
+
+        let to_only = store
+            .list_runs(RunListParams {
+                to: Some(t0),
+                limit: Some(10),
+                offset: Some(0),
+                include_partitions: Some(false),
+                ..Default::default()
+            })
+            .await
+            .expect("to-only bound");
+        let to_only_ids: Vec<Uuid> = to_only.runs.iter().map(|r| r.id).collect();
+        assert_eq!(
+            to_only_ids,
+            vec![id_max, id_mid_b, id_mid_a, id_nil, id_before]
+        );
+        assert_eq!(to_only.total, 5);
+
+        // 4. Combined `status` + time-window filter with pagination and `offset >= total`.
+        let status_win = store
+            .list_runs(RunListParams {
+                status: Some(RunStatus::Failed),
+                from: Some(t0),
+                to: Some(t_end),
+                limit: Some(2),
+                offset: Some(1),
+                include_partitions: Some(false),
+                ..Default::default()
+            })
+            .await
+            .expect("status + time window");
+        let status_win_ids: Vec<Uuid> = status_win.runs.iter().map(|r| r.id).collect();
+        // Failed runs in [t0, t_end] newest-first: id_t_end_high, id_t_mid_failed, id_max, id_mid_a
+        assert_eq!(status_win_ids, vec![id_t_mid_failed, id_max]);
+        assert_eq!(status_win.total, 4);
+        assert!(status_win.has_more);
+
+        let status_win_past = store
+            .list_runs(RunListParams {
+                status: Some(RunStatus::Failed),
+                from: Some(t0),
+                to: Some(t_end),
+                limit: Some(2),
+                offset: Some(4),
+                include_partitions: Some(false),
+                ..Default::default()
+            })
+            .await
+            .expect("status + time window offset == total");
+        assert!(status_win_past.runs.is_empty());
+        assert_eq!(status_win_past.total, 4);
+        assert!(!status_win_past.has_more);
+
+        // 5. Inverted range `from > to` is rejected by `params.normalized()?` before range lookup.
+        let err = store
+            .list_runs(RunListParams {
+                from: Some(t_end),
+                to: Some(t0),
+                ..Default::default()
+            })
+            .await
+            .expect_err("from > to must return BadRequest");
+        assert!(matches!(err, ServerError::BadRequest(_)));
+    }
+
+    #[tokio::test]
     async fn resolve_kek_provider_fails_closed_on_invalid_file_and_falls_back_only_when_unset() {
         let tmp = std::env::temp_dir().join(format!("unbak-store-kek-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).expect("mkdir");
@@ -23391,6 +23696,182 @@ mod tests {
         assert_eq!(changes[0].affected_policies[0].policy_id, policy.id);
         assert_eq!(changes[0].affected_policies[0].policy_version, pv.version);
         assert_schema_change_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn complete_discovery_job_phase2_concurrent_idempotent_retry() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op", vec![Role::Operator]).await;
+        let conn = mk_discovery_connection(&store, &op, "phase2-retry-conn").await;
+
+        let job = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue");
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "w1".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease")
+            .expect("leased");
+        assert_eq!(leased.job.id, job.id);
+
+        let req = CompleteDiscoveryJobRequest {
+            worker_id: "w1".to_owned(),
+            snapshot_key: "snap-race.bak".to_owned(),
+            database_name: Some("clinical_synth".to_owned()),
+            backup_lsn: None,
+            tables: vec![mk_catalog_table(
+                "dbo",
+                "patients",
+                vec![(Uuid::new_v4(), "id", Some("public"))],
+            )],
+            suggestions: Vec::new(),
+        };
+
+        let mut audit_count_after_first = 0usize;
+        let mut first_snapshot_id = None;
+        let retry_res = store
+            .complete_discovery_job_inner(&op, job.id, req.clone(), || async {
+                let first = store
+                    .complete_discovery_job(&op, job.id, req.clone())
+                    .await
+                    .expect("concurrent completion succeeds");
+                assert!(!first.idempotent_retry);
+                first_snapshot_id = Some(first.snapshot.id);
+                audit_count_after_first = store
+                    .list_audit(AuditListParams::default())
+                    .await
+                    .expect("list audit")
+                    .entries
+                    .len();
+            })
+            .await
+            .expect("Phase 2 idempotent retry succeeds");
+
+        assert!(retry_res.idempotent_retry);
+        assert_eq!(Some(retry_res.snapshot.id), first_snapshot_id);
+        let audit_count_after_retry = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("list audit")
+            .entries
+            .len();
+        assert_eq!(
+            audit_count_after_retry, audit_count_after_first,
+            "Phase 2 idempotent retry must not emit an extra audit event"
+        );
+        assert_discovery_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn complete_discovery_job_phase2_concurrent_conflicts() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op", vec![Role::Operator]).await;
+        let conn = mk_discovery_connection(&store, &op, "phase2-conflict-conn").await;
+
+        // Case 1: Lease is lost (cancelled) during the unlocked window before Phase 2.
+        let job1 = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue job1");
+        store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "w1".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease job1")
+            .expect("leased job1");
+
+        let err_lease_lost = store
+            .complete_discovery_job_inner(
+                &op,
+                job1.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "w1".to_owned(),
+                    snapshot_key: "snap-lease-lost.bak".to_owned(),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    tables: Vec::new(),
+                    suggestions: Vec::new(),
+                },
+                || async {
+                    store
+                        .cancel_discovery_job(&op, conn.id, job1.id)
+                        .await
+                        .expect("cancel during unlocked window");
+                },
+            )
+            .await
+            .expect_err("Phase 2 must reject lost lease");
+        assert!(matches!(
+            err_lease_lost,
+            ServerError::Conflict(ref msg) if msg == "discovery job lease is not owned by this worker"
+        ));
+
+        // Case 2: Duplicate snapshot_key is registered during the unlocked window before Phase 2.
+        let job2 = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue job2");
+        store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "w2".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease job2")
+            .expect("leased job2");
+
+        let err_dup = store
+            .complete_discovery_job_inner(
+                &op,
+                job2.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "w2".to_owned(),
+                    snapshot_key: "snap-dup-race.bak".to_owned(),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    tables: Vec::new(),
+                    suggestions: Vec::new(),
+                },
+                || async {
+                    store
+                        .register_snapshot(
+                            conn.id,
+                            "snap-dup-race.bak".to_owned(),
+                            Some("clinical_synth".to_owned()),
+                            None,
+                            Vec::new(),
+                        )
+                        .await
+                        .expect("register duplicate snapshot during unlocked window");
+                },
+            )
+            .await
+            .expect_err("Phase 2 must reject duplicate snapshot_key");
+        assert!(matches!(
+            err_dup,
+            ServerError::Conflict(ref msg)
+                if msg == &format!(
+                    "snapshot `snap-dup-race.bak` is already registered for connection `{}`",
+                    conn.id
+                )
+        ));
+        assert_discovery_indexes_consistent(&store);
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
     }
 
     #[tokio::test]

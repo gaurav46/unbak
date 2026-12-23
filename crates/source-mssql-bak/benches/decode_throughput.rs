@@ -13,16 +13,19 @@ use std::env;
 use std::fs;
 use std::hint::black_box;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arrow_array::RecordBatch;
+use futures::TryStreamExt;
 use source_mssql_bak::{
-    BakContainer, CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, CdRecordScratch, PAGE_SYM_ANCHOR_PREFIX,
-    PageCompressionInfo, XpressHuffmanDecoder, discover_catalog, extract_mqda_pages,
-    page_compression::build_ci_bytes, parse_cd_record_into, parse_cd_record_page_into,
-    resolve_page_cd_column_ref, source::decode_projected_from_mtf,
+    BakContainer, CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, CdRecordScratch, MssqlBakSource,
+    PAGE_SYM_ANCHOR_PREFIX, PageCompressionInfoRef, SliceReader, XpressHuffmanDecoder,
+    discover_catalog, extract_mqda_pages, page_compression::build_ci_bytes, parse_cd_record_into,
+    parse_cd_record_page_into, resolve_page_cd_column_ref,
 };
 use tokio_util::sync::CancellationToken;
-use unbak_core::{Projection, TableId};
+use unbak_core::{ByteBudget, Ctx, Projection, RunId, Selection, Source, TableId};
 
 const TARGET_THROUGHPUT_MB_PER_SEC: f64 = 1400.0; // ~1.4 GB/s (10 TB / 2 h)
 const MIN_BENCH_DURATION: Duration = Duration::from_secs(2);
@@ -222,7 +225,7 @@ fn run_wide_cd_benchmarks() {
 
         // PAGE prefix-compressed wide record: full projection with scratch reuse.
         let (ci_bytes, data_cd, page_bits) = build_wide_page_prefix_cd(num_cols);
-        let ci = PageCompressionInfo::parse_ci_bytes_into(
+        let ci = PageCompressionInfoRef::parse_ci_bytes_into(
             &ci_bytes,
             &page_bits,
             1,
@@ -259,7 +262,7 @@ fn run_wide_cd_benchmarks() {
         );
 
         // PAGE prefix-compressed wide record: narrow projection (2 early columns: 0 symbol + 2 bit).
-        let ci_narrow = PageCompressionInfo::parse_ci_bytes_into(
+        let ci_narrow = PageCompressionInfoRef::parse_ci_bytes_into(
             &ci_bytes,
             &page_bits,
             1,
@@ -347,15 +350,22 @@ fn main() {
 
     // Warm-up + discover catalog once to obtain full-table projections.
     let mut decoder = XpressHuffmanDecoder::new();
+    let mut zstd_decoder = None;
+    let mut comp_scratch = Vec::new();
+    let mut uncomp_scratch = Vec::new();
     let mut mtf_buf = Vec::with_capacity(uncompressed_bytes);
     container
-        .decompress_chunk_range(
-            &raw,
+        .decompress_chunk_range_from_reader(
+            &SliceReader(&raw),
             0,
             container.chunks.len(),
             uncompressed_bytes,
             &mut decoder,
+            &mut zstd_decoder,
+            &mut comp_scratch,
+            &mut uncomp_scratch,
             &mut mtf_buf,
+            None,
         )
         .expect("warmup decompress");
     let pages = extract_mqda_pages(&mtf_buf).expect("warmup mtf");
@@ -388,13 +398,17 @@ fn main() {
     let start = Instant::now();
     while start.elapsed() < MIN_BENCH_DURATION {
         container
-            .decompress_chunk_range(
-                black_box(&raw),
+            .decompress_chunk_range_from_reader(
+                &SliceReader(black_box(&raw)),
                 0,
                 container.chunks.len(),
                 uncompressed_bytes,
                 &mut decoder,
+                &mut zstd_decoder,
+                &mut comp_scratch,
+                &mut uncomp_scratch,
                 &mut mtf_buf,
+                None,
             )
             .expect("xpress decompress");
         black_box(mtf_buf.as_slice());
@@ -413,48 +427,69 @@ fn main() {
     println!("    Cores for 1.4 GB/s : {xpress_cores:.0} cores (compressed input)");
 
     // 2) Full end-to-end `.bak` XPRESS -> MTF -> Page -> Record -> Arrow (both tables).
-    let cancel = CancellationToken::new();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    let budget = Arc::new(ByteBudget::new(64 * 1024 * 1024).expect("budget"));
+    let ctx = Ctx::new(
+        RunId::new("bench-decode-throughput"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let matrix_sel = Selection::new(matrix_id, matrix_proj);
+    let patients_sel = Selection::new(patients_id, patients_proj);
     let mut e2e_iters: u64 = 0;
     let mut total_rows_per_iter = 0usize;
     let start = Instant::now();
     while start.elapsed() < MIN_BENCH_DURATION {
         container
-            .decompress_chunk_range(
-                black_box(&raw),
+            .decompress_chunk_range_from_reader(
+                &SliceReader(black_box(&raw)),
                 0,
                 container.chunks.len(),
                 uncompressed_bytes,
                 &mut decoder,
+                &mut zstd_decoder,
+                &mut comp_scratch,
+                &mut uncomp_scratch,
                 &mut mtf_buf,
+                None,
             )
             .expect("e2e decompress");
-        let b1 = decode_projected_from_mtf(
-            &mtf_buf,
-            &discovered,
-            &matrix_id,
-            &matrix_proj,
-            4 * 1024 * 1024,
-            None,
-            &cancel,
-        )
-        .expect("decode matrix");
-        let b2 = decode_projected_from_mtf(
-            &mtf_buf,
-            &discovered,
-            &patients_id,
-            &patients_proj,
-            4 * 1024 * 1024,
-            None,
-            &cancel,
-        )
-        .expect("decode patients");
-        total_rows_per_iter = b1
-            .iter()
-            .map(arrow_array::RecordBatch::num_rows)
-            .sum::<usize>()
-            + b2.iter()
-                .map(arrow_array::RecordBatch::num_rows)
-                .sum::<usize>();
+        let (b1, b2) = rt.block_on(async {
+            let source = MssqlBakSource::from_bytes(mtf_buf.clone());
+            let matrix_plan = source.plan(&ctx, &matrix_sel).await.expect("plan matrix");
+            let mut b1 = Vec::new();
+            for part in &matrix_plan.partitions {
+                let batches: Vec<RecordBatch> = source
+                    .read(&ctx, part)
+                    .await
+                    .expect("read matrix")
+                    .try_collect()
+                    .await
+                    .expect("collect matrix");
+                b1.extend(batches);
+            }
+            let patients_plan = source
+                .plan(&ctx, &patients_sel)
+                .await
+                .expect("plan patients");
+            let mut b2 = Vec::new();
+            for part in &patients_plan.partitions {
+                let batches: Vec<RecordBatch> = source
+                    .read(&ctx, part)
+                    .await
+                    .expect("read patients")
+                    .try_collect()
+                    .await
+                    .expect("collect patients");
+                b2.extend(batches);
+            }
+            (b1, b2)
+        });
+        total_rows_per_iter = b1.iter().map(RecordBatch::num_rows).sum::<usize>()
+            + b2.iter().map(RecordBatch::num_rows).sum::<usize>();
         black_box((&b1, &b2));
         e2e_iters += 1;
     }

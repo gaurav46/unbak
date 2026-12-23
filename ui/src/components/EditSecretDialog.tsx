@@ -4,7 +4,7 @@ import { apiCall, errorMessage } from '../api/client';
 import { useUpdateKey } from '../api/hooks';
 import type { PqcEncryptedEnvelope, SecretRef, SecretUsageRef } from '../api/types';
 import { sealSecretForUpdate } from '../lib/secretEnvelope';
-import { ActionButton, OutlinedButton, TextInput } from './FormControls';
+import { ActionButton, OutlinedButton, TextArea, TextInput } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
 const SERVER_GENERATED_PURPOSES = new Set([
@@ -15,6 +15,27 @@ const SERVER_GENERATED_PURPOSES = new Set([
   'token_signing',
   'credential_kem',
 ]);
+
+const PEM_BEGIN_LINE = /^-----BEGIN [A-Za-z0-9][A-Za-z0-9 ._/]*-----$/;
+const PEM_END_LINE = /^-----END [A-Za-z0-9][A-Za-z0-9 ._/]*-----$/;
+
+function isValidPemBlock(value: string): boolean {
+  const normalized = value.replace(/\r\n?/g, '\n').trim();
+  if (!normalized.includes('\n')) {
+    return false;
+  }
+  const lines = normalized.split('\n').map((line) => line.trim());
+  const beginIndex = lines.findIndex((line) => PEM_BEGIN_LINE.test(line));
+  if (beginIndex === -1) {
+    return false;
+  }
+  for (let i = lines.length - 1; i > beginIndex; i -= 1) {
+    if (PEM_END_LINE.test(lines[i] ?? '')) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function formatUsageChipLabel(usage: SecretUsageRef): string {
   if (usage.resource_kind === 'connection') {
@@ -99,6 +120,7 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
 
   const isSubmitting = updateKey.isPending || sealing;
   const isServerGenerated = secret ? SERVER_GENERATED_PURPOSES.has(secret.purpose) : false;
+  const isMultiLineCertificate = secret?.purpose === 'backup_cert';
   const usageSummary = secret ? summarizeUsageImpact(secret.used_by ?? []) : null;
 
   const handleClose = () => {
@@ -131,6 +153,10 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
           ? 'Enter a new logical name to update this key.'
           : 'Change the secret name or enter a new secret value to save.',
       );
+      return;
+    }
+    if (isMultiLineCertificate && hasNewValue && !isValidPemBlock(secretValue)) {
+      setError('Enter a valid multi-line PEM certificate including -----BEGIN and -----END lines.');
       return;
     }
 
@@ -288,19 +314,33 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
               >
                 New Secret Value (write-only)
               </label>
-              <TextInput
-                id="edit-secret-value"
-                type="password"
-                autoComplete="new-password"
-                value={secretValue}
-                onChange={(e) => setSecretValue(e.target.value)}
-                placeholder="Leave blank to keep current secret value"
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-              />
-              <p className="mt-1.5 flex items-center gap-1.5 text-[11px] text-slate-500">
-                <Lock className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+              {isMultiLineCertificate ? (
+                <TextArea
+                  id="edit-secret-value"
+                  rows={5}
+                  spellCheck={false}
+                  value={secretValue}
+                  onChange={(e) => setSecretValue(e.target.value)}
+                  placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
+                />
+              ) : (
+                <TextInput
+                  id="edit-secret-value"
+                  type="password"
+                  autoComplete="new-password"
+                  value={secretValue}
+                  onChange={(e) => setSecretValue(e.target.value)}
+                  placeholder="Leave blank to keep current secret value"
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                />
+              )}
+              <p className="mt-1.5 flex items-start gap-1.5 text-[11px] text-slate-500">
+                <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
                 <span>
-                  Sealed in browser with ML-KEM-768 before upload. Plaintext is never shown again.
+                  {isMultiLineCertificate
+                    ? 'Leave blank to keep the current certificate. Sealed in browser with ML-KEM-768 before upload with line breaks preserved.'
+                    : 'Sealed in browser with ML-KEM-768 before upload. Plaintext is never shown again.'}
                 </span>
               </p>
             </div>
@@ -319,7 +359,11 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
               required
               value={reason}
               onChange={(e) => setReason(e.target.value)}
-              placeholder="e.g. Quarterly database password rotation"
+              placeholder={
+                isMultiLineCertificate
+                  ? 'e.g. Annual TDE backup certificate rotation'
+                  : 'e.g. Quarterly database password rotation'
+              }
               className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
             />
           </div>
