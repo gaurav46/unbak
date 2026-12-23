@@ -26,12 +26,11 @@ use common::{
     wrap_pages_in_mtf,
 };
 use futures::TryStreamExt;
-use source_mssql_bak::BakContainer;
-use source_mssql_bak::container::decompress_mssqlbak_v2_budgeted;
 use source_mssql_bak::lob::{COMPLEX_PTR_ROW_OVERFLOW, ROW_OVERFLOW_POINTER_SIZE};
 use source_mssql_bak::page::{PAGE_SIZE, PageLsn};
-use source_mssql_bak::reader::{BakReadAt, BakReader};
+use source_mssql_bak::reader::{BakReadAt, BakReader, SliceReader};
 use source_mssql_bak::source::{MssqlBakConfig, MssqlBakSource};
+use source_mssql_bak::{BakContainer, XpressHuffmanDecoder};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{ByteBudget, Ctx, Projection, ReadMode, RunId, Selection, Source, TableId};
 
@@ -302,18 +301,35 @@ async fn run_benchmark() {
     );
     let before_start = Instant::now();
     let mut before_bytes_read = 0u64;
+    let mut xpress = XpressHuffmanDecoder::new();
+    let mut zstd = None;
+    let mut comp_scratch = Vec::new();
+    let mut uncomp_scratch = Vec::new();
+    let mut mtf = Vec::new();
     for _ in 0..num_parts {
         let raw = std::fs::read(&tmp_path).expect("full read");
         before_bytes_read += u64::try_from(raw.len()).expect("u64");
         let raw_permit = before_budget.acquire(raw.len()).await.expect("permit");
-        let _c = BakContainer::parse(&raw).expect("parse");
-        let (mtf, mtf_permit) =
-            decompress_mssqlbak_v2_budgeted(&raw, 64 * 1024 * 1024, &before_budget, &cancel)
-                .await
-                .expect("decompress");
+        let container = BakContainer::parse(&raw).expect("parse");
+        let mtf_bytes = usize::try_from(container.total_uncompressed_bytes).expect("u64->usize");
+        let mtf_permit = before_budget.acquire(mtf_bytes).await.expect("mtf permit");
+        container
+            .decompress_chunk_range_from_reader(
+                &SliceReader(&raw),
+                0,
+                container.chunks.len(),
+                64 * 1024 * 1024,
+                &mut xpress,
+                &mut zstd,
+                &mut comp_scratch,
+                &mut uncomp_scratch,
+                &mut mtf,
+                Some(&cancel),
+            )
+            .expect("decompress");
         drop(raw);
         drop(raw_permit);
-        let baseline_source = MssqlBakSource::from_bytes(mtf);
+        let baseline_source = MssqlBakSource::from_bytes(std::mem::take(&mut mtf));
         let baseline_plan = baseline_source
             .plan(&before_ctx, &sel)
             .await

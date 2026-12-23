@@ -20,8 +20,8 @@ use arrow_array::RecordBatch;
 use futures::TryStreamExt;
 use source_mssql_bak::{
     BakContainer, CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, CdRecordScratch, MssqlBakSource,
-    PAGE_SYM_ANCHOR_PREFIX, PageCompressionInfo, XpressHuffmanDecoder, discover_catalog,
-    extract_mqda_pages, page_compression::build_ci_bytes, parse_cd_record_into,
+    PAGE_SYM_ANCHOR_PREFIX, PageCompressionInfo, SliceReader, XpressHuffmanDecoder,
+    discover_catalog, extract_mqda_pages, page_compression::build_ci_bytes, parse_cd_record_into,
     parse_cd_record_page_into, resolve_page_cd_column_ref,
 };
 use tokio_util::sync::CancellationToken;
@@ -350,15 +350,22 @@ fn main() {
 
     // Warm-up + discover catalog once to obtain full-table projections.
     let mut decoder = XpressHuffmanDecoder::new();
+    let mut zstd_decoder = None;
+    let mut comp_scratch = Vec::new();
+    let mut uncomp_scratch = Vec::new();
     let mut mtf_buf = Vec::with_capacity(uncompressed_bytes);
     container
-        .decompress_chunk_range(
-            &raw,
+        .decompress_chunk_range_from_reader(
+            &SliceReader(&raw),
             0,
             container.chunks.len(),
             uncompressed_bytes,
             &mut decoder,
+            &mut zstd_decoder,
+            &mut comp_scratch,
+            &mut uncomp_scratch,
             &mut mtf_buf,
+            None,
         )
         .expect("warmup decompress");
     let pages = extract_mqda_pages(&mtf_buf).expect("warmup mtf");
@@ -391,13 +398,17 @@ fn main() {
     let start = Instant::now();
     while start.elapsed() < MIN_BENCH_DURATION {
         container
-            .decompress_chunk_range(
-                black_box(&raw),
+            .decompress_chunk_range_from_reader(
+                &SliceReader(black_box(&raw)),
                 0,
                 container.chunks.len(),
                 uncompressed_bytes,
                 &mut decoder,
+                &mut zstd_decoder,
+                &mut comp_scratch,
+                &mut uncomp_scratch,
                 &mut mtf_buf,
+                None,
             )
             .expect("xpress decompress");
         black_box(mtf_buf.as_slice());
@@ -433,13 +444,17 @@ fn main() {
     let start = Instant::now();
     while start.elapsed() < MIN_BENCH_DURATION {
         container
-            .decompress_chunk_range(
-                black_box(&raw),
+            .decompress_chunk_range_from_reader(
+                &SliceReader(black_box(&raw)),
                 0,
                 container.chunks.len(),
                 uncompressed_bytes,
                 &mut decoder,
+                &mut zstd_decoder,
+                &mut comp_scratch,
+                &mut uncomp_scratch,
                 &mut mtf_buf,
+                None,
             )
             .expect("e2e decompress");
         let (b1, b2) = rt.block_on(async {

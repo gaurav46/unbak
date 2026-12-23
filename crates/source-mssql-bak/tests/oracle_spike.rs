@@ -31,8 +31,8 @@ use arrow_array::{Array, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
 use futures::TryStreamExt;
 use source_mssql_bak::{
-    BakContainer, ContainerFormat, MssqlBakConfig, MssqlBakSource, PAGE_SIZE, Page,
-    decompress_mssqlbak_v2, extract_mqda_pages, parse_record,
+    BakContainer, ContainerFormat, MssqlBakConfig, MssqlBakSource, PAGE_SIZE, Page, SliceReader,
+    XpressHuffmanDecoder, extract_mqda_pages, parse_record,
 };
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
@@ -917,7 +917,25 @@ async fn self_contained_synthetic_pipeline_and_cancellation_always_run_in_ci() {
         ContainerFormat::MssqlBakV2 { .. }
     ));
 
-    let unpacked = decompress_mssqlbak_v2(&bak, 1024 * 1024).expect("unpack");
+    let mut xpress = XpressHuffmanDecoder::new();
+    let mut zstd = None;
+    let mut comp_scratch = Vec::new();
+    let mut uncomp_scratch = Vec::new();
+    let mut unpacked = Vec::new();
+    container
+        .decompress_chunk_range_from_reader(
+            &SliceReader(&bak),
+            0,
+            container.chunks.len(),
+            1024 * 1024,
+            &mut xpress,
+            &mut zstd,
+            &mut comp_scratch,
+            &mut uncomp_scratch,
+            &mut unpacked,
+            None,
+        )
+        .expect("unpack");
     let extracted_pages = extract_mqda_pages(&unpacked).expect("extract pages");
     assert_eq!(extracted_pages.len(), 1);
 
