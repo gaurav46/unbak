@@ -31,7 +31,7 @@ use unbak_core::{
 use crate::arrow_builder::ProjectedBatchBuilder;
 use crate::catalog::{CatalogAccumulator, DiscoveredBackup, PhysicalColumn, TablePhysicalLayout};
 use crate::container::{
-    BakContainer, CONTAINER_HEADER_READ_BUF_BYTES, ChunkKind, ContainerFormat,
+    BakContainer, CONTAINER_HEADER_READ_BUF_BYTES, ChunkKind, CompressedChunkDesc, ContainerFormat,
     DEFAULT_COALESCED_CHUNK_SPAN_BYTES, MAX_TOTAL_UNCOMPRESSED_BYTES,
     coalesced_chunk_scratch_bytes,
 };
@@ -1372,6 +1372,61 @@ fn read_uncompressed_lob_pages_into(
     Ok(buf)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StreamingV2SliceBudget {
+    decomp_uncomp: usize,
+    comp_scratch_bytes: usize,
+    max_chunk_uncomp: usize,
+    total_window_and_scratch: usize,
+}
+
+fn compute_streaming_v2_slice_budget(
+    decomp_slice: &[CompressedChunkDesc],
+    avail_for_windows: usize,
+    decomp_uncomp_ctx: &'static str,
+    scratch_bytes_ctx: &'static str,
+    window_plus_scratch_ctx: &'static str,
+) -> BakResult<StreamingV2SliceBudget> {
+    let mut decomp_uncomp = 0usize;
+    let mut max_chunk_uncomp = 0usize;
+    for chunk in decomp_slice {
+        decomp_uncomp =
+            decomp_uncomp
+                .checked_add(chunk.uncompressed_len)
+                .ok_or(BakError::Overflow {
+                    context: decomp_uncomp_ctx,
+                })?;
+        if chunk.kind == ChunkKind::Compressed {
+            max_chunk_uncomp = max_chunk_uncomp.max(chunk.uncompressed_len);
+        }
+    }
+
+    let span_cap = avail_for_windows
+        .saturating_sub(decomp_uncomp.saturating_add(max_chunk_uncomp))
+        .min(DEFAULT_COALESCED_CHUNK_SPAN_BYTES);
+    let comp_scratch_bytes = coalesced_chunk_scratch_bytes(decomp_slice, span_cap)?;
+
+    let scratch_bytes =
+        comp_scratch_bytes
+            .checked_add(max_chunk_uncomp)
+            .ok_or(BakError::Overflow {
+                context: scratch_bytes_ctx,
+            })?;
+    let total_window_and_scratch =
+        decomp_uncomp
+            .checked_add(scratch_bytes)
+            .ok_or(BakError::Overflow {
+                context: window_plus_scratch_ctx,
+            })?;
+
+    Ok(StreamingV2SliceBudget {
+        decomp_uncomp,
+        comp_scratch_bytes,
+        max_chunk_uncomp,
+        total_window_and_scratch,
+    })
+}
+
 struct StreamingV2WindowPlan {
     page_offsets: Vec<u64>,
     decomp_end: usize,
@@ -1382,7 +1437,6 @@ struct StreamingV2WindowPlan {
     buf_base_off: u64,
 }
 
-#[allow(clippy::too_many_lines)]
 fn build_streaming_v2_window_plan(
     meta: &CachedBackupMetadata,
     w_start: usize,
@@ -1467,45 +1521,21 @@ fn build_streaming_v2_window_plan(
                 offset: 0,
                 detail: "streaming decomp chunk slice out of bounds",
             })?;
-    let mut decomp_uncomp = 0usize;
-    let mut max_chunk_uncomp = 0usize;
-    for chunk in decomp_slice {
-        decomp_uncomp =
-            decomp_uncomp
-                .checked_add(chunk.uncompressed_len)
-                .ok_or(BakError::Overflow {
-                    context: "streaming_decomp_uncomp",
-                })?;
-        if chunk.kind == ChunkKind::Compressed {
-            max_chunk_uncomp = max_chunk_uncomp.max(chunk.uncompressed_len);
-        }
-    }
-
-    let span_cap = avail_for_windows
-        .saturating_sub(decomp_uncomp.saturating_add(max_chunk_uncomp))
-        .min(DEFAULT_COALESCED_CHUNK_SPAN_BYTES);
-    let comp_scratch_bytes = coalesced_chunk_scratch_bytes(decomp_slice, span_cap)?;
-
-    let scratch_bytes =
-        comp_scratch_bytes
-            .checked_add(max_chunk_uncomp)
-            .ok_or(BakError::Overflow {
-                context: "streaming_scratch_bytes",
-            })?;
-    let total_window_and_scratch =
-        decomp_uncomp
-            .checked_add(scratch_bytes)
-            .ok_or(BakError::Overflow {
-                context: "streaming_window_plus_scratch",
-            })?;
+    let budget = compute_streaming_v2_slice_budget(
+        decomp_slice,
+        avail_for_windows,
+        "streaming_decomp_uncomp",
+        "streaming_scratch_bytes",
+        "streaming_window_plus_scratch",
+    )?;
 
     Ok(StreamingV2WindowPlan {
         page_offsets,
         decomp_end,
-        decomp_uncomp,
-        comp_scratch_bytes,
-        max_chunk_uncomp,
-        total_window_and_scratch,
+        decomp_uncomp: budget.decomp_uncomp,
+        comp_scratch_bytes: budget.comp_scratch_bytes,
+        max_chunk_uncomp: budget.max_chunk_uncomp,
+        total_window_and_scratch: budget.total_window_and_scratch,
         buf_base_off: first_chunk.uncompressed_offset,
     })
 }
@@ -3519,41 +3549,19 @@ fn narrow_active_v2_window(
         offset: 0,
         detail: "empty streaming resume chunk slice",
     })?;
-    let mut decomp_uncomp = 0usize;
-    let mut max_chunk_uncomp = 0usize;
-    for chunk in decomp_slice {
-        decomp_uncomp =
-            decomp_uncomp
-                .checked_add(chunk.uncompressed_len)
-                .ok_or(BakError::Overflow {
-                    context: "streaming_resume_decomp_uncomp",
-                })?;
-        if chunk.kind == ChunkKind::Compressed {
-            max_chunk_uncomp = max_chunk_uncomp.max(chunk.uncompressed_len);
-        }
-    }
-    let span_cap = avail_for_windows
-        .saturating_sub(decomp_uncomp.saturating_add(max_chunk_uncomp))
-        .min(DEFAULT_COALESCED_CHUNK_SPAN_BYTES);
-    let comp_scratch_bytes = coalesced_chunk_scratch_bytes(decomp_slice, span_cap)?;
-    let scratch_bytes =
-        comp_scratch_bytes
-            .checked_add(max_chunk_uncomp)
-            .ok_or(BakError::Overflow {
-                context: "streaming_resume_scratch_bytes",
-            })?;
-    let total_window_and_scratch =
-        decomp_uncomp
-            .checked_add(scratch_bytes)
-            .ok_or(BakError::Overflow {
-                context: "streaming_resume_window_plus_scratch",
-            })?;
+    let budget = compute_streaming_v2_slice_budget(
+        decomp_slice,
+        avail_for_windows,
+        "streaming_resume_decomp_uncomp",
+        "streaming_resume_scratch_bytes",
+        "streaming_resume_window_plus_scratch",
+    )?;
 
     active.w_start = resume_w_start;
-    active.plan.decomp_uncomp = decomp_uncomp;
-    active.plan.comp_scratch_bytes = comp_scratch_bytes;
-    active.plan.max_chunk_uncomp = max_chunk_uncomp;
-    active.plan.total_window_and_scratch = total_window_and_scratch;
+    active.plan.decomp_uncomp = budget.decomp_uncomp;
+    active.plan.comp_scratch_bytes = budget.comp_scratch_bytes;
+    active.plan.max_chunk_uncomp = budget.max_chunk_uncomp;
+    active.plan.total_window_and_scratch = budget.total_window_and_scratch;
     active.plan.buf_base_off = first_chunk.uncompressed_offset;
     Ok(true)
 }
@@ -6918,5 +6926,251 @@ mod tests {
             .expect_err("must cancel after first span");
         assert!(matches!(err, BakError::Core(CoreError::Cancelled)));
         assert_eq!(cancel_reader.reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn streaming_v2_slice_budget_mixed_chunks_tracks_compressed_max_only() {
+        let gap = 28usize;
+
+        // Mixed slice: Uncompressed (largest uncompressed_len) + Compressed + Sfmb.
+        // Only Compressed chunks contribute to `max_chunk_uncomp`.
+        let mixed = [
+            CompressedChunkDesc {
+                index: 0,
+                kind: ChunkKind::Uncompressed,
+                payload_offset: 0,
+                payload_len: 16 * 1024,
+                uncompressed_offset: 0,
+                uncompressed_len: 64 * 1024,
+            },
+            CompressedChunkDesc {
+                index: 1,
+                kind: ChunkKind::Compressed,
+                payload_offset: 16 * 1024 + gap,
+                payload_len: 12 * 1024,
+                uncompressed_offset: 64 * 1024,
+                uncompressed_len: 32 * 1024,
+            },
+            CompressedChunkDesc {
+                index: 2,
+                kind: ChunkKind::Sfmb,
+                payload_offset: 28 * 1024 + 2 * gap,
+                payload_len: 4 * 1024,
+                uncompressed_offset: 96 * 1024,
+                uncompressed_len: 4 * 1024,
+            },
+        ];
+        let expected_decomp_uncomp = 100 * 1024;
+        let expected_max_chunk_uncomp = 32 * 1024;
+        let coalesced_all = 32 * 1024 + 2 * gap;
+
+        let generous = compute_streaming_v2_slice_budget(
+            &mixed,
+            expected_decomp_uncomp + expected_max_chunk_uncomp + coalesced_all,
+            "streaming_decomp_uncomp",
+            "streaming_scratch_bytes",
+            "streaming_window_plus_scratch",
+        )
+        .expect("generous mixed budget");
+        assert_eq!(
+            generous,
+            StreamingV2SliceBudget {
+                decomp_uncomp: expected_decomp_uncomp,
+                comp_scratch_bytes: coalesced_all,
+                max_chunk_uncomp: expected_max_chunk_uncomp,
+                total_window_and_scratch: expected_decomp_uncomp
+                    + coalesced_all
+                    + expected_max_chunk_uncomp,
+            }
+        );
+
+        // All-uncompressed slice keeps `max_chunk_uncomp == 0`.
+        let uncomp_only = [mixed[0], mixed[2]];
+        let uncomp_budget = compute_streaming_v2_slice_budget(
+            &uncomp_only,
+            1024 * 1024,
+            "streaming_decomp_uncomp",
+            "streaming_scratch_bytes",
+            "streaming_window_plus_scratch",
+        )
+        .expect("uncompressed-only budget");
+        assert_eq!(uncomp_budget.decomp_uncomp, 68 * 1024);
+        assert_eq!(uncomp_budget.max_chunk_uncomp, 0);
+    }
+
+    #[test]
+    fn streaming_v2_slice_budget_clamps_span_cap_at_bounds() {
+        let gap = 28usize;
+
+        // When `avail_for_windows` is smaller than `decomp_uncomp + max_chunk_uncomp`,
+        // `saturating_sub` clamps `span_cap` to 0 so no chunks coalesce and `comp_scratch_bytes`
+        // falls back to the largest single chunk payload length.
+        let small_adjacent = [
+            CompressedChunkDesc {
+                index: 0,
+                kind: ChunkKind::Uncompressed,
+                payload_offset: 0,
+                payload_len: 16 * 1024,
+                uncompressed_offset: 0,
+                uncompressed_len: 64 * 1024,
+            },
+            CompressedChunkDesc {
+                index: 1,
+                kind: ChunkKind::Compressed,
+                payload_offset: 16 * 1024 + gap,
+                payload_len: 12 * 1024,
+                uncompressed_offset: 64 * 1024,
+                uncompressed_len: 32 * 1024,
+            },
+        ];
+        let tight = compute_streaming_v2_slice_budget(
+            &small_adjacent,
+            48 * 1024,
+            "streaming_resume_decomp_uncomp",
+            "streaming_resume_scratch_bytes",
+            "streaming_resume_window_plus_scratch",
+        )
+        .expect("tight budget");
+        assert_eq!(
+            tight,
+            StreamingV2SliceBudget {
+                decomp_uncomp: 96 * 1024,
+                comp_scratch_bytes: 16 * 1024,
+                max_chunk_uncomp: 32 * 1024,
+                total_window_and_scratch: 96 * 1024 + 16 * 1024 + 32 * 1024,
+            }
+        );
+
+        // Very large `avail_for_windows` is still clamped to `DEFAULT_COALESCED_CHUNK_SPAN_BYTES`:
+        // two adjacent 200 KiB chunks exceed 256 KiB combined, so they must not coalesce.
+        let chunk_payload = 200 * 1024;
+        let large_adjacent = [
+            CompressedChunkDesc {
+                index: 0,
+                kind: ChunkKind::Compressed,
+                payload_offset: 0,
+                payload_len: chunk_payload,
+                uncompressed_offset: 0,
+                uncompressed_len: 256 * 1024,
+            },
+            CompressedChunkDesc {
+                index: 1,
+                kind: ChunkKind::Compressed,
+                payload_offset: chunk_payload + gap,
+                payload_len: chunk_payload,
+                uncompressed_offset: 256 * 1024,
+                uncompressed_len: 256 * 1024,
+            },
+        ];
+        assert!(chunk_payload * 2 + gap > DEFAULT_COALESCED_CHUNK_SPAN_BYTES);
+        let clamped = compute_streaming_v2_slice_budget(
+            &large_adjacent,
+            16 * 1024 * 1024,
+            "streaming_decomp_uncomp",
+            "streaming_scratch_bytes",
+            "streaming_window_plus_scratch",
+        )
+        .expect("clamped span_cap budget");
+        assert_eq!(clamped.comp_scratch_bytes, chunk_payload);
+        assert_eq!(clamped.decomp_uncomp, 512 * 1024);
+        assert_eq!(clamped.max_chunk_uncomp, 256 * 1024);
+        assert_eq!(
+            clamped.total_window_and_scratch,
+            512 * 1024 + chunk_payload + 256 * 1024
+        );
+    }
+
+    #[test]
+    fn streaming_v2_slice_budget_overflow_contexts_for_both_label_sets() {
+        let label_sets = [
+            (
+                "streaming_decomp_uncomp",
+                "streaming_scratch_bytes",
+                "streaming_window_plus_scratch",
+            ),
+            (
+                "streaming_resume_decomp_uncomp",
+                "streaming_resume_scratch_bytes",
+                "streaming_resume_window_plus_scratch",
+            ),
+        ];
+
+        let decomp_overflow_slice = [
+            CompressedChunkDesc {
+                index: 0,
+                kind: ChunkKind::Uncompressed,
+                payload_offset: 0,
+                payload_len: 1,
+                uncompressed_offset: 0,
+                uncompressed_len: usize::MAX,
+            },
+            CompressedChunkDesc {
+                index: 1,
+                kind: ChunkKind::Uncompressed,
+                payload_offset: 1,
+                payload_len: 1,
+                uncompressed_offset: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
+                uncompressed_len: 1,
+            },
+        ];
+
+        let scratch_overflow_slice = [CompressedChunkDesc {
+            index: 0,
+            kind: ChunkKind::Compressed,
+            payload_offset: 0,
+            payload_len: 1,
+            uncompressed_offset: 0,
+            uncompressed_len: usize::MAX,
+        }];
+
+        let window_plus_scratch_overflow_slice = [CompressedChunkDesc {
+            index: 0,
+            kind: ChunkKind::Compressed,
+            payload_offset: 0,
+            payload_len: 1,
+            uncompressed_offset: 0,
+            uncompressed_len: usize::MAX / 2 + 1,
+        }];
+
+        for (decomp_ctx, scratch_ctx, total_ctx) in label_sets {
+            let err = compute_streaming_v2_slice_budget(
+                &decomp_overflow_slice,
+                0,
+                decomp_ctx,
+                scratch_ctx,
+                total_ctx,
+            )
+            .expect_err("decomp_uncomp overflow must fail");
+            assert!(
+                matches!(err, BakError::Overflow { context } if context == decomp_ctx),
+                "expected Overflow({decomp_ctx}), got {err:?}"
+            );
+
+            let err = compute_streaming_v2_slice_budget(
+                &scratch_overflow_slice,
+                0,
+                decomp_ctx,
+                scratch_ctx,
+                total_ctx,
+            )
+            .expect_err("scratch_bytes overflow must fail");
+            assert!(
+                matches!(err, BakError::Overflow { context } if context == scratch_ctx),
+                "expected Overflow({scratch_ctx}), got {err:?}"
+            );
+
+            let err = compute_streaming_v2_slice_budget(
+                &window_plus_scratch_overflow_slice,
+                0,
+                decomp_ctx,
+                scratch_ctx,
+                total_ctx,
+            )
+            .expect_err("window_plus_scratch overflow must fail");
+            assert!(
+                matches!(err, BakError::Overflow { context } if context == total_ctx),
+                "expected Overflow({total_ctx}), got {err:?}"
+            );
+        }
     }
 }
