@@ -4,7 +4,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, RwLock};
+#[cfg(test)]
+use std::sync::Arc;
+use std::sync::RwLock;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
