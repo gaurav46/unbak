@@ -2433,6 +2433,56 @@ impl StoreInner {
             })
     }
 
+    fn validate_pipeline_write_bindings(
+        &self,
+        connection_id: Uuid,
+        sink_id: Uuid,
+        policy_id: Uuid,
+        policy_version: u32,
+        target_mode: TargetMode,
+    ) -> Result<&Policy> {
+        if !self.connections.contains_key(&connection_id) {
+            return Err(ServerError::NotFound {
+                resource: "connection",
+                id: connection_id.to_string(),
+            });
+        }
+        if !self.sinks.contains_key(&sink_id) {
+            return Err(ServerError::NotFound {
+                resource: "sink",
+                id: sink_id.to_string(),
+            });
+        }
+        let policy = self
+            .policies
+            .get(&policy_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            })?;
+        if policy.archived_at.is_some() {
+            return Err(ServerError::Conflict(format!(
+                "archived policy `{}` cannot be bound to a pipeline",
+                policy.name
+            )));
+        }
+        let pv = self
+            .policy_versions
+            .get(&(policy_id, policy_version))
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "policy_version",
+                id: format!("{policy_id}:v{policy_version}"),
+            })?;
+        if pv.state != PolicyVersionState::Approved {
+            return Err(ServerError::Validation(format!(
+                "pipeline requires an approved policy version (v{policy_version} is {:?})",
+                pv.state
+            )));
+        }
+        validate_policy_bindings(policy, connection_id, sink_id, target_mode)?;
+        Ok(policy)
+    }
+
     fn resolve_pipeline_execution_context(
         &self,
         pipeline_id: Uuid,
@@ -8534,45 +8584,13 @@ impl MetadataStore for InMemoryStore {
             None => (None, None, false, None),
         };
         self.audited_write(|guard| {
-            if !guard.connections.contains_key(&req.connection_id) {
-                return Err(ServerError::NotFound {
-                    resource: "connection",
-                    id: req.connection_id.to_string(),
-                });
-            }
-            if !guard.sinks.contains_key(&req.sink_id) {
-                return Err(ServerError::NotFound {
-                    resource: "sink",
-                    id: req.sink_id.to_string(),
-                });
-            }
-            let policy = guard
-                .policies
-                .get(&req.policy_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: req.policy_id.to_string(),
-                })?;
-            if policy.archived_at.is_some() {
-                return Err(ServerError::Conflict(format!(
-                    "archived policy `{}` cannot be bound to a pipeline",
-                    policy.name
-                )));
-            }
-            let pv = guard
-                .policy_versions
-                .get(&(req.policy_id, req.policy_version))
-                .ok_or(ServerError::NotFound {
-                    resource: "policy_version",
-                    id: format!("{}:v{}", req.policy_id, req.policy_version),
-                })?;
-            if pv.state != PolicyVersionState::Approved {
-                return Err(ServerError::Validation(format!(
-                    "pipeline requires an approved policy version (v{} is {:?})",
-                    req.policy_version, pv.state
-                )));
-            }
-            validate_policy_bindings(policy, req.connection_id, req.sink_id, req.target_mode)?;
+            let policy = guard.validate_pipeline_write_bindings(
+                req.connection_id,
+                req.sink_id,
+                req.policy_id,
+                req.policy_version,
+                req.target_mode,
+            )?;
             if guard.pipelines.values().any(|p| p.name == req.name) {
                 return Err(ServerError::Conflict(format!(
                     "pipeline `{}` already exists",
@@ -8671,45 +8689,13 @@ impl MetadataStore for InMemoryStore {
             let target_mode = req.target_mode.unwrap_or(source.target_mode);
             let drift_policy = req.drift_policy.unwrap_or(source.drift_policy);
 
-            if !guard.connections.contains_key(&connection_id) {
-                return Err(ServerError::NotFound {
-                    resource: "connection",
-                    id: connection_id.to_string(),
-                });
-            }
-            if !guard.sinks.contains_key(&sink_id) {
-                return Err(ServerError::NotFound {
-                    resource: "sink",
-                    id: sink_id.to_string(),
-                });
-            }
-            let policy = guard
-                .policies
-                .get(&policy_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: policy_id.to_string(),
-                })?;
-            if policy.archived_at.is_some() {
-                return Err(ServerError::Conflict(format!(
-                    "archived policy `{}` cannot be bound to a pipeline",
-                    policy.name
-                )));
-            }
-            let pv = guard
-                .policy_versions
-                .get(&(policy_id, policy_version))
-                .ok_or(ServerError::NotFound {
-                    resource: "policy_version",
-                    id: format!("{policy_id}:v{policy_version}"),
-                })?;
-            if pv.state != PolicyVersionState::Approved {
-                return Err(ServerError::Validation(format!(
-                    "pipeline requires an approved policy version (v{policy_version} is {:?})",
-                    pv.state
-                )));
-            }
-            validate_policy_bindings(policy, connection_id, sink_id, target_mode)?;
+            guard.validate_pipeline_write_bindings(
+                connection_id,
+                sink_id,
+                policy_id,
+                policy_version,
+                target_mode,
+            )?;
             if guard.pipelines.values().any(|p| p.name == trimmed_name) {
                 return Err(ServerError::Conflict(format!(
                     "pipeline `{trimmed_name}` already exists"
@@ -8953,46 +8939,13 @@ impl MetadataStore for InMemoryStore {
                     },
                 };
 
-            if !guard.connections.contains_key(&next_connection_id) {
-                return Err(ServerError::NotFound {
-                    resource: "connection",
-                    id: next_connection_id.to_string(),
-                });
-            }
-            if !guard.sinks.contains_key(&next_sink_id) {
-                return Err(ServerError::NotFound {
-                    resource: "sink",
-                    id: next_sink_id.to_string(),
-                });
-            }
-            let policy =
-                guard
-                    .policies
-                    .get(&next_policy_id)
-                    .ok_or_else(|| ServerError::NotFound {
-                        resource: "policy",
-                        id: next_policy_id.to_string(),
-                    })?;
-            if policy.archived_at.is_some() {
-                return Err(ServerError::Conflict(format!(
-                    "archived policy `{}` cannot be bound to a pipeline",
-                    policy.name
-                )));
-            }
-            let pv = guard
-                .policy_versions
-                .get(&(next_policy_id, next_policy_version))
-                .ok_or_else(|| ServerError::NotFound {
-                    resource: "policy_version",
-                    id: format!("{next_policy_id}:v{next_policy_version}"),
-                })?;
-            if pv.state != PolicyVersionState::Approved {
-                return Err(ServerError::Validation(format!(
-                    "pipeline requires an approved policy version (v{next_policy_version} is {:?})",
-                    pv.state
-                )));
-            }
-            validate_policy_bindings(policy, next_connection_id, next_sink_id, next_target_mode)?;
+            guard.validate_pipeline_write_bindings(
+                next_connection_id,
+                next_sink_id,
+                next_policy_id,
+                next_policy_version,
+                next_target_mode,
+            )?;
 
             let cleared_to_manual = next_schedule_cron.is_none();
             let updated = Pipeline {
