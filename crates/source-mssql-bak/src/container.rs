@@ -1710,9 +1710,28 @@ mod tests {
         (buf, expected)
     }
 
+    fn spawn_heartbeat() -> (
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let done = Arc::new(AtomicBool::new(false));
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let done_hb = Arc::clone(&done);
+        let ticks_hb = Arc::clone(&ticks);
+        let handle = tokio::spawn(async move {
+            while !done_hb.load(Ordering::Relaxed) {
+                ticks_hb.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        });
+        (done, ticks, handle)
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn parsed_and_slice_v2_decompress_allow_concurrent_heartbeat_and_cancel_cleanly() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::Ordering;
 
         let fixtures = [
             build_multi_chunk_xpress_bak(32, 16), // 32 * 8 KiB = 256 KiB XPRESS
@@ -1725,28 +1744,29 @@ mod tests {
 
             // 1. Offloaded `decompress_parsed_mssqlbak_v2_budgeted` lets a concurrent heartbeat
             //    task run on the single-threaded runtime while the blocking pool decompresses.
-            let done = Arc::new(AtomicBool::new(false));
-            let ticks = Arc::new(AtomicUsize::new(0));
-            let done_hb = Arc::clone(&done);
-            let ticks_hb = Arc::clone(&ticks);
-            let hb = tokio::spawn(async move {
-                while !done_hb.load(Ordering::Relaxed) {
-                    ticks_hb.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-            });
+            let (done, ticks, hb) = spawn_heartbeat();
 
             let container = BakContainer::parse(&bak).expect("parse container");
             let raw: Arc<[u8]> = Arc::from(bak.as_slice());
-            let (returned_container, decoded, permit) = decompress_parsed_mssqlbak_v2_budgeted(
+            let mut decomp = std::pin::pin!(decompress_parsed_mssqlbak_v2_budgeted(
                 raw,
                 container,
                 8 * 1024 * 1024,
                 &budget,
                 &cancel,
-            )
-            .await
-            .expect("parsed budgeted decompress");
+            ));
+            // Confirm first poll yields Pending, then yield so hb runs even if blocking work finishes fast.
+            let first = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(decomp.as_mut(), cx))
+            })
+            .await;
+            assert!(
+                first.is_pending(),
+                "offloaded decompress must yield Pending"
+            );
+            tokio::task::yield_now().await;
+            let (returned_container, decoded, permit) =
+                decomp.await.expect("parsed budgeted decompress");
             done.store(true, Ordering::Relaxed);
             hb.await.expect("heartbeat task");
 
@@ -1761,16 +1781,7 @@ mod tests {
             assert_eq!(budget.stats().in_use, 0);
 
             // 2. Slice-based `decompress_mssqlbak_v2_budgeted` yields cooperatively per chunk.
-            let done_slice = Arc::new(AtomicBool::new(false));
-            let ticks_slice = Arc::new(AtomicUsize::new(0));
-            let done_hb2 = Arc::clone(&done_slice);
-            let ticks_hb2 = Arc::clone(&ticks_slice);
-            let hb2 = tokio::spawn(async move {
-                while !done_hb2.load(Ordering::Relaxed) {
-                    ticks_hb2.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
-            });
+            let (done_slice, ticks_slice, hb2) = spawn_heartbeat();
 
             let (slice_decoded, slice_permit) =
                 decompress_mssqlbak_v2_budgeted(&bak, 8 * 1024 * 1024, &budget, &cancel)
