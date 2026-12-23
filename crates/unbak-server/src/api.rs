@@ -46,15 +46,15 @@ use crate::models::{
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
     DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
     DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
-    FailProbeJobRequest, HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    KeyMetadataResponse, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse,
+    FailProbeJobRequest, GovernanceReadiness, HealthResponse, HeartbeatDiscoveryJobRequest,
+    HeartbeatRequest, KeyMetadataResponse, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse,
     LeasePartitionRequest, LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse,
     LeaseWorkRequest, LeasedWork, LineageEdge, LoginRequest, LoginResponse, LogoutResponse,
     NotificationChannel, NotificationDelivery, PartitionStatus, Permission, PermissionInfo,
     Pipeline, PipelineFailureAlert, PipelineScheduleStatus, Policy, PolicyDecisionResponse,
-    PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepStatus, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
+    ProbeJobTargetSpec, ProbeStepStatus, PushPartitionLogsRequest, PushPartitionLogsResponse,
     ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
     RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
     RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
@@ -506,6 +506,7 @@ pub fn build_router(mut state: AppState) -> Router {
             get(list_connections).post(create_connection),
         )
         .route("/api/connections/overview", get(list_connections_overview))
+        .route("/api/governance/readiness", get(get_governance_readiness))
         .route(
             "/api/connections/credential-keys",
             get(list_connection_credential_keys),
@@ -1290,6 +1291,14 @@ async fn list_connections_overview(
 ) -> Result<Json<Vec<ConnectionOverview>>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.list_connections_overview().await?))
+}
+
+async fn get_governance_readiness(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<GovernanceReadiness>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.governance_readiness().await?))
 }
 
 async fn create_connection(
@@ -2414,9 +2423,15 @@ async fn restore_policy(
     Ok(Json(restored))
 }
 
+fn default_include_definition() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 struct ListPolicyVersionsQuery {
     state: Option<PolicyVersionState>,
+    #[serde(default = "default_include_definition")]
+    include_definition: bool,
 }
 
 async fn list_policy_versions(
@@ -2424,12 +2439,12 @@ async fn list_policy_versions(
     State(state): State<AppState>,
     ApiPath(policy_id): ApiPath<Uuid>,
     ApiQuery(query): ApiQuery<ListPolicyVersionsQuery>,
-) -> Result<Json<Vec<PolicyVersion>>> {
+) -> Result<Json<Vec<PolicyVersionSummary>>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(
         state
             .store
-            .list_policy_versions(policy_id, query.state)
+            .list_policy_versions(policy_id, query.state, query.include_definition)
             .await?,
     ))
 }

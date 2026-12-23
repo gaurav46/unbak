@@ -1,6 +1,6 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { http, HttpResponse } from 'msw';
+import { delay, http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { CONN_CLAIMS, SNAP_CLINICAL_FULL } from '../mocks/data';
@@ -563,5 +563,80 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
       'aria-pressed',
       'true',
     );
+  });
+
+  it('starts GET /api/snapshots/{id}/catalog before GET /api/connections/{id}/snapshots resolves on cold load', async () => {
+    let snapshotsResolved = false;
+    let catalogStartedBeforeSnapshotsResolved = false;
+    let releaseSnapshots: (() => void) | undefined;
+    const snapshotsGate = new Promise<void>((resolve) => {
+      releaseSnapshots = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/connections`, async () => {
+        await delay(60);
+        return HttpResponse.json([
+          {
+            id: 'conn-one-hop',
+            name: 'one-hop-clinical',
+            kind: 'mssql-bak',
+            config: { bucket: 's3://one-hop' },
+            secret_id: null,
+            created_at: '2026-12-01T00:00:00Z',
+            latest_snapshot_id: 'snap-one-hop',
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/connections/conn-one-hop/snapshots`, async () => {
+        await snapshotsGate;
+        snapshotsResolved = true;
+        return HttpResponse.json([
+          {
+            id: 'snap-one-hop',
+            connection_id: 'conn-one-hop',
+            snapshot_key: 'nightly-2026-12-10.bak',
+            database_name: 'OneHopDB',
+            discovered_at: '2026-12-10T00:00:00Z',
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/snapshots/snap-one-hop/catalog`, async () => {
+        catalogStartedBeforeSnapshotsResolved = !snapshotsResolved;
+        await delay(60);
+        return HttpResponse.json({
+          snapshot: {
+            id: 'snap-one-hop',
+            connection_id: 'conn-one-hop',
+            snapshot_key: 'nightly-2026-12-10.bak',
+            database_name: 'OneHopDB',
+            discovered_at: '2026-12-10T00:00:00Z',
+          },
+          tables: [
+            {
+              id: 'tbl-one-hop',
+              schema_name: 'dbo',
+              table_name: 'OneHopPatients',
+              row_count_estimate: 10,
+              primary_key: [],
+              columns: [],
+              foreign_keys: [],
+            },
+          ],
+        });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'catalog');
+
+    // Catalog renders while GET /api/connections/conn-one-hop/snapshots is still blocked.
+    expect(await screen.findByRole('heading', { name: 'dbo.OneHopPatients' })).toBeInTheDocument();
+    expect(catalogStartedBeforeSnapshotsResolved).toBe(true);
+    expect(snapshotsResolved).toBe(false);
+
+    releaseSnapshots?.();
+    await waitFor(() => {
+      expect(screen.getByLabelText(/^snapshot$/i)).toHaveValue('snap-one-hop');
+    });
   });
 });

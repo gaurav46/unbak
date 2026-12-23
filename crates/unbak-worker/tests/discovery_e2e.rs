@@ -1129,6 +1129,7 @@ async fn process_leased_discovery_sends_heartbeats_during_wide_table_classificat
         secret_id: None,
         created_by: None,
         created_at: now,
+        latest_snapshot_id: None,
     };
     let leased = unbak_server::models::LeasedDiscoveryJob {
         job: DiscoveryJob {
@@ -1345,6 +1346,7 @@ async fn discover_and_classify_source_aborts_on_cancellation_during_wide_classif
         secret_id: None,
         created_by: None,
         created_at: jiff::Timestamp::now(),
+        latest_snapshot_id: None,
     };
 
     let cancel_trigger = cancel.clone();
@@ -1385,6 +1387,7 @@ async fn discover_and_classify_source_releases_byte_budget_sequentially_per_tabl
         secret_id: None,
         created_by: None,
         created_at: jiff::Timestamp::now(),
+        latest_snapshot_id: None,
     };
 
     // Measure exact single-table peak ByteBudget consumption first.

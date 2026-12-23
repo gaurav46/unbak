@@ -1348,6 +1348,13 @@
           "kind": {
             "type": "string"
           },
+          "latest_snapshot_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -2345,6 +2352,21 @@
             "type": "object"
           }
         ]
+      },
+      "GovernanceReadiness": {
+        "properties": {
+          "has_connections": {
+            "type": "boolean"
+          },
+          "has_snapshots": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "has_connections",
+          "has_snapshots"
+        ],
+        "type": "object"
       },
       "HealthResponse": {
         "properties": {
@@ -3906,6 +3928,75 @@
           "rejected"
         ],
         "type": "string"
+      },
+      "PolicyVersionSummary": {
+        "properties": {
+          "author_display_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "author_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "author_username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "definition": {
+            "$ref": "#/components/schemas/PolicyDefinition"
+          },
+          "definition_hash": {
+            "type": "string"
+          },
+          "finalized_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/PolicyVersionState"
+          },
+          "submitted_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "policy_id",
+          "version",
+          "state",
+          "author_id",
+          "definition_hash",
+          "created_at"
+        ],
+        "type": "object"
       },
       "PqcChallengeResponse": {
         "properties": {
@@ -6160,6 +6251,9 @@
           "connection_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "drift_policy": {
+            "$ref": "#/components/schemas/DriftPolicy"
           },
           "name": {
             "type": "string"
@@ -9776,6 +9870,85 @@
         ]
       }
     },
+    "/api/governance/readiness": {
+      "get": {
+        "operationId": "getGovernanceReadiness",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GovernanceReadiness"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Return lightweight O(1) workspace readiness booleans for connections and snapshots",
+        "tags": [
+          "governance"
+        ]
+      }
+    },
     "/api/keys": {
       "get": {
         "operationId": "listKeys",
@@ -12959,6 +13132,16 @@
             "schema": {
               "$ref": "#/components/schemas/PolicyVersionState"
             }
+          },
+          {
+            "description": "Include full PolicyDefinition rule trees on each item (defaults to true; set to false for metadata-only summaries)",
+            "in": "query",
+            "name": "include_definition",
+            "required": false,
+            "schema": {
+              "default": true,
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -12967,7 +13150,7 @@
               "application/json": {
                 "schema": {
                   "items": {
-                    "$ref": "#/components/schemas/PolicyVersion"
+                    "$ref": "#/components/schemas/PolicyVersionSummary"
                   },
                   "type": "array"
                 }
@@ -13034,7 +13217,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List immutable versions of a policy sorted by version descending, optionally filtered by lifecycle state",
+        "summary": "List immutable versions of a policy sorted by version descending, optionally filtered by lifecycle state (pass include_definition=false for metadata-only summaries)",
         "tags": [
           "policies"
         ]

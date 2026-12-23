@@ -14,6 +14,7 @@ import type {
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
+import { actionSupportsKeyName } from '../lib/transformParams';
 import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
@@ -197,7 +198,7 @@ function RecommendedRulesDrawerContent({
     if (previews[key]?.loading || loadingPreviewKeysRef.current.has(key)) return;
 
     const action = effectiveActionFor(item);
-    const keyName = action === 'tokenize' ? effectiveKeyFor(item) || null : null;
+    const keyName = actionSupportsKeyName(action) ? effectiveKeyFor(item) || null : null;
     const tableRule = definition.tables.find(
       (t) => t.schema_name === item.schema_name && t.table_name === item.table_name,
     );
@@ -282,7 +283,7 @@ function RecommendedRulesDrawerContent({
     if (!canApply) return;
     const rules: AppliedRecommendedRule[] = selectedItems.map((item) => {
       const action = effectiveActionFor(item);
-      const keyName = action === 'tokenize' ? effectiveKeyFor(item).trim() || null : null;
+      const keyName = actionSupportsKeyName(action) ? effectiveKeyFor(item).trim() || null : null;
       return {
         schema_name: item.schema_name,
         table_name: item.table_name,
@@ -483,7 +484,7 @@ function RecommendedRulesDrawerContent({
                             </Select>
                           </div>
 
-                          {action === 'tokenize' && (
+                          {actionSupportsKeyName(action) && (
                             <div className="ml-6 flex items-center gap-2">
                               <label
                                 htmlFor={`rec-key-${key}`}

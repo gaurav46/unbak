@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { AlertCircle, RefreshCw } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { latestSnapshot, useCatalog, useConnections, useSnapshots } from '../api/hooks';
@@ -59,6 +59,7 @@ export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: Sn
 
   const snapshotsQuery = useSnapshots(canReadCatalog ? connectionId : null);
   const snapshots = useMemo(() => snapshotsQuery.data ?? [], [snapshotsQuery.data]);
+  const autoSelectedRef = useRef<{ connectionId: string; snapshotId: string } | null>(null);
 
   useEffect(() => {
     if (!canReadCatalog || !hasLoadedConnections) return;
@@ -66,6 +67,7 @@ export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: Sn
     if (needsSnapshotOwner) {
       if (snapshotCatalogQuery.isLoading) return;
       if (resolvedOwnerValid && resolvedOwnerConnectionId) {
+        autoSelectedRef.current = null;
         if (value.connectionId !== resolvedOwnerConnectionId) {
           onChange(
             { connectionId: resolvedOwnerConnectionId, snapshotId: value.snapshotId },
@@ -74,23 +76,67 @@ export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: Sn
         }
         return;
       }
-      const fallbackConnectionId = connections[0]?.id ?? null;
-      if (value.connectionId !== fallbackConnectionId || value.snapshotId !== null) {
-        onChange({ connectionId: fallbackConnectionId, snapshotId: null }, { replace: true });
+      const fallbackConnection = connections[0] ?? null;
+      const fallbackConnectionId = fallbackConnection?.id ?? null;
+      const fallbackSnapshotId = fallbackConnection?.latest_snapshot_id ?? null;
+      if (value.connectionId !== fallbackConnectionId || value.snapshotId !== fallbackSnapshotId) {
+        autoSelectedRef.current =
+          fallbackConnectionId && fallbackSnapshotId
+            ? { connectionId: fallbackConnectionId, snapshotId: fallbackSnapshotId }
+            : null;
+        onChange(
+          { connectionId: fallbackConnectionId, snapshotId: fallbackSnapshotId },
+          { replace: true },
+        );
       }
       return;
     }
 
     if (!valueConnectionValid) {
-      const fallbackConnectionId = connections[0]?.id ?? null;
-      if (value.connectionId !== fallbackConnectionId || value.snapshotId !== null) {
-        onChange({ connectionId: fallbackConnectionId, snapshotId: null }, { replace: true });
+      const fallbackConnection = connections[0] ?? null;
+      const fallbackConnectionId = fallbackConnection?.id ?? null;
+      const fallbackSnapshotId = fallbackConnection?.latest_snapshot_id ?? null;
+      if (value.connectionId !== fallbackConnectionId || value.snapshotId !== fallbackSnapshotId) {
+        autoSelectedRef.current =
+          fallbackConnectionId && fallbackSnapshotId
+            ? { connectionId: fallbackConnectionId, snapshotId: fallbackSnapshotId }
+            : null;
+        onChange(
+          { connectionId: fallbackConnectionId, snapshotId: fallbackSnapshotId },
+          { replace: true },
+        );
       }
       return;
     }
 
-    if (!snapshotsQuery.isSuccess || snapshots.some((s) => s.id === value.snapshotId)) return;
+    if (value.snapshotId === null && !snapshotsQuery.isSuccess) {
+      const selectedConnection = connections.find((c) => c.id === value.connectionId);
+      const cachedLatest = selectedConnection?.latest_snapshot_id ?? null;
+      if (cachedLatest && selectedConnection) {
+        autoSelectedRef.current = {
+          connectionId: selectedConnection.id,
+          snapshotId: cachedLatest,
+        };
+        onChange(
+          { connectionId: selectedConnection.id, snapshotId: cachedLatest },
+          { replace: true },
+        );
+      }
+      return;
+    }
+
+    if (!snapshotsQuery.isSuccess) return;
     const latest = latestSnapshot(snapshots)?.id ?? null;
+    const isAutoSelected =
+      autoSelectedRef.current !== null &&
+      autoSelectedRef.current.connectionId === value.connectionId &&
+      autoSelectedRef.current.snapshotId === value.snapshotId;
+    const snapshotInList = snapshots.some((s) => s.id === value.snapshotId);
+    if (snapshotInList && (!isAutoSelected || latest === value.snapshotId)) {
+      if (isAutoSelected) autoSelectedRef.current = null;
+      return;
+    }
+    autoSelectedRef.current = null;
     if (latest !== value.snapshotId) {
       onChange({ connectionId: value.connectionId, snapshotId: latest }, { replace: true });
     }
@@ -143,7 +189,18 @@ export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: Sn
               connectionsQuery.isLoading ||
               (connections.length === 0 && Boolean(connectionsQuery.error))
             }
-            onChange={(e) => onChange({ connectionId: e.target.value || null, snapshotId: null })}
+            onChange={(e) => {
+              const nextConnectionId = e.target.value || null;
+              const nextConnection = nextConnectionId
+                ? connections.find((c) => c.id === nextConnectionId)
+                : undefined;
+              const nextSnapshotId = nextConnection?.latest_snapshot_id ?? null;
+              autoSelectedRef.current =
+                nextConnectionId && nextSnapshotId
+                  ? { connectionId: nextConnectionId, snapshotId: nextSnapshotId }
+                  : null;
+              onChange({ connectionId: nextConnectionId, snapshotId: nextSnapshotId });
+            }}
             className="max-w-full min-w-0 flex-1 sm:flex-none rounded-md px-3 py-2 sm:py-1.5 text-sm"
           >
             {connections.length === 0 && (
@@ -173,7 +230,10 @@ export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: Sn
             disabled={
               connectionsQuery.isLoading || snapshotsQuery.isLoading || snapshots.length === 0
             }
-            onChange={(e) => onChange({ connectionId, snapshotId: e.target.value || null })}
+            onChange={(e) => {
+              autoSelectedRef.current = null;
+              onChange({ connectionId, snapshotId: e.target.value || null });
+            }}
             className="max-w-full min-w-0 flex-1 sm:flex-none rounded-md px-3 py-2 sm:py-1.5 text-sm"
           >
             {snapshots.length === 0 && (

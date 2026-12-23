@@ -88,10 +88,10 @@ export interface GovernanceStageReadiness {
 }
 
 /**
- * Shared React Query hook deriving 6-stage governance completion booleans from existing cached
- * workspace queries (`['connections', 'overview']`, `usePolicies`, and `usePipelines`) without
- * adding new backend endpoints or overwriting per-screen `['connections']` / snapshot caches.
- * Unloaded queries default to incomplete so no false checkmarks appear.
+ * Shared React Query hook deriving 6-stage governance completion booleans from
+ * `GET /api/governance/readiness` (`['governance', 'readiness']`), `usePolicies`, and
+ * `usePipelines`, skipping the readiness request when both connection and snapshot overrides are
+ * supplied by the caller. Unloaded queries default to incomplete so no false checkmarks appear.
  */
 export function useGovernanceStageReadiness(
   options: UseGovernanceStageReadinessOptions = {},
@@ -99,13 +99,15 @@ export function useGovernanceStageReadiness(
   const enabled = options.enabled ?? true;
   const queryClient = useQueryClient();
 
-  // Share the exact `['connections', 'overview']` cache key with `useConnectionsOverview`
-  // without clobbering per-screen `['connections']` or `['connections', id, 'snapshots']` caches.
-  const overviewQuery = useQuery({
-    queryKey: ['connections', 'overview'],
-    enabled,
+  const needsReadinessFetch =
+    enabled &&
+    (options.hasConnectionsOverride === undefined || options.hasSnapshotsOverride === undefined);
+
+  const readinessQuery = useQuery({
+    queryKey: ['governance', 'readiness'],
+    enabled: needsReadinessFetch,
     staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
-    queryFn: ({ signal }) => apiCall('get', '/connections/overview', { signal }),
+    queryFn: ({ signal }) => apiCall('get', '/governance/readiness', { signal }),
   });
 
   // Passively subscribe to cached `['connections']` updates without triggering a fetch.
@@ -118,20 +120,19 @@ export function useGovernanceStageReadiness(
   const policiesQuery = usePolicies(enabled);
   const pipelinesQuery = usePipelines(enabled);
 
-  const connections =
-    cachedConnectionsQuery.data ?? overviewQuery.data?.map((entry) => entry.connection) ?? [];
-
   const hasConnections =
     enabled &&
     (options.hasConnectionsOverride !== undefined
       ? options.hasConnectionsOverride
-      : connections.length > 0);
+      : cachedConnectionsQuery.data !== undefined
+        ? cachedConnectionsQuery.data.length > 0
+        : (readinessQuery.data?.has_connections ?? false));
 
   const hasSnapshots =
     enabled &&
     (options.hasSnapshotsOverride !== undefined
       ? options.hasSnapshotsOverride
-      : (overviewQuery.data?.some((entry) => entry.snapshots.length > 0) ?? false));
+      : (readinessQuery.data?.has_snapshots ?? false));
 
   const policies = policiesQuery.data ?? [];
   const pipelines = pipelinesQuery.data ?? [];
@@ -178,7 +179,10 @@ export function useGovernanceStageReadiness(
 
   const completedCount = GOVERNANCE_STAGES.filter((stage) => completedStages[stage.id]).length;
   const isReady =
-    enabled && overviewQuery.isSuccess && policiesQuery.isSuccess && pipelinesQuery.isSuccess;
+    enabled &&
+    (!needsReadinessFetch || readinessQuery.isSuccess) &&
+    policiesQuery.isSuccess &&
+    pipelinesQuery.isSuccess;
 
   return {
     completedStages,

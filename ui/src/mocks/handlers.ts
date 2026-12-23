@@ -2941,17 +2941,41 @@ export const handlers: HttpHandler[] = [
   // --- connections, sinks, snapshots, catalog -------------------------------------------------
   route('get', '/connections', ({ caller }) => {
     requirePermission(caller, 'catalog:read');
-    return state.connections;
+    return state.connections.map((connection) => {
+      const latest = [...state.snapshots]
+        .filter((s) => s.connection_id === connection.id)
+        .sort((a, b) => b.discovered_at.localeCompare(a.discovered_at))[0];
+      return {
+        ...connection,
+        latest_snapshot_id: latest?.id ?? null,
+      };
+    });
   }),
   route('get', '/connections/overview', ({ caller }) => {
     requirePermission(caller, 'catalog:read');
-    return state.connections.map((connection) => ({
-      connection,
-      snapshots: state.snapshots.filter((s) => s.connection_id === connection.id),
-      discovery_jobs: state.discoveryJobs
-        .filter((j) => j.connection_id === connection.id)
-        .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id)),
-    }));
+    return state.connections.map((connection) => {
+      const snapshots = state.snapshots.filter((s) => s.connection_id === connection.id);
+      const latest = [...snapshots].sort((a, b) =>
+        b.discovered_at.localeCompare(a.discovered_at),
+      )[0];
+      return {
+        connection: {
+          ...connection,
+          latest_snapshot_id: latest?.id ?? null,
+        },
+        snapshots,
+        discovery_jobs: state.discoveryJobs
+          .filter((j) => j.connection_id === connection.id)
+          .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id)),
+      };
+    });
+  }),
+  route('get', '/governance/readiness', ({ caller }) => {
+    requirePermission(caller, 'catalog:read');
+    return {
+      has_connections: state.connections.length > 0,
+      has_snapshots: state.snapshots.length > 0,
+    };
   }),
   route('get', '/connections/credential-keys', ({ caller }) => {
     requireAnyPermission(caller, ['connections:manage', 'keys:read']);
@@ -4476,11 +4500,22 @@ export const handlers: HttpHandler[] = [
     if (rawState !== null && !validStates.includes(rawState as PolicyVersionState)) {
       throw validation(`invalid policy version state \`${rawState}\``);
     }
+    const rawIncludeDef = url.searchParams.get('include_definition');
+    if (rawIncludeDef !== null && rawIncludeDef !== 'true' && rawIncludeDef !== 'false') {
+      throw validation(`invalid include_definition \`${rawIncludeDef}\``);
+    }
+    const includeDefinition = rawIncludeDef !== 'false';
     const filterState = rawState as PolicyVersionState | null;
     return state.policyVersions
       .filter((pv) => pv.policy_id === policy.id && (!filterState || pv.state === filterState))
       .sort((a, b) => b.version - a.version)
-      .map(enrichMockPolicyVersion);
+      .map((pv) => {
+        const enriched = enrichMockPolicyVersion(pv);
+        if (includeDefinition) return enriched;
+        const { definition: _omitted, ...summary } = enriched;
+        void _omitted;
+        return summary;
+      });
   }),
   route(
     'post',
@@ -5645,6 +5680,7 @@ export const handlers: HttpHandler[] = [
     const nextPolicyId = body.policy_id ?? existing.policy_id;
     const nextPolicyVersion = body.policy_version ?? existing.policy_version;
     const nextTargetMode = body.target_mode ?? existing.target_mode;
+    const nextDriftPolicy = body.drift_policy ?? existing.drift_policy;
     let nextScheduleCron = existing.schedule_cron;
     let nextScheduleTimezone = existing.schedule_timezone ?? null;
     let nextScheduleEnabled = existing.schedule_enabled;
@@ -5730,6 +5766,7 @@ export const handlers: HttpHandler[] = [
     existing.policy_id = nextPolicyId;
     existing.policy_version = nextPolicyVersion;
     existing.target_mode = nextTargetMode;
+    existing.drift_policy = nextDriftPolicy;
     existing.schedule_cron = nextScheduleCron;
     existing.schedule_timezone = nextScheduleTimezone;
     existing.schedule_enabled = nextScheduleEnabled;
@@ -5746,6 +5783,7 @@ export const handlers: HttpHandler[] = [
         policy_id: existing.policy_id,
         policy_version: existing.policy_version,
         target_mode: existing.target_mode,
+        drift_policy: existing.drift_policy,
         schedule_cron: existing.schedule_cron,
       },
     });

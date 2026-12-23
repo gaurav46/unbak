@@ -1,6 +1,6 @@
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { http, HttpResponse } from 'msw';
+import { delay, http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import * as apiHooks from '../api/hooks';
@@ -1269,5 +1269,448 @@ describe('ClassificationQueueScreen', () => {
       await within(card0).findByText(`SYNTH-UNMASKED-${firstId.slice(-4)}`),
     ).toBeInTheDocument();
     expect(within(card1).getByText(`SYNTH-UNMASKED-${items[1]!.id.slice(-4)}`)).toBeInTheDocument();
+  });
+
+  it('unlocks both cards independently when Accept is triggered concurrently on two cards', async () => {
+    const user = userEvent.setup();
+    const gates = new Map<string, () => void>();
+    server.use(
+      http.post(`${API_BASE}/classifications/:id/review`, async ({ params }) => {
+        const id = String(params.id);
+        await new Promise<void>((resolve) => {
+          gates.set(id, resolve);
+        });
+        return HttpResponse.json({
+          id: '00000000-0000-4000-8011-000000000077',
+          column_id: '00000000-0000-4000-8006-000000000001',
+          suggestion_id: id,
+          label: 'phi.direct',
+          rationale: null,
+          reviewed_by: '00000000-0000-4000-8001-000000000002',
+          version: 1,
+          created_at: '2026-12-06T00:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+    const ssnCard = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+    const firstNameCard = screen.getByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.first_name/i,
+    });
+
+    await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
+    await user.click(within(firstNameCard).getByRole('button', { name: /^accept$/i }));
+
+    expect(await within(ssnCard).findByRole('button', { name: /accepting…/i })).toBeDisabled();
+    expect(
+      await within(firstNameCard).findByRole('button', { name: /accepting…/i }),
+    ).toBeDisabled();
+
+    // Settle card B first while card A stays in flight.
+    await waitFor(() => expect(gates.size).toBe(2));
+    const [ssnId, firstNameId] = [...gates.keys()];
+    gates.get(firstNameId!)?.();
+
+    await waitFor(() => {
+      expect(
+        within(firstNameCard).queryByRole('button', { name: /accepting…/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(within(firstNameCard).getByRole('button', { name: /^accept$/i })).toBeEnabled();
+    expect(within(ssnCard).getByRole('button', { name: /accepting…/i })).toBeDisabled();
+
+    // Settle card A -> unlocks cleanly without reload.
+    gates.get(ssnId!)?.();
+    await waitFor(() => {
+      expect(
+        within(ssnCard).queryByRole('button', { name: /accepting…/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(within(ssnCard).getByRole('button', { name: /^accept$/i })).toBeEnabled();
+  });
+
+  it('unlocks both bulk toolbar and individual cards when bulk and single reviews overlap', async () => {
+    const user = userEvent.setup();
+    const gates = new Map<string, () => void>();
+    server.use(
+      http.post(`${API_BASE}/classifications/:id/review`, async ({ params }) => {
+        const id = String(params.id);
+        await new Promise<void>((resolve) => {
+          gates.set(id, resolve);
+        });
+        return HttpResponse.json({
+          id: '00000000-0000-4000-8011-000000000078',
+          column_id: '00000000-0000-4000-8006-000000000001',
+          suggestion_id: id,
+          label: 'phi.direct',
+          rationale: null,
+          reviewed_by: '00000000-0000-4000-8001-000000000002',
+          version: 1,
+          created_at: '2026-12-06T00:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+    const ssnCard = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+    const firstNameCard = screen.getByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.first_name/i,
+    });
+
+    // Select ssn and start bulk accept.
+    await user.click(within(ssnCard).getByRole('checkbox', { name: /select dbo\.Patients\.ssn/i }));
+    await user.click(screen.getByRole('button', { name: /accept selected \(1\)/i }));
+    expect(await within(ssnCard).findByRole('button', { name: /accepting…/i })).toBeDisabled();
+
+    // Start single-card reject on first_name while bulk accept is still in flight.
+    await user.click(within(firstNameCard).getByRole('button', { name: /^reject$/i }));
+    expect(
+      await within(firstNameCard).findByRole('button', { name: /rejecting…/i }),
+    ).toBeDisabled();
+
+    await waitFor(() => expect(gates.size).toBe(2));
+    const [ssnId, firstNameId] = [...gates.keys()];
+
+    // Resolve single-card review first -> card unlocks while bulk toolbar remains busy.
+    gates.get(firstNameId!)?.();
+    await waitFor(() => {
+      expect(
+        within(firstNameCard).queryByRole('button', { name: /rejecting…/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(within(firstNameCard).getByRole('button', { name: /^reject$/i })).toBeEnabled();
+    expect(within(ssnCard).getByRole('button', { name: /accepting…/i })).toBeDisabled();
+
+    // Resolve bulk review -> bulk toolbar and card both unlock.
+    gates.get(ssnId!)?.();
+    await waitFor(() => {
+      expect(
+        within(ssnCard).queryByRole('button', { name: /accepting…/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(within(ssnCard).getByRole('button', { name: /^accept$/i })).toBeEnabled();
+    expect(screen.getByRole('button', { name: /accept selected \(0\)/i })).toBeInTheDocument();
+  });
+
+  it('preserves earlier review failure alert when a later review succeeds and retries with the original decision and label', async () => {
+    const user = userEvent.setup();
+    const receivedBodies: { id: string; decision: string; label?: string }[] = [];
+    let failFirstSsn = true;
+    server.use(
+      http.post(`${API_BASE}/classifications/:id/review`, async ({ params, request }) => {
+        const id = String(params.id);
+        const body = (await request.json()) as { decision: string; label?: string };
+        receivedBodies.push({ id, decision: body.decision, label: body.label });
+        if (id.endsWith('000000000001') && failFirstSsn) {
+          failFirstSsn = false;
+          return HttpResponse.json(
+            { error: { code: 'timeout', message: 'Request timed out' } },
+            { status: 504 },
+          );
+        }
+        return HttpResponse.json({
+          id: '00000000-0000-4000-8011-000000000079',
+          column_id: '00000000-0000-4000-8006-000000000001',
+          suggestion_id: id,
+          label: body.label ?? 'phi.direct',
+          rationale: null,
+          reviewed_by: '00000000-0000-4000-8001-000000000002',
+          version: 1,
+          created_at: '2026-12-06T00:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+    const ssnCard = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+    const firstNameCard = screen.getByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.first_name/i,
+    });
+
+    // Override ssn to phi.quasi -> fails.
+    await user.selectOptions(
+      within(ssnCard).getByLabelText(/override label for dbo\.Patients\.ssn/i),
+      'phi.quasi',
+    );
+    await user.click(within(ssnCard).getByRole('button', { name: /^override$/i }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/1 review failed: request timed out on dbo\.Patients\.ssn/i);
+    expect(within(alert).getByRole('button', { name: /retry failed \(1\)/i })).toBeEnabled();
+    expect(within(ssnCard).getByText(/review failed: request timed out/i)).toBeInTheDocument();
+    expect(within(ssnCard).getByRole('button', { name: /^retry$/i })).toBeEnabled();
+
+    // Accept first_name -> succeeds, but earlier failure alert and ssn inline error remain visible.
+    await user.click(within(firstNameCard).getByRole('button', { name: /^accept$/i }));
+    await waitFor(() => {
+      expect(receivedBodies).toHaveLength(2);
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /1 review failed: request timed out on dbo\.Patients\.ssn/i,
+    );
+    expect(within(ssnCard).getByText(/review failed: request timed out/i)).toBeInTheDocument();
+
+    // Retry Failed (1) resubmits ssn with its original override decision and phi.quasi label.
+    await user.click(screen.getByRole('button', { name: /retry failed \(1\)/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+    expect(
+      within(ssnCard).queryByText(/review failed: request timed out/i),
+    ).not.toBeInTheDocument();
+    expect(receivedBodies[2]).toEqual({
+      id: '00000000-0000-4000-8007-000000000001',
+      decision: 'override',
+      label: 'phi.quasi',
+    });
+  });
+
+  it('clears per-card review error on card dismissal and resets accumulated failures on snapshot switch', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.post(`${API_BASE}/classifications/:id/review`, () =>
+        HttpResponse.json(
+          { error: { code: 'internal', message: 'storage temporarily busy' } },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+    const ssnCard = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+
+    await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/storage temporarily busy/i);
+    expect(
+      within(ssnCard).getByText(/review failed: storage temporarily busy/i),
+    ).toBeInTheDocument();
+
+    // Dismissing the card-level error clears both the inline callout and the banner when it was the last failure.
+    await user.click(
+      within(ssnCard).getByRole('button', { name: /dismiss error for dbo\.Patients\.ssn/i }),
+    );
+    expect(
+      within(ssnCard).queryByText(/review failed: storage temporarily busy/i),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    // Trigger failure again, then switch snapshots -> error banner resets.
+    await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/storage temporarily busy/i);
+
+    const snapshotSelect = screen.getByLabelText<HTMLSelectElement>(/^snapshot$/i);
+    const otherSnapshotOption = Array.from(snapshotSelect.options).find(
+      (opt) => opt.value && opt.value !== snapshotSelect.value,
+    );
+    if (!otherSnapshotOption) {
+      throw new Error('Expected at least two snapshots in SnapshotPicker');
+    }
+    await user.selectOptions(snapshotSelect, otherSnapshotOption.value);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('keeps concurrent rule pack toggles independently disabled with Saving… and preserves pack errors', async () => {
+    const user = userEvent.setup();
+    const gates = new Map<string, () => void>();
+    let failClinicalFirst = true;
+    let clinicalEnabled = true;
+    let billingEnabled = false;
+
+    server.use(
+      http.get(`${API_BASE}/classification-rules`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8020-000000000001',
+            name: 'hipaa-18',
+            description: 'Built-in HIPAA Safe Harbor detectors',
+            built_in: true,
+            enabled: true,
+            version: 1,
+            rules: [],
+          },
+          {
+            id: '00000000-0000-4000-8020-000000000010',
+            name: 'clinical-custom-ids',
+            description: 'Hospital MRN and encounter identifiers',
+            built_in: false,
+            enabled: clinicalEnabled,
+            version: 1,
+            rules: [],
+          },
+          {
+            id: '00000000-0000-4000-8020-000000000011',
+            name: 'regional-billing-codes',
+            description: 'Regional payer account identifiers',
+            built_in: false,
+            enabled: billingEnabled,
+            version: 1,
+            rules: [],
+          },
+        ]),
+      ),
+      http.patch(`${API_BASE}/classification-rules/:id`, async ({ params, request }) => {
+        const id = String(params.id);
+        const body = (await request.json()) as { enabled?: boolean };
+        await new Promise<void>((resolve) => {
+          gates.set(id, resolve);
+        });
+        if (id.endsWith('000000000010')) {
+          if (failClinicalFirst) {
+            failClinicalFirst = false;
+            return HttpResponse.json(
+              { error: { code: 'unavailable', message: 'rule store unavailable' } },
+              { status: 503 },
+            );
+          }
+          clinicalEnabled = body.enabled ?? clinicalEnabled;
+          return HttpResponse.json({
+            id,
+            name: 'clinical-custom-ids',
+            description: 'Hospital MRN and encounter identifiers',
+            built_in: false,
+            enabled: clinicalEnabled,
+            version: 2,
+            rules: [],
+          });
+        }
+        billingEnabled = body.enabled ?? billingEnabled;
+        return HttpResponse.json({
+          id,
+          name: 'regional-billing-codes',
+          description: 'Regional payer account identifiers',
+          built_in: false,
+          enabled: billingEnabled,
+          version: 2,
+          rules: [],
+        });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+    await user.click(await screen.findByRole('tab', { name: /custom rules/i }));
+
+    const clinicalSwitch = await screen.findByRole('switch', {
+      name: /enable clinical-custom-ids/i,
+    });
+    const billingSwitch = screen.getByRole('switch', {
+      name: /enable regional-billing-codes/i,
+    });
+
+    // Toggle both packs concurrently.
+    await user.click(clinicalSwitch);
+    await user.click(billingSwitch);
+
+    expect(clinicalSwitch).toBeDisabled();
+    expect(clinicalSwitch).toHaveAttribute('aria-busy', 'true');
+    expect(billingSwitch).toBeDisabled();
+    expect(billingSwitch).toHaveAttribute('aria-busy', 'true');
+    expect(screen.getAllByText(/saving…/i)).toHaveLength(2);
+
+    await waitFor(() => expect(gates.size).toBe(2));
+
+    // Fail clinical-custom-ids while regional-billing-codes is still saving.
+    gates.get('00000000-0000-4000-8020-000000000010')?.();
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(
+      /failed to update clinical-custom-ids: rule store unavailable/i,
+    );
+    expect(clinicalSwitch).toBeEnabled();
+    expect(billingSwitch).toBeDisabled();
+    expect(screen.getAllByText(/saving…/i)).toHaveLength(1);
+
+    // Resolve regional-billing-codes -> succeeds without hiding clinical-custom-ids error.
+    gates.get('00000000-0000-4000-8020-000000000011')?.();
+    await waitFor(() => {
+      expect(billingSwitch).toBeEnabled();
+      expect(billingSwitch).toHaveAttribute('aria-checked', 'true');
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /failed to update clinical-custom-ids: rule store unavailable/i,
+    );
+    expect(screen.getByText(/update failed: rule store unavailable/i)).toBeInTheDocument();
+
+    // Retry clinical-custom-ids -> succeeds and clears the error.
+    gates.clear();
+    await user.click(screen.getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => expect(gates.has('00000000-0000-4000-8020-000000000010')).toBe(true));
+    gates.get('00000000-0000-4000-8020-000000000010')?.();
+
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(clinicalSwitch).toHaveAttribute('aria-checked', 'false');
+    });
+  });
+
+  it('starts GET /api/snapshots/{id}/classifications before GET /api/connections/{id}/snapshots resolves on cold load', async () => {
+    let snapshotsResolved = false;
+    let classificationsStartedBeforeSnapshotsResolved = false;
+    let releaseSnapshots: (() => void) | undefined;
+    const snapshotsGate = new Promise<void>((resolve) => {
+      releaseSnapshots = resolve;
+    });
+    const items = makeSyntheticSuggestions(1).map((item) => ({
+      ...item,
+      snapshot_id: 'snap-one-hop',
+    }));
+
+    server.use(
+      http.get(`${API_BASE}/connections`, async () => {
+        await delay(60);
+        return HttpResponse.json([
+          {
+            id: 'conn-one-hop',
+            name: 'one-hop-clinical',
+            kind: 'mssql-bak',
+            config: { bucket: 's3://one-hop' },
+            secret_id: null,
+            created_at: '2026-12-01T00:00:00Z',
+            latest_snapshot_id: 'snap-one-hop',
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/connections/conn-one-hop/snapshots`, async () => {
+        await snapshotsGate;
+        snapshotsResolved = true;
+        return HttpResponse.json([
+          {
+            id: 'snap-one-hop',
+            connection_id: 'conn-one-hop',
+            snapshot_key: 'nightly-2026-12-10.bak',
+            database_name: 'OneHopDB',
+            discovered_at: '2026-12-10T00:00:00Z',
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/snapshots/snap-one-hop/classifications`, async () => {
+        classificationsStartedBeforeSnapshotsResolved = !snapshotsResolved;
+        await delay(60);
+        return HttpResponse.json(items);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+
+    // Classifications render while GET /api/connections/conn-one-hop/snapshots is still blocked.
+    expect(
+      await screen.findByRole('article', {
+        name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+      }),
+    ).toBeInTheDocument();
+    expect(classificationsStartedBeforeSnapshotsResolved).toBe(true);
+    expect(snapshotsResolved).toBe(false);
+
+    releaseSnapshots?.();
+    await waitFor(() => {
+      expect(screen.getByLabelText(/^snapshot$/i)).toHaveValue('snap-one-hop');
+    });
   });
 });

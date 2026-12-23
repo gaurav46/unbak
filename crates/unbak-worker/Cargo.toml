@@ -27,7 +27,7 @@ reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
+sha2 = { workspace = true, features = ["zeroize"] }
 source-mssql-bak.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "rt-multi-thread", "signal", "time"] }
@@ -59,6 +59,10 @@ harness = false
 
 [[bench]]
 name = "kept_key_store_spilled_reads"
+harness = false
+
+[[bench]]
+name = "subset_hot_path"
 harness = false
 
 [[bench]]

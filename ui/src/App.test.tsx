@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { App } from './App';
 import { API_BASE, setBearerToken } from './api/client';
 import type { Permission } from './api/types';
+import { loadPolicyDraft } from './lib/policyDraftStorage';
 import { emitSimulatedRemotePacket } from './lib/realtime/mockRealtimeBus';
 import {
   CONN_CLAIMS,
@@ -49,7 +50,7 @@ describe('sign-in', () => {
     expect(screen.getByTestId('live-announcer')).toHaveTextContent(/signed out/i);
   });
 
-  it('returns to the login screen when the server rejects the token and resets activeScreen on re-sign-in', async () => {
+  it('returns to the login screen when the server rejects the token and restores the active route on same-user re-sign-in', async () => {
     renderAppAs('alex.steward');
     // Simulate an expired or revoked token while navigating to a non-default screen.
     setBearerToken('revoked-token');
@@ -57,24 +58,94 @@ describe('sign-in', () => {
     await user.click(await screen.findByRole('link', { name: /pipelines & runs/i }));
 
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
-    expect(
-      within(screen.getByRole('main'))
-        .getAllByRole('status')
-        .some((el) => /session expired or was revoked/i.test(el.textContent ?? '')),
-    ).toBe(true);
+    expect(window.location.pathname).toBe('/pipelines');
+    const statusBanners = within(screen.getByRole('main')).getAllByRole('status');
+    const expiredBanner = statusBanners.find((el) =>
+      /session expired or was revoked/i.test(el.textContent ?? ''),
+    );
+    expect(expiredBanner).toBeDefined();
+    expect(expiredBanner).toHaveTextContent(
+      /sign in as alex\.steward to return to pipelines & runs/i,
+    );
 
-    // Re-signing in as the same user resets activeScreen back to initialScreen.
-    await user.type(screen.getByLabelText(/username/i), 'alex.steward');
+    // Username is pre-filled and password is focused; re-signing in as the same user restores /pipelines.
+    expect(screen.getByLabelText(/username/i)).toHaveValue('alex.steward');
+    await waitFor(() => {
+      expect(screen.getByLabelText(/password/i)).toHaveFocus();
+    });
+    await user.type(screen.getByLabelText(/password/i), MOCK_PASSWORD);
+    await user.click(screen.getByRole('button', { name: /^sign in$/i }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Pipelines & Runs', level: 1 }),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/pipelines');
+    await waitFor(() => {
+      expect(document.title).toBe('Pipelines & Runs - unbak');
+    });
+  });
+
+  it('preserves policy draft and /policies route on 401 expiry for the same user, and clears drafts + resets route when a different user signs in', async () => {
+    const user = userEvent.setup();
+    const alex = MOCK_USERS.find((u) => u.username === 'alex.steward')!;
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    window.history.replaceState(null, '', '/policies');
+    renderAppAs('alex.steward');
+    await screen.findByText('v3');
+
+    // Make a policy edit so a draft is persisted for alex.steward.
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'EXPIRE401'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+
+    // Trigger a 401 response by clicking a save/API action with an expired bearer token.
+    setBearerToken('expired-token');
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+
+    expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/policies');
+    expect(JSON.stringify(loadPolicyDraft(alex.id, policyId))).toContain('EXPIRE401');
+
+    const expiredBanner = within(screen.getByRole('main'))
+      .getAllByRole('status')
+      .find((el) => /session expired/i.test(el.textContent ?? ''));
+    expect(expiredBanner).toBeDefined();
+    expect(expiredBanner).toHaveTextContent(/sign in as alex\.steward to return to policy editor/i);
+    expect(expiredBanner).toHaveTextContent(
+      /your unsaved draft for lower-env clinical de-id is preserved in this tab/i,
+    );
+
+    // Same-user re-sign-in returns directly to /policies with the unsaved draft loaded.
+    expect(screen.getByLabelText(/username/i)).toHaveValue('alex.steward');
+    await user.type(screen.getByLabelText(/password/i), MOCK_PASSWORD);
+    await user.click(screen.getByRole('button', { name: /^sign in$/i }));
+
+    expect(await screen.findByRole('heading', { name: 'Policy Editor', level: 1 })).toBeVisible();
+    expect(window.location.pathname).toBe('/policies');
+    expect(
+      await screen.findByText(/exclude when facility_code = 'EXPIRE401'/i),
+    ).toBeInTheDocument();
+
+    // Expire again, then sign in as a different user (pat.viewer) -> prior draft cleared, lands on default screen.
+    setBearerToken('expired-token-2');
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+    expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+    expect(loadPolicyDraft(alex.id, policyId)).not.toBeNull();
+
+    const usernameInput = screen.getByLabelText(/username/i);
+    await user.clear(usernameInput);
+    await user.type(usernameInput, 'pat.viewer');
     await user.type(screen.getByLabelText(/password/i), MOCK_PASSWORD);
     await user.click(screen.getByRole('button', { name: /^sign in$/i }));
 
     expect(
       await screen.findByRole('heading', { name: 'Connections & Snapshots', level: 1 }),
     ).toBeInTheDocument();
-    await waitFor(() => {
-      expect(document.title).toBe('Connections & Snapshots - unbak');
-    });
-    expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/connections');
+    expect(loadPolicyDraft(alex.id, policyId)).toBeNull();
   });
 
   it('resets activeScreen and snapshotSelection when signing out from Users & Access and signing in as a non-admin', async () => {
@@ -404,8 +475,10 @@ describe('navigation and Connections screen', () => {
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
     expect(window.location.pathname).toBe('/policies');
 
-    // Sign in as another user -> no leaked dialog.
-    await user.type(screen.getByLabelText(/username/i), 'pat.viewer');
+    // Sign in as another user -> clears pre-filled username, no leaked dialog, and clears alex's draft.
+    const usernameInput = screen.getByLabelText(/username/i);
+    await user.clear(usernameInput);
+    await user.type(usernameInput, 'pat.viewer');
     await user.type(screen.getByLabelText(/password/i), MOCK_PASSWORD);
     await user.click(screen.getByRole('button', { name: /^sign in$/i }));
     expect(await screen.findByRole('region', { name: /signed-in user/i })).toBeInTheDocument();
@@ -722,6 +795,7 @@ describe('permission-aware landing and zero-403 catalog gating', () => {
     const catalogEndpoints = [
       `${API_BASE}/connections`,
       `${API_BASE}/connections/overview`,
+      `${API_BASE}/governance/readiness`,
       `${API_BASE}/sinks`,
       `${API_BASE}/policies`,
       `${API_BASE}/pipelines`,

@@ -93,6 +93,10 @@ function invalidateConnectionsList(queryClient: QueryClient) {
   return queryClient.invalidateQueries({ queryKey: ['connections'], exact: true });
 }
 
+function invalidateGovernanceReadiness(queryClient: QueryClient) {
+  return queryClient.invalidateQueries({ queryKey: ['governance', 'readiness'], exact: true });
+}
+
 export function useConnections(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: ['connections'],
@@ -132,7 +136,12 @@ export function useCreateConnection() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreateConnectionRequest) => apiCall('post', '/connections', { body }),
-    onSuccess: () => invalidateConnectionsList(queryClient),
+    onSuccess: async () => {
+      await Promise.all([
+        invalidateConnectionsList(queryClient),
+        invalidateGovernanceReadiness(queryClient),
+      ]);
+    },
   });
 }
 
@@ -150,7 +159,10 @@ export function useDeleteConnection() {
   return useMutation({
     mutationFn: (id: string) => apiCall('delete', '/connections/{id}', { path: { id } }),
     onSuccess: async (_data, deletedId) => {
-      await invalidateConnectionsList(queryClient);
+      await Promise.all([
+        invalidateConnectionsList(queryClient),
+        invalidateGovernanceReadiness(queryClient),
+      ]);
       queryClient.removeQueries({ queryKey: ['connections', deletedId] });
     },
   });
@@ -677,7 +689,10 @@ function policyExportQuery(policyId: string, version: number) {
   };
 }
 
-/** List immutable versions of a policy sorted descending, optionally filtered by state. */
+/**
+ * List immutable versions of a policy sorted descending, optionally filtered by state.
+ * @testOnly
+ */
 export function usePolicyVersions(policyId: string | null, state?: PolicyVersionState) {
   return useQuery({
     queryKey: ['policies', policyId, 'versions-list', state ?? 'all'],
@@ -686,6 +701,23 @@ export function usePolicyVersions(policyId: string | null, state?: PolicyVersion
       apiCall('get', '/policies/{id}/versions', {
         path: { id: policyId ?? '' },
         query: state ? { state } : undefined,
+        signal,
+      }),
+  });
+}
+
+/**
+ * List metadata-only version summaries (`include_definition=false`) of a policy sorted
+ * descending, optionally filtered by state.
+ */
+export function usePolicyVersionSummaries(policyId: string | null, state?: PolicyVersionState) {
+  return useQuery({
+    queryKey: ['policies', policyId, 'versions-list', state ?? 'all', 'summary'],
+    enabled: Boolean(policyId),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/policies/{id}/versions', {
+        path: { id: policyId ?? '' },
+        query: state ? { state, include_definition: false } : { include_definition: false },
         signal,
       }),
   });
