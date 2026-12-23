@@ -392,13 +392,19 @@ export function TransformPresetDrawer({
           : [],
     [isSemiStructured, pathRulesParam, columnRule.action],
   );
-  const [initialPathRulesState] = useState<{
+  const [initialPathRulesState, setInitialPathRulesState] = useState<{
     key: string;
     rules: PathRuleParam[];
   }>(() => ({
     key: columnIdentityKey,
     rules: isSemiStructured ? currentPathRules.map((r) => ({ ...r })) : [],
   }));
+  if (initialPathRulesState.key !== columnIdentityKey) {
+    setInitialPathRulesState({
+      key: columnIdentityKey,
+      rules: isSemiStructured ? currentPathRules.map((r) => ({ ...r })) : [],
+    });
+  }
   const pendingPathDiffs = useMemo(() => {
     if (!isSemiStructured) return [];
     const baselineRules =

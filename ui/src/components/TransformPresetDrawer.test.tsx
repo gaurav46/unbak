@@ -1131,4 +1131,104 @@ describe('TransformPresetDrawer', () => {
     expect(within(castCard).getByRole('combobox', { name: 'Target logical type' })).toBeDisabled();
     expect(within(castCard).getByRole('combobox', { name: 'Leaf action' })).toBeDisabled();
   });
+
+  it('resets pending path diff baseline when switching columns A -> B -> A without remounting', async () => {
+    const user = userEvent.setup();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('casey.admin');
+
+    const initialColA: PolicyColumnRule = {
+      column: 'payload_a',
+      action: 'json_mask',
+      classification: 'phi.direct',
+      transform_params: {
+        path_rules: [
+          { path: '$.a.ssn', action: 'redact', transform_params: { mask_char: '*', keep_last: 2 } },
+        ],
+        on_parse_error: 'null',
+      },
+    };
+    const initialColB: PolicyColumnRule = {
+      column: 'payload_b',
+      action: 'json_mask',
+      classification: 'phi.direct',
+      transform_params: {
+        path_rules: [{ path: '$.b.dob', action: 'date_shift', transform_params: { max_days: 90 } }],
+        on_parse_error: 'null',
+      },
+    };
+
+    function StatefulSwitcher() {
+      const [activeCol, setActiveCol] = useState<'a' | 'b'>('a');
+      const [cols, setCols] = useState<{ a: PolicyColumnRule; b: PolicyColumnRule }>({
+        a: initialColA,
+        b: initialColB,
+      });
+      const current = cols[activeCol];
+      return (
+        <div>
+          <button type="button" onClick={() => setActiveCol('a')}>
+            Switch A
+          </button>
+          <button type="button" onClick={() => setActiveCol('b')}>
+            Switch B
+          </button>
+          <TransformPresetDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId={SNAP_CLINICAL_FULL}
+            environment="lower-env"
+            tableRule={{ ...SAMPLE_TABLE_RULE, columns: [cols.a, cols.b] }}
+            columnRule={current}
+            presets={SAMPLE_PRESETS}
+            editable={true}
+            canAuthor={true}
+            canPreview={false}
+            onUpdateColumn={(patch) =>
+              setCols((prev) => ({
+                ...prev,
+                [activeCol]: { ...prev[activeCol], ...patch },
+              }))
+            }
+            onClose={vi.fn()}
+          />
+        </div>
+      );
+    }
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <StatefulSwitcher />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    // Edit column A: pending path diff preview appears for $.a.ssn.
+    expect(screen.queryByTestId('pending-path-diff-preview')).not.toBeInTheDocument();
+    const keepLastA = within(screen.getByTestId('path-rule-0')).getByRole('spinbutton', {
+      name: /Keep last/i,
+    });
+    await user.clear(keepLastA);
+    await user.type(keepLastA, '4');
+    fireEvent.blur(keepLastA);
+    expect(screen.getByTestId('pending-path-diff-preview')).toHaveTextContent('$.a.ssn');
+
+    // Switch to column B without remounting: baseline resets to B's initial rules (no diff yet).
+    await user.click(screen.getByRole('button', { name: 'Switch B' }));
+    expect(screen.queryByTestId('pending-path-diff-preview')).not.toBeInTheDocument();
+
+    // Editing column B produces a pending diff for $.b.dob.
+    const maxDaysB = within(screen.getByTestId('path-rule-0')).getByRole('spinbutton', {
+      name: /Max.*days/i,
+    });
+    await user.clear(maxDaysB);
+    await user.type(maxDaysB, '30');
+    fireEvent.blur(maxDaysB);
+    expect(screen.getByTestId('pending-path-diff-preview')).toHaveTextContent('$.b.dob');
+
+    // Switch back to column A without remounting: baseline is A's current rules (keep_last=4),
+    // not the stale mount-time snapshot (keep_last=2).
+    await user.click(screen.getByRole('button', { name: 'Switch A' }));
+    expect(screen.queryByTestId('pending-path-diff-preview')).not.toBeInTheDocument();
+  });
 });
