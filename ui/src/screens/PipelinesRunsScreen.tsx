@@ -4192,8 +4192,8 @@ const RunPartitionRow = memo(function RunPartitionRow({
         className={
           p.error_detail
             ? isRetrying
-              ? 'px-3 py-2 font-mono text-amber-900 break-words'
-              : 'px-3 py-2 font-mono text-rose-800 break-words'
+              ? 'px-3 py-2 font-mono text-amber-900 wrap-break-word'
+              : 'px-3 py-2 font-mono text-rose-800 wrap-break-word'
             : 'px-3 py-2 text-slate-500'
         }
       >
@@ -5612,8 +5612,8 @@ function RunDetail({
                                                       className={
                                                         p.error_detail
                                                           ? isRetrying
-                                                            ? 'px-3 py-2 font-mono text-amber-900 break-words max-w-md'
-                                                            : 'px-3 py-2 font-mono text-rose-800 break-words max-w-md'
+                                                            ? 'px-3 py-2 font-mono text-amber-900 wrap-break-word max-w-md'
+                                                            : 'px-3 py-2 font-mono text-rose-800 wrap-break-word max-w-md'
                                                           : 'px-3 py-2 text-slate-500'
                                                       }
                                                     >
@@ -6054,10 +6054,10 @@ const JobLogRow = memo(function JobLogRow({ entry, rowIndex, start, measureRef }
       <span
         className={
           isError
-            ? 'min-w-0 text-rose-900 font-medium break-words'
+            ? 'min-w-0 text-rose-900 font-medium wrap-break-word'
             : isWarn
-              ? 'min-w-0 text-amber-950 break-words'
-              : 'min-w-0 text-slate-800 break-words'
+              ? 'min-w-0 text-amber-950 wrap-break-word'
+              : 'min-w-0 text-slate-800 wrap-break-word'
         }
       >
         {entry.message}

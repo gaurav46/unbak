@@ -1080,7 +1080,7 @@ export function SchemaChangesPanel({
                                   ariaLabel={`Resolution note for ${targetLabel}`}
                                   scrollContainerRef={tableScrollRef}
                                   resetKey={popoverResetKey}
-                                  triggerClassName="mt-1 block max-w-[220px] rounded-xs text-left text-[11px] text-slate-600 hover:text-slate-900 whitespace-normal break-words [overflow-wrap:anywhere] cursor-pointer"
+                                  triggerClassName="mt-1 block max-w-[220px] rounded-xs text-left text-[11px] text-slate-600 hover:text-slate-900 whitespace-normal wrap-anywhere cursor-pointer"
                                 >
                                   <span>
                                     {`${change.resolution_note
@@ -1092,7 +1092,7 @@ export function SchemaChangesPanel({
                                   </span>
                                 </DetailPopover>
                               ) : (
-                                <p className="mt-1 max-w-[220px] text-[11px] text-slate-500 whitespace-normal break-words [overflow-wrap:anywhere]">
+                                <p className="mt-1 max-w-[220px] text-[11px] text-slate-500 whitespace-normal wrap-anywhere">
                                   {change.resolution_note}
                                 </p>
                               ))}

@@ -980,7 +980,7 @@ export function SecurityAuditScreen({
                               <div className="text-xs font-semibold text-slate-700">
                                 Audit justification
                               </div>
-                              <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-800 break-words">
+                              <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-800 wrap-break-word">
                                 {rotateReason.trim()}
                               </p>
                             </div>

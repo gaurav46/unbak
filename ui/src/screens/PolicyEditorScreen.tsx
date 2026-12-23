@@ -2227,7 +2227,7 @@ function PolicyVersionEditor({
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 <RotateCcw className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-                <span className="break-words">{pendingUndo.message}</span>
+                <span className="wrap-break-word">{pendingUndo.message}</span>
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <button

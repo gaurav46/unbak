@@ -191,7 +191,7 @@ export function FormErrorSummary({ id, error, children, className }: FormErrorSu
       )}
     >
       <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600" aria-hidden="true" />
-      <span className="min-w-0 break-words">{content}</span>
+      <span className="min-w-0 wrap-break-word">{content}</span>
     </div>
   );
 }

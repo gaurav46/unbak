@@ -1304,7 +1304,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
-                <span className="break-words">{sessionConfirmation}</span>
+                <span className="wrap-break-word">{sessionConfirmation}</span>
               </div>
               <button
                 type="button"
@@ -1488,7 +1488,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
-                <span className="break-words">{revokedConfirmation}</span>
+                <span className="wrap-break-word">{revokedConfirmation}</span>
               </div>
               <button
                 type="button"
@@ -1512,7 +1512,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-800" aria-hidden="true" />
-                <span className="break-words">{revokedRevealNotice}</span>
+                <span className="wrap-break-word">{revokedRevealNotice}</span>
               </div>
               <button
                 type="button"

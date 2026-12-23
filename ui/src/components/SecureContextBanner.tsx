@@ -55,7 +55,7 @@ export function SecureContextBanner({
         <li>
           Forward the port over SSH:
           <div className="mt-1.5 flex items-start justify-between gap-2 rounded-md border border-slate-200 bg-slate-100 px-2 py-1.5">
-            <code className="min-w-0 flex-1 select-all whitespace-normal break-words [overflow-wrap:anywhere] font-mono text-[10.5px] leading-relaxed text-slate-800">
+            <code className="min-w-0 flex-1 select-all whitespace-normal wrap-anywhere font-mono text-[10.5px] leading-relaxed text-slate-800">
               {SSH_TUNNEL_COMMAND}
             </code>
             <button

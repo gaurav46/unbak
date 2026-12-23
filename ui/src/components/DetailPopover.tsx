@@ -236,7 +236,7 @@ export function DetailPopover({
             className="z-50 w-64 max-w-[calc(100vw-16px)] rounded-lg border border-slate-200 bg-white p-3 text-left shadow-lg"
           >
             <div className="text-[11px] font-bold text-slate-900">{heading}</div>
-            <div className="mt-1 text-xs text-slate-700 break-words whitespace-pre-wrap">
+            <div className="mt-1 text-xs text-slate-700 wrap-break-word whitespace-pre-wrap">
               {content}
             </div>
             <div className="mt-2 text-[11px] text-slate-500">Press Esc to close</div>

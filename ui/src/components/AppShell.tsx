@@ -335,7 +335,7 @@ export function AppShell({
             className="relative flex min-w-0 flex-1 lg:flex-none lg:w-full lg:flex-col"
           >
             {navScrollState.canScrollLeft && (
-              <div className="lg:hidden pointer-events-none absolute inset-y-0 left-0 z-10 flex items-center pl-0.5 pr-5 bg-gradient-to-r from-surface-container-low via-surface-container-low/95 to-transparent">
+              <div className="lg:hidden pointer-events-none absolute inset-y-0 left-0 z-10 flex items-center pl-0.5 pr-5 bg-linear-to-r from-surface-container-low via-surface-container-low/95 to-transparent">
                 <button
                   type="button"
                   aria-label="Scroll navigation left"
@@ -445,7 +445,7 @@ export function AppShell({
             </nav>
 
             {navScrollState.canScrollRight && (
-              <div className="lg:hidden pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center pl-5 pr-0.5 bg-gradient-to-l from-surface-container-low via-surface-container-low/95 to-transparent">
+              <div className="lg:hidden pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center pl-5 pr-0.5 bg-linear-to-l from-surface-container-low via-surface-container-low/95 to-transparent">
                 <button
                   type="button"
                   aria-label="Scroll navigation right"
@@ -516,7 +516,7 @@ export function AppShell({
         >
           <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 sm:gap-4">
             <div className="min-w-0 flex-1 sm:flex-initial">
-              <h1 className="text-base sm:text-[22px] leading-snug sm:leading-7 font-semibold sm:font-medium text-on-surface whitespace-normal break-words">
+              <h1 className="text-base sm:text-[22px] leading-snug sm:leading-7 font-semibold sm:font-medium text-on-surface whitespace-normal wrap-break-word">
                 {activeNav.label}
               </h1>
               <p className="hidden sm:block text-sm text-on-surface-variant">

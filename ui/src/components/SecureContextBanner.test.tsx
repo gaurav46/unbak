@@ -45,8 +45,7 @@ describe('SecureContextBanner', () => {
       'flex-1',
       'select-all',
       'whitespace-normal',
-      'break-words',
-      '[overflow-wrap:anywhere]',
+      'wrap-anywhere',
     );
   });
 
