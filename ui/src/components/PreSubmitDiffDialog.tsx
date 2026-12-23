@@ -1,6 +1,6 @@
 import { useId, useMemo, useRef } from 'react';
 import { GitCompare, Send, X } from 'lucide-react';
-import { usePolicyVersion, usePolicyVersions } from '../api/hooks';
+import { usePolicyVersion, usePolicyVersionSummaries } from '../api/hooks';
 import type { Policy, PolicyVersion } from '../api/types';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
 import { ActionButton, OutlinedButton } from './FormControls';
@@ -36,7 +36,7 @@ export function PreSubmitDiffDialog({
   // to locate the last approved version before falling back to `candidate.version - 1`.
   const needsVersionsFallback =
     open && policy.latest_approved_version === undefined && candidate.version > 1;
-  const versionsQuery = usePolicyVersions(needsVersionsFallback ? policy.id : null);
+  const versionsQuery = usePolicyVersionSummaries(needsVersionsFallback ? policy.id : null);
 
   const baselineInfo = useMemo<{ version: number | null; isApproved: boolean }>(() => {
     const serverApproved = policy.latest_approved_version;
@@ -62,27 +62,15 @@ export function PreSubmitDiffDialog({
     versionsQuery.data,
   ]);
 
-  const fallbackVersionObj = useMemo(
-    () =>
-      baselineInfo.version !== null
-        ? versionsQuery.data?.find((v) => v.version === baselineInfo.version)
-        : undefined,
-    [baselineInfo.version, versionsQuery.data],
-  );
-
   const shouldFetchBaselineExport =
-    open &&
-    baselineInfo.version !== null &&
-    !fallbackVersionObj &&
-    (!needsVersionsFallback || !versionsQuery.isLoading);
+    open && baselineInfo.version !== null && (!needsVersionsFallback || !versionsQuery.isLoading);
 
   const baselineExportQuery = usePolicyVersion(
     policy.id,
     shouldFetchBaselineExport ? baselineInfo.version : null,
   );
 
-  const baselineDefinition =
-    fallbackVersionObj?.definition ?? baselineExportQuery.data?.version.definition;
+  const baselineDefinition = baselineExportQuery.data?.version.definition;
 
   const isLoadingBaseline =
     (needsVersionsFallback && versionsQuery.isLoading) ||

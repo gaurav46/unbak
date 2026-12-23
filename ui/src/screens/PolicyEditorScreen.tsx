@@ -47,7 +47,7 @@ import {
   usePolicies,
   usePolicyPrivacySummary,
   usePolicyVersion,
-  usePolicyVersions,
+  usePolicyVersionSummaries,
   useRestorePolicy,
   useSchemaChanges,
   useSinks,
@@ -68,6 +68,7 @@ import type {
   PolicySubsettingConfig,
   PolicyTableRule,
   PolicyVersion,
+  PolicyVersionSummary,
   SchemaChange,
   TableMode,
   TargetMode,
@@ -787,7 +788,7 @@ function PolicyVersionEditor({
     (hasPermission('policies:author') || hasPermission('policies:approve'));
 
   const [selectedVersionNumber, setSelectedVersionNumber] = useState<number | null>(null);
-  const versionsQuery = usePolicyVersions(policy.id);
+  const versionsQuery = usePolicyVersionSummaries(policy.id);
   const versions = useMemo(
     () => [...(versionsQuery.data ?? [])].sort((a, b) => b.version - a.version),
     [versionsQuery.data],
@@ -926,7 +927,7 @@ function PolicyVersionEditor({
   );
 
   const latestApprovedVersion = useMemo(() => {
-    let best: PolicyVersion | null = null;
+    let best: PolicyVersionSummary | null = null;
     for (const v of versions) {
       if (v.state === 'approved' && (!best || v.version > best.version)) {
         best = v;
@@ -935,12 +936,18 @@ function PolicyVersionEditor({
     return best;
   }, [versions]);
 
+  const baselineVersionQuery = usePolicyVersion(
+    policy.id,
+    showBaselineDiff && latestApprovedVersion ? latestApprovedVersion.version : null,
+  );
+  const baselineDefinition = baselineVersionQuery.data?.version.definition;
+
   const baselineDiff = useMemo(
     () =>
-      showBaselineDiff
-        ? diffPolicyDefinitions(latestApprovedVersion?.definition, displayedDefinition)
+      showBaselineDiff && (!latestApprovedVersion || baselineDefinition !== undefined)
+        ? diffPolicyDefinitions(baselineDefinition, displayedDefinition)
         : [],
-    [showBaselineDiff, latestApprovedVersion, displayedDefinition],
+    [showBaselineDiff, latestApprovedVersion, baselineDefinition, displayedDefinition],
   );
 
   const baselineDiffPanelId = `policy-baseline-diff-${policy.id}`;
@@ -2413,30 +2420,43 @@ function PolicyVersionEditor({
               </span>
             )}
           </div>
-          <PolicyDiffTable
-            entries={baselineDiff}
-            ariaLabel={
-              latestApprovedVersion
-                ? `${policy.name} diff against approved v${latestApprovedVersion.version}`
-                : `${policy.name} initial version diff`
-            }
-            keyPrefix={`${policy.id}-baseline`}
-            beforeLabel={
-              latestApprovedVersion ? `Approved v${latestApprovedVersion.version}` : 'Baseline'
-            }
-            afterLabel={
-              isViewingHistory
-                ? `v${selectedVersionNumber}`
-                : dirty
-                  ? 'Current draft'
-                  : `v${policy.latest_version}`
-            }
-            emptyMessage={
-              latestApprovedVersion
-                ? `No differences from approved v${latestApprovedVersion.version}.`
-                : 'No tables or columns configured yet.'
-            }
-          />
+          {latestApprovedVersion && baselineVersionQuery.isLoading ? (
+            <LoadingStatus as="p" className="text-xs text-slate-600">
+              Loading approved baseline v{latestApprovedVersion.version}…
+            </LoadingStatus>
+          ) : latestApprovedVersion && baselineVersionQuery.error ? (
+            <QueryErrorBanner
+              error={baselineVersionQuery.error}
+              title={`Unable to load approved baseline v${latestApprovedVersion.version}.`}
+              onRetry={() => void baselineVersionQuery.refetch()}
+              isRetrying={baselineVersionQuery.isFetching}
+            />
+          ) : (
+            <PolicyDiffTable
+              entries={baselineDiff}
+              ariaLabel={
+                latestApprovedVersion
+                  ? `${policy.name} diff against approved v${latestApprovedVersion.version}`
+                  : `${policy.name} initial version diff`
+              }
+              keyPrefix={`${policy.id}-baseline`}
+              beforeLabel={
+                latestApprovedVersion ? `Approved v${latestApprovedVersion.version}` : 'Baseline'
+              }
+              afterLabel={
+                isViewingHistory
+                  ? `v${selectedVersionNumber}`
+                  : dirty
+                    ? 'Current draft'
+                    : `v${policy.latest_version}`
+              }
+              emptyMessage={
+                latestApprovedVersion
+                  ? `No differences from approved v${latestApprovedVersion.version}.`
+                  : 'No tables or columns configured yet.'
+              }
+            />
+          )}
         </section>
       )}
 

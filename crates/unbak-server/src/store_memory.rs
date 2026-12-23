@@ -68,21 +68,22 @@ use crate::models::{
     LogoutResponse, NotificationChannel, NotificationChannelKind, NotificationDelivery,
     PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline,
     PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode, Policy, PolicyDecisionResponse,
-    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob,
-    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
-    PushPartitionLogsRequest, PushPartitionLogsResponse, ReportProbeProgressRequest,
-    ReportedLineageEdge, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse,
-    Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse,
-    RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
-    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef,
-    SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode,
-    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
+    ProbeStepResult, ProbeStepStatus, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
+    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogsResponse,
+    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef, SinkRecord,
+    SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, TransformPresetRecord,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest,
+    UserProfile,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::store::{
@@ -1792,6 +1793,28 @@ impl StoreInner {
         enriched.author_display_name = author_display_name;
         enriched.author_username = author_username;
         enriched
+    }
+
+    fn enrich_policy_version_summary(
+        &self,
+        pv: &PolicyVersion,
+        include_definition: bool,
+    ) -> PolicyVersionSummary {
+        let (author_display_name, author_username) = self.resolve_actor(pv.author_id);
+        PolicyVersionSummary {
+            id: pv.id,
+            policy_id: pv.policy_id,
+            version: pv.version,
+            state: pv.state,
+            author_id: pv.author_id,
+            author_display_name,
+            author_username,
+            definition: include_definition.then(|| pv.definition.clone()),
+            definition_hash: pv.definition_hash.clone(),
+            created_at: pv.created_at,
+            submitted_at: pv.submitted_at,
+            finalized_at: pv.finalized_at,
+        }
     }
 
     fn enrich_approval_record(&self, approval: &ApprovalRecord) -> ApprovalRecord {
@@ -7986,7 +8009,8 @@ impl MetadataStore for InMemoryStore {
         &self,
         policy_id: Uuid,
         state: Option<PolicyVersionState>,
-    ) -> Result<Vec<PolicyVersion>> {
+        include_definition: bool,
+    ) -> Result<Vec<PolicyVersionSummary>> {
         let guard = self.read()?;
         if !guard.policies.contains_key(&policy_id) {
             return Err(ServerError::NotFound {
@@ -7999,7 +8023,7 @@ impl MetadataStore for InMemoryStore {
             .range((policy_id, 0)..=(policy_id, u32::MAX))
             .rev()
             .filter(|(_, pv)| state.is_none_or(|s| pv.state == s))
-            .map(|(_, pv)| guard.enrich_policy_version(pv))
+            .map(|(_, pv)| guard.enrich_policy_version_summary(pv, include_definition))
             .collect();
         Ok(versions)
     }

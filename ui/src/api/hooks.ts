@@ -631,6 +631,23 @@ export function usePolicyVersions(policyId: string | null, state?: PolicyVersion
   });
 }
 
+/**
+ * List metadata-only version summaries (`include_definition=false`) of a policy sorted
+ * descending, optionally filtered by state.
+ */
+export function usePolicyVersionSummaries(policyId: string | null, state?: PolicyVersionState) {
+  return useQuery({
+    queryKey: ['policies', policyId, 'versions-list', state ?? 'all', 'summary'],
+    enabled: Boolean(policyId),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/policies/{id}/versions', {
+        path: { id: policyId ?? '' },
+        query: state ? { state, include_definition: false } : { include_definition: false },
+        signal,
+      }),
+  });
+}
+
 /** A policy version with its policy and recorded approvals (`GET /policies/{id}/export`). */
 export function usePolicyVersion(policyId: string | null, version: number | null) {
   return useQuery({
