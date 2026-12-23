@@ -67,7 +67,7 @@ interface ExpiryInfo {
   expiringSoon: boolean;
 }
 
-function getExpiryInfo(tok: ApiTokenSummary, nowMs = Date.now()): ExpiryInfo {
+export function getExpiryInfo(tok: ApiTokenSummary, nowMs = Date.now()): ExpiryInfo {
   const formatted = formatDate(tok.expires_at);
   if (tok.status !== 'active') {
     return { label: formatted, expiringSoon: false };
@@ -85,10 +85,6 @@ function getExpiryInfo(tok: ApiTokenSummary, nowMs = Date.now()): ExpiryInfo {
     label: `${formatted} (${remainingDays}d left)`,
     expiringSoon: remainingDays <= EXPIRING_SOON_DAYS,
   };
-}
-
-export function formatExpiry(tok: ApiTokenSummary, nowMs = Date.now()): string {
-  return getExpiryInfo(tok, nowMs).label;
 }
 
 function TokenStatusBadge({ status }: { status: ApiTokenStatus }) {

@@ -9,7 +9,7 @@ import {
   buildCurlExampleSnippet,
   buildTokenFileSnippet,
   escapePosixSingleQuoted,
-  formatExpiry,
+  getExpiryInfo,
   isViteDevProxyUrl,
   resolveDefaultServerUrl,
   validateServerUrl,
@@ -359,7 +359,7 @@ describe('AccountScreen', () => {
 
     // Direct helper checks including <24h remaining.
     expect(
-      formatExpiry(
+      getExpiryInfo(
         {
           id: 'tok-under-day',
           name: 'under-day',
@@ -371,10 +371,10 @@ describe('AccountScreen', () => {
         },
         fixedNow,
       ),
-    ).toBe('Dec 15, 2026 (<1d left)');
+    ).toEqual({ label: 'Dec 15, 2026 (<1d left)', expiringSoon: true });
 
     expect(
-      formatExpiry(
+      getExpiryInfo(
         {
           id: 'tok-long',
           name: 'long-lived',
@@ -386,7 +386,7 @@ describe('AccountScreen', () => {
         },
         fixedNow,
       ),
-    ).toBe('Jan 15, 2027 (31d left)');
+    ).toEqual({ label: 'Jan 15, 2027 (31d left)', expiringSoon: false });
 
     renderAppAs('riley.operator', 'account');
 

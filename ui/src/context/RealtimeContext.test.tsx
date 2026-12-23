@@ -16,7 +16,6 @@ import { server } from '../mocks/server';
 import { PipelinesRunsScreen } from '../screens/PipelinesRunsScreen';
 import { renderAppAs } from '../test/renderApp';
 import {
-  applyRealtimeEventToCache,
   RealtimeActionsContext,
   RealtimeConnectionContext,
   RealtimeFeedContext,
@@ -26,6 +25,12 @@ import {
   useRealtimeToasts,
 } from './RealtimeContext';
 import { SessionProvider } from './SessionContext';
+
+function applyResolvedInvalidations(queryClient: QueryClient, event: RealtimeEvent): void {
+  for (const target of resolveRealtimeInvalidations(event)) {
+    void queryClient.invalidateQueries(target.filter);
+  }
+}
 
 function userByName(username: string) {
   const found = MOCK_USERS.find((u) => u.username === username);
@@ -146,7 +151,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     ];
     for (const kind of auditedKinds) {
       invalidateSpy.mockClear();
-      applyRealtimeEventToCache(queryClient, remoteEvent({ kind }));
+      applyResolvedInvalidations(queryClient, remoteEvent({ kind }));
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
     }
 
@@ -160,7 +165,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       invalidateSpy.mockClear();
       queryClient.setQueryData(['runs', 'run-cache-test-1'], { id: 'run-cache-test-1' });
       queryClient.setQueryData(['runs', 'list', {}], [{ id: 'run-cache-test-1' }]);
-      applyRealtimeEventToCache(
+      applyResolvedInvalidations(
         queryClient,
         remoteEvent({ kind, resource_kind: 'run', resource_id: 'run-cache-test-1' }),
       );
@@ -290,7 +295,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     queryClient.setQueryData(['snapshots', 'snap-2', 'classifications'], []);
 
     // 1. connection_created invalidates only ['connections'] exact.
-    applyRealtimeEventToCache(
+    applyResolvedInvalidations(
       queryClient,
       remoteEvent({
         kind: 'connection_created',
@@ -307,7 +312,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     ).toBe(false);
 
     // 2. discovery_job_updated invalidates only ['connections', parent_id, 'discovery-jobs'] exact.
-    applyRealtimeEventToCache(
+    applyResolvedInvalidations(
       queryClient,
       remoteEvent({
         kind: 'discovery_job_updated',
@@ -330,7 +335,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     queryClient.setQueryData(['connections', 'conn-1', 'discovery-jobs'], []);
 
     // 3. snapshot_discovered invalidates only parent connection's snapshots/discovery-jobs and ['snapshots', resource_id].
-    applyRealtimeEventToCache(
+    applyResolvedInvalidations(
       queryClient,
       remoteEvent({
         kind: 'snapshot_discovered',
@@ -407,7 +412,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
         queryClient.setQueryData(['connections', id, 'discovery-jobs'], []);
       }
 
-      applyRealtimeEventToCache(queryClient, event);
+      applyResolvedInvalidations(queryClient, event);
 
       expect(queryClient.getQueryState(['connections'])?.isInvalidated).toBe(true);
       expect(queryClient.getQueryState(['connections', 'overview'])?.isInvalidated).toBe(false);
@@ -1180,7 +1185,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     expect(catalogFetches).toBe(1);
     expect(classificationFetches).toBe(1);
 
-    applyRealtimeEventToCache(
+    applyResolvedInvalidations(
       queryClient,
       remoteEvent({
         kind: 'catalog_doc_updated',
