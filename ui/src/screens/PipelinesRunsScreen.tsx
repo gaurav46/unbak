@@ -211,6 +211,10 @@ function TableRollupStatusBadge({ status }: { status: TableRollupStatus }) {
       badge: 'bg-indigo-100 text-indigo-900',
       dot: 'bg-indigo-600',
     },
+    stopped: {
+      badge: 'border border-amber-300/80 bg-amber-50/70 text-slate-800',
+      dot: 'bg-amber-600',
+    },
     pending: {
       badge: 'bg-slate-100 text-slate-700',
       dot: 'bg-slate-500',
@@ -3035,7 +3039,8 @@ function formatBackoffSchedulePreview(
   return `Exponential backoff with jitter: ${delays.join(', ')}${suffix}`;
 }
 
-function formatRetryCountdown(nextAttemptAt: string, nowMs: number): string {
+function formatRetryCountdown(nextAttemptAt: string, nowMs: number | null): string | null {
+  if (nowMs === null || !Number.isFinite(nowMs)) return null;
   const targetMs = Date.parse(nextAttemptAt);
   if (!Number.isFinite(targetMs)) return 'scheduled';
   const remainingSecs = Math.ceil((targetMs - nowMs) / 1000);
@@ -3783,6 +3788,77 @@ interface RunPartitionRowProps {
   measureRef: (node: HTMLDivElement | null) => void;
 }
 
+interface PartitionDisplayState {
+  isActiveRetrying: boolean;
+  canRetryRow: boolean;
+  label: string;
+  badgeClassName: string | undefined;
+  rowClassName: string | undefined;
+  errorDetailColorClass: string;
+  retryButtonLabel: 'Retry Now' | 'Retry';
+  retryAriaLabel: string;
+}
+
+function getPartitionDisplayState(
+  partition: Pick<RunPartition, 'partition_id' | 'status' | 'next_attempt_at'>,
+  runActive: boolean,
+  canRetryStatus: boolean,
+): PartitionDisplayState {
+  const isFailed = partition.status === 'failed';
+  const hasBackoff = partition.status === 'pending' && Boolean(partition.next_attempt_at);
+  const isActiveRetrying = runActive && hasBackoff;
+  const isStoppedLeased = !runActive && partition.status === 'leased';
+  const canRetryRow = (isFailed || hasBackoff) && canRetryStatus;
+
+  const badgeClassName = isFailed
+    ? 'inline-flex items-center rounded-lg bg-rose-100 px-2 py-0.5 font-semibold text-rose-900'
+    : isActiveRetrying
+      ? 'inline-flex items-center rounded-lg bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 tabular-nums'
+      : partition.status === 'completed'
+        ? 'inline-flex items-center rounded-lg bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900'
+        : isStoppedLeased
+          ? 'inline-flex items-center rounded-lg border border-amber-300/80 bg-amber-50/70 px-2 py-0.5 font-semibold text-slate-800'
+          : partition.status === 'leased'
+            ? 'inline-flex items-center rounded-lg bg-indigo-100 px-2 py-0.5 font-semibold text-indigo-900'
+            : undefined;
+
+  const rowClassName = isFailed ? 'bg-rose-50/70' : isActiveRetrying ? 'bg-amber-50/60' : undefined;
+
+  return {
+    isActiveRetrying,
+    canRetryRow,
+    label: isStoppedLeased ? 'stopped' : partition.status,
+    badgeClassName,
+    rowClassName,
+    errorDetailColorClass: isActiveRetrying ? 'text-amber-900' : 'text-rose-800',
+    retryButtonLabel: isActiveRetrying ? 'Retry Now' : 'Retry',
+    retryAriaLabel: isActiveRetrying
+      ? `Retry Now for partition ${partition.partition_id}`
+      : `Retry partition ${partition.partition_id}`,
+  };
+}
+
+function PartitionStatusBadge({
+  partition,
+  runActive,
+  display,
+}: {
+  partition: Pick<RunPartition, 'status' | 'next_attempt_at' | 'error_kind'>;
+  runActive: boolean;
+  display: Pick<PartitionDisplayState, 'isActiveRetrying' | 'badgeClassName' | 'label'>;
+}) {
+  return (
+    <span className={display.badgeClassName}>
+      {display.isActiveRetrying && partition.next_attempt_at ? (
+        <RetryCountdownLabel nextAttemptAt={partition.next_attempt_at} active={runActive} />
+      ) : (
+        display.label
+      )}
+      {partition.error_kind ? ` (${partition.error_kind})` : ''}
+    </span>
+  );
+}
+
 const RunPartitionRow = memo(function RunPartitionRow({
   partition: p,
   rowIndex,
@@ -3799,9 +3875,7 @@ const RunPartitionRow = memo(function RunPartitionRow({
   onRetryPartition,
   measureRef,
 }: RunPartitionRowProps) {
-  const isFailed = p.status === 'failed';
-  const isRetrying = p.status === 'pending' && Boolean(p.next_attempt_at);
-  const canRetryRow = (isFailed || isRetrying) && canRetryStatus;
+  const display = getPartitionDisplayState(p, runActive, canRetryStatus);
 
   return (
     <div
@@ -3818,33 +3892,14 @@ const RunPartitionRow = memo(function RunPartitionRow({
         transform: `translateY(${start}px)`,
       }}
       className={`grid ${PARTITION_TABLE_GRID_COLS} items-center border-b border-slate-100 ${
-        isFailed ? 'bg-rose-50/70' : isRetrying ? 'bg-amber-50/60' : 'bg-white'
+        display.rowClassName ?? 'bg-white'
       }`}
     >
       <div role="cell" aria-colindex={1} className="px-3 py-2 font-mono truncate">
         {p.partition_id}
       </div>
       <div role="cell" aria-colindex={2} className="px-3 py-2 whitespace-nowrap">
-        <span
-          className={
-            isFailed
-              ? 'inline-flex items-center rounded-lg bg-rose-100 px-2 py-0.5 font-semibold text-rose-900'
-              : isRetrying
-                ? 'inline-flex items-center rounded-lg bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 tabular-nums'
-                : p.status === 'completed'
-                  ? 'inline-flex items-center rounded-lg bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900'
-                  : p.status === 'leased'
-                    ? 'inline-flex items-center rounded-lg bg-indigo-100 px-2 py-0.5 font-semibold text-indigo-900'
-                    : undefined
-          }
-        >
-          {isRetrying && p.next_attempt_at ? (
-            <RetryCountdownLabel nextAttemptAt={p.next_attempt_at} active={runActive} />
-          ) : (
-            p.status
-          )}
-          {p.error_kind ? ` (${p.error_kind})` : ''}
-        </span>
+        <PartitionStatusBadge partition={p} runActive={runActive} display={display} />
       </div>
       <div role="cell" aria-colindex={3} className="px-3 py-2 tabular-nums">
         {p.attempts}/{p.max_attempts}
@@ -3868,9 +3923,7 @@ const RunPartitionRow = memo(function RunPartitionRow({
         aria-colindex={6}
         className={
           p.error_detail
-            ? isRetrying
-              ? 'px-3 py-2 font-mono text-amber-900 break-words'
-              : 'px-3 py-2 font-mono text-rose-800 break-words'
+            ? `px-3 py-2 font-mono ${display.errorDetailColorClass} break-words`
             : 'px-3 py-2 text-slate-500'
         }
       >
@@ -3880,7 +3933,7 @@ const RunPartitionRow = memo(function RunPartitionRow({
         {p.write_manifest ? formatNumber(p.write_manifest.rows_out) : '—'}
       </div>
       <div role="cell" aria-colindex={8} className="px-3 py-2 text-right whitespace-nowrap">
-        {canRetryRow ? (
+        {display.canRetryRow ? (
           <ActionButton
             tone="outlined-primary"
             disabled={!canExecute || !hasActiveStage || isRetryPending}
@@ -3888,14 +3941,10 @@ const RunPartitionRow = memo(function RunPartitionRow({
             pending={isRetryPending && isRetryingThisPartition}
             pendingLabel="Retrying…"
             onClick={() => onRetryPartition(p.partition_id)}
-            aria-label={
-              isRetrying
-                ? `Retry Now for partition ${p.partition_id}`
-                : `Retry partition ${p.partition_id}`
-            }
+            aria-label={display.retryAriaLabel}
             className="rounded-full px-2.5 py-1 text-xs font-semibold"
           >
-            {isRetrying ? 'Retry Now' : 'Retry'}
+            {display.retryButtonLabel}
           </ActionButton>
         ) : (
           <span className="text-slate-400">—</span>
@@ -4340,7 +4389,7 @@ const RunDurationValue = memo(function RunDurationValue({
 }) {
   const isLive = active && Boolean(startedAt) && finishedAt == null;
   const nowMs = useLiveClock(isLive);
-  const elapsed = computeElapsedSeconds(startedAt, finishedAt, isLive ? nowMs : undefined);
+  const elapsed = computeElapsedSeconds(startedAt, finishedAt, nowMs ?? undefined);
   return <>{formatElapsedDuration(elapsed)}</>;
 });
 
@@ -4369,7 +4418,7 @@ const RunThroughputSummary = memo(function RunThroughputSummary({
       rows_out: rowsOut,
       bytes_written: bytesWritten,
     },
-    isLive ? nowMs : undefined,
+    nowMs ?? undefined,
   );
   if (throughput.rowsPerSec) {
     return (
@@ -4396,7 +4445,7 @@ const TableRollupDurationCell = memo(function TableRollupDurationCell({
     table.latestFinishMs === null &&
     table.earliestStartMs !== null;
   const nowMs = useLiveClock(isLive);
-  const { elapsedSeconds } = evaluateTableRollupMetrics(table, isLive ? nowMs : undefined);
+  const { elapsedSeconds } = evaluateTableRollupMetrics(table, nowMs ?? undefined);
   return (
     <td className="px-3 py-2.5 text-right tabular-nums text-slate-800 whitespace-nowrap">
       {formatElapsedDuration(elapsedSeconds)}
@@ -4418,7 +4467,7 @@ const TableRollupThroughputCell = memo(function TableRollupThroughputCell({
     table.earliestStartMs !== null &&
     (table.rowsOut > 0 || table.bytesWritten > 0);
   const nowMs = useLiveClock(isLive);
-  const { rowsPerSec, mbPerSec } = evaluateTableRollupMetrics(table, isLive ? nowMs : undefined);
+  const { rowsPerSec, mbPerSec } = evaluateTableRollupMetrics(table, nowMs ?? undefined);
   return (
     <td className="px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
       {rowsPerSec ? (
@@ -4444,7 +4493,7 @@ const PartitionDurationValue = memo(function PartitionDurationValue({
 }) {
   const isLive = runActive && Boolean(startedAt) && finishedAt == null;
   const nowMs = useLiveClock(isLive);
-  const elapsed = computeElapsedSeconds(startedAt, finishedAt, isLive ? nowMs : undefined);
+  const elapsed = computeElapsedSeconds(startedAt, finishedAt, nowMs ?? undefined);
   return <>{formatElapsedDuration(elapsed)}</>;
 });
 
@@ -4456,7 +4505,9 @@ const RetryCountdownLabel = memo(function RetryCountdownLabel({
   active?: boolean;
 }) {
   const nowMs = useLiveClock(active);
-  return <>retrying · {formatRetryCountdown(nextAttemptAt, nowMs)}</>;
+  const countdown = formatRetryCountdown(nextAttemptAt, nowMs);
+  if (countdown === null) return null;
+  return <>retrying · {countdown}</>;
 });
 
 interface RunDetailProps {
@@ -5044,8 +5095,14 @@ function RunDetail({
                               ? 'bg-rose-600'
                               : table.status === 'completed'
                                 ? 'bg-emerald-600'
-                                : 'bg-indigo-600';
-                            const barTrackClass = isTableFailed ? 'bg-rose-100' : 'bg-slate-200';
+                                : table.status === 'stopped'
+                                  ? 'bg-slate-500'
+                                  : 'bg-indigo-600';
+                            const barTrackClass = isTableFailed
+                              ? 'bg-rose-100'
+                              : table.status === 'stopped'
+                                ? 'bg-amber-100/60'
+                                : 'bg-slate-200';
 
                             return (
                               <Fragment key={table.tableKey}>
@@ -5177,25 +5234,13 @@ function RunDetail({
                                             </thead>
                                             <tbody className="divide-y divide-slate-100">
                                               {table.partitions.map((p) => {
-                                                const isFailed = p.status === 'failed';
-                                                const isRetrying =
-                                                  p.status === 'pending' &&
-                                                  Boolean(p.next_attempt_at);
-                                                const canRetryRow =
-                                                  (isFailed || isRetrying) &&
-                                                  (run.status === 'failed' ||
-                                                    run.status === 'running');
+                                                const display = getPartitionDisplayState(
+                                                  p,
+                                                  runActive,
+                                                  canRetryStatus,
+                                                );
                                                 return (
-                                                  <tr
-                                                    key={p.id}
-                                                    className={
-                                                      isFailed
-                                                        ? 'bg-rose-50/70'
-                                                        : isRetrying
-                                                          ? 'bg-amber-50/60'
-                                                          : undefined
-                                                    }
-                                                  >
+                                                  <tr key={p.id} className={display.rowClassName}>
                                                     <td className="px-3 py-2 whitespace-nowrap">
                                                       <div
                                                         className="font-mono font-medium text-slate-900"
@@ -5210,29 +5255,11 @@ function RunDetail({
                                                       </div>
                                                     </td>
                                                     <td className="px-3 py-2 whitespace-nowrap">
-                                                      <span
-                                                        className={
-                                                          isFailed
-                                                            ? 'inline-flex items-center rounded-lg bg-rose-100 px-2 py-0.5 font-semibold text-rose-900'
-                                                            : isRetrying
-                                                              ? 'inline-flex items-center rounded-lg bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 tabular-nums'
-                                                              : p.status === 'completed'
-                                                                ? 'inline-flex items-center rounded-lg bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900'
-                                                                : p.status === 'leased'
-                                                                  ? 'inline-flex items-center rounded-lg bg-indigo-100 px-2 py-0.5 font-semibold text-indigo-900'
-                                                                  : undefined
-                                                        }
-                                                      >
-                                                        {isRetrying && p.next_attempt_at ? (
-                                                          <RetryCountdownLabel
-                                                            nextAttemptAt={p.next_attempt_at}
-                                                            active={runActive}
-                                                          />
-                                                        ) : (
-                                                          p.status
-                                                        )}
-                                                        {p.error_kind ? ` (${p.error_kind})` : ''}
-                                                      </span>
+                                                      <PartitionStatusBadge
+                                                        partition={p}
+                                                        runActive={runActive}
+                                                        display={display}
+                                                      />
                                                     </td>
                                                     <td className="px-3 py-2 tabular-nums">
                                                       {p.attempts}/{p.max_attempts}
@@ -5252,9 +5279,7 @@ function RunDetail({
                                                     <td
                                                       className={
                                                         p.error_detail
-                                                          ? isRetrying
-                                                            ? 'px-3 py-2 font-mono text-amber-900 break-words max-w-md'
-                                                            : 'px-3 py-2 font-mono text-rose-800 break-words max-w-md'
+                                                          ? `px-3 py-2 font-mono ${display.errorDetailColorClass} break-words max-w-md`
                                                           : 'px-3 py-2 text-slate-500'
                                                       }
                                                     >
@@ -5266,7 +5291,7 @@ function RunDetail({
                                                         : '—'}
                                                     </td>
                                                     <td className="px-3 py-2 text-right whitespace-nowrap">
-                                                      {canRetryRow ? (
+                                                      {display.canRetryRow ? (
                                                         <ActionButton
                                                           tone="outlined-primary"
                                                           disabled={
@@ -5286,14 +5311,10 @@ function RunDetail({
                                                               table.tableKey,
                                                             )
                                                           }
-                                                          aria-label={
-                                                            isRetrying
-                                                              ? `Retry Now for partition ${p.partition_id}`
-                                                              : `Retry partition ${p.partition_id}`
-                                                          }
+                                                          aria-label={display.retryAriaLabel}
                                                           className="rounded-full px-2.5 py-1 text-xs font-semibold"
                                                         >
-                                                          {isRetrying ? 'Retry Now' : 'Retry'}
+                                                          {display.retryButtonLabel}
                                                         </ActionButton>
                                                       ) : (
                                                         <span className="text-slate-400">—</span>

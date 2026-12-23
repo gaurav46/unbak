@@ -8,6 +8,7 @@ import {
   type QueryClient,
 } from '@tanstack/react-query';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
+import { isActiveRunStatus } from '../lib/runMetrics';
 import { hashPolicyPrivacySummaryRequest } from '../lib/privacySummary';
 import { hashPolicySubsetEstimateRequest } from '../lib/subsetEstimate';
 import { queryRetryDelay, shouldRetryQuery } from '../lib/queryRetry';
@@ -1284,10 +1285,8 @@ export function useStartRun() {
   });
 }
 
-const ACTIVE_RUN_STATUSES: readonly RunStatus[] = ['planned', 'running', 'committing', 'post_job'];
-
 export function isRunActive(run: Pick<Run, 'status'>): boolean {
-  return ACTIVE_RUN_STATUSES.includes(run.status);
+  return isActiveRunStatus(run.status);
 }
 
 let runPollIntervalMs = 2000;
