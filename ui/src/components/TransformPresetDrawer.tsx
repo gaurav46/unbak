@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
   type RefObject,
   type SubmitEvent,
 } from 'react';
@@ -130,6 +131,401 @@ function formatPreviewPayload(raw: string, action: ColumnAction): string {
     }
   }
   return raw;
+}
+
+interface BucketDraftHandlers {
+  displayedValue: string;
+  onChange: (raw: string) => void;
+  onBlur: () => void;
+}
+
+interface LeafActionParamsEditorProps {
+  action: ColumnAction;
+  params: TransformParams | null;
+  editable: boolean;
+  maxKeepLast: number;
+  isLowerEnvPhiDirect: boolean;
+  variant: 'column' | 'path';
+  onChangeParams: (nextParams: TransformParams | null) => void;
+  bucketDraft?: BucketDraftHandlers;
+  fakeExtra?: ReactNode;
+}
+
+function LeafActionParamsEditor({
+  action,
+  params,
+  editable,
+  maxKeepLast,
+  isLowerEnvPhiDirect,
+  variant,
+  onChangeParams,
+  bucketDraft,
+  fakeExtra,
+}: LeafActionParamsEditorProps) {
+  const isColumn = variant === 'column';
+
+  if (action === 'redact') {
+    const handleMaskCharChange = (raw: string) =>
+      onChangeParams({
+        ...params,
+        mask_char: raw || undefined,
+      });
+
+    const handleKeepLastChange = (raw: string) => {
+      const parsed = Number.parseInt(raw, 10);
+      onChangeParams({
+        ...params,
+        keep_last: Number.isNaN(parsed) ? (isColumn ? undefined : 0) : parsed,
+      });
+    };
+
+    if (isColumn) {
+      return (
+        <div className="space-y-3">
+          <FormField
+            label="Mask character"
+            hint="Single non-whitespace character"
+            className="space-y-1"
+          >
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                disabled={!editable}
+                maxLength={1}
+                value={params?.mask_char ?? ''}
+                onChange={(e) => handleMaskCharChange(e.target.value)}
+                placeholder="*"
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+              />
+            )}
+          </FormField>
+          <FormField
+            label="Keep last characters"
+            hint={
+              isLowerEnvPhiDirect
+                ? '0–4 characters allowed for PHI in lower-env'
+                : '0–8 trailing characters preserved'
+            }
+            className="space-y-1"
+          >
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                disabled={!editable}
+                type="number"
+                min={0}
+                max={maxKeepLast}
+                placeholder="4"
+                value={params?.keep_last ?? ''}
+                onChange={(e) => handleKeepLastChange(e.target.value)}
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            )}
+          </FormField>
+        </div>
+      );
+    }
+
+    return (
+      <div className="grid grid-cols-2 gap-2">
+        <label className="block text-[11px] font-medium text-slate-700">
+          Mask char
+          <TextInput
+            disabled={!editable}
+            maxLength={1}
+            value={params?.mask_char ?? '*'}
+            onChange={(e) => handleMaskCharChange(e.target.value)}
+            className="mt-1 w-full rounded-md bg-white px-2 py-1 font-mono text-xs"
+          />
+        </label>
+        <label className="block text-[11px] font-medium text-slate-700">
+          Keep last (0–{maxKeepLast})
+          <TextInput
+            disabled={!editable}
+            type="number"
+            min={0}
+            max={maxKeepLast}
+            value={params?.keep_last ?? 4}
+            onChange={(e) => handleKeepLastChange(e.target.value)}
+            className="mt-1 w-full rounded-md bg-white px-2 py-1 text-xs"
+          />
+        </label>
+      </div>
+    );
+  }
+
+  if (action === 'tokenize') {
+    const handleFpeChange = (checked: boolean) =>
+      onChangeParams({
+        format_preserving: checked,
+      });
+
+    if (isColumn) {
+      return (
+        <label className="flex items-start gap-2 pt-1 cursor-pointer">
+          <Checkbox
+            disabled={!editable}
+            checked={Boolean(params?.format_preserving)}
+            onChange={(e) => handleFpeChange(e.target.checked)}
+            className="mt-0.5"
+          />
+          <span className="text-xs text-slate-700 leading-snug">
+            Format-preserving (Feistel FPE)
+          </span>
+        </label>
+      );
+    }
+
+    return (
+      <label className="flex items-center gap-2 text-xs text-slate-700">
+        <Checkbox
+          disabled={!editable}
+          checked={Boolean(params?.format_preserving)}
+          onChange={(e) => handleFpeChange(e.target.checked)}
+        />
+        Format-preserving (FPE)
+      </label>
+    );
+  }
+
+  if (action === 'fake') {
+    const handleKindChange = (raw: string) => {
+      const nextKind = raw ? (raw as FakeKind) : undefined;
+      if (isColumn) {
+        onChangeParams({
+          ...params,
+          kind: nextKind,
+        });
+      } else {
+        onChangeParams(nextKind ? { kind: nextKind } : null);
+      }
+    };
+
+    const kindOptions = (
+      <>
+        <option value="">{isColumn ? 'Auto (infer from column)' : 'Auto (infer from path)'}</option>
+        {FAKE_KINDS.map((k) => (
+          <option key={k} value={k}>
+            {formatFakeKind(k)}
+          </option>
+        ))}
+      </>
+    );
+
+    if (isColumn) {
+      return (
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-slate-700">
+              Synthetic kind
+              <Select
+                disabled={!editable}
+                value={params?.kind ?? ''}
+                onChange={(e) => handleKindChange(e.target.value)}
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+              >
+                {kindOptions}
+              </Select>
+            </label>
+          </div>
+          {fakeExtra}
+        </div>
+      );
+    }
+
+    return (
+      <label className="block text-[11px] font-medium text-slate-700">
+        Fake category
+        <Select
+          disabled={!editable}
+          value={params?.kind ?? ''}
+          onChange={(e) => handleKindChange(e.target.value)}
+          className="mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs"
+        >
+          {kindOptions}
+        </Select>
+      </label>
+    );
+  }
+
+  if (action === 'date_shift') {
+    const handleMaxDaysChange = (raw: string) => {
+      const parsed = Number.parseInt(raw, 10);
+      onChangeParams({
+        ...params,
+        max_days: Number.isNaN(parsed) ? (isColumn ? undefined : 180) : parsed,
+      });
+    };
+
+    const handleGeneralizeOver89Change = (checked: boolean) =>
+      onChangeParams({
+        ...params,
+        generalize_over_89: checked,
+      });
+
+    if (isColumn) {
+      return (
+        <div className="space-y-3">
+          <FormField label="Max shift days" hint="Must be at least 1 day" className="space-y-1">
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                disabled={!editable}
+                type="number"
+                min={1}
+                placeholder="180"
+                value={params?.max_days ?? ''}
+                onChange={(e) => handleMaxDaysChange(e.target.value)}
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            )}
+          </FormField>
+          <label className="flex items-start gap-2 pt-0.5 cursor-pointer">
+            <Checkbox
+              disabled={!editable}
+              checked={Boolean(params?.generalize_over_89)}
+              onChange={(e) => handleGeneralizeOver89Change(e.target.checked)}
+              className="mt-0.5"
+            />
+            <span className="text-xs text-slate-700 leading-snug">
+              Generalize age &gt; 89 (HIPAA Safe Harbor)
+            </span>
+          </label>
+        </div>
+      );
+    }
+
+    return (
+      <div className="space-y-2">
+        <label className="block text-[11px] font-medium text-slate-700">
+          Max shift days
+          <TextInput
+            disabled={!editable}
+            type="number"
+            min={1}
+            max={3650}
+            value={params?.max_days ?? 180}
+            onChange={(e) => handleMaxDaysChange(e.target.value)}
+            className="mt-1 w-full rounded-md bg-white px-2 py-1 text-xs"
+          />
+        </label>
+        <label className="flex items-center gap-2 text-xs text-slate-700">
+          <Checkbox
+            disabled={!editable}
+            checked={Boolean(params?.generalize_over_89)}
+            onChange={(e) => handleGeneralizeOver89Change(e.target.checked)}
+          />
+          HIPAA Safe Harbor age &gt; 89 top-coding
+        </label>
+      </div>
+    );
+  }
+
+  if (action === 'generalize') {
+    const modeKey = generalizeModeKey(params?.mode);
+    const bucketWidth =
+      params?.mode && typeof params.mode === 'object' && 'bucket' in params.mode
+        ? params.mode.bucket
+        : 10;
+
+    const handleModeChange = (val: GeneralizeModeKey) => {
+      if (!val) {
+        onChangeParams(null);
+      } else if (val === 'bucket') {
+        onChangeParams({ mode: { bucket: bucketWidth } });
+      } else {
+        onChangeParams({ mode: val });
+      }
+    };
+
+    const modeOptions = (
+      <>
+        <option value="">{isColumn ? 'Auto (infer from column)' : 'Auto'}</option>
+        <option value="zip3_safe_harbor">ZIP3 Safe Harbor</option>
+        <option value="year_only">Year only</option>
+        <option value="bucket">Numeric bucket</option>
+      </>
+    );
+
+    if (isColumn) {
+      return (
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-slate-700">
+              Generalization mode
+              <Select
+                disabled={!editable}
+                value={modeKey}
+                onChange={(e) => handleModeChange(e.target.value as GeneralizeModeKey)}
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+              >
+                {modeOptions}
+              </Select>
+            </label>
+          </div>
+          {modeKey === 'bucket' && (
+            <FormField label="Bucket width" hint="Must be at least 2" className="space-y-1">
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  disabled={!editable}
+                  type="number"
+                  min={2}
+                  value={bucketDraft ? bucketDraft.displayedValue : String(bucketWidth)}
+                  onChange={(e) => {
+                    if (bucketDraft) {
+                      bucketDraft.onChange(e.target.value);
+                      return;
+                    }
+                    const parsed = Number.parseInt(e.target.value, 10);
+                    onChangeParams({ mode: { bucket: Number.isNaN(parsed) ? 2 : parsed } });
+                  }}
+                  onBlur={bucketDraft?.onBlur}
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+                />
+              )}
+            </FormField>
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <label className="block text-[11px] font-medium text-slate-700">
+          Mode
+          <Select
+            disabled={!editable}
+            value={modeKey}
+            onChange={(e) => handleModeChange(e.target.value as GeneralizeModeKey)}
+            className="mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs"
+          >
+            {modeOptions}
+          </Select>
+        </label>
+        {modeKey === 'bucket' && (
+          <label className="block text-[11px] font-medium text-slate-700">
+            Bucket width
+            <TextInput
+              disabled={!editable}
+              type="number"
+              min={2}
+              value={bucketWidth}
+              onChange={(e) => {
+                const parsed = Number.parseInt(e.target.value, 10);
+                onChangeParams({
+                  mode: { bucket: Number.isNaN(parsed) ? 2 : parsed },
+                });
+              }}
+              className="mt-1 w-full rounded-md bg-white px-2 py-1 text-xs"
+            />
+          </label>
+        )}
+      </div>
+    );
+  }
+
+  return null;
 }
 
 export function TransformPresetDrawer({
@@ -1086,106 +1482,36 @@ export function TransformPresetDrawer({
       )}
 
       {/* Action-specific parameters */}
-      {columnRule.action === 'redact' && (
-        <div className="space-y-3">
-          <FormField
-            label="Mask character"
-            hint="Single non-whitespace character"
-            className="space-y-1"
-          >
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                disabled={!editable}
-                maxLength={1}
-                value={params?.mask_char ?? ''}
-                onChange={(e) =>
-                  updateParams({
-                    ...params,
-                    mask_char: e.target.value || undefined,
-                  })
-                }
-                placeholder="*"
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-              />
-            )}
-          </FormField>
-          <FormField
-            label="Keep last characters"
-            hint={
-              isLowerEnvPhiDirect
-                ? '0–4 characters allowed for PHI in lower-env'
-                : '0–8 trailing characters preserved'
+      <LeafActionParamsEditor
+        action={columnRule.action}
+        params={params}
+        editable={editable}
+        maxKeepLast={maxKeepLast}
+        isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+        variant="column"
+        onChangeParams={updateParams}
+        bucketDraft={{
+          displayedValue: displayedBucketWidth,
+          onChange: (raw) => {
+            setBucketWidthDraft({ source: draftSourceKey, value: raw });
+            const trimmed = raw.trim();
+            if (!/^\d+$/.test(trimmed)) return;
+            const parsed = Number.parseInt(trimmed, 10);
+            if (parsed >= 2 && parsed !== currentBucketWidth) {
+              updateParams({ mode: { bucket: parsed } });
             }
-            className="space-y-1"
-          >
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                disabled={!editable}
-                type="number"
-                min={0}
-                max={maxKeepLast}
-                placeholder="4"
-                value={params?.keep_last ?? ''}
-                onChange={(e) => {
-                  const parsed = Number.parseInt(e.target.value, 10);
-                  updateParams({
-                    ...params,
-                    keep_last: Number.isNaN(parsed) ? undefined : parsed,
-                  });
-                }}
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-              />
-            )}
-          </FormField>
-        </div>
-      )}
-
-      {columnRule.action === 'tokenize' && (
-        <label className="flex items-start gap-2 pt-1 cursor-pointer">
-          <Checkbox
-            disabled={!editable}
-            checked={Boolean(params?.format_preserving)}
-            onChange={(e) =>
-              updateParams({
-                format_preserving: e.target.checked,
-              })
+          },
+          onBlur: () => {
+            const parsed = parseIntegerDraft(displayedBucketWidth);
+            setBucketWidthDraft(null);
+            if (parsed === null) return;
+            const clamped = Math.max(2, parsed);
+            if (clamped !== currentBucketWidth) {
+              updateParams({ mode: { bucket: clamped } });
             }
-            className="mt-0.5"
-          />
-          <span className="text-xs text-slate-700 leading-snug">
-            Format-preserving (Feistel FPE)
-          </span>
-        </label>
-      )}
-
-      {columnRule.action === 'fake' && (
-        <div className="space-y-3">
-          <div className="space-y-1.5">
-            <label className="block text-xs font-medium text-slate-700">
-              Synthetic kind
-              <Select
-                disabled={!editable}
-                value={params?.kind ?? ''}
-                onChange={(e) =>
-                  updateParams({
-                    ...params,
-                    kind: e.target.value ? (e.target.value as FakeKind) : undefined,
-                  })
-                }
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-              >
-                <option value="">Auto (infer from column)</option>
-                {FAKE_KINDS.map((k) => (
-                  <option key={k} value={k}>
-                    {formatFakeKind(k)}
-                  </option>
-                ))}
-              </Select>
-            </label>
-          </div>
-
+          },
+        }}
+        fakeExtra={
           <div className="space-y-1.5">
             <FormField label="Link group" error={linkGroupError} className="space-y-1">
               {(controlProps) => (
@@ -1280,112 +1606,8 @@ export function TransformPresetDrawer({
               </p>
             )}
           </div>
-        </div>
-      )}
-
-      {columnRule.action === 'date_shift' && (
-        <div className="space-y-3">
-          <FormField label="Max shift days" hint="Must be at least 1 day" className="space-y-1">
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                disabled={!editable}
-                type="number"
-                min={1}
-                placeholder="180"
-                value={params?.max_days ?? ''}
-                onChange={(e) => {
-                  const parsed = Number.parseInt(e.target.value, 10);
-                  updateParams({
-                    ...params,
-                    max_days: Number.isNaN(parsed) ? undefined : parsed,
-                  });
-                }}
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-              />
-            )}
-          </FormField>
-          <label className="flex items-start gap-2 pt-0.5 cursor-pointer">
-            <Checkbox
-              disabled={!editable}
-              checked={Boolean(params?.generalize_over_89)}
-              onChange={(e) =>
-                updateParams({
-                  ...params,
-                  generalize_over_89: e.target.checked,
-                })
-              }
-              className="mt-0.5"
-            />
-            <span className="text-xs text-slate-700 leading-snug">
-              Generalize age &gt; 89 (HIPAA Safe Harbor)
-            </span>
-          </label>
-        </div>
-      )}
-
-      {columnRule.action === 'generalize' && (
-        <div className="space-y-3">
-          <div className="space-y-1.5">
-            <label className="block text-xs font-medium text-slate-700">
-              Generalization mode
-              <Select
-                disabled={!editable}
-                value={gModeKey}
-                onChange={(e) => {
-                  const val = e.target.value as GeneralizeModeKey;
-                  if (!val) {
-                    updateParams(null);
-                  } else if (val === 'bucket') {
-                    updateParams({ mode: { bucket: currentBucketWidth } });
-                  } else {
-                    updateParams({ mode: val });
-                  }
-                }}
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-              >
-                <option value="">Auto (infer from column)</option>
-                <option value="zip3_safe_harbor">ZIP3 Safe Harbor</option>
-                <option value="year_only">Year only</option>
-                <option value="bucket">Numeric bucket</option>
-              </Select>
-            </label>
-          </div>
-          {gModeKey === 'bucket' && (
-            <FormField label="Bucket width" hint="Must be at least 2" className="space-y-1">
-              {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  disabled={!editable}
-                  type="number"
-                  min={2}
-                  value={displayedBucketWidth}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setBucketWidthDraft({ source: draftSourceKey, value: raw });
-                    const trimmed = raw.trim();
-                    if (!/^\d+$/.test(trimmed)) return;
-                    const parsed = Number.parseInt(trimmed, 10);
-                    if (parsed >= 2 && parsed !== currentBucketWidth) {
-                      updateParams({ mode: { bucket: parsed } });
-                    }
-                  }}
-                  onBlur={() => {
-                    const parsed = parseIntegerDraft(displayedBucketWidth);
-                    setBucketWidthDraft(null);
-                    if (parsed === null) return;
-                    const clamped = Math.max(2, parsed);
-                    if (clamped !== currentBucketWidth) {
-                      updateParams({ mode: { bucket: clamped } });
-                    }
-                  }}
-                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-                />
-              )}
-            </FormField>
-          )}
-        </div>
-      )}
+        }
+      />
 
       {columnRule.action === 'cast' && (
         <div className="space-y-3">
@@ -1607,11 +1829,6 @@ export function TransformPresetDrawer({
           <div className="space-y-2.5">
             {currentPathRules.map((sub, idx) => {
               const subParams = sub.transform_params ?? null;
-              const subGMode = generalizeModeKey(subParams?.mode);
-              const subBucket =
-                subParams?.mode && typeof subParams.mode === 'object' && 'bucket' in subParams.mode
-                  ? subParams.mode.bucket
-                  : 10;
               const trimmedPath = sub.path.trim();
               const pathSyntaxHint =
                 trimmedPath.length === 0
@@ -1749,177 +1966,17 @@ export function TransformPresetDrawer({
                   </div>
 
                   {/* Leaf-specific inline parameters */}
-                  {sub.action === 'redact' && (
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="block text-[11px] font-medium text-slate-700">
-                        Mask char
-                        <TextInput
-                          disabled={!editable}
-                          maxLength={1}
-                          value={subParams?.mask_char ?? '*'}
-                          onChange={(e) =>
-                            handleUpdatePathRule(idx, {
-                              transform_params: {
-                                ...subParams,
-                                mask_char: e.target.value || undefined,
-                              },
-                            })
-                          }
-                          className="mt-1 w-full rounded-md bg-white px-2 py-1 font-mono text-xs"
-                        />
-                      </label>
-                      <label className="block text-[11px] font-medium text-slate-700">
-                        Keep last (0–{maxKeepLast})
-                        <TextInput
-                          disabled={!editable}
-                          type="number"
-                          min={0}
-                          max={maxKeepLast}
-                          value={subParams?.keep_last ?? 4}
-                          onChange={(e) => {
-                            const parsed = Number.parseInt(e.target.value, 10);
-                            handleUpdatePathRule(idx, {
-                              transform_params: {
-                                ...subParams,
-                                keep_last: Number.isNaN(parsed) ? 0 : parsed,
-                              },
-                            });
-                          }}
-                          className="mt-1 w-full rounded-md bg-white px-2 py-1 text-xs"
-                        />
-                      </label>
-                    </div>
-                  )}
-
-                  {sub.action === 'tokenize' && (
-                    <label className="flex items-center gap-2 text-xs text-slate-700">
-                      <Checkbox
-                        disabled={!editable}
-                        checked={Boolean(subParams?.format_preserving)}
-                        onChange={(e) =>
-                          handleUpdatePathRule(idx, {
-                            transform_params: {
-                              format_preserving: e.target.checked,
-                            },
-                          })
-                        }
-                      />
-                      Format-preserving (FPE)
-                    </label>
-                  )}
-
-                  {sub.action === 'fake' && (
-                    <label className="block text-[11px] font-medium text-slate-700">
-                      Fake category
-                      <Select
-                        disabled={!editable}
-                        value={subParams?.kind ?? ''}
-                        onChange={(e) =>
-                          handleUpdatePathRule(idx, {
-                            transform_params: e.target.value
-                              ? { kind: e.target.value as FakeKind }
-                              : undefined,
-                          })
-                        }
-                        className="mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs"
-                      >
-                        <option value="">Auto (infer from path)</option>
-                        {FAKE_KINDS.map((k) => (
-                          <option key={k} value={k}>
-                            {formatFakeKind(k)}
-                          </option>
-                        ))}
-                      </Select>
-                    </label>
-                  )}
-
-                  {sub.action === 'date_shift' && (
-                    <div className="space-y-2">
-                      <label className="block text-[11px] font-medium text-slate-700">
-                        Max shift days
-                        <TextInput
-                          disabled={!editable}
-                          type="number"
-                          min={1}
-                          max={3650}
-                          value={subParams?.max_days ?? 180}
-                          onChange={(e) => {
-                            const parsed = Number.parseInt(e.target.value, 10);
-                            handleUpdatePathRule(idx, {
-                              transform_params: {
-                                ...subParams,
-                                max_days: Number.isNaN(parsed) ? 180 : parsed,
-                              },
-                            });
-                          }}
-                          className="mt-1 w-full rounded-md bg-white px-2 py-1 text-xs"
-                        />
-                      </label>
-                      <label className="flex items-center gap-2 text-xs text-slate-700">
-                        <Checkbox
-                          disabled={!editable}
-                          checked={Boolean(subParams?.generalize_over_89)}
-                          onChange={(e) =>
-                            handleUpdatePathRule(idx, {
-                              transform_params: {
-                                ...subParams,
-                                generalize_over_89: e.target.checked,
-                              },
-                            })
-                          }
-                        />
-                        HIPAA Safe Harbor age &gt; 89 top-coding
-                      </label>
-                    </div>
-                  )}
-
-                  {sub.action === 'generalize' && (
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      <label className="block text-[11px] font-medium text-slate-700">
-                        Mode
-                        <Select
-                          disabled={!editable}
-                          value={subGMode}
-                          onChange={(e) => {
-                            const val = e.target.value as GeneralizeModeKey;
-                            handleUpdatePathRule(idx, {
-                              transform_params: !val
-                                ? undefined
-                                : val === 'bucket'
-                                  ? { mode: { bucket: subBucket } }
-                                  : { mode: val },
-                            });
-                          }}
-                          className="mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs"
-                        >
-                          <option value="">Auto</option>
-                          <option value="zip3_safe_harbor">ZIP3 Safe Harbor</option>
-                          <option value="year_only">Year only</option>
-                          <option value="bucket">Numeric bucket</option>
-                        </Select>
-                      </label>
-                      {subGMode === 'bucket' && (
-                        <label className="block text-[11px] font-medium text-slate-700">
-                          Bucket width
-                          <TextInput
-                            disabled={!editable}
-                            type="number"
-                            min={2}
-                            value={subBucket}
-                            onChange={(e) => {
-                              const parsed = Number.parseInt(e.target.value, 10);
-                              handleUpdatePathRule(idx, {
-                                transform_params: {
-                                  mode: { bucket: Number.isNaN(parsed) ? 2 : parsed },
-                                },
-                              });
-                            }}
-                            className="mt-1 w-full rounded-md bg-white px-2 py-1 text-xs"
-                          />
-                        </label>
-                      )}
-                    </div>
-                  )}
+                  <LeafActionParamsEditor
+                    action={sub.action}
+                    params={subParams}
+                    editable={editable}
+                    maxKeepLast={maxKeepLast}
+                    isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+                    variant="path"
+                    onChangeParams={(next) =>
+                      handleUpdatePathRule(idx, { transform_params: next ?? undefined })
+                    }
+                  />
                 </div>
               );
             })}

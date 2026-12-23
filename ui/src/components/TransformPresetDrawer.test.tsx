@@ -972,4 +972,306 @@ describe('TransformPresetDrawer', () => {
     expect(moveCall?.transform_params?.path_rules?.[0]?.path).toBe('$.patient.dob');
     expect(moveCall?.transform_params?.path_rules?.[1]?.path).toBe('$.patient.ssn');
   });
+
+  it('edits all five leaf action parameters inside json_mask path rules', async () => {
+    const user = userEvent.setup();
+    const { onUpdateSpy } = renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'clinical_payload',
+        action: 'json_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          path_rules: [
+            {
+              path: '$.patient.ssn',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+            {
+              path: '$.patient.mrn',
+              action: 'tokenize',
+              key_name: 'patient-token-key',
+              transform_params: { format_preserving: false },
+            },
+            {
+              path: '$.patient.name',
+              action: 'fake',
+              transform_params: { kind: 'full_name' },
+            },
+            {
+              path: '$.patient.dob',
+              action: 'date_shift',
+              key_name: 'patient-token-key',
+              transform_params: { max_days: 90, generalize_over_89: false },
+            },
+            {
+              path: '$.patient.age',
+              action: 'generalize',
+              transform_params: { mode: { bucket: 10 } },
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    // 1. redact
+    const redactCard = screen.getByTestId('path-rule-0');
+    const maskCharInput = within(redactCard).getByLabelText('Mask char');
+    expect(maskCharInput).toHaveValue('*');
+    fireEvent.change(maskCharInput, { target: { value: '#' } });
+    expect(maskCharInput).toHaveValue('#');
+
+    const keepLastInput = within(redactCard).getByLabelText('Keep last (0–4)');
+    expect(keepLastInput).toHaveValue(4);
+    fireEvent.change(keepLastInput, { target: { value: '2' } });
+    expect(keepLastInput).toHaveValue(2);
+    fireEvent.change(keepLastInput, { target: { value: '' } });
+    expect(keepLastInput).toHaveValue(0);
+
+    // 2. tokenize
+    const tokenizeCard = screen.getByTestId('path-rule-1');
+    const fpeCheckbox = within(tokenizeCard).getByRole('checkbox', {
+      name: 'Format-preserving (FPE)',
+    });
+    expect(fpeCheckbox).not.toBeChecked();
+    await user.click(fpeCheckbox);
+    expect(fpeCheckbox).toBeChecked();
+
+    // 3. fake
+    const fakeCard = screen.getByTestId('path-rule-2');
+    const fakeSelect = within(fakeCard).getByRole('combobox', { name: 'Fake category' });
+    expect(fakeSelect).toHaveValue('full_name');
+    expect(within(fakeSelect).getByRole('option', { name: 'Auto (infer from path)' })).toHaveValue(
+      '',
+    );
+    await user.selectOptions(fakeSelect, 'email');
+    expect(fakeSelect).toHaveValue('email');
+    await user.selectOptions(fakeSelect, '');
+    expect(fakeSelect).toHaveValue('');
+    const clearFakeCall = onUpdateSpy.mock.calls.at(-1)?.[0] as
+      Partial<PolicyColumnRule> | undefined;
+    expect(clearFakeCall?.transform_params?.path_rules?.[2]?.transform_params).toBeUndefined();
+
+    // 4. date_shift
+    const dateShiftCard = screen.getByTestId('path-rule-3');
+    const maxDaysInput = within(dateShiftCard).getByLabelText('Max shift days');
+    expect(maxDaysInput).toHaveAttribute('max', '3650');
+    expect(maxDaysInput).toHaveValue(90);
+    fireEvent.change(maxDaysInput, { target: { value: '365' } });
+    expect(maxDaysInput).toHaveValue(365);
+    fireEvent.change(maxDaysInput, { target: { value: '' } });
+    expect(maxDaysInput).toHaveValue(180);
+
+    const hipaaCheckbox = within(dateShiftCard).getByRole('checkbox', {
+      name: 'HIPAA Safe Harbor age > 89 top-coding',
+    });
+    expect(hipaaCheckbox).not.toBeChecked();
+    await user.click(hipaaCheckbox);
+    expect(hipaaCheckbox).toBeChecked();
+
+    // 5. generalize
+    const generalizeCard = screen.getByTestId('path-rule-4');
+    const modeSelect = within(generalizeCard).getByRole('combobox', { name: 'Mode' });
+    expect(modeSelect).toHaveValue('bucket');
+    const bucketInput = within(generalizeCard).getByLabelText('Bucket width');
+    expect(bucketInput).toHaveValue(10);
+    fireEvent.change(bucketInput, { target: { value: '5' } });
+    expect(bucketInput).toHaveValue(5);
+    fireEvent.change(bucketInput, { target: { value: '' } });
+    expect(bucketInput).toHaveValue(2);
+
+    await user.selectOptions(modeSelect, 'zip3_safe_harbor');
+    expect(modeSelect).toHaveValue('zip3_safe_harbor');
+    expect(within(generalizeCard).queryByLabelText('Bucket width')).not.toBeInTheDocument();
+
+    await user.selectOptions(modeSelect, '');
+    expect(modeSelect).toHaveValue('');
+    const clearGeneralizeCall = onUpdateSpy.mock.calls.at(-1)?.[0] as
+      Partial<PolicyColumnRule> | undefined;
+    expect(
+      clearGeneralizeCall?.transform_params?.path_rules?.[4]?.transform_params,
+    ).toBeUndefined();
+  });
+
+  it('edits leaf action parameters inside xml_mask path rules across all five leaf actions', async () => {
+    const user = userEvent.setup();
+    const { onUpdateSpy } = renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'xml_document',
+        action: 'xml_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          path_rules: [
+            {
+              path: '/record/patient/ssn',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+            {
+              path: '/record/patient/mrn',
+              action: 'tokenize',
+              key_name: 'patient-token-key',
+            },
+            {
+              path: '/record/patient/name',
+              action: 'fake',
+            },
+            {
+              path: '/record/patient/dob',
+              action: 'date_shift',
+              key_name: 'patient-token-key',
+              transform_params: { max_days: 120 },
+            },
+            {
+              path: '/record/patient/zip',
+              action: 'generalize',
+              transform_params: { mode: 'year_only' },
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    // redact
+    const redactCard = screen.getByTestId('path-rule-0');
+    fireEvent.change(within(redactCard).getByLabelText('Mask char'), { target: { value: 'X' } });
+    fireEvent.change(within(redactCard).getByLabelText('Keep last (0–4)'), {
+      target: { value: '3' },
+    });
+
+    // tokenize
+    const tokenizeCard = screen.getByTestId('path-rule-1');
+    await user.click(
+      within(tokenizeCard).getByRole('checkbox', { name: 'Format-preserving (FPE)' }),
+    );
+
+    // fake
+    const fakeCard = screen.getByTestId('path-rule-2');
+    await user.selectOptions(
+      within(fakeCard).getByRole('combobox', { name: 'Fake category' }),
+      'phone',
+    );
+
+    // date_shift
+    const dateShiftCard = screen.getByTestId('path-rule-3');
+    fireEvent.change(within(dateShiftCard).getByLabelText('Max shift days'), {
+      target: { value: '45' },
+    });
+    await user.click(
+      within(dateShiftCard).getByRole('checkbox', {
+        name: 'HIPAA Safe Harbor age > 89 top-coding',
+      }),
+    );
+
+    // generalize
+    const generalizeCard = screen.getByTestId('path-rule-4');
+    await user.selectOptions(
+      within(generalizeCard).getByRole('combobox', { name: 'Mode' }),
+      'bucket',
+    );
+    fireEvent.change(within(generalizeCard).getByLabelText('Bucket width'), {
+      target: { value: '20' },
+    });
+
+    const lastCall = onUpdateSpy.mock.calls.at(-1)?.[0] as Partial<PolicyColumnRule> | undefined;
+    expect(lastCall?.transform_params?.path_rules).toEqual([
+      {
+        path: '/record/patient/ssn',
+        action: 'redact',
+        transform_params: { mask_char: 'X', keep_last: 3 },
+      },
+      {
+        path: '/record/patient/mrn',
+        action: 'tokenize',
+        key_name: 'patient-token-key',
+        transform_params: { format_preserving: true },
+      },
+      {
+        path: '/record/patient/name',
+        action: 'fake',
+        transform_params: { kind: 'phone' },
+      },
+      {
+        path: '/record/patient/dob',
+        action: 'date_shift',
+        key_name: 'patient-token-key',
+        transform_params: { max_days: 45, generalize_over_89: true },
+      },
+      {
+        path: '/record/patient/zip',
+        action: 'generalize',
+        transform_params: { mode: { bucket: 20 } },
+      },
+    ]);
+  });
+
+  it('clamps an unblurred top-level generalize bucket draft on preset submit and clears mode to null on Auto', async () => {
+    const user = userEvent.setup();
+    let capturedCreateBody: {
+      name: string;
+      action: string;
+      transform_params?: unknown;
+    } | null = null;
+    server.use(
+      http.post(`${API_BASE}/transform-presets`, async ({ request }) => {
+        capturedCreateBody = (await request.json()) as {
+          name: string;
+          action: string;
+          transform_params?: unknown;
+        };
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-0000-0000-000000000501',
+            name: capturedCreateBody.name,
+            description: '',
+            action: capturedCreateBody.action,
+            key_name: null,
+            transform_params: capturedCreateBody.transform_params ?? null,
+            built_in: false,
+            created_by: 'casey.admin',
+            created_at: '2026-04-01T00:00:00Z',
+            updated_at: '2026-04-01T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    const { onUpdateSpy } = renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'age',
+        action: 'generalize',
+        classification: 'phi.quasi',
+        transform_params: { mode: { bucket: 10 } },
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /save as preset/i }));
+    const saveForm = screen.getByTestId('preset-save-form');
+    await user.type(within(saveForm).getByRole('textbox', { name: 'Preset name' }), 'Age Bucket');
+
+    const bucketInput = screen.getByRole('spinbutton', { name: 'Bucket width' });
+    fireEvent.change(bucketInput, { target: { value: '1' } });
+    expect(bucketInput).toHaveValue(1);
+    fireEvent.submit(saveForm);
+
+    await waitFor(() => {
+      expect(capturedCreateBody).not.toBeNull();
+    });
+    expect(capturedCreateBody).toMatchObject({
+      name: 'Age Bucket',
+      action: 'generalize',
+      transform_params: { mode: { bucket: 2 } },
+    });
+    expect(bucketInput).toHaveValue(2);
+
+    // Clearing mode to Auto passes null at top level.
+    const modeSelect = screen.getByRole('combobox', { name: 'Generalization mode' });
+    await user.selectOptions(modeSelect, '');
+    const clearModeCall = onUpdateSpy.mock.calls.at(-1)?.[0] as
+      Partial<PolicyColumnRule> | undefined;
+    expect(clearModeCall?.transform_params).toBeNull();
+  });
 });
