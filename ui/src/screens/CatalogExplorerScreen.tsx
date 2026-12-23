@@ -8,7 +8,7 @@ import {
 } from '@tanstack/react-table';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AlertTriangle, FolderTree, GitCompareArrows, Search, Table2 } from 'lucide-react';
-import { useCatalog, useSchemaChanges, useSnapshots } from '../api/hooks';
+import { useCatalog, useConnections, useSchemaChanges, useSnapshots } from '../api/hooks';
 import type { CatalogColumn, CatalogTable } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
 import { DetailPopover } from '../components/DetailPopover';
@@ -16,7 +16,7 @@ import { EmptyState } from '../components/EmptyState';
 import { Checkbox, TextInput } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
-import { SchemaChangesPanel } from '../components/SchemaChangesPanel';
+import { SchemaChangesPanel, type CatalogEmptyContext } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import {
   SnapshotPicker,
@@ -31,6 +31,7 @@ import { useSession } from '../context/SessionContext';
 import { formatBytes, formatNumber } from '../lib/format';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
 import { formatClassificationLabel } from '../lib/presentation';
+import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { isModifiedClick, serializeRoute, type AppRoute, type CatalogView } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import type { ScreenId } from '../lib/screenMeta';
@@ -89,8 +90,10 @@ export function CatalogExplorerScreen({
 }: CatalogExplorerScreenProps) {
   const { user, hasPermission } = useSession();
   const canReadCatalog = hasPermission('catalog:read');
+  const canManageConnections = hasPermission('connections:manage');
   const governanceReadiness = useGovernanceStageReadiness({ enabled: canReadCatalog });
   const handleSelectStage = resolveStageSelectHandler(onSelectScreen, onNavigate);
+  const connectionsQuery = useConnections({ enabled: canReadCatalog });
   const catalogQuery = useCatalog(canReadCatalog ? selection.snapshotId : null);
   const snapshotsQuery = useSnapshots(canReadCatalog ? selection.connectionId : null);
   const snapshotChangesQuery = useSchemaChanges({
@@ -99,6 +102,37 @@ export function CatalogExplorerScreen({
     enabled: canReadCatalog && Boolean(selection.connectionId || selection.snapshotId),
   });
   const announce = useLiveAnnounce();
+
+  const emptyContext: CatalogEmptyContext = useMemo(() => {
+    if (
+      connectionsQuery.isLoading ||
+      (Boolean(selection.connectionId) && snapshotsQuery.isLoading)
+    ) {
+      return { kind: 'loading' };
+    }
+    if (connectionsQuery.isSuccess && (connectionsQuery.data?.length ?? 0) === 0) {
+      return { kind: 'no-connections' };
+    }
+    if (
+      Boolean(selection.connectionId) &&
+      snapshotsQuery.isSuccess &&
+      (snapshotsQuery.data?.length ?? 0) === 0
+    ) {
+      return { kind: 'no-snapshots' };
+    }
+    return { kind: 'select-snapshot' };
+  }, [
+    connectionsQuery.isLoading,
+    connectionsQuery.isSuccess,
+    connectionsQuery.data,
+    selection.connectionId,
+    snapshotsQuery.isLoading,
+    snapshotsQuery.isSuccess,
+    snapshotsQuery.data,
+  ]);
+  const handleGoToConnections = handleSelectStage
+    ? () => handleSelectStage('connections')
+    : undefined;
 
   const [localView, setLocalView] = useState<CatalogView>(view);
   const activeView = onChangeView ? view : localView;
@@ -530,6 +564,8 @@ export function CatalogExplorerScreen({
               connectionId={selection.connectionId}
               snapshotId={selection.snapshotId}
               onOpenPolicy={onOpenPolicy}
+              emptyContext={emptyContext}
+              onGoToConnections={handleGoToConnections}
             />
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -592,12 +628,51 @@ export function CatalogExplorerScreen({
 
                 <div className="p-3 space-y-3">
                   {!selection.snapshotId ? (
-                    <EmptyState
-                      compact
-                      icon={<FolderTree className="h-4 w-4" />}
-                      title="Select a snapshot."
-                      description="Choose a source connection and snapshot above to browse schemas and tables."
-                    />
+                    emptyContext.kind === 'loading' ? (
+                      <div className="px-2 py-4 text-xs text-slate-500">
+                        <LoadingStatus>Loading catalog tree…</LoadingStatus>
+                      </div>
+                    ) : emptyContext.kind === 'no-connections' ||
+                      emptyContext.kind === 'no-snapshots' ? (
+                      <EmptyState
+                        compact
+                        icon={<FolderTree className="h-4 w-4" />}
+                        title="No snapshot selected"
+                        description={
+                          emptyContext.kind === 'no-connections'
+                            ? canManageConnections
+                              ? 'Register a source connection and discover a snapshot to browse schemas and tables.'
+                              : 'Schemas and tables appear once a source connection is registered and a snapshot is discovered.'
+                            : canManageConnections
+                              ? 'Discover a snapshot for this connection to browse schemas and tables.'
+                              : 'Schemas and tables appear once a snapshot is discovered for this connection.'
+                        }
+                        note={
+                          !canManageConnections
+                            ? formatRbacRequirement(
+                                'connections:manage',
+                                'register sources and run discovery scans',
+                              )
+                            : undefined
+                        }
+                        action={
+                          canManageConnections && handleGoToConnections
+                            ? {
+                                label: 'Go to Connections & Snapshots',
+                                onClick: handleGoToConnections,
+                                variant: 'primary',
+                              }
+                            : undefined
+                        }
+                      />
+                    ) : (
+                      <EmptyState
+                        compact
+                        icon={<FolderTree className="h-4 w-4" />}
+                        title="Select a snapshot."
+                        description="Choose a source connection and snapshot above to browse schemas and tables."
+                      />
+                    )
                   ) : (
                     <AsyncSection
                       isLoading={catalogQuery.isLoading}
@@ -802,6 +877,9 @@ export function CatalogExplorerScreen({
                           const isStickyColumn = allTablesMode
                             ? header.column.id === 'tableRef'
                             : header.column.id === 'name';
+                          const isAfterStickyColumn = allTablesMode
+                            ? header.column.id === 'name'
+                            : header.column.id === 'types';
                           return (
                             <div
                               key={header.id}
@@ -810,7 +888,9 @@ export function CatalogExplorerScreen({
                               className={
                                 isStickyColumn
                                   ? 'sticky left-0 z-20 -my-2 -ml-3 py-2 pl-3 pr-2 bg-slate-50 shadow-[1px_0_0_0_var(--md-divider)]'
-                                  : undefined
+                                  : isAfterStickyColumn
+                                    ? 'pl-3 pr-2'
+                                    : undefined
                               }
                             >
                               {flexRender(header.column.columnDef.header, header.getContext())}
@@ -856,7 +936,23 @@ export function CatalogExplorerScreen({
                             aria-colspan={tableColumns.length}
                             className="px-5 py-8 text-sm text-slate-500"
                           >
-                            Select a snapshot to inspect its tables and columns.
+                            {emptyContext.kind === 'loading' ? (
+                              <LoadingStatus>Loading columns…</LoadingStatus>
+                            ) : emptyContext.kind === 'no-connections' ? (
+                              canManageConnections ? (
+                                'Register a source connection and discover a snapshot to inspect tables and columns.'
+                              ) : (
+                                'Tables and columns appear once a source connection is registered and a snapshot is discovered.'
+                              )
+                            ) : emptyContext.kind === 'no-snapshots' ? (
+                              canManageConnections ? (
+                                'Discover a snapshot for this connection to inspect tables and columns.'
+                              ) : (
+                                'Tables and columns appear once a snapshot is discovered for this connection.'
+                              )
+                            ) : (
+                              'Select a snapshot to inspect its tables and columns.'
+                            )}
                           </div>
                         </div>
                       </div>
@@ -918,6 +1014,9 @@ export function CatalogExplorerScreen({
                                 const isStickyColumn = allTablesMode
                                   ? cell.column.id === 'tableRef'
                                   : cell.column.id === 'name';
+                                const isAfterStickyColumn = allTablesMode
+                                  ? cell.column.id === 'name'
+                                  : cell.column.id === 'types';
                                 return (
                                   <div
                                     key={cell.id}
@@ -926,7 +1025,9 @@ export function CatalogExplorerScreen({
                                     className={
                                       isStickyColumn
                                         ? 'sticky left-0 z-[1] -ml-3 flex h-full items-center bg-white group-hover:bg-slate-50 pl-3 pr-2 min-w-0 shadow-[1px_0_0_0_var(--md-divider)]'
-                                        : 'pr-2 min-w-0'
+                                        : isAfterStickyColumn
+                                          ? 'pl-3 pr-2 min-w-0'
+                                          : 'pr-2 min-w-0'
                                     }
                                   >
                                     {flexRender(cell.column.columnDef.cell, cell.getContext())}
