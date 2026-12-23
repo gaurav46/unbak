@@ -44,7 +44,12 @@ describe('sign-in', () => {
     expect(within(userPanel).getByText('Data Steward')).toBeInTheDocument();
     expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
 
-    await user.click(within(userPanel).getByRole('button', { name: /sign out/i }));
+    await user.click(within(userPanel).getByRole('button', { name: /account menu$/i }));
+    await user.click(
+      within(screen.getByRole('menu', { name: /^account menu$/i })).getByRole('menuitem', {
+        name: /sign out/i,
+      }),
+    );
     expect(screen.getByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
     expect(document.title).toBe('Sign in - unbak');
     expect(screen.getByTestId('live-announcer')).toHaveTextContent(/signed out/i);
@@ -168,7 +173,12 @@ describe('sign-in', () => {
     ).toBeInTheDocument();
 
     const adminPanel = screen.getByRole('region', { name: /signed-in user/i });
-    await user.click(within(adminPanel).getByRole('button', { name: /sign out/i }));
+    await user.click(within(adminPanel).getByRole('button', { name: /account menu$/i }));
+    await user.click(
+      within(screen.getByRole('menu', { name: /^account menu$/i })).getByRole('menuitem', {
+        name: /sign out/i,
+      }),
+    );
     expect(screen.getByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
 
     // Sign in as a non-admin viewer and verify landing on Connections & Snapshots.
@@ -412,7 +422,12 @@ describe('navigation and Connections screen', () => {
 
     // Sign out as admin and sign in as non-admin viewer.
     const userPanel = screen.getByRole('region', { name: /signed-in user/i });
-    await user.click(within(userPanel).getByRole('button', { name: /sign out/i }));
+    await user.click(within(userPanel).getByRole('button', { name: /account menu$/i }));
+    await user.click(
+      within(screen.getByRole('menu', { name: /^account menu$/i })).getByRole('menuitem', {
+        name: /sign out/i,
+      }),
+    );
     expect(screen.getByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
     expect(window.location.pathname).toBe('/connections');
     expect(window.location.search).toBe('');
@@ -904,7 +919,12 @@ describe('permission-aware landing and zero-403 catalog gating', () => {
     expect(await screen.findByRole('heading', { name: 'Users & Access', level: 1 })).toBeVisible();
 
     const userPanel = screen.getByRole('region', { name: /signed-in user/i });
-    await user.click(within(userPanel).getByRole('button', { name: /sign out/i }));
+    await user.click(within(userPanel).getByRole('button', { name: /account menu$/i }));
+    await user.click(
+      within(screen.getByRole('menu', { name: /^account menu$/i })).getByRole('menuitem', {
+        name: /sign out/i,
+      }),
+    );
     expect(screen.getByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
 
     await user.type(screen.getByLabelText(/username/i), 'auditor1');
