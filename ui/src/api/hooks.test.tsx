@@ -30,6 +30,7 @@ import {
   useCreatePolicyVersion,
   useDeleteConnection,
   useDeletePipeline,
+  useDeleteSampleDataset,
   useDiscoveryJobs,
   usePipelines,
   usePolicyDecision,
@@ -40,6 +41,7 @@ import {
   useReviewClassifications,
   useRun,
   useRunLogs,
+  useSeedSampleDataset,
   useSubmitPolicyVersion,
   useUpdateConnection,
   useUpdatePipeline,
@@ -1954,5 +1956,116 @@ describe('usePolicySubsetEstimate', () => {
     expect(seenBody).toMatchObject({
       snapshot_id: '00000000-0000-4000-8003-000000000001',
     });
+  });
+});
+
+describe('Sample dataset mutation cache synchronization', () => {
+  it('useSeedSampleDataset invalidates governance readiness and snapshot queries', async () => {
+    server.use(
+      http.post(`${API_BASE}/onboarding/sample-dataset`, () =>
+        HttpResponse.json({
+          created: true,
+          connection: {
+            id: '5a000000-0000-4000-8000-000000000001',
+            name: 'sample-clinical-bak',
+            kind: 'mssql-bak',
+            config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+            secret_id: null,
+            created_at: '2026-12-01T00:00:00Z',
+            latest_snapshot_id: '5a000000-0000-4000-8000-000000000003',
+            is_sample: true,
+          },
+          sink: {
+            id: '5a000000-0000-4000-8000-000000000002',
+            name: 'sample-clickhouse-sandbox',
+            kind: 'clickhouse',
+            object_store_url: null,
+            config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+            secret_id: null,
+            created_at: '2026-12-01T00:00:00Z',
+            is_sample: true,
+          },
+          snapshot: {
+            id: '5a000000-0000-4000-8000-000000000003',
+            connection_id: '5a000000-0000-4000-8000-000000000001',
+            snapshot_key: 'ClinicalDW_full_20261201.bak',
+            database_name: 'ClinicalDW',
+            discovered_at: '2026-12-01T00:00:00Z',
+            is_sample: true,
+          },
+          tables_count: 4,
+          suggestions_count: 5,
+        }),
+      ),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(() => useSeedSampleDataset(), { wrapper });
+    await result.current.mutateAsync();
+
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['sinks'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['snapshots'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['governance', 'readiness'],
+      exact: true,
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+  });
+
+  it('useDeleteSampleDataset invalidates governance readiness and removes cached snapshot catalog and classification queries', async () => {
+    server.use(
+      http.delete(`${API_BASE}/onboarding/sample-dataset`, () =>
+        HttpResponse.json({
+          deleted: true,
+          connections_deleted: 1,
+          sinks_deleted: 1,
+          snapshots_deleted: 1,
+        }),
+      ),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const sampleSnapshotId = '5a000000-0000-4000-8000-000000000003';
+    queryClient.setQueryData(['snapshots', sampleSnapshotId, 'catalog'], {
+      snapshot_id: sampleSnapshotId,
+      tables: [],
+    });
+    queryClient.setQueryData(
+      ['snapshots', sampleSnapshotId, 'classifications'],
+      [{ id: 'sug-sample-1' }],
+    );
+
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const removeSpy = vi.spyOn(queryClient, 'removeQueries');
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(() => useDeleteSampleDataset(), { wrapper });
+    await result.current.mutateAsync();
+
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['sinks'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['snapshots'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['governance', 'readiness'],
+      exact: true,
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+    expect(removeSpy).toHaveBeenCalledWith({ queryKey: ['snapshots'] });
+    expect(queryClient.getQueryData(['snapshots', sampleSnapshotId, 'catalog'])).toBeUndefined();
+    expect(
+      queryClient.getQueryData(['snapshots', sampleSnapshotId, 'classifications']),
+    ).toBeUndefined();
   });
 });

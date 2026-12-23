@@ -195,9 +195,13 @@ export function ConnectionsSnapshotsScreen({
 
   const hasConnections = connections.length > 0;
   const hasSinks = sinks.length > 0;
-  const hasSampleData =
-    connections.some((conn) => conn.is_sample === true) ||
-    sinks.some((sink) => sink.is_sample === true);
+  const sampleSourceCount = connections.filter((conn) => conn.is_sample === true).length;
+  const sampleSinkCount = sinks.filter((sink) => sink.is_sample === true).length;
+  const sampleSnapshotCount = snapshotQueries.reduce(
+    (total, query) => total + (query.data?.filter((snap) => snap.is_sample === true).length ?? 0),
+    0,
+  );
+  const hasSampleData = sampleSourceCount > 0 || sampleSinkCount > 0;
   const isSampleBusy = seedSampleDataset.isPending || deleteSampleDataset.isPending;
 
   const handleLoadSampleDataset = () => {
@@ -255,6 +259,14 @@ export function ConnectionsSnapshotsScreen({
     ],
   );
 
+  const onboardingQueriesLoading =
+    overviewQuery.isLoading ||
+    sinksQuery.isLoading ||
+    policiesQuery.isLoading ||
+    pipelinesQuery.isLoading ||
+    !snapshotsSettled ||
+    !approverReadinessLoaded;
+
   const showOnboarding =
     !dismissedOnboarding &&
     overviewQuery.isSuccess &&
@@ -264,6 +276,9 @@ export function ConnectionsSnapshotsScreen({
     snapshotsSettled &&
     approverReadinessLoaded &&
     !onboarding.isSetupComplete;
+
+  const showPersistentSampleBar =
+    hasSampleData && !showOnboarding && (dismissedOnboarding || !onboardingQueriesLoading);
 
   let firstDiscoveredSnapshot: SnapshotSelection | null = null;
   for (let i = 0; i < connections.length; i += 1) {
@@ -540,6 +555,15 @@ export function ConnectionsSnapshotsScreen({
     isVisible: showOnboarding,
     returnFocusRef: sourcesHeadingRef,
   });
+  const armSampleErrorFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(sampleActionError),
+    returnFocusRef: sourcesHeadingRef,
+  });
+
+  const handleDismissSampleActionError = () => {
+    armSampleErrorFocusRestore();
+    setSampleActionError(null);
+  };
 
   const handleDismissOnboarding = () => {
     armOnboardingFocusRestore();
@@ -723,14 +747,6 @@ export function ConnectionsSnapshotsScreen({
               </button>
             </div>
           </div>
-          {sampleActionError && (
-            <div
-              role="alert"
-              className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-            >
-              {sampleActionError}
-            </div>
-          )}
           {isEphemeralStorage && (
             <div
               data-testid="getting-started-ephemeral-note"
@@ -834,6 +850,73 @@ export function ConnectionsSnapshotsScreen({
             })}
           </ol>
         </section>
+      )}
+      {showPersistentSampleBar && (
+        <section
+          aria-label="Sample dataset status"
+          data-testid="sample-dataset-bar"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3"
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Sparkles className="h-4 w-4 shrink-0 text-sky-700" aria-hidden="true" />
+            <p className="text-xs text-slate-900">
+              <strong className="font-semibold">Sample Dataset Active</strong>{' '}
+              <span className="text-slate-600">
+                Synthetic healthcare data is loaded ({sampleSourceCount}{' '}
+                {sampleSourceCount === 1 ? 'source' : 'sources'}, {sampleSinkCount}{' '}
+                {sampleSinkCount === 1 ? 'sink' : 'sinks'}, {sampleSnapshotCount}{' '}
+                {sampleSnapshotCount === 1 ? 'snapshot' : 'snapshots'}).
+              </span>
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {canRegister ? (
+              <>
+                <ActionButton
+                  tone="outlined"
+                  disabled={isSampleBusy}
+                  pending={seedSampleDataset.isPending}
+                  pendingLabel="Loading…"
+                  onClick={handleLoadSampleDataset}
+                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                >
+                  Reload Sample Dataset
+                </ActionButton>
+                <ActionButton
+                  tone="outlined-danger"
+                  disabled={isSampleBusy}
+                  pending={deleteSampleDataset.isPending}
+                  pendingLabel="Removing…"
+                  onClick={handleRemoveSampleDataset}
+                  icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                >
+                  Remove Sample Data
+                </ActionButton>
+              </>
+            ) : (
+              <span className="text-xs text-sky-900">
+                {formatRbacRequirement('connections:manage', 'load or remove sample data')}
+              </span>
+            )}
+          </div>
+        </section>
+      )}
+      {sampleActionError && (
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800"
+        >
+          <span className="min-w-0 break-words">{sampleActionError}</span>
+          <button
+            type="button"
+            aria-label="Dismiss sample dataset error"
+            onClick={handleDismissSampleActionError}
+            className="shrink-0 rounded-md p-0.5 text-rose-700 transition-colors hover:bg-rose-100 hover:text-rose-900"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
       )}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
         {/* Source Connections Card */}

@@ -250,11 +250,14 @@ export function useSeedSampleDataset() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: () => apiCall('post', '/onboarding/sample-dataset'),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['connections'] });
-      void queryClient.invalidateQueries({ queryKey: ['sinks'] });
-      void queryClient.invalidateQueries({ queryKey: ['governance-readiness'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['connections'] }),
+        queryClient.invalidateQueries({ queryKey: ['sinks'] }),
+        queryClient.invalidateQueries({ queryKey: ['snapshots'] }),
+        invalidateGovernanceReadiness(queryClient),
+        queryClient.invalidateQueries({ queryKey: ['audit'] }),
+      ]);
     },
   });
 }
@@ -263,11 +266,15 @@ export function useDeleteSampleDataset() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: () => apiCall('delete', '/onboarding/sample-dataset'),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['connections'] });
-      void queryClient.invalidateQueries({ queryKey: ['sinks'] });
-      void queryClient.invalidateQueries({ queryKey: ['governance-readiness'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['connections'] }),
+        queryClient.invalidateQueries({ queryKey: ['sinks'] }),
+        queryClient.invalidateQueries({ queryKey: ['snapshots'] }),
+        invalidateGovernanceReadiness(queryClient),
+        queryClient.invalidateQueries({ queryKey: ['audit'] }),
+      ]);
+      queryClient.removeQueries({ queryKey: ['snapshots'] });
     },
   });
 }

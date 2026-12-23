@@ -155,6 +155,9 @@ function ConnectorResourceRow<
 
   const isEditing = crud.editingId === item.id;
   const isProbingRow = crud.probingId === item.id;
+  const isSample = item.is_sample === true;
+  const sampleTestDisabledReason =
+    'Synthetic sample connectors use local fixtures and cannot run live probes.';
   const rowProbe = crud.rowProbes[item.id];
   const rowProbeError = crud.rowProbeErrors[item.id];
 
@@ -216,11 +219,13 @@ function ConnectorResourceRow<
             <div className="flex items-center gap-1.5 shrink-0">
               <OutlinedButton
                 ref={rowTestButtonRef}
-                disabled={!canRegister || isProbingRow}
+                disabled={!canRegister || isSample || isProbingRow}
                 disabledReason={
-                  !canRegister
-                    ? `Testing ${resourcePluralLabel} requires the Operator or Admin role.`
-                    : undefined
+                  isSample
+                    ? sampleTestDisabledReason
+                    : !canRegister
+                      ? `Testing ${resourcePluralLabel} requires the Operator or Admin role.`
+                      : undefined
                 }
                 onClick={() => crud.handleTestRow(item.id)}
                 aria-label={`Test ${item.name}`}
@@ -315,7 +320,8 @@ function ConnectorResourceRow<
                   <OutlinedButton
                     ref={editTestButtonRef}
                     onClick={crud.handleTestEdit}
-                    disabled={crud.isTesting || crud.isUpdating}
+                    disabled={isSample || crud.isTesting || crud.isUpdating}
+                    disabledReason={isSample ? sampleTestDisabledReason : undefined}
                     className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
                   >
                     {crud.isTesting && (
