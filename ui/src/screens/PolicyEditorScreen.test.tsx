@@ -949,8 +949,11 @@ describe('PolicyEditorScreen', () => {
     expect(await within(drawer).findByText('MRN-****-4821')).toBeInTheDocument();
 
     // Tab and Shift+Tab wrap inside the modal drawer without escaping to background controls.
+    const bodyRegion = within(drawer).getByRole('region', { name: /column preview/i });
     const unmaskSection = within(drawer).getByRole('region', { name: /audited unmasked preview/i });
     const unmaskToggle = within(unmaskSection).getByRole('button', { name: /preview unmasked/i });
+    await user.tab();
+    expect(bodyRegion).toHaveFocus();
     await user.tab();
     expect(unmaskToggle).toHaveFocus();
     await user.tab();

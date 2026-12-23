@@ -296,4 +296,101 @@ test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
     ).toBeVisible();
     await expectNoScrollableRegionViolations(page, 'Security & Audit deliveries (1280x800)');
   });
+
+  test('supports keyboard Tab focus and ArrowDown/PageDown vertical scrolling in read-only ColumnPreviewDrawer and TransformPresetDrawer', async ({
+    page,
+  }) => {
+    // 1. ColumnPreviewDrawer as alex.steward (canUnmask=false) at 1280x480
+    await page.setViewportSize({ width: 1280, height: 480 });
+    await page.goto('/');
+    await expect(page.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
+    await page.getByLabel('Username').fill('alex.steward');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: /^sign in$/i }).click();
+    await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(
+      'alex.steward',
+    );
+
+    await page
+      .getByRole('navigation', { name: 'Primary navigation' })
+      .getByRole('link', { name: /policy editor/i })
+      .click();
+    await expect(page.getByRole('heading', { name: 'Policy Editor' })).toBeVisible();
+
+    await page.getByRole('button', { name: /^preview mrn$/i }).click();
+    const previewDrawer = page.getByTestId('column-preview-drawer');
+    await expect(previewDrawer).toBeVisible();
+    await expect(previewDrawer.getByTestId('column-preview-table')).toBeVisible();
+
+    const previewBody = previewDrawer.getByRole('region', { name: /column preview/i });
+    await expect(previewBody).toHaveAttribute('tabindex', '0');
+
+    // Initial focus is on the close button; pressing Tab moves focus into the scrollable body.
+    await expect(
+      previewDrawer.getByRole('button', { name: /close column preview/i }),
+    ).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(previewBody).toBeFocused();
+
+    const previewMetrics = await previewBody.evaluate((el) => ({
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      scrollTop: el.scrollTop,
+    }));
+    expect(previewMetrics.scrollHeight).toBeGreaterThan(previewMetrics.clientHeight);
+    expect(previewMetrics.scrollTop).toBe(0);
+
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('PageDown');
+    await expect.poll(() => previewBody.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+
+    await expectNoScrollableRegionViolations(page, 'ColumnPreviewDrawer (alex.steward, 1280x480)');
+    await page.keyboard.press('Escape');
+    await expect(previewDrawer).toBeHidden();
+
+    // 2. TransformPresetDrawer as pat.viewer (editable=false) at 1280x320
+    await page.setViewportSize({ width: 1280, height: 320 });
+    await page.goto('/');
+    await expect(page.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
+    await page.getByLabel('Username').fill('pat.viewer');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: /^sign in$/i }).click();
+    await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText('pat.viewer');
+
+    await page
+      .getByRole('navigation', { name: 'Primary navigation' })
+      .getByRole('link', { name: /policy editor/i })
+      .click();
+    await expect(page.getByRole('heading', { name: 'Policy Editor' })).toBeVisible();
+
+    await page
+      .getByRole('button', { name: /^configure parameters for /i })
+      .first()
+      .click();
+    const transformDrawer = page.getByTestId('transform-preset-drawer');
+    await expect(transformDrawer).toBeVisible();
+
+    const transformBody = transformDrawer.getByRole('region', { name: /transform & preset/i });
+    await expect(transformBody).toHaveAttribute('tabindex', '0');
+
+    await expect(
+      transformDrawer.getByRole('button', { name: /close transform and preset panel/i }),
+    ).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(transformBody).toBeFocused();
+
+    const transformMetrics = await transformBody.evaluate((el) => ({
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      scrollTop: el.scrollTop,
+    }));
+    expect(transformMetrics.scrollHeight).toBeGreaterThan(transformMetrics.clientHeight);
+    expect(transformMetrics.scrollTop).toBe(0);
+
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('PageDown');
+    await expect.poll(() => transformBody.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+
+    await expectNoScrollableRegionViolations(page, 'TransformPresetDrawer (pat.viewer, 1280x320)');
+  });
 });
