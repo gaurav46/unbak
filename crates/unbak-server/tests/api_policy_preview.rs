@@ -896,3 +896,74 @@ async fn store_load_policy_preview_context_enforces_rbac_and_deterministic_sugge
     let resp: PolicyPreviewResponse = serde_json::from_value(body).expect("parse resp");
     assert_eq!(resp.columns[0].samples[0].input, "MRN-HIGH-0001");
 }
+
+#[tokio::test]
+async fn preview_xml_mask_drop_enforces_text_and_root_paths() {
+    let h = setup_harness().await;
+    let uri = format!("/api/policies/{}/preview", h.policy_id);
+
+    for xpath in ["/record/patient/ssn/text()", "//ssn/text()", "/record"] {
+        let (status, body) = send_json(
+            &h.app,
+            Method::POST,
+            &uri,
+            Some(&h.steward_tok),
+            Some(json!({
+                "table_rule": {
+                    "schema_name": "dbo",
+                    "table_name": "patients",
+                    "entity_type": "patient",
+                    "entity_key_column": "patient_id",
+                    "columns": [
+                        {
+                            "column": "clinical_xml",
+                            "action": "xml_mask",
+                            "classification": "phi.direct",
+                            "transform_params": {
+                                "path_rules": [
+                                    { "path": xpath, "action": "drop" }
+                                ],
+                                "on_parse_error": "null"
+                            }
+                        }
+                    ]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "preview failed for {xpath}: {body}");
+        let resp: PolicyPreviewResponse = serde_json::from_value(body).expect("parse resp");
+        let col = &resp.columns[0];
+        assert!(
+            col.warnings.is_empty(),
+            "unexpected warnings for {xpath}: {:?}",
+            col.warnings
+        );
+        assert!(
+            !col.samples.is_empty(),
+            "expected synthetic XML samples for {xpath}"
+        );
+        for sample in &col.samples {
+            if xpath == "/record" {
+                assert!(
+                    sample.output.is_none(),
+                    "root drop must emit null for {xpath}, got: {:?}",
+                    sample.output
+                );
+            } else {
+                let rendered = sample
+                    .output
+                    .as_deref()
+                    .expect("text() drop should preserve XML structure");
+                assert!(
+                    !rendered.contains("123-45-6789"),
+                    "raw SSN leaked for {xpath}: {rendered}"
+                );
+                assert!(
+                    rendered.contains("<ssn></ssn>"),
+                    "expected empty <ssn></ssn> after text() drop for {xpath}: {rendered}"
+                );
+            }
+        }
+    }
+}
