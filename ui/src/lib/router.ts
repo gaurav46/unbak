@@ -6,6 +6,7 @@ export type CatalogView = 'tree' | 'changes';
 export type ClassificationTab = 'queue' | 'rules';
 export type PolicyPanel = 'recommendations';
 export type SecurityTab = 'audit' | 'pqc' | 'notifications';
+export type KeysUnusedParam = 'true';
 
 const MAX_ROUTE_PARAM_LENGTH = 256;
 
@@ -18,6 +19,9 @@ interface RouteParams {
   column?: string;
   runId?: string;
   pipelineId?: string;
+  secretId?: string;
+  purpose?: string;
+  unused?: KeysUnusedParam;
   userId?: string;
   roleId?: string;
   tab?: AccessTab | ClassificationTab | SecurityTab;
@@ -63,7 +67,7 @@ const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]>
   policies: ['policyId', 'table', 'panel'],
   approvals: ['policyId', 'versionId'],
   pipelines: ['runId', 'pipelineId', 'policyId'],
-  keys: [],
+  keys: ['secretId', 'purpose', 'unused'],
   users: ['tab', 'userId', 'roleId'],
   security: ['tab'],
   account: [],
@@ -87,6 +91,7 @@ const VALID_CLASSIFICATION_TABS = new Set<ClassificationTab>(['queue', 'rules'])
 const VALID_SECURITY_TABS = new Set<SecurityTab>(['audit', 'pqc', 'notifications']);
 const VALID_CATALOG_VIEWS = new Set<CatalogView>(['tree', 'changes']);
 const VALID_POLICY_PANELS = new Set<PolicyPanel>(['recommendations']);
+const VALID_KEYS_UNUSED = new Set<KeysUnusedParam>(['true']);
 
 export function isScreenId(value: string): value is ScreenId {
   return VALID_SCREENS.has(value as ScreenId);
@@ -155,6 +160,10 @@ export function parseRoute(
     } else if (key === 'panel') {
       if (VALID_POLICY_PANELS.has(raw as PolicyPanel)) {
         params.panel = raw as PolicyPanel;
+      }
+    } else if (key === 'unused') {
+      if (VALID_KEYS_UNUSED.has(raw as KeysUnusedParam)) {
+        params.unused = raw as KeysUnusedParam;
       }
     } else {
       params[key] = raw;
@@ -358,7 +367,12 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
       };
 
     case 'keys':
-      return { screen: 'keys', params: {} };
+      return {
+        screen: 'keys',
+        params: {
+          ...(resourceId ? { secretId: resourceId } : {}),
+        },
+      };
 
     case 'users':
       if (
