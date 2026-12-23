@@ -13,7 +13,8 @@ use std::time::Instant;
 use arrow_array::{Date32Array, StringArray};
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_deid::{
-    DEFAULT_REFERENCE_DATE_DAYS, date_shift_array, days_from_civil, fake_array, tokenize_array,
+    DEFAULT_REFERENCE_DATE_DAYS, date_shift_array, days_from_civil, fake_array_with_link_group,
+    tokenize_array,
 };
 use unbak_policy::{EntityType, FakeKind};
 use unbak_types::LogicalType;
@@ -76,12 +77,13 @@ fn main() {
 
     let t2 = Instant::now();
     let fake_out = black_box(
-        fake_array(
+        fake_array_with_link_group(
             "email",
             &email_input,
             FakeKind::Email,
             &ent,
             &entity_keys,
+            None,
             &key,
         )
         .unwrap(),

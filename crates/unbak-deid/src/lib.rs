@@ -33,7 +33,9 @@ pub use entity::{
     hmac_sha256_delimited, hmac_sha256_framed,
 };
 pub use error::{DeidError, Result};
-pub use fake::{fake_array, fake_array_with_link_group, generate_fake, generate_fake_opt};
+pub use fake::fake_array_with_link_group;
+#[cfg(any(test, feature = "test-support"))]
+pub use fake::{generate_fake, generate_fake_opt};
 pub use redact::{
     HIPAA_LOW_POP_ZIP3, cast_array, generalize_array, generalize_zip3_safe_harbor, null_array,
     redact_array, redact_str,
