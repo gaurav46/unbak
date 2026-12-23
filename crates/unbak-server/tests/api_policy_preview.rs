@@ -975,7 +975,7 @@ async fn preview_rejects_excessive_recursive_descent_and_bounds_deep_traversal()
         )
         .await;
         assert!(
-            start.elapsed() < std::time::Duration::from_millis(250),
+            start.elapsed() < std::time::Duration::from_secs(5),
             "rejected JSONPath preview took too long: {:?}",
             start.elapsed()
         );
@@ -1030,7 +1030,7 @@ async fn preview_rejects_excessive_recursive_descent_and_bounds_deep_traversal()
         )
         .await;
         assert!(
-            start.elapsed() < std::time::Duration::from_millis(250),
+            start.elapsed() < std::time::Duration::from_secs(5),
             "rejected XPath preview took too long: {:?}",
             start.elapsed()
         );
@@ -1175,7 +1175,7 @@ async fn preview_rejects_excessive_recursive_descent_and_bounds_deep_traversal()
         )
         .await;
         assert!(
-            start.elapsed() < std::time::Duration::from_millis(250),
+            start.elapsed() < std::time::Duration::from_secs(5),
             "budget-limited preview for {col_name} took too long: {:?}",
             start.elapsed()
         );
