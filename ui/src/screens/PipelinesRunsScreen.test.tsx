@@ -4793,6 +4793,7 @@ describe('PipelinesRunsScreen', () => {
     await waitFor(() => expect(versionSelect).toHaveValue('1'));
     expect(versionSelect).toBeEnabled();
     expect(submitButton).toBeEnabled();
+  });
 
   it('virtualizes large partition tables (< 40 mounted rows for 500 partitions) and updates visible rows on scroll', async () => {
     setRunPollIntervalMs(60_000);
