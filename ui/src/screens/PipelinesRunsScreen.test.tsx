@@ -1,4 +1,4 @@
-import { act, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -311,7 +311,19 @@ describe('PipelinesRunsScreen', () => {
     expect(await screen.findByText('failed (corrupt_page)')).toBeInTheDocument();
     expect(screen.getByText('checksum mismatch')).toBeInTheDocument();
     expect(screen.getByText('worker-01')).toBeInTheDocument();
-    expect(await screen.findByText(/canary leak scan/i)).toHaveTextContent(/FAILED/);
+
+    const leakAlert = await screen.findByRole('alert');
+    expect(leakAlert).toHaveTextContent(/canary leak scan:\s*FAILED/i);
+    expect(leakAlert).toHaveClass('border-rose-300', 'bg-rose-50', 'text-rose-900');
+    expect(leakAlert.querySelector('svg.lucide-shield-alert')).toHaveClass('text-rose-600');
+    expect(leakAlert.querySelector('svg.lucide-shield-check')).toBeNull();
+
+    const complianceHeading = screen.getByRole('heading', { name: /compliance report/i });
+    expect(complianceHeading.querySelector('svg.lucide-shield-alert')).toHaveClass('text-rose-600');
+    const complianceSection = complianceHeading.closest('section');
+    expect(complianceSection).toHaveClass('print-compliance-failed', 'border-rose-300');
+    expect(complianceSection).not.toHaveClass('border-emerald-200');
+
     expect(screen.getByText(/key versions:/i)).toHaveTextContent('—');
   });
 
@@ -3884,5 +3896,104 @@ describe('PipelinesRunsScreen', () => {
     await user.click(within(dialog).getByRole('button', { name: /^clone pipeline$/i }));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(capturedCloneBody).toHaveProperty('target_mode', 'raw');
+  });
+
+  it('rejects empty cron input in InlineScheduleEditor Cron mode while still allowing Manual clearing', async () => {
+    const user = userEvent.setup();
+    let scheduleRequests = 0;
+    server.use(
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/schedule`, () => {
+        scheduleRequests += 1;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(
+      screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const scheduleForm = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+
+    await user.click(within(scheduleForm).getByRole('tab', { name: /^cron$/i }));
+    const cronInput = within(scheduleForm).getByLabelText(/cron expression/i);
+    await user.clear(cronInput);
+
+    const saveButton = within(scheduleForm).getByRole('button', { name: /^save schedule$/i });
+    expect(saveButton).toBeDisabled();
+
+    // Submitting programmatically while cron is empty focuses the cron field and sends no request.
+    fireEvent.submit(scheduleForm);
+    expect(cronInput).toHaveFocus();
+    expect(scheduleRequests).toBe(0);
+
+    // Providing a valid cron expression enables saving.
+    await user.type(cronInput, '0 4 * * *');
+    expect(saveButton).toBeEnabled();
+
+    // Switching to Manual mode keeps saving enabled so operators can still clear schedules.
+    await user.click(within(scheduleForm).getByRole('tab', { name: /^manual$/i }));
+    expect(saveButton).toBeEnabled();
+  });
+
+  it('binds value="" and disables submission while ClonePipelineModal loads approved policy versions', async () => {
+    const user = userEvent.setup();
+    let resolveVersions: (() => void) | null = null;
+    let cloneRequests = 0;
+    const versionsGate = new Promise<void>((resolve) => {
+      resolveVersions = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/policies/:id/versions`, async () => {
+        await versionsGate;
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8009-000000000001',
+            policy_id: POLICY_PROD,
+            version: 1,
+            state: 'approved',
+            created_at: '2026-12-01T00:00:00Z',
+          },
+        ]);
+      }),
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLAIMS}/clone`, () => {
+        cloneRequests += 1;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
+
+    const dialog = await screen.findByRole('dialog');
+    const versionSelect = within(dialog).getByLabelText(/policy version/i);
+    const loadingOption = within(versionSelect).getByRole('option', {
+      name: /loading approved versions/i,
+    });
+    const submitButton = within(dialog).getByRole('button', { name: /^clone pipeline$/i });
+
+    expect(versionSelect).toBeDisabled();
+    expect(versionSelect).toHaveValue('');
+    expect(loadingOption).toHaveAttribute('value', '');
+    expect(submitButton).toBeDisabled();
+
+    // Submitting programmatically while loading is ignored.
+    const form = dialog.querySelector('form');
+    expect(form).not.toBeNull();
+    fireEvent.submit(form!);
+    expect(cloneRequests).toBe(0);
+
+    // Resolving approved versions populates the select and enables submission.
+    act(() => {
+      resolveVersions?.();
+    });
+    await waitFor(() => expect(versionSelect).toHaveValue('1'));
+    expect(versionSelect).toBeEnabled();
+    expect(submitButton).toBeEnabled();
   });
 });

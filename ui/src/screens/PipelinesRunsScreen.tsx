@@ -19,6 +19,7 @@ import {
   RotateCcw,
   ScanSearch,
   Search,
+  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
@@ -2141,7 +2142,7 @@ function ClonePipelineModal({
       focusFieldById('clone-pipeline-schedule-cron');
       return;
     }
-    if (effectiveVersion === null) return;
+    if (approvedVersionsQuery.isLoading || effectiveVersion === null) return;
     setError(null);
     clonePipeline.mutate(
       {
@@ -2212,7 +2213,12 @@ function ClonePipelineModal({
           </OutlinedButton>
           <ActionButton
             type="submit"
-            disabled={!name.trim() || effectiveVersion === null || isCronInvalid}
+            disabled={
+              !name.trim() ||
+              approvedVersionsQuery.isLoading ||
+              effectiveVersion === null ||
+              isCronInvalid
+            }
             pending={clonePipeline.isPending}
             pendingLabel="Cloning…"
             className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
@@ -2269,7 +2275,13 @@ function ClonePipelineModal({
         <label className="block">
           <span className="font-medium text-slate-700">Policy version (approved)</span>
           <Select
-            value={effectiveVersion !== null ? String(effectiveVersion) : ''}
+            value={
+              approvedVersionsQuery.isLoading
+                ? ''
+                : effectiveVersion !== null
+                  ? String(effectiveVersion)
+                  : ''
+            }
             disabled={approvedVersionsQuery.isLoading || effectiveVersion === null}
             onChange={(e) => {
               const parsed = Number.parseInt(e.target.value, 10);
@@ -2278,7 +2290,7 @@ function ClonePipelineModal({
             className="mt-1 w-full rounded-md px-2.5 py-1.5"
           >
             {approvedVersionsQuery.isLoading ? (
-              <option value={String(source.policy_version)}>Loading approved versions…</option>
+              <option value="">Loading approved versions…</option>
             ) : approvedVersions.length === 0 ? (
               <option value="">No approved versions</option>
             ) : (
@@ -2572,7 +2584,8 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     mode !== 'manual' && trimmedCron
       ? validateCronExpression(trimmedCron, undefined, timezone)
       : null;
-  const cronError = validation && !validation.valid ? validation.error : null;
+  const isCronInvalid =
+    (mode === 'cron' && trimmedCron === '') || (validation !== null && !validation.valid);
   const effectiveEnabled = trimmedCron !== '' && enabled;
   const cronFieldId = `inline-schedule-cron-${pipeline.id}`;
 
@@ -2596,12 +2609,12 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     }
   }
 
-  const canSave = (trimmedCron === '' || Boolean(validation?.valid)) && guardrailError === null;
+  const canSave = !isCronInvalid && guardrailError === null;
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!canSave) {
-      if (cronError) {
+      if (isCronInvalid) {
         focusFieldById(cronFieldId);
       }
       return;
@@ -3128,6 +3141,7 @@ function RunDetail({
   const total = run.partitions.length;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   const report = reportQuery.data;
+  const leakScanFailed = report?.leak_scan_passed === false;
   const isCopied = copiedId === run.id;
   const runLinkUrl = buildAbsoluteRouteUrl({
     screen: 'pipelines',
@@ -3542,14 +3556,20 @@ function RunDetail({
       {committed && (
         <section
           aria-labelledby="compliance-heading"
-          className="print-compliance-section rounded-xl border border-emerald-200 bg-white p-4 sm:p-5 shadow-xs space-y-3"
+          className={`print-compliance-section rounded-xl border bg-white p-4 sm:p-5 shadow-xs space-y-3 ${
+            leakScanFailed ? 'print-compliance-failed border-rose-300' : 'border-emerald-200'
+          }`}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3
               id="compliance-heading"
               className="flex items-center gap-2 text-sm font-semibold text-slate-900"
             >
-              <FileCheck className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+              {leakScanFailed ? (
+                <ShieldAlert className="h-4 w-4 text-rose-600" aria-hidden="true" />
+              ) : (
+                <FileCheck className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+              )}
               Compliance report
             </h3>
             {report && (
@@ -3615,11 +3635,26 @@ function RunDetail({
                   {formatTimestamp(report.created_at)}
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-700">
-                  <div className="flex items-center gap-1.5">
-                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
-                    Canary leak scan:{' '}
-                    <strong>{report.leak_scan_passed ? 'passed' : 'FAILED'}</strong>
-                  </div>
+                  {leakScanFailed ? (
+                    <div
+                      role="alert"
+                      className="flex items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1.5 font-medium text-rose-900"
+                    >
+                      <ShieldAlert
+                        className="h-3.5 w-3.5 shrink-0 text-rose-600"
+                        aria-hidden="true"
+                      />
+                      Canary leak scan: <strong>FAILED</strong>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      <ShieldCheck
+                        className="h-3.5 w-3.5 shrink-0 text-emerald-600"
+                        aria-hidden="true"
+                      />
+                      Canary leak scan: <strong>passed</strong>
+                    </div>
+                  )}
                   <div>
                     Fuzzy pages measured: <strong>{report.fuzzy_pages_measured}</strong>
                   </div>
