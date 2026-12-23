@@ -12,9 +12,10 @@ implementations (avoiding N×M source-to-sink type mappers).
   field metadata key `unbak.logical_type` to disambiguate semantic types that share an Arrow
   representation (such as `Uuid` over `FixedSizeBinary(16)`).
 - Decimal precision is bounded to `1..=38` with `0 <= scale <= precision`.
-- Unsupported native types (including SQL Server `(max)`, `text`, `ntext`, `image`, `xml`,
-  `datetimeoffset`, `hierarchyid`, `geometry`, and `geography` in P0) fail explicitly with
-  `TypeError::Unsupported` rather than silently coercing.
+- SQL Server `xml` maps to `LogicalType::Utf8` in `MssqlTypeMapper::to_logical`. Unsupported native
+  types (including SQL Server `(max)`, `text`, `ntext`, `image`, `datetimeoffset`, `hierarchyid`,
+  `geometry`, and `geography` in P0) fail explicitly with `TypeError::Unsupported` rather than
+  silently coercing.
 - Error messages include only type names and metadata bounds — never row data values.
 
 ## Owner
