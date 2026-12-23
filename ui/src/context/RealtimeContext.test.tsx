@@ -111,7 +111,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     const bell = screen.getByRole('button', { name: /live notifications \(1 unread\)/i });
     expect(bell).toBeInTheDocument();
 
-    // Clicking "View in Approvals" jumps straight to Approvals and dismisses the toast.
+    // Clicking "View in Approvals" jumps straight to Approvals, marks the event read, and dismisses the toast.
     await user.click(within(toastRegion).getByRole('button', { name: /view in approvals/i }));
     expect(await screen.findByText(/four-eyes dual control/i)).toBeInTheDocument();
     expect(
@@ -120,16 +120,20 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       }),
     ).not.toBeInTheDocument();
 
-    // Opening the notifications bell preserves unread state until explicitly marked read.
-    await user.click(bell);
+    // Acting on the toast clears its unread count in the header bell immediately.
+    const readBell = screen.getByRole('button', { name: /^live notifications$/i });
+    expect(readBell).toBeInTheDocument();
+
+    // Opening the notifications bell still lists the event in the feed as read.
+    await user.click(readBell);
     const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
     expect(
       within(dialog).getByText(/morgan\.approver submitted lower-env clinical de-id v4/i),
     ).toBeInTheDocument();
-    expect(within(dialog).getByText('1 unread')).toBeInTheDocument();
-    await user.click(within(dialog).getByRole('button', { name: /mark all notifications read/i }));
-    const readBell = screen.getByRole('button', { name: /^live notifications$/i });
-    expect(readBell).toBeInTheDocument();
+    expect(within(dialog).queryByText(/unread/i)).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByRole('button', { name: /mark all notifications read/i }),
+    ).toBeDisabled();
 
     // Clearing the activity feed empties the list cleanly.
     await user.click(within(dialog).getByRole('button', { name: /clear live activity/i }));
