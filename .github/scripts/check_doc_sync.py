@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify factual sync contracts across CODEOWNERS, UI screen docs, classification labels, RBAC permissions, realtime events, PQC endpoints and AAD prefixes, legacy engine/crate terms, probe/webhook secret purposes, tracked server routes, deploy toolchain pins, Rust CLI flags, and UI CI commands."""
+"""Verify factual sync contracts across CODEOWNERS, UI screen docs, classification labels, RBAC permissions, realtime events, PQC endpoints and AAD prefixes, legacy engine/crate terms, probe/webhook secret purposes, tracked server routes, deploy toolchain pins, Rust CLI flags, UI CI commands, and PostgreSQL migrations."""
 
 from __future__ import annotations
 
@@ -1993,6 +1993,209 @@ def check_ui_ci_commands(repo_root: Path) -> tuple[int, list[str]]:
     return len(commands), errors
 
 
+MIGRATION_STEM_RE = re.compile(r"^(?P<num>\d{4})_[a-z0-9_]+$")
+BACKTICK_MIGRATION_STEM_RE = re.compile(r"`(\d{4}_[a-z0-9_]+)`")
+MIGRATION_PAIR_COUNT_RE = re.compile(
+    r"\b(?P<count>\d+)\s+reversible\s+PostgreSQL\s+migration\s+pairs\b",
+    re.IGNORECASE,
+)
+MIGRATION_RANGE_RE = re.compile(r"`(?P<start>\d{4})`\s*[–-]\s*`(?P<end>\d{4})`")
+README_MIGRATIONS_ROW_RE = re.compile(r"^\|\s*\[migrations/\]\([^)]+\)\s*\|")
+DEV_MIGRATIONS_ROW_RE = re.compile(r"^\|\s*`migrations/`\s*\|")
+STATUS_MIGRATIONS_ROW_RE = re.compile(r"^\|\s*Metadata DB migrations\b[^|]*\|")
+
+
+def _find_matching_line(
+    numbered_lines: list[tuple[int, str]], pattern: re.Pattern[str]
+) -> tuple[int, str] | None:
+    for lineno, line in numbered_lines:
+        if pattern.match(line):
+            return lineno, line
+    return None
+
+
+def _check_enumerated_migrations_row(
+    rel_path: str,
+    lineno: int,
+    row_line: str,
+    row_label: str,
+    up_stems: list[str],
+    up_set: set[str],
+) -> list[str]:
+    errors: list[str] = []
+    listed = set(BACKTICK_MIGRATION_STEM_RE.findall(row_line))
+    for stem in up_stems:
+        if stem not in listed:
+            errors.append(
+                f"{rel_path}:{lineno}: {row_label} is missing migration '{stem}' (from migrations/)"
+            )
+    for stale in sorted(listed - up_set):
+        errors.append(
+            f"{rel_path}:{lineno}: {row_label} references unknown migration '{stale}' "
+            "(not in migrations/)"
+        )
+    return errors
+
+
+def check_migrations(repo_root: Path) -> tuple[int, list[str]]:
+    """Verify PostgreSQL migration pairs in migrations/ stay in sync with core Markdown docs."""
+    migrations_dir = repo_root / "migrations"
+    if not migrations_dir.is_dir():
+        return 0, ["migrations: directory does not exist"]
+
+    up_stems = sorted(
+        p.name[: -len(".up.sql")] for p in migrations_dir.glob("*.up.sql") if p.is_file()
+    )
+    down_stems = sorted(
+        p.name[: -len(".down.sql")] for p in migrations_dir.glob("*.down.sql") if p.is_file()
+    )
+    if not up_stems:
+        return 0, ["migrations: no *.up.sql migration files found"]
+
+    errors: list[str] = []
+    up_set = set(up_stems)
+    down_set = set(down_stems)
+
+    for stem in sorted(up_set - down_set):
+        errors.append(f"migrations/{stem}.up.sql: missing matching {stem}.down.sql")
+    for stem in sorted(down_set - up_set):
+        errors.append(f"migrations/{stem}.down.sql: missing matching {stem}.up.sql")
+
+    for stem in up_stems:
+        if not MIGRATION_STEM_RE.match(stem):
+            errors.append(
+                f"migrations/{stem}.up.sql: unexpected migration stem '{stem}' "
+                "(expected NNNN_name)"
+            )
+
+    expected_count = len(up_stems)
+    first_stem = up_stems[0]
+    last_stem = up_stems[-1]
+    first_match = MIGRATION_STEM_RE.match(first_stem)
+    last_match = MIGRATION_STEM_RE.match(last_stem)
+    first_num = first_match.group("num") if first_match else first_stem[:4]
+    last_num = last_match.group("num") if last_match else last_stem[:4]
+
+    for rel_path, row_re, table_label in (
+        ("README.md", README_MIGRATIONS_ROW_RE, "Repository Layout table"),
+        ("docs/DEVELOPMENT.md", DEV_MIGRATIONS_ROW_RE, "Repository tour table"),
+    ):
+        doc_path = repo_root / rel_path
+        if not doc_path.is_file():
+            errors.append(f"{rel_path}: file does not exist")
+            continue
+        numbered = list(enumerate(doc_path.read_text(encoding="utf-8").splitlines(), start=1))
+        found = _find_matching_line(numbered, row_re)
+        if found is None:
+            errors.append(f"{rel_path}: missing migrations/ row in {table_label}")
+            continue
+        row_lineno, row_line = found
+        errors.extend(
+            _check_enumerated_migrations_row(
+                rel_path, row_lineno, row_line, "migrations/ row", up_stems, up_set
+            )
+        )
+
+    adr_rel = "docs/adr/0003-control-plane-axum-postgres.md"
+    adr_path = repo_root / adr_rel
+    if not adr_path.is_file():
+        errors.append(f"{adr_rel}: file does not exist")
+    else:
+        adr_text = adr_path.read_text(encoding="utf-8")
+        section = _extract_markdown_section(adr_text, "Implementation status")
+        if section is None:
+            errors.append(f"{adr_rel}: missing '## Implementation status' section")
+        else:
+            section_start, section_body = section
+            numbered_section = list(
+                enumerate(section_body.splitlines(), start=section_start)
+            )
+            matched_count = False
+            for lineno, line in numbered_section:
+                for match in MIGRATION_PAIR_COUNT_RE.finditer(line):
+                    matched_count = True
+                    claimed = int(match.group("count"))
+                    if claimed != expected_count:
+                        errors.append(
+                            f"{adr_rel}:{lineno}: mentions '{match.group(0)}' "
+                            f"but migrations/ defines {expected_count} reversible migration pairs"
+                        )
+            if not matched_count:
+                errors.append(
+                    f"{adr_rel}: missing reversible PostgreSQL migration pair count claim "
+                    f"(expected {expected_count})"
+                )
+
+            matched_range = False
+            for lineno, line in numbered_section:
+                for match in MIGRATION_RANGE_RE.finditer(line):
+                    matched_range = True
+                    if (match.group("start"), match.group("end")) != (first_num, last_num):
+                        errors.append(
+                            f"{adr_rel}:{lineno}: mentions migration range '{match.group(0)}' "
+                            f"but migrations/ spans `{first_num}`–`{last_num}`"
+                        )
+            if not matched_range:
+                errors.append(
+                    f"{adr_rel}: missing migration range claim "
+                    f"(expected `{first_num}`–`{last_num}`)"
+                )
+
+            boundary_stems = (first_stem,) if first_stem == last_stem else (first_stem, last_stem)
+            for stem in boundary_stems:
+                if f"`{stem}`" not in section_body:
+                    errors.append(
+                        f"{adr_rel}: '## Implementation status' is missing migration '{stem}' "
+                        "(from migrations/)"
+                    )
+
+    status_rel = "docs/plan/status.md"
+    status_path = repo_root / status_rel
+    if not status_path.is_file():
+        errors.append(f"{status_rel}: file does not exist")
+    else:
+        snapshot_lines = _lines_in_status_snapshot(status_path.read_text(encoding="utf-8"))
+        if snapshot_lines is None:
+            errors.append(
+                f"{status_rel}: missing '## Final Verified Workspace Snapshot' section"
+            )
+        else:
+            found = _find_matching_line(snapshot_lines, STATUS_MIGRATIONS_ROW_RE)
+            if found is None:
+                errors.append(
+                    f"{status_rel}: missing 'Metadata DB migrations' row in "
+                    "'## Final Verified Workspace Snapshot'"
+                )
+            else:
+                row_lineno, row_line = found
+                matched_range = False
+                for match in MIGRATION_RANGE_RE.finditer(row_line):
+                    matched_range = True
+                    if (match.group("start"), match.group("end")) != (first_num, last_num):
+                        errors.append(
+                            f"{status_rel}:{row_lineno}: mentions migration range "
+                            f"'{match.group(0)}' but migrations/ spans "
+                            f"`{first_num}`–`{last_num}`"
+                        )
+                if not matched_range:
+                    errors.append(
+                        f"{status_rel}:{row_lineno}: Metadata DB migrations row is missing "
+                        f"migration range (expected `{first_num}`–`{last_num}`)"
+                    )
+                errors.extend(
+                    _check_enumerated_migrations_row(
+                        status_rel,
+                        row_lineno,
+                        row_line,
+                        "Metadata DB migrations row",
+                        up_stems,
+                        up_set,
+                    )
+                )
+
+    return expected_count, errors
+
+
 def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
     """Run all doc-sync contract checks against repo_root. Returns (stats, errors)."""
     errors: list[str] = []
@@ -2045,6 +2248,9 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
     ui_ci_commands, ui_ci_errors = check_ui_ci_commands(repo_root)
     errors.extend(ui_ci_errors)
 
+    migrations, migration_errors = check_migrations(repo_root)
+    errors.extend(migration_errors)
+
     stats = {
         "codeowners_rules": codeowners_rules,
         "ui_screens": ui_screens,
@@ -2063,6 +2269,7 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
         "worker_flags": worker_flags,
         "ui_proxy_cors_docs": ui_proxy_cors_docs,
         "ui_ci_commands": ui_ci_commands,
+        "migrations": migrations,
     }
     return stats, errors
 
@@ -2104,7 +2311,8 @@ def main(argv: list[str] | None = None) -> int:
         f"{stats['server_flags']} server flag(s), "
         f"{stats['worker_flags']} worker flag(s), "
         f"{stats['ui_proxy_cors_docs']} UI proxy CORS doc(s), "
-        f"{stats['ui_ci_commands']} UI CI command(s) verified."
+        f"{stats['ui_ci_commands']} UI CI command(s), "
+        f"{stats['migrations']} migration(s) verified."
     )
     return 0
 
