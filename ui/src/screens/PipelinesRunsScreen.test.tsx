@@ -1854,6 +1854,76 @@ describe('PipelinesRunsScreen', () => {
     expect(screen.getByText('0 * * * * (Europe/London)')).toBeInTheDocument();
   });
 
+  it('allows empty cron submission in InlineScheduleEditor while blocking empty cron in CreatePipelineForm, EditPipelineForm, and ClonePipelineModal', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+
+    // InlineScheduleEditor: empty cron in Cron mode clears the schedule to schedule_cron: null,
+    // whereas invalid non-empty cron still disables Save Schedule.
+    await user.click(
+      screen.getByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+    const scheduleForm = screen.getByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    await user.click(within(scheduleForm).getByRole('tab', { name: /^cron$/i }));
+    const inlineCronInput = within(scheduleForm).getByLabelText(/cron expression/i);
+    await user.clear(inlineCronInput);
+    await user.click(inlineCronInput);
+    await user.paste('bad cron');
+    expect(within(scheduleForm).getByRole('button', { name: /^save schedule$/i })).toBeDisabled();
+
+    await user.clear(inlineCronInput);
+    expect(within(scheduleForm).getByRole('button', { name: /^save schedule$/i })).toBeEnabled();
+    await user.click(within(scheduleForm).getByRole('button', { name: /^save schedule$/i }));
+    await waitFor(() => expect(screen.queryByText('0 2 * * * (UTC)')).not.toBeInTheDocument());
+
+    // CreatePipelineForm: empty cron in Cron mode blocks submission; switching to Manual re-enables it.
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = screen.getByRole('form', { name: /create pipeline/i });
+    await within(createForm).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    const createNameInput = within(createForm).getByLabelText(/pipeline name/i);
+    await user.click(createNameInput);
+    await user.paste('empty-cron-guard');
+    await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+    await waitFor(() =>
+      expect(within(createForm).getByLabelText(/policy version/i)).toHaveValue('2'),
+    );
+
+    await user.click(within(createForm).getByRole('tab', { name: /^cron$/i }));
+    expect(within(createForm).getByRole('button', { name: /^create pipeline$/i })).toBeDisabled();
+    const createCronInput = within(createForm).getByLabelText(/cron expression/i);
+    await user.click(createCronInput);
+    await user.paste('not valid');
+    expect(within(createForm).getByRole('button', { name: /^create pipeline$/i })).toBeDisabled();
+    await user.click(within(createForm).getByRole('tab', { name: /^manual$/i }));
+    expect(within(createForm).getByRole('button', { name: /^create pipeline$/i })).toBeEnabled();
+
+    // EditPipelineForm: empty cron in Cron mode blocks submission; switching to Manual re-enables it.
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm = screen.getByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(within(editForm).getByRole('tab', { name: /^cron$/i }));
+    expect(within(editForm).getByRole('button', { name: /^save changes$/i })).toBeDisabled();
+    await user.click(within(editForm).getByRole('tab', { name: /^manual$/i }));
+    expect(within(editForm).getByRole('button', { name: /^save changes$/i })).toBeEnabled();
+    await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
+
+    // ClonePipelineModal: empty cron in Cron mode blocks submission; switching to Manual re-enables it.
+    await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
+    const cloneDialog = await screen.findByRole('dialog');
+    await user.click(within(cloneDialog).getByRole('tab', { name: /^cron$/i }));
+    const cloneCronInput = within(cloneDialog).getByLabelText(/cron expression/i);
+    await user.clear(cloneCronInput);
+    expect(within(cloneDialog).getByRole('button', { name: /^clone pipeline$/i })).toBeDisabled();
+    await user.click(within(cloneDialog).getByRole('tab', { name: /^manual$/i }));
+    expect(within(cloneDialog).getByRole('button', { name: /^clone pipeline$/i })).toBeEnabled();
+    await user.click(within(cloneDialog).getByRole('button', { name: /^cancel$/i }));
+  });
+
   it('supports pause/resume, adding, editing, and clearing schedules inline', async () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator', 'pipelines');
