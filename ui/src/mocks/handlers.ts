@@ -2025,6 +2025,7 @@ function computeMockSubsetEstimate(
   );
   let calibratedRunId: string | null = null;
   let calibratedSamplePercent: number | null = null;
+  let calibratedRootPredicate: string | null = null;
   const runStatsByTable = new Map<string, { rows_in: number; rows_out: number }>();
 
   const candidateRuns = [...state.runs]
@@ -2053,6 +2054,7 @@ function computeMockSubsetEstimate(
       calibratedRunId = run.id;
       const pv = policyVersionById.get(run.policy_version_id);
       calibratedSamplePercent = pv?.definition.subsetting?.sample_percent ?? null;
+      calibratedRootPredicate = pv?.definition.subsetting?.root_predicate?.trim() || null;
       for (const [k, v] of perTable) {
         runStatsByTable.set(k, v);
       }
@@ -2126,11 +2128,13 @@ function computeMockSubsetEstimate(
   const scaleCount = (source: number, r: number) =>
     Math.min(source, Math.max(0, Math.round(source * Math.max(0, Math.min(1, r)))));
 
+  const currentRootPredicate = subsetting?.root_predicate?.trim() || null;
+
   const tables: TableSubsetEstimate[] = steps.map((step) => {
     const catTbl = catalogByKey.get(step.table_ref);
     const sourceRows = catTbl?.estimated_rows ?? null;
     const sourceBytes = catTbl?.estimated_bytes ?? null;
-    if (sourceRows == null || sourceBytes == null) {
+    if (step.role !== 'truncate' && (sourceRows == null || sourceBytes == null)) {
       missingStatsTables.push(step.table_ref);
     }
 
@@ -2143,7 +2147,10 @@ function computeMockSubsetEstimate(
     } else if (step.role === 'root') {
       ratio = proportionalRatio;
     } else {
-      const stats = runStatsByTable.get(step.table_ref);
+      const stats =
+        calibratedRootPredicate === currentRootPredicate
+          ? runStatsByTable.get(step.table_ref)
+          : undefined;
       if (stats && stats.rows_in > 0) {
         const observed = Math.max(0, Math.min(1, stats.rows_out / stats.rows_in));
         ratio =

@@ -383,8 +383,18 @@ fn compile_subset_plan(
         .map_err(|err| ServerError::Validation(format!("subsetting plan error: {err}")))
 }
 
+/// Normalize an optional root predicate for equality comparison by trimming whitespace and
+/// treating empty strings as absent.
+#[must_use]
+fn normalize_predicate(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
 /// Compute calibrated retention ratio for a downstream or upstream lookup table using a prior
 /// completed run's manifest counters, scaled linearly when `sample_percent` changed.
+///
+/// Returns `None` if `root_predicate` changed compared to the prior run (since predicate
+/// selectivity is unknown without scanning source data) or if the table has no prior-run rows.
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
 fn calibrated_ratio_for_table(
@@ -392,7 +402,13 @@ fn calibrated_ratio_for_table(
     schema_name: &str,
     table_name: &str,
     current_sample_percent: u8,
+    current_root_predicate: Option<&str>,
 ) -> Option<f64> {
+    if normalize_predicate(calibration.root_predicate.as_deref())
+        != normalize_predicate(current_root_predicate)
+    {
+        return None;
+    }
     let stats = calibration
         .per_table
         .get(&(schema_name.to_owned(), table_name.to_owned()))?;
@@ -430,9 +446,8 @@ pub fn compute_policy_subset_estimate(
     let subsetting_cfg = input.definition.subsetting.as_ref();
     let sample_percent = subsetting_cfg.map_or(100_u8, |c| c.sample_percent);
     let proportional_ratio = f64::from(sample_percent) / 100.0;
-    let has_root_predicate = subsetting_cfg
-        .and_then(|c| c.root_predicate.as_deref())
-        .is_some_and(|p| !p.trim().is_empty());
+    let current_root_predicate = subsetting_cfg.and_then(|c| c.root_predicate.as_deref());
+    let has_root_predicate = normalize_predicate(current_root_predicate).is_some();
 
     let mut tables = Vec::new();
     let mut used_run_calibration = false;
@@ -459,7 +474,9 @@ pub fn compute_policy_subset_estimate(
 
             let source_rows = cat_tbl.and_then(|t| t.estimated_rows);
             let source_bytes = cat_tbl.and_then(|t| t.estimated_bytes);
-            if source_rows.is_none() || source_bytes.is_none() {
+            if !matches!(step.role, SubsetTableRole::Truncate)
+                && (source_rows.is_none() || source_bytes.is_none())
+            {
                 missing_stats_tables.push(table_ref.clone());
             }
 
@@ -476,7 +493,13 @@ pub fn compute_policy_subset_estimate(
                 ),
                 SubsetTableRole::Downstream { .. } => {
                     if let Some(cal_ratio) = input.run_calibration.and_then(|cal| {
-                        calibrated_ratio_for_table(cal, schema_name, table_name, sample_percent)
+                        calibrated_ratio_for_table(
+                            cal,
+                            schema_name,
+                            table_name,
+                            sample_percent,
+                            current_root_predicate,
+                        )
                     }) {
                         used_run_calibration = true;
                         (SubsetEstimateRole::Downstream, cal_ratio, true)
@@ -486,7 +509,13 @@ pub fn compute_policy_subset_estimate(
                 }
                 SubsetTableRole::UpstreamLookup { .. } => {
                     if let Some(cal_ratio) = input.run_calibration.and_then(|cal| {
-                        calibrated_ratio_for_table(cal, schema_name, table_name, sample_percent)
+                        calibrated_ratio_for_table(
+                            cal,
+                            schema_name,
+                            table_name,
+                            sample_percent,
+                            current_root_predicate,
+                        )
                     }) {
                         used_run_calibration = true;
                         (SubsetEstimateRole::UpstreamLookup, cal_ratio, true)
@@ -954,5 +983,108 @@ mod tests {
             "expected partial coverage caveat, got {:?}",
             est.caveats
         );
+    }
+
+    #[test]
+    fn truncate_table_without_catalog_stats_does_not_count_as_missing() {
+        let mut catalog = sample_catalog();
+        // AuditLogs is index 4; clear its catalog stats.
+        catalog[4].estimated_rows = None;
+        catalog[4].estimated_bytes = None;
+
+        let def = PolicyDefinition {
+            tables: vec![
+                rule("Patients", "patient_id", ServerTableMode::DeIdentify),
+                rule("AuditLogs", "log_id", ServerTableMode::Truncate),
+            ],
+            subsetting: None,
+        };
+
+        let est = compute_policy_subset_estimate(&PolicySubsetEstimateInput {
+            policy_id: Uuid::new_v4(),
+            policy_version: 1,
+            snapshot_id: Some(Uuid::new_v4()),
+            environment: PolicyEnvironment::LowerEnv,
+            definition: &def,
+            catalog_tables: &catalog,
+            run_calibration: None,
+        })
+        .expect("estimate succeeds");
+
+        assert_eq!(est.tables_with_missing_stats, 0);
+        assert!(
+            est.caveats.is_empty(),
+            "unexpected caveats: {:?}",
+            est.caveats
+        );
+        let audit = est
+            .tables
+            .iter()
+            .find(|t| t.table_ref == "dbo.AuditLogs")
+            .expect("audit logs");
+        assert_eq!(audit.role, SubsetEstimateRole::Truncate);
+        assert!(audit.source_rows.is_none());
+        assert!(audit.source_bytes.is_none());
+        assert_eq!(audit.estimated_output_rows, Some(0));
+        assert_eq!(audit.estimated_output_bytes, Some(0));
+    }
+
+    #[test]
+    fn skips_run_calibration_when_root_predicate_changed() {
+        let catalog = sample_catalog();
+        let def = PolicyDefinition {
+            tables: vec![
+                rule("Patients", "patient_id", ServerTableMode::DeIdentify),
+                rule("Encounters", "encounter_id", ServerTableMode::DeIdentify),
+            ],
+            subsetting: Some(PolicySubsettingConfig {
+                target_schema: "dbo".to_owned(),
+                target_table: "Patients".to_owned(),
+                sample_percent: 10,
+                root_predicate: Some("region_code = 'EU'".to_owned()),
+                seed_ref: "lower-env-seed-v1".to_owned(),
+                lookup_mode: ServerLookupTableMode::Full,
+                cycle_break_edges: Vec::new(),
+                virtual_foreign_keys: Vec::new(),
+            }),
+        };
+
+        let mut per_table = BTreeMap::new();
+        per_table.insert(
+            ("dbo".to_owned(), "Encounters".to_owned()),
+            TableRunStats {
+                rows_in: 1_000_000,
+                rows_out: 250_000, // 25% observed under a different predicate
+                bytes_written: 100_000_000,
+            },
+        );
+        let calibration = RunCalibrationData {
+            run_id: Uuid::new_v4(),
+            sample_percent: Some(10),
+            root_predicate: Some("region_code = 'US'".to_owned()),
+            per_table,
+        };
+
+        let est = compute_policy_subset_estimate(&PolicySubsetEstimateInput {
+            policy_id: Uuid::new_v4(),
+            policy_version: 2,
+            snapshot_id: Some(Uuid::new_v4()),
+            environment: PolicyEnvironment::LowerEnv,
+            definition: &def,
+            catalog_tables: &catalog,
+            run_calibration: Some(&calibration),
+        })
+        .expect("estimate succeeds");
+
+        assert_eq!(est.provenance, SubsetEstimateProvenance::CatalogHeuristic);
+        assert!(est.calibrated_run_id.is_none());
+        let enc = est
+            .tables
+            .iter()
+            .find(|t| t.table_ref == "dbo.Encounters")
+            .expect("encounters");
+        assert!(!enc.calibrated);
+        // Falls back to proportional 10% of 1,850,000 rather than 25% from the US predicate run.
+        assert_eq!(enc.estimated_output_rows, Some(185_000));
     }
 }

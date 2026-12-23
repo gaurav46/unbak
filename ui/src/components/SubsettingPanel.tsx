@@ -272,9 +272,9 @@ function CascadePreviewBody({
       return <ArrowUpDown className="h-3 w-3 text-slate-400" aria-hidden="true" />;
     }
     return sortDir === 'asc' ? (
-      <ArrowUp className="h-3 w-3 text-teal-700" aria-hidden="true" />
+      <ArrowUp className="h-3 w-3 text-indigo-700" aria-hidden="true" />
     ) : (
-      <ArrowDown className="h-3 w-3 text-teal-700" aria-hidden="true" />
+      <ArrowDown className="h-3 w-3 text-indigo-700" aria-hidden="true" />
     );
   };
 
@@ -308,7 +308,7 @@ function CascadePreviewBody({
                 onClick={() => setViewMode('waves')}
                 className={`rounded px-2 py-0.5 font-medium transition-colors ${
                   viewMode === 'waves'
-                    ? 'bg-teal-50 text-teal-900'
+                    ? 'bg-indigo-50 text-indigo-900'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -320,7 +320,7 @@ function CascadePreviewBody({
                 onClick={() => setViewMode('table')}
                 className={`rounded px-2 py-0.5 font-medium transition-colors ${
                   viewMode === 'table'
-                    ? 'bg-teal-50 text-teal-900'
+                    ? 'bg-indigo-50 text-indigo-900'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -407,7 +407,7 @@ function CascadePreviewBody({
                 </span>
               </div>
               <span aria-hidden="true" className="hidden sm:inline-block h-3.5 w-px bg-slate-200" />
-              <div className="font-medium text-teal-800">
+              <div className="font-medium text-indigo-800">
                 Reduction:{' '}
                 <span className="font-mono tabular-nums">
                   {estimate.row_reduction_pct != null
