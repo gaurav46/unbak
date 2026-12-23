@@ -3,6 +3,8 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
 import { API_BASE } from '../api/client';
+import { SCHEMA_CHANGE_RESOLVE_CONCURRENCY_LIMIT } from '../api/hooks';
+import type { SchemaChange } from '../api/types';
 import { CONN_CLINICAL, POLICY_CLINICAL, SINK_CLICKHOUSE, SNAP_CLINICAL_FULL } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -614,5 +616,91 @@ describe('Schema drift ledger UI', () => {
       expect(document.activeElement).not.toBe(document.body);
     });
     expect([selectAll, document.getElementById('main-content')]).toContain(document.activeElement);
+  });
+
+  it('bounds bulk triage concurrency for 20 selected rows, retains failed selections, and reports input-order errors and announcements', async () => {
+    const changes: SchemaChange[] = Array.from({ length: 20 }, (_, idx) => {
+      const padded = String(idx).padStart(2, '0');
+      return {
+        id: `chg-${padded}`,
+        connection_id: CONN_CLINICAL,
+        snapshot_id: SNAP_CLINICAL_FULL,
+        previous_snapshot_id: SNAP_CLINICAL_FULL,
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        column_name: `col_${padded}`,
+        change_kind: 'column_added',
+        severity: 'non_breaking',
+        previous_native_type: null,
+        new_native_type: 'varchar(64)',
+        previous_logical_type: null,
+        new_logical_type: 'utf8',
+        previous_nullable: null,
+        new_nullable: true,
+        previous_is_primary_key: null,
+        new_is_primary_key: false,
+        details: `column added col_${padded}`,
+        affected_policy_ids: [],
+        affected_policies: [],
+        status: 'unresolved',
+        resolved_by: null,
+        resolved_at: null,
+        resolution_note: null,
+        detected_at: '2026-12-01T02:00:04Z',
+      };
+    });
+
+    const changeById = new Map(changes.map((c) => [c.id, c]));
+    let activeRequests = 0;
+    let peakConcurrent = 0;
+
+    server.use(
+      http.get(`${API_BASE}/schema-changes`, () => HttpResponse.json(changes)),
+      http.post(`${API_BASE}/schema-changes/:id/resolve`, async ({ params }) => {
+        const id = String(params.id);
+        const index = Number(id.replace('chg-', ''));
+        activeRequests += 1;
+        peakConcurrent = Math.max(peakConcurrent, activeRequests);
+        // Stagger response times so later failures finish before earlier failures.
+        await new Promise((resolve) => setTimeout(resolve, (20 - index) * 4));
+        activeRequests -= 1;
+
+        if (id === 'chg-03' || id === 'chg-11') {
+          return HttpResponse.json(
+            { error: { code: 'conflict', message: `conflict on ${id}` } },
+            { status: 409 },
+          );
+        }
+        const row = changeById.get(id)!;
+        row.status = 'resolved';
+        return HttpResponse.json({ ...row });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('col_00')).toBeInTheDocument();
+
+    await user.click(screen.getByLabelText(/select all schema changes/i));
+    const bulkBar = screen.getByTestId('bulk-triage-bar');
+    expect(bulkBar).toHaveTextContent('20 visible selected');
+
+    await user.click(within(bulkBar).getByRole('button', { name: /^mark resolved \(20\)$/i }));
+
+    const expectedMessage =
+      'Marked as resolved 18 of 20 schema changes; 2 failed (conflict on chg-03). Failed rows remain selected.';
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(expectedMessage);
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(expectedMessage);
+
+    // Only the 2 failed rows remain selected.
+    expect(screen.getByTestId('bulk-triage-bar')).toHaveTextContent('2 visible selected');
+    expect(screen.getByLabelText(/select dbo\.patients col_03/i)).toBeChecked();
+    expect(screen.getByLabelText(/select dbo\.patients col_11/i)).toBeChecked();
+
+    expect(peakConcurrent).toBeGreaterThan(1);
+    expect(peakConcurrent).toBeLessThanOrEqual(SCHEMA_CHANGE_RESOLVE_CONCURRENCY_LIMIT);
   });
 });

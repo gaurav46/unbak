@@ -30,6 +30,7 @@ import {
   type RequestNavigation,
 } from '../../lib/dirtyGuard';
 import { formatTimestamp } from '../../lib/format';
+import { useDismissFocusRestore } from '../../lib/useDismissFocusRestore';
 import {
   ConcurrentUpdateBanner,
   HIGH_RISK_PERMISSIONS,
@@ -94,6 +95,7 @@ export function RolesTab({
   const [lastActiveRole, setLastActiveRole] = useState<RoleRecord | null>(null);
   const [selfDeletedRoleId, setSelfDeletedRoleId] = useState<string | null>(null);
   const feedbackRef = useRef<HTMLDivElement | null>(null);
+  const rolesHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const shouldFocusFeedbackRef = useRef(false);
 
   useEffect(() => {
@@ -137,7 +139,11 @@ export function RolesTab({
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
                   <div>
-                    <h2 className="text-base font-semibold text-slate-900">
+                    <h2
+                      ref={rolesHeadingRef}
+                      tabIndex={-1}
+                      className="text-base font-semibold text-slate-900 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                    >
                       Role Definitions &amp; Permission Matrix
                     </h2>
                     <p className="text-xs text-slate-500">
@@ -298,6 +304,7 @@ export function RolesTab({
                   }}
                   onRegisterDirtyGuard={onRegisterDirtyGuard}
                   deleteFallbackFocusRef={feedbackRef}
+                  deletedBannerReturnFocusRef={rolesHeadingRef}
                 />
               )}
             </div>
@@ -517,6 +524,7 @@ interface RolePermissionEditorProps {
   onDelete: () => Promise<void>;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   deleteFallbackFocusRef?: RefObject<HTMLElement | null>;
+  deletedBannerReturnFocusRef?: RefObject<HTMLElement | null>;
 }
 
 function RolePermissionEditor({
@@ -531,6 +539,7 @@ function RolePermissionEditor({
   onDelete,
   onRegisterDirtyGuard,
   deleteFallbackFocusRef,
+  deletedBannerReturnFocusRef,
 }: RolePermissionEditorProps) {
   const announce = useLiveAnnounce();
   const [baseline, setBaseline] = useState<RoleBaseline>(() => snapshotRole(role));
@@ -546,7 +555,13 @@ function RolePermissionEditor({
   }>({});
   const [error, setError] = useState<string | null>(null);
   const matrixRef = useRef<HTMLDivElement | null>(null);
+  const displayNameInputRef = useRef<HTMLInputElement | null>(null);
   const announcedDeletedRef = useRef(false);
+  const armDeletedBannerFocus = useDismissFocusRestore({
+    isVisible: deletedByOtherAdmin,
+    returnFocusRef: deletedBannerReturnFocusRef,
+    restoreOnUnmount: true,
+  });
 
   const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
   const lockedPermissions: Permission[] =
@@ -823,7 +838,10 @@ function RolePermissionEditor({
           </div>
           {onDismissDeletedRole && (
             <OutlinedButton
-              onClick={onDismissDeletedRole}
+              onClick={() => {
+                armDeletedBannerFocus();
+                onDismissDeletedRole();
+              }}
               className="min-h-8 rounded-full border-amber-400! bg-white! px-3.5 py-1 text-xs font-semibold text-amber-950! hover:bg-amber-100!"
             >
               Return to roles
@@ -839,6 +857,7 @@ function RolePermissionEditor({
           onReloadLatest={reloadLatest}
           onKeepEdits={keepMyEdits}
           disabled={saving}
+          restoreFocusTo={displayNameInputRef}
         />
       )}
 
@@ -847,6 +866,7 @@ function RolePermissionEditor({
           {(controlProps) => (
             <TextInput
               {...controlProps}
+              ref={displayNameInputRef}
               type="text"
               required
               value={displayName}

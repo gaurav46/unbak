@@ -179,4 +179,189 @@ describe('diffPolicyDefinitions', () => {
       },
     ]);
   });
+
+  it('emits structured per-path diff entries for every nested path rule parameter and key edit', () => {
+    const makeJsonPolicy = (
+      pathRules: NonNullable<
+        NonNullable<
+          PolicyDefinition['tables'][number]['columns'][number]['transform_params']
+        >['path_rules']
+      >,
+    ): PolicyDefinition => ({
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'ClinicalNotes',
+          columns: [
+            {
+              column: 'payload',
+              action: 'json_mask',
+              classification: 'phi.direct',
+              transform_params: {
+                path_rules: pathRules,
+                on_parse_error: 'null',
+              },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    });
+
+    const v1 = makeJsonPolicy([
+      {
+        path: '$.patient.ssn',
+        action: 'redact',
+        transform_params: { mask_char: '*', keep_last: 2 },
+      },
+      {
+        path: '$.patient.id',
+        action: 'tokenize',
+        key_name: 'key-v1',
+        transform_params: { format_preserving: false },
+      },
+      {
+        path: '$.patient.name',
+        action: 'fake',
+        transform_params: { kind: 'first_name' },
+      },
+      {
+        path: '$.patient.dob',
+        action: 'date_shift',
+        transform_params: { max_days: 90, generalize_over_89: false },
+      },
+      {
+        path: '$.patient.zip',
+        action: 'generalize',
+        transform_params: { mode: 'zip3_safe_harbor' },
+      },
+      {
+        path: '$.patient.age',
+        action: 'cast',
+        transform_params: { target_type: 'int32' },
+      },
+      {
+        path: '$.patient.removed',
+        action: 'null',
+      },
+    ]);
+
+    const v2 = makeJsonPolicy([
+      {
+        path: '$.patient.ssn',
+        action: 'redact',
+        transform_params: { mask_char: '#', keep_last: 4 },
+      },
+      {
+        path: '$.patient.id',
+        action: 'tokenize',
+        key_name: 'key-v2',
+        transform_params: { format_preserving: true },
+      },
+      {
+        path: '$.patient.name',
+        action: 'fake',
+        transform_params: { kind: 'full_name' },
+      },
+      {
+        path: '$.patient.dob',
+        action: 'date_shift',
+        transform_params: { max_days: 180, generalize_over_89: true },
+      },
+      {
+        path: '$.patient.zip',
+        action: 'generalize',
+        transform_params: { mode: { bucket: 10 } },
+      },
+      {
+        path: '$.patient.age',
+        action: 'cast',
+        transform_params: { target_type: { decimal: { precision: 10, scale: 2 } } },
+      },
+      {
+        path: '$.patient.added',
+        action: 'redact',
+        transform_params: { keep_last: 4 },
+      },
+    ]);
+
+    const diff = diffPolicyDefinitions(v1, v2);
+    expect(diff).toEqual([
+      {
+        changeType: 'removed',
+        table: 'dbo.ClinicalNotes',
+        target: 'column payload · path $.patient.removed',
+        before: 'null',
+        after: null,
+      },
+      {
+        changeType: 'changed',
+        table: 'dbo.ClinicalNotes',
+        target: 'column payload · path $.patient.ssn',
+        before: 'redact(mask_char=*, keep_last=2)',
+        after: 'redact(mask_char=#, keep_last=4)',
+      },
+      {
+        changeType: 'changed',
+        table: 'dbo.ClinicalNotes',
+        target: 'column payload · path $.patient.id',
+        before: 'tokenize(key=key-v1, fpe=false)',
+        after: 'tokenize(key=key-v2, fpe=true)',
+      },
+      {
+        changeType: 'changed',
+        table: 'dbo.ClinicalNotes',
+        target: 'column payload · path $.patient.name',
+        before: 'fake(kind=first_name)',
+        after: 'fake(kind=full_name)',
+      },
+      {
+        changeType: 'changed',
+        table: 'dbo.ClinicalNotes',
+        target: 'column payload · path $.patient.dob',
+        before: 'date_shift(max_days=90, over_89=false)',
+        after: 'date_shift(max_days=180, over_89=true)',
+      },
+      {
+        changeType: 'changed',
+        table: 'dbo.ClinicalNotes',
+        target: 'column payload · path $.patient.zip',
+        before: 'generalize(mode=ZIP3 Safe Harbor)',
+        after: 'generalize(mode=Bucket(10))',
+      },
+      {
+        changeType: 'changed',
+        table: 'dbo.ClinicalNotes',
+        target: 'column payload · path $.patient.age',
+        before: 'cast(target_type=int32)',
+        after: 'cast(target_type=decimal(10,2))',
+      },
+      {
+        changeType: 'added',
+        table: 'dbo.ClinicalNotes',
+        target: 'column payload · path $.patient.added',
+        before: null,
+        after: 'redact(keep_last=4)',
+      },
+    ]);
+
+    // Pure reordering of identical path rules still produces a non-empty diff.
+    const reordered = makeJsonPolicy([
+      { path: '$.patient.id', action: 'tokenize', key_name: 'key-v1' },
+      { path: '$.patient.ssn', action: 'redact', transform_params: { keep_last: 4 } },
+    ]);
+    const originalOrder = makeJsonPolicy([
+      { path: '$.patient.ssn', action: 'redact', transform_params: { keep_last: 4 } },
+      { path: '$.patient.id', action: 'tokenize', key_name: 'key-v1' },
+    ]);
+    expect(diffPolicyDefinitions(originalOrder, reordered)).toEqual([
+      {
+        changeType: 'changed',
+        table: 'dbo.ClinicalNotes',
+        target: 'column payload · path order',
+        before: '$.patient.ssn → $.patient.id',
+        after: '$.patient.id → $.patient.ssn',
+      },
+    ]);
+  });
 });

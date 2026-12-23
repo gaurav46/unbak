@@ -178,7 +178,14 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await expect(ssn.getByText('900-12-4821')).toHaveCount(0);
 
     // 2. Steward: override label, filter status pills, and bulk accept remaining pending items.
-    await page.getByRole('button', { name: /sign out/i }).click();
+    await page
+      .getByRole('region', { name: /signed-in user/i })
+      .getByRole('button', { name: /account menu$/i })
+      .click();
+    await page
+      .getByRole('menu', { name: /^account menu$/i })
+      .getByRole('menuitem', { name: /sign out/i })
+      .click();
     await page.getByLabel('Username').fill('alex.steward');
     await page.getByLabel('Password').fill(PASSWORD);
     await page.getByRole('button', { name: /^sign in$/i }).click();

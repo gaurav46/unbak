@@ -91,7 +91,7 @@ export type RealtimeFeedHookValue = RealtimeFeedContextValue &
   Pick<RealtimeActionsContextValue, 'markRead' | 'markAllRead' | 'clearFeed' | 'setPersistToasts'>;
 
 export type RealtimeToastsHookValue = RealtimeToastsContextValue &
-  Pick<RealtimeActionsContextValue, 'dismissToast' | 'pauseToast' | 'resumeToast'>;
+  Pick<RealtimeActionsContextValue, 'markRead' | 'dismissToast' | 'pauseToast' | 'resumeToast'>;
 
 export const RealtimeConnectionContext = createContext<RealtimeConnectionContextValue | null>(null);
 export const RealtimeFeedContext = createContext<RealtimeFeedContextValue | null>(null);
@@ -565,6 +565,7 @@ export function useRealtimeToasts(): RealtimeToastsHookValue {
     if (toasts && actions) {
       return {
         toasts: toasts.toasts,
+        markRead: actions.markRead,
         dismissToast: actions.dismissToast,
         pauseToast: actions.pauseToast,
         resumeToast: actions.resumeToast,

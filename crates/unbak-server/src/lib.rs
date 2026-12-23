@@ -26,6 +26,7 @@ pub mod scheduler;
 pub mod sql;
 pub mod store;
 pub mod store_memory;
+pub mod subset_estimate;
 
 pub use api::{
     AppState, DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT, DEFAULT_HTTP_REQUEST_TIMEOUT,

@@ -121,6 +121,7 @@ import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge
 import { SubsettingPanel } from '../components/SubsettingPanel';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { observeElementRectWithFallback } from '../lib/virtualizer';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
@@ -2792,6 +2793,9 @@ function PolicyVersionEditor({
       />
 
       <SubsettingPanel
+        key={`${policy.id}:${(isViewingHistory ? viewedVersion?.id : latest?.id) ?? `v${viewedVersionNumber}`}`}
+        policyId={policy.id}
+        snapshotId={snapshot?.id ?? null}
         tables={subsettingTables}
         catalogTables={catalogTables}
         subsetting={displayedDefinition.subsetting}
@@ -3500,22 +3504,7 @@ function TableRuleEditor({
     estimateSize: () => 48,
     overscan: 8,
     initialRect: { width: 800, height: 420 },
-    observeElementRect: (instance, cb) => {
-      const element = instance.scrollElement;
-      if (!element) return;
-      const emit = () => {
-        const rect = element.getBoundingClientRect();
-        cb({
-          width: rect.width > 0 ? rect.width : 800,
-          height: rect.height > 0 ? rect.height : 420,
-        });
-      };
-      emit();
-      if (typeof ResizeObserver === 'undefined') return;
-      const observer = new ResizeObserver(emit);
-      observer.observe(element);
-      return () => observer.disconnect();
-    },
+    observeElementRect: observeElementRectWithFallback,
   });
 
   const virtualRows = rowVirtualizer.getVirtualItems();
@@ -4754,22 +4743,7 @@ function AllColumnsRuleEditor({
     estimateSize: () => 50,
     overscan: 8,
     initialRect: { width: 920, height: 460 },
-    observeElementRect: (instance, cb) => {
-      const element = instance.scrollElement;
-      if (!element) return;
-      const emit = () => {
-        const rect = element.getBoundingClientRect();
-        cb({
-          width: rect.width > 0 ? rect.width : 920,
-          height: rect.height > 0 ? rect.height : 460,
-        });
-      };
-      emit();
-      if (typeof ResizeObserver === 'undefined') return;
-      const observer = new ResizeObserver(emit);
-      observer.observe(element);
-      return () => observer.disconnect();
-    },
+    observeElementRect: observeElementRectWithFallback,
   });
 
   const virtualRows = rowVirtualizer.getVirtualItems();

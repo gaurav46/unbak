@@ -396,4 +396,95 @@ test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
 
     await expectNoScrollableRegionViolations(page, 'TransformPresetDrawer (pat.viewer, 1280x320)');
   });
+
+  test('supports keyboard Tab focus, ArrowDown/PageDown vertical scrolling, and passes axe-core in TransformPresetDrawer json_mask payload previews across Light and Dark themes', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await signInAsAdmin(page);
+
+    await page
+      .getByRole('navigation', { name: 'Primary navigation' })
+      .getByRole('link', { name: /policy editor/i })
+      .click();
+    await expect(page.getByRole('heading', { name: 'Policy Editor' })).toBeVisible();
+
+    await page
+      .getByRole('button', { name: /^configure parameters for /i })
+      .first()
+      .click();
+    const transformDrawer = page.getByTestId('transform-preset-drawer');
+    await expect(transformDrawer).toBeVisible();
+
+    await transformDrawer.getByLabel('Action').selectOption('json_mask');
+
+    const payloadPreview = transformDrawer.getByTestId('semi-structured-payload-preview');
+    await expect(payloadPreview).toBeVisible();
+
+    const beforeRegion = payloadPreview.getByRole('region', {
+      name: 'Before masking payload preview',
+    });
+    const afterRegion = payloadPreview.getByRole('region', {
+      name: 'After masking payload preview',
+    });
+
+    await expect(beforeRegion).toBeVisible();
+    await expect(afterRegion).toBeVisible();
+    await expect(beforeRegion).toHaveAttribute('tabindex', '0');
+    await expect(afterRegion).toHaveAttribute('tabindex', '0');
+
+    // Both pretty-printed JSON previews overflow max-h-36 and scroll vertically via keyboard.
+    for (const [label, region] of [
+      ['Before', beforeRegion],
+      ['After', afterRegion],
+    ] as const) {
+      const metrics = await region.evaluate((el) => ({
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        scrollTop: el.scrollTop,
+      }));
+      expect(metrics.scrollHeight, `${label} preview should overflow vertically`).toBeGreaterThan(
+        metrics.clientHeight,
+      );
+      expect(metrics.scrollTop).toBe(0);
+    }
+
+    // Tab from the Live payload preview toggle button directly to Before and then After regions.
+    const toggleButton = transformDrawer.getByRole('button', { name: /live payload preview/i });
+    await toggleButton.focus();
+    await tabUntilFocused(page, beforeRegion, 5);
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('PageDown');
+    await expect.poll(() => beforeRegion.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+
+    await tabUntilFocused(page, afterRegion, 5);
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('PageDown');
+    await expect.poll(() => afterRegion.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+
+    await expectNoScrollableRegionViolations(
+      page,
+      'TransformPresetDrawer json_mask payload preview (Light, 1280x800)',
+    );
+
+    // Switch to Dark theme and verify axe-core scrollable-region-focusable still passes.
+    await page.keyboard.press('Escape');
+    await expect(transformDrawer).toBeHidden();
+
+    const themeGroup = page.getByRole('group', { name: 'Theme' });
+    await themeGroup.getByRole('button', { name: 'Dark', exact: true }).click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+
+    await page
+      .getByRole('button', { name: /^configure parameters for /i })
+      .first()
+      .click();
+    await expect(transformDrawer).toBeVisible();
+    await expect(beforeRegion).toBeVisible();
+    await expect(afterRegion).toBeVisible();
+    await expectNoScrollableRegionViolations(
+      page,
+      'TransformPresetDrawer json_mask payload preview (Dark, 1280x800)',
+    );
+  });
 });

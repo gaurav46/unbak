@@ -12,6 +12,7 @@ import {
   setProbePollTimeoutMs,
 } from '../api/hooks';
 import type { ConnectionTestResponse } from '../api/types';
+import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { server } from '../mocks/server';
 import {
   TestResultBox,
@@ -136,7 +137,9 @@ function renderTestResultBox(
   });
   return render(
     <QueryClientProvider client={queryClient}>
-      <TestResultBox result={result} {...props} />
+      <LiveAnnouncerProvider>
+        <TestResultBox result={result} {...props} />
+      </LiveAnnouncerProvider>
     </QueryClientProvider>,
   );
 }
@@ -266,13 +269,19 @@ describe('TestResultBox', () => {
       { onRetry, onSaveWithoutLiveVerification },
     );
 
+    const card = screen.getByTestId('test-result-box');
+    expect(card.tagName).toBe('SECTION');
+    expect(card).not.toHaveAttribute('role');
+
     const alert = await screen.findByRole('alert');
-    expect(await within(alert).findByText('Status check failed')).toBeInTheDocument();
+    expect(alert).not.toBe(card);
+    expect(within(alert).queryAllByRole('button')).toHaveLength(0);
+    expect(await within(card).findByText('Status check failed')).toBeInTheDocument();
     expect(
       within(alert).getByText(/verification job expired or the server restarted/i),
     ).toBeInTheDocument();
     expect(container.querySelector('.animate-spin')).toBeNull();
-    expect(within(alert).queryByText(/^queued for worker$/i)).not.toBeInTheDocument();
+    expect(within(card).queryByText(/^queued for worker$/i)).not.toBeInTheDocument();
     expect(pollCount).toBe(1);
 
     await new Promise((r) => setTimeout(r, 150));
@@ -280,15 +289,15 @@ describe('TestResultBox', () => {
 
     // Save without live verification remains available for partial checks.
     expect(
-      within(alert).getByRole('button', { name: /save without live verification/i }),
+      within(card).getByRole('button', { name: /save without live verification/i }),
     ).toBeInTheDocument();
 
     // Clicking Retry check re-queries the same job_id.
-    await user.click(within(alert).getByRole('button', { name: /retry check/i }));
+    await user.click(within(card).getByRole('button', { name: /retry check/i }));
     await waitFor(() => expect(pollCount).toBe(2));
 
     // Clicking Re-run connection test calls onRetry.
-    await user.click(within(alert).getByRole('button', { name: /re-run connection test/i }));
+    await user.click(within(card).getByRole('button', { name: /re-run connection test/i }));
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
@@ -317,8 +326,9 @@ describe('TestResultBox', () => {
       ],
     });
 
+    const card = screen.getByTestId('test-result-box');
     const alert = await screen.findByRole('alert');
-    expect(await within(alert).findByText('Status check failed')).toBeInTheDocument();
+    expect(await within(card).findByText('Status check failed')).toBeInTheDocument();
     expect(
       within(alert).getByText(/permission is required to check verification status/i),
     ).toBeInTheDocument();
@@ -381,8 +391,9 @@ describe('TestResultBox', () => {
       ],
     });
 
+    const card = screen.getByTestId('test-result-box');
     const alert = await screen.findByRole('alert');
-    expect(await within(alert).findByText('Status check failed')).toBeInTheDocument();
+    expect(await within(card).findByText('Status check failed')).toBeInTheDocument();
     expect(
       within(alert).getByText(/server could not return probe status after multiple attempts/i),
     ).toBeInTheDocument();
@@ -393,9 +404,11 @@ describe('TestResultBox', () => {
     expect(pollCount).toBe(3);
 
     shouldSucceed = true;
-    await user.click(within(alert).getByRole('button', { name: /retry check/i }));
+    await user.click(within(card).getByRole('button', { name: /retry check/i }));
     expect(await screen.findByText('Verification passed')).toBeInTheDocument();
-    expect(screen.getByRole('status')).toBeInTheDocument();
+    expect(card).not.toHaveAttribute('role');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent('Verification passed.');
   });
 
   it('shows timeout recovery state when wall-clock timeout elapses and restores focus on Dismiss', async () => {
@@ -455,7 +468,9 @@ describe('TestResultBox', () => {
     const queryClient = new QueryClient();
     const { container } = render(
       <QueryClientProvider client={queryClient}>
-        <Harness />
+        <LiveAnnouncerProvider>
+          <Harness />
+        </LiveAnnouncerProvider>
       </QueryClientProvider>,
     );
 
@@ -468,5 +483,118 @@ describe('TestResultBox', () => {
     await user.click(screen.getByRole('button', { name: /dismiss test result/i }));
     expect(screen.queryByText('Status check timed out')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /test row/i })).toHaveFocus();
+  });
+
+  it('announces polite transitions only on status changes without mutating role on the outer card or re-announcing identical poll ticks', async () => {
+    const jobId = '00000000-0000-4000-8099-000000000777';
+    let pollCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/probe-jobs/${jobId}`, () => {
+        pollCount += 1;
+        if (pollCount <= 2) {
+          return HttpResponse.json({
+            id: jobId,
+            target_kind: 'connection',
+            connector_kind: 'postgres',
+            status: 'leased',
+            lease_owner: 'worker-02',
+            steps: [{ name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 4 }],
+            created_at: '2026-12-21T00:00:00Z',
+          });
+        }
+        return HttpResponse.json({
+          id: jobId,
+          target_kind: 'connection',
+          connector_kind: 'postgres',
+          status: 'completed',
+          lease_owner: 'worker-02',
+          steps: [],
+          result: {
+            ok: true,
+            status: 'pass',
+            total_latency_ms: 52,
+            job_id: jobId,
+            worker_id: 'worker-02',
+            steps: [
+              { name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 4 },
+              { name: 'TLS & Credentials', status: 'pass', message: 'TLS OK', latency_ms: 18 },
+              { name: 'Read Access', status: 'pass', message: 'Read OK', latency_ms: 30 },
+            ],
+          },
+          created_at: '2026-12-21T00:00:00Z',
+          finished_at: '2026-12-21T00:00:01Z',
+        });
+      }),
+    );
+
+    renderTestResultBox(
+      {
+        ok: false,
+        status: 'warning',
+        total_latency_ms: 14,
+        job_id: jobId,
+        steps: [
+          { name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 4 },
+          {
+            name: 'Worker verification',
+            status: 'warning',
+            message: 'Queued for worker execution',
+            latency_ms: 10,
+          },
+        ],
+      },
+      { onDismiss: vi.fn(), onRetry: vi.fn() },
+    );
+
+    const card = screen.getByTestId('test-result-box');
+    const announcer = screen.getByTestId('live-announcer');
+
+    // Outer card is a static semantic section with no role attribute and no alert node during polite progress.
+    expect(card.tagName).toBe('SECTION');
+    expect(card).not.toHaveAttribute('role');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(announcer).toHaveTextContent('Partial check: queued for worker.');
+
+    // Transition to leased worker announces once; second identical leased poll tick does not alter text with NBSP.
+    await waitFor(() => {
+      expect(announcer.textContent).toBe('Partial check: running on worker worker-02.');
+    });
+    await waitFor(() => {
+      expect(pollCount).toBeGreaterThanOrEqual(2);
+    });
+    expect(announcer.textContent).not.toBe('Partial check: running on worker worker-02.\u00A0');
+    expect(card).not.toHaveAttribute('role');
+
+    // Final transition to pass announces Verification passed without mutating outer card role.
+    await waitFor(() => {
+      expect(announcer.textContent).toBe('Verification passed.');
+    });
+    expect(card).not.toHaveAttribute('role');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('renders fatal verification errors in a dedicated non-interactive role="alert" node separate from buttons', () => {
+    renderTestResultBox(
+      {
+        ok: false,
+        status: 'fatal',
+        total_latency_ms: 30,
+        steps: [
+          { name: 'Config Validation', status: 'pass', message: 'Syntax valid', latency_ms: 2 },
+          { name: 'TLS & Credentials', status: 'fatal', message: 'Auth failed', latency_ms: 28 },
+        ],
+      },
+      { onDismiss: vi.fn(), onRetry: vi.fn() },
+    );
+
+    const card = screen.getByTestId('test-result-box');
+    expect(card).not.toHaveAttribute('role');
+
+    const alert = screen.getByRole('alert');
+    expect(alert).not.toBe(card);
+    expect(within(alert).queryAllByRole('button')).toHaveLength(0);
+    expect(alert).toHaveTextContent(/verification failed: tls & credentials — auth failed/i);
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent('');
   });
 });

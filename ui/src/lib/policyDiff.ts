@@ -1,25 +1,119 @@
 import type {
+  PathRuleParam,
   PolicyColumnRule,
   PolicyDefinition,
   PolicyRowRule,
   PolicySubsettingConfig,
   PolicyTableRule,
+  TransformParams,
 } from '../api/types';
 import { formatClassificationLabel, formatColumnAction } from './presentation';
-import { formatRowOverrideSummary, formatTransformParamsForDiff } from './transformParams';
+import {
+  formatPathRuleActionForDiff,
+  formatRowOverrideSummary,
+  formatTransformParamsForDiff,
+} from './transformParams';
 
 export type ChangeType = 'added' | 'removed' | 'changed';
 
 export interface PolicyDiffEntry {
   changeType: ChangeType;
   table: string;
-  /** What changed within the table: `table`, `table mode`, `subsetting`, `column <name>`, `row rule` or `entity binding`. */
+  /** What changed within the table: `table`, `table mode`, `subsetting`, `column <name>`, `column <name> · path <path>`, `row rule` or `entity binding`. */
   target: string;
   before: string | null;
   after: string | null;
 }
 
+export interface PathRuleDiffEntry {
+  changeType: ChangeType;
+  path: string;
+  before: string | null;
+  after: string | null;
+}
+
 const key = (t: PolicyTableRule) => `${t.schema_name}.${t.table_name}`;
+
+function isSemiStructuredAction(action: PolicyColumnRule['action']): boolean {
+  return action === 'json_mask' || action === 'xml_mask';
+}
+
+function indexPathRules(
+  rules: readonly PathRuleParam[],
+): Array<{ lookupKey: string; displayPath: string; rule: PathRuleParam }> {
+  const counts = new Map<string, number>();
+  return rules.map((rule) => {
+    const seen = (counts.get(rule.path) ?? 0) + 1;
+    counts.set(rule.path, seen);
+    const displayPath = seen === 1 ? rule.path : `${rule.path} (#${seen})`;
+    return { lookupKey: displayPath, displayPath, rule };
+  });
+}
+
+/**
+ * Compute structured per-path diffs between two ordered `path_rules` lists.
+ */
+export function diffPathRules(
+  beforeRules: readonly PathRuleParam[],
+  afterRules: readonly PathRuleParam[],
+): PathRuleDiffEntry[] {
+  const prevIndexed = indexPathRules(beforeRules);
+  const nextIndexed = indexPathRules(afterRules);
+  const prevMap = new Map(prevIndexed.map((item) => [item.lookupKey, item]));
+  const nextMap = new Map(nextIndexed.map((item) => [item.lookupKey, item]));
+  const entries: PathRuleDiffEntry[] = [];
+
+  for (const item of prevIndexed) {
+    if (!nextMap.has(item.lookupKey)) {
+      entries.push({
+        changeType: 'removed',
+        path: item.displayPath,
+        before: formatPathRuleActionForDiff(item.rule),
+        after: null,
+      });
+    }
+  }
+
+  for (const item of nextIndexed) {
+    const prev = prevMap.get(item.lookupKey);
+    const afterDesc = formatPathRuleActionForDiff(item.rule);
+    if (!prev) {
+      entries.push({
+        changeType: 'added',
+        path: item.displayPath,
+        before: null,
+        after: afterDesc,
+      });
+    } else {
+      const beforeDesc = formatPathRuleActionForDiff(prev.rule);
+      if (beforeDesc !== afterDesc) {
+        entries.push({
+          changeType: 'changed',
+          path: item.displayPath,
+          before: beforeDesc,
+          after: afterDesc,
+        });
+      }
+    }
+  }
+
+  return entries;
+}
+
+function stripPathRules(params: TransformParams | null | undefined): TransformParams | null {
+  if (!params) return null;
+  const rest: TransformParams = { ...params };
+  delete rest.path_rules;
+  return Object.keys(rest).length > 0 ? rest : null;
+}
+
+function describeColumnWithoutPathRules(c: PolicyColumnRule): string {
+  const parts = [formatColumnAction(c.action), formatClassificationLabel(c.classification)];
+  if (c.entity_type) parts.push(`entity=${c.entity_type}`);
+  if (c.key_name) parts.push(`key=${c.key_name}`);
+  parts.push(...formatTransformParamsForDiff(stripPathRules(c.transform_params)));
+  return parts.join(' · ');
+}
 
 function describeSubsetting(s: PolicySubsettingConfig | null | undefined): string | null {
   if (!s) return null;
@@ -149,6 +243,44 @@ export function diffPolicyDefinitions(
           before: null,
           after: describeColumn(c),
         });
+      } else if (
+        isSemiStructuredAction(p.action) &&
+        isSemiStructuredAction(c.action) &&
+        p.action === c.action
+      ) {
+        const prevColBase = describeColumnWithoutPathRules(p);
+        const nextColBase = describeColumnWithoutPathRules(c);
+        if (prevColBase !== nextColBase) {
+          entries.push({
+            changeType: 'changed',
+            table: name,
+            target: `column ${col}`,
+            before: prevColBase,
+            after: nextColBase,
+          });
+        }
+        const prevPathRules = p.transform_params?.path_rules ?? [];
+        const nextPathRules = c.transform_params?.path_rules ?? [];
+        const pathDiffs = diffPathRules(prevPathRules, nextPathRules);
+        if (pathDiffs.length > 0) {
+          for (const pd of pathDiffs) {
+            entries.push({
+              changeType: pd.changeType,
+              table: name,
+              target: `column ${col} · path ${pd.path}`,
+              before: pd.before,
+              after: pd.after,
+            });
+          }
+        } else if (describeColumn(p) !== describeColumn(c)) {
+          entries.push({
+            changeType: 'changed',
+            table: name,
+            target: `column ${col} · path order`,
+            before: prevPathRules.map((r) => r.path).join(' → '),
+            after: nextPathRules.map((r) => r.path).join(' → '),
+          });
+        }
       } else if (describeColumn(p) !== describeColumn(c)) {
         entries.push({
           changeType: 'changed',

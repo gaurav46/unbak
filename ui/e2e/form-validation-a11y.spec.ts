@@ -250,4 +250,116 @@ test.describe('Form validation accessibility (WCAG 2.2)', () => {
     await expect(secretInput).toHaveValue('');
     await expect(secretInput).toBeFocused();
   });
+
+  test('Pipelines & Runs Clear run ID search button meets 24x24px target size without overlapping #run-lookup or overflowing at 320px, and returns focus on clear', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await signIn(page, 'casey.admin');
+
+    await page
+      .getByRole('navigation', { name: 'Primary navigation' })
+      .getByRole('link', { name: /pipelines & runs/i })
+      .click();
+    await expect(page).toHaveURL(/\/pipelines$/);
+
+    const lookupInput = page.locator('#run-lookup');
+    await lookupInput.fill('run-2026-0001');
+
+    const clearButton = page.locator('button[aria-label="Clear run ID search"]');
+    await expect(clearButton).toBeVisible();
+
+    for (const viewport of [
+      { width: 1280, height: 800 },
+      { width: 320, height: 640 },
+    ]) {
+      await page.setViewportSize(viewport);
+      await waitForTransitionsSettled(page);
+
+      const [inputBox, clearBox] = await Promise.all([
+        lookupInput.boundingBox(),
+        clearButton.boundingBox(),
+      ]);
+      expect(inputBox).not.toBeNull();
+      expect(clearBox).not.toBeNull();
+
+      expect(clearBox!.width).toBeGreaterThanOrEqual(24);
+      expect(clearBox!.height).toBeGreaterThanOrEqual(24);
+
+      const intersects =
+        clearBox!.x < inputBox!.x + inputBox!.width &&
+        clearBox!.x + clearBox!.width > inputBox!.x &&
+        clearBox!.y < inputBox!.y + inputBox!.height &&
+        clearBox!.y + clearBox!.height > inputBox!.y;
+      expect(
+        intersects,
+        `viewport=${viewport.width}x${viewport.height} input=${JSON.stringify(inputBox)} clear=${JSON.stringify(clearBox)}`,
+      ).toBe(false);
+
+      const hasHorizontalOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth,
+      );
+      expect(hasHorizontalOverflow).toBe(false);
+    }
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expectZeroAxeViolations(page, 'main#main-content');
+    await setTheme(page, 'Dark');
+    await expectZeroAxeViolations(page, 'main#main-content');
+
+    await clearButton.click();
+    await expect(lookupInput).toHaveValue('');
+    await expect(lookupInput).toBeFocused();
+  });
+
+  test('TransformPresetDrawer Clear link group button meets 24x24px target size without overlapping the input and returns focus inside ModalDialog', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await signIn(page, 'casey.admin');
+
+    await page
+      .getByRole('navigation', { name: 'Primary navigation' })
+      .getByRole('link', { name: /policy editor/i })
+      .click();
+    await expect(page).toHaveURL(/\/policies$/);
+
+    await page
+      .getByRole('button', { name: /^configure parameters for /i })
+      .first()
+      .click();
+    const transformDrawer = page.getByTestId('transform-preset-drawer');
+    await expect(transformDrawer).toBeVisible();
+
+    const actionSelect = transformDrawer.getByRole('combobox', { name: 'Action' });
+    await actionSelect.selectOption('fake');
+
+    const linkGroupInput = transformDrawer.getByLabel('Link group', { exact: true });
+    await linkGroupInput.fill('patient_identity');
+
+    const clearButton = transformDrawer.locator('button[aria-label="Clear link group"]');
+    await expect(clearButton).toBeVisible();
+
+    const [inputBox, clearBox] = await Promise.all([
+      linkGroupInput.boundingBox(),
+      clearButton.boundingBox(),
+    ]);
+    expect(inputBox).not.toBeNull();
+    expect(clearBox).not.toBeNull();
+    expect(clearBox!.width).toBeGreaterThanOrEqual(24);
+    expect(clearBox!.height).toBeGreaterThanOrEqual(24);
+
+    const intersects =
+      clearBox!.x < inputBox!.x + inputBox!.width &&
+      clearBox!.x + clearBox!.width > inputBox!.x &&
+      clearBox!.y < inputBox!.y + inputBox!.height &&
+      clearBox!.y + clearBox!.height > inputBox!.y;
+    expect(intersects).toBe(false);
+
+    await clearButton.click();
+    await expect(linkGroupInput).toHaveValue('');
+    await expect(linkGroupInput).toBeFocused();
+  });
 });
