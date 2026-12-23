@@ -9933,7 +9933,6 @@ impl MetadataStore for InMemoryStore {
             }
             None => (None, None, false, None),
         };
-        let post_job_scripts = validate_and_normalize_post_job_scripts(&req.post_job_scripts)?;
         let pipeline = self
             .audited_write(|guard| {
                 let policy = guard.validate_pipeline_write_bindings(
@@ -9943,6 +9942,15 @@ impl MetadataStore for InMemoryStore {
                     req.policy_version,
                     req.target_mode,
                 )?;
+                let sink = guard
+                    .sinks
+                    .get(&req.sink_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "sink",
+                        id: req.sink_id.to_string(),
+                    })?;
+                let post_job_scripts =
+                    validate_and_normalize_post_job_scripts(&req.post_job_scripts, sink)?;
                 if guard.pipelines.values().any(|p| p.name == req.name) {
                     return Err(ServerError::Conflict(format!(
                         "pipeline `{}` already exists",
@@ -10082,6 +10090,23 @@ impl MetadataStore for InMemoryStore {
                 policy_version,
                 target_mode,
             )?;
+            if !source.post_job_scripts.is_empty() {
+                let target_sink =
+                    guard
+                        .sinks
+                        .get(&sink_id)
+                        .ok_or_else(|| ServerError::NotFound {
+                            resource: "sink",
+                            id: sink_id.to_string(),
+                        })?;
+                for script in &source.post_job_scripts {
+                    validate_clickhouse_post_job_script_sql(
+                        &script.name,
+                        &script.sql,
+                        target_sink,
+                    )?;
+                }
+            }
             if guard.pipelines.values().any(|p| p.name == trimmed_name) {
                 return Err(ServerError::Conflict(format!(
                     "pipeline `{trimmed_name}` already exists"
@@ -10220,10 +10245,6 @@ impl MetadataStore for InMemoryStore {
     ) -> Result<Pipeline> {
         let parsed_incoming_cron = parse_incoming_schedule_cron(req.schedule_cron)?;
         let parsed_incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone)?;
-        let validated_incoming_scripts = match req.post_job_scripts {
-            Some(ref scripts) => Some(validate_and_normalize_post_job_scripts(scripts)?),
-            None => None,
-        };
 
         let now = Timestamp::now();
         let (updated, script_audit_events) = self
@@ -10347,6 +10368,32 @@ impl MetadataStore for InMemoryStore {
                     next_policy_version,
                     next_target_mode,
                 )?;
+                let target_sink =
+                    guard
+                        .sinks
+                        .get(&next_sink_id)
+                        .ok_or_else(|| ServerError::NotFound {
+                            resource: "sink",
+                            id: next_sink_id.to_string(),
+                        })?;
+                let validated_incoming_scripts = match req.post_job_scripts {
+                    Some(ref scripts) => Some(validate_and_normalize_post_job_scripts(
+                        scripts,
+                        target_sink,
+                    )?),
+                    None => {
+                        if next_sink_id != existing.sink_id {
+                            for script in &existing.post_job_scripts {
+                                validate_clickhouse_post_job_script_sql(
+                                    &script.name,
+                                    &script.sql,
+                                    target_sink,
+                                )?;
+                            }
+                        }
+                        None
+                    }
+                };
 
                 let next_retry_max_attempts = req
                     .retry_max_attempts
@@ -15026,8 +15073,31 @@ impl InMemoryStore {
     }
 }
 
+fn validate_clickhouse_post_job_script_sql(
+    script_name: &str,
+    sql: &str,
+    sink: &SinkRecord,
+) -> Result<()> {
+    if !sink.kind.eq_ignore_ascii_case("clickhouse") {
+        return Ok(());
+    }
+    let allowed_database = sink
+        .config
+        .get("database")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|db| !db.is_empty());
+    unbak_core::validate_clickhouse_post_commit_sql(sql, allowed_database).map_err(|err| {
+        ServerError::Validation(format!(
+            "post-job script `{script_name}` SQL rejected for ClickHouse sink: {err}"
+        ))
+    })?;
+    Ok(())
+}
+
 fn validate_and_normalize_post_job_scripts(
     inputs: &[PostJobScriptInput],
+    sink: &SinkRecord,
 ) -> Result<Vec<PostJobScript>> {
     if inputs.len() > MAX_POST_JOB_SCRIPTS_PER_PIPELINE {
         return Err(ServerError::Validation(format!(
@@ -15069,6 +15139,7 @@ fn validate_and_normalize_post_job_scripts(
                 "post-job script `{name}` timeout_secs must be in 1..={MAX_POST_JOB_SCRIPT_TIMEOUT_SECS}"
             )));
         }
+        validate_clickhouse_post_job_script_sql(name, &input.sql, sink)?;
         let id = input.id.unwrap_or_else(Uuid::new_v4);
         if !seen_ids.insert(id) {
             return Err(ServerError::Validation(format!(
@@ -29825,8 +29896,8 @@ mod tests {
                         },
                         PostJobScriptInput {
                             id: None,
-                            name: "Grant read roles".to_owned(),
-                            sql: "GRANT SELECT ON analytics.* TO bi_readers;".to_owned(),
+                            name: "Optimize orders table".to_owned(),
+                            sql: "OPTIMIZE TABLE analytics.orders FINAL;".to_owned(),
                             enabled: false,
                             timeout_secs: 60,
                             on_failure: PostJobFailurePolicy::WarnContinue,
@@ -30038,6 +30109,203 @@ mod tests {
                 "audit metadata must not leak SQL bodies or credentials: {serialized}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn clickhouse_post_job_scripts_reject_dangerous_sql_on_create_and_update() {
+        let store = InMemoryStore::new();
+        let operator = mk_fast_user(&store, "op-ch-sqli", vec![Role::Operator]).await;
+        let steward = mk_fast_user(&store, "steward-ch-sqli", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "approver-ch-sqli", vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &operator,
+                CreateConnectionRequest {
+                    name: "ch-sqli-src".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({ "host": "localhost", "port": 5432 }),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let ch_sink = store
+            .create_sink(
+                &operator,
+                CreateSinkRequest {
+                    name: "ch-sqli-sink".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({ "endpoint": "http://localhost:8123", "database": "analytics" }),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create clickhouse sink");
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "ch-sqli-policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: ch_sink.id,
+                    description: "ch sqli guard test policy".to_owned(),
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("create policy");
+        let pv = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_single_col_policy_def(
+                        "public",
+                        "orders",
+                        "id",
+                        Some(ClassificationLabel::Public),
+                        ColumnAction::Keep,
+                    ),
+                },
+            )
+            .await
+            .expect("create policy version");
+        store
+            .submit_policy_version(&steward, policy.id, pv.version)
+            .await
+            .expect("submit policy version");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "ok".to_owned(),
+                },
+            )
+            .await
+            .expect("approve policy version");
+
+        // 1. Dangerous scripts must be rejected on create_pipeline with Validation (HTTP 422).
+        let dangerous_scripts = [
+            "SELECT 'unbak_clickhouse_marker'; DROP TABLE IF EXISTS unbak_nonexistent_marker_tbl; SELECT * FROM url('http://127.0.0.1:1/unbak-marker', 'RawBLOB');",
+            "DROP TABLE IF EXISTS analytics.orders;",
+            "SYSTEM REFRESH VIEW other_db.mv_orders;",
+            "GRANT SELECT ON analytics.* TO bi_readers;",
+            "SELECT * FROM s3('https://example.invalid/data.parquet');",
+            "SELECT * FROM remote('127.0.0.1:9000', 'system', 'tables');",
+            "SELECT * FROM file('/etc/passwd', 'LineAsString');",
+            "/* bypass */ SELECT * FROM `url` ('http://127.0.0.1:1/marker', 'RawBLOB');",
+        ];
+        for (idx, sql) in dangerous_scripts.iter().enumerate() {
+            let err = store
+                .create_pipeline(
+                    &operator,
+                    CreatePipelineRequest {
+                        name: format!("ch-sqli-bad-{idx}"),
+                        connection_id: conn.id,
+                        sink_id: ch_sink.id,
+                        policy_id: policy.id,
+                        policy_version: pv.version,
+                        target_mode: TargetMode::Raw,
+                        drift_policy: Some(DriftPolicy::Warn),
+                        schedule_cron: None,
+                        schedule_timezone: None,
+                        retry_max_attempts: None,
+                        retry_initial_delay_secs: None,
+                        retry_max_delay_secs: None,
+                        retry_backoff_multiplier: None,
+                        post_job_scripts: vec![PostJobScriptInput {
+                            id: None,
+                            name: "Bad Script".to_owned(),
+                            sql: (*sql).to_owned(),
+                            enabled: true,
+                            timeout_secs: 60,
+                            on_failure: PostJobFailurePolicy::FailRun,
+                        }],
+                    },
+                )
+                .await
+                .expect_err(&format!("expected create_pipeline rejection for: {sql}"));
+            assert!(
+                matches!(err, ServerError::Validation(_)),
+                "expected Validation (HTTP 422) for `{sql}`, got: {err:?}"
+            );
+            assert_eq!(
+                err.status_code(),
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+
+        // 2. Pipelines without post_job_scripts remain unaffected.
+        let pipeline = store
+            .create_pipeline(
+                &operator,
+                CreatePipelineRequest {
+                    name: "ch-sqli-clean".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: ch_sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    post_job_scripts: Vec::new(),
+                },
+            )
+            .await
+            .expect("create clean pipeline without post-job scripts");
+
+        // 3. Dangerous scripts must also be rejected on update_pipeline (PATCH /api/pipelines/{id}),
+        //    even when marked enabled = false.
+        let patch_err = store
+            .update_pipeline(
+                &operator,
+                pipeline.id,
+                UpdatePipelineRequest {
+                    post_job_scripts: Some(vec![PostJobScriptInput {
+                        id: None,
+                        name: "Disabled Evil".to_owned(),
+                        sql: "DROP TABLE IF EXISTS analytics.orders;".to_owned(),
+                        enabled: false,
+                        timeout_secs: 60,
+                        on_failure: PostJobFailurePolicy::FailRun,
+                    }]),
+                    ..UpdatePipelineRequest::default()
+                },
+            )
+            .await
+            .expect_err("PATCH with dangerous disabled script must fail");
+        assert!(matches!(patch_err, ServerError::Validation(_)));
+
+        // 4. Valid allowlisted ClickHouse maintenance SQL succeeds on update_pipeline.
+        let updated = store
+            .update_pipeline(
+                &operator,
+                pipeline.id,
+                UpdatePipelineRequest {
+                    post_job_scripts: Some(vec![PostJobScriptInput {
+                        id: None,
+                        name: "Refresh Views".to_owned(),
+                        sql: "SYSTEM REFRESH VIEW analytics.mv_orders; OPTIMIZE TABLE analytics.orders FINAL;".to_owned(),
+                        enabled: true,
+                        timeout_secs: 60,
+                        on_failure: PostJobFailurePolicy::FailRun,
+                    }]),
+                    ..UpdatePipelineRequest::default()
+                },
+            )
+            .await
+            .expect("PATCH with allowlisted ClickHouse SQL succeeds");
+        assert_eq!(updated.post_job_scripts.len(), 1);
     }
 
     #[test]

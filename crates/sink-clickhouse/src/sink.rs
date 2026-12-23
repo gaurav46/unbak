@@ -18,7 +18,7 @@ use unbak_core::{
     BudgetPermit, CommitInfo, Ctx, Error, MAX_BUDGET_CAPACITY, Partition, PartitionWrite,
     PostCommitSqlOutcome, PostCommitSqlRequest, Result, RunId, SendableBatchStream, Sensitive,
     Sink, StageHandle, TableId, TargetSchema, TypeMapper, WriteMode, Zeroizing,
-    validate_commit_writes,
+    validate_clickhouse_post_commit_sql, validate_commit_writes,
 };
 
 use crate::native::{AppendBoundedOutcome, CachedNativeSchema, PreparedNativeBlock};
@@ -98,6 +98,18 @@ pub struct ClickHouseConfig {
     /// [`Sink::prepare`], [`Sink::commit`], and [`Sink::abort`]. Falls back to
     /// `insert_credentials` when `None`.
     pub commit_credentials: Option<ClickHouseCredentials>,
+    /// Optional least-privilege credentials used exclusively for [`Sink::execute_post_commit_sql`].
+    ///
+    /// When `None` and `insert_credentials` or `commit_credentials` is configured, post-commit SQL
+    /// execution is rejected unless `allow_commit_credentials_for_post_commit_sql` is explicitly
+    /// set to `true`.
+    pub post_commit_credentials: Option<ClickHouseCredentials>,
+    /// Whether ClickHouse post-commit SQL execution is enabled for this sink (default `false`).
+    pub post_commit_sql_enabled: bool,
+    /// Explicit opt-in allowing [`Sink::execute_post_commit_sql`] to fall back to
+    /// `commit_credentials` (or `insert_credentials`) when `post_commit_credentials` is `None`
+    /// (default `false`).
+    pub allow_commit_credentials_for_post_commit_sql: bool,
     /// Maximum encoded Native block size in bytes (enforced alongside `ctx.budget()`).
     pub batch_budget_bytes: usize,
     /// Target byte size for coalescing multiple encoded Native blocks into a single HTTP `INSERT`
@@ -133,6 +145,9 @@ impl ClickHouseConfig {
             database: database.into(),
             insert_credentials: None,
             commit_credentials: None,
+            post_commit_credentials: None,
+            post_commit_sql_enabled: false,
+            allow_commit_credentials_for_post_commit_sql: false,
             batch_budget_bytes: DEFAULT_BATCH_BUDGET_BYTES,
             target_insert_bytes: DEFAULT_TARGET_INSERT_BYTES,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -153,6 +168,28 @@ impl ClickHouseConfig {
     #[must_use]
     pub fn with_commit_credentials(mut self, credentials: ClickHouseCredentials) -> Self {
         self.commit_credentials = Some(credentials);
+        self
+    }
+
+    /// Attach dedicated least-privilege credentials for [`Sink::execute_post_commit_sql`].
+    #[must_use]
+    pub fn with_post_commit_credentials(mut self, credentials: ClickHouseCredentials) -> Self {
+        self.post_commit_credentials = Some(credentials);
+        self
+    }
+
+    /// Enable or disable ClickHouse post-commit SQL execution (default `false`).
+    #[must_use]
+    pub const fn with_post_commit_sql_enabled(mut self, enabled: bool) -> Self {
+        self.post_commit_sql_enabled = enabled;
+        self
+    }
+
+    /// Explicitly allow [`Sink::execute_post_commit_sql`] to reuse `commit_credentials` when
+    /// `post_commit_credentials` is not configured (default `false`).
+    #[must_use]
+    pub const fn with_allow_commit_credentials_for_post_commit_sql(mut self, allow: bool) -> Self {
+        self.allow_commit_credentials_for_post_commit_sql = allow;
         self
     }
 
@@ -197,6 +234,7 @@ impl ClickHouseConfig {
 enum CredentialRole {
     Insert,
     Commit,
+    PostCommit,
 }
 
 fn validate_credentials_headers(creds: &ClickHouseCredentials) -> Result<()> {
@@ -585,6 +623,9 @@ impl ClickHouseSink {
         if let Some(creds) = &config.commit_credentials {
             validate_credentials_headers(creds)?;
         }
+        if let Some(creds) = &config.post_commit_credentials {
+            validate_credentials_headers(creds)?;
+        }
 
         let client = Client::builder()
             .timeout(config.request_timeout)
@@ -649,14 +690,38 @@ impl ClickHouseSink {
         Ok(stage)
     }
 
-    fn credentials_for(&self, role: CredentialRole) -> Option<&ClickHouseCredentials> {
+    fn credentials_for(
+        &self,
+        role: CredentialRole,
+        context: &'static str,
+    ) -> Result<Option<&ClickHouseCredentials>> {
         match role {
-            CredentialRole::Insert => self.config.insert_credentials.as_ref(),
-            CredentialRole::Commit => self
+            CredentialRole::Insert => Ok(self.config.insert_credentials.as_ref()),
+            CredentialRole::Commit => Ok(self
                 .config
                 .commit_credentials
                 .as_ref()
-                .or(self.config.insert_credentials.as_ref()),
+                .or(self.config.insert_credentials.as_ref())),
+            CredentialRole::PostCommit => {
+                if let Some(creds) = self.config.post_commit_credentials.as_ref() {
+                    Ok(Some(creds))
+                } else if self.config.allow_commit_credentials_for_post_commit_sql {
+                    Ok(self
+                        .config
+                        .commit_credentials
+                        .as_ref()
+                        .or(self.config.insert_credentials.as_ref()))
+                } else if self.config.commit_credentials.is_some()
+                    || self.config.insert_credentials.is_some()
+                {
+                    Err(Error::data(
+                        context,
+                        "ClickHouse post-commit SQL requires dedicated least-privilege post_commit_credentials (or explicit allow_commit_credentials_for_post_commit_sql opt-in)",
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
         }
     }
 
@@ -666,7 +731,7 @@ impl ClickHouseSink {
         role: CredentialRole,
         context: &'static str,
     ) -> Result<reqwest::RequestBuilder> {
-        if let Some(creds) = self.credentials_for(role) {
+        if let Some(creds) = self.credentials_for(role, context)? {
             let user_val = HeaderValue::from_str(&creds.username).map_err(|_| {
                 Error::data(context, "ClickHouse username contains invalid header bytes")
             })?;
@@ -1410,6 +1475,12 @@ impl Sink for ClickHouseSink {
         request: &PostCommitSqlRequest,
     ) -> Result<PostCommitSqlOutcome> {
         const CONTEXT: &str = "sink-clickhouse::post_commit_sql";
+        if !self.config.post_commit_sql_enabled {
+            return Err(Error::data(
+                CONTEXT,
+                "ClickHouse post-commit SQL execution is disabled for this sink",
+            ));
+        }
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -1420,13 +1491,11 @@ impl Sink for ClickHouseSink {
             ));
         }
 
-        let statements = split_sql_statements(&request.sql);
-        if statements.is_empty() {
-            return Err(Error::data(
-                CONTEXT,
-                "post-commit SQL script contains no executable statements",
-            ));
-        }
+        // Verify credential role separation before validating or dispatching SQL.
+        let _ = self.credentials_for(CredentialRole::PostCommit, CONTEXT)?;
+
+        let statements =
+            validate_clickhouse_post_commit_sql(&request.sql, Some(&self.config.database))?;
 
         let stmt_count = statements.len();
         tracing::info!(
@@ -1441,7 +1510,7 @@ impl Sink for ClickHouseSink {
 
         let run_future = async {
             for stmt in statements {
-                self.execute_ddl(ctx, stmt, CredentialRole::Commit, CONTEXT, true)
+                self.execute_ddl(ctx, stmt, CredentialRole::PostCommit, CONTEXT, true)
                     .await?;
             }
             Ok::<(), Error>(())
@@ -1463,115 +1532,6 @@ impl Sink for ClickHouseSink {
             )),
         }
     }
-}
-
-/// Split a SQL script into non-empty top-level statements separated by `;`, ignoring semicolons
-/// inside single-quoted literals, double-quoted/backtick identifiers, and `--` / `/* */` comments.
-fn split_sql_statements(sql: &str) -> Vec<String> {
-    let mut statements = Vec::new();
-    let mut current = String::new();
-    let mut chars = sql.chars().peekable();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut in_backtick = false;
-    let mut in_line_comment = false;
-    let mut in_block_comment = false;
-
-    while let Some(ch) = chars.next() {
-        if in_line_comment {
-            if ch == '\n' {
-                in_line_comment = false;
-                current.push(ch);
-            }
-            continue;
-        }
-        if in_block_comment {
-            if ch == '*' && chars.peek() == Some(&'/') {
-                let _ = chars.next();
-                in_block_comment = false;
-                current.push(' ');
-            }
-            continue;
-        }
-        if in_single {
-            current.push(ch);
-            if ch == '\\' {
-                if let Some(escaped) = chars.next() {
-                    current.push(escaped);
-                }
-            } else if ch == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    if let Some(doubled) = chars.next() {
-                        current.push(doubled);
-                    }
-                } else {
-                    in_single = false;
-                }
-            }
-            continue;
-        }
-        if in_double {
-            current.push(ch);
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    if let Some(doubled) = chars.next() {
-                        current.push(doubled);
-                    }
-                } else {
-                    in_double = false;
-                }
-            }
-            continue;
-        }
-        if in_backtick {
-            current.push(ch);
-            if ch == '`' {
-                in_backtick = false;
-            }
-            continue;
-        }
-
-        if ch == '-' && chars.peek() == Some(&'-') {
-            let _ = chars.next();
-            in_line_comment = true;
-            continue;
-        }
-        if ch == '/' && chars.peek() == Some(&'*') {
-            let _ = chars.next();
-            in_block_comment = true;
-            continue;
-        }
-        if ch == '\'' {
-            in_single = true;
-            current.push(ch);
-            continue;
-        }
-        if ch == '"' {
-            in_double = true;
-            current.push(ch);
-            continue;
-        }
-        if ch == '`' {
-            in_backtick = true;
-            current.push(ch);
-            continue;
-        }
-        if ch == ';' {
-            let trimmed = current.trim();
-            if !trimmed.is_empty() {
-                statements.push(trimmed.to_owned());
-            }
-            current.clear();
-            continue;
-        }
-        current.push(ch);
-    }
-
-    let trimmed = current.trim();
-    if !trimmed.is_empty() {
-        statements.push(trimmed.to_owned());
-    }
-    statements
 }
 
 async fn execute_insert_request(
@@ -2558,7 +2518,7 @@ INSERT INTO demo_users VALUES ('a;b', 'it''s;fine');
 SYSTEM REFRESH VIEW mv_one;
 SYSTEM REFRESH VIEW mv_two;
 ";
-        let stmts = split_sql_statements(sql);
+        let stmts = unbak_core::split_sql_statements(sql).expect("split");
         assert_eq!(stmts.len(), 3);
         assert_eq!(
             stmts[0],
@@ -2602,17 +2562,20 @@ SYSTEM REFRESH VIEW mv_two;
             }
         });
 
+        let ephemeral_pw = format!(
+            "ch-test-{}",
+            std::hash::BuildHasher::hash_one(
+                &std::collections::hash_map::RandomState::new(),
+                std::time::SystemTime::now()
+            )
+        );
         let cfg = ClickHouseConfig::new(format!("http://{addr}"), "staging_orders")
-            .with_commit_credentials(ClickHouseCredentials::new(
-                "unbak_committer",
-                format!(
-                    "ch-test-{}",
-                    std::hash::BuildHasher::hash_one(
-                        &std::collections::hash_map::RandomState::new(),
-                        std::time::SystemTime::now()
-                    )
-                ),
-            ));
+            .with_commit_credentials(ClickHouseCredentials::new("unbak_committer", &ephemeral_pw))
+            .with_post_commit_credentials(ClickHouseCredentials::new(
+                "unbak_post_commit",
+                &ephemeral_pw,
+            ))
+            .with_post_commit_sql_enabled(true);
         let sink = ClickHouseSink::new(cfg).expect("sink");
         let budget = Arc::new(ByteBudget::new(64 * 1024).expect("budget"));
         let ctx = Ctx::new(
@@ -2626,7 +2589,8 @@ SYSTEM REFRESH VIEW mv_two;
                 &ctx,
                 &PostCommitSqlRequest {
                     script_name: "Refresh Views".to_owned(),
-                    sql: "SYSTEM REFRESH VIEW mv_a;\nSYSTEM REFRESH VIEW mv_b;".to_owned(),
+                    sql: "SYSTEM REFRESH VIEW mv_a;\nSYSTEM REFRESH VIEW staging_orders.mv_b;"
+                        .to_owned(),
                     timeout: Duration::from_secs(5),
                     commit_id: "ch-exchange-1".to_owned(),
                 },
@@ -2639,8 +2603,8 @@ SYSTEM REFRESH VIEW mv_two;
             .execute_post_commit_sql(
                 &ctx,
                 &PostCommitSqlRequest {
-                    script_name: "Bad SQL".to_owned(),
-                    sql: "SELECT FROM broken".to_owned(),
+                    script_name: "Missing View".to_owned(),
+                    sql: "SYSTEM REFRESH VIEW mv_missing".to_owned(),
                     timeout: Duration::from_secs(5),
                     commit_id: "ch-exchange-1".to_owned(),
                 },
@@ -2661,7 +2625,7 @@ SYSTEM REFRESH VIEW mv_two;
                 &cancel_ctx,
                 &PostCommitSqlRequest {
                     script_name: "Cancelled".to_owned(),
-                    sql: "SELECT 1".to_owned(),
+                    sql: "SYSTEM REFRESH VIEW mv_a".to_owned(),
                     timeout: Duration::from_secs(5),
                     commit_id: "ch-exchange-1".to_owned(),
                 },
@@ -2673,8 +2637,121 @@ SYSTEM REFRESH VIEW mv_two;
         server.await.expect("server join");
         let captured = received.lock().expect("lock");
         assert_eq!(captured.len(), 3);
-        assert!(captured[0].0.contains("x-clickhouse-user: unbak_committer"));
+        assert!(
+            captured[0]
+                .0
+                .contains("x-clickhouse-user: unbak_post_commit")
+        );
+        assert!(!captured[0].0.contains("unbak_committer"));
         assert_eq!(captured[0].1, "SYSTEM REFRESH VIEW mv_a");
-        assert_eq!(captured[1].1, "SYSTEM REFRESH VIEW mv_b");
+        assert_eq!(captured[1].1, "SYSTEM REFRESH VIEW staging_orders.mv_b");
+    }
+
+    #[tokio::test]
+    async fn execute_post_commit_sql_rejects_disabled_commit_creds_and_dangerous_sql() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+        use unbak_core::ByteBudget;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            loop {
+                if listener.accept().await.is_ok() {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let budget = Arc::new(ByteBudget::new(64 * 1024).expect("budget"));
+        let ctx = Ctx::new(RunId::new("run-guard"), budget, CancellationToken::new());
+
+        // 1. Default ClickHouseConfig has post_commit_sql_enabled = false and must reject.
+        let default_cfg =
+            ClickHouseConfig::new(format!("http://{addr}"), "analytics").with_commit_credentials(
+                ClickHouseCredentials::new("unbak_committer", "ephemeral-commit-key"),
+            );
+        let default_sink = ClickHouseSink::new(default_cfg).expect("default sink");
+        let disabled_err = default_sink
+            .execute_post_commit_sql(
+                &ctx,
+                &PostCommitSqlRequest {
+                    script_name: "Default Disabled".to_owned(),
+                    sql: "SYSTEM REFRESH VIEW analytics.mv_orders;".to_owned(),
+                    timeout: Duration::from_secs(5),
+                    commit_id: "ch-exchange-1".to_owned(),
+                },
+            )
+            .await
+            .expect_err("disabled by default must fail");
+        assert!(disabled_err.to_string().contains("disabled"));
+
+        // 2. Opting into post_commit_sql_enabled without dedicated post_commit_credentials must
+        //    refuse to reuse privileged commit_credentials by default.
+        let commit_only_cfg = ClickHouseConfig::new(format!("http://{addr}"), "analytics")
+            .with_commit_credentials(ClickHouseCredentials::new(
+                "unbak_committer",
+                "ephemeral-commit-key",
+            ))
+            .with_post_commit_sql_enabled(true);
+        let commit_only_sink = ClickHouseSink::new(commit_only_cfg).expect("commit_only sink");
+        let creds_err = commit_only_sink
+            .execute_post_commit_sql(
+                &ctx,
+                &PostCommitSqlRequest {
+                    script_name: "Missing PostCommit Creds".to_owned(),
+                    sql: "SYSTEM REFRESH VIEW analytics.mv_orders;".to_owned(),
+                    timeout: Duration::from_secs(5),
+                    commit_id: "ch-exchange-1".to_owned(),
+                },
+            )
+            .await
+            .expect_err("reusing commit creds without opt-in must fail");
+        assert!(creds_err.to_string().contains("post_commit_credentials"));
+
+        // 3. Even when opted in with dedicated credentials, dangerous DDL, cross-database
+        //    references, and external table functions must be rejected before any HTTP call.
+        let opted_in_cfg = ClickHouseConfig::new(format!("http://{addr}"), "analytics")
+            .with_post_commit_credentials(ClickHouseCredentials::new(
+                "unbak_post_commit",
+                "ephemeral-post-commit-key",
+            ))
+            .with_post_commit_sql_enabled(true);
+        let opted_in_sink = ClickHouseSink::new(opted_in_cfg).expect("opted_in sink");
+
+        let dangerous_scripts = [
+            "SELECT 'unbak_clickhouse_marker'; DROP TABLE IF EXISTS unbak_nonexistent_marker_tbl; SELECT * FROM url('http://127.0.0.1:1/unbak-marker', 'RawBLOB');",
+            "DROP TABLE IF EXISTS analytics.orders;",
+            "SYSTEM REFRESH VIEW other_db.mv_orders;",
+            "GRANT SELECT ON analytics.* TO bi_readers;",
+            "SELECT * FROM s3('https://example.invalid/data.parquet');",
+            "SELECT * FROM remote('127.0.0.1:9000', 'system', 'tables');",
+            "SELECT * FROM file('/etc/passwd', 'LineAsString');",
+            "SELECT * FROM `url` /* bypass */ ('http://127.0.0.1:1/marker', 'RawBLOB');",
+        ];
+        for sql in dangerous_scripts {
+            let err = opted_in_sink
+                .execute_post_commit_sql(
+                    &ctx,
+                    &PostCommitSqlRequest {
+                        script_name: "Malicious".to_owned(),
+                        sql: sql.to_owned(),
+                        timeout: Duration::from_secs(5),
+                        commit_id: "ch-exchange-1".to_owned(),
+                    },
+                )
+                .await
+                .expect_err(&format!("expected sink rejection for: {sql}"));
+            assert_eq!(err.kind(), unbak_core::ErrorKind::Data);
+        }
+
+        srv.abort();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "zero HTTP requests must be sent to ClickHouse for disabled/unauthorized/malicious post-commit SQL"
+        );
     }
 }

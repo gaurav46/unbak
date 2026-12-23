@@ -1048,3 +1048,120 @@ async fn update_pipeline_supports_optional_drift_policy_and_audits_it() {
         "mismatched target_mode should fail with 422: {err_body}"
     );
 }
+
+#[tokio::test]
+async fn clickhouse_post_job_scripts_http_rejects_dangerous_sql_and_allows_maintenance() {
+    let fx = setup_fixture().await;
+
+    // 1. POST /api/pipelines as operator (pipelines:manage) with destructive DDL + url() must be
+    //    rejected with HTTP 422 instead of HTTP 201.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "ch-sqli-http-reject",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "post_job_scripts": [{
+                "name": "Exploit attempt",
+                "sql": "SELECT 'unbak_clickhouse_marker'; DROP TABLE IF EXISTS unbak_nonexistent_marker_tbl; SELECT * FROM url('http://127.0.0.1:1/unbak-marker', 'RawBLOB');",
+                "enabled": true,
+                "timeout_secs": 60,
+                "on_failure": "fail_run"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "dangerous ClickHouse post-job SQL must be rejected with 422: {body}"
+    );
+
+    // 2. Cross-database maintenance statement must also be rejected with HTTP 422.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "ch-cross-db-http-reject",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "post_job_scripts": [{
+                "name": "Cross-db refresh",
+                "sql": "SYSTEM REFRESH VIEW other_db.mv_orders;",
+                "enabled": true,
+                "timeout_secs": 60,
+                "on_failure": "fail_run"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "cross-database ClickHouse post-job SQL must be rejected with 422: {body}"
+    );
+
+    // 3. Valid allowlisted ClickHouse maintenance SQL scoped to synth_db succeeds with HTTP 201.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "ch-valid-http-post-job",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "post_job_scripts": [{
+                "name": "Refresh views",
+                "sql": "SYSTEM REFRESH VIEW synth_db.mv_orders;",
+                "enabled": true,
+                "timeout_secs": 60,
+                "on_failure": "fail_run"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "allowlisted ClickHouse post-job SQL should succeed: {body}"
+    );
+    let created: Pipeline = serde_json::from_value(body).expect("created pipeline");
+
+    // 4. PATCH /api/pipelines/{id} with dangerous SQL must be rejected with HTTP 422.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", created.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "post_job_scripts": [{
+                "name": "Exfil attempt",
+                "sql": "SELECT * FROM s3('https://example.invalid/data.parquet');",
+                "enabled": true,
+                "timeout_secs": 60,
+                "on_failure": "fail_run"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "PATCH with external table function must be rejected with 422: {body}"
+    );
+}
