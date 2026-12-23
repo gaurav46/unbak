@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
@@ -416,8 +416,8 @@ pub async fn hash_password_async(password: ZeroizingSecret) -> Result<String> {
 
 /// Verify a plaintext password against a stored PHC-format Argon2id hash (synchronous helper).
 ///
-/// Prefer [`verify_password_async`] or [`Argon2Limiter::try_verify_password_async`] inside async
-/// handlers to avoid blocking Tokio worker threads.
+/// Prefer [`Argon2Limiter::try_verify_password_async`] inside async handlers to avoid blocking
+/// Tokio worker threads and to shed excess concurrent verification load.
 ///
 /// # Errors
 /// Returns [`ServerError::Unauthorized`] with a uniform `"invalid credentials"` message on failure.
@@ -429,57 +429,14 @@ pub fn verify_password(password: &ZeroizingSecret, stored_phc_hash: &str) -> Res
         .map_err(|_| ServerError::Unauthorized("invalid credentials".to_owned()))
 }
 
-/// Offload Argon2id password verification onto Tokio's blocking thread pool under a bounded
-/// waiting concurrency semaphore (`acquire_owned().await`).
-///
-/// For unauthenticated login paths that should shed excess load with HTTP 429, use a per-instance
-/// [`Argon2Limiter::try_verify_password_async`].
-///
-/// # Errors
-/// Returns [`ServerError::Unauthorized`] with a uniform `"invalid credentials"` message if
-/// verification fails, or [`ServerError::Internal`] if the blocking task fails to join.
-pub async fn verify_password_async(
-    password: ZeroizingSecret,
-    stored_phc_hash: ZeroizingSecret,
-) -> Result<()> {
-    run_argon2_blocking_wait(
-        Arc::clone(default_waiting_argon2_semaphore()),
-        "verify",
-        move || verify_password(&password, stored_phc_hash.expose_secret()),
-    )
-    .await
-}
-
 static DUMMY_PASSWORD_HASH: OnceLock<String> = OnceLock::new();
-static DUMMY_PASSWORD_HASH_SYNC_LOCK: Mutex<()> = Mutex::new(());
 static DUMMY_PASSWORD_HASH_ASYNC_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 /// Return a cached valid Argon2id PHC hash used for dummy verification when a username is missing
 /// or inactive, equalizing login timing against account-enumeration attacks.
 ///
-/// Initialization is serialized so concurrent first callers cannot run duplicate Argon2id hashes.
-///
-/// # Errors
-/// Returns [`ServerError::Crypto`] if password hashing fails or [`ServerError::Internal`] if the
-/// initialization lock is poisoned.
-pub fn dummy_password_hash() -> Result<ZeroizingSecret> {
-    if let Some(existing) = DUMMY_PASSWORD_HASH.get() {
-        return Ok(secret_string(existing.as_str()));
-    }
-    let _guard = DUMMY_PASSWORD_HASH_SYNC_LOCK
-        .lock()
-        .map_err(|_| ServerError::Internal("dummy password hash lock poisoned".to_owned()))?;
-    if let Some(existing) = DUMMY_PASSWORD_HASH.get() {
-        return Ok(secret_string(existing.as_str()));
-    }
-    let dummy_secret = secret_string("unbak-dummy-timing-equalization-sentinel");
-    let computed = hash_password(&dummy_secret)?;
-    let stored = DUMMY_PASSWORD_HASH.get_or_init(|| computed);
-    Ok(secret_string(stored.as_str()))
-}
-
-/// Async counterpart to [`dummy_password_hash`] that computes the cached dummy Argon2id PHC hash
-/// once via [`hash_password_async`] under the bounded waiting concurrency semaphore.
+/// Computes the cached hash once via [`hash_password_async`] under the bounded waiting
+/// concurrency semaphore, serialized so concurrent first callers cannot run duplicate hashes.
 ///
 /// # Errors
 /// Returns [`ServerError::Crypto`] or [`ServerError::Internal`] on hashing failure.
@@ -631,14 +588,17 @@ mod tests {
         let hash = hash_password_async(pw).await.expect("hash password");
         assert!(hash.starts_with("$argon2id$"));
 
-        verify_password_async(
-            secret_string("synthetic-test-passphrase-99"),
-            secret_string(hash.clone()),
-        )
-        .await
-        .expect("verify correct password");
+        let limiter = Argon2Limiter::default();
+        limiter
+            .try_verify_password_async(
+                secret_string("synthetic-test-passphrase-99"),
+                secret_string(hash.clone()),
+            )
+            .await
+            .expect("verify correct password");
 
-        let err = verify_password_async(secret_string("wrong-passphrase"), secret_string(hash))
+        let err = limiter
+            .try_verify_password_async(secret_string("wrong-passphrase"), secret_string(hash))
             .await
             .expect_err("wrong password must fail");
         assert!(matches!(err, ServerError::Unauthorized(ref m) if m == "invalid credentials"));
@@ -750,10 +710,6 @@ mod tests {
         let err = verify_password(&secret_string("pw"), "not-a-valid-phc-hash")
             .expect_err("malformed PHC hash must fail");
         assert!(matches!(err, ServerError::Unauthorized(_)));
-
-        let d1 = dummy_password_hash().expect("dummy 1");
-        let d2 = dummy_password_hash().expect("dummy 2 cached");
-        assert_eq!(d1.expose_secret().as_str(), d2.expose_secret().as_str());
     }
 
     #[tokio::test]
