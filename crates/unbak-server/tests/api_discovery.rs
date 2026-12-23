@@ -15,8 +15,9 @@ use tower::ServiceExt;
 use unbak_server::models::{
     AuditVerifyResponse, CatalogColumnDto, CatalogResponse, CatalogTableDto, ClassificationLabel,
     ClassificationSuggestion, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
-    ConnectionOverview, DiscoveryJob, DiscoveryJobStatus, LeaseDiscoveryJobResponse, LoginResponse,
-    ReportedClassificationSuggestion, Role, SourceSnapshot,
+    ConnectionOverview, DiscoveryJob, DiscoveryJobStatus, GovernanceReadiness,
+    LeaseDiscoveryJobResponse, LoginResponse, ReportedClassificationSuggestion, Role,
+    SourceSnapshot,
 };
 use unbak_server::{
     AppState, InMemoryStore, MetadataStore, NewUser, RealtimeEventKind, build_router,
@@ -1103,4 +1104,377 @@ async fn scheduler_tick_reaps_expired_pending_discovery_job_and_broadcasts_event
             .as_deref()
             .is_some_and(|d| d.contains("300s"))
     );
+}
+
+#[tokio::test]
+async fn governance_readiness_enforces_auth_and_tracks_connection_and_snapshot_lifecycle() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    // Unauthenticated request -> HTTP 401.
+    let (status, _) = send_json(&app, Method::GET, "/api/governance/readiness", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let test_pw = format!("pw-{}", Uuid::new_v4());
+    let admin_tok =
+        create_and_login(&app, &store, "admin.readiness", &test_pw, vec![Role::Admin]).await;
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "operator.readiness",
+        &test_pw,
+        vec![Role::Operator],
+    )
+    .await;
+    let viewer_tok = create_and_login(
+        &app,
+        &store,
+        "viewer.readiness",
+        &test_pw,
+        vec![Role::Viewer],
+    )
+    .await;
+
+    // Create a user with catalog:read explicitly denied -> HTTP 403.
+    let no_catalog_tok = create_and_login(
+        &app,
+        &store,
+        "nocatalog.readiness",
+        &test_pw,
+        vec![Role::Viewer],
+    )
+    .await;
+    let (status, me_body) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&no_catalog_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let no_catalog_id: Uuid = serde_json::from_value(me_body["id"].clone()).expect("user id");
+    let (status, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{no_catalog_id}"),
+        Some(&admin_tok),
+        Some(json!({
+            "permission_overrides": [
+                { "permission": "catalog:read", "effect": "deny" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Permission reduction revokes active sessions; log in again with the restricted user.
+    let (status, relogin_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "nocatalog.readiness", "password": test_pw })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let no_catalog_relogin: LoginResponse =
+        serde_json::from_value(relogin_body).expect("relogin response");
+
+    let (status, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/governance/readiness",
+        Some(&no_catalog_relogin.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 1. Empty workspace -> (false, false).
+    let (status, body) = send_json(
+        &app,
+        Method::GET,
+        "/api/governance/readiness",
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let readiness: GovernanceReadiness =
+        serde_json::from_value(body).expect("governance readiness");
+    assert_eq!(
+        readiness,
+        GovernanceReadiness {
+            has_connections: false,
+            has_snapshots: false,
+        }
+    );
+    let encoded_len = serde_json::to_vec(&readiness).expect("encode").len();
+    assert!(
+        encoded_len < 128,
+        "expected fixed-size payload under 128 bytes, got {encoded_len}"
+    );
+
+    // 2. After creating a connection -> (true, false).
+    let (status, conn_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "readiness-src",
+            "kind": "mssql-bak",
+            "config": { "uri": "s3://synthetic-bucket/readiness.bak" },
+            "secret_id": null
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn_body["id"].clone()).expect("conn id");
+
+    let (status, body) = send_json(
+        &app,
+        Method::GET,
+        "/api/governance/readiness",
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let readiness: GovernanceReadiness =
+        serde_json::from_value(body).expect("governance readiness");
+    assert_eq!(
+        readiness,
+        GovernanceReadiness {
+            has_connections: true,
+            has_snapshots: false,
+        }
+    );
+
+    // 3. After completing snapshot discovery -> (true, true).
+    let (status, job_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/connections/{conn_id}/discover"),
+        Some(&operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let job: DiscoveryJob = serde_json::from_value(job_body).expect("job");
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/worker/discovery/lease",
+        Some(&operator_tok),
+        Some(json!({ "worker_id": "worker-readiness-01", "lease_ttl_secs": 60 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let complete_req = CompleteDiscoveryJobRequest {
+        worker_id: "worker-readiness-01".to_owned(),
+        snapshot_key: "snap-readiness-001".to_owned(),
+        database_name: Some("ReadinessDB".to_owned()),
+        backup_lsn: Some("000001:000001:0001".to_owned()),
+        tables: vec![CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "patients".to_owned(),
+            primary_key: vec!["patient_id".to_owned()],
+            estimated_rows: Some(10),
+            estimated_bytes: Some(1024),
+            description: None,
+            columns: vec![CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 0,
+                name: "patient_id".to_owned(),
+                native_type: "bigint".to_owned(),
+                logical_type: "Int64".to_owned(),
+                nullable: false,
+                is_primary_key: true,
+                unsupported_reason: None,
+                classification_label: None,
+                description: None,
+            }],
+            foreign_keys: Vec::new(),
+        }],
+        suggestions: Vec::new(),
+    };
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/worker/discovery/{}/complete", job.id),
+        Some(&operator_tok),
+        Some(serde_json::to_value(complete_req).expect("serialize complete")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = send_json(
+        &app,
+        Method::GET,
+        "/api/governance/readiness",
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let readiness: GovernanceReadiness =
+        serde_json::from_value(body).expect("governance readiness");
+    assert_eq!(
+        readiness,
+        GovernanceReadiness {
+            has_connections: true,
+            has_snapshots: true,
+        }
+    );
+}
+
+#[tokio::test]
+async fn list_connections_and_get_connection_populate_latest_snapshot_id() {
+    use unbak_server::models::Connection;
+
+    // Backward-compatible deserialization: JSON omitting `latest_snapshot_id` defaults to `None`.
+    let legacy_json = json!({
+        "id": Uuid::new_v4(),
+        "name": "legacy-conn",
+        "kind": "mssql-bak",
+        "config": {},
+        "secret_id": null,
+        "created_by": null,
+        "created_at": "2026-12-01T00:00:00Z"
+    });
+    let deserialized: Connection =
+        serde_json::from_value(legacy_json).expect("deserialize legacy connection");
+    assert_eq!(deserialized.latest_snapshot_id, None);
+
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    let test_pw = format!("pw-{}", Uuid::new_v4());
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "operator.latest.snap",
+        &test_pw,
+        vec![Role::Operator],
+    )
+    .await;
+
+    let (status, conn_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "latest-snap-source",
+            "kind": "mssql-bak",
+            "config": { "uri": "synthetic/latest.bak" },
+            "secret_id": null
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Connection = serde_json::from_value(conn_val).expect("created connection");
+    assert_eq!(created.latest_snapshot_id, None);
+
+    // Before discovery, GET /api/connections returns latest_snapshot_id: null.
+    let (status, list_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/connections",
+        Some(&operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let connections: Vec<Connection> = serde_json::from_value(list_val).expect("connections");
+    assert_eq!(connections.len(), 1);
+    assert_eq!(connections[0].id, created.id);
+    assert_eq!(connections[0].latest_snapshot_id, None);
+    assert_eq!(
+        store
+            .get_connection(created.id)
+            .await
+            .expect("get connection")
+            .latest_snapshot_id,
+        None
+    );
+
+    // Discover first snapshot.
+    let mut snap_ids = Vec::new();
+    for key in ["nightly-2026-12-01.bak", "nightly-2026-12-02.bak"] {
+        let (status, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/connections/{}/discover", created.id),
+            Some(&operator_tok),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        let (status, lease_val) = send_json(
+            &app,
+            Method::POST,
+            "/api/worker/discovery/lease",
+            Some(&operator_tok),
+            Some(json!({ "worker_id": "worker-latest-1", "lease_ttl_secs": 60 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let lease_resp: LeaseDiscoveryJobResponse =
+            serde_json::from_value(lease_val).expect("lease resp");
+        let leased = lease_resp.lease.expect("leased job");
+
+        let complete_req = CompleteDiscoveryJobRequest {
+            worker_id: "worker-latest-1".to_owned(),
+            snapshot_key: key.to_owned(),
+            database_name: Some("SyntheticClinic".to_owned()),
+            backup_lsn: None,
+            tables: Vec::new(),
+            suggestions: Vec::new(),
+        };
+        let (status, complete_val) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/worker/discovery/{}/complete", leased.job.id),
+            Some(&operator_tok),
+            Some(serde_json::to_value(&complete_req).expect("serialize complete")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let completed: CompleteDiscoveryJobResponse =
+            serde_json::from_value(complete_val).expect("complete resp");
+        snap_ids.push(completed.snapshot.id);
+
+        // Verify GET /api/connections and get_connection reflect the newly discovered snapshot.
+        let (status, list_val) = send_json(
+            &app,
+            Method::GET,
+            "/api/connections",
+            Some(&operator_tok),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let connections: Vec<Connection> = serde_json::from_value(list_val).expect("connections");
+        assert_eq!(
+            connections[0].latest_snapshot_id,
+            Some(completed.snapshot.id)
+        );
+        assert_eq!(
+            store
+                .get_connection(created.id)
+                .await
+                .expect("get connection")
+                .latest_snapshot_id,
+            Some(completed.snapshot.id)
+        );
+    }
+
+    assert_ne!(snap_ids[0], snap_ids[1]);
 }

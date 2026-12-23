@@ -454,6 +454,21 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/governance/readiness",
+        json!({
+            "get": op(
+                "getGovernanceReadiness",
+                "governance",
+                "Return lightweight O(1) workspace readiness booleans for connections and snapshots",
+                true,
+                json!([]),
+                None,
+                "200",
+                ref_schema("GovernanceReadiness")
+            )
+        }),
+    );
+    add(
         "/api/connections/credential-keys",
         json!({
             "get": op(
@@ -2190,7 +2205,8 @@ fn build_schemas() -> Value {
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
-                "created_at": { "type": "string", "format": "date-time" }
+                "created_at": { "type": "string", "format": "date-time" },
+                "latest_snapshot_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2203,6 +2219,17 @@ fn build_schemas() -> Value {
                 "connection": ref_schema("Connection"),
                 "snapshots": { "type": "array", "items": ref_schema("SourceSnapshot") },
                 "discovery_jobs": { "type": "array", "items": ref_schema("DiscoveryJob") }
+            }
+        }),
+    );
+    add(
+        "GovernanceReadiness",
+        json!({
+            "type": "object",
+            "required": ["has_connections", "has_snapshots"],
+            "properties": {
+                "has_connections": { "type": "boolean" },
+                "has_snapshots": { "type": "boolean" }
             }
         }),
     );
@@ -4547,6 +4574,11 @@ mod tests {
         assert!(paths.contains_key("/api/policies/{id}/versions/{v}/approve"));
         assert!(paths.contains_key("/api/samples/{id}/unmask"));
         assert!(paths.contains_key("/api/connections/credential-keys"));
+        assert!(paths.contains_key("/api/governance/readiness"));
+        assert_eq!(
+            schemas["Connection"]["properties"]["latest_snapshot_id"],
+            json!({ "type": ["string", "null"], "format": "uuid" })
+        );
         assert!(paths.contains_key("/api/connections/{id}/discover"));
         assert!(paths.contains_key("/api/connections/{id}/discovery-jobs"));
         assert!(paths.contains_key("/api/connections/{id}/discovery-jobs/{job_id}/cancel"));

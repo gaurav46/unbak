@@ -16,7 +16,10 @@
 use crate::error::{BakError, BakResult};
 use crate::page::{PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageType};
 use crate::record::VarColumnSlice;
-use crate::record_cd::{CdColumnValue, ParsedCdRecord, parse_cd_record, parse_cd_record_page};
+use crate::record_cd::{
+    CdColumnValue, CdRecordScratch, ParsedCdRecord, ParsedCdRecordRef, parse_cd_record,
+    parse_cd_record_into, parse_cd_record_page,
+};
 
 /// `PageHeader::flag_bits` bit 14 (`0x4000`): marks a `PAGE`-compressed data page whose slot 0
 /// holds the Compression Information (`CI`) structure.
@@ -198,8 +201,22 @@ impl<'a> PageDictionary<'a> {
     }
 }
 
+/// Borrowed parsed SQL Server `PAGE` Compression Information (`CI`) structure whose optional
+/// Anchor Record offsets live in a caller-owned [`CdRecordScratch`].
+#[derive(Debug, Clone, Copy)]
+pub struct PageCompressionInfoRef<'a, 's> {
+    file_id: i16,
+    page_id: i32,
+    page_mod_count: u16,
+    anchor: Option<ParsedCdRecordRef<'a, 's>>,
+    dictionary: Option<PageDictionary<'a>>,
+}
+
 /// Parsed SQL Server `PAGE` Compression Information (`CI`) structure stored at slot 0 of a
 /// `PAGE`-compressed data page.
+///
+/// For per-page hot loops, prefer [`Self::parse_into`] or [`Self::parse_ci_bytes_into`] with a
+/// reusable [`CdRecordScratch`] to avoid per-page anchor `Vec<u16>` allocations.
 #[derive(Debug, Clone)]
 pub struct PageCompressionInfo<'a> {
     file_id: i16,
@@ -209,6 +226,153 @@ pub struct PageCompressionInfo<'a> {
     dictionary: Option<PageDictionary<'a>>,
 }
 
+struct ParsedCiParts<'a> {
+    page_mod_count: u16,
+    anchor_slice: Option<&'a [u8]>,
+    dictionary: Option<PageDictionary<'a>>,
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_ci_parts(ci_slice: &[u8], file_id: i16, page_id: i32) -> BakResult<ParsedCiParts<'_>> {
+    let hdr = ci_slice
+        .get(0..CI_HEADER_SIZE)
+        .ok_or(BakError::InvalidPage {
+            file_id,
+            page_id,
+            detail: "CI structure shorter than 13-byte header",
+        })?;
+
+    let flags = hdr[0];
+    if (flags & CI_TAG_MASK) != CI_TAG {
+        return Err(BakError::InvalidPage {
+            file_id,
+            page_id,
+            detail: "CI structure header does not carry tag 0x07",
+        });
+    }
+
+    let ci_len = usize::from(u16::from_le_bytes([hdr[1], hdr[2]]));
+    let max_ci = PAGE_SIZE - PAGE_HEADER_SIZE;
+    if ci_len < CI_HEADER_SIZE || ci_len > ci_slice.len() || ci_len > max_ci {
+        return Err(BakError::InvalidPage {
+            file_id,
+            page_id,
+            detail: "CI declared length out of bounds",
+        });
+    }
+    let ci_bytes = ci_slice.get(0..ci_len).ok_or(BakError::InvalidPage {
+        file_id,
+        page_id,
+        detail: "CI slice truncated",
+    })?;
+
+    let page_mod_count = u16::from_le_bytes([hdr[3], hdr[4]]);
+    let anchor_offset = usize::from(u16::from_le_bytes([hdr[5], hdr[6]]));
+    let anchor_len = usize::from(u16::from_le_bytes([hdr[7], hdr[8]]));
+    let dict_offset = usize::from(u16::from_le_bytes([hdr[9], hdr[10]]));
+    let dict_len = usize::from(u16::from_le_bytes([hdr[11], hdr[12]]));
+
+    let has_anchor = (flags & CI_FLAG_HAS_ANCHOR) != 0;
+    let has_dict = (flags & CI_FLAG_HAS_DICTIONARY) != 0;
+
+    let anchor_range = if has_anchor {
+        if anchor_offset < CI_HEADER_SIZE || anchor_len == 0 {
+            return Err(BakError::InvalidPage {
+                file_id,
+                page_id,
+                detail: "CI anchor offset overlaps header or has zero length",
+            });
+        }
+        let anchor_end = anchor_offset
+            .checked_add(anchor_len)
+            .ok_or(BakError::Overflow {
+                context: "ci_anchor_end",
+            })?;
+        Some((anchor_offset, anchor_end))
+    } else {
+        None
+    };
+
+    let dict_range = if has_dict {
+        if dict_offset < CI_HEADER_SIZE || dict_len == 0 {
+            return Err(BakError::InvalidPage {
+                file_id,
+                page_id,
+                detail: "CI dictionary offset overlaps header or has zero length",
+            });
+        }
+        let dict_end = dict_offset
+            .checked_add(dict_len)
+            .ok_or(BakError::Overflow {
+                context: "ci_dict_end",
+            })?;
+        Some((dict_offset, dict_end))
+    } else {
+        None
+    };
+
+    if let (Some((a_start, a_end)), Some((d_start, d_end))) = (anchor_range, dict_range)
+        && !(a_end <= d_start || d_end <= a_start)
+    {
+        return Err(BakError::InvalidPage {
+            file_id,
+            page_id,
+            detail: "CI anchor and dictionary regions overlap",
+        });
+    }
+
+    let anchor_slice = if let Some((a_start, a_end)) = anchor_range {
+        Some(ci_bytes.get(a_start..a_end).ok_or(BakError::InvalidPage {
+            file_id,
+            page_id,
+            detail: "CI anchor record extends past CI length",
+        })?)
+    } else {
+        None
+    };
+
+    let dictionary = if let Some((d_start, d_end)) = dict_range {
+        let dict_slice = ci_bytes.get(d_start..d_end).ok_or(BakError::InvalidPage {
+            file_id,
+            page_id,
+            detail: "CI dictionary extends past CI length",
+        })?;
+        Some(PageDictionary::parse(dict_slice, file_id, page_id)?)
+    } else {
+        None
+    };
+
+    Ok(ParsedCiParts {
+        page_mod_count,
+        anchor_slice,
+        dictionary,
+    })
+}
+
+fn extract_page_ci_slot0<'a>(page: &Page<'a>) -> BakResult<(&'a [u8], i16, i32)> {
+    let hdr = page.header();
+    if !is_page_compressed(page) {
+        return Err(BakError::InvalidPage {
+            file_id: hdr.file_id,
+            page_id: hdr.page_id,
+            detail: "page is not marked PAGE-compressed (m_flagBits & 0x4000 == 0)",
+        });
+    }
+    if hdr.slot_count == 0 {
+        return Err(BakError::InvalidPage {
+            file_id: hdr.file_id,
+            page_id: hdr.page_id,
+            detail: "PAGE-compressed page has zero slots (missing slot 0 CI structure)",
+        });
+    }
+    let slot0 = page.record_slice(0)?.ok_or(BakError::InvalidPage {
+        file_id: hdr.file_id,
+        page_id: hdr.page_id,
+        detail: "PAGE-compressed page slot 0 (CI structure) is empty",
+    })?;
+    Ok((slot0, hdr.file_id, hdr.page_id))
+}
+
 impl<'a> PageCompressionInfo<'a> {
     /// Parse the `CI` structure from slot 0 of a `PAGE`-compressed [`Page`].
     ///
@@ -216,27 +380,33 @@ impl<'a> PageCompressionInfo<'a> {
     /// Returns [`BakError::InvalidPage`] if `page` is not marked `PAGE`-compressed, slot 0 is
     /// missing, or the CI header / Anchor Record / Page Dictionary is malformed.
     pub fn parse(page: &Page<'a>, bit_columns: &'a [bool]) -> BakResult<Self> {
-        let hdr = page.header();
-        if !is_page_compressed(page) {
-            return Err(BakError::InvalidPage {
-                file_id: hdr.file_id,
-                page_id: hdr.page_id,
-                detail: "page is not marked PAGE-compressed (m_flagBits & 0x4000 == 0)",
-            });
-        }
-        if hdr.slot_count == 0 {
-            return Err(BakError::InvalidPage {
-                file_id: hdr.file_id,
-                page_id: hdr.page_id,
-                detail: "PAGE-compressed page has zero slots (missing slot 0 CI structure)",
-            });
-        }
-        let slot0 = page.record_slice(0)?.ok_or(BakError::InvalidPage {
-            file_id: hdr.file_id,
-            page_id: hdr.page_id,
-            detail: "PAGE-compressed page slot 0 (CI structure) is empty",
-        })?;
-        Self::parse_ci_bytes(slot0, bit_columns, hdr.file_id, hdr.page_id)
+        let (slot0, file_id, page_id) = extract_page_ci_slot0(page)?;
+        Self::parse_ci_bytes(slot0, bit_columns, file_id, page_id)
+    }
+
+    /// Parse the `CI` structure from slot 0 of a `PAGE`-compressed [`Page`], storing Anchor Record
+    /// column offsets in a caller-owned `anchor_scratch` buffer and optionally bounding Anchor
+    /// Record nibble decoding to `max_col_idx`.
+    ///
+    /// # Errors
+    /// Returns [`BakError::InvalidPage`] or [`BakError::InvalidRecord`] if `page` is not marked
+    /// `PAGE`-compressed, slot 0 is missing, or the CI header / Anchor Record / Page Dictionary is
+    /// malformed.
+    pub fn parse_into<'s>(
+        page: &Page<'a>,
+        bit_columns: &'a [bool],
+        max_col_idx: Option<usize>,
+        anchor_scratch: &'s mut CdRecordScratch,
+    ) -> BakResult<PageCompressionInfoRef<'a, 's>> {
+        let (slot0, file_id, page_id) = extract_page_ci_slot0(page)?;
+        Self::parse_ci_bytes_into(
+            slot0,
+            bit_columns,
+            file_id,
+            page_id,
+            max_col_idx,
+            anchor_scratch,
+        )
     }
 
     /// Parse a raw Compression Information (`CI`) byte slice directly (useful for unit tests and
@@ -245,106 +415,14 @@ impl<'a> PageCompressionInfo<'a> {
     /// # Errors
     /// Returns [`BakError::InvalidPage`] or [`BakError::InvalidRecord`] if the CI header, anchor
     /// record, or dictionary is truncated, overlapping, or malformed.
-    #[allow(clippy::too_many_lines)]
     pub fn parse_ci_bytes(
         ci_slice: &'a [u8],
         bit_columns: &'a [bool],
         file_id: i16,
         page_id: i32,
     ) -> BakResult<Self> {
-        let hdr = ci_slice
-            .get(0..CI_HEADER_SIZE)
-            .ok_or(BakError::InvalidPage {
-                file_id,
-                page_id,
-                detail: "CI structure shorter than 13-byte header",
-            })?;
-
-        let flags = hdr[0];
-        if (flags & CI_TAG_MASK) != CI_TAG {
-            return Err(BakError::InvalidPage {
-                file_id,
-                page_id,
-                detail: "CI structure header does not carry tag 0x07",
-            });
-        }
-
-        let ci_len = usize::from(u16::from_le_bytes([hdr[1], hdr[2]]));
-        let max_ci = PAGE_SIZE - PAGE_HEADER_SIZE;
-        if ci_len < CI_HEADER_SIZE || ci_len > ci_slice.len() || ci_len > max_ci {
-            return Err(BakError::InvalidPage {
-                file_id,
-                page_id,
-                detail: "CI declared length out of bounds",
-            });
-        }
-        let ci_bytes = ci_slice.get(0..ci_len).ok_or(BakError::InvalidPage {
-            file_id,
-            page_id,
-            detail: "CI slice truncated",
-        })?;
-
-        let page_mod_count = u16::from_le_bytes([hdr[3], hdr[4]]);
-        let anchor_offset = usize::from(u16::from_le_bytes([hdr[5], hdr[6]]));
-        let anchor_len = usize::from(u16::from_le_bytes([hdr[7], hdr[8]]));
-        let dict_offset = usize::from(u16::from_le_bytes([hdr[9], hdr[10]]));
-        let dict_len = usize::from(u16::from_le_bytes([hdr[11], hdr[12]]));
-
-        let has_anchor = (flags & CI_FLAG_HAS_ANCHOR) != 0;
-        let has_dict = (flags & CI_FLAG_HAS_DICTIONARY) != 0;
-
-        let anchor_range = if has_anchor {
-            if anchor_offset < CI_HEADER_SIZE || anchor_len == 0 {
-                return Err(BakError::InvalidPage {
-                    file_id,
-                    page_id,
-                    detail: "CI anchor offset overlaps header or has zero length",
-                });
-            }
-            let anchor_end = anchor_offset
-                .checked_add(anchor_len)
-                .ok_or(BakError::Overflow {
-                    context: "ci_anchor_end",
-                })?;
-            Some((anchor_offset, anchor_end))
-        } else {
-            None
-        };
-
-        let dict_range = if has_dict {
-            if dict_offset < CI_HEADER_SIZE || dict_len == 0 {
-                return Err(BakError::InvalidPage {
-                    file_id,
-                    page_id,
-                    detail: "CI dictionary offset overlaps header or has zero length",
-                });
-            }
-            let dict_end = dict_offset
-                .checked_add(dict_len)
-                .ok_or(BakError::Overflow {
-                    context: "ci_dict_end",
-                })?;
-            Some((dict_offset, dict_end))
-        } else {
-            None
-        };
-
-        if let (Some((a_start, a_end)), Some((d_start, d_end))) = (anchor_range, dict_range)
-            && !(a_end <= d_start || d_end <= a_start)
-        {
-            return Err(BakError::InvalidPage {
-                file_id,
-                page_id,
-                detail: "CI anchor and dictionary regions overlap",
-            });
-        }
-
-        let anchor = if let Some((a_start, a_end)) = anchor_range {
-            let anchor_slice = ci_bytes.get(a_start..a_end).ok_or(BakError::InvalidPage {
-                file_id,
-                page_id,
-                detail: "CI anchor record extends past CI length",
-            })?;
+        let parts = parse_ci_parts(ci_slice, file_id, page_id)?;
+        let anchor = if let Some(anchor_slice) = parts.anchor_slice {
             // Parse anchor with `allow_page_symbols = false` so recursive 0xB is forbidden!
             Some(parse_cd_record(
                 anchor_slice,
@@ -357,24 +435,66 @@ impl<'a> PageCompressionInfo<'a> {
             None
         };
 
-        let dictionary = if let Some((d_start, d_end)) = dict_range {
-            let dict_slice = ci_bytes.get(d_start..d_end).ok_or(BakError::InvalidPage {
+        Ok(Self {
+            file_id,
+            page_id,
+            page_mod_count: parts.page_mod_count,
+            anchor,
+            dictionary: parts.dictionary,
+        })
+    }
+
+    /// Parse a raw Compression Information (`CI`) byte slice into a borrowed
+    /// [`PageCompressionInfoRef`], storing Anchor Record column offsets in `anchor_scratch` and
+    /// optionally bounding Anchor Record nibble decoding to `max_col_idx`.
+    ///
+    /// # Errors
+    /// Returns [`BakError::InvalidPage`] or [`BakError::InvalidRecord`] if the CI header, anchor
+    /// record, or dictionary is truncated, overlapping, or malformed.
+    pub fn parse_ci_bytes_into<'s>(
+        ci_slice: &'a [u8],
+        bit_columns: &'a [bool],
+        file_id: i16,
+        page_id: i32,
+        max_col_idx: Option<usize>,
+        anchor_scratch: &'s mut CdRecordScratch,
+    ) -> BakResult<PageCompressionInfoRef<'a, 's>> {
+        let parts = parse_ci_parts(ci_slice, file_id, page_id)?;
+        let anchor = if let Some(anchor_slice) = parts.anchor_slice {
+            // Parse anchor with `allow_page_symbols = false` so recursive 0xB is forbidden!
+            Some(parse_cd_record_into(
+                anchor_slice,
+                bit_columns,
                 file_id,
                 page_id,
-                detail: "CI dictionary extends past CI length",
-            })?;
-            Some(PageDictionary::parse(dict_slice, file_id, page_id)?)
+                0,
+                max_col_idx,
+                anchor_scratch,
+            )?)
         } else {
             None
         };
 
-        Ok(Self {
+        Ok(PageCompressionInfoRef {
             file_id,
             page_id,
-            page_mod_count,
+            page_mod_count: parts.page_mod_count,
             anchor,
-            dictionary,
+            dictionary: parts.dictionary,
         })
+    }
+
+    /// Borrow this CI structure as a zero-copy [`PageCompressionInfoRef`].
+    #[must_use]
+    #[inline]
+    pub fn as_ref(&self) -> PageCompressionInfoRef<'a, '_> {
+        PageCompressionInfoRef {
+            file_id: self.file_id,
+            page_id: self.page_id,
+            page_mod_count: self.page_mod_count,
+            anchor: self.anchor.as_ref().map(ParsedCdRecord::as_ref),
+            dictionary: self.dictionary,
+        }
     }
 
     /// Page modification counter from the CI header (`page_mod_count`).
@@ -392,6 +512,52 @@ impl<'a> PageCompressionInfo<'a> {
     /// Borrow the parsed Page Dictionary, if present.
     #[must_use]
     pub fn dictionary(&self) -> Option<&PageDictionary<'a>> {
+        self.dictionary.as_ref()
+    }
+
+    /// Borrow the raw CD byte slice of column `col_idx` from the Anchor Record (for prefix
+    /// matching).
+    ///
+    /// # Errors
+    /// Returns [`BakError::InvalidPage`] if no anchor record is present or the anchor column is
+    /// complex/non-byte-sliceable.
+    pub fn anchor_column_bytes(&self, col_idx: usize) -> BakResult<&'a [u8]> {
+        self.as_ref().anchor_column_bytes(col_idx)
+    }
+
+    /// Resolve a `0xB` (`PageSymbol`) token for column `col_idx` into `out`, returning the
+    /// reconstructed logical CD wire bytes.
+    ///
+    /// # Errors
+    /// Returns [`BakError::InvalidPage`] or [`BakError::DecompressionBomb`] if the symbol token is
+    /// malformed, references a missing dictionary/anchor entry, or exceeds
+    /// [`MAX_PAGE_EXPANDED_COLUMN_BYTES`].
+    pub fn resolve_symbol<'out>(
+        &self,
+        col_idx: usize,
+        symbol_token: &[u8],
+        out: &'out mut Vec<u8>,
+    ) -> BakResult<&'out [u8]> {
+        self.as_ref().resolve_symbol(col_idx, symbol_token, out)
+    }
+}
+
+impl<'a, 's> PageCompressionInfoRef<'a, 's> {
+    /// Page modification counter from the CI header (`page_mod_count`).
+    #[must_use]
+    pub const fn page_mod_count(&self) -> u16 {
+        self.page_mod_count
+    }
+
+    /// Borrow the parsed Anchor Record, if present.
+    #[must_use]
+    pub const fn anchor(&self) -> Option<ParsedCdRecordRef<'a, 's>> {
+        self.anchor
+    }
+
+    /// Borrow the parsed Page Dictionary, if present.
+    #[must_use]
+    pub const fn dictionary(&self) -> Option<&PageDictionary<'a>> {
         self.dictionary.as_ref()
     }
 
@@ -599,6 +765,23 @@ pub enum ResolvedPageColumn<'a> {
 pub fn resolve_page_cd_column<'a>(
     record: &ParsedCdRecord<'a>,
     ci: &PageCompressionInfo<'a>,
+    col_idx: usize,
+    scratch: &'a mut Vec<u8>,
+) -> BakResult<ResolvedPageColumn<'a>> {
+    resolve_page_cd_column_ref(record.as_ref(), ci.as_ref(), col_idx, scratch)
+}
+
+/// Resolve a single projected column `col_idx` of a borrowed `PAGE`-compressed CD `record`
+/// against a borrowed [`PageCompressionInfoRef`], writing any prefix-expanded or
+/// dictionary-resolved payload into `scratch`.
+///
+/// Unselected columns are never touched or expanded (ADR 0006).
+///
+/// # Errors
+/// Returns [`BakError`] if the CD record or `0xB` page symbol is malformed.
+pub fn resolve_page_cd_column_ref<'a>(
+    record: ParsedCdRecordRef<'a, '_>,
+    ci: PageCompressionInfoRef<'a, '_>,
     col_idx: usize,
     scratch: &'a mut Vec<u8>,
 ) -> BakResult<ResolvedPageColumn<'a>> {

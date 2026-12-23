@@ -30,6 +30,7 @@ import { useSession } from '../context/SessionContext';
 import { POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
 import {
   actionSupportsKeyName,
+  applyRuleActionChange,
   FAKE_KINDS,
   formatFakeKind,
   sanitizeTransformParamsForAction,
@@ -208,13 +209,7 @@ export function TransformPresetDrawer({
   };
 
   const handleActionChange = (nextAction: ColumnAction) => {
-    const nextParams = sanitizeTransformParamsForAction(nextAction, columnRule.transform_params);
-    onUpdateColumn({
-      action: nextAction,
-      key_name: actionSupportsKeyName(nextAction) ? (columnRule.key_name ?? null) : null,
-      transform_params: nextParams,
-      preset_id: null,
-    });
+    onUpdateColumn(applyRuleActionChange(columnRule, nextAction));
   };
 
   const openSavePresetForm = () => {

@@ -48,7 +48,9 @@ use crate::reader::{
     BakReadAt, BakReader, ReadRange, max_coalesced_span_len_by, next_coalesced_span_by,
 };
 use crate::record::parse_record;
-use crate::record_cd::{is_cd_record, parse_cd_record, parse_cd_record_page};
+use crate::record_cd::{
+    CdRecordScratch, is_cd_record, parse_cd_record_into, parse_cd_record_page_into,
+};
 use crate::selective::{
     AllocationIndex, AllocationIndexBuilder, DecompressedChunkRun, ExtentRange, PageId,
     SelectedChunksPlan, SelectiveReadStats, chunks_overlapping_page,
@@ -650,6 +652,8 @@ impl MssqlBakSource {
                     rt_handle: rt_handle.clone(),
                     tx: tx.clone(),
                     builder: ProjectedBatchBuilder::new(projected_schema, &projected_cols)?,
+                    cd_row_scratch: CdRecordScratch::new(),
+                    cd_anchor_scratch: CdRecordScratch::new(),
                     emitted_rows: 0,
                     batches_sent: 0,
                     receiver_closed: false,
@@ -1548,6 +1552,8 @@ struct DecodeContext {
     rt_handle: tokio::runtime::Handle,
     tx: mpsc::Sender<CoreResult<(RecordBatch, BudgetPermit)>>,
     builder: ProjectedBatchBuilder,
+    cd_row_scratch: CdRecordScratch,
+    cd_anchor_scratch: CdRecordScratch,
     emitted_rows: usize,
     batches_sent: usize,
     receiver_closed: bool,
@@ -1590,6 +1596,8 @@ impl DecodeContext {
             resume_slot,
             max_live_rows,
             out,
+            &mut self.cd_row_scratch,
+            &mut self.cd_anchor_scratch,
         )
     }
 
@@ -1647,6 +1655,7 @@ impl DecodeContext {
     /// `batch_reserve` pool on contention, and returns [`PageDecodeOutcome::NeedBlockingSend`]
     /// only if `batch_reserve` cannot cover the batch so the caller can release all permits before
     /// waiting cooperatively on `ByteBudget::acquire_cancellable`.
+    #[allow(clippy::too_many_lines)]
     fn decode_page_slots(
         &mut self,
         page: &Page<'_>,
@@ -1657,8 +1666,14 @@ impl DecodeContext {
         batch_reserve: &mut BudgetPermit,
     ) -> BakResult<PageDecodeOutcome> {
         let hdr = page.header();
+        let max_cd_col = self.builder.max_projected_cd_ordinal();
         let page_ci = if is_page_compressed(page) {
-            Some(PageCompressionInfo::parse(page, &self.cd_bit_mask)?)
+            Some(PageCompressionInfo::parse_into(
+                page,
+                &self.cd_bit_mask,
+                max_cd_col,
+                &mut self.cd_anchor_scratch,
+            )?)
         } else {
             None
         };
@@ -1666,26 +1681,31 @@ impl DecodeContext {
         let start_slot = resume_slot.unwrap_or(min_slot).max(min_slot);
 
         for slot in start_slot..hdr.slot_count {
-            if self.reached_max_rows() {
+            if self
+                .max_rows
+                .is_some_and(|limit| self.emitted_rows >= limit)
+            {
                 break;
             }
             let Some(rec_slice) = page.record_slice(slot)? else {
                 continue;
             };
 
-            if let Some(ci) = page_ci.as_ref() {
-                let cd = parse_cd_record_page(
+            if let Some(ci) = page_ci {
+                let cd = parse_cd_record_page_into(
                     rec_slice,
                     &self.cd_bit_mask,
                     hdr.file_id,
                     hdr.page_id,
                     slot,
+                    max_cd_col,
+                    &mut self.cd_row_scratch,
                 )?;
                 if !cd.is_live_data() {
                     continue;
                 }
-                self.builder.append_page_cd_record_with_lob_reserve(
-                    &cd,
+                self.builder.append_page_cd_record_ref_with_lob_reserve(
+                    cd,
                     ci,
                     lob_store.as_deref_mut(),
                     self.max_lob_bytes,
@@ -1693,13 +1713,20 @@ impl DecodeContext {
                     lob_reserved_bytes,
                 )?;
             } else if is_cd_record(rec_slice) {
-                let cd =
-                    parse_cd_record(rec_slice, &self.cd_bit_mask, hdr.file_id, hdr.page_id, slot)?;
+                let cd = parse_cd_record_into(
+                    rec_slice,
+                    &self.cd_bit_mask,
+                    hdr.file_id,
+                    hdr.page_id,
+                    slot,
+                    max_cd_col,
+                    &mut self.cd_row_scratch,
+                )?;
                 if !cd.is_live_data() {
                     continue;
                 }
-                self.builder.append_cd_record_with_lob_reserve(
-                    &cd,
+                self.builder.append_cd_record_ref_with_lob_reserve(
+                    cd,
                     lob_store.as_deref_mut(),
                     self.max_lob_bytes,
                     Some(&self.budget),
@@ -4641,6 +4668,9 @@ fn decode_projected_from_mtf_range(
     let lob_ref = (lob_store.page_count() > 0).then_some(&lob_store);
 
     let mut builder = ProjectedBatchBuilder::new(projected_schema, &projected_cols)?;
+    let max_cd_col = builder.max_projected_cd_ordinal();
+    let mut cd_row_scratch = CdRecordScratch::new();
+    let mut cd_anchor_scratch = CdRecordScratch::new();
     let mut batches = Vec::new();
     let mut emitted_rows = 0usize;
 
@@ -4675,7 +4705,12 @@ fn decode_projected_from_mtf_range(
         }
 
         let page_ci = if is_page_compressed(&page) {
-            Some(PageCompressionInfo::parse(&page, &cd_bit_mask)?)
+            Some(PageCompressionInfo::parse_into(
+                &page,
+                &cd_bit_mask,
+                max_cd_col,
+                &mut cd_anchor_scratch,
+            )?)
         } else {
             None
         };
@@ -4690,25 +4725,40 @@ fn decode_projected_from_mtf_range(
             let Some(rec_slice) = page.record_slice(slot)? else {
                 continue;
             };
-            if let Some(ci) = page_ci.as_ref() {
-                let cd =
-                    parse_cd_record_page(rec_slice, &cd_bit_mask, hdr.file_id, hdr.page_id, slot)?;
+            if let Some(ci) = page_ci {
+                let cd = parse_cd_record_page_into(
+                    rec_slice,
+                    &cd_bit_mask,
+                    hdr.file_id,
+                    hdr.page_id,
+                    slot,
+                    max_cd_col,
+                    &mut cd_row_scratch,
+                )?;
                 if !cd.is_live_data() {
                     continue;
                 }
-                builder.append_page_cd_record_with_lob(
-                    &cd,
+                builder.append_page_cd_record_ref_with_lob(
+                    cd,
                     ci,
                     lob_ref,
                     DEFAULT_MAX_LOB_BYTES,
                     None,
                 )?;
             } else if is_cd_record(rec_slice) {
-                let cd = parse_cd_record(rec_slice, &cd_bit_mask, hdr.file_id, hdr.page_id, slot)?;
+                let cd = parse_cd_record_into(
+                    rec_slice,
+                    &cd_bit_mask,
+                    hdr.file_id,
+                    hdr.page_id,
+                    slot,
+                    max_cd_col,
+                    &mut cd_row_scratch,
+                )?;
                 if !cd.is_live_data() {
                     continue;
                 }
-                builder.append_cd_record_with_lob(&cd, lob_ref, DEFAULT_MAX_LOB_BYTES, None)?;
+                builder.append_cd_record_ref_with_lob(cd, lob_ref, DEFAULT_MAX_LOB_BYTES, None)?;
             } else {
                 let rec = parse_record(rec_slice, hdr.file_id, hdr.page_id, slot)?;
                 if !rec.record_type().is_live_data() {
@@ -6528,6 +6578,8 @@ mod tests {
                 rt_handle,
                 tx,
                 builder: ProjectedBatchBuilder::new(v2_schema, &v2_cols).expect("builder"),
+                cd_row_scratch: CdRecordScratch::new(),
+                cd_anchor_scratch: CdRecordScratch::new(),
                 emitted_rows: 0,
                 batches_sent: 0,
                 receiver_closed: false,
@@ -6632,6 +6684,8 @@ mod tests {
                 rt_handle,
                 tx,
                 builder: ProjectedBatchBuilder::new(mtf_schema, &mtf_cols).expect("builder"),
+                cd_row_scratch: CdRecordScratch::new(),
+                cd_anchor_scratch: CdRecordScratch::new(),
                 emitted_rows: 0,
                 batches_sent: 0,
                 receiver_closed: false,
@@ -6852,6 +6906,8 @@ mod tests {
                 rt_handle,
                 tx,
                 builder: ProjectedBatchBuilder::new(mtf_schema, &mtf_cols).expect("builder"),
+                cd_row_scratch: CdRecordScratch::new(),
+                cd_anchor_scratch: CdRecordScratch::new(),
                 emitted_rows: 0,
                 batches_sent: 0,
                 receiver_closed: false,

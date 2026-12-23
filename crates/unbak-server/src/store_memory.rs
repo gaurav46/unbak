@@ -64,13 +64,13 @@ use crate::models::{
     DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
     DiscoveryJob, DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse,
     EntityType, FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest,
-    FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, LineageEdge,
-    LogoutResponse, NotificationChannel, NotificationChannelKind, NotificationDelivery,
-    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline,
-    PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode, Policy, PolicyDecisionResponse,
-    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
-    PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    FailProbeJobRequest, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob,
+    LeasedProbeJob, LineageEdge, LogoutResponse, NotificationChannel, NotificationChannelKind,
+    NotificationDelivery, PartitionStatus, Permission, PermissionEffect, PermissionOverride,
+    Pipeline, PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode, Policy,
+    PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
+    PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
     PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
     ProbeStepResult, ProbeStepStatus, PushPartitionLogsRequest, PushPartitionLogsResponse,
     ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
@@ -2476,7 +2476,7 @@ impl StoreInner {
                     })
                     .unwrap_or_default();
                 ConnectionOverview {
-                    connection: conn.clone(),
+                    connection: self.connection_with_latest_snapshot(conn),
                     snapshots,
                     discovery_jobs,
                 }
@@ -3068,6 +3068,12 @@ impl StoreInner {
         self.snapshots_by_connection
             .get(&connection_id)
             .and_then(|entries| entries.last().map(|(_, snap_id)| *snap_id))
+    }
+
+    fn connection_with_latest_snapshot(&self, conn: &Connection) -> Connection {
+        let mut hydrated = conn.clone();
+        hydrated.latest_snapshot_id = self.latest_snapshot_id_for_connection(conn.id);
+        hydrated
     }
 
     fn insert_suggestion(
@@ -3754,6 +3760,7 @@ impl InMemoryStore {
                     secret_id: None,
                     created_by: Some(actor_id),
                     created_at: now,
+                    latest_snapshot_id: None,
                 },
             );
         }
@@ -4757,7 +4764,11 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_connections(&self) -> Result<Vec<Connection>> {
         let guard = self.read()?;
-        Ok(guard.connections.values().cloned().collect())
+        Ok(guard
+            .connections
+            .values()
+            .map(|conn| guard.connection_with_latest_snapshot(conn))
+            .collect())
     }
 
     async fn list_connections_overview(&self) -> Result<Vec<ConnectionOverview>> {
@@ -4773,12 +4784,20 @@ impl MetadataStore for InMemoryStore {
         Ok(guard.build_connections_overview())
     }
 
+    async fn governance_readiness(&self) -> Result<GovernanceReadiness> {
+        let guard = self.read()?;
+        Ok(GovernanceReadiness {
+            has_connections: !guard.connections.is_empty(),
+            has_snapshots: !guard.snapshots.is_empty(),
+        })
+    }
+
     async fn get_connection(&self, connection_id: Uuid) -> Result<Connection> {
         let guard = self.read()?;
         guard
             .connections
             .get(&connection_id)
-            .cloned()
+            .map(|conn| guard.connection_with_latest_snapshot(conn))
             .ok_or_else(|| ServerError::NotFound {
                 resource: "connection",
                 id: connection_id.to_string(),
@@ -4834,6 +4853,7 @@ impl MetadataStore for InMemoryStore {
                 secret_id: req.secret_id,
                 created_by: Some(actor.id()),
                 created_at: Timestamp::now(),
+                latest_snapshot_id: None,
             };
             guard.connections.insert(conn.id, conn.clone());
             let audit_event = AuditEvent {
@@ -4951,17 +4971,19 @@ impl MetadataStore for InMemoryStore {
                 secret_id: next_secret_id,
                 created_by: existing.created_by,
                 created_at: existing.created_at,
+                latest_snapshot_id: None,
             };
             guard.connections.insert(connection_id, updated.clone());
+            let hydrated = guard.connection_with_latest_snapshot(&updated);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "connection.update".to_owned(),
                 resource_kind: "connection".to_owned(),
-                resource_id: updated.id.to_string(),
-                metadata: json!({"name": updated.name, "kind": updated.kind}),
+                resource_id: hydrated.id.to_string(),
+                metadata: json!({"name": hydrated.name, "kind": hydrated.kind}),
             };
-            Ok((updated, audit_event))
+            Ok((hydrated, audit_event))
         })
         .await
     }
@@ -25721,5 +25743,138 @@ mod tests {
                 Some("127.0.0.1:6432|sslmode=require")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn governance_readiness_is_o1_and_fixed_size_with_large_history() {
+        let store = InMemoryStore::new();
+        let now = Timestamp::now();
+
+        let empty_readiness = store
+            .governance_readiness()
+            .await
+            .expect("empty governance_readiness");
+        assert_eq!(
+            empty_readiness,
+            GovernanceReadiness {
+                has_connections: false,
+                has_snapshots: false,
+            }
+        );
+
+        // Populate 50 connections, 1,000 snapshots (20 per connection), and 1,000 discovery jobs (20 per connection).
+        {
+            let mut guard = store.write().expect("write lock");
+            let mut conn_ids = Vec::with_capacity(50);
+            for i in 0..50usize {
+                let id = Uuid::new_v4();
+                conn_ids.push(id);
+                guard.connections.insert(
+                    id,
+                    Connection {
+                        id,
+                        name: format!("synthetic-conn-{i:02}"),
+                        kind: "mssql-bak".to_owned(),
+                        config: json!({ "uri": format!("s3://synthetic-bucket/conn-{i:02}/") }),
+                        secret_id: None,
+                        created_by: None,
+                        created_at: now,
+                        latest_snapshot_id: None,
+                    },
+                );
+            }
+
+            for i in 0..1_000usize {
+                let conn_id = conn_ids[i % conn_ids.len()];
+                let snap_id = Uuid::new_v4();
+                guard.insert_snapshot(SourceSnapshot {
+                    id: snap_id,
+                    connection_id: conn_id,
+                    snapshot_key: format!("synthetic_backup_{i:04}.bak"),
+                    database_name: Some("SyntheticDB".to_owned()),
+                    backup_lsn: Some(format!("000001:{i:06}:0001")),
+                    content_hash: Some(format!("sha256:synthetic-{i:04}")),
+                    discovered_at: now + jiff::SignedDuration::from_secs(i as i64),
+                });
+
+                let job_id = Uuid::new_v4();
+                let created_at = now + jiff::SignedDuration::from_secs(i as i64);
+                guard.discovery_jobs.insert(
+                    job_id,
+                    DiscoveryJob {
+                        id: job_id,
+                        connection_id: conn_id,
+                        status: DiscoveryJobStatus::Completed,
+                        requested_by: None,
+                        lease_owner: Some("worker-bench-01".to_owned()),
+                        lease_expires_at: None,
+                        snapshot_id: Some(snap_id),
+                        tables_discovered: 12,
+                        suggestions_registered: 48,
+                        error_detail: None,
+                        created_at,
+                        started_at: Some(created_at),
+                        finished_at: Some(created_at),
+                    },
+                );
+                guard
+                    .discovery_jobs_by_connection
+                    .entry(conn_id)
+                    .or_default()
+                    .insert((created_at, job_id));
+            }
+        }
+
+        let overview_start = std::time::Instant::now();
+        let overview = store
+            .list_connections_overview()
+            .await
+            .expect("list_connections_overview");
+        let _overview_elapsed = overview_start.elapsed();
+        let overview_bytes = serde_json::to_vec(&overview)
+            .expect("serialize overview")
+            .len();
+        assert_eq!(overview.len(), 50);
+        assert_eq!(
+            overview.iter().map(|o| o.snapshots.len()).sum::<usize>(),
+            1_000
+        );
+        assert_eq!(
+            overview
+                .iter()
+                .map(|o| o.discovery_jobs.len())
+                .sum::<usize>(),
+            1_000
+        );
+
+        let readiness_start = std::time::Instant::now();
+        let readiness = store
+            .governance_readiness()
+            .await
+            .expect("governance_readiness");
+        let readiness_elapsed = readiness_start.elapsed();
+        let readiness_bytes = serde_json::to_vec(&readiness)
+            .expect("serialize readiness")
+            .len();
+
+        assert_eq!(
+            readiness,
+            GovernanceReadiness {
+                has_connections: true,
+                has_snapshots: true,
+            }
+        );
+        assert!(
+            readiness_bytes < 128,
+            "expected readiness payload < 128 bytes, got {readiness_bytes}"
+        );
+        assert!(
+            overview_bytes > readiness_bytes * 1_000,
+            "expected overview payload ({overview_bytes} bytes) to be >1000x larger than readiness ({readiness_bytes} bytes)"
+        );
+        assert!(
+            readiness_elapsed < std::time::Duration::from_millis(1),
+            "expected sub-millisecond O(1) readiness read, got {readiness_elapsed:?}"
+        );
     }
 }

@@ -31,7 +31,7 @@ use crate::models::{
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
     DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
     DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionOutcome,
-    FailPartitionRequest, FailProbeJobRequest, FakeKind, GeneralizeMode,
+    FailPartitionRequest, FailProbeJobRequest, FakeKind, GeneralizeMode, GovernanceReadiness,
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, LineageEdge,
     LogoutResponse, NotificationChannel, NotificationDelivery, Permission, PermissionOverride,
@@ -1074,6 +1074,9 @@ pub trait MetadataStore: Send + Sync {
 
     /// List all registered source connections paired with their snapshots and discovery jobs.
     async fn list_connections_overview(&self) -> Result<Vec<ConnectionOverview>>;
+
+    /// Return lightweight O(1) governance readiness booleans for connections and snapshots.
+    async fn governance_readiness(&self) -> Result<GovernanceReadiness>;
 
     /// Fetch a single source connection by ID.
     async fn get_connection(&self, connection_id: Uuid) -> Result<Connection>;
