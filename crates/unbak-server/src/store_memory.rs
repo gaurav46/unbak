@@ -150,72 +150,95 @@ struct CredentialSecretRefCheck<'a> {
     target_changed: bool,
 }
 
-fn validate_credential_secret_reference(
+#[derive(Clone, Copy)]
+enum SecretBindingRole {
+    PrimaryCredential,
+    SshTunnel,
+}
+
+impl SecretBindingRole {
+    fn connection_uses_secret(self, conn: &Connection, secret_id: Uuid) -> bool {
+        match self {
+            Self::PrimaryCredential => {
+                conn.secret_id == Some(secret_id)
+                    || extract_tls_client_secret_id(&conn.config).ok().flatten() == Some(secret_id)
+            }
+            Self::SshTunnel => conn.ssh_tunnel_secret_id == Some(secret_id),
+        }
+    }
+
+    fn sink_uses_secret(self, sink: &SinkRecord, secret_id: Uuid) -> bool {
+        match self {
+            Self::PrimaryCredential => sink.secret_id == Some(secret_id),
+            Self::SshTunnel => sink.ssh_tunnel_secret_id == Some(secret_id),
+        }
+    }
+
+    const fn missing_target_binding_message(self) -> &'static str {
+        match self {
+            Self::PrimaryCredential => {
+                "attaching a secret_id requires a valid, unambiguous connector target unless holding `keys:manage` permission"
+            }
+            Self::SshTunnel => {
+                "attaching an ssh_tunnel_secret_id requires a valid, unambiguous connector and bastion target unless holding `keys:manage` permission"
+            }
+        }
+    }
+
+    const fn retained_secret_on_changed_target_message(self) -> &'static str {
+        match self {
+            Self::PrimaryCredential => {
+                "changing a connection or sink target kind, scheme, host, port, URL, or TLS mode while retaining an existing secret_id requires `keys:manage` permission or a new secret reference"
+            }
+            Self::SshTunnel => {
+                "changing a connection or sink target or SSH bastion host, port, or host key fingerprint while retaining an existing ssh_tunnel_secret_id requires `keys:manage` permission or a new secret reference"
+            }
+        }
+    }
+
+    const fn already_bound_message(self) -> &'static str {
+        match self {
+            Self::PrimaryCredential => {
+                "attaching a secret_id already bound to another connection or sink target (kind, scheme, host, port, and TLS mode must match) requires `keys:manage` permission"
+            }
+            Self::SshTunnel => {
+                "attaching an ssh_tunnel_secret_id already bound to another bastion or connector target requires `keys:manage` permission"
+            }
+        }
+    }
+}
+
+fn validate_secret_target_binding(
     guard: &StoreInner,
     actor: &AuthUser,
+    role: SecretBindingRole,
     secret_id: Uuid,
-    check: CredentialSecretRefCheck<'_>,
+    stored: &StoredSecret,
+    check: &CredentialSecretRefCheck<'_>,
 ) -> Result<()> {
-    let CredentialSecretRefCheck {
-        target_kind,
-        connector_kind,
-        target_binding,
-        existing_resource,
-        existing_secret_id,
-        target_changed,
-    } = check;
-    let stored = guard.secrets.get(&secret_id).ok_or_else(|| {
-        ServerError::Validation("secret_id does not reference an existing key in Keys".to_owned())
-    })?;
-    if !is_allowed_credential_secret_purpose_for_target(
-        target_kind,
-        connector_kind,
-        &stored.meta.purpose,
-    ) {
-        let expected = allowed_credential_secret_purposes_for_target(target_kind, connector_kind)
-            .iter()
-            .map(|p| format!("`{p}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let message = if actor.has_permission(Permission::KeysRead) {
-            format!(
-                "secret_id references a secret with purpose `{}` which is not permitted for `{connector_kind}` credentials; expected one of {expected}",
-                stored.meta.purpose
-            )
-        } else {
-            format!(
-                "secret_id references a secret whose purpose is not permitted for `{connector_kind}` credentials; expected one of {expected}"
-            )
-        };
-        return Err(ServerError::Validation(message));
-    }
     if actor.has_permission(Permission::KeysManage) {
         return Ok(());
     }
-    let Some(expected_binding) = target_binding else {
+    let Some(expected_binding) = check.target_binding else {
         return Err(ServerError::Forbidden(
-            "attaching a secret_id requires a valid, unambiguous connector target unless holding `keys:manage` permission"
-                .to_owned(),
+            role.missing_target_binding_message().to_owned(),
         ));
     };
-    if target_changed && existing_secret_id == Some(secret_id) {
+    if check.target_changed && check.existing_secret_id == Some(secret_id) {
         return Err(ServerError::Forbidden(
-            "changing a connection or sink target kind, scheme, host, port, URL, or TLS mode while retaining an existing secret_id requires `keys:manage` permission or a new secret reference"
-                .to_owned(),
+            role.retained_secret_on_changed_target_message().to_owned(),
         ));
     }
     if let Some(ref locked_binding) = stored.bound_target
         && locked_binding != expected_binding
     {
         return Err(ServerError::Forbidden(
-            "attaching a secret_id already bound to another connection or sink target (kind, scheme, host, port, and TLS mode must match) requires `keys:manage` permission"
-                .to_owned(),
+            role.already_bound_message().to_owned(),
         ));
     }
     let bound_to_other_connection = guard.connections.values().any(|conn| {
-        let conn_tls_secret_id = extract_tls_client_secret_id(&conn.config).ok().flatten();
-        if existing_resource == Some((ProbeJobTargetKind::Connection, conn.id))
-            || (conn.secret_id != Some(secret_id) && conn_tls_secret_id != Some(secret_id))
+        if check.existing_resource == Some((ProbeJobTargetKind::Connection, conn.id))
+            || !role.connection_uses_secret(conn, secret_id)
         {
             return false;
         }
@@ -228,8 +251,8 @@ fn validate_credential_secret_reference(
         existing_binding.as_ref() != Some(expected_binding)
     });
     let bound_to_other_sink = guard.sinks.values().any(|sink| {
-        if existing_resource == Some((ProbeJobTargetKind::Sink, sink.id))
-            || sink.secret_id != Some(secret_id)
+        if check.existing_resource == Some((ProbeJobTargetKind::Sink, sink.id))
+            || !role.sink_uses_secret(sink, secret_id)
         {
             return false;
         }
@@ -243,11 +266,53 @@ fn validate_credential_secret_reference(
     });
     if bound_to_other_connection || bound_to_other_sink {
         return Err(ServerError::Forbidden(
-            "attaching a secret_id already bound to another connection or sink target (kind, scheme, host, port, and TLS mode must match) requires `keys:manage` permission"
-                .to_owned(),
+            role.already_bound_message().to_owned(),
         ));
     }
     Ok(())
+}
+
+fn validate_credential_secret_reference(
+    guard: &StoreInner,
+    actor: &AuthUser,
+    secret_id: Uuid,
+    check: CredentialSecretRefCheck<'_>,
+) -> Result<()> {
+    let stored = guard.secrets.get(&secret_id).ok_or_else(|| {
+        ServerError::Validation("secret_id does not reference an existing key in Keys".to_owned())
+    })?;
+    if !is_allowed_credential_secret_purpose_for_target(
+        check.target_kind,
+        check.connector_kind,
+        &stored.meta.purpose,
+    ) {
+        let expected =
+            allowed_credential_secret_purposes_for_target(check.target_kind, check.connector_kind)
+                .iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+        let message = if actor.has_permission(Permission::KeysRead) {
+            format!(
+                "secret_id references a secret with purpose `{}` which is not permitted for `{}` credentials; expected one of {expected}",
+                stored.meta.purpose, check.connector_kind
+            )
+        } else {
+            format!(
+                "secret_id references a secret whose purpose is not permitted for `{}` credentials; expected one of {expected}",
+                check.connector_kind
+            )
+        };
+        return Err(ServerError::Validation(message));
+    }
+    validate_secret_target_binding(
+        guard,
+        actor,
+        SecretBindingRole::PrimaryCredential,
+        secret_id,
+        stored,
+        &check,
+    )
 }
 
 fn record_secret_target_binding(
@@ -266,17 +331,10 @@ fn validate_ssh_tunnel_secret_reference(
     secret_id: Uuid,
     check: CredentialSecretRefCheck<'_>,
 ) -> Result<()> {
-    let CredentialSecretRefCheck {
-        target_kind,
-        connector_kind,
-        target_binding,
-        existing_resource,
-        existing_secret_id,
-        target_changed,
-    } = check;
-    if !connector_supports_ssh_tunnel(target_kind, connector_kind) {
+    if !connector_supports_ssh_tunnel(check.target_kind, check.connector_kind) {
         return Err(ServerError::Validation(format!(
-            "ssh_tunnel_secret_id is only supported for `postgres` connections and `clickhouse` sinks, not `{connector_kind}`"
+            "ssh_tunnel_secret_id is only supported for `postgres` connections and `clickhouse` sinks, not `{}`",
+            check.connector_kind
         )));
     }
     let stored = guard.secrets.get(&secret_id).ok_or_else(|| {
@@ -296,64 +354,14 @@ fn validate_ssh_tunnel_secret_reference(
         };
         return Err(ServerError::Validation(message));
     }
-    if actor.has_permission(Permission::KeysManage) {
-        return Ok(());
-    }
-    let Some(expected_binding) = target_binding else {
-        return Err(ServerError::Forbidden(
-            "attaching an ssh_tunnel_secret_id requires a valid, unambiguous connector and bastion target unless holding `keys:manage` permission"
-                .to_owned(),
-        ));
-    };
-    if target_changed && existing_secret_id == Some(secret_id) {
-        return Err(ServerError::Forbidden(
-            "changing a connection or sink target or SSH bastion host, port, or host key fingerprint while retaining an existing ssh_tunnel_secret_id requires `keys:manage` permission or a new secret reference"
-                .to_owned(),
-        ));
-    }
-    if let Some(ref locked_binding) = stored.bound_target
-        && locked_binding != expected_binding
-    {
-        return Err(ServerError::Forbidden(
-            "attaching an ssh_tunnel_secret_id already bound to another bastion or connector target requires `keys:manage` permission"
-                .to_owned(),
-        ));
-    }
-    let bound_to_other_connection = guard.connections.values().any(|conn| {
-        if existing_resource == Some((ProbeJobTargetKind::Connection, conn.id))
-            || conn.ssh_tunnel_secret_id != Some(secret_id)
-        {
-            return false;
-        }
-        let existing_binding = extract_secret_target_binding(
-            ProbeJobTargetKind::Connection,
-            &conn.kind,
-            None,
-            &conn.config,
-        );
-        existing_binding.as_ref() != Some(expected_binding)
-    });
-    let bound_to_other_sink = guard.sinks.values().any(|sink| {
-        if existing_resource == Some((ProbeJobTargetKind::Sink, sink.id))
-            || sink.ssh_tunnel_secret_id != Some(secret_id)
-        {
-            return false;
-        }
-        let existing_binding = extract_secret_target_binding(
-            ProbeJobTargetKind::Sink,
-            &sink.kind,
-            sink.object_store_url.as_deref(),
-            &sink.config,
-        );
-        existing_binding.as_ref() != Some(expected_binding)
-    });
-    if bound_to_other_connection || bound_to_other_sink {
-        return Err(ServerError::Forbidden(
-            "attaching an ssh_tunnel_secret_id already bound to another bastion or connector target requires `keys:manage` permission"
-                .to_owned(),
-        ));
-    }
-    Ok(())
+    validate_secret_target_binding(
+        guard,
+        actor,
+        SecretBindingRole::SshTunnel,
+        secret_id,
+        stored,
+        &check,
+    )
 }
 
 fn validate_connector_ssh_tunnel_fields(
@@ -31602,6 +31610,412 @@ mod tests {
                 Some("127.0.0.1:6432|sslmode=require")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ssh_tunnel_secret_binding_enforces_target_binding_cross_resource_and_keys_manage_bypass()
+     {
+        let store = InMemoryStore::new();
+        let admin = mk_user(&store, "admin-ssh-bind", vec![Role::Admin]).await;
+        let op = mk_user(&store, "op-ssh-bind", vec![Role::Operator]).await;
+
+        let fp_a = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let fp_b = "SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+
+        let ssh_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "pg-ssh-tunnel-cred".to_owned(),
+                    purpose: "ssh_tunnel_credential".to_owned(),
+                    kek_id: Some("kek-synthetic-01".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create ssh tunnel secret");
+        let ch_ssh_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "ch-ssh-tunnel-cred".to_owned(),
+                    purpose: "ssh_tunnel_credential".to_owned(),
+                    kek_id: Some("kek-synthetic-01".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create clickhouse ssh tunnel secret");
+        let wrong_purpose_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "wrong-purpose-cred".to_owned(),
+                    purpose: "connection_credential".to_owned(),
+                    kek_id: Some("kek-synthetic-01".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create wrong-purpose secret");
+
+        let missing_binding_msg = "attaching an ssh_tunnel_secret_id requires a valid, unambiguous connector and bastion target unless holding `keys:manage` permission";
+        let retained_changed_msg = "changing a connection or sink target or SSH bastion host, port, or host key fingerprint while retaining an existing ssh_tunnel_secret_id requires `keys:manage` permission or a new secret reference";
+        let already_bound_msg = "attaching an ssh_tunnel_secret_id already bound to another bastion or connector target requires `keys:manage` permission";
+
+        // 1. Missing target_binding without keys:manage is forbidden with exact message;
+        //    keys:manage bypasses missing target_binding, but purpose validation still runs first.
+        {
+            let guard = store.read().expect("read lock");
+            let err = validate_ssh_tunnel_secret_reference(
+                &guard,
+                &op,
+                ssh_secret.id,
+                CredentialSecretRefCheck {
+                    target_kind: ProbeJobTargetKind::Connection,
+                    connector_kind: "postgres",
+                    target_binding: None,
+                    existing_resource: None,
+                    existing_secret_id: None,
+                    target_changed: false,
+                },
+            )
+            .expect_err("missing target_binding must be rejected without keys:manage");
+            match err {
+                ServerError::Forbidden(msg) => assert_eq!(msg, missing_binding_msg),
+                other => panic!("expected Forbidden, got {other:?}"),
+            }
+
+            validate_ssh_tunnel_secret_reference(
+                &guard,
+                &admin,
+                ssh_secret.id,
+                CredentialSecretRefCheck {
+                    target_kind: ProbeJobTargetKind::Connection,
+                    connector_kind: "postgres",
+                    target_binding: None,
+                    existing_resource: None,
+                    existing_secret_id: None,
+                    target_changed: false,
+                },
+            )
+            .expect("keys:manage should bypass missing target_binding");
+
+            let purpose_err = validate_ssh_tunnel_secret_reference(
+                &guard,
+                &admin,
+                wrong_purpose_secret.id,
+                CredentialSecretRefCheck {
+                    target_kind: ProbeJobTargetKind::Connection,
+                    connector_kind: "postgres",
+                    target_binding: None,
+                    existing_resource: None,
+                    existing_secret_id: None,
+                    target_changed: false,
+                },
+            )
+            .expect_err("keys:manage must not bypass secret purpose validation");
+            assert!(
+                matches!(purpose_err, ServerError::Validation(_)),
+                "expected Validation for wrong purpose, got {purpose_err:?}"
+            );
+        }
+
+        // Create a postgres connection bound to bastion A via ssh_secret.
+        let pg_cfg_a = json!({
+            "host": "127.0.0.1",
+            "port": 5432,
+            "database": "app",
+            "sslmode": "verify-full",
+            "ssh_tunnel_method": "ssh_key",
+            "ssh_tunnel_host": "bastion-a.example.invalid",
+            "ssh_tunnel_port": 22,
+            "ssh_tunnel_user": "tunnel",
+            "ssh_tunnel_host_key_fingerprint": fp_a
+        });
+        let pg_conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "pg-ssh-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: pg_cfg_a.clone(),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: Some(ssh_secret.id),
+                },
+            )
+            .await
+            .expect("create pg conn with ssh tunnel");
+
+        // 2. Operator cannot mutate bastion host, port, fingerprint, or target port while
+        //    retaining ssh_tunnel_secret_id, with exact error text.
+        for bad_cfg in [
+            json!({
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "app",
+                "sslmode": "verify-full",
+                "ssh_tunnel_method": "ssh_key",
+                "ssh_tunnel_host": "bastion-b.example.invalid",
+                "ssh_tunnel_port": 22,
+                "ssh_tunnel_user": "tunnel",
+                "ssh_tunnel_host_key_fingerprint": fp_a
+            }),
+            json!({
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "app",
+                "sslmode": "verify-full",
+                "ssh_tunnel_method": "ssh_key",
+                "ssh_tunnel_host": "bastion-a.example.invalid",
+                "ssh_tunnel_port": 2222,
+                "ssh_tunnel_user": "tunnel",
+                "ssh_tunnel_host_key_fingerprint": fp_a
+            }),
+            json!({
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "app",
+                "sslmode": "verify-full",
+                "ssh_tunnel_method": "ssh_key",
+                "ssh_tunnel_host": "bastion-a.example.invalid",
+                "ssh_tunnel_port": 22,
+                "ssh_tunnel_user": "tunnel",
+                "ssh_tunnel_host_key_fingerprint": fp_b
+            }),
+            json!({
+                "host": "127.0.0.1",
+                "port": 6432,
+                "database": "app",
+                "sslmode": "verify-full",
+                "ssh_tunnel_method": "ssh_key",
+                "ssh_tunnel_host": "bastion-a.example.invalid",
+                "ssh_tunnel_port": 22,
+                "ssh_tunnel_user": "tunnel",
+                "ssh_tunnel_host_key_fingerprint": fp_a
+            }),
+        ] {
+            let err = store
+                .update_connection(
+                    &op,
+                    pg_conn.id,
+                    UpdateConnectionRequest {
+                        name: None,
+                        kind: None,
+                        config: Some(bad_cfg.clone()),
+                        secret_id: None,
+                        ssh_tunnel_secret_id: None,
+                    },
+                )
+                .await
+                .expect_err("operator must not change target or bastion while retaining ssh_tunnel_secret_id");
+            match err {
+                ServerError::Forbidden(msg) => assert_eq!(
+                    msg, retained_changed_msg,
+                    "unexpected message for {bad_cfg}"
+                ),
+                other => panic!("expected Forbidden for {bad_cfg}, got {other:?}"),
+            }
+        }
+
+        // Non-security metadata update succeeds without keys:manage (self-exclusion holds).
+        let renamed = store
+            .update_connection(
+                &op,
+                pg_conn.id,
+                UpdateConnectionRequest {
+                    name: Some("pg-ssh-conn-renamed".to_owned()),
+                    kind: None,
+                    config: Some(json!({
+                        "host": "127.0.0.1",
+                        "port": 5432,
+                        "database": "app_v2",
+                        "sslmode": "verify-full",
+                        "ssh_tunnel_method": "ssh_key",
+                        "ssh_tunnel_host": "bastion-a.example.invalid",
+                        "ssh_tunnel_port": 22,
+                        "ssh_tunnel_user": "tunnel",
+                        "ssh_tunnel_host_key_fingerprint": fp_a
+                    })),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("operator metadata update should succeed");
+        assert_eq!(renamed.name, "pg-ssh-conn-renamed");
+        assert_eq!(renamed.ssh_tunnel_secret_id, Some(ssh_secret.id));
+
+        // 3. stored.bound_target mismatch blocks operator from reusing ssh_secret on another target.
+        let pg_cfg_b = json!({
+            "host": "127.0.0.1",
+            "port": 5432,
+            "database": "app",
+            "sslmode": "verify-full",
+            "ssh_tunnel_method": "ssh_key",
+            "ssh_tunnel_host": "bastion-b.example.invalid",
+            "ssh_tunnel_port": 22,
+            "ssh_tunnel_user": "tunnel",
+            "ssh_tunnel_host_key_fingerprint": fp_b
+        });
+        let err = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "pg-ssh-conflict-bound-target".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: pg_cfg_b.clone(),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: Some(ssh_secret.id),
+                },
+            )
+            .await
+            .expect_err("operator must not reuse ssh_tunnel_secret_id bound to another target");
+        match err {
+            ServerError::Forbidden(msg) => assert_eq!(msg, already_bound_msg),
+            other => panic!("expected Forbidden, got {other:?}"),
+        }
+
+        // 4. Cross-resource conflict scans (with stored.bound_target cleared to force the scan):
+        //    (a) Existing connection using ssh_secret blocks a new connection on a different target.
+        {
+            let mut guard = store.write().expect("write lock");
+            guard
+                .secrets
+                .get_mut(&ssh_secret.id)
+                .expect("ssh secret")
+                .bound_target = None;
+        }
+        let err = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "pg-ssh-conflict-conn-scan".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: pg_cfg_b.clone(),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: Some(ssh_secret.id),
+                },
+            )
+            .await
+            .expect_err(
+                "cross-connection scan must block ssh_tunnel_secret_id reuse on different target",
+            );
+        match err {
+            ServerError::Forbidden(msg) => assert_eq!(msg, already_bound_msg),
+            other => panic!("expected Forbidden, got {other:?}"),
+        }
+
+        //    (b) Existing clickhouse sink using ch_ssh_secret blocks a new connection on a different target.
+        let ch_cfg_a = json!({
+            "url": "https://127.0.0.1:8443",
+            "database": "default",
+            "ssh_tunnel_method": "ssh_key",
+            "ssh_tunnel_host": "bastion-a.example.invalid",
+            "ssh_tunnel_port": 22,
+            "ssh_tunnel_user": "tunnel",
+            "ssh_tunnel_host_key_fingerprint": fp_a
+        });
+        store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "ch-ssh-sink".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: ch_cfg_a,
+                    secret_id: None,
+                    ssh_tunnel_secret_id: Some(ch_ssh_secret.id),
+                },
+            )
+            .await
+            .expect("create clickhouse sink with ssh tunnel");
+        {
+            let mut guard = store.write().expect("write lock");
+            guard
+                .secrets
+                .get_mut(&ch_ssh_secret.id)
+                .expect("ch ssh secret")
+                .bound_target = None;
+        }
+        let err = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "pg-ssh-conflict-sink-scan".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: pg_cfg_a,
+                    secret_id: None,
+                    ssh_tunnel_secret_id: Some(ch_ssh_secret.id),
+                },
+            )
+            .await
+            .expect_err(
+                "cross-sink scan must block ssh_tunnel_secret_id reuse on different target",
+            );
+        match err {
+            ServerError::Forbidden(msg) => assert_eq!(msg, already_bound_msg),
+            other => panic!("expected Forbidden, got {other:?}"),
+        }
+
+        // 5. Admin with keys:manage CAN migrate SSH bastion settings and refresh bound_target,
+        //    and CAN attach the secret to another target.
+        let migrated = store
+            .update_connection(
+                &admin,
+                pg_conn.id,
+                UpdateConnectionRequest {
+                    name: None,
+                    kind: None,
+                    config: Some(pg_cfg_b.clone()),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("admin ssh bastion migration should succeed");
+        assert_eq!(migrated.ssh_tunnel_secret_id, Some(ssh_secret.id));
+        {
+            let guard = store.read().expect("read lock");
+            let stored = guard.secrets.get(&ssh_secret.id).expect("ssh secret");
+            assert_eq!(
+                stored
+                    .bound_target
+                    .as_ref()
+                    .and_then(|b| b.ssh_tunnel.as_deref()),
+                Some(format!("bastion-b.example.invalid:22|fp={fp_b}").as_str())
+            );
+        }
+
+        let admin_reused = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "ch-ssh-admin-reuse".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({
+                        "url": "https://127.0.0.1:9443",
+                        "database": "default",
+                        "ssh_tunnel_method": "ssh_key",
+                        "ssh_tunnel_host": "bastion-c.example.invalid",
+                        "ssh_tunnel_port": 2200,
+                        "ssh_tunnel_user": "tunnel",
+                        "ssh_tunnel_host_key_fingerprint": fp_a
+                    }),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: Some(ssh_secret.id),
+                },
+            )
+            .await
+            .expect("admin with keys:manage should bypass cross-resource binding restriction");
+        assert_eq!(admin_reused.ssh_tunnel_secret_id, Some(ssh_secret.id));
     }
 
     #[tokio::test]
