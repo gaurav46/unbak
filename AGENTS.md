@@ -121,6 +121,7 @@ python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 ```bash
 docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet
 docker compose -f deploy/docker-compose.yml up -d --wait --wait-timeout 120
+python3 .github/scripts/verify_migrations_roundtrip.py
 docker compose -f deploy/docker-compose.yml down -v
 ```
 
