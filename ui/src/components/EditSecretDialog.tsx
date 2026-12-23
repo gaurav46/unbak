@@ -189,9 +189,8 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
       labelledBy="edit-secret-dialog-title"
       initialFocusRef={nameInputRef}
       preventClose={isSubmitting}
-    >
-      {secret && (
-        <>
+      header={
+        secret ? (
           <div className="flex items-start justify-between border-b border-slate-200 px-5 py-3.5">
             <div>
               <h3 id="edit-secret-dialog-title" className="text-sm font-semibold text-slate-900">
@@ -211,120 +210,125 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
+        ) : undefined
+      }
+      formProps={
+        secret
+          ? {
+              onSubmit: (e) => void handleSubmit(e),
+              'aria-label': 'Edit envelope-encrypted secret',
+            }
+          : undefined
+      }
+      bodyClassName="space-y-4 px-5 py-4"
+      footer={
+        secret ? (
+          <div className="flex justify-end gap-2 border-t border-slate-200 px-5 py-3.5">
+            <OutlinedButton
+              disabled={isSubmitting}
+              onClick={handleClose}
+              className="rounded-full px-3.5 py-1.5 text-xs font-medium hover:bg-slate-100"
+            >
+              Cancel
+            </OutlinedButton>
+            <ActionButton
+              type="submit"
+              tone="primary"
+              pending={isSubmitting}
+              pendingLabel={sealing ? 'Encrypting…' : 'Saving…'}
+              className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+            >
+              {!isServerGenerated ? 'Save & Encrypt' : 'Save Changes'}
+            </ActionButton>
+          </div>
+        ) : undefined
+      }
+    >
+      {secret && (
+        <>
+          <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 leading-relaxed">
+            {usageSummary ? (
+              <>
+                {usageSummary.prefix}
+                <span className="font-medium text-slate-800">{usageSummary.names.join(', ')}</span>.
+                Saving a new credential updates dependent jobs without recreating connections.
+              </>
+            ) : (
+              'Not currently referenced by any connection or sink.'
+            )}
+          </div>
 
-          <form
-            onSubmit={(e) => void handleSubmit(e)}
-            aria-label="Edit envelope-encrypted secret"
-            className="space-y-4 px-5 py-4"
-          >
-            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 leading-relaxed">
-              {usageSummary ? (
-                <>
-                  {usageSummary.prefix}
-                  <span className="font-medium text-slate-800">
-                    {usageSummary.names.join(', ')}
-                  </span>
-                  . Saving a new credential updates dependent jobs without recreating connections.
-                </>
-              ) : (
-                'Not currently referenced by any connection or sink.'
-              )}
-            </div>
+          <div>
+            <label htmlFor="edit-secret-name" className="block text-xs font-medium text-slate-700">
+              Secret Name
+            </label>
+            <TextInput
+              ref={nameInputRef}
+              id="edit-secret-name"
+              type="text"
+              required
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+            />
+          </div>
 
+          {isServerGenerated ? (
+            <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+              Key material for <span className="font-mono">{secret.purpose}</span> keys is generated
+              on the server and cannot be overwritten manually. You can update the logical name
+              here, or use <span className="font-semibold">Rotate</span> to re-wrap the DEK under a
+              target KEK.
+            </p>
+          ) : (
             <div>
               <label
-                htmlFor="edit-secret-name"
+                htmlFor="edit-secret-value"
                 className="block text-xs font-medium text-slate-700"
               >
-                Secret Name
+                New Secret Value (write-only)
               </label>
               <TextInput
-                ref={nameInputRef}
-                id="edit-secret-name"
-                type="text"
-                required
-                value={name}
-                onChange={(e) => setName(e.target.value)}
+                id="edit-secret-value"
+                type="password"
+                autoComplete="new-password"
+                value={secretValue}
+                onChange={(e) => setSecretValue(e.target.value)}
+                placeholder="Leave blank to keep current secret value"
                 className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
               />
-            </div>
-
-            {isServerGenerated ? (
-              <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
-                Key material for <span className="font-mono">{secret.purpose}</span> keys is
-                generated on the server and cannot be overwritten manually. You can update the
-                logical name here, or use <span className="font-semibold">Rotate</span> to re-wrap
-                the DEK under a target KEK.
+              <p className="mt-1.5 flex items-center gap-1.5 text-[11px] text-slate-500">
+                <Lock className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                <span>
+                  Sealed in browser with ML-KEM-768 before upload. Plaintext is never shown again.
+                </span>
               </p>
-            ) : (
-              <div>
-                <label
-                  htmlFor="edit-secret-value"
-                  className="block text-xs font-medium text-slate-700"
-                >
-                  New Secret Value (write-only)
-                </label>
-                <TextInput
-                  id="edit-secret-value"
-                  type="password"
-                  autoComplete="new-password"
-                  value={secretValue}
-                  onChange={(e) => setSecretValue(e.target.value)}
-                  placeholder="Leave blank to keep current secret value"
-                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                />
-                <p className="mt-1.5 flex items-center gap-1.5 text-[11px] text-slate-500">
-                  <Lock className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
-                  <span>
-                    Sealed in browser with ML-KEM-768 before upload. Plaintext is never shown again.
-                  </span>
-                </p>
-              </div>
-            )}
-
-            <div>
-              <label
-                htmlFor="edit-secret-reason"
-                className="block text-xs font-medium text-slate-700"
-              >
-                Update Reason (audited)
-              </label>
-              <TextInput
-                id="edit-secret-reason"
-                type="text"
-                required
-                value={reason}
-                onChange={(e) => setReason(e.target.value)}
-                placeholder="e.g. Quarterly database password rotation"
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
-              />
             </div>
+          )}
 
-            {error && (
-              <div role="alert" className="text-xs text-rose-700">
-                {error}
-              </div>
-            )}
+          <div>
+            <label
+              htmlFor="edit-secret-reason"
+              className="block text-xs font-medium text-slate-700"
+            >
+              Update Reason (audited)
+            </label>
+            <TextInput
+              id="edit-secret-reason"
+              type="text"
+              required
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              placeholder="e.g. Quarterly database password rotation"
+              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
+            />
+          </div>
 
-            <div className="flex justify-end gap-2 pt-1">
-              <OutlinedButton
-                disabled={isSubmitting}
-                onClick={handleClose}
-                className="rounded-full px-3.5 py-1.5 text-xs font-medium hover:bg-slate-100"
-              >
-                Cancel
-              </OutlinedButton>
-              <ActionButton
-                type="submit"
-                tone="primary"
-                pending={isSubmitting}
-                pendingLabel={sealing ? 'Encrypting…' : 'Saving…'}
-                className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-              >
-                {!isServerGenerated ? 'Save & Encrypt' : 'Save Changes'}
-              </ActionButton>
+          {error && (
+            <div role="alert" className="text-xs text-rose-700">
+              {error}
             </div>
-          </form>
+          )}
         </>
       )}
     </ModalDialog>

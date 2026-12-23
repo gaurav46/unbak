@@ -1,4 +1,10 @@
-import { useEffect, useRef, type ReactNode, type RefObject } from 'react';
+import {
+  useEffect,
+  useRef,
+  type ComponentPropsWithoutRef,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 
 const FOCUSABLE_SELECTOR =
   'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), iframe, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])';
@@ -41,6 +47,17 @@ export interface ModalDialogProps {
   restoreFocusRef?: RefObject<boolean>;
   backdropClassName?: string;
   className?: string;
+  /** Optional pinned header slot rendered above the scrollable body. */
+  header?: ReactNode;
+  /** Optional pinned footer slot rendered below the scrollable body. */
+  footer?: ReactNode;
+  /** Optional classes applied to the scrollable body container when `header` or `footer` is set. */
+  bodyClassName?: string;
+  /**
+   * Optional `<form>` props wrapping the scrollable body and pinned footer so submit buttons in
+   * `footer` and Enter-key submission inside inputs work natively.
+   */
+  formProps?: ComponentPropsWithoutRef<'form'>;
   children: ReactNode;
 }
 
@@ -48,7 +65,17 @@ const DEFAULT_BACKDROP_CLASS =
   'fixed inset-0 z-50 flex items-center justify-center bg-scrim/50 dark:bg-scrim/70 p-4';
 
 const DEFAULT_DIALOG_CLASS =
-  'w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl';
+  'flex max-h-[calc(100dvh-2rem)] w-full max-w-md flex-col rounded-xl border border-slate-200 bg-white shadow-xl';
+
+const FULL_HEIGHT_CLASS_RE = /\b(?:h-full|h-screen|h-dvh)\b/;
+const MAX_HEIGHT_CLASS_RE = /\bmax-h-\S+/;
+const OVERFLOW_CLASS_RE = /\boverflow(?:-[xy])?-\S+/;
+const FLEX_CLASS_RE = /\bflex\b/;
+const FLEX_COL_CLASS_RE = /\bflex-col\b/;
+
+function joinClasses(...classes: readonly (string | false | null | undefined)[]): string {
+  return classes.filter(Boolean).join(' ');
+}
 
 /**
  * Shared accessible modal dialog primitive with managed focus trap, Escape/backdrop dismissal,
@@ -65,6 +92,10 @@ export function ModalDialog({
   restoreFocusRef,
   backdropClassName = DEFAULT_BACKDROP_CLASS,
   className = DEFAULT_DIALOG_CLASS,
+  header,
+  footer,
+  bodyClassName,
+  formProps,
   children,
 }: ModalDialogProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -174,6 +205,27 @@ export function ModalDialog({
 
   if (!open) return null;
 
+  const hasSlots = header !== undefined || footer !== undefined;
+  const isFullHeight = FULL_HEIGHT_CLASS_RE.test(className);
+  const hasMaxHeight = MAX_HEIGHT_CLASS_RE.test(className);
+  const hasExplicitOverflow = OVERFLOW_CLASS_RE.test(className);
+
+  const resolvedDialogClassName = joinClasses(
+    className,
+    !isFullHeight && !hasMaxHeight && 'max-h-[calc(100dvh-2rem)]',
+    hasSlots && !FLEX_CLASS_RE.test(className) && 'flex',
+    hasSlots && !FLEX_COL_CLASS_RE.test(className) && 'flex-col',
+    hasSlots && !hasExplicitOverflow && 'overflow-hidden',
+    !hasSlots && !isFullHeight && !hasExplicitOverflow && 'overflow-y-auto',
+    'focus:outline-none',
+  );
+
+  const bodyNode = hasSlots ? (
+    <div className={joinClasses('flex-1 min-h-0 overflow-y-auto', bodyClassName)}>{children}</div>
+  ) : (
+    children
+  );
+
   return (
     <div
       className={backdropClassName}
@@ -194,9 +246,31 @@ export function ModalDialog({
         aria-modal="true"
         aria-labelledby={labelledBy}
         aria-describedby={describedBy}
-        className={`${className} focus:outline-none`}
+        className={resolvedDialogClassName}
       >
-        {children}
+        {hasSlots ? (
+          <>
+            {header !== undefined && <div className="shrink-0">{header}</div>}
+            {formProps ? (
+              <form
+                {...formProps}
+                className={joinClasses('flex min-h-0 flex-1 flex-col', formProps.className)}
+              >
+                {bodyNode}
+                {footer !== undefined && <div className="shrink-0">{footer}</div>}
+              </form>
+            ) : (
+              <>
+                {bodyNode}
+                {footer !== undefined && <div className="shrink-0">{footer}</div>}
+              </>
+            )}
+          </>
+        ) : formProps ? (
+          <form {...formProps}>{children}</form>
+        ) : (
+          children
+        )}
       </div>
     </div>
   );
