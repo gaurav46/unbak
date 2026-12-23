@@ -2734,6 +2734,7 @@ function PolicyVersionEditor({
       />
 
       <SubsettingPanel
+        key={`${policy.id}:${(isViewingHistory ? viewedVersion?.id : latest?.id) ?? `v${viewedVersionNumber}`}`}
         tables={subsettingTables}
         catalogTables={catalogTables}
         subsetting={displayedDefinition.subsetting}
