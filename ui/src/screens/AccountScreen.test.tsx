@@ -105,7 +105,7 @@ describe('AccountScreen', () => {
     expect(screen.queryByTestId('one-time-token-banner')).not.toBeInTheDocument();
 
     // Revoke worker-local-1 via inline confirm; nightly-iceberg-ci stays Active.
-    const table = screen.getByRole('table');
+    const table = screen.getByRole('table', { name: /personal api tokens/i });
     const workerRow = within(table).getByText('worker-local-1').closest('tr');
     expect(workerRow).not.toBeNull();
     await user.click(within(workerRow!).getByRole('button', { name: /^revoke$/i }));
@@ -122,12 +122,14 @@ describe('AccountScreen', () => {
     );
     expect(screen.queryByTestId('revoke-confirmation-banner')).not.toBeInTheDocument();
 
-    const refreshedWorkerRow = within(screen.getByRole('table'))
+    const refreshedWorkerRow = within(screen.getByRole('table', { name: /personal api tokens/i }))
       .getByText('worker-local-1')
       .closest('tr');
     expect(within(refreshedWorkerRow!).queryByRole('button', { name: /^revoke$/i })).toBeNull();
 
-    const ciRow = within(screen.getByRole('table')).getByText('nightly-iceberg-ci').closest('tr');
+    const ciRow = within(screen.getByRole('table', { name: /personal api tokens/i }))
+      .getByText('nightly-iceberg-ci')
+      .closest('tr');
     expect(within(ciRow!).getByRole('button', { name: /^revoke$/i })).toBeInTheDocument();
   });
 
@@ -417,7 +419,7 @@ describe('AccountScreen', () => {
 
     renderAppAs('riley.operator', 'account');
 
-    const table = await screen.findByRole('table');
+    const table = await screen.findByRole('table', { name: /personal api tokens/i });
     const ciRow = within(table).getByText('nightly-iceberg-ci').closest('tr');
     expect(ciRow).not.toBeNull();
     expect(ciRow).toHaveTextContent('Dec 28, 2026 (13d left)');
@@ -1003,7 +1005,7 @@ describe('AccountScreen', () => {
     );
 
     renderAppAs('riley.operator', 'account');
-    const table = await screen.findByRole('table');
+    const table = await screen.findByRole('table', { name: /personal api tokens/i });
     const expiredRow = within(table).getByText('staging-cli').closest('tr');
     expect(expiredRow).not.toBeNull();
     expect(expiredRow).toHaveTextContent('Dec 22, 2026 (Expired)');
@@ -1040,7 +1042,7 @@ describe('AccountScreen', () => {
   it('displays Scopes and Last used columns with hover UTC timestamp and Never used', async () => {
     renderAppAs('riley.operator', 'account');
 
-    const table = await screen.findByRole('table');
+    const table = await screen.findByRole('table', { name: /personal api tokens/i });
     expect(within(table).getByRole('columnheader', { name: /^scopes$/i })).toBeInTheDocument();
     expect(within(table).getByRole('columnheader', { name: /^last used$/i })).toBeInTheDocument();
 
@@ -1104,7 +1106,7 @@ describe('AccountScreen', () => {
     const banner = await screen.findByTestId('one-time-token-banner');
     expect(banner).toHaveTextContent(/token created: worker-eu-2/i);
 
-    const table = screen.getByRole('table');
+    const table = screen.getByRole('table', { name: /personal api tokens/i });
     const row = within(table).getByText('worker-eu-2').closest('tr')!;
     expect(within(row).getByText('runs:execute')).toBeInTheDocument();
     expect(within(row).getByText('Never used')).toBeInTheDocument();
@@ -1122,5 +1124,222 @@ describe('AccountScreen', () => {
     expect(within(dialog).getByLabelText('catalog:read')).toBeChecked();
     expect(within(dialog).queryByLabelText('runs:execute')).not.toBeInTheDocument();
     expect(within(dialog).queryByLabelText('users:manage')).not.toBeInTheDocument();
+  });
+
+  it('exposes Permission scopes and domain subgroups as accessible groups and links scopesError via aria-describedby', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'account');
+    await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
+
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
+
+    const scopesGroup = within(dialog).getByRole('group', { name: /^permission scopes$/i });
+    expect(scopesGroup.tagName).toBe('FIELDSET');
+    expect(scopesGroup.firstElementChild?.tagName).toBe('LEGEND');
+    expect(scopesGroup).not.toHaveAttribute('aria-describedby');
+
+    for (const label of [
+      'Pipelines & Execution',
+      'Catalog & Sources',
+      'Classification & Samples',
+      'Governance & Policies',
+      'Keys & Audit',
+      'Administration',
+    ]) {
+      const subgroup = within(scopesGroup).getByRole('group', { name: label });
+      expect(subgroup.tagName).toBe('FIELDSET');
+      expect(subgroup.firstElementChild?.tagName).toBe('LEGEND');
+    }
+
+    const pipelinesGroup = within(scopesGroup).getByRole('group', {
+      name: 'Pipelines & Execution',
+    });
+    const runsCheckbox = within(pipelinesGroup).getByRole('checkbox', { name: 'runs:execute' });
+    expect(runsCheckbox).not.toHaveAttribute('aria-invalid');
+
+    // Trigger empty-scope validation error.
+    await user.click(within(dialog).getByRole('button', { name: /^worker$/i }));
+    await user.click(runsCheckbox);
+    const nameInput = within(dialog).getByLabelText(/token name/i);
+    await user.click(nameInput);
+    await user.paste('scoped-check');
+    await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
+
+    const alert = within(scopesGroup).getByRole('alert');
+    expect(alert).toHaveTextContent(/select at least one permission scope/i);
+    expect(alert.id).not.toBe('');
+    expect(scopesGroup).toHaveAttribute('aria-describedby', alert.id);
+    expect(runsCheckbox).toHaveAttribute('aria-invalid', 'true');
+
+    // Selecting a scope clears the error and invalid state.
+    await user.click(within(dialog).getByRole('button', { name: /^worker$/i }));
+    expect(within(scopesGroup).queryByRole('alert')).not.toBeInTheDocument();
+    expect(scopesGroup).not.toHaveAttribute('aria-describedby');
+    expect(runsCheckbox).not.toHaveAttribute('aria-invalid');
+  });
+
+  it('opens and dismisses the multi-scope DetailPopover via keyboard and Escape', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'account');
+    await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
+
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
+
+    await user.click(within(dialog).getByRole('button', { name: /^read-only$/i }));
+    const nameInput = within(dialog).getByLabelText(/token name/i);
+    await user.click(nameInput);
+    await user.paste('readonly-ci');
+    await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
+
+    await screen.findByTestId('one-time-token-banner');
+
+    const table = screen.getByRole('table', { name: 'Personal API tokens' });
+    const row = within(table).getByText('readonly-ci').closest('tr')!;
+    const trigger = within(row).getByRole('button', { name: /^5 scopes$/i });
+
+    expect(trigger).not.toHaveAttribute('title');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).not.toHaveAttribute('aria-controls');
+
+    trigger.focus();
+    await user.keyboard('{Enter}');
+
+    const popover = screen.getByRole('dialog', { name: /granted scopes for readonly-ci/i });
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(trigger).toHaveAttribute('aria-controls', popover.id);
+    expect(trigger).toHaveAttribute('aria-describedby', popover.id);
+    expect(within(popover).getByText('Granted scopes')).toBeInTheDocument();
+    expect(popover).toHaveTextContent(
+      'catalog:read, keys:read, audit:read, samples:view_masked, pipelines:dry_run',
+    );
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /granted scopes for readonly-ci/i }),
+    ).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+  });
+
+  it('displays Active Sessions with current session badge and disables Sign out other devices when only current session exists', async () => {
+    server.use(
+      http.get(`${API_BASE}/auth/sessions`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8027-000000000001',
+            device: 'Chrome on macOS',
+            client_ip: '192.0.2.10',
+            created_at: '2026-12-23T11:30:00Z',
+            last_seen_at: '2026-12-23T11:44:00Z',
+            expires_at: '2026-12-24T11:30:00Z',
+            is_current: true,
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('pat.viewer', 'account');
+    await screen.findByRole('heading', { name: 'Active Sessions', level: 2 });
+
+    const sessionsTable = await screen.findByRole('table', { name: /active sessions/i });
+    expect(within(sessionsTable).getByText('Chrome on macOS')).toBeInTheDocument();
+    expect(within(sessionsTable).getByText('192.0.2.10')).toBeInTheDocument();
+    expect(within(sessionsTable).getByText('Current session')).toBeInTheDocument();
+
+    const signOutOthersBtn = screen.getByRole('button', { name: /sign out other devices/i });
+    expect(signOutOthersBtn).toBeDisabled();
+    expect(signOutOthersBtn).toHaveAttribute('title', 'No other active sessions to sign out');
+  });
+
+  it('allows revoking an individual session and signing out all other devices while preserving current session and API tokens', async () => {
+    const user = userEvent.setup();
+    let mockSessions = [
+      {
+        id: '00000000-0000-4000-8027-000000000001',
+        device: 'Chrome on macOS',
+        client_ip: '198.51.100.14',
+        created_at: '2026-12-23T10:00:00Z',
+        last_seen_at: '2026-12-23T11:44:00Z',
+        expires_at: '2026-12-24T10:00:00Z',
+        is_current: true,
+      },
+      {
+        id: '00000000-0000-4000-8027-000000000002',
+        device: 'Safari on iOS',
+        client_ip: '203.0.113.42',
+        created_at: '2026-12-22T09:15:00Z',
+        last_seen_at: '2026-12-23T08:00:00Z',
+        expires_at: '2026-12-23T21:15:00Z',
+        is_current: false,
+      },
+      {
+        id: '00000000-0000-4000-8027-000000000003',
+        device: 'Firefox on Linux',
+        client_ip: '198.51.100.99',
+        created_at: '2026-12-21T16:40:00Z',
+        last_seen_at: '2026-12-22T14:20:00Z',
+        expires_at: '2026-12-24T04:00:00Z',
+        is_current: false,
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/auth/sessions`, () => HttpResponse.json(mockSessions)),
+      http.delete(`${API_BASE}/auth/sessions/:id`, ({ params }) => {
+        const id = String(params.id);
+        mockSessions = mockSessions.filter((s) => s.id !== id);
+        return HttpResponse.json({ id, revoked: true });
+      }),
+      http.post(`${API_BASE}/auth/logout-all`, () => {
+        const before = mockSessions.length;
+        mockSessions = mockSessions.filter((s) => s.is_current);
+        return HttpResponse.json({ revoked_count: before - mockSessions.length });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'account');
+    const sessionsTable = await screen.findByRole('table', { name: /active sessions/i });
+
+    expect(within(sessionsTable).getByText('Chrome on macOS')).toBeInTheDocument();
+    expect(within(sessionsTable).getByText('Safari on iOS')).toBeInTheDocument();
+    expect(within(sessionsTable).getByText('Firefox on Linux')).toBeInTheDocument();
+
+    // Personal API token is still present in its own table.
+    const tokensTable = await screen.findByRole('table', { name: /personal api tokens/i });
+    expect(within(tokensTable).getByText('nightly-iceberg-ci')).toBeInTheDocument();
+
+    // Revoke single non-current session (Safari on iOS).
+    const safariRow = within(sessionsTable).getByText('Safari on iOS').closest('tr')!;
+    await user.click(
+      within(safariRow).getByRole('button', { name: /revoke session safari on ios/i }),
+    );
+
+    const confirmation = await screen.findByTestId('session-revoke-confirmation-banner');
+    expect(confirmation).toHaveTextContent(/revoked session on safari on ios/i);
+    await waitFor(() => {
+      expect(within(sessionsTable).queryByText('Safari on iOS')).not.toBeInTheDocument();
+    });
+    expect(within(sessionsTable).getByText('Chrome on macOS')).toBeInTheDocument();
+    expect(within(sessionsTable).getByText('Firefox on Linux')).toBeInTheDocument();
+
+    // Sign out all other devices via inline confirmation.
+    const signOutBtn = screen.getByRole('button', { name: /sign out other devices/i });
+    expect(signOutBtn).toBeEnabled();
+    await user.click(signOutBtn);
+    await user.click(screen.getByRole('button', { name: /confirm sign out/i }));
+
+    await waitFor(() => {
+      expect(within(sessionsTable).queryByText('Firefox on Linux')).not.toBeInTheDocument();
+    });
+    expect(await screen.findByTestId('session-revoke-confirmation-banner')).toHaveTextContent(
+      /signed out 1 other device/i,
+    );
+    expect(within(sessionsTable).getByText('Chrome on macOS')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /sign out other devices/i })).toBeDisabled();
+
+    // Personal API token remains intact after revoking sessions.
+    expect(within(tokensTable).getByText('nightly-iceberg-ci')).toBeInTheDocument();
   });
 });

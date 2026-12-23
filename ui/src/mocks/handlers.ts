@@ -14,6 +14,13 @@ import {
   type SuccessBody,
 } from '../api/client';
 import { getRunPollIntervalMs } from '../api/hooks';
+import {
+  defaultNamespaceModeForSink,
+  resolveDestinationTarget,
+  sinkDefaultNamespace,
+  sinkKindFromRecord,
+  validateDestinationNamingDraft,
+} from '../lib/destinationNaming';
 import { buildSubsetGraphPreview } from '../lib/subsetGraph';
 import { normalizeRowOverride } from '../lib/transformParams';
 import type {
@@ -595,12 +602,49 @@ export function resetMockState(): void {
   mockEventSeq = 0;
 }
 
+function registerMockInteractiveSession(
+  rawToken: string,
+  userId: string,
+  options?: {
+    device?: string;
+    clientIp?: string | null;
+    createdAt?: string;
+    lastSeenAt?: string;
+    expiresAt?: string;
+  },
+): void {
+  const nowMs = Date.now();
+  const createdAt = options?.createdAt ?? new Date(nowMs).toISOString();
+  const lastSeenAt = options?.lastSeenAt ?? createdAt;
+  const expiresAt = options?.expiresAt ?? new Date(nowMs + 12 * 3600 * 1000).toISOString();
+  state.sessions.set(rawToken, {
+    id: nextMockId(MOCK_ID_KIND.session),
+    user_id: userId,
+    raw_token: rawToken,
+    device: options?.device ?? 'Chrome 134 on macOS',
+    client_ip: options?.clientIp === undefined ? '127.0.0.1' : options.clientIp,
+    created_at: createdAt,
+    last_seen_at: lastSeenAt,
+    expires_at: expiresAt,
+  });
+}
+
 /** Issue a mock bearer token without going through the login form (tests only). */
-export function issueMockSession(username: string): { accessToken: string; user: UserProfile } {
+export function issueMockSession(
+  username: string,
+  options?: {
+    device?: string;
+    clientIp?: string | null;
+    createdAt?: string;
+    lastSeenAt?: string;
+    expiresAt?: string;
+  },
+): { accessToken: string; user: UserProfile } {
   const u = state.users.find((candidate) => candidate.username === username);
   if (!u) throw new Error(`unknown mock user ${username}`);
   const token = `unbak_pqt_mock_${username}_${state.tokens.size + 1}`;
   state.tokens.set(token, u.id);
+  registerMockInteractiveSession(token, u.id, options);
   return { accessToken: token, user: toProfile(u, state) };
 }
 
@@ -792,6 +836,7 @@ function revokeUserTokens(
       continue;
     }
     state.tokens.delete(token);
+    state.sessions.delete(token);
     revokedSessions += 1;
   }
   let revokedApiTokens = 0;
@@ -1096,6 +1141,21 @@ function findForbiddenCredentialKey(value: unknown, path = ''): string | null {
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       const next = path ? `${path}.${k}` : k;
       const normalized = k.toLowerCase().replace(/-/g, '_');
+      if (
+        path === '' &&
+        normalized === 'tls_client_secret_id' &&
+        (v === null || (typeof v === 'string' && UUID_RE.test(v.trim())))
+      ) {
+        continue;
+      }
+      if (
+        path === '' &&
+        normalized === 'ca_certificate' &&
+        typeof v === 'string' &&
+        /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(v)
+      ) {
+        return next;
+      }
       if (FORBIDDEN_CREDENTIAL_TOKENS.some((tok) => normalized.includes(tok))) {
         return next;
       }
@@ -1128,6 +1188,7 @@ const ALLOWED_CREDENTIAL_SECRET_PURPOSES = new Set([
   'backup_cert',
   'connection_auth',
   'ssh_tunnel_credential',
+  'tls_client_cert',
 ]);
 
 function allowedCredentialPurposesForTarget(
@@ -1406,6 +1467,9 @@ function runMockConnectionProbe(
     const host = typeof cfg.host === 'string' ? cfg.host.trim() : '';
     const database = typeof cfg.database === 'string' ? cfg.database.trim() : '';
     const port = cfg.port === undefined || cfg.port === null ? 5432 : Number(cfg.port);
+    const sslmode = typeof cfg.sslmode === 'string' ? cfg.sslmode.trim().toLowerCase() : 'require';
+    const caCert = typeof cfg.ca_certificate === 'string' ? cfg.ca_certificate.trim() : '';
+    const requiresCa = sslmode === 'verify-ca' || sslmode === 'verify-full';
     if (!host || !database) {
       steps.push({
         name: 'Configuration valid',
@@ -1420,6 +1484,19 @@ function runMockConnectionProbe(
         status: 'fatal',
         message: 'PostgreSQL `port` must be an integer between 1 and 65535',
         hint: 'Use 5432 or your custom PostgreSQL port.',
+        latency_ms: 1,
+      });
+    } else if (
+      requiresCa &&
+      (!caCert ||
+        !caCert.includes('-----BEGIN CERTIFICATE-----') ||
+        !caCert.includes('-----END CERTIFICATE-----'))
+    ) {
+      steps.push({
+        name: 'Configuration valid',
+        status: 'fatal',
+        message: `PostgreSQL \`ca_certificate\` PEM is required for sslmode \`${sslmode}\``,
+        hint: 'Paste one or more PEM-encoded CA certificates (-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----).',
         latency_ms: 1,
       });
     } else {
@@ -2198,9 +2275,10 @@ function computeMockSubsetEstimate(
   const catalogByKey = new Map(catalogTables.map((t) => [`${t.schema_name}.${t.table_name}`, t]));
 
   const subsetting = definition.subsetting ?? null;
-  const samplePercent = subsetting?.sample_percent ?? 100;
-  const proportionalRatio = Math.max(0, Math.min(1, samplePercent / 100));
-  const hasRootPredicate = Boolean(subsetting?.root_predicate?.trim());
+  const targets = subsetting?.targets ?? [];
+  const primarySamplePercent = targets[0]?.sample_percent ?? 100;
+  const proportionalRatio = Math.max(0, Math.min(1, primarySamplePercent / 100));
+  const hasRootPredicate = targets.some((t) => Boolean(t.root_predicate?.trim()));
 
   // Check latest committed run for this policy and connection for run calibration.
   const policyVersionById = new Map(
@@ -2235,7 +2313,11 @@ function computeMockSubsetEstimate(
     if ([...perTable.values()].some((s) => s.rows_in > 0)) {
       calibratedRunId = run.id;
       const pv = policyVersionById.get(run.policy_version_id);
-      calibratedSamplePercent = pv?.definition.subsetting?.sample_percent ?? null;
+      const pvTargets = pv?.definition.subsetting?.targets ?? [];
+      calibratedSamplePercent =
+        pvTargets.length === 1 && targets.length === 1
+          ? (pvTargets[0]?.sample_percent ?? null)
+          : null;
       for (const [k, v] of perTable) {
         runStatsByTable.set(k, v);
       }
@@ -2248,8 +2330,11 @@ function computeMockSubsetEstimate(
     table_name: string;
     table_ref: string;
     wave_index: number;
-    mode: 'de_identify' | 'truncate';
+    mode: 'de_identify' | 'truncate' | 'preserve_destination';
     role: SubsetEstimateRole;
+    samplePercent?: number;
+    parentRefs: string[];
+    childRefs: string[];
   }
 
   const steps: StepEntry[] = [];
@@ -2273,6 +2358,13 @@ function computeMockSubsetEstimate(
           wave_index: wave.index,
           mode: step.mode,
           role: step.role,
+          samplePercent: step.samplePercent,
+          parentRefs: step.incomingEdges
+            .filter((e) => e.direction === 'parent_to_child')
+            .map((e) => e.fromTable),
+          childRefs: step.incomingEdges
+            .filter((e) => e.direction === 'child_to_lookup')
+            .map((e) => e.fromTable),
         });
       }
     }
@@ -2289,7 +2381,14 @@ function computeMockSubsetEstimate(
         table_ref: `${tbl.schema_name}.${tbl.table_name}`,
         wave_index: 0,
         mode,
-        role: mode === 'truncate' ? 'truncate' : 'full',
+        role:
+          mode === 'truncate'
+            ? 'truncate'
+            : mode === 'preserve_destination'
+              ? 'preserve_destination'
+              : 'full',
+        parentRefs: [],
+        childRefs: [],
       });
     }
   }
@@ -2309,6 +2408,8 @@ function computeMockSubsetEstimate(
   const scaleCount = (source: number, r: number) =>
     Math.min(source, Math.max(0, Math.round(source * Math.max(0, Math.min(1, r)))));
 
+  const estimatedRatios = new Map<string, number>();
+
   const tables: TableSubsetEstimate[] = steps.map((step) => {
     const catTbl = catalogByKey.get(step.table_ref);
     const sourceRows = catTbl?.estimated_rows ?? null;
@@ -2319,12 +2420,21 @@ function computeMockSubsetEstimate(
 
     let ratio: number;
     let calibrated = false;
-    if (step.role === 'truncate') {
+    if (step.role === 'truncate' || step.role === 'preserve_destination') {
       ratio = 0.0;
     } else if (step.role === 'full') {
       ratio = 1.0;
     } else if (step.role === 'root') {
-      ratio = proportionalRatio;
+      const ownRatio = Math.max(0, Math.min(1, (step.samplePercent ?? primarySamplePercent) / 100));
+      if (step.parentRefs.length > 0) {
+        let parentRatio = 1.0;
+        for (const pRef of step.parentRefs) {
+          parentRatio *= estimatedRatios.get(pRef) ?? proportionalRatio;
+        }
+        ratio = Math.max(0, Math.min(1, 1 - (1 - ownRatio) * (1 - parentRatio)));
+      } else {
+        ratio = ownRatio;
+      }
     } else {
       const stats = runStatsByTable.get(step.table_ref);
       if (stats && stats.rows_in > 0) {
@@ -2332,20 +2442,42 @@ function computeMockSubsetEstimate(
         ratio =
           calibratedSamplePercent &&
           calibratedSamplePercent > 0 &&
-          calibratedSamplePercent !== samplePercent
-            ? Math.max(0, Math.min(1, observed * (samplePercent / calibratedSamplePercent)))
+          calibratedSamplePercent !== primarySamplePercent
+            ? Math.max(0, Math.min(1, observed * (primarySamplePercent / calibratedSamplePercent)))
             : observed;
         calibrated = true;
         usedRunCalibration = true;
+      } else if (step.role === 'downstream' && step.parentRefs.length > 0) {
+        let product = 1.0;
+        for (const pRef of step.parentRefs) {
+          product *= estimatedRatios.get(pRef) ?? proportionalRatio;
+        }
+        ratio = Math.max(0, Math.min(1, product));
+      } else if (step.role === 'upstream_lookup' && step.childRefs.length > 0) {
+        let complement = 1.0;
+        for (const cRef of step.childRefs) {
+          const r = estimatedRatios.get(cRef) ?? proportionalRatio;
+          complement *= 1 - Math.max(0, Math.min(1, r));
+        }
+        ratio = Math.max(0, Math.min(1, 1 - complement));
       } else {
         ratio = proportionalRatio;
       }
     }
+    estimatedRatios.set(step.table_ref, ratio);
 
     const estRows =
-      step.role === 'truncate' ? 0 : sourceRows != null ? scaleCount(sourceRows, ratio) : null;
+      step.role === 'truncate' || step.role === 'preserve_destination'
+        ? 0
+        : sourceRows != null
+          ? scaleCount(sourceRows, ratio)
+          : null;
     const estBytes =
-      step.role === 'truncate' ? 0 : sourceBytes != null ? scaleCount(sourceBytes, ratio) : null;
+      step.role === 'truncate' || step.role === 'preserve_destination'
+        ? 0
+        : sourceBytes != null
+          ? scaleCount(sourceBytes, ratio)
+          : null;
 
     if (sourceRows != null) {
       sumSourceRows += sourceRows;
@@ -2577,6 +2709,12 @@ export const handlers: HttpHandler[] = [
       }
       const token = `unbak_pqt_mock_${u.username}_${state.tokens.size + 1}`;
       state.tokens.set(token, u.id);
+      const expiresAt = new Date(Date.now() + 12 * 3600 * 1000).toISOString();
+      registerMockInteractiveSession(token, u.id, {
+        device: 'Chrome 134 on macOS',
+        clientIp: '10.24.8.14',
+        expiresAt,
+      });
       const profile = toProfile(u, state);
       await appendMockAuditEntry(state, {
         actor_id: profile.id,
@@ -2593,7 +2731,7 @@ export const handlers: HttpHandler[] = [
       return {
         access_token: token,
         token_type: 'Bearer',
-        expires_at: new Date(Date.now() + 12 * 3600 * 1000).toISOString(),
+        expires_at: expiresAt,
         pqc_transport: transport,
         token_signature_algorithm: PQC_SIG_ALGORITHM,
         user: profile,
@@ -2804,6 +2942,7 @@ export const handlers: HttpHandler[] = [
     const { revokedSessions, revokedApiTokens } = revokeUserTokens(u.id, revokeApiTokens);
     const token = `unbak_pqt_mock_${u.username}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     state.tokens.set(token, u.id);
+    registerMockInteractiveSession(token, u.id);
     const profile = toProfile(u, state);
 
     await appendMockAuditEntry(state, {
@@ -2846,7 +2985,9 @@ export const handlers: HttpHandler[] = [
   route('post', '/auth/logout', async ({ request, caller }) => {
     const header = request.headers.get('Authorization');
     if (header?.startsWith('Bearer ')) {
-      state.tokens.delete(header.slice('Bearer '.length));
+      const rawToken = header.slice('Bearer '.length);
+      state.tokens.delete(rawToken);
+      state.sessions.delete(rawToken);
     }
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -2859,6 +3000,111 @@ export const handlers: HttpHandler[] = [
       },
     });
     return { logged_out: true };
+  }),
+  route('get', '/auth/sessions', ({ request, caller }) => {
+    const header = request.headers.get('Authorization');
+    const currentRaw = header?.startsWith('Bearer ') ? header.slice('Bearer '.length) : '';
+    const nowMs = Date.now();
+    return [...state.sessions.values()]
+      .filter((sess) => sess.user_id === caller.id && Date.parse(sess.expires_at) > nowMs)
+      .map((sess) => ({
+        id: sess.id,
+        device: sess.device,
+        client_ip: sess.client_ip,
+        created_at: sess.created_at,
+        last_seen_at: sess.last_seen_at,
+        expires_at: sess.expires_at,
+        is_current: sess.raw_token === currentRaw,
+      }))
+      .sort((a, b) => {
+        if (a.is_current !== b.is_current) return a.is_current ? -1 : 1;
+        return Date.parse(b.last_seen_at) - Date.parse(a.last_seen_at);
+      });
+  }),
+  route('delete', '/auth/sessions/{id}', async ({ params, caller }) => {
+    const sessionId = params.id ?? '';
+    const nowMs = Date.now();
+    let matchedToken: string | null = null;
+    let matchedDevice = 'Unknown browser';
+    for (const [rawToken, sess] of state.sessions.entries()) {
+      if (
+        sess.id === sessionId &&
+        sess.user_id === caller.id &&
+        Date.parse(sess.expires_at) > nowMs
+      ) {
+        matchedToken = rawToken;
+        matchedDevice = sess.device;
+        break;
+      }
+    }
+    if (!matchedToken) {
+      throw notFound('session', sessionId);
+    }
+    state.tokens.delete(matchedToken);
+    state.sessions.delete(matchedToken);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'auth.session_revoked',
+      resource_kind: 'session',
+      resource_id: sessionId,
+      metadata: {
+        username: caller.username,
+        session_id: sessionId,
+        device: matchedDevice,
+      },
+    });
+    emitMockEvent(caller, {
+      kind: 'user_sessions_revoked',
+      resourceKind: 'session',
+      resourceId: sessionId,
+      parentId: caller.id,
+      summary: `${caller.username} revoked an active session`,
+      severity: 'warning',
+      affectedUserIds: [caller.id],
+    });
+    return { id: sessionId, revoked: true };
+  }),
+  route('post', '/auth/logout-all', async ({ request, caller }) => {
+    const header = request.headers.get('Authorization');
+    const currentRaw = header?.startsWith('Bearer ') ? header.slice('Bearer '.length) : '';
+    const nowMs = Date.now();
+    const toRevoke: string[] = [];
+    for (const [rawToken, sess] of state.sessions.entries()) {
+      if (
+        sess.user_id === caller.id &&
+        rawToken !== currentRaw &&
+        Date.parse(sess.expires_at) > nowMs
+      ) {
+        toRevoke.push(rawToken);
+      }
+    }
+    for (const rawToken of toRevoke) {
+      state.tokens.delete(rawToken);
+      state.sessions.delete(rawToken);
+    }
+    const revokedCount = toRevoke.length;
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'auth.sessions_revoked_other',
+      resource_kind: 'user',
+      resource_id: caller.id,
+      metadata: {
+        username: caller.username,
+        revoked_count: revokedCount,
+      },
+    });
+    emitMockEvent(caller, {
+      kind: 'user_sessions_revoked',
+      resourceKind: 'user',
+      resourceId: caller.id,
+      summary: `${caller.username} signed out ${revokedCount} other active session(s)`,
+      severity: 'warning',
+      affectedUserIds: [caller.id],
+      excludeOriginTabFromRevocation: true,
+    });
+    return { revoked_count: revokedCount };
   }),
 
   // --- permissions, users & roles (Admin RBAC) ------------------------------------------------
@@ -3615,6 +3861,7 @@ export const handlers: HttpHandler[] = [
         tables_discovered: 4,
         suggestions_registered: 5,
         error_detail: null,
+        trigger_source: 'manual',
         created_at: now,
         started_at: now,
         finished_at: now,
@@ -4667,6 +4914,7 @@ export const handlers: HttpHandler[] = [
         id: nextMockId(MOCK_ID_KIND.discoveryJob),
         connection_id: id,
         status: 'pending',
+        trigger_source: 'manual',
         requested_by: caller.id,
         lease_owner: null,
         lease_expires_at: null,
@@ -6654,6 +6902,50 @@ export const handlers: HttpHandler[] = [
         nextRunAt = validated.nextRunIso;
       }
 
+      const preRunFreshnessLimitSecs =
+        body.pre_run_freshness_limit_secs ?? source.pre_run_freshness_limit_secs;
+      if (
+        !Number.isInteger(preRunFreshnessLimitSecs) ||
+        preRunFreshnessLimitSecs < 60 ||
+        preRunFreshnessLimitSecs > 86400
+      ) {
+        throw validation('pre_run_freshness_limit_secs must be between 60 and 86400');
+      }
+      const preRunFreshnessCheckEnabled =
+        body.pre_run_freshness_check_enabled ?? source.pre_run_freshness_check_enabled;
+      const sink = state.sinks.find((s) => s.id === sinkId);
+      const nextDestMode = body.destination_namespace_mode ?? source.destination_namespace_mode;
+      const nextDestFormat = Object.prototype.hasOwnProperty.call(
+        body,
+        'destination_namespace_format',
+      )
+        ? body.destination_namespace_format?.trim() || null
+        : (source.destination_namespace_format ?? null);
+      const nextDestPrefix = Object.prototype.hasOwnProperty.call(body, 'destination_table_prefix')
+        ? body.destination_table_prefix?.trim() || null
+        : (source.destination_table_prefix ?? null);
+      const namingValidation = validateDestinationNamingDraft(
+        {
+          mode: nextDestMode,
+          format: nextDestMode === 'custom' ? (nextDestFormat ?? '') : '',
+          tablePrefix: nextDestPrefix ?? '',
+        },
+        pv.definition.tables.map((t) => ({
+          schema_name: t.schema_name,
+          table_name: t.table_name,
+        })),
+        sinkDefaultNamespace(sink),
+        sinkKindFromRecord(sink),
+      );
+      if (!namingValidation.isValid) {
+        throw badRequest(
+          namingValidation.formatError ??
+            namingValidation.prefixError ??
+            namingValidation.rowErrors[0] ??
+            'invalid destination naming configuration',
+        );
+      }
+
       const cloned: Pipeline = {
         id: nextMockId(MOCK_ID_KIND.pipeline),
         name: trimmedName,
@@ -6663,6 +6955,11 @@ export const handlers: HttpHandler[] = [
         policy_version: policyVersion,
         target_mode: targetMode,
         drift_policy: driftPolicy,
+        pre_run_freshness_check_enabled: preRunFreshnessCheckEnabled,
+        pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
+        pending_freshness_discovery_job_id: null,
+        pending_freshness_scheduled_for: null,
+        pending_freshness_snapshot_at: null,
         schedule_cron: nextCron,
         schedule_timezone: nextCron ? nextTimezone : null,
         schedule_enabled: desiredEnabled,
@@ -6682,6 +6979,9 @@ export const handlers: HttpHandler[] = [
         retry_initial_delay_secs: source.retry_initial_delay_secs,
         retry_max_delay_secs: source.retry_max_delay_secs,
         retry_backoff_multiplier: source.retry_backoff_multiplier,
+        destination_namespace_mode: nextDestMode,
+        destination_namespace_format: nextDestMode === 'custom' ? nextDestFormat : null,
+        destination_table_prefix: nextDestPrefix,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -6768,7 +7068,43 @@ export const handlers: HttpHandler[] = [
       }
       const driftPolicy =
         body.drift_policy ?? (policy.environment === 'lower-env' ? 'block_breaking' : 'warn');
-      const created = {
+      const preRunFreshnessLimitSecs = body.pre_run_freshness_limit_secs ?? 900;
+      if (
+        !Number.isInteger(preRunFreshnessLimitSecs) ||
+        preRunFreshnessLimitSecs < 60 ||
+        preRunFreshnessLimitSecs > 86400
+      ) {
+        throw validation('pre_run_freshness_limit_secs must be between 60 and 86400');
+      }
+      const preRunFreshnessCheckEnabled =
+        body.pre_run_freshness_check_enabled ?? driftPolicy !== 'warn';
+      const sink = state.sinks.find((s) => s.id === body.sink_id);
+      const destMode = body.destination_namespace_mode ?? defaultNamespaceModeForSink(sink);
+      const destFormat =
+        destMode === 'custom' ? body.destination_namespace_format?.trim() || null : null;
+      const destPrefix = body.destination_table_prefix?.trim() || null;
+      const namingValidation = validateDestinationNamingDraft(
+        {
+          mode: destMode,
+          format: destFormat ?? '',
+          tablePrefix: destPrefix ?? '',
+        },
+        pv.definition.tables.map((t) => ({
+          schema_name: t.schema_name,
+          table_name: t.table_name,
+        })),
+        sinkDefaultNamespace(sink),
+        sinkKindFromRecord(sink),
+      );
+      if (!namingValidation.isValid) {
+        throw badRequest(
+          namingValidation.formatError ??
+            namingValidation.prefixError ??
+            namingValidation.rowErrors[0] ??
+            'invalid destination naming configuration',
+        );
+      }
+      const created: Pipeline = {
         id: nextMockId(MOCK_ID_KIND.pipeline),
         name: body.name,
         connection_id: body.connection_id,
@@ -6777,6 +7113,11 @@ export const handlers: HttpHandler[] = [
         sink_id: body.sink_id,
         target_mode: body.target_mode,
         drift_policy: driftPolicy,
+        pre_run_freshness_check_enabled: preRunFreshnessCheckEnabled,
+        pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
+        pending_freshness_discovery_job_id: null,
+        pending_freshness_scheduled_for: null,
+        pending_freshness_snapshot_at: null,
         schedule_cron: normalizedCron,
         schedule_timezone: normalizedTimezone,
         schedule_enabled: scheduleEnabled,
@@ -6796,6 +7137,9 @@ export const handlers: HttpHandler[] = [
         retry_initial_delay_secs: retryInitialDelaySecs,
         retry_max_delay_secs: retryMaxDelaySecs,
         retry_backoff_multiplier: retryBackoffMultiplier,
+        destination_namespace_mode: destMode,
+        destination_namespace_format: destFormat,
+        destination_table_prefix: destPrefix,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -6848,6 +7192,17 @@ export const handlers: HttpHandler[] = [
     const nextPolicyVersion = body.policy_version ?? existing.policy_version;
     const nextTargetMode = body.target_mode ?? existing.target_mode;
     const nextDriftPolicy = body.drift_policy ?? existing.drift_policy;
+    const nextPreRunFreshnessCheckEnabled =
+      body.pre_run_freshness_check_enabled ?? existing.pre_run_freshness_check_enabled;
+    const nextPreRunFreshnessLimitSecs =
+      body.pre_run_freshness_limit_secs ?? existing.pre_run_freshness_limit_secs;
+    if (
+      !Number.isInteger(nextPreRunFreshnessLimitSecs) ||
+      nextPreRunFreshnessLimitSecs < 60 ||
+      nextPreRunFreshnessLimitSecs > 86400
+    ) {
+      throw validation('pre_run_freshness_limit_secs must be between 60 and 86400');
+    }
     let nextScheduleCron = existing.schedule_cron;
     let nextScheduleTimezone = existing.schedule_timezone ?? null;
     let nextScheduleEnabled = existing.schedule_enabled;
@@ -6950,6 +7305,39 @@ export const handlers: HttpHandler[] = [
       throw validation('retry_backoff_multiplier must be between 1.0 and 10.0');
     }
 
+    const sink = state.sinks.find((s) => s.id === nextSinkId);
+    const nextDestMode = body.destination_namespace_mode ?? existing.destination_namespace_mode;
+    const nextDestFormat = Object.prototype.hasOwnProperty.call(
+      body,
+      'destination_namespace_format',
+    )
+      ? body.destination_namespace_format?.trim() || null
+      : (existing.destination_namespace_format ?? null);
+    const nextDestPrefix = Object.prototype.hasOwnProperty.call(body, 'destination_table_prefix')
+      ? body.destination_table_prefix?.trim() || null
+      : (existing.destination_table_prefix ?? null);
+    const namingValidation = validateDestinationNamingDraft(
+      {
+        mode: nextDestMode,
+        format: nextDestMode === 'custom' ? (nextDestFormat ?? '') : '',
+        tablePrefix: nextDestPrefix ?? '',
+      },
+      pv.definition.tables.map((t) => ({
+        schema_name: t.schema_name,
+        table_name: t.table_name,
+      })),
+      sinkDefaultNamespace(sink),
+      sinkKindFromRecord(sink),
+    );
+    if (!namingValidation.isValid) {
+      throw badRequest(
+        namingValidation.formatError ??
+          namingValidation.prefixError ??
+          namingValidation.rowErrors[0] ??
+          'invalid destination naming configuration',
+      );
+    }
+
     existing.name = nextName;
     existing.connection_id = nextConnectionId;
     existing.sink_id = nextSinkId;
@@ -6957,6 +7345,8 @@ export const handlers: HttpHandler[] = [
     existing.policy_version = nextPolicyVersion;
     existing.target_mode = nextTargetMode;
     existing.drift_policy = nextDriftPolicy;
+    existing.pre_run_freshness_check_enabled = nextPreRunFreshnessCheckEnabled;
+    existing.pre_run_freshness_limit_secs = nextPreRunFreshnessLimitSecs;
     existing.schedule_cron = nextScheduleCron;
     existing.schedule_timezone = nextScheduleTimezone;
     existing.schedule_enabled = nextScheduleEnabled;
@@ -6968,6 +7358,9 @@ export const handlers: HttpHandler[] = [
     existing.retry_initial_delay_secs = nextRetryInitialDelaySecs;
     existing.retry_max_delay_secs = nextRetryMaxDelaySecs;
     existing.retry_backoff_multiplier = nextRetryBackoffMultiplier;
+    existing.destination_namespace_mode = nextDestMode;
+    existing.destination_namespace_format = nextDestMode === 'custom' ? nextDestFormat : null;
+    existing.destination_table_prefix = nextDestPrefix;
 
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -7281,6 +7674,25 @@ export const handlers: HttpHandler[] = [
       const keyNames = new Set(
         pv.definition.tables.flatMap((t) => t.columns.map((c) => c.key_name).filter(Boolean)),
       );
+      const sink = state.sinks.find((s) => s.id === pipeline.sink_id);
+      const destinationTargets = pv.definition.tables.map((t) => {
+        const resolved = resolveDestinationTarget(
+          { schema_name: t.schema_name, table_name: t.table_name },
+          {
+            mode: pipeline.destination_namespace_mode,
+            format: pipeline.destination_namespace_format ?? '',
+            tablePrefix: pipeline.destination_table_prefix ?? '',
+          },
+          sinkDefaultNamespace(sink),
+          sinkKindFromRecord(sink),
+        );
+        return {
+          source_schema: t.schema_name,
+          source_table: t.table_name,
+          destination_namespace: resolved.destinationNamespace,
+          destination_table: resolved.destinationTable,
+        };
+      });
       const run: Run = {
         id: runId,
         pipeline_id: pipeline.id,
@@ -7293,6 +7705,10 @@ export const handlers: HttpHandler[] = [
         partitions_completed: 0,
         data_committed: false,
         post_job_results: [],
+        destination_namespace_mode: pipeline.destination_namespace_mode,
+        destination_namespace_format: pipeline.destination_namespace_format ?? null,
+        destination_table_prefix: pipeline.destination_table_prefix ?? null,
+        destination_targets: destinationTargets,
         partitions,
         rows_in: 0,
         rows_out: 0,

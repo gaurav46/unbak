@@ -1341,6 +1341,7 @@ mod tests {
             table: TableId::new("dbo", "metrics"),
             arrow_schema: schema,
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         let iceberg_schema = IcebergTypeMapper
             .build_iceberg_schema(&target, WriteMode::Raw)
@@ -1421,6 +1422,7 @@ mod tests {
             table: TableId::new("dbo", "f32_metrics"),
             arrow_schema: Arc::clone(&schema),
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         let iceberg_schema = IcebergTypeMapper
             .build_iceberg_schema(&target, WriteMode::Raw)
@@ -1495,6 +1497,7 @@ mod tests {
                 LogicalType::Int64.to_arrow_field("id", false).expect("id"),
             ])),
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         let narrow_schema = IcebergTypeMapper
             .build_iceberg_schema(&narrow_target, WriteMode::Raw)
@@ -1528,6 +1531,7 @@ mod tests {
             table: TableId::new("dbo", "io_metrics"),
             arrow_schema: schema,
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         let iceberg_schema = IcebergTypeMapper
             .build_iceberg_schema(&target, WriteMode::Raw)
@@ -1629,6 +1633,7 @@ mod tests {
             table: TableId::new("dbo", "rolling_lazy"),
             arrow_schema: Arc::clone(&schema),
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         let iceberg_schema = IcebergTypeMapper
             .build_iceberg_schema(&target, WriteMode::Raw)
@@ -1739,6 +1744,7 @@ mod tests {
             table: TableId::new("dbo", "rolling_metrics"),
             arrow_schema: Arc::clone(&schema),
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         let iceberg_schema = IcebergTypeMapper
             .build_iceberg_schema(&target, WriteMode::Raw)

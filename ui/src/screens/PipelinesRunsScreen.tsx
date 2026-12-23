@@ -20,6 +20,7 @@ import {
   Copy,
   Download,
   FileCheck,
+  Info,
   KeyRound,
   Link2,
   Pause,
@@ -52,6 +53,7 @@ import {
   useDryRunPipeline,
   usePipelines,
   usePolicies,
+  usePolicyVersion,
   usePolicyVersionSummaries,
   useRetryFailedPartitions,
   useDownloadRunLogs,
@@ -74,6 +76,7 @@ import type {
   Pipeline,
   PipelineScheduleStatus,
   Run,
+  RunDestinationTarget,
   RunLogEntry,
   RunLogLevel,
   RunPartition,
@@ -84,6 +87,7 @@ import type {
 import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
+import { DestinationNamingSection } from '../components/DestinationNamingSection';
 import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
@@ -105,9 +109,23 @@ import { PermissionNotice } from '../components/PermissionNotice';
 import {
   PostJobScriptsEditor,
   draftsToPostJobScriptInputs,
+  getPostJobListErrorId,
+  getPostJobScriptFieldId,
   postJobScriptsToDrafts,
+  refreshPostJobScriptsValidation,
+  validatePostJobScripts,
   type PostJobScriptDraft,
+  type PostJobScriptFocusRequest,
+  type PostJobScriptsValidationResult,
 } from '../components/PostJobScriptsEditor';
+import {
+  defaultNamespaceModeForSink,
+  sinkDefaultNamespace,
+  sinkKindFromRecord,
+  validateDestinationNamingDraft,
+  type DestinationNamingDraft,
+  type SourceTableRef,
+} from '../lib/destinationNaming';
 import { ProgressBar, type ProgressBarTone } from '../components/ProgressBar';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
@@ -143,10 +161,12 @@ import {
   formatTimestamp,
 } from '../lib/format';
 import {
-  buildTableRollups,
+  buildStaticTableRollups,
   computeElapsedSeconds,
+  evaluateTableRollupMetrics,
   formatElapsedDuration,
   formatRunThroughput,
+  type StaticTableRollup,
   type TableRollupStatus,
 } from '../lib/runMetrics';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
@@ -154,6 +174,7 @@ import { buildAbsoluteRouteUrl, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
+import { useLiveClock } from '../lib/useLiveClock';
 
 const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
   'planned',
@@ -784,6 +805,10 @@ export function PipelinesRunsScreen({
     isVisible: isBulkScheduleBarVisible,
     returnFocusRef: pipelineSearchRef,
   });
+  const armFilterClearFocus = useDismissFocusRestore({
+    isVisible: hasPipelineFilters,
+    returnFocusRef: pipelineSearchRef,
+  });
 
   const handleClearSelection = () => {
     armBulkFocusRestore();
@@ -1128,6 +1153,7 @@ export function PipelinesRunsScreen({
                 action={{
                   label: 'Clear Filters',
                   onClick: () => {
+                    armFilterClearFocus();
                     setPipelineSearch('');
                     setPipelineScheduleFilter('');
                   },
@@ -1265,9 +1291,23 @@ export function PipelinesRunsScreen({
                                 className="mt-0.5 h-4 w-4 shrink-0 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
                               />
                               <div className="min-w-0 space-y-1.5">
-                                <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
-                                  {pipe.name}
-                                </h3>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
+                                    {pipe.name}
+                                  </h3>
+                                  {pipe.pending_freshness_discovery_job_id && (
+                                    <span
+                                      data-testid={`pipeline-checking-schema-${pipe.id}`}
+                                      className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800"
+                                    >
+                                      <RefreshCw
+                                        className="h-3 w-3 animate-spin text-amber-600"
+                                        aria-hidden="true"
+                                      />
+                                      Checking schema…
+                                    </span>
+                                  )}
+                                </div>
                                 <p className="text-xs text-slate-600">
                                   {nameOf(connections, pipe.connection_id)} → policy{' '}
                                   <strong>
@@ -1331,6 +1371,17 @@ export function PipelinesRunsScreen({
                                       ) : !isAutoPaused ? (
                                         <span className="text-slate-500">· Schedule paused</span>
                                       ) : null}
+                                      <span
+                                        data-testid={`pipeline-freshness-meta-${pipe.id}`}
+                                        className="text-slate-500"
+                                      >
+                                        · Pre-run check:{' '}
+                                        {pipe.pre_run_freshness_check_enabled
+                                          ? formatFreshnessLimitCompact(
+                                              pipe.pre_run_freshness_limit_secs,
+                                            )
+                                          : 'Off'}
+                                      </span>
                                       {showWarningStreak && (
                                         <span
                                           data-testid={`pipeline-failure-streak-${pipe.id}`}
@@ -1367,6 +1418,28 @@ export function PipelinesRunsScreen({
                                     </>
                                   )}
                                 </div>
+                                {pipe.pending_freshness_discovery_job_id && (
+                                  <div
+                                    role="status"
+                                    data-testid={`pipeline-freshness-banner-${pipe.id}`}
+                                    className="mt-1.5 flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50/90 px-3 py-2 text-xs text-slate-700"
+                                  >
+                                    <Info
+                                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500"
+                                      aria-hidden="true"
+                                    />
+                                    <span>
+                                      Pre-run freshness check queued (
+                                      {formatSnapshotAge(pipe.pending_freshness_snapshot_at)}, limit{' '}
+                                      {formatFreshnessLimitCompact(
+                                        pipe.pre_run_freshness_limit_secs,
+                                      )}
+                                      ). Run will start once{' '}
+                                      <code className="font-mono font-semibold">unbak-worker</code>{' '}
+                                      completes scan.
+                                    </span>
+                                  </div>
+                                )}
                               </div>
                             </div>
                             <div className="flex items-center gap-1.5 shrink-0">
@@ -2467,6 +2540,10 @@ function ClonePipelineModal({
   const clonePipeline = useClonePipeline();
   const policiesQuery = usePolicies();
   const policies = policiesQuery.data ?? [];
+  const sinksQuery = useSinks();
+  const sinks = sinksQuery.data ?? [];
+  const pipelinesQuery = usePipelines();
+  const allPipelines = pipelinesQuery.data ?? [];
 
   const [name, setName] = useState(() => (source ? `${source.name} (Copy)` : ''));
   const [policyId, setPolicyId] = useState(() => source?.policy_id ?? '');
@@ -2474,6 +2551,12 @@ function ClonePipelineModal({
     () => source?.policy_version ?? null,
   );
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy>(() => source?.drift_policy ?? 'warn');
+  const [preRunFreshnessEnabled, setPreRunFreshnessEnabled] = useState<boolean>(
+    () => source?.pre_run_freshness_check_enabled ?? true,
+  );
+  const [preRunFreshnessLimitSecs, setPreRunFreshnessLimitSecs] = useState<number>(
+    () => source?.pre_run_freshness_limit_secs ?? DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
+  );
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>(() =>
     initialScheduleMode(source?.schedule_cron),
   );
@@ -2482,6 +2565,11 @@ function ClonePipelineModal({
     () => source?.schedule_timezone ?? 'UTC',
   );
   const [scheduleEnabled, setScheduleEnabled] = useState(false);
+  const [namingDraft, setNamingDraft] = useState<DestinationNamingDraft>(() => ({
+    mode: source?.destination_namespace_mode ?? 'destination_defined',
+    format: source?.destination_namespace_format ?? '',
+    tablePrefix: source?.destination_table_prefix ?? '',
+  }));
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -2496,6 +2584,34 @@ function ClonePipelineModal({
       ? selectedVersion
       : (approvedVersions[0]?.version ??
         (source && policyId === source.policy_id ? source.policy_version : null));
+  const effectiveSinkId = selectedPolicy?.sink_id ?? source?.sink_id ?? null;
+  const selectedSink = sinks.find((s) => s.id === effectiveSinkId) ?? null;
+  const policyVersionQuery = usePolicyVersion(policyId || null, effectiveVersion);
+  const policyTables: SourceTableRef[] = useMemo(
+    () =>
+      (policyVersionQuery.data?.version.definition.tables ?? []).map((t) => ({
+        schema_name: t.schema_name,
+        table_name: t.table_name,
+      })),
+    [policyVersionQuery.data],
+  );
+  const policyTablesByKey = useMemo(() => {
+    const map = new Map<string, readonly SourceTableRef[]>();
+    if (policyId && effectiveVersion !== null) {
+      map.set(`${policyId}:${effectiveVersion}`, policyTables);
+    }
+    return map;
+  }, [policyId, effectiveVersion, policyTables]);
+  const namingValidation = useMemo(
+    () =>
+      validateDestinationNamingDraft(
+        namingDraft,
+        policyTables,
+        sinkDefaultNamespace(selectedSink),
+        sinkKindFromRecord(selectedSink),
+      ),
+    [namingDraft, policyTables, selectedSink],
+  );
 
   const { trimmedCron, isCronInvalid } = validateScheduleCron(
     scheduleMode,
@@ -2520,6 +2636,14 @@ function ClonePipelineModal({
       focusFieldById('clone-pipeline-schedule-cron');
       return;
     }
+    if (!namingValidation.isValid) {
+      focusFieldById(
+        namingValidation.formatError
+          ? 'clone-pipeline-namespace-format'
+          : 'clone-pipeline-table-prefix',
+      );
+      return;
+    }
     if (approvedVersionsQuery.isLoading || effectiveVersion === null) return;
     setError(null);
     clonePipeline.mutate(
@@ -2533,9 +2657,15 @@ function ClonePipelineModal({
           sink_id: selectedPolicy?.sink_id ?? source.sink_id,
           target_mode: effectiveTargetMode,
           drift_policy: driftPolicy,
+          pre_run_freshness_check_enabled: preRunFreshnessEnabled,
+          pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
           schedule_cron: trimmedCron || null,
           schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
           schedule_enabled: effectiveEnabled,
+          destination_namespace_mode: namingDraft.mode,
+          destination_namespace_format:
+            namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
+          destination_table_prefix: namingDraft.tablePrefix.trim() || null,
         },
       },
       {
@@ -2551,7 +2681,7 @@ function ClonePipelineModal({
       onClose={onClose}
       labelledBy="clone-pipeline-title"
       preventClose={clonePipeline.isPending}
-      className="w-full max-w-lg rounded-xl border border-slate-200 bg-white shadow-xl"
+      className="w-full max-w-2xl rounded-xl border border-slate-200 bg-white shadow-xl"
       header={
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <div className="min-w-0">
@@ -2595,7 +2725,8 @@ function ClonePipelineModal({
               !name.trim() ||
               approvedVersionsQuery.isLoading ||
               effectiveVersion === null ||
-              isCronInvalid
+              isCronInvalid ||
+              !namingValidation.isValid
             }
             pending={clonePipeline.isPending}
             pendingLabel="Cloning…"
@@ -2697,6 +2828,16 @@ function ClonePipelineModal({
         </label>
 
         <div className="sm:col-span-2">
+          <PreRunFreshnessFields
+            idPrefix="clone-pipeline"
+            enabled={preRunFreshnessEnabled}
+            limitSecs={preRunFreshnessLimitSecs}
+            onEnabledChange={setPreRunFreshnessEnabled}
+            onLimitSecsChange={setPreRunFreshnessLimitSecs}
+          />
+        </div>
+
+        <div className="sm:col-span-2">
           <ScheduleEditorFields
             cronFieldId="clone-pipeline-schedule-cron"
             mode={scheduleMode}
@@ -2716,6 +2857,22 @@ function ClonePipelineModal({
               setScheduleTimezone(nextTimezone);
               setError(null);
             }}
+          />
+        </div>
+
+        <div className="sm:col-span-2">
+          <DestinationNamingSection
+            idPrefix="clone-pipeline"
+            sink={selectedSink}
+            tables={policyTables}
+            draft={namingDraft}
+            onChange={(next) => {
+              setNamingDraft(next);
+              setError(null);
+            }}
+            otherPipelines={allPipelines}
+            policyTablesByKey={policyTablesByKey}
+            disabled={clonePipeline.isPending}
           />
         </div>
 
@@ -2746,20 +2903,67 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   const update = useUpdatePipeline();
   const approvedVersionsQuery = usePolicyVersionSummaries(pipeline.policy_id, 'approved');
   const approvedVersions = approvedVersionsQuery.data ?? [];
+  const sinksQuery = useSinks();
+  const sinks = sinksQuery.data ?? [];
+  const pipelinesQuery = usePipelines();
+  const allPipelines = pipelinesQuery.data ?? [];
 
   const [name, setName] = useState(pipeline.name);
   const [policyVersion, setPolicyVersion] = useState<number>(pipeline.policy_version);
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy>(pipeline.drift_policy);
+  const [preRunFreshnessEnabled, setPreRunFreshnessEnabled] = useState<boolean>(
+    pipeline.pre_run_freshness_check_enabled,
+  );
+  const [preRunFreshnessLimitSecs, setPreRunFreshnessLimitSecs] = useState<number>(
+    pipeline.pre_run_freshness_limit_secs,
+  );
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>(() =>
     initialScheduleMode(pipeline.schedule_cron),
   );
   const [scheduleCron, setScheduleCron] = useState(pipeline.schedule_cron ?? '');
   const [scheduleTimezone, setScheduleTimezone] = useState(pipeline.schedule_timezone ?? 'UTC');
+  const [namingDraft, setNamingDraft] = useState<DestinationNamingDraft>(() => ({
+    mode: pipeline.destination_namespace_mode ?? 'destination_defined',
+    format: pipeline.destination_namespace_format ?? '',
+    tablePrefix: pipeline.destination_table_prefix ?? '',
+  }));
   const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>(() =>
     postJobScriptsToDrafts(pipeline.post_job_scripts ?? []),
   );
+  const [postJobValidation, setPostJobValidation] = useState<PostJobScriptsValidationResult | null>(
+    null,
+  );
+  const [postJobFocusRequest, setPostJobFocusRequest] = useState<PostJobScriptFocusRequest | null>(
+    null,
+  );
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const selectedSink = sinks.find((s) => s.id === pipeline.sink_id) ?? null;
+  const policyVersionQuery = usePolicyVersion(pipeline.policy_id, policyVersion);
+  const policyTables: SourceTableRef[] = useMemo(
+    () =>
+      (policyVersionQuery.data?.version.definition.tables ?? []).map((t) => ({
+        schema_name: t.schema_name,
+        table_name: t.table_name,
+      })),
+    [policyVersionQuery.data],
+  );
+  const policyTablesByKey = useMemo(() => {
+    const map = new Map<string, readonly SourceTableRef[]>();
+    map.set(`${pipeline.policy_id}:${policyVersion}`, policyTables);
+    return map;
+  }, [pipeline.policy_id, policyVersion, policyTables]);
+  const namingValidation = useMemo(
+    () =>
+      validateDestinationNamingDraft(
+        namingDraft,
+        policyTables,
+        sinkDefaultNamespace(selectedSink),
+        sinkKindFromRecord(selectedSink),
+      ),
+    [namingDraft, policyTables, selectedSink],
+  );
 
   const versionOptions = approvedVersions.some((pv) => pv.version === pipeline.policy_version)
     ? approvedVersions
@@ -2789,6 +2993,34 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
       focusFieldById(`edit-pipeline-schedule-cron-${pipeline.id}`);
       return;
     }
+    const scriptValidation = validatePostJobScripts(postJobScripts);
+    if (!scriptValidation.isValid) {
+      setPostJobValidation(scriptValidation);
+      const idPrefix = `edit-pipeline-${pipeline.id}`;
+      const fieldId =
+        scriptValidation.firstInvalidIndex !== null && scriptValidation.firstInvalidField !== null
+          ? getPostJobScriptFieldId(
+              idPrefix,
+              scriptValidation.firstInvalidIndex,
+              scriptValidation.firstInvalidField,
+            )
+          : getPostJobListErrorId(idPrefix);
+      setPostJobFocusRequest((prev) => ({
+        clientKey: scriptValidation.firstInvalidClientKey,
+        fieldId,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+      return;
+    }
+    setPostJobValidation(null);
+    if (!namingValidation.isValid) {
+      focusFieldById(
+        namingValidation.formatError
+          ? `edit-pipeline-${pipeline.id}-namespace-format`
+          : `edit-pipeline-${pipeline.id}-table-prefix`,
+      );
+      return;
+    }
     setError(null);
     update.mutate(
       {
@@ -2797,8 +3029,14 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
           name: name.trim(),
           policy_version: policyVersion,
           drift_policy: driftPolicy,
+          pre_run_freshness_check_enabled: preRunFreshnessEnabled,
+          pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
           schedule_cron: trimmedCron || null,
           schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
+          destination_namespace_mode: namingDraft.mode,
+          destination_namespace_format:
+            namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
+          destination_table_prefix: namingDraft.tablePrefix.trim() || null,
           post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
         },
       },
@@ -2877,6 +3115,15 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
           <p className="mt-1 text-[11px] text-slate-500">Applies to future runs.</p>
         </div>
         <div className="sm:col-span-2">
+          <PreRunFreshnessFields
+            idPrefix={`edit-pipeline-${pipeline.id}`}
+            enabled={preRunFreshnessEnabled}
+            limitSecs={preRunFreshnessLimitSecs}
+            onEnabledChange={setPreRunFreshnessEnabled}
+            onLimitSecsChange={setPreRunFreshnessLimitSecs}
+          />
+        </div>
+        <div className="sm:col-span-2">
           <ScheduleEditorFields
             cronFieldId={`edit-pipeline-schedule-cron-${pipeline.id}`}
             mode={scheduleMode}
@@ -2897,14 +3144,34 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
           />
         </div>
         <div className="sm:col-span-2">
+          <DestinationNamingSection
+            idPrefix={`edit-pipeline-${pipeline.id}`}
+            sink={selectedSink}
+            tables={policyTables}
+            draft={namingDraft}
+            onChange={(next) => {
+              setNamingDraft(next);
+              setError(null);
+            }}
+            otherPipelines={allPipelines}
+            policyTablesByKey={policyTablesByKey}
+            currentPipelineId={pipeline.id}
+            disabled={update.isPending}
+          />
+        </div>
+        <div className="sm:col-span-2">
           <PostJobScriptsEditor
             idPrefix={`edit-pipeline-${pipeline.id}`}
+            headingLevel="h4"
             scripts={postJobScripts}
             onChange={(next) => {
               setPostJobScripts(next);
+              setPostJobValidation((prev) => refreshPostJobScriptsValidation(prev, next));
               setError(null);
             }}
             disabled={update.isPending}
+            validation={postJobValidation}
+            focusRequest={postJobFocusRequest}
           />
         </div>
       </div>
@@ -2931,7 +3198,12 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
         </OutlinedButton>
         <ActionButton
           type="submit"
-          disabled={approvedVersionsQuery.isLoading || !name.trim() || isCronInvalid}
+          disabled={
+            approvedVersionsQuery.isLoading ||
+            !name.trim() ||
+            isCronInvalid ||
+            !namingValidation.isValid
+          }
           pending={update.isPending}
           pendingLabel="Saving…"
           className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
@@ -3378,6 +3650,10 @@ function CreatePipelineForm({
   const canManageUsers = hasPermission('users:manage');
   const policiesQuery = usePolicies();
   const policies = policiesQuery.data ?? [];
+  const sinksQuery = useSinks();
+  const sinks = sinksQuery.data ?? [];
+  const pipelinesQuery = usePipelines();
+  const allPipelines = pipelinesQuery.data ?? [];
   const create = useCreatePipeline();
   const [name, setName] = useState('');
   const [policyId, setPolicyId] = useState(() => initialPolicyId ?? '');
@@ -3396,20 +3672,76 @@ function CreatePipelineForm({
   const [cron, setCron] = useState('');
   const [scheduleTimezone, setScheduleTimezone] = useState('UTC');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
+  const [preRunFreshnessEnabledOverride, setPreRunFreshnessEnabledOverride] = useState<
+    boolean | null
+  >(null);
+  const [preRunFreshnessLimitSecs, setPreRunFreshnessLimitSecs] = useState<number>(
+    DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
+  );
+  const [namingModeOverride, setNamingModeOverride] = useState<
+    DestinationNamingDraft['mode'] | null
+  >(null);
+  const [namingFormat, setNamingFormat] = useState('');
+  const [tablePrefix, setTablePrefix] = useState('');
   const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>([]);
+  const [postJobValidation, setPostJobValidation] = useState<PostJobScriptsValidationResult | null>(
+    null,
+  );
+  const [postJobFocusRequest, setPostJobFocusRequest] = useState<PostJobScriptFocusRequest | null>(
+    null,
+  );
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const missingPolicies = !policiesQuery.isLoading && policies.length === 0;
   const policy = policies.find((p) => p.id === policyId) ?? policies[0];
+  const selectedSink = sinks.find((s) => s.id === policy?.sink_id) ?? null;
   const defaultDriftPolicy: DriftPolicy =
     policy?.environment === 'lower-env' ? 'block_breaking' : 'warn';
+  const effectiveDriftPolicy: DriftPolicy = driftPolicy || defaultDriftPolicy;
+  const effectivePreRunFreshnessEnabled =
+    preRunFreshnessEnabledOverride ?? effectiveDriftPolicy !== 'warn';
   const approvedVersionsQuery = usePolicyVersionSummaries(policy?.id ?? null, 'approved');
   const approvedVersions = approvedVersionsQuery.data ?? [];
   const effectiveVersion =
     selectedVersion !== null && approvedVersions.some((v) => v.version === selectedVersion)
       ? selectedVersion
       : (approvedVersions[0]?.version ?? null);
+  const policyVersionQuery = usePolicyVersion(policy?.id ?? null, effectiveVersion);
+  const policyTables: SourceTableRef[] = useMemo(
+    () =>
+      (policyVersionQuery.data?.version.definition.tables ?? []).map((t) => ({
+        schema_name: t.schema_name,
+        table_name: t.table_name,
+      })),
+    [policyVersionQuery.data],
+  );
+  const activePolicyId = policy?.id ?? null;
+  const policyTablesByKey = useMemo(() => {
+    const map = new Map<string, readonly SourceTableRef[]>();
+    if (activePolicyId && effectiveVersion !== null) {
+      map.set(`${activePolicyId}:${effectiveVersion}`, policyTables);
+    }
+    return map;
+  }, [activePolicyId, effectiveVersion, policyTables]);
+  const namingDraft: DestinationNamingDraft = useMemo(
+    () => ({
+      mode: namingModeOverride ?? defaultNamespaceModeForSink(selectedSink),
+      format: namingFormat,
+      tablePrefix,
+    }),
+    [namingModeOverride, selectedSink, namingFormat, tablePrefix],
+  );
+  const namingValidation = useMemo(
+    () =>
+      validateDestinationNamingDraft(
+        namingDraft,
+        policyTables,
+        sinkDefaultNamespace(selectedSink),
+        sinkKindFromRecord(selectedSink),
+      ),
+    [namingDraft, policyTables, selectedSink],
+  );
   const hasNoApprovedVersions =
     Boolean(policy) &&
     !approvedVersionsQuery.isLoading &&
@@ -3430,6 +3762,34 @@ function CreatePipelineForm({
       focusFieldById('create-pipeline-schedule-cron');
       return;
     }
+    const scriptValidation = validatePostJobScripts(postJobScripts);
+    if (!scriptValidation.isValid) {
+      setPostJobValidation(scriptValidation);
+      const idPrefix = 'create-pipeline';
+      const fieldId =
+        scriptValidation.firstInvalidIndex !== null && scriptValidation.firstInvalidField !== null
+          ? getPostJobScriptFieldId(
+              idPrefix,
+              scriptValidation.firstInvalidIndex,
+              scriptValidation.firstInvalidField,
+            )
+          : getPostJobListErrorId(idPrefix);
+      setPostJobFocusRequest((prev) => ({
+        clientKey: scriptValidation.firstInvalidClientKey,
+        fieldId,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+      return;
+    }
+    setPostJobValidation(null);
+    if (!namingValidation.isValid) {
+      focusFieldById(
+        namingValidation.formatError
+          ? 'create-pipeline-namespace-format'
+          : 'create-pipeline-table-prefix',
+      );
+      return;
+    }
     if (!policy || effectiveVersion === null) return;
     setError(null);
     create.mutate(
@@ -3441,8 +3801,14 @@ function CreatePipelineForm({
         sink_id: policy.sink_id,
         target_mode: policy.target_mode,
         ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
+        pre_run_freshness_check_enabled: effectivePreRunFreshnessEnabled,
+        pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
         schedule_cron: trimmedCron || null,
         schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
+        destination_namespace_mode: namingDraft.mode,
+        destination_namespace_format:
+          namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
+        destination_table_prefix: namingDraft.tablePrefix.trim() || null,
         post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
       },
       { onSuccess: onDone, onError: (err) => setError(errorMessage(err)) },
@@ -3567,6 +3933,15 @@ function CreatePipelineForm({
         </p>
       </div>
       <div className="sm:col-span-2">
+        <PreRunFreshnessFields
+          idPrefix="create-pipeline"
+          enabled={effectivePreRunFreshnessEnabled}
+          limitSecs={preRunFreshnessLimitSecs}
+          onEnabledChange={setPreRunFreshnessEnabledOverride}
+          onLimitSecsChange={setPreRunFreshnessLimitSecs}
+        />
+      </div>
+      <div className="sm:col-span-2">
         <ScheduleEditorFields
           cronFieldId="create-pipeline-schedule-cron"
           mode={scheduleMode}
@@ -3649,14 +4024,35 @@ function CreatePipelineForm({
         </div>
       )}
       <div className="sm:col-span-2">
+        <DestinationNamingSection
+          idPrefix="create-pipeline"
+          sink={selectedSink}
+          tables={policyTables}
+          draft={namingDraft}
+          onChange={(next) => {
+            setNamingModeOverride(next.mode);
+            setNamingFormat(next.format);
+            setTablePrefix(next.tablePrefix);
+            setError(null);
+          }}
+          otherPipelines={allPipelines}
+          policyTablesByKey={policyTablesByKey}
+          disabled={create.isPending}
+        />
+      </div>
+      <div className="sm:col-span-2">
         <PostJobScriptsEditor
           idPrefix="create-pipeline"
+          headingLevel="h3"
           scripts={postJobScripts}
           onChange={(next) => {
             setPostJobScripts(next);
+            setPostJobValidation((prev) => refreshPostJobScriptsValidation(prev, next));
             setError(null);
           }}
           disabled={create.isPending}
+          validation={postJobValidation}
+          focusRequest={postJobFocusRequest}
         />
       </div>
       <p className="sm:col-span-2 text-slate-500">
@@ -3671,7 +4067,8 @@ function CreatePipelineForm({
             !policy ||
             approvedVersionsQuery.isLoading ||
             effectiveVersion === null ||
-            isCronInvalid
+            isCronInvalid ||
+            !namingValidation.isValid
           }
           pending={create.isPending}
           pendingLabel="Creating…"
@@ -3685,7 +4082,7 @@ function CreatePipelineForm({
 }
 
 const PARTITION_TABLE_GRID_COLS =
-  'grid-cols-[minmax(160px,1.2fr)_minmax(130px,1fr)_84px_minmax(110px,0.9fr)_minmax(170px,1.5fr)_92px_96px]';
+  'grid-cols-[minmax(160px,1.2fr)_minmax(180px,1.2fr)_84px_92px_minmax(110px,0.9fr)_minmax(170px,1.5fr)_92px_108px]';
 const COMPLIANCE_TABLE_GRID_COLS =
   'grid-cols-[minmax(160px,1.2fr)_minmax(160px,1.2fr)_minmax(120px,0.9fr)_minmax(140px,1fr)]';
 const PARTITION_ROW_ESTIMATE_PX = 44;
@@ -3697,6 +4094,8 @@ interface RunPartitionRowProps {
   rowIndex: number;
   start: number;
   size: number;
+  runActive: boolean;
+  runFinishedAt: string | null | undefined;
   canRetryStatus: boolean;
   canExecute: boolean;
   hasActiveStage: boolean;
@@ -3712,6 +4111,8 @@ const RunPartitionRow = memo(function RunPartitionRow({
   rowIndex,
   start,
   size,
+  runActive,
+  runFinishedAt,
   canRetryStatus,
   canExecute,
   hasActiveStage,
@@ -3722,7 +4123,8 @@ const RunPartitionRow = memo(function RunPartitionRow({
   measureRef,
 }: RunPartitionRowProps) {
   const isFailed = p.status === 'failed';
-  const canRetryRow = isFailed && canRetryStatus;
+  const isRetrying = p.status === 'pending' && Boolean(p.next_attempt_at);
+  const canRetryRow = (isFailed || isRetrying) && canRetryStatus;
 
   return (
     <div
@@ -3739,7 +4141,7 @@ const RunPartitionRow = memo(function RunPartitionRow({
         transform: `translateY(${start}px)`,
       }}
       className={`grid ${PARTITION_TABLE_GRID_COLS} items-center border-b border-slate-100 ${
-        isFailed ? 'bg-rose-50/70' : 'bg-white'
+        isFailed ? 'bg-rose-50/70' : isRetrying ? 'bg-amber-50/60' : 'bg-white'
       }`}
     >
       <div role="cell" aria-colindex={1} className="px-3 py-2 font-mono truncate">
@@ -3750,36 +4152,57 @@ const RunPartitionRow = memo(function RunPartitionRow({
           className={
             isFailed
               ? 'inline-flex items-center rounded-lg bg-rose-100 px-2 py-0.5 font-semibold text-rose-900'
-              : p.status === 'completed'
-                ? 'inline-flex items-center rounded-lg bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900'
-                : undefined
+              : isRetrying
+                ? 'inline-flex items-center rounded-lg bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 tabular-nums'
+                : p.status === 'completed'
+                  ? 'inline-flex items-center rounded-lg bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900'
+                  : p.status === 'leased'
+                    ? 'inline-flex items-center rounded-lg bg-indigo-100 px-2 py-0.5 font-semibold text-indigo-900'
+                    : undefined
           }
         >
-          {p.status}
+          {isRetrying && p.next_attempt_at ? (
+            <RetryCountdownLabel nextAttemptAt={p.next_attempt_at} active={runActive} />
+          ) : (
+            p.status
+          )}
           {p.error_kind ? ` (${p.error_kind})` : ''}
         </span>
       </div>
       <div role="cell" aria-colindex={3} className="px-3 py-2 tabular-nums">
         {p.attempts}/{p.max_attempts}
       </div>
-      <div role="cell" aria-colindex={4} className="px-3 py-2 font-mono truncate">
+      <div
+        role="cell"
+        aria-colindex={4}
+        className="px-3 py-2 text-right tabular-nums whitespace-nowrap"
+      >
+        <PartitionDurationValue
+          startedAt={p.started_at}
+          finishedAt={p.finished_at ?? runFinishedAt}
+          runActive={runActive}
+        />
+      </div>
+      <div role="cell" aria-colindex={5} className="px-3 py-2 font-mono truncate">
         {p.lease_owner ?? '—'}
       </div>
       <div
         role="cell"
-        aria-colindex={5}
+        aria-colindex={6}
         className={
           p.error_detail
-            ? 'px-3 py-2 font-mono text-rose-800 break-words'
+            ? isRetrying
+              ? 'px-3 py-2 font-mono text-amber-900 break-words'
+              : 'px-3 py-2 font-mono text-rose-800 break-words'
             : 'px-3 py-2 text-slate-500'
         }
       >
         {p.error_detail ?? '—'}
       </div>
-      <div role="cell" aria-colindex={6} className="px-3 py-2 text-right tabular-nums">
+      <div role="cell" aria-colindex={7} className="px-3 py-2 text-right tabular-nums">
         {p.write_manifest ? formatNumber(p.write_manifest.rows_out) : '—'}
       </div>
-      <div role="cell" aria-colindex={7} className="px-3 py-2 text-right whitespace-nowrap">
+      <div role="cell" aria-colindex={8} className="px-3 py-2 text-right whitespace-nowrap">
         {canRetryRow ? (
           <ActionButton
             tone="outlined-primary"
@@ -3788,10 +4211,14 @@ const RunPartitionRow = memo(function RunPartitionRow({
             pending={isRetryPending && isRetryingThisPartition}
             pendingLabel="Retrying…"
             onClick={() => onRetryPartition(p.partition_id)}
-            aria-label={`Retry partition ${p.partition_id}`}
+            aria-label={
+              isRetrying
+                ? `Retry Now for partition ${p.partition_id}`
+                : `Retry partition ${p.partition_id}`
+            }
             className="rounded-full px-2.5 py-1 text-xs font-semibold"
           >
-            Retry
+            {isRetrying ? 'Retry Now' : 'Retry'}
           </ActionButton>
         ) : (
           <span className="text-slate-400">—</span>
@@ -3804,6 +4231,8 @@ const RunPartitionRow = memo(function RunPartitionRow({
 interface RunPartitionsTableProps {
   partitions: readonly RunPartition[];
   runStatus: RunStatus;
+  runActive: boolean;
+  runFinishedAt: string | null | undefined;
   canExecute: boolean;
   hasActiveStage: boolean;
   isRetryPending: boolean;
@@ -3815,6 +4244,8 @@ interface RunPartitionsTableProps {
 const RunPartitionsTable = memo(function RunPartitionsTable({
   partitions,
   runStatus,
+  runActive,
+  runFinishedAt,
   canExecute,
   hasActiveStage,
   isRetryPending,
@@ -3831,7 +4262,7 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
     getScrollElement: () => scrollContainerRef.current,
     estimateSize: () => PARTITION_ROW_ESTIMATE_PX,
     overscan: 6,
-    initialRect: { width: 920, height: 360 },
+    initialRect: { width: 1000, height: 360 },
     measureElement: (element) => {
       const height = element.getBoundingClientRect().height;
       return height > 0 ? height : PARTITION_ROW_ESTIMATE_PX;
@@ -3854,8 +4285,8 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
         role="table"
         aria-label="Run partitions"
         aria-rowcount={partitions.length + 1}
-        aria-colcount={7}
-        className="min-w-[840px] text-left text-xs"
+        aria-colcount={8}
+        className="min-w-[1000px] text-left text-xs"
       >
         <div role="rowgroup" className="sticky top-0 z-10">
           <div
@@ -3872,16 +4303,19 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
             <div role="columnheader" aria-colindex={3} className="px-3 py-2">
               Attempts
             </div>
-            <div role="columnheader" aria-colindex={4} className="px-3 py-2">
-              Lease owner
+            <div role="columnheader" aria-colindex={4} className="px-3 py-2 text-right">
+              Duration
             </div>
             <div role="columnheader" aria-colindex={5} className="px-3 py-2">
+              Lease owner
+            </div>
+            <div role="columnheader" aria-colindex={6} className="px-3 py-2">
               Error detail
             </div>
-            <div role="columnheader" aria-colindex={6} className="px-3 py-2 text-right">
+            <div role="columnheader" aria-colindex={7} className="px-3 py-2 text-right">
               Rows out
             </div>
-            <div role="columnheader" aria-colindex={7} className="px-3 py-2 text-right">
+            <div role="columnheader" aria-colindex={8} className="px-3 py-2 text-right">
               Actions
             </div>
           </div>
@@ -3897,6 +4331,8 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
                 rowIndex={virtualRow.index}
                 start={virtualRow.start}
                 size={virtualRow.size}
+                runActive={runActive}
+                runFinishedAt={runFinishedAt}
                 canRetryStatus={canRetryStatus}
                 canExecute={canExecute}
                 hasActiveStage={hasActiveStage}
@@ -3922,7 +4358,7 @@ interface RunAbortControlsProps {
   writtenRows: number;
 }
 
-function RunAbortControls({
+const RunAbortControls = memo(function RunAbortControls({
   runId,
   completedPartitions,
   totalPartitions,
@@ -4001,7 +4437,7 @@ function RunAbortControls({
       )}
     </div>
   );
-}
+});
 
 interface ComplianceColumnSummaryTableProps {
   columns: ComplianceReport['column_summary'];
@@ -4214,6 +4650,138 @@ const ColumnLineageList = memo(function ColumnLineageList({
   );
 });
 
+const EMPTY_STATIC_TABLE_ROLLUPS: readonly StaticTableRollup[] = [];
+
+const RunDurationValue = memo(function RunDurationValue({
+  startedAt,
+  finishedAt,
+  active,
+}: {
+  startedAt: Run['started_at'];
+  finishedAt: Run['finished_at'];
+  active: boolean;
+}) {
+  const isLive = active && Boolean(startedAt) && finishedAt == null;
+  const nowMs = useLiveClock(isLive);
+  const elapsed = computeElapsedSeconds(startedAt, finishedAt, isLive ? nowMs : undefined);
+  return <>{formatElapsedDuration(elapsed)}</>;
+});
+
+const RunThroughputSummary = memo(function RunThroughputSummary({
+  startedAt,
+  finishedAt,
+  rowsOut,
+  bytesWritten,
+  active,
+  fallback,
+}: {
+  startedAt: Run['started_at'];
+  finishedAt: Run['finished_at'];
+  rowsOut: number;
+  bytesWritten: number;
+  active: boolean;
+  fallback?: string;
+}) {
+  const isLive =
+    active && Boolean(startedAt) && finishedAt == null && (rowsOut > 0 || bytesWritten > 0);
+  const nowMs = useLiveClock(isLive);
+  const throughput = formatRunThroughput(
+    {
+      started_at: startedAt,
+      finished_at: finishedAt,
+      rows_out: rowsOut,
+      bytes_written: bytesWritten,
+    },
+    isLive ? nowMs : undefined,
+  );
+  if (throughput.rowsPerSec) {
+    return (
+      <>
+        {' · '}
+        {throughput.rowsPerSec}
+        {throughput.mbPerSec ? ` · ${throughput.mbPerSec}` : ''}
+      </>
+    );
+  }
+  return fallback ? <>{fallback}</> : null;
+});
+
+const TableRollupDurationCell = memo(function TableRollupDurationCell({
+  table,
+  runActive,
+}: {
+  table: StaticTableRollup;
+  runActive: boolean;
+}) {
+  const isLive =
+    runActive &&
+    !table.allTerminal &&
+    table.latestFinishMs === null &&
+    table.earliestStartMs !== null;
+  const nowMs = useLiveClock(isLive);
+  const { elapsedSeconds } = evaluateTableRollupMetrics(table, isLive ? nowMs : undefined);
+  return (
+    <td className="px-3 py-2.5 text-right tabular-nums text-slate-800 whitespace-nowrap">
+      {formatElapsedDuration(elapsedSeconds)}
+    </td>
+  );
+});
+
+const TableRollupThroughputCell = memo(function TableRollupThroughputCell({
+  table,
+  runActive,
+}: {
+  table: StaticTableRollup;
+  runActive: boolean;
+}) {
+  const isLive =
+    runActive &&
+    !table.allTerminal &&
+    table.latestFinishMs === null &&
+    table.earliestStartMs !== null &&
+    (table.rowsOut > 0 || table.bytesWritten > 0);
+  const nowMs = useLiveClock(isLive);
+  const { rowsPerSec, mbPerSec } = evaluateTableRollupMetrics(table, isLive ? nowMs : undefined);
+  return (
+    <td className="px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
+      {rowsPerSec ? (
+        <>
+          <div className="text-slate-800">{rowsPerSec}</div>
+          {mbPerSec && <div className="text-[11px] text-slate-500">{mbPerSec}</div>}
+        </>
+      ) : (
+        <span className="text-slate-400">—</span>
+      )}
+    </td>
+  );
+});
+
+const PartitionDurationValue = memo(function PartitionDurationValue({
+  startedAt,
+  finishedAt,
+  runActive,
+}: {
+  startedAt: string | null | undefined;
+  finishedAt: string | null | undefined;
+  runActive: boolean;
+}) {
+  const isLive = runActive && Boolean(startedAt) && finishedAt == null;
+  const nowMs = useLiveClock(isLive);
+  const elapsed = computeElapsedSeconds(startedAt, finishedAt, isLive ? nowMs : undefined);
+  return <>{formatElapsedDuration(elapsed)}</>;
+});
+
+const RetryCountdownLabel = memo(function RetryCountdownLabel({
+  nextAttemptAt,
+  active = true,
+}: {
+  nextAttemptAt: string;
+  active?: boolean;
+}) {
+  const nowMs = useLiveClock(active);
+  return <>retrying · {formatRetryCountdown(nextAttemptAt, nowMs)}</>;
+});
+
 interface RunDetailProps {
   runId: string;
   canExecute: boolean;
@@ -4253,18 +4821,18 @@ function RunDetail({
   );
   const [isPrinting, setIsPrinting] = useState(false);
   const runActive = run ? isRunActive(run) : false;
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    if (!runActive) return;
-    const timer = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1_000);
-    return () => window.clearInterval(timer);
-  }, [runActive, run?.id]);
+  const runPartitions = run?.partitions;
+  const runStatus = run?.status;
+  const runFinishedAt = run?.finished_at;
 
-  const partitionSummary = useMemo(
-    () => summarizeRunPartitions(run?.partitions),
-    [run?.partitions],
+  const partitionSummary = useMemo(() => summarizeRunPartitions(runPartitions), [runPartitions]);
+
+  const tableRollups = useMemo(
+    () =>
+      runPartitions
+        ? buildStaticTableRollups(runPartitions, { runStatus, runFinishedAt })
+        : EMPTY_STATIC_TABLE_ROLLUPS,
+    [runPartitions, runStatus, runFinishedAt],
   );
 
   useEffect(() => {
@@ -4341,18 +4909,6 @@ function RunDetail({
     flushSync(() => setIsPrinting(true));
     window.print();
   }, []);
-  const hasRetryingPartitions = Boolean(
-    run?.partitions.some((p) => p.status === 'pending' && Boolean(p.next_attempt_at)),
-  );
-  const [countdownNowMs, setCountdownNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!hasRetryingPartitions) return;
-    const id = window.setInterval(() => {
-      setCountdownNowMs(Date.now());
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [hasRetryingPartitions]);
 
   if (runQuery.isLoading) {
     return (
@@ -4390,12 +4946,8 @@ function RunDetail({
       : undefined;
   const total = run.partitions.length;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-  const tableRollups = buildTableRollups(run.partitions, nowMs);
   const partitionsViewMode: 'tables' | 'flat' =
     partitionsViewOverride ?? (total >= 100 ? 'flat' : 'tables');
-  const runElapsedSeconds = computeElapsedSeconds(run.started_at, run.finished_at, nowMs);
-  const runDurationLabel = formatElapsedDuration(runElapsedSeconds);
-  const runThroughput = formatRunThroughput(run, nowMs);
   const report = reportQuery.data;
   const leakScanFailed = report?.leak_scan_passed === false;
   const isCopied = copiedId === run.id;
@@ -4547,16 +5099,22 @@ function RunDetail({
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-xs text-slate-600 tabular-nums">
               Read mode <strong>{run.read_mode}</strong>
-              {' · '}Duration <strong>{runDurationLabel}</strong>
-              {runThroughput.rowsPerSec ? (
-                <>
-                  {' · '}
-                  {runThroughput.rowsPerSec}
-                  {runThroughput.mbPerSec ? ` · ${runThroughput.mbPerSec}` : ''}
-                </>
-              ) : (
-                ' · —'
-              )}
+              {' · '}Duration{' '}
+              <strong>
+                <RunDurationValue
+                  startedAt={run.started_at}
+                  finishedAt={run.finished_at}
+                  active={runActive}
+                />
+              </strong>
+              <RunThroughputSummary
+                startedAt={run.started_at}
+                finishedAt={run.finished_at}
+                rowsOut={run.rows_out}
+                bytesWritten={run.bytes_written}
+                active={runActive}
+                fallback=" · —"
+              />
               {run.commit_id && (
                 <>
                   {' '}
@@ -4662,6 +5220,42 @@ function RunDetail({
           </div>
         )}
 
+        {(run.destination_targets?.length ?? 0) > 0 && (
+          <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-xs space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-slate-800">
+                Resolved destination targets (snapshotted at run start)
+              </span>
+              {run.destination_namespace_mode && (
+                <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 font-mono text-[10px] text-slate-600">
+                  mode: {run.destination_namespace_mode}
+                  {run.destination_table_prefix ? ` · prefix: ${run.destination_table_prefix}` : ''}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+              {run.destination_targets.map((target: RunDestinationTarget) => (
+                <span
+                  key={`${target.source_schema}.${target.source_table}`}
+                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-slate-700"
+                >
+                  <span>
+                    {target.source_schema
+                      ? `${target.source_schema}.${target.source_table}`
+                      : target.source_table}
+                  </span>
+                  <span className="text-slate-400" aria-hidden="true">
+                    →
+                  </span>
+                  <span className="font-medium text-emerald-800">
+                    {target.destination_namespace}.{target.destination_table}
+                  </span>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
         <div>
           <div className="flex flex-wrap justify-between gap-2 text-xs text-slate-600 mb-1">
             <span className="font-semibold text-slate-800 tabular-nums">
@@ -4676,8 +5270,13 @@ function RunDetail({
             <span className="tabular-nums">
               {formatNumber(run.rows_in)} rows in · {formatNumber(run.rows_out)} rows out ·{' '}
               {formatBytes(run.bytes_written)}
-              {runThroughput.rowsPerSec ? ` · ${runThroughput.rowsPerSec}` : ''}
-              {runThroughput.mbPerSec ? ` · ${runThroughput.mbPerSec}` : ''}
+              <RunThroughputSummary
+                startedAt={run.started_at}
+                finishedAt={run.finished_at}
+                rowsOut={run.rows_out}
+                bytesWritten={run.bytes_written}
+                active={runActive}
+              />
             </span>
           </div>
           <ProgressBar
@@ -4735,6 +5334,8 @@ function RunDetail({
                   <RunPartitionsTable
                     partitions={run.partitions}
                     runStatus={run.status}
+                    runActive={runActive}
+                    runFinishedAt={run.finished_at}
                     canExecute={canExecute}
                     hasActiveStage={hasActiveStage}
                     isRetryPending={isRetryFailedPending}
@@ -4786,9 +5387,7 @@ function RunDetail({
                               toggledTables[table.tableKey] ??
                               (table.failedPartitions > 0 ||
                                 table.leasedPartitions > 0 ||
-                                table.partitions.some(
-                                  (p) => p.status === 'pending' && Boolean(p.next_attempt_at),
-                                ));
+                                table.hasRetryingPartitions);
                             const isTableFailed = table.status === 'failed';
                             const tablePct =
                               table.totalPartitions > 0
@@ -4796,9 +5395,7 @@ function RunDetail({
                                     (table.completedPartitions / table.totalPartitions) * 100,
                                   )
                                 : 0;
-                            const tableFailedIds = table.partitions
-                              .filter((p) => p.status === 'failed')
-                              .map((p) => p.partition_id);
+                            const tableFailedIds = table.failedPartitionIds;
                             const canRetryTable =
                               tableFailedIds.length > 0 &&
                               (run.status === 'failed' || run.status === 'running');
@@ -4872,23 +5469,8 @@ function RunDetail({
                                       {formatBytes(table.bytesWritten)}
                                     </div>
                                   </td>
-                                  <td className="px-3 py-2.5 text-right tabular-nums text-slate-800 whitespace-nowrap">
-                                    {formatElapsedDuration(table.elapsedSeconds)}
-                                  </td>
-                                  <td className="px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
-                                    {table.rowsPerSec ? (
-                                      <>
-                                        <div className="text-slate-800">{table.rowsPerSec}</div>
-                                        {table.mbPerSec && (
-                                          <div className="text-[11px] text-slate-500">
-                                            {table.mbPerSec}
-                                          </div>
-                                        )}
-                                      </>
-                                    ) : (
-                                      <span className="text-slate-400">—</span>
-                                    )}
-                                  </td>
+                                  <TableRollupDurationCell table={table} runActive={runActive} />
+                                  <TableRollupThroughputCell table={table} runActive={runActive} />
                                   <td className="px-3 py-2.5 text-right whitespace-nowrap">
                                     {canRetryTable ? (
                                       <ActionButton
@@ -4962,11 +5544,6 @@ function RunDetail({
                                                   (isFailed || isRetrying) &&
                                                   (run.status === 'failed' ||
                                                     run.status === 'running');
-                                                const partElapsed = computeElapsedSeconds(
-                                                  p.started_at,
-                                                  p.finished_at,
-                                                  nowMs,
-                                                );
                                                 return (
                                                   <tr
                                                     key={p.id}
@@ -5005,9 +5582,14 @@ function RunDetail({
                                                                   : undefined
                                                         }
                                                       >
-                                                        {isRetrying && p.next_attempt_at
-                                                          ? `retrying · ${formatRetryCountdown(p.next_attempt_at, countdownNowMs)}`
-                                                          : p.status}
+                                                        {isRetrying && p.next_attempt_at ? (
+                                                          <RetryCountdownLabel
+                                                            nextAttemptAt={p.next_attempt_at}
+                                                            active={runActive}
+                                                          />
+                                                        ) : (
+                                                          p.status
+                                                        )}
                                                         {p.error_kind ? ` (${p.error_kind})` : ''}
                                                       </span>
                                                     </td>
@@ -5015,7 +5597,13 @@ function RunDetail({
                                                       {p.attempts}/{p.max_attempts}
                                                     </td>
                                                     <td className="px-3 py-2 text-right tabular-nums whitespace-nowrap">
-                                                      {formatElapsedDuration(partElapsed)}
+                                                      <PartitionDurationValue
+                                                        startedAt={p.started_at}
+                                                        finishedAt={
+                                                          p.finished_at ?? run.finished_at
+                                                        }
+                                                        runActive={runActive}
+                                                      />
                                                     </td>
                                                     <td className="px-3 py-2 font-mono">
                                                       {p.lease_owner ?? '—'}
@@ -5059,7 +5647,7 @@ function RunDetail({
                                                           }
                                                           aria-label={
                                                             isRetrying
-                                                              ? `Retry partition ${p.partition_id} now`
+                                                              ? `Retry Now for partition ${p.partition_id}`
                                                               : `Retry partition ${p.partition_id}`
                                                           }
                                                           className="rounded-full px-2.5 py-1 text-xs font-semibold"
@@ -5398,11 +5986,146 @@ function RunDetail({
   );
 }
 
+const JOB_LOG_ROW_ESTIMATE_PX = 34;
+const EMPTY_RUN_LOG_ENTRIES: readonly RunLogEntry[] = [];
+
+type JobLogRenderObserver = (component: 'JobLogPanel' | 'JobLogList') => void;
+let jobLogRenderObserver: JobLogRenderObserver | null = null;
+
+/**
+ * Registers a render observer for JobLogPanel and JobLogList performance regression tests.
+ * @testOnly
+ */
+export function setJobLogRenderObserver(observer: JobLogRenderObserver | null): void {
+  jobLogRenderObserver = observer;
+}
+
+interface JobLogRowProps {
+  entry: RunLogEntry;
+  rowIndex: number;
+  start: number;
+  measureRef: (node: HTMLDivElement | null) => void;
+}
+
+const JobLogRow = memo(function JobLogRow({ entry, rowIndex, start, measureRef }: JobLogRowProps) {
+  const isError = entry.level === 'error';
+  const isWarn = entry.level === 'warn';
+  const rowClass = isError
+    ? 'bg-rose-50/90 hover:bg-rose-100/60'
+    : isWarn
+      ? 'bg-amber-50/60 hover:bg-amber-50/90'
+      : 'hover:bg-slate-100/70';
+  const levelBadgeClass = isError
+    ? 'bg-rose-100 border border-rose-200 text-rose-800'
+    : isWarn
+      ? 'bg-amber-100 border border-amber-200 text-amber-900'
+      : 'bg-slate-200/80 text-slate-700';
+  const partitionBadgeClass = isError
+    ? 'bg-white border border-rose-200 text-rose-800'
+    : isWarn
+      ? 'bg-white border border-amber-200 text-slate-700'
+      : 'bg-white border border-slate-200 text-slate-600';
+
+  return (
+    <div
+      ref={measureRef}
+      data-index={rowIndex}
+      data-log-seq={entry.seq}
+      style={{
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        width: '100%',
+        transform: `translateY(${start}px)`,
+      }}
+      className={`flex items-baseline gap-2.5 border-b border-slate-200/70 px-3 py-1.5 ${rowClass}`}
+    >
+      <span className={`shrink-0 tabular-nums ${isError ? 'text-rose-800/80' : 'text-slate-500'}`}>
+        {entry.timestamp}
+      </span>
+      <span
+        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${levelBadgeClass}`}
+      >
+        {entry.level}
+      </span>
+      <span className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] ${partitionBadgeClass}`}>
+        {entry.partition_id} · #{entry.attempt}
+      </span>
+      <span
+        className={
+          isError
+            ? 'min-w-0 text-rose-900 font-medium break-words'
+            : isWarn
+              ? 'min-w-0 text-amber-950 break-words'
+              : 'min-w-0 text-slate-800 break-words'
+        }
+      >
+        {entry.message}
+      </span>
+    </div>
+  );
+});
+
+interface JobLogListProps {
+  entries: readonly RunLogEntry[];
+}
+
+const JobLogList = memo(function JobLogList({ entries }: JobLogListProps) {
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    jobLogRenderObserver?.('JobLogList');
+  });
+
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
+  const rowVirtualizer = useVirtualizer({
+    count: entries.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => JOB_LOG_ROW_ESTIMATE_PX,
+    overscan: 6,
+    initialRect: { width: 760, height: 420 },
+    getItemKey: (index) => entries[index]?.seq ?? index,
+    measureElement: (element) => {
+      const height = element.getBoundingClientRect().height;
+      return height > 0 ? height : JOB_LOG_ROW_ESTIMATE_PX;
+    },
+    observeElementRect: observeElementRectWithFallback,
+  });
+
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const totalHeight = rowVirtualizer.getTotalSize();
+
+  return (
+    <ScrollableRegion
+      ref={scrollContainerRef}
+      axis="both"
+      ariaLabel="Job execution logs"
+      className="max-h-[420px] rounded-lg border border-slate-200 bg-slate-50/80 font-mono text-xs leading-relaxed"
+    >
+      <div className="relative min-w-[640px]" style={{ height: `${totalHeight}px` }}>
+        {virtualRows.map((virtualRow) => {
+          const entry = entries[virtualRow.index];
+          if (!entry) return null;
+          return (
+            <JobLogRow
+              key={entry.seq}
+              entry={entry}
+              rowIndex={virtualRow.index}
+              start={virtualRow.start}
+              measureRef={rowVirtualizer.measureElement}
+            />
+          );
+        })}
+      </div>
+    </ScrollableRegion>
+  );
+});
+
 interface JobLogPanelProps {
   run: Run;
 }
 
-function JobLogPanel({ run }: JobLogPanelProps) {
+const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
   const [partitionFilter, setPartitionFilter] = useState('');
   const [attemptFilter, setAttemptFilter] = useState('');
   const [levelFilter, setLevelFilter] = useState<'' | RunLogLevel>('');
@@ -5425,6 +6148,10 @@ function JobLogPanel({ run }: JobLogPanelProps) {
     filterKey: string;
     message: string;
   } | null>(null);
+
+  useEffect(() => {
+    jobLogRenderObserver?.('JobLogPanel');
+  });
 
   const parsedAttempt = attemptFilter ? Number.parseInt(attemptFilter, 10) : undefined;
   const activeFilters = {
@@ -5460,43 +6187,53 @@ function JobLogPanel({ run }: JobLogPanelProps) {
     setTailStatus(null);
   };
 
-  const partitionOptions = (() => {
-    const set = new Set<string>(data?.available_partitions ?? []);
-    for (const part of run.partitions) {
+  const availablePartitions = data?.available_partitions;
+  const availableAttempts = data?.available_attempts;
+  const runPartitions = run.partitions;
+
+  const partitionOptions = useMemo(() => {
+    const set = new Set<string>(availablePartitions ?? []);
+    for (const part of runPartitions) {
       set.add(part.partition_id);
     }
     return [...set].sort();
-  })();
+  }, [availablePartitions, runPartitions]);
 
-  const attemptOptions = (() => {
-    const set = new Set<number>(data?.available_attempts ?? []);
-    for (const part of run.partitions) {
+  const attemptOptions = useMemo(() => {
+    const set = new Set<number>(availableAttempts ?? []);
+    for (const part of runPartitions) {
       for (let i = 1; i <= part.attempts; i++) {
         set.add(i);
       }
     }
     return [...set].sort((a, b) => a - b);
-  })();
+  }, [availableAttempts, runPartitions]);
 
-  const allEntries = (() => {
-    const firstPage = data?.entries ?? [];
-    if (!activeAppendedPages || activeAppendedPages.entries.length === 0) {
+  const firstPageEntries = data?.entries;
+  const activeAppendedEntries = activeAppendedPages?.entries;
+  const allEntries = useMemo(() => {
+    const firstPage = firstPageEntries ?? EMPTY_RUN_LOG_ENTRIES;
+    if (!activeAppendedEntries || activeAppendedEntries.length === 0) {
       return firstPage;
     }
     const seen = new Set(firstPage.map((e) => e.seq));
     const merged = [...firstPage];
-    for (const entry of activeAppendedPages.entries) {
+    for (const entry of activeAppendedEntries) {
       if (!seen.has(entry.seq)) {
         seen.add(entry.seq);
         merged.push(entry);
       }
     }
     return merged;
-  })();
+  }, [firstPageEntries, activeAppendedEntries]);
 
-  const lastLoadedSeq = allEntries.reduce<number | null>(
-    (max, entry) => (max === null || entry.seq > max ? entry.seq : max),
-    null,
+  const lastLoadedSeq = useMemo(
+    () =>
+      allEntries.reduce<number | null>(
+        (max, entry) => (max === null || entry.seq > max ? entry.seq : max),
+        null,
+      ),
+    [allEntries],
   );
   const nextCursor = activeAppendedPages
     ? activeAppendedPages.nextCursor
@@ -5617,7 +6354,11 @@ function JobLogPanel({ run }: JobLogPanelProps) {
               value={searchInput}
               onChange={(e) => {
                 setSearchInput(e.target.value);
-                resetPagination();
+                if (appendedPages && appendedPages.filterKey !== activeFilterKey) {
+                  setAppendedPages(null);
+                }
+                setLoadMoreError(null);
+                setTailStatus(null);
               }}
               placeholder="Search logs…"
               className="w-52 pl-8 pr-2.5 py-1.5 text-xs"
@@ -5667,68 +6408,7 @@ function JobLogPanel({ run }: JobLogPanelProps) {
         />
       ) : (
         <>
-          <ScrollableRegion
-            axis="both"
-            ariaLabel="Job execution logs"
-            className="max-h-[420px] rounded-lg border border-slate-200 bg-slate-50/80 font-mono text-xs leading-relaxed"
-          >
-            <div className="divide-y divide-slate-200/70 min-w-[640px]">
-              {allEntries.map((entry) => {
-                const isError = entry.level === 'error';
-                const isWarn = entry.level === 'warn';
-                const rowClass = isError
-                  ? 'bg-rose-50/90 hover:bg-rose-100/60'
-                  : isWarn
-                    ? 'bg-amber-50/60 hover:bg-amber-50/90'
-                    : 'hover:bg-slate-100/70';
-                const levelBadgeClass = isError
-                  ? 'bg-rose-100 border border-rose-200 text-rose-800'
-                  : isWarn
-                    ? 'bg-amber-100 border border-amber-200 text-amber-900'
-                    : 'bg-slate-200/80 text-slate-700';
-                const partitionBadgeClass = isError
-                  ? 'bg-white border border-rose-200 text-rose-800'
-                  : isWarn
-                    ? 'bg-white border border-amber-200 text-slate-700'
-                    : 'bg-white border border-slate-200 text-slate-600';
-                return (
-                  <div
-                    key={entry.seq}
-                    className={`flex items-baseline gap-2.5 px-3 py-1.5 ${rowClass}`}
-                  >
-                    <span
-                      className={`shrink-0 tabular-nums ${
-                        isError ? 'text-rose-800/80' : 'text-slate-500'
-                      }`}
-                    >
-                      {entry.timestamp}
-                    </span>
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${levelBadgeClass}`}
-                    >
-                      {entry.level}
-                    </span>
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] ${partitionBadgeClass}`}
-                    >
-                      {entry.partition_id} · #{entry.attempt}
-                    </span>
-                    <span
-                      className={
-                        isError
-                          ? 'text-rose-900 font-medium break-words'
-                          : isWarn
-                            ? 'text-amber-950 break-words'
-                            : 'text-slate-800 break-words'
-                      }
-                    >
-                      {entry.message}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          </ScrollableRegion>
+          <JobLogList entries={allEntries} />
 
           {activeLoadMoreError && (
             <div
@@ -5771,7 +6451,7 @@ function JobLogPanel({ run }: JobLogPanelProps) {
       )}
     </div>
   );
-}
+});
 
 const DRIFT_POLICY_LABELS: Record<DriftPolicy, string> = {
   warn: 'Warn only',
@@ -5787,6 +6467,125 @@ const DRIFT_POLICY_OPTIONS: readonly { value: DriftPolicy; label: string }[] = [
 
 function formatDriftPolicy(policy: DriftPolicy): string {
   return DRIFT_POLICY_LABELS[policy];
+}
+
+const DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS = 900;
+
+const PRE_RUN_FRESHNESS_LIMIT_OPTIONS: readonly { value: number; label: string }[] = [
+  { value: 300, label: '5 minutes' },
+  { value: 900, label: '15 minutes' },
+  { value: 1800, label: '30 minutes' },
+  { value: 3600, label: '1 hour' },
+  { value: 21600, label: '6 hours' },
+  { value: 86400, label: '24 hours' },
+];
+
+function formatFreshnessLimitCompact(secs: number): string {
+  if (secs % 3600 === 0) return `${secs / 3600}h`;
+  if (secs % 60 === 0) return `${secs / 60}m`;
+  return `${secs}s`;
+}
+
+function formatFreshnessLimitLong(secs: number): string {
+  if (secs % 3600 === 0) {
+    const hours = secs / 3600;
+    return hours === 1 ? '1 hour' : `${hours} hours`;
+  }
+  if (secs % 60 === 0) {
+    const mins = secs / 60;
+    return mins === 1 ? '1 minute' : `${mins} minutes`;
+  }
+  return `${secs} seconds`;
+}
+
+function formatSnapshotAge(snapshotAtIso: string | null | undefined): string {
+  if (!snapshotAtIso) return 'no snapshot yet';
+  const parsed = Date.parse(snapshotAtIso);
+  if (!Number.isFinite(parsed)) return 'snapshot stale';
+  const diffSecs = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+  if (diffSecs < 60) return 'snapshot < 1m old';
+  const totalMins = Math.floor(diffSecs / 60);
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  if (hours === 0) return `snapshot ${mins}m old`;
+  if (mins === 0) return `snapshot ${hours}h old`;
+  return `snapshot ${hours}h ${mins}m old`;
+}
+
+function PreRunFreshnessFields({
+  idPrefix,
+  enabled,
+  limitSecs,
+  onEnabledChange,
+  onLimitSecsChange,
+}: {
+  idPrefix: string;
+  enabled: boolean;
+  limitSecs: number;
+  onEnabledChange: (next: boolean) => void;
+  onLimitSecsChange: (next: number) => void;
+}) {
+  const hasPreset = PRE_RUN_FRESHNESS_LIMIT_OPTIONS.some((opt) => opt.value === limitSecs);
+  const selectId = `${idPrefix}-freshness-limit`;
+  return (
+    <div
+      data-testid={`${idPrefix}-pre-run-freshness`}
+      className="rounded-lg border border-emerald-200/90 bg-emerald-50/45 p-3 space-y-2.5"
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <p className="text-xs font-semibold text-emerald-950">Pre-run schema check</p>
+          <p className="text-[11px] text-slate-600">
+            Verify schema freshness before scheduled runs
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={enabled}
+          aria-label="Pre-run schema check"
+          onClick={() => onEnabledChange(!enabled)}
+          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 ${
+            enabled ? 'bg-emerald-700' : 'bg-slate-300'
+          }`}
+        >
+          <span
+            aria-hidden="true"
+            className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+              enabled ? 'translate-x-4' : 'translate-x-0'
+            }`}
+          />
+        </button>
+      </div>
+      <label htmlFor={selectId} className="block">
+        <span className="font-medium text-slate-700">Freshness limit</span>
+        <Select
+          id={selectId}
+          value={String(limitSecs)}
+          disabled={!enabled}
+          onChange={(e) => {
+            const parsed = Number.parseInt(e.target.value, 10);
+            if (Number.isFinite(parsed)) onLimitSecsChange(parsed);
+          }}
+          className="mt-1 w-full rounded-md px-2 py-1"
+        >
+          {!hasPreset && (
+            <option value={String(limitSecs)}>{formatFreshnessLimitLong(limitSecs)}</option>
+          )}
+          {PRE_RUN_FRESHNESS_LIMIT_OPTIONS.map((opt) => (
+            <option key={opt.value} value={String(opt.value)}>
+              {opt.label}
+            </option>
+          ))}
+        </Select>
+      </label>
+      <p className="text-[11px] text-slate-600">
+        {enabled
+          ? `Queues a source scan before starting if the latest snapshot is older than ${formatFreshnessLimitLong(limitSecs)}.`
+          : 'Disabled — scheduled runs will evaluate schema drift against the last recorded snapshot.'}
+      </p>
+    </div>
+  );
 }
 
 function ReadOnlyTargetModeField({ targetMode }: { targetMode: TargetMode | null }) {

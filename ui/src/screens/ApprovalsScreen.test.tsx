@@ -1166,12 +1166,16 @@ describe('ApprovalsScreen', () => {
 
     const v2Def = {
       subsetting: {
-        target_schema: 'dbo',
-        target_table: 'ClinicalNotes',
-        sample_percent: 15,
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'ClinicalNotes',
+            sample_percent: 15,
+            root_predicate: "status = 'active'",
+          },
+        ],
         seed_ref: 'clinical-subset-seed',
         lookup_mode: 'full',
-        root_predicate: "status = 'active'",
         cycle_break_edges: [],
         virtual_foreign_keys: [
           {

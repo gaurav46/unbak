@@ -65,12 +65,8 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
         .await
         .expect("create approver user");
 
-    let operator = AuthUser {
-        profile: worker_profile,
-    };
-    let approver = AuthUser {
-        profile: approver_profile,
-    };
+    let operator = AuthUser::interactive(worker_profile);
+    let approver = AuthUser::interactive(approver_profile);
 
     let conn = store
         .create_connection(
@@ -165,11 +161,16 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
                 schedule_cron: None,
                 schedule_timezone: None,
                 drift_policy: None,
+                pre_run_freshness_check_enabled: None,
+                pre_run_freshness_limit_secs: None,
                 post_job_scripts: Vec::new(),
                 retry_max_attempts: None,
                 retry_initial_delay_secs: None,
                 retry_max_delay_secs: None,
                 retry_backoff_multiplier: None,
+                destination_namespace_mode: None,
+                destination_namespace_format: None,
+                destination_table_prefix: None,
             },
         )
         .await

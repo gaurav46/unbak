@@ -521,6 +521,180 @@ async fn build_semi_structured_transform(
         .expect("build semi-structured transform")
 }
 
+fn build_linked_fake_batch(rows: usize, include_json: bool) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "linked_fake_bench");
+    let mut meta_cols = vec![
+        col_meta(0, "patient_id", LogicalType::Utf8, false),
+        col_meta(1, "first_name", LogicalType::Utf8, false),
+        col_meta(2, "last_name", LogicalType::Utf8, false),
+        col_meta(3, "full_name", LogicalType::Utf8, false),
+        col_meta(4, "email", LogicalType::Utf8, false),
+    ];
+    let mut fields = vec![
+        Field::new("patient_id", DataType::Utf8, false),
+        Field::new("first_name", DataType::Utf8, false),
+        Field::new("last_name", DataType::Utf8, false),
+        Field::new("full_name", DataType::Utf8, false),
+        Field::new("email", DataType::Utf8, false),
+    ];
+
+    let patient_ids: Vec<String> = (0..rows).map(|i| format!("PAT-{i:08}")).collect();
+    let first_names: Vec<String> = (0..rows).map(|i| format!("SynthFirst{i:05}")).collect();
+    let last_names: Vec<String> = (0..rows).map(|i| format!("SynthLast{i:05}")).collect();
+    let full_names: Vec<String> = (0..rows)
+        .map(|i| format!("SynthFirst{i:05} SynthLast{i:05}"))
+        .collect();
+    let emails: Vec<String> = (0..rows)
+        .map(|i| format!("synth.person.{i:05}@example.com"))
+        .collect();
+
+    let mut arrays: Vec<arrow_array::ArrayRef> = vec![
+        Arc::new(StringArray::from(patient_ids)),
+        Arc::new(StringArray::from(first_names)),
+        Arc::new(StringArray::from(last_names)),
+        Arc::new(StringArray::from(full_names)),
+        Arc::new(StringArray::from(emails)),
+    ];
+
+    if include_json {
+        meta_cols.push(col_meta(5, "payload_json", LogicalType::Utf8, false));
+        fields.push(Field::new("payload_json", DataType::Utf8, false));
+        let json_docs: Vec<String> = (0..rows)
+            .map(|i| {
+                format!(
+                    r#"{{"patient":{{"first_name":"SynthFirst{i:05}","last_name":"SynthLast{i:05}","email":"synth.person.{i:05}@example.com"}}}}"#
+                )
+            })
+            .collect();
+        arrays.push(Arc::new(StringArray::from(json_docs)));
+    }
+
+    let meta = TableMeta {
+        id: table_id,
+        columns: meta_cols,
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+        .expect("linked fake bench batch");
+    (meta, batch)
+}
+
+async fn build_linked_fake_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    include_json: bool,
+) -> DeidTransform {
+    let table_id = meta.id.clone();
+    let group = Some("patient_identity".to_owned());
+    let mut columns = vec![
+        ColumnPolicy::new("patient_id", ColumnRule::Drop),
+        ColumnPolicy::new(
+            "first_name",
+            ColumnRule::Fake {
+                key_ref: KEY_FAKE.to_owned(),
+                kind: FakeKind::FirstName,
+                link_group: group.clone(),
+            },
+        ),
+        ColumnPolicy::new(
+            "last_name",
+            ColumnRule::Fake {
+                key_ref: KEY_FAKE.to_owned(),
+                kind: FakeKind::LastName,
+                link_group: group.clone(),
+            },
+        ),
+        ColumnPolicy::new(
+            "full_name",
+            ColumnRule::Fake {
+                key_ref: KEY_FAKE.to_owned(),
+                kind: FakeKind::FullName,
+                link_group: group.clone(),
+            },
+        ),
+        ColumnPolicy::new(
+            "email",
+            ColumnRule::Fake {
+                key_ref: KEY_FAKE.to_owned(),
+                kind: FakeKind::Email,
+                link_group: group.clone(),
+            },
+        ),
+    ];
+    let mut classifications = BTreeMap::from([
+        ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
+        ("first_name".to_owned(), ClassificationLabel::PhiDirect),
+        ("last_name".to_owned(), ClassificationLabel::PhiDirect),
+        ("full_name".to_owned(), ClassificationLabel::PhiDirect),
+        ("email".to_owned(), ClassificationLabel::PhiDirect),
+    ]);
+
+    if include_json {
+        columns.push(ColumnPolicy::new(
+            "payload_json",
+            ColumnRule::JsonMask {
+                path_rules: vec![
+                    PathMaskRule {
+                        path: "$.patient.first_name".to_owned(),
+                        rule: Box::new(ColumnRule::Fake {
+                            key_ref: KEY_FAKE.to_owned(),
+                            kind: FakeKind::FirstName,
+                            link_group: group.clone(),
+                        }),
+                    },
+                    PathMaskRule {
+                        path: "$.patient.last_name".to_owned(),
+                        rule: Box::new(ColumnRule::Fake {
+                            key_ref: KEY_FAKE.to_owned(),
+                            kind: FakeKind::LastName,
+                            link_group: group.clone(),
+                        }),
+                    },
+                    PathMaskRule {
+                        path: "$.patient.email".to_owned(),
+                        rule: Box::new(ColumnRule::Fake {
+                            key_ref: KEY_FAKE.to_owned(),
+                            kind: FakeKind::Email,
+                            link_group: group,
+                        }),
+                    },
+                ],
+                on_parse_error: ParseErrorFallback::FailRun,
+            },
+        ));
+        classifications.insert("payload_json".to_owned(), ClassificationLabel::PhiDirect);
+    }
+
+    let policy = PolicySpec {
+        subsetting: None,
+        id: "pol-bench-linked-fake".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: table_id.clone(),
+            columns,
+            row_rules: vec![],
+            entity_binding: Some(EntityBinding {
+                table: table_id,
+                primary_entity: EntityType::Patient,
+                key_column: "patient_id".to_owned(),
+                link_entity: None,
+            }),
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications).expect("compile policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build linked fake transform")
+}
+
 fn bench_scenario(label: &str, transform: &DeidTransform, batch: &RecordBatch) {
     for _ in 0..WARMUP_ITERS {
         let out = transform.apply(batch.clone()).expect("warmup apply");
@@ -595,5 +769,15 @@ fn main() {
 
         let t_xml = build_semi_structured_transform(&meta_semi, &keys, false, true).await;
         bench_scenario("semi_structured_xml_multi_leaf", &t_xml, &batch_semi);
+
+        // 5. Linked fake-group workloads (columnar-only and columnar + JSON leaves sharing a group).
+        let (meta_lf, batch_lf) = build_linked_fake_batch(ROWS_PER_BATCH, false);
+        let t_lf = build_linked_fake_transform(&meta_lf, &keys, false).await;
+        bench_scenario("linked_fake_columnar_4cols", &t_lf, &batch_lf);
+
+        let (meta_lf_json, batch_lf_json) =
+            build_linked_fake_batch(SEMI_STRUCTURED_ROWS_PER_BATCH, true);
+        let t_lf_json = build_linked_fake_transform(&meta_lf_json, &keys, true).await;
+        bench_scenario("linked_fake_columnar_and_json_7rules", &t_lf_json, &batch_lf_json);
     });
 }

@@ -3007,6 +3007,7 @@ dependencies = [
  "futures",
  "libc",
  "ruzstd",
+ "source-mssql-bak",
  "thiserror",
  "tokio",
  "tokio-util",

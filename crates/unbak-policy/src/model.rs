@@ -399,6 +399,8 @@ pub enum TableMode {
     DeIdentify,
     /// Skip source row scanning and emit an empty output table with the compiled Arrow schema.
     Truncate,
+    /// Skip source row scanning and sink writes, leaving existing destination rows untouched.
+    PreserveDestination,
 }
 
 impl fmt::Display for TableMode {
@@ -406,6 +408,7 @@ impl fmt::Display for TableMode {
         match self {
             Self::DeIdentify => f.write_str("de_identify"),
             Self::Truncate => f.write_str("truncate"),
+            Self::PreserveDestination => f.write_str("preserve_destination"),
         }
     }
 }
@@ -460,17 +463,24 @@ pub struct VirtualForeignKey {
     pub parent_columns: Vec<String>,
 }
 
-/// Policy-level foreign-key graph percentage subsetting configuration.
+/// A single target root table in a multi-target [`SubsettingConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubsettingConfig {
+pub struct SubsetTarget {
     /// Target root table from which deterministic percentage sampling begins.
     #[serde(with = "table_id_serde")]
     pub target_table: TableId,
     /// Deterministic sample percentage in `1..=100`.
     pub sample_percent: u8,
     /// Optional filter predicate applied to the target root table before percentage sampling.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_predicate: Option<RowPredicate>,
+}
+
+/// Policy-level foreign-key graph percentage subsetting configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SubsettingConfig {
+    /// Ordered list of target root tables (must be non-empty).
+    pub targets: Vec<SubsetTarget>,
     /// Deterministic seed reference controlling row-hash membership across retries and workers.
     pub seed_ref: String,
     /// Strategy for upstream lookup tables referenced by subsetted tables.
@@ -482,6 +492,68 @@ pub struct SubsettingConfig {
     /// Policy-scoped virtual foreign-key relationships merged with physical catalog constraints.
     #[serde(default)]
     pub virtual_foreign_keys: Vec<VirtualForeignKey>,
+}
+
+impl<'de> Deserialize<'de> for SubsettingConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct TableIdWrapper(#[serde(with = "table_id_serde")] TableId);
+
+        #[derive(Deserialize)]
+        struct SubsettingConfigWire {
+            #[serde(default)]
+            targets: Option<Vec<SubsetTarget>>,
+            #[serde(default)]
+            target_table: Option<TableIdWrapper>,
+            #[serde(default)]
+            sample_percent: Option<u8>,
+            #[serde(default)]
+            root_predicate: Option<RowPredicate>,
+            seed_ref: String,
+            #[serde(default)]
+            lookup_mode: LookupTableMode,
+            #[serde(default)]
+            cycle_break_edges: Vec<CycleBreakEdge>,
+            #[serde(default)]
+            virtual_foreign_keys: Vec<VirtualForeignKey>,
+        }
+
+        let wire = SubsettingConfigWire::deserialize(deserializer)?;
+        let targets = if let Some(targets) = wire.targets {
+            if wire.target_table.is_some()
+                || wire.sample_percent.is_some()
+                || wire.root_predicate.is_some()
+            {
+                return Err(serde::de::Error::custom(
+                    "subsetting config cannot specify both `targets` and legacy scalar `target_table`/`sample_percent`/`root_predicate` fields",
+                ));
+            }
+            targets
+        } else {
+            let target_table = wire
+                .target_table
+                .ok_or_else(|| serde::de::Error::missing_field("targets"))?
+                .0;
+            let sample_percent = wire
+                .sample_percent
+                .ok_or_else(|| serde::de::Error::missing_field("sample_percent"))?;
+            vec![SubsetTarget {
+                target_table,
+                sample_percent,
+                root_predicate: wire.root_predicate,
+            }]
+        };
+
+        Ok(Self {
+            targets,
+            seed_ref: wire.seed_ref,
+            lookup_mode: wire.lookup_mode,
+            cycle_break_edges: wire.cycle_break_edges,
+            virtual_foreign_keys: wire.virtual_foreign_keys,
+        })
+    }
 }
 
 /// Allow-listed table policy specification.

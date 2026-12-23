@@ -86,6 +86,7 @@ const ID = {
   notificationChannel: 24,
   notificationDelivery: 25,
   transformPreset: 26,
+  session: 27,
 } as const;
 export { ID as MOCK_ID_KIND };
 
@@ -1072,10 +1073,22 @@ interface MockPersonalApiToken {
   revoked_at: string | null;
 }
 
+export interface MockInteractiveSession {
+  id: string;
+  user_id: string;
+  raw_token: string;
+  device: string;
+  client_ip: string | null;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+}
+
 export interface MockState {
   users: MockUser[];
   roles: RoleRecord[];
   tokens: Map<string, string>;
+  sessions: Map<string, MockInteractiveSession>;
   personalTokens: MockPersonalApiToken[];
   pqc: MockPqcKeyRuntime | null;
   pqcInit: Promise<MockPqcKeyRuntime> | null;
@@ -1596,25 +1609,38 @@ export function validatePolicyDefinition(
 
   if (definition.subsetting) {
     const sub = definition.subsetting;
-    if (
-      !Number.isInteger(sub.sample_percent) ||
-      sub.sample_percent < 1 ||
-      sub.sample_percent > 100
-    ) {
-      return `subsetting sample_percent must be between 1 and 100 (got ${sub.sample_percent})`;
+    if (!Array.isArray(sub.targets) || sub.targets.length === 0) {
+      return 'subsetting targets must contain at least one target table';
     }
     if (!sub.seed_ref.trim()) {
       return 'subsetting seed_ref must be non-empty';
     }
-    const targetKey = `${sub.target_schema}.${sub.target_table}`;
-    const targetRule = definition.tables.find(
-      (t) => t.schema_name === sub.target_schema && t.table_name === sub.target_table,
-    );
-    if (!targetRule) {
-      return `subsetting target table \`${targetKey}\` must be selected in the policy`;
-    }
-    if ((targetRule.mode ?? 'de_identify') === 'truncate') {
-      return `subsetting target table \`${targetKey}\` cannot use \`truncate\` mode`;
+    const seenTargets = new Set<string>();
+    for (const target of sub.targets) {
+      if (
+        !Number.isInteger(target.sample_percent) ||
+        target.sample_percent < 1 ||
+        target.sample_percent > 100
+      ) {
+        return `subsetting sample_percent must be between 1 and 100 (got ${target.sample_percent})`;
+      }
+      const targetKey = `${target.target_schema}.${target.target_table}`;
+      if (seenTargets.has(targetKey)) {
+        return `duplicate subsetting target table \`${targetKey}\``;
+      }
+      seenTargets.add(targetKey);
+      const targetRule = definition.tables.find(
+        (t) => t.schema_name === target.target_schema && t.table_name === target.target_table,
+      );
+      if (!targetRule) {
+        return `subsetting target table \`${targetKey}\` must be selected in the policy`;
+      }
+      if ((targetRule.mode ?? 'de_identify') === 'truncate') {
+        return `subsetting target table \`${targetKey}\` cannot use \`truncate\` mode`;
+      }
+      if ((targetRule.mode ?? 'de_identify') === 'preserve_destination') {
+        return `subsetting target table \`${targetKey}\` cannot use \`preserve_destination\` mode`;
+      }
     }
   }
   return null;
@@ -2011,6 +2037,11 @@ export function createInitialMockState(): MockState {
       sink_id: SINK_CLICKHOUSE,
       target_mode: 'raw',
       drift_policy: 'warn',
+      pre_run_freshness_check_enabled: false,
+      pre_run_freshness_limit_secs: 900,
+      pending_freshness_discovery_job_id: null,
+      pending_freshness_scheduled_for: null,
+      pending_freshness_snapshot_at: null,
       schedule_cron: null,
       schedule_timezone: null,
       schedule_enabled: false,
@@ -2047,6 +2078,9 @@ export function createInitialMockState(): MockState {
       retry_initial_delay_secs: 10,
       retry_max_delay_secs: 300,
       retry_backoff_multiplier: 2,
+      destination_namespace_mode: 'destination_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: null,
       created_by: OPERATOR,
       created_at: '2026-11-19T09:00:00Z',
     },
@@ -2059,6 +2093,11 @@ export function createInitialMockState(): MockState {
       sink_id: SINK_ICEBERG,
       target_mode: 'lake',
       drift_policy: 'block_breaking',
+      pre_run_freshness_check_enabled: true,
+      pre_run_freshness_limit_secs: 900,
+      pending_freshness_discovery_job_id: null,
+      pending_freshness_scheduled_for: null,
+      pending_freshness_snapshot_at: null,
       schedule_cron: '0 2 * * *',
       schedule_timezone: null,
       schedule_enabled: true,
@@ -2087,6 +2126,9 @@ export function createInitialMockState(): MockState {
       retry_initial_delay_secs: 10,
       retry_max_delay_secs: 300,
       retry_backoff_multiplier: 2,
+      destination_namespace_mode: 'source_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: null,
       created_by: OPERATOR,
       created_at: '2026-11-14T09:00:00Z',
     },
@@ -2220,6 +2262,7 @@ export function createInitialMockState(): MockState {
       id: mockId(ID.discoveryJob, 1),
       connection_id: CONN_CLINICAL,
       status: 'completed',
+      trigger_source: 'manual',
       requested_by: OPERATOR,
       lease_owner: 'worker-local-1',
       lease_expires_at: null,
@@ -2443,6 +2486,7 @@ export function createInitialMockState(): MockState {
     })),
     roles: createInitialRoles(),
     tokens: initialTokens,
+    sessions: new Map(),
     personalTokens: seededPersonalTokens,
     pqc: null,
     pqcInit: null,

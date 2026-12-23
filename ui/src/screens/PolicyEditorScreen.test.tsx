@@ -3290,4 +3290,42 @@ describe('PolicyEditorScreen', () => {
       ).not.toBeInTheDocument();
     });
   });
+
+  it('switches a table to Preserve destination, shows the notice, locks entity/column/row controls, and preserves saved rules on switch back', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const modeSelect = screen.getByRole('combobox', { name: /table mode for dbo\.patients/i });
+    const entityTypeInput = screen.getByLabelText<HTMLInputElement>(/entity type/i);
+    const initialEntityType = entityTypeInput.value;
+    const mrnActionSelect = screen.getByRole<HTMLSelectElement>('combobox', {
+      name: /action for mrn/i,
+    });
+    const initialMrnAction = mrnActionSelect.value;
+
+    // Switch to Preserve destination.
+    await user.selectOptions(modeSelect, 'preserve_destination');
+
+    expect(screen.getByTestId('preserve-destination-notice')).toHaveTextContent(
+      /leaves existing destination rows untouched/i,
+    );
+    expect(screen.getByText(/locked in preserve destination mode/i)).toBeInTheDocument();
+    expect(entityTypeInput).toBeDisabled();
+    expect(screen.getByLabelText(/key column/i)).toBeDisabled();
+    expect(screen.getByRole('checkbox', { name: /allow column mrn/i })).toBeDisabled();
+    expect(mrnActionSelect).toBeDisabled();
+    expect(screen.getByRole('button', { name: /configure parameters for mrn/i })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /add rule/i })).not.toBeInTheDocument();
+
+    // Switch back to De-identify: controls unlock and saved rules remain intact.
+    await user.selectOptions(modeSelect, 'de_identify');
+
+    expect(screen.queryByTestId('preserve-destination-notice')).not.toBeInTheDocument();
+    expect(entityTypeInput).not.toBeDisabled();
+    expect(entityTypeInput.value).toBe(initialEntityType);
+    expect(mrnActionSelect).not.toBeDisabled();
+    expect(mrnActionSelect.value).toBe(initialMrnAction);
+    expect(screen.getByRole('button', { name: /add rule/i })).toBeInTheDocument();
+  });
 });
