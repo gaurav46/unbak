@@ -7,6 +7,7 @@ use arrow_array::builder::{Date32Builder, PrimitiveBuilder};
 use arrow_array::types::{ArrowTimestampType, TimestampMicrosecondType, TimestampNanosecondType};
 use arrow_array::{Array, ArrayRef, Date32Array, PrimitiveArray};
 use arrow_schema::{DataType, TimeUnit};
+pub use unbak_core::calendar::{civil_from_days, days_from_civil};
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::EntityType;
 
@@ -474,44 +475,6 @@ pub fn is_age_over_89(dob_days: i32, reference_date_days: i32) -> bool {
 pub fn safe_harbor_over_89_bucket_day(reference_date_days: i32) -> i32 {
     let (ref_y, _, _) = civil_from_days(reference_date_days);
     days_from_civil(ref_y - 90, 1, 1)
-}
-
-/// Convert a proleptic Gregorian `(year, month, day)` date to signed days since `1970-01-01`
-/// (Howard Hinnant's algorithm).
-#[must_use]
-pub fn days_from_civil(year: i32, month: u32, day: u32) -> i32 {
-    let y = i64::from(year) - i64::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let m = i64::from(month);
-    let d = i64::from(day);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    #[allow(clippy::cast_possible_truncation)]
-    {
-        days as i32
-    }
-}
-
-/// Convert signed days since `1970-01-01` to proleptic Gregorian `(year, month, day)`
-/// (Howard Hinnant's algorithm).
-#[must_use]
-pub fn civil_from_days(days: i32) -> (i32, u32, u32) {
-    let z = i64::from(days) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let year = y + i64::from(m <= 2);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    {
-        (year as i32, m as u32, d as u32)
-    }
 }
 
 #[cfg(test)]
