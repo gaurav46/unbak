@@ -74,6 +74,7 @@ import { formatClassificationLabel } from '../lib/presentation';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute, ClassificationTab } from '../lib/router';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
+import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import {
   filterSuggestions,
   matchesSuggestionFilters,
@@ -1610,9 +1611,23 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
   const packErrorsById = packStatus.errorsById;
   const packErrorsByIdRef = useRef(packErrorsById);
   const togglingPackIdsRef = useRef(togglingPackIds);
+  const packSwitchRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const pendingDismissedPackErrorIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     packErrorsByIdRef.current = packErrorsById;
+  }, [packErrorsById]);
+
+  useEffect(() => {
+    const dismissedPackId = pendingDismissedPackErrorIdRef.current;
+    if (!dismissedPackId || packErrorsById.has(dismissedPackId)) return;
+    pendingDismissedPackErrorIdRef.current = null;
+    const active = document.activeElement;
+    if (active === null || active === document.body) {
+      restoreFocusOrFallback({
+        current: packSwitchRefs.current.get(dismissedPackId) ?? null,
+      });
+    }
   }, [packErrorsById]);
 
   useEffect(() => {
@@ -1743,6 +1758,8 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
   };
 
   const handleDismissPackError = (packId: string) => {
+    if (!packErrorsByIdRef.current.has(packId)) return;
+    pendingDismissedPackErrorIdRef.current = packId;
     setPackStatus((prev) => {
       if (!prev.errorsById.has(packId)) return prev;
       const nextErrors = new Map(prev.errorsById);
@@ -1982,6 +1999,13 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
                         <div className="flex flex-wrap items-center gap-3">
                           <div className="flex items-center gap-2">
                             <Switch
+                              ref={(node) => {
+                                if (node) {
+                                  packSwitchRefs.current.set(pack.id, node);
+                                } else {
+                                  packSwitchRefs.current.delete(pack.id);
+                                }
+                              }}
                               size="md"
                               checked={pack.enabled}
                               aria-label={`Enable ${pack.name}`}
@@ -2154,6 +2178,11 @@ const SuggestionCard = memo(function SuggestionCard({
   const [promptOpen, setPromptOpen] = useState(false);
   const [reason, setReason] = useState('');
   const remaskButtonRef = useRef<HTMLButtonElement | null>(null);
+  const acceptButtonRef = useRef<HTMLButtonElement | null>(null);
+  const armReviewErrorFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(reviewError),
+    returnFocusRef: acceptButtonRef,
+  });
 
   const qualifiedName = `${sug.table_ref}.${sug.column_name}`;
 
@@ -2231,6 +2260,7 @@ const SuggestionCard = memo(function SuggestionCard({
         <div className="space-y-2">
           <div className="flex flex-wrap items-center gap-2">
             <ActionButton
+              ref={acceptButtonRef}
               tone="soft-success"
               disabled={isCardPending && pendingDecision !== 'accept'}
               pending={pendingDecision === 'accept'}
@@ -2298,7 +2328,10 @@ const SuggestionCard = memo(function SuggestionCard({
                 <button
                   type="button"
                   aria-label={`Dismiss error for ${qualifiedName}`}
-                  onClick={() => onDismissReviewError(sug.id)}
+                  onClick={() => {
+                    armReviewErrorFocusRestore();
+                    onDismissReviewError(sug.id);
+                  }}
                   className="rounded p-0.5 text-rose-700 hover:bg-rose-100 hover:text-rose-950"
                 >
                   <X className="h-3.5 w-3.5" aria-hidden="true" />

@@ -9,7 +9,7 @@ import {
   type RefObject,
   type SubmitEvent,
 } from 'react';
-import { ChevronUp, KeyRound, MoreVertical, Search, UserPlus, Users } from 'lucide-react';
+import { ChevronUp, KeyRound, MoreVertical, Pin, Search, UserPlus, Users } from 'lucide-react';
 import { errorMessage } from '../../api/client';
 import {
   useCreateUser,
@@ -46,6 +46,7 @@ import { InlineDisclosure } from '../../components/InlineDisclosure';
 import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { SecureContextBanner } from '../../components/SecureContextBanner';
+import { useLiveAnnounce } from '../../context/LiveAnnouncerContext';
 import { formatRoleLabel } from '../../context/SessionContext';
 import { sealChallengedPassword } from '../../lib/pqcChallenge';
 import { useMenuButton } from '../../lib/useMenuButton';
@@ -57,6 +58,7 @@ import {
 } from '../../lib/dirtyGuard';
 import { formatTimestamp } from '../../lib/format';
 import {
+  ConcurrentUpdateBanner,
   DELEGABLE_APPROVER_PERMISSIONS,
   HIGH_RISK_PERMISSIONS,
   HighRiskConfirmationBanner,
@@ -73,6 +75,38 @@ import {
   usePermissionOverrideDraft,
   type FeedbackMessage,
 } from './shared';
+
+interface UserBaseline {
+  display_name: string;
+  roles: string[];
+  permission_overrides: PermissionOverride[];
+}
+
+function snapshotUser(user: UserProfile): UserBaseline {
+  return {
+    display_name: user.display_name,
+    roles: [...user.roles],
+    permission_overrides: user.permission_overrides.map((ov) => ({ ...ov })),
+  };
+}
+
+function matchesUserFilters(
+  user: UserProfile,
+  search: string,
+  statusFilter: 'all' | 'active' | 'inactive',
+  roleFilter: string,
+): boolean {
+  if (statusFilter === 'active' && !user.active) return false;
+  if (statusFilter === 'inactive' && user.active) return false;
+  if (roleFilter !== 'all' && !user.roles.includes(roleFilter)) return false;
+  const q = search.trim().toLowerCase();
+  if (!q) return true;
+  return (
+    user.username.toLowerCase().includes(q) ||
+    user.display_name.toLowerCase().includes(q) ||
+    user.roles.some((r) => r.toLowerCase().includes(q))
+  );
+}
 
 function sameOverrides(
   a: readonly PermissionOverride[],
@@ -126,11 +160,13 @@ export function UsersTab({
   const revokeSessions = useRevokeUserSessions();
   const deleteUser = useDeleteUser();
 
+  const announce = useLiveAnnounce();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [roleFilter, setRoleFilter] = useState<string>('all');
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
+  const [isEditingDirty, setIsEditingDirty] = useState(false);
   const [resetUserId, setResetUserId] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<PendingUserAction | null>(null);
   const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
@@ -138,6 +174,7 @@ export function UsersTab({
   const shouldFocusFeedbackRef = useRef(false);
   const moreTriggerRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
   const restoreMoreFocusUserIdRef = useRef<string | null>(null);
+  const announcedPinnedRef = useRef(false);
 
   // Only fetch PQC public keys when creating a user or resetting a password so client-side
   // ML-KEM-768 credential encapsulation works without surfacing raw key telemetry in the directory.
@@ -162,20 +199,73 @@ export function UsersTab({
   const users = useMemo(() => usersQuery.data ?? [], [usersQuery.data]);
   const roles = useMemo(() => rolesQuery.data ?? [], [rolesQuery.data]);
 
-  const filteredUsers = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return users.filter((u) => {
-      if (statusFilter === 'active' && !u.active) return false;
-      if (statusFilter === 'inactive' && u.active) return false;
-      if (roleFilter !== 'all' && !u.roles.includes(roleFilter)) return false;
-      if (!q) return true;
-      return (
-        u.username.toLowerCase().includes(q) ||
-        u.display_name.toLowerCase().includes(q) ||
-        u.roles.some((r) => r.toLowerCase().includes(q))
+  const filteredUsers = useMemo(
+    () => users.filter((u) => matchesUserFilters(u, search, statusFilter, roleFilter)),
+    [users, search, statusFilter, roleFilter],
+  );
+
+  const editingUser = editingUserId ? (users.find((u) => u.id === editingUserId) ?? null) : null;
+  if (usersQuery.isSuccess && editingUserId && !editingUser) {
+    setEditingUserId(null);
+    setIsEditingDirty(false);
+  }
+
+  const isEditingHiddenByFilter = Boolean(
+    editingUser && !filteredUsers.some((u) => u.id === editingUser.id),
+  );
+
+  const displayedUsers = useMemo(() => {
+    if (isEditingHiddenByFilter && editingUser) {
+      return [editingUser, ...filteredUsers];
+    }
+    return filteredUsers;
+  }, [isEditingHiddenByFilter, editingUser, filteredUsers]);
+
+  useEffect(() => {
+    if (isEditingHiddenByFilter && editingUser && !announcedPinnedRef.current) {
+      announcedPinnedRef.current = true;
+      announce(
+        `${editingUser.display_name} pinned while editing because it is hidden by the current filter.`,
       );
-    });
-  }, [users, search, statusFilter, roleFilter]);
+    } else if (!isEditingHiddenByFilter) {
+      announcedPinnedRef.current = false;
+    }
+  }, [isEditingHiddenByFilter, editingUser, announce]);
+
+  const closeCleanEditorIfFilteredOut = (
+    nextSearch: string,
+    nextStatus: 'all' | 'active' | 'inactive',
+    nextRole: string,
+  ) => {
+    if (
+      editingUser &&
+      !isEditingDirty &&
+      !matchesUserFilters(editingUser, nextSearch, nextStatus, nextRole)
+    ) {
+      setEditingUserId(null);
+    }
+  };
+
+  const handleSearchChange = (nextSearch: string) => {
+    closeCleanEditorIfFilteredOut(nextSearch, statusFilter, roleFilter);
+    setSearch(nextSearch);
+  };
+
+  const handleStatusFilterChange = (nextStatus: 'all' | 'active' | 'inactive') => {
+    closeCleanEditorIfFilteredOut(search, nextStatus, roleFilter);
+    setStatusFilter(nextStatus);
+  };
+
+  const handleRoleFilterChange = (nextRole: string) => {
+    closeCleanEditorIfFilteredOut(search, statusFilter, nextRole);
+    setRoleFilter(nextRole);
+  };
+
+  const handleResetFilters = () => {
+    setSearch('');
+    setStatusFilter('all');
+    setRoleFilter('all');
+  };
 
   const activeCount = users.filter((u) => u.active).length;
   const totalSessions = users.reduce((sum, u) => sum + u.active_sessions, 0);
@@ -301,14 +391,14 @@ export function UsersTab({
                       aria-label="Search users"
                       placeholder="Search username, name, or role…"
                       value={search}
-                      onChange={(e) => setSearch(e.target.value)}
+                      onChange={(e) => handleSearchChange(e.target.value)}
                       className="w-full sm:w-64 rounded-lg px-3 py-2 text-sm"
                     />
                     <Select
                       aria-label="Filter by status"
                       value={statusFilter}
                       onChange={(e) =>
-                        setStatusFilter(e.target.value as 'all' | 'active' | 'inactive')
+                        handleStatusFilterChange(e.target.value as 'all' | 'active' | 'inactive')
                       }
                       className="rounded-lg px-3 py-2 text-sm"
                     >
@@ -319,7 +409,7 @@ export function UsersTab({
                     <Select
                       aria-label="Filter by role"
                       value={roleFilter}
-                      onChange={(e) => setRoleFilter(e.target.value)}
+                      onChange={(e) => handleRoleFilterChange(e.target.value)}
                       className="rounded-lg px-3 py-2 text-sm"
                     >
                       <option value="all">All roles</option>
@@ -386,76 +476,70 @@ export function UsersTab({
 
         {/* Users List */}
         <section className="space-y-3" aria-labelledby={usersHeadingId}>
-          {filteredUsers.length === 0 ? (
-            <EmptyState
-              icon={hasActiveFilters ? Search : Users}
-              title={
-                hasActiveFilters
-                  ? 'No user accounts match the current filters.'
-                  : 'No user accounts registered yet.'
-              }
-              description={
-                hasActiveFilters
-                  ? 'Adjust your search term, status, or role filter, or reset filters to view all user accounts.'
-                  : 'Create a local user account to grant console access.'
-              }
-              action={
-                hasActiveFilters
-                  ? {
-                      label: 'Reset filters',
-                      onClick: () => {
-                        setSearch('');
-                        setStatusFilter('all');
-                        setRoleFilter('all');
-                      },
-                    }
-                  : {
-                      label: 'New user',
-                      onClick: () => {
-                        setShowCreateForm(true);
-                        setFeedback(null);
-                      },
-                    }
-              }
-            />
-          ) : (
-            filteredUsers.map((u) => {
-              const isSelf = u.id === currentUserId;
-              const isSelected = selectedUserId === u.id;
-              const isEditing = editingUserId === u.id;
-              const isResetting = resetUserId === u.id;
-              const rowPendingAction = pendingAction?.userId === u.id ? pendingAction : null;
-              const actionPending =
-                (rowPendingAction?.kind === 'revoke_sessions' && revokeSessions.isPending) ||
-                (rowPendingAction?.kind === 'deactivate' && updateUser.isPending) ||
-                (rowPendingAction?.kind === 'delete' && deleteUser.isPending);
+          {displayedUsers.map((u) => {
+            const isSelf = u.id === currentUserId;
+            const isSelected = selectedUserId === u.id;
+            const isEditing = editingUserId === u.id;
+            const isPinned = isEditingHiddenByFilter && isEditing;
+            const isResetting = resetUserId === u.id;
+            const rowPendingAction = pendingAction?.userId === u.id ? pendingAction : null;
+            const actionPending =
+              (rowPendingAction?.kind === 'revoke_sessions' && revokeSessions.isPending) ||
+              (rowPendingAction?.kind === 'deactivate' && updateUser.isPending) ||
+              (rowPendingAction?.kind === 'delete' && deleteUser.isPending);
 
-              return (
-                <InlineDisclosure
-                  key={u.id}
-                  open={isEditing}
-                  onOpenChange={(next) => {
-                    if (next && isEditing) return;
-                    if (!next && !isEditing) return;
-                    guardAction(() => {
-                      setEditingUserId(next ? u.id : null);
-                      if (next) {
-                        setResetUserId(null);
-                        setPendingAction(null);
-                      }
-                    });
-                  }}
-                >
-                  {(editDisclosure) => (
-                    <article
-                      aria-label={`User ${u.username}`}
-                      data-selected={isSelected ? 'true' : undefined}
-                      className={`rounded-xl border bg-white p-4 space-y-3 transition-colors ${
-                        isSelected
-                          ? 'border-indigo-500 ring-2 ring-indigo-200 bg-indigo-50/30'
-                          : 'border-slate-200'
-                      }`}
-                    >
+            return (
+              <InlineDisclosure
+                key={u.id}
+                open={isEditing}
+                onOpenChange={(next) => {
+                  if (next && isEditing) return;
+                  if (!next && !isEditing) return;
+                  guardAction(() => {
+                    setEditingUserId(next ? u.id : null);
+                    setIsEditingDirty(false);
+                    if (next) {
+                      setResetUserId(null);
+                      setPendingAction(null);
+                    }
+                  });
+                }}
+              >
+                {(editDisclosure) => (
+                  <article
+                    aria-label={`User ${u.username}`}
+                    data-selected={isSelected ? 'true' : undefined}
+                    data-pinned={isPinned ? 'true' : undefined}
+                    className={`rounded-xl bg-white overflow-hidden transition-colors ${
+                      isPinned
+                        ? 'border-2 border-indigo-500/70'
+                        : isSelected
+                          ? 'border border-indigo-500 ring-2 ring-indigo-200 bg-indigo-50/30'
+                          : 'border border-slate-200'
+                    }`}
+                  >
+                    {isPinned && (
+                      <div
+                        data-testid="pinned-editing-user-banner"
+                        className="bg-slate-50 px-4 py-2 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 text-xs"
+                      >
+                        <div className="flex items-center gap-1.5 text-slate-600 font-medium">
+                          <Pin
+                            className="h-3.5 w-3.5 text-indigo-600 shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span>Pinned while editing — hidden by current filter</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleResetFilters}
+                          className="font-semibold text-indigo-700 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary rounded"
+                        >
+                          Clear filter
+                        </button>
+                      </div>
+                    )}
+                    <div className="p-4 space-y-3">
                       <div className="flex flex-wrap items-start justify-between gap-3">
                         <div className="min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
@@ -475,6 +559,18 @@ export function UsersTab({
                             {isSelf && (
                               <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-xs font-semibold text-indigo-800">
                                 You
+                              </span>
+                            )}
+                            {isEditing && isEditingDirty && (
+                              <span
+                                data-testid="user-unsaved-changes-badge"
+                                className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-900"
+                              >
+                                <span
+                                  className="h-1.5 w-1.5 rounded-full bg-amber-700"
+                                  aria-hidden="true"
+                                />
+                                Unsaved changes
                               </span>
                             )}
                           </div>
@@ -547,6 +643,7 @@ export function UsersTab({
                               onResetPassword={() => {
                                 guardAction(() => {
                                   setEditingUserId(null);
+                                  setIsEditingDirty(false);
                                   setPendingAction(null);
                                   setResetUserId(u.id);
                                 });
@@ -554,6 +651,7 @@ export function UsersTab({
                               onRevokeSessions={() => {
                                 guardAction(() => {
                                   setEditingUserId(null);
+                                  setIsEditingDirty(false);
                                   setResetUserId(null);
                                   setPendingAction({ userId: u.id, kind: 'revoke_sessions' });
                                 });
@@ -561,6 +659,7 @@ export function UsersTab({
                               onDeactivate={() => {
                                 guardAction(() => {
                                   setEditingUserId(null);
+                                  setIsEditingDirty(false);
                                   setResetUserId(null);
                                   setPendingAction({ userId: u.id, kind: 'deactivate' });
                                 });
@@ -568,6 +667,7 @@ export function UsersTab({
                               onActivate={() => {
                                 guardAction(() => {
                                   setEditingUserId(null);
+                                  setIsEditingDirty(false);
                                   setResetUserId(null);
                                   setPendingAction(null);
                                   void handleToggleActive(u);
@@ -576,6 +676,7 @@ export function UsersTab({
                               onDelete={() => {
                                 guardAction(() => {
                                   setEditingUserId(null);
+                                  setIsEditingDirty(false);
                                   setResetUserId(null);
                                   setPendingAction({ userId: u.id, kind: 'delete' });
                                 });
@@ -594,18 +695,25 @@ export function UsersTab({
                             permissions={permissions}
                             callerPermissions={callerPermissions}
                             pending={updateUser.isPending}
+                            onDirtyChange={setIsEditingDirty}
                             onSave={async (body) => {
                               const updated = await updateUser.mutateAsync({
                                 userId: u.id,
                                 body,
                               });
                               setEditingUserId(null);
+                              setIsEditingDirty(false);
                               setFeedback({
                                 kind: 'ok',
                                 text: `Updated access for ${updated.username} (${updated.permissions.length} effective permissions).`,
                               });
                             }}
-                            onCancel={() => setEditingUserId(null)}
+                            onCancel={() => {
+                              guardAction(() => {
+                                setEditingUserId(null);
+                                setIsEditingDirty(false);
+                              });
+                            }}
                             onRegisterDirtyGuard={onRegisterDirtyGuard}
                           />
                         </div>
@@ -649,11 +757,40 @@ export function UsersTab({
                           onCancel={() => closeResetPanel(u.id)}
                         />
                       )}
-                    </article>
-                  )}
-                </InlineDisclosure>
-              );
-            })
+                    </div>
+                  </article>
+                )}
+              </InlineDisclosure>
+            );
+          })}
+          {filteredUsers.length === 0 && (
+            <EmptyState
+              icon={hasActiveFilters ? Search : Users}
+              title={
+                hasActiveFilters
+                  ? 'No user accounts match the current filters.'
+                  : 'No user accounts registered yet.'
+              }
+              description={
+                hasActiveFilters
+                  ? 'Adjust your search term, status, or role filter, or reset filters to view all user accounts.'
+                  : 'Create a local user account to grant console access.'
+              }
+              action={
+                hasActiveFilters
+                  ? {
+                      label: 'Reset filters',
+                      onClick: handleResetFilters,
+                    }
+                  : {
+                      label: 'New user',
+                      onClick: () => {
+                        setShowCreateForm(true);
+                        setFeedback(null);
+                      },
+                    }
+              }
+            />
           )}
         </section>
       </div>
@@ -1315,6 +1452,7 @@ interface EditUserAccessPanelProps {
   permissions: readonly PermissionInfo[];
   callerPermissions: readonly Permission[];
   pending: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
   onSave: (body: {
     display_name: string;
     roles: string[];
@@ -1331,10 +1469,12 @@ function EditUserAccessPanel({
   permissions,
   callerPermissions,
   pending,
+  onDirtyChange,
   onSave,
   onCancel,
   onRegisterDirtyGuard,
 }: EditUserAccessPanelProps) {
+  const [baseline, setBaseline] = useState<UserBaseline>(() => snapshotUser(user));
   const [displayName, setDisplayName] = useState(user.display_name);
   const [selectedRoles, setSelectedRoles] = useState<string[]>([...user.roles]);
   const [overrides, setOverrides] = useState<PermissionOverride[]>(
@@ -1350,6 +1490,28 @@ function EditUserAccessPanel({
   }>({});
   const [error, setError] = useState<string | null>(null);
   const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
+
+  const isDirty =
+    displayName !== baseline.display_name ||
+    !sameStringSet(selectedRoles, baseline.roles) ||
+    !sameOverrides(overrides, baseline.permission_overrides) ||
+    overrideDraft.hasPendingDraft;
+
+  const serverDiffersFromBaseline =
+    user.display_name !== baseline.display_name ||
+    !sameStringSet(user.roles, baseline.roles) ||
+    !sameOverrides(user.permission_overrides, baseline.permission_overrides);
+
+  if (!isDirty && serverDiffersFromBaseline) {
+    setBaseline(snapshotUser(user));
+    setDisplayName(user.display_name);
+    setSelectedRoles([...user.roles]);
+    setOverrides(user.permission_overrides.map((ov) => ({ ...ov })));
+    setHighRiskConfirmed(false);
+    setFieldErrors({});
+  }
+
+  const hasConflict = isDirty && serverDiffersFromBaseline;
 
   const canApplyDraft = canApplyOverrideDraft(
     callerPermissions,
@@ -1385,11 +1547,29 @@ function EditUserAccessPanel({
 
   const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
 
-  const isDirty =
-    displayName !== user.display_name ||
-    !sameStringSet(selectedRoles, user.roles) ||
-    !sameOverrides(overrides, user.permission_overrides) ||
-    overrideDraft.hasPendingDraft;
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => onDirtyChange?.(false);
+  }, [onDirtyChange]);
+
+  const reloadLatest = useCallback(() => {
+    setBaseline(snapshotUser(user));
+    setDisplayName(user.display_name);
+    setSelectedRoles([...user.roles]);
+    setOverrides(user.permission_overrides.map((ov) => ({ ...ov })));
+    overrideDraft.clearDraft();
+    setShowPendingOverridePrompt(false);
+    setHighRiskConfirmed(false);
+    setFieldErrors({});
+    setError(null);
+  }, [user, overrideDraft]);
+
+  const keepMyEdits = useCallback(() => {
+    setBaseline(snapshotUser(user));
+  }, [user]);
 
   const saveDisabledReason =
     displayName.trim().length === 0
@@ -1464,15 +1644,8 @@ function EditUserAccessPanel({
   );
 
   const discardChanges = useCallback(() => {
-    setDisplayName(user.display_name);
-    setSelectedRoles([...user.roles]);
-    setOverrides(user.permission_overrides.map((ov) => ({ ...ov })));
-    overrideDraft.clearDraft();
-    setShowPendingOverridePrompt(false);
-    setHighRiskConfirmed(false);
-    setFieldErrors({});
-    setError(null);
-  }, [user.display_name, user.roles, user.permission_overrides, overrideDraft]);
+    reloadLatest();
+  }, [reloadLatest]);
 
   const saveRef = useRef(() => persistUserAccess(overrides));
   const discardRef = useRef(discardChanges);
@@ -1561,6 +1734,16 @@ function EditUserAccessPanel({
       aria-label={`Edit access for ${user.username}`}
       className="border-t border-slate-200 pt-4 space-y-4"
     >
+      {hasConflict && (
+        <ConcurrentUpdateBanner
+          testId="user-conflict-banner"
+          message={`Another administrator updated ${user.display_name}'s access while you were editing.`}
+          onReloadLatest={reloadLatest}
+          onKeepEdits={keepMyEdits}
+          disabled={pending}
+        />
+      )}
+
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <FormField
           id={`edit-display-${user.id}`}

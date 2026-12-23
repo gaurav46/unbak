@@ -1659,6 +1659,8 @@ struct StoreInner {
     runs: BTreeMap<Uuid, Run>,
     runs_by_started_at: BTreeSet<(Timestamp, Uuid)>,
     runs_by_pipeline: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
+    active_runs_by_pipeline: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
+    active_runs_by_policy_version: BTreeMap<Uuid, BTreeSet<Uuid>>,
     partitions: BTreeMap<Uuid, RunPartition>,
     partitions_by_run: BTreeMap<Uuid, BTreeSet<(String, Uuid)>>,
     partition_counts_by_run: HashMap<Uuid, RunPartitionStatusCounts>,
@@ -1704,6 +1706,13 @@ enum ScheduledSkipReason {
 enum DiscoveryCompletionValidation {
     Proceed { connection_id: Uuid },
     IdempotentRetry(Box<CompleteDiscoveryJobResponse>),
+}
+
+const fn is_blocking_active_status(status: RunStatus) -> bool {
+    matches!(
+        status,
+        RunStatus::Planned | RunStatus::Running | RunStatus::Committing
+    )
 }
 
 impl StoreInner {
@@ -1792,6 +1801,8 @@ impl StoreInner {
             runs: BTreeMap::new(),
             runs_by_started_at: BTreeSet::new(),
             runs_by_pipeline: BTreeMap::new(),
+            active_runs_by_pipeline: BTreeMap::new(),
+            active_runs_by_policy_version: BTreeMap::new(),
             partitions: BTreeMap::new(),
             partitions_by_run: BTreeMap::new(),
             partition_counts_by_run: HashMap::new(),
@@ -2219,10 +2230,78 @@ impl StoreInner {
         }
     }
 
+    fn index_blocking_active_run(
+        &mut self,
+        key: (Timestamp, Uuid),
+        pipeline_id: Option<Uuid>,
+        policy_version_id: Uuid,
+    ) {
+        if let Some(pid) = pipeline_id {
+            self.active_runs_by_pipeline
+                .entry(pid)
+                .or_default()
+                .insert(key);
+        }
+        self.active_runs_by_policy_version
+            .entry(policy_version_id)
+            .or_default()
+            .insert(key.1);
+    }
+
+    fn unindex_blocking_active_run(
+        &mut self,
+        key: (Timestamp, Uuid),
+        pipeline_id: Option<Uuid>,
+        policy_version_id: Uuid,
+    ) {
+        if let Some(pid) = pipeline_id
+            && let Some(by_pipe) = self.active_runs_by_pipeline.get_mut(&pid)
+        {
+            by_pipe.remove(&key);
+            if by_pipe.is_empty() {
+                self.active_runs_by_pipeline.remove(&pid);
+            }
+        }
+        if let Some(by_pv) = self
+            .active_runs_by_policy_version
+            .get_mut(&policy_version_id)
+        {
+            by_pv.remove(&key.1);
+            if by_pv.is_empty() {
+                self.active_runs_by_policy_version
+                    .remove(&policy_version_id);
+            }
+        }
+    }
+
+    fn set_run_status(&mut self, run_id: Uuid, status: RunStatus) {
+        let Some(run) = self.runs.get_mut(&run_id) else {
+            return;
+        };
+        let prev_status = run.status;
+        if prev_status == status {
+            return;
+        }
+        run.status = status;
+        let key = (run.started_at, run.id);
+        let pipeline_id = run.pipeline_id;
+        let policy_version_id = run.policy_version_id;
+
+        let was_blocking = is_blocking_active_status(prev_status);
+        let is_blocking = is_blocking_active_status(status);
+        if was_blocking && !is_blocking {
+            self.unindex_blocking_active_run(key, pipeline_id, policy_version_id);
+        } else if !was_blocking && is_blocking {
+            self.index_blocking_active_run(key, pipeline_id, policy_version_id);
+        }
+    }
+
     fn insert_run(&mut self, mut run: Run) {
         run.partitions.clear();
         let key = (run.started_at, run.id);
         let pipeline_id = run.pipeline_id;
+        let policy_version_id = run.policy_version_id;
+        let status = run.status;
         let run_id = run.id;
         if let Some(prev) = self.runs.insert(run_id, run) {
             let prev_key = (prev.started_at, prev.id);
@@ -2237,10 +2316,20 @@ impl StoreInner {
                     }
                 }
             }
+            if is_blocking_active_status(prev.status) {
+                self.unindex_blocking_active_run(
+                    prev_key,
+                    prev.pipeline_id,
+                    prev.policy_version_id,
+                );
+            }
         }
         self.runs_by_started_at.insert(key);
         if let Some(pid) = pipeline_id {
             self.runs_by_pipeline.entry(pid).or_default().insert(key);
+        }
+        if is_blocking_active_status(status) {
+            self.index_blocking_active_run(key, pipeline_id, policy_version_id);
         }
     }
 
@@ -2636,17 +2725,8 @@ impl StoreInner {
     /// Unlike [`Self::is_run_active`], this includes `RunStatus::Committing` because pipeline
     /// updates, deletion, and scheduled overlap checks must wait for commits to finish.
     fn find_blocking_active_run(&self, pipeline_id: Uuid) -> Option<&Run> {
-        self.runs_by_pipeline
-            .get(&pipeline_id)
-            .into_iter()
-            .flat_map(|set| set.iter())
-            .filter_map(|(_, run_id)| self.runs.get(run_id))
-            .find(|run| {
-                matches!(
-                    run.status,
-                    RunStatus::Planned | RunStatus::Running | RunStatus::Committing
-                )
-            })
+        let (_, run_id) = self.active_runs_by_pipeline.get(&pipeline_id)?.first()?;
+        self.runs.get(run_id)
     }
 
     fn validate_pipeline_write_bindings(
@@ -3249,10 +3329,10 @@ impl StoreInner {
             self.lease_expiries.insert((new_exp, part_row_id));
         }
 
-        if let Some(run) = self.runs.get_mut(&leased.run_id)
+        if let Some(run) = self.runs.get(&leased.run_id)
             && run.status == RunStatus::Planned
         {
-            run.status = RunStatus::Running;
+            self.set_run_status(leased.run_id, RunStatus::Running);
         }
 
         Ok(Some(leased))
@@ -8185,18 +8265,18 @@ impl MetadataStore for InMemoryStore {
                     existing.name, pipeline.name
                 )));
             }
-            let policy_version_ids: HashSet<Uuid> = guard
+            let blocking_run_id = guard
                 .policy_versions
                 .range((policy_id, 0)..=(policy_id, u32::MAX))
-                .map(|(_, pv)| pv.id)
-                .collect();
-            if let Some(active_run) = guard.runs.values().find(|run| {
-                policy_version_ids.contains(&run.policy_version_id)
-                    && matches!(
-                        run.status,
-                        RunStatus::Planned | RunStatus::Running | RunStatus::Committing
-                    )
-            }) {
+                .filter_map(|(_, pv)| {
+                    guard
+                        .active_runs_by_policy_version
+                        .get(&pv.id)
+                        .and_then(BTreeSet::first)
+                        .copied()
+                })
+                .min();
+            if let Some(active_run) = blocking_run_id.and_then(|run_id| guard.runs.get(&run_id)) {
                 return Err(ServerError::Conflict(format!(
                     "policy `{}` cannot be archived while run `{}` is {}",
                     existing.name,
@@ -9671,6 +9751,7 @@ impl MetadataStore for InMemoryStore {
             // Mirror SQL `ON DELETE SET NULL`: clear `pipeline_id` on historical runs and
             // drop the pipeline's secondary-index bucket while preserving the snapshotted
             // `pipeline_name`, compliance reports, and lineage.
+            guard.active_runs_by_pipeline.remove(&pipeline_id);
             if let Some(run_keys) = guard.runs_by_pipeline.remove(&pipeline_id) {
                 for (_, run_id) in run_keys {
                     if let Some(run) = guard.runs.get_mut(&run_id) {
@@ -10697,7 +10778,6 @@ impl MetadataStore for InMemoryStore {
                         resource: "run",
                         id: run_id.to_string(),
                     })?;
-                    run.status = RunStatus::Committed;
                     run.commit_id = Some(req.commit_id.clone());
                     run.finished_at = Some(Timestamp::now());
                     (
@@ -10709,6 +10789,7 @@ impl MetadataStore for InMemoryStore {
                         run.rows_out,
                     )
                 };
+                guard.set_run_status(run_id, RunStatus::Committed);
 
                 if let Some(pid) = pipeline_id
                     && let Some(pipeline) = guard.pipelines.get_mut(&pid)
@@ -10869,9 +10950,9 @@ impl MetadataStore for InMemoryStore {
                         "cannot abort an already committed run".to_owned(),
                     ));
                 }
-                run.status = RunStatus::Aborted;
                 run.finished_at = Some(Timestamp::now());
             }
+            guard.set_run_status(run_id, RunStatus::Aborted);
             guard.deactivate_run_indexes(run_id);
             {
                 let inner = &mut *guard;
@@ -11104,9 +11185,9 @@ impl MetadataStore for InMemoryStore {
                 }
 
                 if let Some(run) = guard.runs.get_mut(&run_id) {
-                    run.status = RunStatus::Running;
                     run.finished_at = None;
                 }
+                guard.set_run_status(run_id, RunStatus::Running);
 
                 let mut updated_run =
                     guard
@@ -11363,7 +11444,6 @@ impl MetadataStore for InMemoryStore {
             if !has_active_partition && has_failed_partition {
                 let should_deactivate = if let Some(run) = guard.runs.get_mut(&run_id) {
                     if matches!(run.status, RunStatus::Running | RunStatus::Planned) {
-                        run.status = RunStatus::Failed;
                         run.finished_at = Some(Timestamp::now());
                         true
                     } else {
@@ -11373,6 +11453,7 @@ impl MetadataStore for InMemoryStore {
                     false
                 };
                 if should_deactivate {
+                    guard.set_run_status(run_id, RunStatus::Failed);
                     guard.deactivate_run_indexes(run_id);
                 }
             }
@@ -11445,7 +11526,6 @@ impl MetadataStore for InMemoryStore {
         if terminal_failure {
             let transitioned_pipeline_id = if let Some(run) = guard.runs.get_mut(&run_id) {
                 let already_failed = run.status == RunStatus::Failed;
-                run.status = RunStatus::Failed;
                 run.finished_at = Some(now);
                 if already_failed {
                     None
@@ -11455,6 +11535,7 @@ impl MetadataStore for InMemoryStore {
             } else {
                 None
             };
+            guard.set_run_status(run_id, RunStatus::Failed);
             guard.deactivate_run_indexes(run_id);
 
             if let Some(pid) = transitioned_pipeline_id
@@ -26886,5 +26967,600 @@ mod tests {
             readiness_elapsed < std::time::Duration::from_millis(1),
             "expected sub-millisecond O(1) readiness read, got {readiness_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn active_run_indexes_handle_insert_run_replacement_and_bucket_cleanup() {
+        let mut inner = StoreInner::new();
+        let run_id = Uuid::new_v4();
+        let pipe_a = Uuid::new_v4();
+        let pipe_b = Uuid::new_v4();
+        let pv_a = Uuid::new_v4();
+        let pv_b = Uuid::new_v4();
+        let actor_id = Uuid::new_v4();
+        let t1 = Timestamp::now();
+        let t2 = t1 + SignedDuration::from_secs(10);
+
+        let mk = |pipeline_id, policy_version_id, status, started_at| Run {
+            id: run_id,
+            pipeline_id,
+            pipeline_name: Some("pipe-synth".to_owned()),
+            snapshot_id: None,
+            policy_version_id,
+            status,
+            read_mode: PlannedReadMode::Streaming,
+            stage_id: Some("stage_1".to_owned()),
+            commit_id: None,
+            key_versions: BTreeMap::new(),
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            triggered_by: actor_id,
+            started_at,
+            finished_at: None,
+            partitions_total: 0,
+            partitions_completed: 0,
+            partitions: Vec::new(),
+        };
+
+        // Insert active Planned run on (pipe_a, pv_a, t1).
+        inner.insert_run(mk(Some(pipe_a), pv_a, RunStatus::Planned, t1));
+        assert_eq!(
+            inner.find_blocking_active_run(pipe_a).map(|r| r.id),
+            Some(run_id)
+        );
+        assert!(
+            inner
+                .active_runs_by_policy_version
+                .get(&pv_a)
+                .is_some_and(|s| s.contains(&run_id))
+        );
+
+        // Replace with different pipeline, policy version, timestamp, and Committing status.
+        inner.insert_run(mk(Some(pipe_b), pv_b, RunStatus::Committing, t2));
+        assert!(!inner.active_runs_by_pipeline.contains_key(&pipe_a));
+        assert!(!inner.active_runs_by_policy_version.contains_key(&pv_a));
+        assert_eq!(
+            inner.find_blocking_active_run(pipe_b).map(|r| r.id),
+            Some(run_id)
+        );
+        assert!(
+            inner
+                .active_runs_by_policy_version
+                .get(&pv_b)
+                .is_some_and(|s| s.contains(&run_id))
+        );
+
+        // Replace with terminal Committed run -> both indexes cleaned up.
+        inner.insert_run(mk(Some(pipe_b), pv_b, RunStatus::Committed, t2));
+        assert!(inner.active_runs_by_pipeline.is_empty());
+        assert!(inner.active_runs_by_policy_version.is_empty());
+        assert!(inner.find_blocking_active_run(pipe_b).is_none());
+
+        // Replace with active Running run with pipeline_id == None.
+        inner.insert_run(mk(None, pv_b, RunStatus::Running, t2));
+        assert!(inner.active_runs_by_pipeline.is_empty());
+        assert!(
+            inner
+                .active_runs_by_policy_version
+                .get(&pv_b)
+                .is_some_and(|s| s.contains(&run_id))
+        );
+    }
+
+    #[tokio::test]
+    async fn active_run_indexes_track_planned_running_and_terminal_transitions() {
+        use crate::models::PartitionWriteManifest;
+
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(
+            &store,
+            "op-idx-life",
+            vec![Role::DataSteward, Role::Operator],
+        )
+        .await;
+        let approver = mk_fast_user(&store, "app-idx-life", vec![Role::Approver]).await;
+        let (pipe_id, _, pv_id) =
+            setup_retry_test_pipeline(&store, &op, &approver, "idx-life").await;
+
+        // 1. Planned -> Running -> Committed
+        let run1 = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                },
+            )
+            .await
+            .expect("start run1");
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                guard
+                    .find_blocking_active_run(pipe_id)
+                    .map(|r| (r.id, r.status)),
+                Some((run1.id, RunStatus::Planned))
+            );
+            assert!(
+                guard
+                    .active_runs_by_policy_version
+                    .get(&pv_id)
+                    .is_some_and(|s| s.contains(&run1.id))
+            );
+        }
+
+        let t0 = Timestamp::now();
+        let p1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-idx-1".to_owned(),
+                    run_id: Some(run1.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease run1")
+            .expect("leased partition");
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                guard
+                    .find_blocking_active_run(pipe_id)
+                    .map(|r| (r.id, r.status)),
+                Some((run1.id, RunStatus::Running))
+            );
+            assert!(
+                guard
+                    .active_runs_by_policy_version
+                    .get(&pv_id)
+                    .is_some_and(|s| s.contains(&run1.id))
+            );
+        }
+
+        store
+            .complete_partition(
+                p1.id,
+                CompletePartitionRequest {
+                    worker_id: "worker-idx-1".to_owned(),
+                    write_manifest: PartitionWriteManifest {
+                        partition_id: p1.partition_id.clone(),
+                        rows_in: 10,
+                        rows_out: 10,
+                        bytes_written: 128,
+                        artifact_ids: vec!["block-p1".to_owned()],
+                    },
+                    lineage_edges: vec![],
+                    log_entries: Vec::new(),
+                },
+            )
+            .await
+            .expect("complete partition");
+        store
+            .commit_run(
+                &op,
+                run1.id,
+                CommitRunRequest {
+                    commit_id: "commit-idx-1".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                },
+            )
+            .await
+            .expect("commit run1");
+        {
+            let guard = store.read().expect("read");
+            assert!(guard.find_blocking_active_run(pipe_id).is_none());
+            assert!(!guard.active_runs_by_pipeline.contains_key(&pipe_id));
+            assert!(!guard.active_runs_by_policy_version.contains_key(&pv_id));
+        }
+
+        // 2. Planned -> Aborted
+        let run2 = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                },
+            )
+            .await
+            .expect("start run2");
+        store
+            .abort_run(
+                &op,
+                run2.id,
+                AbortRunRequest {
+                    reason: "aborting for index test".to_owned(),
+                },
+            )
+            .await
+            .expect("abort run2");
+        {
+            let guard = store.read().expect("read");
+            assert!(guard.find_blocking_active_run(pipe_id).is_none());
+            assert!(!guard.active_runs_by_pipeline.contains_key(&pipe_id));
+            assert!(!guard.active_runs_by_policy_version.contains_key(&pv_id));
+        }
+
+        // 3. Running -> Failed (terminal partition failure)
+        let run3 = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                },
+            )
+            .await
+            .expect("start run3");
+        let leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-fail-0".to_owned(),
+                    run_id: Some(run3.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease run3")
+            .expect("leased partition");
+        store
+            .fail_partition_at(
+                leased.id,
+                FailPartitionRequest {
+                    worker_id: "worker-fail-0".to_owned(),
+                    error_kind: "synthetic_error".to_owned(),
+                    error_detail: "synthetic failure".to_owned(),
+                    retryable: false,
+                    log_entries: Vec::new(),
+                },
+                t0 + SignedDuration::from_secs(1),
+            )
+            .await
+            .expect("fail partition");
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                guard.runs.get(&run3.id).map(|r| r.status),
+                Some(RunStatus::Failed)
+            );
+            assert!(guard.find_blocking_active_run(pipe_id).is_none());
+            assert!(!guard.active_runs_by_pipeline.contains_key(&pipe_id));
+            assert!(!guard.active_runs_by_policy_version.contains_key(&pv_id));
+        }
+    }
+
+    #[tokio::test]
+    async fn active_run_indexes_handle_retry_reactivation_and_delete_pipeline() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(
+            &store,
+            "op-idx-retry",
+            vec![Role::DataSteward, Role::Operator],
+        )
+        .await;
+        let approver = mk_fast_user(&store, "app-idx-retry", vec![Role::Approver]).await;
+        let (pipe_id, policy_id, pv_id) =
+            setup_retry_test_pipeline(&store, &op, &approver, "idx-retry").await;
+
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                },
+            )
+            .await
+            .expect("start run");
+        let t0 = Timestamp::now();
+
+        // Drive run to Failed.
+        let leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-r1-0".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease")
+            .expect("partition");
+        store
+            .fail_partition_at(
+                leased.id,
+                FailPartitionRequest {
+                    worker_id: "worker-r1-0".to_owned(),
+                    error_kind: "synthetic_error".to_owned(),
+                    error_detail: "synthetic failure".to_owned(),
+                    retryable: false,
+                    log_entries: Vec::new(),
+                },
+                t0 + SignedDuration::from_secs(1),
+            )
+            .await
+            .expect("fail");
+        assert!(
+            store
+                .read()
+                .expect("read")
+                .find_blocking_active_run(pipe_id)
+                .is_none()
+        );
+
+        // Retry re-activates Failed -> Running and re-indexes both maps.
+        let retried = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect("retry_failed_partitions");
+        assert_eq!(retried.status, RunStatus::Running);
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                guard.find_blocking_active_run(pipe_id).map(|r| r.id),
+                Some(run.id)
+            );
+            assert!(
+                guard
+                    .active_runs_by_policy_version
+                    .get(&pv_id)
+                    .is_some_and(|s| s.contains(&run.id))
+            );
+        }
+
+        // Pipeline deletion must be blocked while retried run is active.
+        let del_err = store
+            .delete_pipeline(&op, pipe_id)
+            .await
+            .expect_err("delete_pipeline must fail while retried run is active");
+        assert!(matches!(del_err, ServerError::Conflict(_)));
+
+        // Fail the retried partition again so run returns to Failed.
+        let leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-r2-0".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0 + SignedDuration::from_secs(10),
+            )
+            .await
+            .expect("lease")
+            .expect("partition");
+        store
+            .fail_partition_at(
+                leased.id,
+                FailPartitionRequest {
+                    worker_id: "worker-r2-0".to_owned(),
+                    error_kind: "synthetic_error".to_owned(),
+                    error_detail: "synthetic failure".to_owned(),
+                    retryable: false,
+                    log_entries: Vec::new(),
+                },
+                t0 + SignedDuration::from_secs(11),
+            )
+            .await
+            .expect("fail");
+
+        // Now delete_pipeline succeeds and clears pipeline_id on the failed run.
+        store
+            .delete_pipeline(&op, pipe_id)
+            .await
+            .expect("delete_pipeline");
+        {
+            let guard = store.read().expect("read");
+            assert!(!guard.active_runs_by_pipeline.contains_key(&pipe_id));
+            assert_eq!(guard.runs.get(&run.id).and_then(|r| r.pipeline_id), None);
+        }
+
+        // Retrying the orphaned failed run (pipeline_id == None) must index it in
+        // active_runs_by_policy_version (blocking archive_policy) and skip active_runs_by_pipeline.
+        let retried_orphan = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect("retry orphaned run");
+        assert_eq!(retried_orphan.status, RunStatus::Running);
+        {
+            let guard = store.read().expect("read");
+            assert!(!guard.active_runs_by_pipeline.contains_key(&pipe_id));
+            assert!(
+                guard
+                    .active_runs_by_policy_version
+                    .get(&pv_id)
+                    .is_some_and(|s| s.contains(&run.id))
+            );
+        }
+
+        let archive_err = store
+            .archive_policy(&op, policy_id)
+            .await
+            .expect_err("archive_policy must be blocked by active orphaned run");
+        assert!(
+            matches!(archive_err, ServerError::Conflict(ref msg) if msg.contains(&run.id.to_string())),
+            "unexpected error: {archive_err:?}"
+        );
+
+        // Abort the orphaned run -> archive_policy succeeds.
+        store
+            .abort_run(
+                &op,
+                run.id,
+                AbortRunRequest {
+                    reason: "cleanup".to_owned(),
+                },
+            )
+            .await
+            .expect("abort orphaned run");
+        store
+            .archive_policy(&op, policy_id)
+            .await
+            .expect("archive_policy should succeed after abort");
+    }
+
+    #[tokio::test]
+    async fn archive_policy_selects_minimum_active_run_id_across_multiple_policy_versions() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(
+            &store,
+            "op-idx-arch",
+            vec![Role::DataSteward, Role::Operator],
+        )
+        .await;
+        let approver = mk_fast_user(&store, "app-idx-arch", vec![Role::Approver]).await;
+        let (pipe_id, policy_id, pv1_id) =
+            setup_retry_test_pipeline(&store, &op, &approver, "idx-arch").await;
+
+        // Create and approve a second version of the same policy.
+        let pv2 = store
+            .create_policy_version(
+                &op,
+                policy_id,
+                CreatePolicyVersionRequest {
+                    definition: mk_single_col_policy_def(
+                        "dbo",
+                        "Patients",
+                        "patient_id",
+                        Some(ClassificationLabel::Public),
+                        ColumnAction::Keep,
+                    ),
+                },
+            )
+            .await
+            .expect("create pv2");
+        store
+            .submit_policy_version(&op, policy_id, pv2.version)
+            .await
+            .expect("submit pv2");
+        store
+            .approve_policy_version(
+                &approver,
+                policy_id,
+                pv2.version,
+                ApprovalDecisionRequest {
+                    comment: "approve pv2".to_owned(),
+                },
+            )
+            .await
+            .expect("approve pv2");
+
+        // Remove the pipeline so archive_policy reaches the active-run check.
+        store
+            .delete_pipeline(&op, pipe_id)
+            .await
+            .expect("delete_pipeline");
+
+        let t0 = Timestamp::now();
+        let mk_seeded = |id: Uuid, pvid: Uuid, status: RunStatus| Run {
+            id,
+            pipeline_id: None,
+            pipeline_name: Some("deleted-pipe".to_owned()),
+            snapshot_id: None,
+            policy_version_id: pvid,
+            status,
+            read_mode: PlannedReadMode::Streaming,
+            stage_id: Some(format!("stage_{id}")),
+            commit_id: (status == RunStatus::Committed).then(|| format!("commit_{id}")),
+            key_versions: BTreeMap::new(),
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            triggered_by: op.id(),
+            started_at: t0,
+            finished_at: (status == RunStatus::Committed).then_some(t0),
+            partitions_total: 0,
+            partitions_completed: 0,
+            partitions: Vec::new(),
+        };
+
+        // Seed terminal runs with even smaller UUIDs to confirm they are ignored.
+        store
+            .seed_historical_run_for_bench(mk_seeded(
+                Uuid::from_u128(1),
+                pv1_id,
+                RunStatus::Committed,
+            ))
+            .expect("seed terminal v1");
+        store
+            .seed_historical_run_for_bench(mk_seeded(
+                Uuid::from_u128(2),
+                pv2.id,
+                RunStatus::Committed,
+            ))
+            .expect("seed terminal v2");
+
+        // Seed active runs across v1 and v2: smallest active UUID is on v2.
+        let run_v2_smallest = Uuid::from_u128(10);
+        let run_v1_mid = Uuid::from_u128(20);
+        let run_v2_largest = Uuid::from_u128(30);
+        store
+            .seed_historical_run_for_bench(mk_seeded(
+                run_v2_smallest,
+                pv2.id,
+                RunStatus::Committing,
+            ))
+            .expect("seed active v2 smallest");
+        store
+            .seed_historical_run_for_bench(mk_seeded(run_v1_mid, pv1_id, RunStatus::Running))
+            .expect("seed active v1 mid");
+        store
+            .seed_historical_run_for_bench(mk_seeded(run_v2_largest, pv2.id, RunStatus::Planned))
+            .expect("seed active v2 largest");
+
+        let err1 = store
+            .archive_policy(&op, policy_id)
+            .await
+            .expect_err("must conflict on smallest active run");
+        assert!(
+            matches!(err1, ServerError::Conflict(ref msg) if msg.contains(&run_v2_smallest.to_string())),
+            "expected smallest active run {run_v2_smallest}, got: {err1:?}"
+        );
+
+        // Abort smallest active run on v2 -> next smallest is run_v1_mid on v1.
+        store
+            .abort_run(
+                &op,
+                run_v2_smallest,
+                AbortRunRequest {
+                    reason: "abort smallest".to_owned(),
+                },
+            )
+            .await
+            .expect("abort smallest");
+        let err2 = store
+            .archive_policy(&op, policy_id)
+            .await
+            .expect_err("must conflict on next smallest active run");
+        assert!(
+            matches!(err2, ServerError::Conflict(ref msg) if msg.contains(&run_v1_mid.to_string())),
+            "expected next smallest active run {run_v1_mid}, got: {err2:?}"
+        );
+
+        // Abort remaining active runs -> archive_policy succeeds.
+        for rid in [run_v1_mid, run_v2_largest] {
+            store
+                .abort_run(
+                    &op,
+                    rid,
+                    AbortRunRequest {
+                        reason: "abort remaining".to_owned(),
+                    },
+                )
+                .await
+                .expect("abort remaining");
+        }
+        store
+            .archive_policy(&op, policy_id)
+            .await
+            .expect("archive_policy succeeds once all active runs end");
     }
 }

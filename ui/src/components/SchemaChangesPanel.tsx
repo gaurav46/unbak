@@ -24,13 +24,14 @@ import type {
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
+import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { AsyncSection } from './AsyncSection';
 import { DetailPopover } from './DetailPopover';
 import { EmptyState } from './EmptyState';
 import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
-import { restoreFocusOrFallback } from './LiveStatusRegion';
+import { LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
 import { ScrollableRegion } from './ScrollableRegion';
 
 const MAX_NOTE_BYTES = 1024;
@@ -141,20 +142,31 @@ export function SchemaDriftInlineBadge({ change }: { change: SchemaChange }) {
   );
 }
 
+export type CatalogEmptyContext =
+  | { kind: 'loading' }
+  | { kind: 'no-connections' }
+  | { kind: 'no-snapshots' }
+  | { kind: 'select-snapshot' };
+
 interface SchemaChangesPanelProps {
   connectionId: string | null;
   snapshotId: string | null;
   onOpenPolicy?: (policyId: string, tableKey?: string) => void;
+  emptyContext?: CatalogEmptyContext;
+  onGoToConnections?: () => void;
 }
 
 export function SchemaChangesPanel({
   connectionId,
   snapshotId,
   onOpenPolicy,
+  emptyContext,
+  onGoToConnections,
 }: SchemaChangesPanelProps) {
   const { hasPermission } = useSession();
   const canReadCatalog = hasPermission('catalog:read');
   const canAuthorPolicies = hasPermission('policies:author');
+  const canManageConnections = hasPermission('connections:manage');
   const announce = useLiveAnnounce();
   const queryClient = useQueryClient();
 
@@ -858,7 +870,46 @@ export function SchemaChangesPanel({
 
       {/* Triage Table */}
       <div className="p-0">
-        {!snapshotId && !connectionId ? (
+        {!snapshotId && emptyContext?.kind === 'loading' ? (
+          <div className="px-5 py-8 text-xs text-slate-500">
+            <LoadingStatus>Loading schema changes…</LoadingStatus>
+          </div>
+        ) : !snapshotId &&
+          (emptyContext?.kind === 'no-connections' || emptyContext?.kind === 'no-snapshots') ? (
+          <div className="p-6">
+            <EmptyState
+              compact
+              icon={<GitCompareArrows className="h-4 w-4" />}
+              title="No snapshot selected"
+              description={
+                emptyContext.kind === 'no-connections'
+                  ? canManageConnections
+                    ? 'Register a source connection and discover a snapshot to review schema changes.'
+                    : 'Schema changes appear once a source connection is registered and a snapshot is discovered.'
+                  : canManageConnections
+                    ? 'Discover a snapshot for this connection to review schema changes.'
+                    : 'Schema changes appear once a snapshot is discovered for this connection.'
+              }
+              note={
+                !canManageConnections
+                  ? formatRbacRequirement(
+                      'connections:manage',
+                      'register sources and run discovery scans',
+                    )
+                  : undefined
+              }
+              action={
+                canManageConnections && onGoToConnections
+                  ? {
+                      label: 'Go to Connections & Snapshots',
+                      onClick: onGoToConnections,
+                      variant: 'primary',
+                    }
+                  : undefined
+              }
+            />
+          </div>
+        ) : !snapshotId && !connectionId ? (
           <div className="p-6">
             <EmptyState
               compact
