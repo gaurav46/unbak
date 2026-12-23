@@ -2958,6 +2958,7 @@ async fn start_run(
 struct RunListQuery {
     pipeline_id: Option<Uuid>,
     status: Option<RunStatus>,
+    q: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
     include_partitions: Option<bool>,
@@ -2977,6 +2978,7 @@ async fn list_runs(
             .list_runs(RunListParams {
                 pipeline_id: query.pipeline_id,
                 status: query.status,
+                q: query.q,
                 limit: query.limit,
                 offset: query.offset,
                 include_partitions: query.include_partitions,

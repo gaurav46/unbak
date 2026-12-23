@@ -14109,6 +14109,15 @@
             }
           },
           {
+            "description": "Case-insensitive substring search against run UUID (an optional leading `run-` prefix is stripped)",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Maximum number of runs to return (default 50, max 500)",
             "in": "query",
             "name": "limit",
