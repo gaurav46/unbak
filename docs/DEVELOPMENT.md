@@ -466,6 +466,7 @@ cargo bench -p unbak-deid --bench deid_throughput_50k
 cargo bench -p unbak-server --bench list_runs_latency
 cargo bench -p unbak-server --bench lease_partition_contention
 cargo bench -p unbak-worker --bench deid_pipeline_overlap
+cargo bench -p unbak-worker --bench discovery_table_concurrency
 ```
 
 ### 6.6 UI end-to-end
