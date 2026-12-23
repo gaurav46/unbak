@@ -70,6 +70,7 @@ import type {
   PolicyVersion,
   PolicyVersionSummary,
   SchemaChange,
+  SecretRef,
   TableMode,
   TargetMode,
   TransformPresetRecord,
@@ -205,7 +206,7 @@ export interface PolicyEditorScreenProps {
   onConsumePanel?: () => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onRequestNavigation?: RequestNavigation;
-  onOpenKeys?: () => void;
+  onOpenKeys?: (secretId?: string) => void;
   onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
 }
@@ -760,7 +761,7 @@ interface PolicyVersionEditorProps {
   onSelectTable?: (policyId: string, tableKey: string | null) => void;
   onConsumePanel?: () => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
-  onOpenKeys?: () => void;
+  onOpenKeys?: (secretId?: string) => void;
   onNavigate?: (route: AppRoute) => boolean;
   onScreenMessage?: (
     message: { tone: 'ok' | 'error'; text: string; action?: LiveStatusAction } | null,
@@ -3036,7 +3037,7 @@ interface TableRuleEditorProps {
   transformPresets: readonly TransformPresetRecord[];
   onPreviewColumn?: (column: string) => void;
   onConfigureColumn?: (column: string, trigger?: HTMLButtonElement | null) => void;
-  onOpenKeys?: () => void;
+  onOpenKeys?: (secretId?: string) => void;
   onDeleteRowRule?: (next: PolicyTableRule, ruleLabel: string) => void;
   onChange: (next: PolicyTableRule) => void;
 }
@@ -3158,6 +3159,20 @@ function BulkColumnActionBar({
   );
 }
 
+function resolveActiveSecretId(
+  keys: readonly SecretRef[] | undefined,
+  candidateKeyNames: readonly (string | null | undefined)[],
+): string | undefined {
+  if (!keys || keys.length === 0) return undefined;
+  for (const raw of candidateKeyNames) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    const match = keys.find((k) => k.name === trimmed || k.id === trimmed);
+    if (match) return match.id;
+  }
+  return undefined;
+}
+
 function TableRuleEditor({
   rule,
   catalog,
@@ -3177,6 +3192,8 @@ function TableRuleEditor({
   onChange,
 }: TableRuleEditorProps) {
   const announce = useLiveAnnounce();
+  const { hasPermission } = useSession();
+  const keysQuery = useKeys(hasPermission('keys:read'));
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const presetsById = useMemo(
     () => new Map(transformPresets.map((p) => [p.id, p])),
@@ -3748,7 +3765,22 @@ function TableRuleEditor({
             {onOpenKeys && (
               <button
                 type="button"
-                onClick={onOpenKeys}
+                onClick={() => {
+                  const activeColKey = activeParamColumn
+                    ? rule.columns.find((c) => c.column === activeParamColumn)?.key_name
+                    : null;
+                  const selectedColKeys = rule.columns
+                    .filter((c) => selectedColumns.has(c.column))
+                    .map((c) => c.key_name);
+                  const tableColKeys = rule.columns.map((c) => c.key_name);
+                  const activeSecretId = resolveActiveSecretId(keysQuery.data, [
+                    activeColKey,
+                    bulkKeyName,
+                    ...selectedColKeys,
+                    ...tableColKeys,
+                  ]);
+                  onOpenKeys(activeSecretId);
+                }}
                 className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50 whitespace-nowrap"
               >
                 <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
@@ -4209,7 +4241,7 @@ interface AllColumnsRuleEditorProps {
     trigger?: HTMLButtonElement | null,
   ) => void;
   onSelectTable: (targetTableKey: string) => void;
-  onOpenKeys?: () => void;
+  onOpenKeys?: (secretId?: string) => void;
   onUpdateTables: (
     mutator: (tables: PolicyTableRule[]) => PolicyTableRule[],
     undoMessage: string | null,
@@ -4944,7 +4976,24 @@ function AllColumnsRuleEditor({
           {onOpenKeys && (
             <button
               type="button"
-              onClick={onOpenKeys}
+              onClick={() => {
+                const paramColKey = paramTarget
+                  ? tables
+                      .find((t) => tableKey(t) === paramTarget.tableKey)
+                      ?.columns.find((c) => c.column === paramTarget.column)?.key_name
+                  : null;
+                const selectedColKeys = rows
+                  .filter((r) => selectedRowKeys.has(r.rowKey))
+                  .map((r) => r.rule?.key_name);
+                const allPolicyColKeys = tables.flatMap((t) => t.columns.map((c) => c.key_name));
+                const activeSecretId = resolveActiveSecretId(keysQuery.data, [
+                  paramColKey,
+                  bulkKeyName,
+                  ...selectedColKeys,
+                  ...allPolicyColKeys,
+                ]);
+                onOpenKeys(activeSecretId);
+              }}
               className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50 whitespace-nowrap"
             >
               <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
