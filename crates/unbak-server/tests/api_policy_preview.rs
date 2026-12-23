@@ -819,9 +819,7 @@ async fn store_load_policy_preview_context_enforces_rbac_and_deterministic_sugge
     assert_eq!(me_status, StatusCode::OK);
     let viewer_profile: unbak_server::models::UserProfile =
         serde_json::from_value(me_body).expect("parse viewer profile");
-    let viewer_auth = unbak_server::AuthUser {
-        profile: viewer_profile,
-    };
+    let viewer_auth = unbak_server::AuthUser::interactive(viewer_profile);
     let req = unbak_server::models::PolicyPreviewRequest {
         snapshot_id: Some(h.snapshot_id),
         table_rule: unbak_server::models::PolicyTableRule {

@@ -22,6 +22,9 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
   `2`) bounded HTTP `INSERT` requests in a `tokio::task::JoinSet`, tags each flushed payload with a
   deterministic `insert_deduplication_token=<partition_id>-<flush_idx>`, and commits once per run
   with atomic `EXCHANGE TABLES` followed by staging cleanup.
+- **Post-Commit SQL (`sink.rs`):** `ClickHouseSink::execute_post_commit_sql` splits multi-statement
+  post-job SQL scripts and executes each statement sequentially against ClickHouse under
+  `request.timeout` while observing `ctx.cancel()`, returning a value-free `PostCommitSqlOutcome`.
 
 ## Invariants
 
@@ -49,7 +52,7 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
   logs. HTTP error handling logs only status codes and ClickHouse `X-ClickHouse-Exception-Code`
   headers — never raw response bodies that could quote row values.
 - **Least privilege:** `ClickHouseConfig` separates `insert_credentials` (used by `write`) from
-  `commit_credentials` (used by `prepare`, `commit`, and `abort`).
+  `commit_credentials` (used by `prepare`, `commit`, `abort`, and `execute_post_commit_sql`).
 - **Idempotent retries:** deterministic flush boundaries and dedup tokens
   (`<partition_id>-<flush_idx>`) paired with `non_replicated_deduplication_window` prevent
   duplicates on retry.

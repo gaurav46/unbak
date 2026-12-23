@@ -12,7 +12,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use unbak_core::{Ctx, Error, PostCommitSqlOutcome, Result, sanitize_sql_error};
+use unbak_core::{
+    Ctx, Error, PostCommitSqlOutcome, Result, sanitize_sql_error, validate_post_commit_sql,
+};
 
 use crate::catalog::{CatalogTableEntry, LakeCatalog};
 use crate::type_mapper::{MAX_IDENT_LEN, validate_ident};
@@ -165,20 +167,39 @@ pub trait DuckDbSqlExecutor: Send + Sync {
 }
 
 /// Default [`DuckDbSqlExecutor`] invoking a configured local `duckdb` binary in isolated
-/// `:memory:` mode (`-bail`, no shell interpolation, `kill_on_drop(true)`).
+/// `:memory:` mode (`-safe`, `-bail`, no shell interpolation, `kill_on_drop(true)`), locking
+/// external access and configuration before running validated user SQL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliDuckDbExecutor {
     binary_path: PathBuf,
+    allowed_directories: Vec<String>,
 }
 
 impl CliDuckDbExecutor {
     /// Construct a [`CliDuckDbExecutor`] targeting `binary_path` (for example `"duckdb"` or
-    /// `"/usr/bin/duckdb"`).
+    /// `"/usr/bin/duckdb"`) with no allowed external directories.
     #[must_use]
     pub fn new(binary_path: impl Into<PathBuf>) -> Self {
         Self {
             binary_path: binary_path.into(),
+            allowed_directories: Vec::new(),
         }
+    }
+
+    /// Scope `DuckDB` `allowed_directories` to the given warehouse or object-store root paths
+    /// before setting `enable_external_access = false` and `lock_configuration = true`.
+    ///
+    /// This allows lazy `iceberg_scan(...)` views created by [`render_duckdb_views_sql`] to read
+    /// committed Parquet and metadata files inside the Iceberg warehouse while blocking arbitrary
+    /// local file reads, writes, extension installs, and outbound HTTP requests.
+    #[must_use]
+    pub fn with_allowed_directories<I, S>(mut self, dirs: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_directories = dirs.into_iter().map(Into::into).collect();
+        self
     }
 
     /// Borrow the configured `DuckDB` binary path.
@@ -186,12 +207,47 @@ impl CliDuckDbExecutor {
     pub fn binary_path(&self) -> &std::path::Path {
         &self.binary_path
     }
+
+    /// Borrow the configured `DuckDB` `allowed_directories` prefixes.
+    #[must_use]
+    pub fn allowed_directories(&self) -> &[String] {
+        &self.allowed_directories
+    }
 }
 
 impl Default for CliDuckDbExecutor {
     fn default() -> Self {
         Self::new("duckdb")
     }
+}
+
+/// Render `DuckDB` session lockdown statements emitted after trusted `views_sql` and strictly
+/// before untrusted `script_sql`.
+fn render_duckdb_lockdown_sql(allowed_directories: &[String]) -> Result<String> {
+    let mut sql = String::new();
+    let mut escaped_dirs = BTreeSet::new();
+    for dir in allowed_directories {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        escaped_dirs.insert(escape_sql_string_literal(trimmed)?);
+    }
+    if !escaped_dirs.is_empty() {
+        sql.push_str("SET allowed_directories = [");
+        for (idx, dir) in escaped_dirs.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            sql.push('\'');
+            sql.push_str(dir);
+            sql.push('\'');
+        }
+        sql.push_str("];\n");
+    }
+    sql.push_str("SET enable_external_access = false;\n");
+    sql.push_str("SET lock_configuration = true;\n");
+    Ok(sql)
 }
 
 #[async_trait]
@@ -207,16 +263,24 @@ impl DuckDbSqlExecutor for CliDuckDbExecutor {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let mut combined = String::with_capacity(views_sql.len() + script_sql.len() + 2);
+        validate_post_commit_sql(script_sql)?;
+
+        let lockdown_sql = render_duckdb_lockdown_sql(&self.allowed_directories)?;
+        let mut combined =
+            String::with_capacity(views_sql.len() + lockdown_sql.len() + script_sql.len() + 3);
         if !views_sql.trim().is_empty() {
             combined.push_str(views_sql);
-            combined.push('\n');
+            if !views_sql.ends_with('\n') {
+                combined.push('\n');
+            }
         }
+        combined.push_str(&lockdown_sql);
         combined.push_str(script_sql);
         combined.push('\n');
 
         let mut child = Command::new(&self.binary_path)
             .arg(":memory:")
+            .arg("-safe")
             .arg("-bail")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -363,5 +427,128 @@ CREATE OR REPLACE VIEW \"analytics_o_brien_patients\" AS SELECT * FROM iceberg_s
         assert_eq!(spec.namespace, "dbo");
         assert_eq!(spec.table, "events");
         assert_eq!(spec.metadata_location, "/lake/v1.metadata.json");
+    }
+
+    #[tokio::test]
+    async fn cli_executor_rejects_dot_commands_and_unsafe_sql_before_spawning() {
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{ByteBudget, RunId};
+
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(
+            RunId::new("duckdb-reject"),
+            budget,
+            CancellationToken::new(),
+        );
+        // Intentionally point to a nonexistent binary: validation must fail before spawn.
+        let executor = CliDuckDbExecutor::new("/nonexistent/duckdb-binary-for-test");
+
+        let bad_scripts = [
+            ".shell touch /tmp/pwn\nSELECT 1;",
+            "  .system id",
+            "\t.read /etc/passwd",
+            "COPY (SELECT 1) TO '/tmp/out.csv';",
+            "INSTALL httpfs;",
+            "LOAD httpfs;",
+            "SET enable_external_access = true;",
+            "PRAGMA database_list;",
+            "ATTACH '/tmp/evil.db' AS evil;",
+            "EXPORT DATABASE '/tmp/dump';",
+        ];
+
+        for script in bad_scripts {
+            let err = executor
+                .execute(&ctx, "", script, Duration::from_secs(5))
+                .await
+                .expect_err("unsafe script must be rejected");
+            assert!(
+                !err.to_string()
+                    .contains("failed to start DuckDB executable"),
+                "unsafe script `{script}` must be rejected before spawning DuckDB, got: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_executor_passes_safe_flag_and_locks_external_access_before_user_sql() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{ByteBudget, RunId};
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "unbak_duckdb_cli_hardening_{}_{}",
+            std::process::id(),
+            crate::metadata::current_timestamp_ms()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let argv_file = temp_dir.join("argv.txt");
+        let stdin_file = temp_dir.join("stdin.sql");
+        let recorder = temp_dir.join("fake_duckdb.sh");
+        let script_body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\n",
+            argv_file.display(),
+            stdin_file.display()
+        );
+        std::fs::write(&recorder, script_body).expect("write recorder");
+        let mut perms = std::fs::metadata(&recorder)
+            .expect("metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&recorder, perms).expect("chmod");
+
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(RunId::new("duckdb-safe"), budget, CancellationToken::new());
+
+        let views_sql = render_duckdb_views_sql(&[
+            DuckDbViewSpec::new(
+                "dbo",
+                "orders",
+                "/lake/dbo/orders/metadata/v1.metadata.json",
+            ),
+            DuckDbViewSpec::new(
+                "analytics",
+                "o_brien",
+                "s3://bucket/o'brien/metadata/v1.metadata.json",
+            ),
+        ])
+        .expect("render views");
+        let user_sql = "SELECT count(*) FROM dbo_orders;";
+
+        let executor = CliDuckDbExecutor::new(&recorder)
+            .with_allowed_directories(["/lake", "s3://bucket/o'brien"]);
+        let outcome = executor
+            .execute(&ctx, &views_sql, user_sql, Duration::from_secs(5))
+            .await
+            .expect("valid SQL succeeds");
+        assert!(outcome.summary.contains("2 committed view(s)"));
+
+        let recorded_argv = std::fs::read_to_string(&argv_file).expect("read argv");
+        let args: Vec<&str> = recorded_argv.lines().collect();
+        assert_eq!(args, vec![":memory:", "-safe", "-bail"]);
+
+        let recorded_stdin = std::fs::read_to_string(&stdin_file).expect("read stdin");
+        let view_pos = recorded_stdin
+            .find("CREATE OR REPLACE VIEW \"dbo_orders\"")
+            .expect("view SQL present");
+        let allowed_pos = recorded_stdin
+            .find("SET allowed_directories = ['/lake', 's3://bucket/o''brien'];")
+            .expect("allowed_directories present and escaped");
+        let disable_ext_pos = recorded_stdin
+            .find("SET enable_external_access = false;")
+            .expect("enable_external_access = false present");
+        let lock_cfg_pos = recorded_stdin
+            .find("SET lock_configuration = true;")
+            .expect("lock_configuration = true present");
+        let user_pos = recorded_stdin.find(user_sql).expect("user SQL present");
+
+        assert!(view_pos < allowed_pos);
+        assert!(allowed_pos < disable_ext_pos);
+        assert!(disable_ext_pos < lock_cfg_pos);
+        assert!(lock_cfg_pos < user_pos);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
