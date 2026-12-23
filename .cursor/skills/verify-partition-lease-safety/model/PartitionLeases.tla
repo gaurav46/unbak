@@ -104,14 +104,17 @@ Complete(w, p) ==
     /\ completer' = [completer EXCEPT ![p] = w]
     /\ UNCHANGED <<clock, runStatus, attempts, nextAt, commitCount, granted>>
 
-\* fail_partition_at with retryable=true and attempts < max_attempts
+\* fail_partition_at with retryable=true and attempts < max_attempts.
+\* Owner match is required. The run need not still be Active: a late retryable
+\* fail after another partition failed the run still returns this partition to
+\* Pending (see the store test "late retryable fail on failed run"). Leaseable
+\* still requires Active, so a failed run cannot lease that partition again.
 FailRetry(w, p) ==
     /\ w \in Workers
     /\ p \in Parts
     /\ status[p] = "leased"
     /\ owner[p] = w
     /\ attempts[p] < MaxAttempts
-    /\ Active
     /\ status' = [status EXCEPT ![p] = "pending"]
     /\ owner' = [owner EXCEPT ![p] = NoOwner]
     /\ expires' = [expires EXCEPT ![p] = NoTime]
