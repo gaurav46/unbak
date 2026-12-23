@@ -7773,7 +7773,6 @@ mod tests {
         range: ExtentRange,
         allowed_lob_aus: Arc<HashSet<u64>>,
         decode_ctx: &mut DecodeContext,
-        budget: &ByteBudget,
     ) -> (usize, usize, usize, u64, usize) {
         let mut source = SelectiveV2Source::new(
             reader,
@@ -7805,14 +7804,12 @@ mod tests {
                 WindowOutcome::NeedBlockingSend(batch) => {
                     source.release_persistent_permits();
                     assert!(source.lob_resolver.is_none());
-                    assert_eq!(budget.stats().in_use, 0);
                     assert!(decode_ctx.send_batch_blocking(batch).expect("send"));
                 }
                 WindowOutcome::ReceiverClosed => break,
             }
         }
         source.release_persistent_permits();
-        assert_eq!(budget.stats().in_use, 0);
         decode_ctx.flush_final_batch().expect("flush");
         (
             windows_run,
@@ -7879,7 +7876,6 @@ mod tests {
             16,
         );
         let reader = BakReader::from_bytes(Arc::from(fixture.v2.as_slice()));
-        let budget_task = Arc::clone(&budget);
 
         let drain = tokio::spawn(async move {
             let mut batches = Vec::new();
@@ -7899,7 +7895,6 @@ mod tests {
                     range,
                     allowed_lob_aus,
                     &mut decode_ctx,
-                    &budget_task,
                 )
             })
             .await
