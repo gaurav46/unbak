@@ -41,10 +41,9 @@ pub use audit::{
 pub use auth::{
     Argon2Limiter, AuthUser, DEFAULT_ARGON2_MAX_CONCURRENCY, PQC_TOKEN_PREFIX, ZeroizingSecret,
     argon2_max_concurrency, authenticate_bearer_token, authenticate_token_hash,
-    default_login_concurrency_limit, dummy_password_hash, dummy_password_hash_async,
-    enforce_four_eyes, hash_bearer_token, hash_password, hash_password_async,
-    mint_pqc_bearer_token, resolve_effective_permissions, secret_string, verify_password,
-    verify_password_async, verify_pqc_bearer_token_decoded,
+    default_login_concurrency_limit, dummy_password_hash_async, enforce_four_eyes,
+    hash_bearer_token, hash_password, hash_password_async, mint_pqc_bearer_token,
+    resolve_effective_permissions, secret_string, verify_password, verify_pqc_bearer_token_decoded,
 };
 pub use cron::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES};
 pub use error::{ApiJson, ApiPath, ApiQuery, ErrorBody, ErrorEnvelope, Result, ServerError};
@@ -65,7 +64,7 @@ pub use store::{
     DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT,
     MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_ERROR_DETAIL_CHARS,
     MAX_NOTIFICATION_EMAIL_RECIPIENTS, MAX_RUNS_PAGE_LIMIT, MAX_SCHEMA_CHANGES_PAGE_LIMIT,
-    MetadataStore, NewClassificationSuggestion, NewUser, RunListParams, SecretTargetBinding,
+    MetadataStore, NewUser, RunListParams, SecretTargetBinding,
     allowed_credential_secret_purposes_for_target, extract_secret_target_binding,
     has_full_admin_permissions, hash_policy_definition, is_allowed_credential_secret_purpose,
     is_allowed_credential_secret_purpose_for_target, is_allowed_smtp_secret_purpose,
@@ -77,3 +76,5 @@ pub use store::{
     validate_username,
 };
 pub use store_memory::InMemoryStore;
+#[cfg(any(test, feature = "test-support"))]
+pub use store_memory::NewClassificationSuggestion;

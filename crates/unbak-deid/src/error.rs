@@ -63,6 +63,21 @@ pub enum DeidError {
         row_index: usize,
     },
 
+    /// Semi-structured path evaluation exceeded the per-document traversal step budget.
+    #[error(
+        "path traversal step budget ({max_steps}) exceeded for {format} payload in column `{column}` at row {row_index}"
+    )]
+    TraversalBudgetExceeded {
+        /// Column name.
+        column: String,
+        /// Payload format (`"json"` or `"xml"`).
+        format: &'static str,
+        /// Zero-based row index within the current Arrow batch.
+        row_index: usize,
+        /// Maximum permitted traversal steps per document.
+        max_steps: usize,
+    },
+
     /// Policy evaluation or schema error.
     #[error(transparent)]
     Policy(#[from] unbak_policy::PolicyError),

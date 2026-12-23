@@ -593,7 +593,7 @@ class CheckDocSyncTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
         self.assertIn("Doc-sync contract check passed", proc.stdout)
         self.assertIn("21 migration(s)", proc.stdout)
-        self.assertIn("19 workspace benchmark(s)", proc.stdout)
+        self.assertIn("24 workspace benchmark(s)", proc.stdout)
 
     def test_valid_fixture_passes_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -766,6 +766,113 @@ struct SampleArgs {
             self.assertTrue(
                 any("--removed-worker-flag" in err and "unbak-worker" in err for err in errors),
                 msg=f"expected --removed-worker-flag error, got {errors}",
+            )
+
+    def test_mismatched_cli_flag_counts_in_deploy_readme_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/README.md",
+                "> - **Active CLI flags:**\n"
+                ">   - `unbak-server` (2 flags in `crates/unbak-server/src/main.rs`): `--bind`, `--cors-origin`.\n"
+                ">   - `unbak-worker` (4 flags in `crates/unbak-worker/src/main.rs`): `--server-url`, `--memory-limit-bytes`, `--poll-interval-ms`.\n",
+            )
+            _, _, errors = check_doc_sync.check_cli_flags(root)
+            self.assertTrue(
+                any(
+                    "deploy/README.md:2" in err
+                    and "unbak-server" in err
+                    and "documented 2, expected 3" in err
+                    for err in errors
+                ),
+                msg=f"expected unbak-server flag count error, got {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "deploy/README.md:3" in err
+                    and "unbak-worker" in err
+                    and "documented 4, expected 3" in err
+                    for err in errors
+                ),
+                msg=f"expected unbak-worker flag count error, got {errors}",
+            )
+
+    def test_helm_notes_mismatched_flag_counts_and_unknown_flags_fail_while_ignoring_templates(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/helm/unbak/templates/NOTES.txt",
+                "2. Worker pool summary:\n"
+                '   - Active worker flags: --server-url, --memory-limit-bytes={{ printf "%d" (int64 .Values.worker.byteBudgetBytes) }}, --poll-interval-ms={{ printf "--ignored-template-flag" }}, --bogus-active-worker-flag\n'
+                "\n"
+                "3. CURRENT RUNTIME LIMITS:\n"
+                "   - Container images: build locally via `docker build --target unbak-server`.\n"
+                "   - Control plane (unbak-server): runs in-memory.\n"
+                "     Supported CLI flags (2): --bind (set to 0.0.0.0:{{ .Values.server.listenPort }}),\n"
+                "     --cors-origin, --allowed-backup-dir, --phantom-server-note-flag.\n"
+                "   - Worker pool (unbak-worker): runs lease loop.\n"
+                "     Supported CLI flags (9): --server-url, --memory-limit-bytes, --poll-interval-ms,\n"
+                "     --stale-worker-note-flag.\n",
+            )
+            _, _, errors = check_doc_sync.check_cli_flags(root)
+            self.assertTrue(
+                any(
+                    "NOTES.txt:2" in err
+                    and "--bogus-active-worker-flag" in err
+                    and "unbak-worker" in err
+                    for err in errors
+                ),
+                msg=f"expected --bogus-active-worker-flag error, got {errors}",
+            )
+            self.assertFalse(
+                any("--ignored-template-flag" in err for err in errors),
+                msg=f"template directive should be ignored, got {errors}",
+            )
+            self.assertFalse(
+                any("--target" in err for err in errors),
+                msg=f"docker build --target should be ignored, got {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "NOTES.txt:7" in err
+                    and "unbak-server" in err
+                    and "documented 2, expected 3" in err
+                    for err in errors
+                ),
+                msg=f"expected unbak-server NOTES.txt count error, got {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "NOTES.txt:8" in err
+                    and "--phantom-server-note-flag" in err
+                    and "unbak-server" in err
+                    for err in errors
+                ),
+                msg=f"expected --phantom-server-note-flag error, got {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "NOTES.txt:10" in err
+                    and "unbak-worker" in err
+                    and "documented 9, expected 3" in err
+                    for err in errors
+                ),
+                msg=f"expected unbak-worker NOTES.txt count error, got {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "NOTES.txt:11" in err
+                    and "--stale-worker-note-flag" in err
+                    and "unbak-worker" in err
+                    for err in errors
+                ),
+                msg=f"expected --stale-worker-note-flag error, got {errors}",
             )
 
     def test_plan_doc_stale_screen_count_and_missing_screen_fails(self) -> None:
@@ -2024,6 +2131,7 @@ class PreCommitHookParityTest(unittest.TestCase):
             "ui/package.json",
             "deploy/docker-compose.yml",
             "deploy/helm/unbak/values.yaml",
+            "deploy/helm/unbak/templates/NOTES.txt",
             "rust-toolchain.toml",
             "docs/api/openapi.json",
             "docs/DEVELOPMENT.md",
