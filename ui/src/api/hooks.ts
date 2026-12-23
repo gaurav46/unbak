@@ -9,6 +9,7 @@ import {
 } from '@tanstack/react-query';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import { hashPolicyPrivacySummaryRequest } from '../lib/privacySummary';
+import { hashPolicySubsetEstimateRequest } from '../lib/subsetEstimate';
 import { queryRetryDelay, shouldRetryQuery } from '../lib/queryRetry';
 import { recordClassificationReviewEcho } from '../lib/realtime/classificationReviewEchoRegistry';
 import { apiCall, apiDownload } from './client';
@@ -39,6 +40,7 @@ import type {
   PolicyPreviewRequest,
   PolicyPreviewResponse,
   PolicyPrivacySummaryRequest,
+  PolicySubsetEstimateRequest,
   PolicyVersionState,
   ResetPasswordRequest,
   ResolveSchemaChangeRequest,
@@ -877,6 +879,30 @@ export function usePolicyPrivacySummary(
     placeholderData: keepPreviousData,
     queryFn: ({ signal }) =>
       apiCall('post', '/policies/{id}/privacy-summary', {
+        path: { id: policyId! },
+        body,
+        signal,
+      }),
+  });
+}
+
+/**
+ * Compute server-authoritative subset row and byte volume estimates for a saved policy version
+ * or unsaved draft subsetting configuration (`POST /api/policies/{id}/subset-estimate`).
+ */
+export function usePolicySubsetEstimate(
+  policyId: string | null,
+  body: PolicySubsetEstimateRequest,
+  options?: { enabled?: boolean },
+) {
+  const requestHash = useMemo(() => hashPolicySubsetEstimateRequest(body), [body]);
+  return useQuery({
+    queryKey: ['policies', policyId, 'subset-estimate', requestHash],
+    enabled: Boolean(policyId) && (options?.enabled ?? true),
+    gcTime: PRIVACY_SUMMARY_GC_TIME_MS,
+    placeholderData: keepPreviousData,
+    queryFn: ({ signal }) =>
+      apiCall('post', '/policies/{id}/subset-estimate', {
         path: { id: policyId! },
         body,
         signal,

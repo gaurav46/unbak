@@ -1475,9 +1475,19 @@ export function PipelinesRunsScreen({
           aria-label="Dry-run execution plan"
           className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-4 sm:p-5 space-y-2"
         >
-          <h3 className="text-sm font-semibold text-indigo-950">
-            Dry-run plan · {nameOf(pipelines, plan.pipeline_id)}
-          </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-indigo-950">
+              Dry-run plan · {nameOf(pipelines, plan.pipeline_id)}
+            </h3>
+            <span
+              data-testid="dry-run-provenance"
+              className="rounded-full border border-indigo-200 bg-white px-2.5 py-0.5 text-[11px] font-medium text-indigo-900"
+            >
+              {plan.provenance === 'run_calibrated'
+                ? 'Calibrated from last run'
+                : 'Catalog heuristic'}
+            </span>
+          </div>
           <div className="text-xs text-slate-700 flex flex-wrap gap-x-5 gap-y-1">
             <span>
               Read mode: <strong>{plan.read_mode}</strong>
@@ -1495,6 +1505,11 @@ export function PipelinesRunsScreen({
           <div className="text-[11px] font-mono text-slate-600 break-all sm:break-normal">
             {plan.partition_ids.join(' · ')}
           </div>
+          {(plan.caveats ?? []).map((caveat) => (
+            <div key={caveat} data-testid="dry-run-caveat" className="text-xs text-amber-900">
+              Note: {caveat}
+            </div>
+          ))}
           {plan.warnings.map((w) => (
             <div key={w} className="text-xs text-amber-900">
               ⚠ {w}

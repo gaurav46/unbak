@@ -2734,6 +2734,8 @@ function PolicyVersionEditor({
       />
 
       <SubsettingPanel
+        policyId={policy.id}
+        snapshotId={snapshot?.id ?? null}
         tables={subsettingTables}
         catalogTables={catalogTables}
         subsetting={displayedDefinition.subsetting}
