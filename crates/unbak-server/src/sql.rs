@@ -592,6 +592,21 @@ WHERE policy_id = $1
 ORDER BY version DESC;
 "#;
 
+/// List policy version metadata (excluding `definition`) for a policy sorted by version descending,
+/// optionally filtered by state.
+///
+/// Parameters:
+/// - `$1`: `policy_id` (`UUID`)
+/// - `$2`: optional `state` (`TEXT`, nullable)
+pub const LIST_POLICY_VERSION_SUMMARIES_SQL: &str = r#"
+SELECT id, policy_id, version, state, author_id, definition_hash,
+       created_at, submitted_at, finalized_at
+FROM policy_versions
+WHERE policy_id = $1
+  AND ($2::text IS NULL OR state = $2)
+ORDER BY version DESC;
+"#;
+
 /// Atomically lease the next pending or expired-lease snapshot discovery job using
 /// `FOR UPDATE SKIP LOCKED`.
 ///
@@ -864,6 +879,10 @@ mod tests {
         assert!(LIST_RUNS_SQL.contains("OFFSET $4"));
         assert!(LIST_POLICY_VERSIONS_SQL.contains("FROM policy_versions"));
         assert!(LIST_POLICY_VERSIONS_SQL.contains("ORDER BY version DESC"));
+        assert!(LIST_POLICY_VERSION_SUMMARIES_SQL.contains("FROM policy_versions"));
+        assert!(LIST_POLICY_VERSION_SUMMARIES_SQL.contains("ORDER BY version DESC"));
+        assert!(LIST_POLICY_VERSION_SUMMARIES_SQL.contains("definition_hash"));
+        assert!(!LIST_POLICY_VERSION_SUMMARIES_SQL.contains("definition,"));
 
         // Migration 0005: asynchronous snapshot discovery job queue and SKIP LOCKED lease SQL.
         assert!(MIGRATION_0005_UP.contains("CREATE TABLE discovery_jobs "));

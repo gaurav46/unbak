@@ -524,4 +524,74 @@ describe('AppShell sticky header offset', () => {
     expect(screen.queryByTestId('ephemeral-storage-banner')).not.toBeInTheDocument();
     expect(screen.queryByTestId('rail-storage-mode-indicator')).not.toBeInTheDocument();
   });
+
+  it('guards all three Sign out controls with UnsavedChangesDialog when edits are unsaved', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    // Make policy dirty so a WorkspaceDirtyGuard is registered.
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'SIGNOUT01'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+
+    // 1. Desktop header Sign out button opens UnsavedChangesDialog; Stay keeps user signed in.
+    await user.click(within(signedInRegion).getByRole('button', { name: /^sign out$/i }));
+    const headerDialog = await screen.findByRole('dialog', { name: /unsaved policy changes/i });
+    await user.click(within(headerDialog).getByRole('button', { name: /^stay$/i }));
+    expect(
+      screen.queryByRole('dialog', { name: /unsaved policy changes/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Signed-in user' })).toBeInTheDocument();
+
+    // 2. Desktop user menu Sign out item opens UnsavedChangesDialog; Stay keeps user signed in.
+    await user.click(
+      within(signedInRegion).getByRole('button', { name: /^alex\.steward account menu$/i }),
+    );
+    const desktopMenu = screen.getByRole('menu', { name: /^account menu$/i });
+    await user.click(within(desktopMenu).getByRole('menuitem', { name: /sign out/i }));
+    const menuDialog = await screen.findByRole('dialog', { name: /unsaved policy changes/i });
+    await user.click(within(menuDialog).getByRole('button', { name: /^stay$/i }));
+    expect(
+      screen.queryByRole('dialog', { name: /unsaved policy changes/i }),
+    ).not.toBeInTheDocument();
+
+    // 3. Mobile drawer Sign out button opens UnsavedChangesDialog; Discard changes signs out and clears drafts.
+    await user.click(
+      within(signedInRegion).getByRole('button', {
+        name: /account and theme menu for alex\.steward/i,
+      }),
+    );
+    const mobileDialog = screen.getByRole('dialog', { name: /account and theme menu/i });
+    await user.click(within(mobileDialog).getByRole('button', { name: /sign out/i }));
+    const unsavedDialog = await screen.findByRole('dialog', { name: /unsaved policy changes/i });
+    await user.click(within(unsavedDialog).getByRole('button', { name: /discard changes/i }));
+
+    expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+  });
+
+  it('saves dirty changes before signing out when choosing Save & continue in UnsavedChangesDialog', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'SAVESIGNOUT'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+    await user.click(within(signedInRegion).getByRole('button', { name: /^sign out$/i }));
+    const dialog = await screen.findByRole('dialog', { name: /unsaved policy changes/i });
+    await user.click(within(dialog).getByRole('button', { name: /save as v4 & continue/i }));
+
+    expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+  });
 });

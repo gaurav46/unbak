@@ -59,6 +59,7 @@ export type ClonePolicyRequest = Schemas['ClonePolicyRequest'];
 export type PolicyEnvironment = Schemas['PolicyEnvironment'];
 export type TargetMode = Schemas['TargetMode'];
 export type PolicyVersion = Schemas['PolicyVersion'];
+export type PolicyVersionSummary = Schemas['PolicyVersionSummary'];
 export type CreatePolicyVersionRequest = Schemas['CreatePolicyVersionRequest'];
 export type PolicyVersionState = Schemas['PolicyVersionState'];
 export type PolicyDefinition = Schemas['PolicyDefinition'];

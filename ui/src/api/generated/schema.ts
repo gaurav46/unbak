@@ -958,7 +958,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List immutable versions of a policy sorted by version descending, optionally filtered by lifecycle state */
+        /** List immutable versions of a policy sorted by version descending, optionally filtered by lifecycle state (pass include_definition=false for metadata-only summaries) */
         get: operations["listPolicyVersions"];
         put?: never;
         /** Draft a new immutable policy version (policies:author) */
@@ -2681,6 +2681,26 @@ export interface components {
         };
         /** @enum {string} */
         PolicyVersionState: "draft" | "in_review" | "approved" | "retired" | "rejected";
+        PolicyVersionSummary: {
+            author_display_name?: string | null;
+            /** Format: uuid */
+            author_id: string;
+            author_username?: string | null;
+            /** Format: date-time */
+            created_at: string;
+            definition?: components["schemas"]["PolicyDefinition"];
+            definition_hash: string;
+            /** Format: date-time */
+            finalized_at?: string | null;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            policy_id: string;
+            state: components["schemas"]["PolicyVersionState"];
+            /** Format: date-time */
+            submitted_at?: string | null;
+            version: number;
+        };
         PqcChallengeResponse: {
             challenge: string;
             /** Format: date-time */
@@ -3219,6 +3239,7 @@ export interface components {
         UpdatePipelineRequest: {
             /** Format: uuid */
             connection_id?: string;
+            drift_policy?: components["schemas"]["DriftPolicy"];
             name?: string;
             /** Format: uuid */
             policy_id?: string;
@@ -8530,6 +8551,8 @@ export interface operations {
             query?: {
                 /** @description Optional lifecycle state filter */
                 state?: components["schemas"]["PolicyVersionState"];
+                /** @description Include full PolicyDefinition rule trees on each item (defaults to true; set to false for metadata-only summaries) */
+                include_definition?: boolean;
             };
             header?: never;
             path: {
@@ -8546,7 +8569,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["PolicyVersion"][];
+                    "application/json": components["schemas"]["PolicyVersionSummary"][];
                 };
             };
             /** @description Unauthorized */

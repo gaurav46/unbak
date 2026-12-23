@@ -3834,8 +3834,64 @@ async fn list_policy_versions_filters_by_state_and_sorts_descending() {
     assert_eq!(versions[1]["state"], "approved");
     assert_eq!(versions[2]["version"], 1);
     assert_eq!(versions[2]["state"], "retired");
+    // Default (omitted include_definition) includes full definitions on every item.
+    for v in versions {
+        assert!(
+            v.get("definition").is_some_and(|d| d.is_object()),
+            "expected definition to be present by default"
+        );
+    }
 
-    // Filtered by state=approved returns only v2.
+    // Explicit include_definition=true returns full definitions.
+    let (st, explicit_full) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/policies/{policy_id}/versions?include_definition=true"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let explicit_full_arr = explicit_full.as_array().expect("explicit full array");
+    assert_eq!(explicit_full_arr.len(), 3);
+    for v in explicit_full_arr {
+        assert!(v.get("definition").is_some_and(|d| d.is_object()));
+    }
+
+    // Summary mode (include_definition=false) returns all metadata fields and omits `definition`.
+    let (st, summaries) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/policies/{policy_id}/versions?include_definition=false"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let summaries_arr = summaries.as_array().expect("summaries array");
+    assert_eq!(summaries_arr.len(), 3);
+    assert_eq!(summaries_arr[0]["version"], 3);
+    assert_eq!(summaries_arr[1]["version"], 2);
+    assert_eq!(summaries_arr[2]["version"], 1);
+    for (summary, full) in summaries_arr.iter().zip(versions.iter()) {
+        assert!(
+            summary.get("definition").is_none(),
+            "expected definition to be omitted when include_definition=false"
+        );
+        assert_eq!(summary["id"], full["id"]);
+        assert_eq!(summary["policy_id"], full["policy_id"]);
+        assert_eq!(summary["version"], full["version"]);
+        assert_eq!(summary["state"], full["state"]);
+        assert_eq!(summary["author_id"], full["author_id"]);
+        assert_eq!(summary["author_display_name"], full["author_display_name"]);
+        assert_eq!(summary["author_username"], full["author_username"]);
+        assert_eq!(summary["definition_hash"], full["definition_hash"]);
+        assert_eq!(summary["created_at"], full["created_at"]);
+        assert_eq!(summary["submitted_at"], full["submitted_at"]);
+        assert_eq!(summary["finalized_at"], full["finalized_at"]);
+    }
+
+    // Filtered by state=approved returns only v2 (with definition by default).
     let (st, approved) = send_json(
         &h.app,
         Method::GET,
@@ -3849,6 +3905,38 @@ async fn list_policy_versions_filters_by_state_and_sorts_descending() {
     assert_eq!(approved_arr.len(), 1);
     assert_eq!(approved_arr[0]["version"], 2);
     assert_eq!(approved_arr[0]["state"], "approved");
+    assert!(
+        approved_arr[0]
+            .get("definition")
+            .is_some_and(|d| d.is_object())
+    );
+
+    // Combining state=approved with include_definition=false filters and omits definition.
+    let (st, approved_summary) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/policies/{policy_id}/versions?state=approved&include_definition=false"),
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let approved_summary_arr = approved_summary.as_array().expect("approved summary array");
+    assert_eq!(approved_summary_arr.len(), 1);
+    assert_eq!(approved_summary_arr[0]["version"], 2);
+    assert_eq!(approved_summary_arr[0]["state"], "approved");
+    assert!(approved_summary_arr[0].get("definition").is_none());
+
+    // Invalid boolean value for include_definition returns 422.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/policies/{policy_id}/versions?include_definition=maybe"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]

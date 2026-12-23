@@ -464,7 +464,7 @@ async fn preview_rbac_and_audited_unmasked_flow() {
     // Verify statelessness: zero policy versions were created.
     let versions = h
         .store
-        .list_policy_versions(h.policy_id, None)
+        .list_policy_versions(h.policy_id, None, false)
         .await
         .expect("list versions");
     assert!(
