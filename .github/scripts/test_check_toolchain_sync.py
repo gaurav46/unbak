@@ -32,6 +32,8 @@ def _write_repo_fixture(
     ci_toolchain: str | None = "1.100.0",
     nightly_toolchain: str = "1.100.0",
     release_toolchain: str = "1.100.0",
+    release_zig_version: str | None = "0.17.0",
+    include_zig_step: bool = True,
     migrations: tuple[str, ...] = ("0001_initial.up.sql", "0002_extra.up.sql"),
     mounted_migrations: tuple[str, ...] | None = None,
 ) -> None:
@@ -133,6 +135,17 @@ def _write_repo_fixture(
         "          toolchain: nightly-2026-01-01\n",
         encoding="utf-8",
     )
+    zig_step_block = ""
+    if include_zig_step:
+        zig_with_block = (
+            f"        with:\n          version: {release_zig_version}\n"
+            if release_zig_version is not None
+            else ""
+        )
+        zig_step_block = (
+            "      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29\n"
+            f"{zig_with_block}"
+        )
     (wf_dir / "release.yml").write_text(
         "name: Release\n"
         "jobs:\n"
@@ -140,7 +153,8 @@ def _write_repo_fixture(
         "    steps:\n"
         "      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31\n"
         "        with:\n"
-        f"          toolchain: {release_toolchain}\n",
+        f"          toolchain: {release_toolchain}\n"
+        f"{zig_step_block}",
         encoding="utf-8",
     )
 
@@ -246,6 +260,47 @@ class CheckToolchainSyncTest(unittest.TestCase):
                 any("ci.yml" in e and "missing pinned" in e for e in errors),
                 msg=f"unexpected errors: {errors}",
             )
+
+    def test_workflow_without_zig_step_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root, include_zig_step=False)
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertEqual(errors, [])
+
+    def test_workflow_missing_or_empty_zig_version_fails(self) -> None:
+        for raw_version in (None, '""', "null", "true"):
+            with self.subTest(release_zig_version=raw_version):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    _write_repo_fixture(root, release_zig_version=raw_version)
+                    _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+                    self.assertTrue(
+                        any(
+                            "release.yml" in e
+                            and "mlugg/setup-zig" in e
+                            and "missing pinned" in e
+                            for e in errors
+                        ),
+                        msg=f"unexpected errors: {errors}",
+                    )
+
+    def test_workflow_non_semver_zig_version_fails(self) -> None:
+        for bad_version in ("latest", "master", "nightly", "0.17.0-dev.1", "0.17"):
+            with self.subTest(release_zig_version=bad_version):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    _write_repo_fixture(root, release_zig_version=bad_version)
+                    _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+                    self.assertTrue(
+                        any(
+                            "release.yml" in e
+                            and "mlugg/setup-zig" in e
+                            and bad_version in e
+                            for e in errors
+                        ),
+                        msg=f"unexpected errors: {errors}",
+                    )
 
     def test_missing_migration_mount_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
