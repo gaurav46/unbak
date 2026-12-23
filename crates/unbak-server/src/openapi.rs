@@ -1138,6 +1138,13 @@ fn build_paths() -> Value {
                 "schema": ref_schema("RunStatus")
             },
             {
+                "name": "q",
+                "in": "query",
+                "required": false,
+                "description": "Case-insensitive substring search against run UUID (an optional leading `run-` prefix is stripped)",
+                "schema": { "type": "string" }
+            },
+            {
                 "name": "limit",
                 "in": "query",
                 "required": false,

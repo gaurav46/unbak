@@ -148,6 +148,7 @@ const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
 
 const RUNS_PAGE_SIZE = 50;
 const EMPTY_SELECTED_PIPELINE_IDS: ReadonlySet<string> = new Set();
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function formatRunDuration(run: Pick<Run, 'started_at' | 'finished_at'>): string {
   if (!run.finished_at) return 'In progress';
@@ -388,8 +389,15 @@ export function PipelinesRunsScreen({
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [lookupId, setLookupId] = useState('');
+  const [submittedLookupId, setSubmittedLookupId] = useState<string | null>(null);
+  const [lookupFeedback, setLookupFeedback] = useState<string | null>(null);
   const [localSelectedRunId, setLocalSelectedRunId] = useState<string | null>(null);
   const [pinnedRunId, setPinnedRunId] = useState<string | null>(null);
+
+  const trimmedLookupId = lookupId.trim();
+  const debouncedRunSearch = useDebouncedValue(trimmedLookupId, {
+    flushImmediately: trimmedLookupId === '' || trimmedLookupId === submittedLookupId,
+  });
 
   const dateRangeInvalid = Boolean(startDate && endDate && startDate > endDate);
 
@@ -397,6 +405,7 @@ export function PipelinesRunsScreen({
     {
       pipeline_id: pipelineFilter || undefined,
       status: statusFilter || undefined,
+      q: debouncedRunSearch || undefined,
       from: startDate ? `${startDate}T00:00:00Z` : undefined,
       to: endDate ? `${endDate}T23:59:59.999Z` : undefined,
       limit: RUNS_PAGE_SIZE,
@@ -406,7 +415,6 @@ export function PipelinesRunsScreen({
     { enabled: canReadCatalog && !dateRangeInvalid },
   );
 
-  const normalizedSearch = lookupId.trim().toLowerCase();
   const runsPage = runsQuery.data;
   const allFetchedRuns = dateRangeInvalid ? [] : (runsPage?.runs ?? []);
   const totalRuns = dateRangeInvalid ? 0 : (runsPage?.total ?? allFetchedRuns.length);
@@ -417,15 +425,15 @@ export function PipelinesRunsScreen({
   const totalRunsPages = Math.max(1, Math.ceil(totalRuns / effectiveRunsLimit));
   const runsRangeStart = totalRuns === 0 ? 0 : effectiveRunsOffset + 1;
   const runsRangeEnd = Math.min(effectiveRunsOffset + allFetchedRuns.length, totalRuns);
-  const visibleRuns = normalizedSearch
-    ? allFetchedRuns.filter((run) => run.id.toLowerCase().includes(normalizedSearch))
-    : allFetchedRuns;
+  const visibleRuns = allFetchedRuns;
 
   const hasActiveFilters = Boolean(
-    pipelineFilter || statusFilter || startDate || endDate || normalizedSearch,
+    pipelineFilter || statusFilter || startDate || endDate || trimmedLookupId,
   );
   const resetRunsFilters = () => {
     setPinnedRunId(null);
+    setLookupFeedback(null);
+    setSubmittedLookupId(null);
     updatePipelineFilter('');
     setStatusFilter('');
     setStartDate('');
@@ -488,12 +496,50 @@ export function PipelinesRunsScreen({
 
   const selectRunFromTable = (runId: string) => {
     setPinnedRunId(null);
+    setLookupFeedback(null);
     selectRun(runId);
   };
 
   const selectNewRun = (runId: string) => {
     setPinnedRunId(runId);
+    setLookupFeedback(null);
     selectRun(runId);
+  };
+
+  const handleLookupSubmit = (e: SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const trimmed = lookupId.trim();
+    if (!trimmed) {
+      setLookupFeedback(null);
+      return;
+    }
+    const candidateUuid = trimmed.replace(/^run-/i, '');
+    if (UUID_PATTERN.test(candidateUuid)) {
+      setLookupFeedback(null);
+      selectNewRun(candidateUuid.toLowerCase());
+      return;
+    }
+    if (trimmed !== debouncedRunSearch || runsQuery.isFetching) {
+      setSubmittedLookupId(trimmed);
+      setRunsOffset(0);
+      setLookupFeedback(
+        `Searching full run history for "${trimmed}"… Select a matching row below once results load, or enter a full run UUID.`,
+      );
+      return;
+    }
+    const onlyMatch = visibleRuns[0];
+    if (totalRuns === 1 && onlyMatch) {
+      setLookupFeedback(null);
+      selectNewRun(onlyMatch.id);
+      return;
+    }
+    if (totalRuns > 1) {
+      setLookupFeedback(
+        `Multiple runs (${totalRuns}) match "${trimmed}". Select a row from the table below or enter a full run UUID.`,
+      );
+      return;
+    }
+    setLookupFeedback(`No runs match "${trimmed}". Adjust your search or enter a full run UUID.`);
   };
 
   const handleDryRun = (pipeline: Pipeline) => {
@@ -1481,27 +1527,46 @@ export function PipelinesRunsScreen({
             </Select>
             <form
               className="flex flex-wrap items-center gap-1.5 flex-1 sm:flex-none"
-              onSubmit={(e: SubmitEvent<HTMLFormElement>) => {
-                e.preventDefault();
-                const trimmed = lookupId.trim();
-                if (trimmed) {
-                  selectNewRun(trimmed);
-                }
-              }}
+              onSubmit={handleLookupSubmit}
             >
               <label htmlFor="run-lookup" className="sr-only">
                 Open run by ID
               </label>
-              <TextInput
-                id="run-lookup"
-                value={lookupId}
-                onChange={(e) => {
-                  setPinnedRunId(null);
-                  setLookupId(e.target.value);
-                }}
-                placeholder="Search run ID"
-                className="h-8 min-w-0 flex-1 sm:w-52 sm:flex-none rounded-lg px-2.5 font-mono text-xs"
-              />
+              <div className="relative flex-1 min-w-0 sm:w-52 sm:flex-none">
+                <Search
+                  className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+                  aria-hidden="true"
+                />
+                <TextInput
+                  id="run-lookup"
+                  value={lookupId}
+                  onChange={(e) => {
+                    setPinnedRunId(null);
+                    setLookupFeedback(null);
+                    setSubmittedLookupId(null);
+                    setLookupId(e.target.value);
+                    setRunsOffset(0);
+                  }}
+                  placeholder="Search run ID"
+                  className={`h-8 w-full rounded-lg pl-8 font-mono text-xs ${lookupId ? 'pr-7' : 'pr-2.5'}`}
+                />
+                {lookupId && (
+                  <button
+                    type="button"
+                    aria-label="Clear run ID search"
+                    onClick={() => {
+                      setPinnedRunId(null);
+                      setLookupFeedback(null);
+                      setSubmittedLookupId(null);
+                      setLookupId('');
+                      setRunsOffset(0);
+                    }}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex items-center justify-center rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
               <OutlinedButton
                 type="submit"
                 className="h-8 rounded-full px-3 text-xs font-semibold shrink-0"
@@ -1519,6 +1584,27 @@ export function PipelinesRunsScreen({
             </button>
           </div>
         </div>
+
+        {!dateRangeInvalid && (trimmedLookupId || lookupFeedback) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
+            {lookupFeedback && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-amber-900 flex items-center gap-1.5"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+                <span>{lookupFeedback}</span>
+              </div>
+            )}
+            {trimmedLookupId && (
+              <p role="status" aria-live="polite" className="ml-auto text-slate-600">
+                Searching full run history for{' '}
+                <span className="font-mono text-slate-900">{trimmedLookupId}</span>
+              </p>
+            )}
+          </div>
+        )}
 
         {dateRangeInvalid && (
           <div

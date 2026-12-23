@@ -6089,6 +6089,8 @@ export const handlers: HttpHandler[] = [
     requirePermission(caller, 'catalog:read');
     const pipelineId = url.searchParams.get('pipeline_id');
     const status = url.searchParams.get('status');
+    const rawQuery = url.searchParams.get('q')?.trim().toLowerCase() ?? '';
+    const normalizedQuery = rawQuery.startsWith('run-') ? rawQuery.slice(4) : rawQuery;
     const rawLimit = url.searchParams.get('limit');
     const rawOffset = url.searchParams.get('offset');
     const rawIncludePartitions = url.searchParams.get('include_partitions');
@@ -6131,6 +6133,7 @@ export const handlers: HttpHandler[] = [
     const filtered = state.runs
       .filter((r) => !pipelineId || r.pipeline_id === pipelineId)
       .filter((r) => !status || r.status === status)
+      .filter((r) => !normalizedQuery || r.id.toLowerCase().includes(normalizedQuery))
       .filter((r) => {
         if (fromMs === null && toMs === null) return true;
         const startedMs = Date.parse(r.started_at);
