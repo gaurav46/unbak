@@ -4042,6 +4042,9 @@ function TableRuleEditor({
                         {overrideEntries.map(([colName, ov]) => {
                           const isColActive =
                             isRuleActive && activeOverrideTarget?.column === colName;
+                          const actionVerb = editable ? 'Edit' : 'View';
+                          const visibleLabel =
+                            overrideEntries.length > 1 ? `${actionVerb} ${colName}` : actionVerb;
                           const spec = normalizeRowOverride(ov);
                           const paramSummary = summarizeColumnParams({
                             column: colName,
@@ -4063,7 +4066,8 @@ function TableRuleEditor({
                               {onConfigureRowOverride && (
                                 <button
                                   type="button"
-                                  aria-label={`Configure override for ${colName} in row rule ${idx + 1}`}
+                                  aria-label={`${actionVerb} ${colName} override in row rule ${idx + 1}`}
+                                  aria-pressed={isColActive}
                                   onClick={(e) =>
                                     onConfigureRowOverride(idx, colName, e.currentTarget)
                                   }
@@ -4074,13 +4078,7 @@ function TableRuleEditor({
                                   }`}
                                 >
                                   <SlidersHorizontal className="h-3 w-3" aria-hidden="true" />
-                                  <span>
-                                    {overrideEntries.length > 1
-                                      ? `${editable ? 'Edit' : 'View'} ${colName}`
-                                      : editable
-                                        ? 'Edit'
-                                        : 'View'}
-                                  </span>
+                                  <span>{visibleLabel}</span>
                                 </button>
                               )}
                             </span>
