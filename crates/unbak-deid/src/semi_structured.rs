@@ -1619,19 +1619,25 @@ mod tests {
     fn xml_mask_drop_root_path_emits_null_and_short_circuits() {
         let xml = "<record><patient><ssn>123-45-6789</ssn></patient></record>";
 
-        // Direct child root drop: /record
+        // Direct child root drop: /record with valid subsequent rules (compatible with
+        // eager compile-time key resolution in #574).
         let root_rules = vec![
             PathMaskRule {
                 path: "/record".to_owned(),
                 rule: Box::new(ColumnRule::Drop),
             },
-            // Subsequent rule references a non-existent key; short-circuiting on root drop must
-            // stop before evaluating it.
             PathMaskRule {
                 path: "/record/patient/ssn".to_owned(),
                 rule: Box::new(ColumnRule::Tokenize {
-                    key_ref: "missing-key".to_owned(),
+                    key_ref: "k-tok".to_owned(),
                     format_preserving: false,
+                }),
+            },
+            PathMaskRule {
+                path: "/record/patient/ssn/text()".to_owned(),
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 4,
                 }),
             },
         ];
