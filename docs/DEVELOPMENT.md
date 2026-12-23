@@ -465,6 +465,7 @@ cargo bench -p unbak-deid --bench deid_batch_throughput
 cargo bench -p unbak-deid --bench deid_throughput_50k
 cargo bench -p unbak-server --bench list_runs_latency
 cargo bench -p unbak-server --bench lease_partition_contention
+cargo bench -p unbak-server --bench openapi_latency
 cargo bench -p unbak-worker --bench deid_pipeline_overlap
 ```
 
