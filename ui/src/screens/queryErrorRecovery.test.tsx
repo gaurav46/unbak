@@ -178,7 +178,7 @@ describe('Inline query error recovery and automatic retries', () => {
       const alert = await screen.findByRole('alert');
       expect(alert).toHaveTextContent(c.expectedTitle);
       expect(alert).toHaveTextContent(`${c.screenId} failed`);
-      expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
+      expect(within(alert).getByRole('button', { name: 'Retry' })).toBeEnabled();
       unmount();
       server.resetHandlers();
       window.history.replaceState(null, '', '/');

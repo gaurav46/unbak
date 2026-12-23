@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { flexRender, useTable, type HeaderGroup, type Row } from '@tanstack/react-table';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { Search } from 'lucide-react';
+import { AlertCircle, RefreshCw, Search } from 'lucide-react';
 import type { CatalogTable } from '../api/types';
-import { Checkbox, TextInput } from '../components/FormControls';
+import { Checkbox, OutlinedButton, TextInput } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import type { CatalogEmptyContext } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
@@ -38,6 +38,10 @@ interface CatalogVirtualizedGridProps {
   rows: readonly Row<CatalogTableFeatures, CatalogColumnRow>[];
   isLoading: boolean;
   error: unknown;
+  isRetrying: boolean;
+  onRetry?: () => void;
+  hasActiveFilter: boolean;
+  onClearFilter: () => void;
   snapshotId: string | null;
   tableCount: number;
   emptyContext: CatalogEmptyContext;
@@ -52,6 +56,10 @@ function CatalogVirtualizedGrid({
   rows,
   isLoading,
   error,
+  isRetrying,
+  onRetry,
+  hasActiveFilter,
+  onClearFilter,
   snapshotId,
   tableCount,
   emptyContext,
@@ -155,14 +163,29 @@ function CatalogVirtualizedGrid({
         ) : error ? (
           <div role="rowgroup">
             <div role="row" aria-rowindex={2}>
-              <div
-                role="cell"
-                aria-colindex={1}
-                aria-colspan={columnCount}
-                className="px-5 py-8 text-sm text-rose-700"
-              >
-                Unable to display columns because the catalog failed to load. Use Retry in the
-                schema panel to try again.
+              <div role="cell" aria-colindex={1} aria-colspan={columnCount} className="p-4">
+                <div className="sticky left-4 inline-flex flex-wrap items-center gap-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3">
+                  <div className="flex items-center gap-2.5 min-w-0 text-xs text-rose-900">
+                    <AlertCircle className="h-4 w-4 text-rose-600 shrink-0" aria-hidden="true" />
+                    <span className="font-medium">
+                      Unable to display columns because the catalog failed to load.
+                    </span>
+                  </div>
+                  {onRetry && (
+                    <OutlinedButton
+                      tone="danger"
+                      disabled={isRetrying}
+                      onClick={onRetry}
+                      className="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium shrink-0 transition-colors"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${isRetrying ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>{isRetrying ? 'Retrying…' : 'Retry'}</span>
+                    </OutlinedButton>
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -177,6 +200,8 @@ function CatalogVirtualizedGrid({
               >
                 {emptyContext.kind === 'loading' ? (
                   <LoadingStatus>Loading columns…</LoadingStatus>
+                ) : emptyContext.kind === 'error' ? (
+                  'Catalog data is unavailable right now. Use Retry above to reload connections or snapshots.'
                 ) : emptyContext.kind === 'no-connections' ? (
                   canManageConnections ? (
                     'Register a source connection and discover a snapshot to inspect tables and columns.'
@@ -217,7 +242,18 @@ function CatalogVirtualizedGrid({
                 aria-colspan={columnCount}
                 className="px-5 py-8 text-sm text-slate-500"
               >
-                No columns match the current filter.
+                <div className="sticky left-5 inline-flex flex-wrap items-center gap-3">
+                  <span>No columns match the current filter.</span>
+                  {hasActiveFilter && (
+                    <OutlinedButton
+                      tone="neutral"
+                      onClick={onClearFilter}
+                      className="rounded-md px-3 py-1.5 text-xs font-medium"
+                    >
+                      Clear filter
+                    </OutlinedButton>
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -287,6 +323,8 @@ export interface CatalogColumnPanelProps {
   allTablesMode: boolean;
   isLoading: boolean;
   error: unknown;
+  isRetrying?: boolean;
+  onRetry?: () => void;
   announceDebounceMs: number;
   emptyContext?: CatalogEmptyContext;
   canManageConnections?: boolean;
@@ -306,6 +344,8 @@ export function CatalogColumnPanel({
   allTablesMode,
   isLoading,
   error,
+  isRetrying = false,
+  onRetry,
   announceDebounceMs,
   emptyContext = { kind: 'select-snapshot' },
   canManageConnections = false,
@@ -402,6 +442,19 @@ export function CatalogColumnPanel({
 
   const rows = reactTable.getRowModel().rows;
   const headerGroup = reactTable.getHeaderGroups()[0];
+  const hasActiveFilter = columnFilter.trim().length > 0 || unsupportedOnly;
+  const isUnavailable = Boolean(error) || (!selection.snapshotId && emptyContext.kind === 'error');
+  const showColumnCount =
+    Boolean(selection.snapshotId) &&
+    !isLoading &&
+    !error &&
+    (allTablesMode ? tables.length > 0 : Boolean(activeTable));
+
+  const handleClearFilter = () => {
+    hasFilteredRef.current = true;
+    setColumnFilter('');
+    setUnsupportedOnly(false);
+  };
 
   return (
     <section
@@ -412,19 +465,22 @@ export function CatalogColumnPanel({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 id="column-grid-heading" className="text-base font-semibold text-slate-900">
-              {allTablesMode
-                ? 'All Tables'
-                : activeTable
-                  ? `${activeTable.schema_name}.${activeTable.table_name}`
-                  : 'Select a table'}
+              {isUnavailable
+                ? 'Catalog unavailable'
+                : allTablesMode
+                  ? 'All Tables'
+                  : activeTable
+                    ? `${activeTable.schema_name}.${activeTable.table_name}`
+                    : 'Select a table'}
             </h2>
-            {allTablesMode ? (
+            {!isUnavailable && allTablesMode && tables.length > 0 ? (
               <p className="text-xs text-slate-600 mt-0.5">
                 Searching columns across {formatNumber(tables.length)}{' '}
                 {tables.length === 1 ? 'table' : 'tables'}. Click a table badge to focus it in the
                 schema tree.
               </p>
             ) : (
+              !isUnavailable &&
               activeTable && (
                 <p className="text-xs text-slate-600 mt-0.5">
                   {activeTable.description ? `${activeTable.description} · ` : ''}PK:{' '}
@@ -450,10 +506,12 @@ export function CatalogColumnPanel({
             )}
           </div>
 
-          <div className="text-xs font-medium text-slate-600 bg-slate-100 rounded-md px-2.5 py-1">
-            Showing {formatNumber(filteredColumns.length)} of {formatNumber(activeColumns.length)}{' '}
-            columns
-          </div>
+          {showColumnCount && (
+            <div className="text-xs font-medium text-slate-600 bg-slate-100 rounded-md px-2.5 py-1">
+              Showing {formatNumber(filteredColumns.length)} of {formatNumber(activeColumns.length)}{' '}
+              columns
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
@@ -498,6 +556,10 @@ export function CatalogColumnPanel({
             rows={rows}
             isLoading={isLoading}
             error={error}
+            isRetrying={isRetrying}
+            onRetry={onRetry}
+            hasActiveFilter={hasActiveFilter}
+            onClearFilter={handleClearFilter}
             snapshotId={selection.snapshotId}
             tableCount={tables.length}
             emptyContext={emptyContext}
