@@ -3678,4 +3678,219 @@ describe('ConnectionsSnapshotsScreen', () => {
       expect(networkErrPollCount).toBe(3);
     });
   });
+
+  describe('Onboarding sample dataset', () => {
+    it('lets an Operator load and remove the synthetic sample dataset with Sample badges', async () => {
+      const user = userEvent.setup();
+      // Start with an empty workspace so Getting Started and empty Source Connections both show Load Sample Dataset.
+      let seeded = false;
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () =>
+          HttpResponse.json({
+            has_connections: seeded,
+            has_snapshots: seeded,
+            has_approver: false,
+          }),
+        ),
+        http.get(`${API_BASE}/connections/overview`, () =>
+          HttpResponse.json(
+            seeded
+              ? [
+                  {
+                    connection: {
+                      id: '5a000000-0000-4000-8000-000000000001',
+                      name: 'sample-clinical-bak',
+                      kind: 'mssql-bak',
+                      config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+                      secret_id: null,
+                      created_at: '2026-12-01T00:00:00Z',
+                      latest_snapshot_id: '5a000000-0000-4000-8000-000000000003',
+                      is_sample: true,
+                    },
+                    snapshots: [
+                      {
+                        id: '5a000000-0000-4000-8000-000000000003',
+                        connection_id: '5a000000-0000-4000-8000-000000000001',
+                        snapshot_key: 'ClinicalDW_full_20261201.bak',
+                        database_name: 'ClinicalDW',
+                        discovered_at: '2026-12-01T00:00:00Z',
+                        is_sample: true,
+                      },
+                    ],
+                    discovery_jobs: [],
+                  },
+                ]
+              : [],
+          ),
+        ),
+        http.get(`${API_BASE}/connections`, () =>
+          HttpResponse.json(
+            seeded
+              ? [
+                  {
+                    id: '5a000000-0000-4000-8000-000000000001',
+                    name: 'sample-clinical-bak',
+                    kind: 'mssql-bak',
+                    config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+                    secret_id: null,
+                    created_at: '2026-12-01T00:00:00Z',
+                    latest_snapshot_id: '5a000000-0000-4000-8000-000000000003',
+                    is_sample: true,
+                  },
+                ]
+              : [],
+          ),
+        ),
+        http.get(`${API_BASE}/connections/5a000000-0000-4000-8000-000000000001/snapshots`, () =>
+          HttpResponse.json(
+            seeded
+              ? [
+                  {
+                    id: '5a000000-0000-4000-8000-000000000003',
+                    connection_id: '5a000000-0000-4000-8000-000000000001',
+                    snapshot_key: 'ClinicalDW_full_20261201.bak',
+                    database_name: 'ClinicalDW',
+                    discovered_at: '2026-12-01T00:00:00Z',
+                    is_sample: true,
+                  },
+                ]
+              : [],
+          ),
+        ),
+        http.get(`${API_BASE}/sinks`, () =>
+          HttpResponse.json(
+            seeded
+              ? [
+                  {
+                    id: '5a000000-0000-4000-8000-000000000002',
+                    name: 'sample-clickhouse-sandbox',
+                    kind: 'clickhouse',
+                    object_store_url: null,
+                    config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+                    secret_id: null,
+                    created_at: '2026-12-01T00:00:00Z',
+                    is_sample: true,
+                  },
+                ]
+              : [],
+          ),
+        ),
+        http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+        http.post(`${API_BASE}/onboarding/sample-dataset`, () => {
+          seeded = true;
+          return HttpResponse.json({
+            created: true,
+            connection: {
+              id: '5a000000-0000-4000-8000-000000000001',
+              name: 'sample-clinical-bak',
+              kind: 'mssql-bak',
+              config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+              secret_id: null,
+              created_at: '2026-12-01T00:00:00Z',
+              latest_snapshot_id: '5a000000-0000-4000-8000-000000000003',
+              is_sample: true,
+            },
+            sink: {
+              id: '5a000000-0000-4000-8000-000000000002',
+              name: 'sample-clickhouse-sandbox',
+              kind: 'clickhouse',
+              object_store_url: null,
+              config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+              secret_id: null,
+              created_at: '2026-12-01T00:00:00Z',
+              is_sample: true,
+            },
+            snapshot: {
+              id: '5a000000-0000-4000-8000-000000000003',
+              connection_id: '5a000000-0000-4000-8000-000000000001',
+              snapshot_key: 'ClinicalDW_full_20261201.bak',
+              database_name: 'ClinicalDW',
+              discovered_at: '2026-12-01T00:00:00Z',
+              is_sample: true,
+            },
+            tables_count: 4,
+            suggestions_count: 5,
+          });
+        }),
+        http.delete(`${API_BASE}/onboarding/sample-dataset`, () => {
+          seeded = false;
+          return HttpResponse.json({
+            deleted: true,
+            connections_deleted: 1,
+            sinks_deleted: 1,
+            snapshots_deleted: 1,
+          });
+        }),
+      );
+
+      renderAppAs('riley.operator', 'connections');
+      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+
+      // Both Getting Started header and empty Source Connections state expose Load Sample Dataset.
+      expect(
+        within(onboarding).getByRole('button', { name: /load sample dataset/i }),
+      ).toBeInTheDocument();
+      expect(
+        within(sourcesSection).getByRole('button', { name: /load sample dataset/i }),
+      ).toBeInTheDocument();
+
+      // Click Load Sample Dataset from Getting Started.
+      await user.click(within(onboarding).getByRole('button', { name: /load sample dataset/i }));
+
+      // Sample source, sink, and snapshot appear with Sample badges.
+      expect(await within(sourcesSection).findByText('sample-clinical-bak')).toBeInTheDocument();
+      expect(within(sourcesSection).getByTestId('sample-badge')).toHaveTextContent('Sample');
+      const sinksSection = screen.getByRole('region', { name: /target sinks/i });
+      expect(
+        await within(sinksSection).findByText('sample-clickhouse-sandbox'),
+      ).toBeInTheDocument();
+      expect(within(sinksSection).getByTestId('sample-badge')).toHaveTextContent('Sample');
+      expect(await screen.findByText('ClinicalDW_full_20261201.bak')).toBeInTheDocument();
+
+      // Header transitions to Remove Sample Data + Reload Sample Dataset.
+      expect(
+        within(onboarding).getByRole('button', { name: /reload sample dataset/i }),
+      ).toBeInTheDocument();
+      const removeBtn = within(onboarding).getByRole('button', { name: /remove sample data/i });
+      await user.click(removeBtn);
+
+      // Sample records are removed and empty state returns.
+      await waitFor(() => {
+        expect(within(sourcesSection).queryByText('sample-clinical-bak')).not.toBeInTheDocument();
+      });
+      expect(
+        within(onboarding).getByRole('button', { name: /load sample dataset/i }),
+      ).toBeInTheDocument();
+    });
+
+    it('hides sample dataset actions for Viewers and displays a permission note', async () => {
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () =>
+          HttpResponse.json({
+            has_connections: false,
+            has_snapshots: false,
+            has_approver: false,
+          }),
+        ),
+        http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+      );
+
+      renderAppAs('pat.viewer', 'connections');
+      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+
+      expect(
+        within(onboarding).queryByRole('button', { name: /load sample dataset/i }),
+      ).not.toBeInTheDocument();
+      expect(
+        within(onboarding).queryByRole('button', { name: /remove sample data/i }),
+      ).not.toBeInTheDocument();
+      expect(within(onboarding).getByText(/load or remove sample data/i)).toBeInTheDocument();
+    });
+  });
 });

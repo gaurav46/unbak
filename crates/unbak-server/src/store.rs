@@ -31,28 +31,29 @@ use crate::models::{
     CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
     DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
-    DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
-    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionOutcome,
-    FailPartitionRequest, FailProbeJobRequest, FakeKind, GeneralizeMode, GovernanceReadiness,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
-    LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse, NotificationChannel,
-    NotificationDelivery, ParseErrorFallback, Permission, PermissionOverride, Pipeline,
-    PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
-    PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    RecordPostJobResultRequest, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
-    Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SecretRef, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, TransformParams,
-    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
+    DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
+    FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest,
+    FakeKind, GeneralizeMode, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
+    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse,
+    NotificationChannel, NotificationDelivery, ParseErrorFallback, Permission, PermissionOverride,
+    Pipeline, PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob,
+    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, PushPartitionLogsRequest,
+    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
+    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse, SinkRecord,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, TransformParams, TransformPresetRecord,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest,
+    UserProfile,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -1180,6 +1181,21 @@ pub trait MetadataStore: Send + Sync {
     ///
     /// Returns [`ServerError::Conflict`] if referenced by pipelines.
     async fn delete_sink(&self, actor: &AuthUser, sink_id: Uuid) -> Result<DeleteSinkResponse>;
+
+    /// Idempotently seed the built-in synthetic healthcare sample dataset (source connection,
+    /// target sink, snapshot, 4 catalog tables, and 5 masked classification suggestions) and
+    /// append a tamper-evident audit entry when newly seeded.
+    ///
+    /// Pass `actor: None` when seeding at server startup via `--seed-sample-dataset`.
+    async fn seed_sample_dataset(
+        &self,
+        actor: Option<&AuthUser>,
+    ) -> Result<SeedSampleDatasetResponse>;
+
+    /// Remove all synthetic sample records tagged with `is_sample = true` without modifying any
+    /// user-created connections, sinks, snapshots, policies, or pipelines, and append an audit
+    /// entry.
+    async fn delete_sample_dataset(&self, actor: &AuthUser) -> Result<DeleteSampleDatasetResponse>;
 
     /// Return the server's currently active external KEK identifier (ADR 0008; never key bytes).
     async fn active_kek_id(&self) -> Result<String>;

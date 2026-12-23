@@ -1369,6 +1369,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "is_sample": {
+            "type": "boolean"
+          },
           "kind": {
             "type": "string"
           },
@@ -2001,6 +2004,32 @@
         "required": [
           "role_id",
           "deleted"
+        ],
+        "type": "object"
+      },
+      "DeleteSampleDatasetResponse": {
+        "properties": {
+          "connections_deleted": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "deleted": {
+            "type": "boolean"
+          },
+          "sinks_deleted": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "snapshots_deleted": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "deleted",
+          "connections_deleted",
+          "sinks_deleted",
+          "snapshots_deleted"
         ],
         "type": "object"
       },
@@ -6048,6 +6077,39 @@
         ],
         "type": "object"
       },
+      "SeedSampleDatasetResponse": {
+        "properties": {
+          "connection": {
+            "$ref": "#/components/schemas/Connection"
+          },
+          "created": {
+            "type": "boolean"
+          },
+          "sink": {
+            "$ref": "#/components/schemas/SinkRecord"
+          },
+          "snapshot": {
+            "$ref": "#/components/schemas/SourceSnapshot"
+          },
+          "suggestions_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tables_count": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "created",
+          "connection",
+          "sink",
+          "snapshot",
+          "tables_count",
+          "suggestions_count"
+        ],
+        "type": "object"
+      },
       "SensitivityRecommendationGroup": {
         "properties": {
           "column_count": {
@@ -6096,6 +6158,9 @@
           "id": {
             "format": "uuid",
             "type": "string"
+          },
+          "is_sample": {
+            "type": "boolean"
           },
           "kind": {
             "type": "string"
@@ -6157,6 +6222,9 @@
           "id": {
             "format": "uuid",
             "type": "string"
+          },
+          "is_sample": {
+            "type": "boolean"
           },
           "snapshot_key": {
             "type": "string"
@@ -11697,6 +11765,162 @@
         "summary": "Manually replay a stored notification delivery against its target channel with fresh SSRF validation and record a new linked delivery (notifications:manage)",
         "tags": [
           "notifications"
+        ]
+      }
+    },
+    "/api/onboarding/sample-dataset": {
+      "delete": {
+        "operationId": "deleteSampleDataset",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteSampleDatasetResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Remove all synthetic sample dataset records while preserving user-created connections, sinks, snapshots, policies, and pipelines (connections:manage)",
+        "tags": [
+          "onboarding"
+        ]
+      },
+      "post": {
+        "operationId": "seedSampleDataset",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SeedSampleDatasetResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Idempotently seed a synthetic healthcare sample dataset (1 source, 1 sink, 1 snapshot, 4 tables, 5 masked classification suggestions; connections:manage)",
+        "tags": [
+          "onboarding"
         ]
       }
     },

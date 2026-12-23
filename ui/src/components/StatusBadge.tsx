@@ -9,6 +9,7 @@ import {
   Play,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   XCircle,
   type LucideIcon,
 } from 'lucide-react';
@@ -145,5 +146,18 @@ export function SuggestionStatusBadge({ status }: { status: SuggestionStatus }) 
     <Badge tone={tone} icon={icon}>
       {text}
     </Badge>
+  );
+}
+
+/** Tonal pill badge marking synthetic sample dataset records across Connections, Catalog, and Classification screens. */
+export function SampleBadge() {
+  return (
+    <span
+      data-testid="sample-badge"
+      className="inline-flex items-center gap-1 rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[11px] font-semibold text-teal-800 shrink-0"
+    >
+      <Sparkles className="h-3 w-3 shrink-0" aria-hidden="true" />
+      Sample
+    </span>
   );
 }

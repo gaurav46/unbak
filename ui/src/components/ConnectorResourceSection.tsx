@@ -7,6 +7,7 @@ import { TestResultBox } from './ConnectorFormFields';
 import { EmptyState, type EmptyStateIconComponent } from './EmptyState';
 import { ActionButton, FormErrorSummary, OutlinedButton } from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
+import { SampleBadge } from './StatusBadge';
 import type { ConnectorFieldErrors, ConnectorResourceCrudState } from './useConnectorResourceCrud';
 
 export interface ConnectorResourceItem {
@@ -15,6 +16,7 @@ export interface ConnectorResourceItem {
   kind: string;
   config: unknown;
   secret_id?: string | null;
+  is_sample?: boolean;
 }
 
 interface ConnectorFieldRenderProps<TForm> {
@@ -31,6 +33,7 @@ interface ConnectorEmptyStateConfig {
   readOnlyDescription: string;
   actionLabel: string;
   actionVariant: 'primary' | 'outlined';
+  secondaryAction?: ReactNode;
 }
 
 export interface ConnectorResourceSectionProps<
@@ -156,9 +159,10 @@ function ConnectorResourceRow<
         >
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <RowIcon className="h-4 w-4 text-slate-400 shrink-0" aria-hidden={true} />
                 <span className="text-sm font-semibold text-slate-900">{item.name}</span>
+                {item.is_sample && <SampleBadge />}
                 <span
                   className={`rounded px-1.5 py-0.5 text-[11px] font-mono ${kindBadgeClassName}`}
                 >
@@ -472,6 +476,7 @@ export function ConnectorResourceSection<
                     }
                   : undefined
               }
+              secondaryAction={canRegister ? emptyState.secondaryAction : undefined}
             />
           }
         >

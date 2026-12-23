@@ -5,6 +5,7 @@ export const ONBOARDING_DISMISSED_STORAGE_PREFIX = 'unbak.onboardingDismissed.v1
 type OnboardingStepId = 'source' | 'sink' | 'snapshots' | 'approver' | 'policy';
 
 type OnboardingActionKind =
+  | 'load-sample-dataset'
   | 'add-source'
   | 'add-sink'
   | 'jump-to-snapshots'

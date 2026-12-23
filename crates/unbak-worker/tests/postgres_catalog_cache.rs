@@ -249,6 +249,7 @@ fn synthetic_connection() -> Connection {
         created_by: None,
         created_at: jiff::Timestamp::UNIX_EPOCH,
         latest_snapshot_id: None,
+        is_sample: false,
     }
 }
 

@@ -676,6 +676,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/onboarding/sample-dataset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Idempotently seed a synthetic healthcare sample dataset (1 source, 1 sink, 1 snapshot, 4 tables, 5 masked classification suggestions; connections:manage) */
+        post: operations["seedSampleDataset"];
+        /** Remove all synthetic sample dataset records while preserving user-created connections, sinks, snapshots, policies, and pipelines (connections:manage) */
+        delete: operations["deleteSampleDataset"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/openapi.json": {
         parameters: {
             query?: never;
@@ -2151,6 +2169,7 @@ export interface components {
             created_by?: string | null;
             /** Format: uuid */
             id: string;
+            is_sample?: boolean;
             kind: string;
             /** Format: uuid */
             latest_snapshot_id?: string | null;
@@ -2307,6 +2326,12 @@ export interface components {
             deleted: boolean;
             /** Format: uuid */
             role_id: string;
+        };
+        DeleteSampleDatasetResponse: {
+            connections_deleted: number;
+            deleted: boolean;
+            sinks_deleted: number;
+            snapshots_deleted: number;
         };
         DeleteSecretResponse: {
             deleted: boolean;
@@ -3281,6 +3306,14 @@ export interface components {
             resource_kind: string;
             resource_name: string;
         };
+        SeedSampleDatasetResponse: {
+            connection: components["schemas"]["Connection"];
+            created: boolean;
+            sink: components["schemas"]["SinkRecord"];
+            snapshot: components["schemas"]["SourceSnapshot"];
+            suggestions_count: number;
+            tables_count: number;
+        };
         SensitivityRecommendationGroup: {
             column_count: number;
             items: components["schemas"]["RecommendedColumnRule"][];
@@ -3296,6 +3329,7 @@ export interface components {
             created_by?: string | null;
             /** Format: uuid */
             id: string;
+            is_sample?: boolean;
             kind: string;
             name: string;
             object_store_url?: string | null;
@@ -3312,6 +3346,7 @@ export interface components {
             discovered_at: string;
             /** Format: uuid */
             id: string;
+            is_sample?: boolean;
             snapshot_key: string;
         };
         StartPostJobRequest: {
@@ -7235,6 +7270,150 @@ export interface operations {
             };
             /** @description Too many concurrent audit verifications; retry shortly */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    seedSampleDataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SeedSampleDatasetResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    deleteSampleDataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteSampleDatasetResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
