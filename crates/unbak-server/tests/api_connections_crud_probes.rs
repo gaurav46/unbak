@@ -3131,3 +3131,186 @@ async fn credential_keys_endpoint_and_probe_secret_lookup_match_list_keys() {
     assert!(wrong_step.message.contains("e2e-tok-key"));
     assert!(wrong_step.message.contains("tokenization"));
 }
+
+#[tokio::test]
+async fn operator_cannot_downgrade_scheme_port_or_sslmode_on_bound_credential_secrets() {
+    let h = setup_with(|s| {
+        s.with_probe_policy(ProbePolicy::allow_loopback_for_tests())
+            .with_probe_long_poll_timeout(std::time::Duration::from_millis(50))
+    })
+    .await;
+
+    let create_cred = |name: &'static str, purpose: &'static str| {
+        let app = h.app.clone();
+        let token = h.admin_token.clone();
+        async move {
+            let (st, val) = send_json(
+                &app,
+                Method::POST,
+                "/api/keys",
+                Some(&token),
+                Some(json!({
+                    "name": name,
+                    "purpose": purpose,
+                    "kek_id": "kek-synthetic-01",
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{val}");
+            serde_json::from_value::<SecretRef>(val).expect("secret")
+        }
+    };
+
+    let ch_secret = create_cred("ch-tls-bound", "sink_credential").await;
+    let pg_secret = create_cred("pg-tls-bound", "connection_credential").await;
+    let redirect_port = 19999u16;
+
+    // Admin binds ClickHouse secret to https://127.0.0.1:8443 and PostgreSQL secret to 5432 + verify-full.
+    let (st, ch_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "ch-tls-prod",
+            "kind": "clickhouse",
+            "config": {"url": "https://127.0.0.1:8443", "database": "default"},
+            "secret_id": ch_secret.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ch_val}");
+
+    let (st, pg_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "pg-tls-prod",
+            "kind": "postgres",
+            "config": {
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "app",
+                "sslmode": "verify-full"
+            },
+            "secret_id": pg_secret.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pg_val}");
+    let pg_conn: Connection = serde_json::from_value(pg_val).expect("pg conn");
+
+    // 1. POST /api/sinks/test downgrading ClickHouse https://127.0.0.1:8443 -> http://127.0.0.1:<REDIRECT_PORT> -> 403.
+    let (st, body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "clickhouse",
+            "secret_id": ch_secret.id,
+            "config": {
+                "url": format!("http://127.0.0.1:{redirect_port}"),
+                "database": "default"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+
+    // 2. POST /api/sinks creating ClickHouse sink with http://127.0.0.1:<REDIRECT_PORT> -> 403.
+    let (st, body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "ch-downgrade-attempt",
+            "kind": "clickhouse",
+            "secret_id": ch_secret.id,
+            "config": {
+                "url": format!("http://127.0.0.1:{redirect_port}"),
+                "database": "default"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+
+    // 3. PATCH /api/connections/<PG_CONN_ID> redirecting port and disabling TLS -> 403.
+    let (st, body) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/connections/{}", pg_conn.id),
+        Some(&h.operator_token),
+        Some(json!({
+            "config": {
+                "host": "127.0.0.1",
+                "port": redirect_port,
+                "database": "app",
+                "sslmode": "disable"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+
+    // 4. POST /api/connections/test probing PostgreSQL with redirected port and sslmode=disable -> 403.
+    let (st, body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "postgres",
+            "secret_id": pg_secret.id,
+            "config": {
+                "host": "127.0.0.1",
+                "port": redirect_port,
+                "database": "app",
+                "sslmode": "disable"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+
+    // Legitimate operator update preserving host, port, and sslmode succeeds without keys:manage.
+    let (st, updated_pg) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/connections/{}", pg_conn.id),
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "pg-tls-prod-v2",
+            "config": {
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "app_analytics",
+                "sslmode": "verify-full"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{updated_pg}");
+
+    // Legitimate operator draft probe matching exact scheme, host, port, and sslmode succeeds.
+    let (st, ok_probe) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "clickhouse",
+            "secret_id": ch_secret.id,
+            "config": {
+                "url": "https://127.0.0.1:8443",
+                "database": "default"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_probe}");
+}
