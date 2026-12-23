@@ -21,8 +21,10 @@
 use std::fmt;
 
 use aes::Aes256;
+#[cfg(any(test, feature = "test-support"))]
+use cipher::BlockModeEncrypt;
 use cipher::block_padding::{NoPadding, Pkcs7};
-use cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, StreamCipher};
+use cipher::{BlockModeDecrypt, KeyIvInit, StreamCipher};
 use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError, KeyProvider, SecretBytes};
 use zeroize::Zeroizing;
 
@@ -51,6 +53,7 @@ const PAGE_SECTORS: usize = PAGE_SIZE / 512;
 /// Static error message for EKM-held key refusal.
 pub const EKM_UNSUPPORTED_DETAIL: &str = "EKM-held keys are unsupported";
 
+#[cfg(any(test, feature = "test-support"))]
 type Aes256CbcEnc = cbc::Encryptor<Aes256>;
 type Aes256CbcDec = cbc::Decryptor<Aes256>;
 type Aes256Ctr = ctr::Ctr128BE<Aes256>;
@@ -251,6 +254,7 @@ pub fn decrypt_backup_stream(
 ///
 /// # Errors
 /// Returns [`BakError::Crypto`] if `key` is not 32 bytes or encryption fails.
+#[cfg(any(test, feature = "test-support"))]
 pub fn encrypt_backup_stream(
     plaintext: &[u8],
     iv: &[u8; AES_BLOCK_LEN],
@@ -358,6 +362,7 @@ pub fn compute_page_checksum(page: &[u8]) -> BakResult<u32> {
 ///
 /// # Errors
 /// Returns [`BakError::InvalidPage`] if `page.len() != PAGE_SIZE`.
+#[cfg(any(test, feature = "test-support"))]
 pub fn stamp_page_checksum(page: &mut [u8]) -> BakResult<u32> {
     if page.len() != PAGE_SIZE {
         return Err(BakError::InvalidPage {
@@ -551,6 +556,7 @@ impl TdePageDecryptor {
 ///
 /// # Errors
 /// Returns [`BakError::InvalidPage`] or [`BakError::Crypto`].
+#[cfg(any(test, feature = "test-support"))]
 pub fn encrypt_tde_page(
     plain_page: &[u8],
     dek: &SecretBytes,

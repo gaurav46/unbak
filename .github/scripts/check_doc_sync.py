@@ -115,6 +115,8 @@ TRACKED_SERVER_README_ROUTES: tuple[str, ...] = (
     "/api/keys/{id}",
     "/api/connections/credential-keys",
     "/api/governance/readiness",
+    "/api/runs/{id}/post-job",
+    "/api/runs/{id}/post-job/results",
 )
 BACKTICK_FLAG_RE = re.compile(r"`(--[a-z][a-z0-9-]*)`")
 RAW_FLAG_RE = re.compile(r"(?:^|\s)(--[a-z][a-z0-9-]*)(?:=|\s|$)")

@@ -532,8 +532,8 @@ export function CatalogColumnPanel({
         </div>
       </div>
 
-      <ScrollContainerRefContext.Provider value={scrollContainerRef}>
-        <PopoverResetKeyContext.Provider value={popoverResetKey}>
+      <ScrollContainerRefContext value={scrollContainerRef}>
+        <PopoverResetKeyContext value={popoverResetKey}>
           <CatalogVirtualizedGrid
             scrollContainerRef={scrollContainerRef}
             allTablesMode={allTablesMode}
@@ -551,8 +551,8 @@ export function CatalogColumnPanel({
             emptyContext={emptyContext}
             canManageConnections={canManageConnections}
           />
-        </PopoverResetKeyContext.Provider>
-      </ScrollContainerRefContext.Provider>
+        </PopoverResetKeyContext>
+      </ScrollContainerRefContext>
     </section>
   );
 }

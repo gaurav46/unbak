@@ -13,6 +13,7 @@ use futures::{Stream, StreamExt};
 use jiff::Timestamp;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use unbak_core::{
     BudgetPermit, ByteBudget, CommitInfo, Ctx, Error, Partition, SendableBatchStream, Sink, Source,
     StageHandle, Transform,
@@ -33,7 +34,6 @@ use crate::discovery::{
 };
 use crate::error::{Result, WorkerError};
 use crate::lineage::{PartitionExecutionReport, PartitionStats};
-use crate::post_job::{PostJobExecutionSummary, PostJobScriptSpec, execute_post_job_scripts};
 use crate::probes::{
     DEFAULT_MAX_CONCURRENT_PROBES, WorkerProbeRuntime, execute_leased_probe, poll_probe_once,
 };
@@ -142,6 +142,359 @@ impl<T> std::future::Future for AbortOnDrop<T> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+struct CancelAndAbortOnDrop<T> {
+    handle: tokio::task::JoinHandle<T>,
+    cancel: CancellationToken,
+}
+
+impl<T> Drop for CancelAndAbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.handle.abort();
+    }
+}
+
+impl<T> std::future::Future for CancelAndAbortOnDrop<T> {
+    type Output = std::result::Result<T, tokio::task::JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.handle).poll(cx)
+    }
+}
+
+enum ReserveOutcome<'a, T> {
+    Permit(mpsc::Permit<'a, T>),
+    Closed,
+    Cancelled,
+}
+
+async fn reserve_cancellable<'a, T>(
+    tx: &'a mpsc::Sender<T>,
+    cancel: &CancellationToken,
+) -> ReserveOutcome<'a, T> {
+    if cancel.is_cancelled() {
+        return ReserveOutcome::Cancelled;
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => ReserveOutcome::Cancelled,
+        res = tx.reserve() => match res {
+            Ok(permit) => ReserveOutcome::Permit(permit),
+            Err(_) => ReserveOutcome::Closed,
+        }
+    }
+}
+
+enum RecvOutcome<T> {
+    Item(T),
+    Closed,
+    Cancelled,
+}
+
+async fn recv_cancellable<T>(
+    rx: &mut mpsc::Receiver<T>,
+    cancel: &CancellationToken,
+) -> RecvOutcome<T> {
+    if cancel.is_cancelled() {
+        return RecvOutcome::Cancelled;
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => RecvOutcome::Cancelled,
+        item = rx.recv() => match item {
+            Some(value) => RecvOutcome::Item(value),
+            None => RecvOutcome::Closed,
+        }
+    }
+}
+
+enum SendOutcome {
+    Sent,
+    Closed,
+    Cancelled,
+}
+
+async fn send_cancellable<T>(
+    tx: &mpsc::Sender<T>,
+    item: T,
+    cancel: &CancellationToken,
+) -> SendOutcome {
+    if cancel.is_cancelled() {
+        return SendOutcome::Cancelled;
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => SendOutcome::Cancelled,
+        res = tx.send(item) => match res {
+            Ok(()) => SendOutcome::Sent,
+            Err(_) => SendOutcome::Closed,
+        }
+    }
+}
+
+async fn send_error_cancellable(
+    tx: &mpsc::Sender<unbak_core::Result<BudgetedBatch>>,
+    err: Error,
+    cancel: &CancellationToken,
+) {
+    match reserve_cancellable(tx, cancel).await {
+        ReserveOutcome::Permit(slot) => slot.send(Err(err)),
+        ReserveOutcome::Cancelled => {
+            let _ = tx.try_send(Err(err));
+        }
+        ReserveOutcome::Closed => {}
+    }
+}
+
+fn run_blocking_transform_worker(
+    handle: &tokio::runtime::Handle,
+    mut raw_rx: mpsc::Receiver<BudgetedBatch>,
+    transforms: &Arc<[Arc<dyn Transform>]>,
+    budget: &ByteBudget,
+    worker_cancel: &CancellationToken,
+    parent_cancel: &CancellationToken,
+    tx: &mpsc::Sender<unbak_core::Result<BudgetedBatch>>,
+) -> Result<PartitionStats> {
+    let mut stats = PartitionStats::default();
+
+    loop {
+        let item = match handle.block_on(recv_cancellable(&mut raw_rx, worker_cancel)) {
+            RecvOutcome::Item(item) => item,
+            RecvOutcome::Closed => break,
+            RecvOutcome::Cancelled => {
+                let _ = tx.try_send(Err(Error::Cancelled));
+                return Err(WorkerError::Core(Error::Cancelled));
+            }
+        };
+
+        let BudgetedBatch {
+            batch: raw_batch,
+            _permit: raw_permit,
+        } = item;
+
+        stats.batches_processed = stats.batches_processed.saturating_add(1);
+        stats.rows_in = stats
+            .rows_in
+            .saturating_add(u64::try_from(raw_batch.num_rows()).unwrap_or(0));
+
+        let mut current = raw_batch;
+        for transform in transforms.iter() {
+            if worker_cancel.is_cancelled() {
+                drop(raw_permit);
+                let _ = tx.try_send(Err(Error::Cancelled));
+                return Err(WorkerError::Core(Error::Cancelled));
+            }
+            current = match transform.apply(current) {
+                Ok(transformed) => transformed,
+                Err(err) => {
+                    drop(raw_permit);
+                    handle.block_on(send_error_cancellable(
+                        tx,
+                        Error::data("worker_transform", err.to_string()),
+                        parent_cancel,
+                    ));
+                    return Err(WorkerError::Core(err));
+                }
+            };
+        }
+
+        // Release the input raw-batch permit before acquiring the output permit to prevent
+        // FIFO hold-and-wait deadlocks on a shared ByteBudget.
+        drop(raw_permit);
+
+        let batch_bytes = current.get_array_memory_size().max(1);
+        stats.peak_batch_bytes = stats.peak_batch_bytes.max(batch_bytes);
+        let permit = match handle.block_on(budget.acquire_cancellable(batch_bytes, worker_cancel)) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = tx.try_send(Err(Error::Cancelled));
+                return Err(WorkerError::Core(err));
+            }
+        };
+
+        stats.rows_out = stats
+            .rows_out
+            .saturating_add(u64::try_from(current.num_rows()).unwrap_or(0));
+
+        match handle.block_on(send_cancellable(
+            tx,
+            Ok(BudgetedBatch {
+                batch: current,
+                _permit: permit,
+            }),
+            worker_cancel,
+        )) {
+            SendOutcome::Sent => {}
+            SendOutcome::Closed => {
+                return Err(WorkerError::Core(Error::transient(
+                    "worker_pipeline",
+                    "sink channel closed early",
+                )));
+            }
+            SendOutcome::Cancelled => {
+                let _ = tx.try_send(Err(Error::Cancelled));
+                return Err(WorkerError::Core(Error::Cancelled));
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
+fn spawn_transformed_producer(
+    mut source_stream: SendableBatchStream,
+    shared_transforms: Arc<[Arc<dyn Transform>]>,
+    budget: Arc<ByteBudget>,
+    cancel: CancellationToken,
+    tx: mpsc::Sender<unbak_core::Result<BudgetedBatch>>,
+    channel_capacity: usize,
+) -> CancelAndAbortOnDrop<Result<PartitionStats>> {
+    let worker_cancel = cancel.child_token();
+    let worker_cancel_for_guard = worker_cancel.clone();
+
+    let handle = tokio::spawn(async move {
+        let (raw_tx, raw_rx) = mpsc::channel::<BudgetedBatch>(channel_capacity);
+        let rt_handle = tokio::runtime::Handle::current();
+
+        let worker_budget = Arc::clone(&budget);
+        let worker_cancel_for_task = worker_cancel.clone();
+        let parent_cancel_for_task = cancel.clone();
+        let tx_for_worker = tx.clone();
+
+        let worker_handle = tokio::task::spawn_blocking(move || {
+            run_blocking_transform_worker(
+                &rt_handle,
+                raw_rx,
+                &shared_transforms,
+                &worker_budget,
+                &worker_cancel_for_task,
+                &parent_cancel_for_task,
+                &tx_for_worker,
+            )
+        });
+
+        let mut reader_err: Option<WorkerError> = None;
+        loop {
+            let slot = match reserve_cancellable(&raw_tx, &worker_cancel).await {
+                ReserveOutcome::Permit(permit) => permit,
+                ReserveOutcome::Closed => break,
+                ReserveOutcome::Cancelled => {
+                    reader_err = Some(WorkerError::Core(Error::Cancelled));
+                    break;
+                }
+            };
+
+            let next_item = tokio::select! {
+                biased;
+                () = worker_cancel.cancelled() => {
+                    drop(slot);
+                    reader_err = Some(WorkerError::Core(Error::Cancelled));
+                    break;
+                }
+                () = raw_tx.closed() => {
+                    drop(slot);
+                    break;
+                }
+                next = source_stream.next() => next,
+            };
+
+            let Some(item) = next_item else {
+                drop(slot);
+                break;
+            };
+
+            if worker_cancel.is_cancelled() {
+                drop(slot);
+                reader_err = Some(WorkerError::Core(Error::Cancelled));
+                break;
+            }
+
+            let batch = match item {
+                Ok(b) => b,
+                Err(err) => {
+                    drop(slot);
+                    reader_err = Some(WorkerError::Core(err));
+                    break;
+                }
+            };
+
+            let raw_bytes = batch.get_array_memory_size().max(1);
+            tokio::select! {
+                biased;
+                () = worker_cancel.cancelled() => {
+                    drop(slot);
+                    reader_err = Some(WorkerError::Core(Error::Cancelled));
+                    break;
+                }
+                () = raw_tx.closed() => {
+                    drop(slot);
+                    break;
+                }
+                permit_res = budget.acquire_cancellable(raw_bytes, &worker_cancel) => {
+                    match permit_res {
+                        Ok(raw_permit) => slot.send(BudgetedBatch {
+                            batch,
+                            _permit: raw_permit,
+                        }),
+                        Err(err) => {
+                            drop(slot);
+                            reader_err = Some(WorkerError::Core(err));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = reader_err {
+            worker_cancel.cancel();
+            drop(raw_tx);
+            let _ = worker_handle.await;
+            match &err {
+                WorkerError::Core(Error::Cancelled) => {
+                    let _ = tx.try_send(Err(Error::Cancelled));
+                }
+                WorkerError::Core(core_err) => {
+                    send_error_cancellable(
+                        &tx,
+                        Error::transient("worker_read", core_err.to_string()),
+                        &cancel,
+                    )
+                    .await;
+                }
+                _ => {
+                    let _ = tx.try_send(Err(Error::Cancelled));
+                }
+            }
+            drop(tx);
+            return Err(err);
+        }
+
+        drop(raw_tx);
+        match worker_handle.await {
+            Ok(res) => {
+                drop(tx);
+                res
+            }
+            Err(join_err) => {
+                send_error_cancellable(
+                    &tx,
+                    Error::bug("worker transform blocking task failed"),
+                    &cancel,
+                )
+                .await;
+                drop(tx);
+                Err(WorkerError::TaskJoin(join_err.to_string()))
+            }
+        }
+    });
+
+    CancelAndAbortOnDrop {
+        handle,
+        cancel: worker_cancel_for_guard,
     }
 }
 
@@ -263,115 +616,90 @@ impl WorkerRunner {
 
         let budget = Arc::clone(ctx.budget());
         let cancel = ctx.cancel().clone();
-        let shared_transforms: Arc<[Arc<dyn Transform>]> = Arc::from(transforms);
 
-        let producer_handle = AbortOnDrop(tokio::spawn(async move {
-            let mut stats = PartitionStats::default();
-            loop {
-                let item = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {
-                        let _ = tx.try_send(Err(Error::Cancelled));
-                        return Err(WorkerError::Core(Error::Cancelled));
-                    }
-                    next = source_stream.next() => match next {
-                        Some(item) => item,
-                        None => break,
-                    },
-                };
-                if cancel.is_cancelled() {
-                    let _ = tx.try_send(Err(Error::Cancelled));
-                    return Err(WorkerError::Core(Error::Cancelled));
-                }
-
-                let mut batch = match item {
-                    Ok(b) => b,
-                    Err(err) => {
-                        let _ = tx
-                            .send(Err(Error::transient("worker_read", err.to_string())))
-                            .await;
-                        return Err(WorkerError::Core(err));
-                    }
-                };
-
-                stats.batches_processed = stats.batches_processed.saturating_add(1);
-                stats.rows_in = stats
-                    .rows_in
-                    .saturating_add(u64::try_from(batch.num_rows()).unwrap_or(0));
-
-                if !shared_transforms.is_empty() {
-                    let transforms_for_batch = Arc::clone(&shared_transforms);
-                    let cancel_for_batch = cancel.clone();
-                    let transformed = tokio::task::spawn_blocking(move || {
-                        let mut current = batch;
-                        for transform in transforms_for_batch.iter() {
-                            if cancel_for_batch.is_cancelled() {
-                                return Err(Error::Cancelled);
-                            }
-                            current = transform.apply(current)?;
-                        }
-                        Ok(current)
-                    })
-                    .await;
-
-                    batch = match transformed {
-                        Ok(Ok(transformed)) => transformed,
-                        Ok(Err(Error::Cancelled)) => {
+        let (producer_join_res, sink_res) = if transforms.is_empty() {
+            let producer_handle = AbortOnDrop(tokio::spawn(async move {
+                let mut stats = PartitionStats::default();
+                loop {
+                    let item = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
                             let _ = tx.try_send(Err(Error::Cancelled));
                             return Err(WorkerError::Core(Error::Cancelled));
                         }
-                        Ok(Err(err)) => {
+                        next = source_stream.next() => match next {
+                            Some(item) => item,
+                            None => break,
+                        },
+                    };
+                    if cancel.is_cancelled() {
+                        let _ = tx.try_send(Err(Error::Cancelled));
+                        return Err(WorkerError::Core(Error::Cancelled));
+                    }
+
+                    let batch = match item {
+                        Ok(b) => b,
+                        Err(err) => {
                             let _ = tx
-                                .send(Err(Error::data("worker_transform", err.to_string())))
+                                .send(Err(Error::transient("worker_read", err.to_string())))
                                 .await;
                             return Err(WorkerError::Core(err));
                         }
-                        Err(join_err) => {
-                            let _ = tx
-                                .send(Err(Error::bug("worker transform blocking task failed")))
-                                .await;
-                            return Err(WorkerError::TaskJoin(join_err.to_string()));
+                    };
+
+                    stats.batches_processed = stats.batches_processed.saturating_add(1);
+                    stats.rows_in = stats
+                        .rows_in
+                        .saturating_add(u64::try_from(batch.num_rows()).unwrap_or(0));
+
+                    let batch_bytes = batch.get_array_memory_size().max(1);
+                    stats.peak_batch_bytes = stats.peak_batch_bytes.max(batch_bytes);
+                    let permit = match budget.acquire_cancellable(batch_bytes, &cancel).await {
+                        Ok(p) => p,
+                        Err(err) => {
+                            let _ = tx.try_send(Err(Error::Cancelled));
+                            return Err(WorkerError::Core(err));
                         }
                     };
-                }
 
-                let batch_bytes = batch.get_array_memory_size().max(1);
-                stats.peak_batch_bytes = stats.peak_batch_bytes.max(batch_bytes);
-                let permit = match budget.acquire_cancellable(batch_bytes, &cancel).await {
-                    Ok(p) => p,
-                    Err(err) => {
-                        let _ = tx.try_send(Err(Error::Cancelled));
-                        return Err(WorkerError::Core(err));
-                    }
-                };
+                    stats.rows_out = stats
+                        .rows_out
+                        .saturating_add(u64::try_from(batch.num_rows()).unwrap_or(0));
 
-                stats.rows_out = stats
-                    .rows_out
-                    .saturating_add(u64::try_from(batch.num_rows()).unwrap_or(0));
-
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {
-                        return Err(WorkerError::Core(Error::Cancelled));
-                    }
-                    send_res = tx.send(Ok(BudgetedBatch {
-                        batch,
-                        _permit: permit,
-                    })) => {
-                        if send_res.is_err() {
-                            return Err(WorkerError::Core(Error::transient(
-                                "worker_pipeline",
-                                "sink channel closed early",
-                            )));
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            return Err(WorkerError::Core(Error::Cancelled));
+                        }
+                        send_res = tx.send(Ok(BudgetedBatch {
+                            batch,
+                            _permit: permit,
+                        })) => {
+                            if send_res.is_err() {
+                                return Err(WorkerError::Core(Error::transient(
+                                    "worker_pipeline",
+                                    "sink channel closed early",
+                                )));
+                            }
                         }
                     }
                 }
-            }
-            drop(tx);
-            Ok(stats)
-        }));
-
-        let (producer_join_res, sink_res) = tokio::join!(producer_handle, sink_fut);
+                drop(tx);
+                Ok(stats)
+            }));
+            tokio::join!(producer_handle, sink_fut)
+        } else {
+            let shared_transforms: Arc<[Arc<dyn Transform>]> = Arc::from(transforms);
+            let producer_handle = spawn_transformed_producer(
+                source_stream,
+                shared_transforms,
+                budget,
+                cancel,
+                tx,
+                self.config.channel_capacity,
+            );
+            tokio::join!(producer_handle, sink_fut)
+        };
         let mut stats =
             producer_join_res.map_err(|join_err| WorkerError::TaskJoin(join_err.to_string()))??;
         let write = sink_res?;
@@ -505,48 +833,6 @@ impl WorkerRunner {
         let writes = all_reports.iter().map(|r| r.write.clone()).collect();
         let commit_info = sink.commit(ctx, stage, writes).await?;
         Ok((commit_info, all_reports))
-    }
-
-    /// Execute planned [`Partition`]s across `worker_count` concurrent workers, commit once on
-    /// `sink`, and immediately run enabled `post_job_scripts` in order against the committed
-    /// destination.
-    ///
-    /// A failing post-job script never rolls back the committed snapshot; [`CommitInfo`] is always
-    /// returned alongside [`PostJobExecutionSummary`] so callers can mark the run failed while
-    /// preserving data-commit provenance.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn run_coordinated_pool_with_post_job_scripts(
-        ctx: &Ctx,
-        worker_count: usize,
-        per_worker_budget_bytes: usize,
-        source: Arc<dyn Source>,
-        transforms: Arc<Vec<Arc<dyn Transform>>>,
-        sink: Arc<dyn Sink>,
-        stage: StageHandle,
-        partitions: Vec<Partition>,
-        post_job_scripts: &[PostJobScriptSpec],
-    ) -> Result<(
-        CommitInfo,
-        Vec<PartitionExecutionReport>,
-        PostJobExecutionSummary,
-    )> {
-        let (commit_info, all_reports) = Self::run_coordinated_pool(
-            ctx,
-            worker_count,
-            per_worker_budget_bytes,
-            source,
-            transforms,
-            Arc::clone(&sink),
-            stage,
-            partitions,
-        )
-        .await?;
-
-        let post_job =
-            execute_post_job_scripts(ctx, sink.as_ref(), &commit_info.commit_id, post_job_scripts)
-                .await?;
-
-        Ok((commit_info, all_reports, post_job))
     }
 }
 
