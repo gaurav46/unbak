@@ -51,6 +51,7 @@ import { EmptyState } from './EmptyState';
 import {
   ActionButton,
   Checkbox,
+  ClearableTextInput,
   FieldError,
   FormField,
   OutlinedButton,
@@ -66,7 +67,6 @@ import { ScrollableRegion } from './ScrollableRegion';
 import { useSession } from '../context/SessionContext';
 import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
 import { formatTimestamp } from '../lib/format';
-import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 interface EventOption {
   kind: RealtimeEventKind;
@@ -281,7 +281,6 @@ export function NotificationChannelsPanel({
   const retryDelivery = useRetryNotificationDelivery();
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
-  const secretInputRef = useRef<HTMLInputElement | null>(null);
   const configuredChannelsHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -290,16 +289,6 @@ export function NotificationChannelsPanel({
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
   const [secretId, setSecretId] = useState('');
-  const hasSecretId = Boolean(secretId);
-  const armSecretFocusRestore = useDismissFocusRestore({
-    isVisible: hasSecretId,
-    returnFocusRef: secretInputRef,
-  });
-
-  const handleClearSecretId = () => {
-    armSecretFocusRestore();
-    setSecretId('');
-  };
   const [enabled, setEnabled] = useState(true);
   const [selectedEvents, setSelectedEvents] = useState<RealtimeEventKind[]>([
     ...DEFAULT_CHANNEL_EVENTS,
@@ -1130,26 +1119,19 @@ export function NotificationChannelsPanel({
                   >
                     Signing secret ID (optional UUID)
                   </label>
-                  <div className="flex items-center gap-2">
-                    <TextInput
-                      ref={secretInputRef}
-                      id="notif-channel-secret"
-                      type="text"
-                      value={secretId}
-                      onChange={(ev) => setSecretId(ev.target.value)}
-                      placeholder="e.g. 00000000-0000-4000-8013-000000000001"
-                      className="min-w-0 flex-1 rounded-lg px-3 py-2 text-xs font-mono"
-                    />
-                    {secretId && (
-                      <OutlinedButton
-                        onClick={handleClearSecretId}
-                        aria-label="Clear signing secret ID"
-                        className="shrink-0 min-h-[34px] min-w-6 rounded-lg px-3 py-1.5 text-xs font-medium"
-                      >
-                        Clear
-                      </OutlinedButton>
-                    )}
-                  </div>
+                  <ClearableTextInput
+                    id="notif-channel-secret"
+                    type="text"
+                    value={secretId}
+                    onChange={(ev) => setSecretId(ev.target.value)}
+                    onClear={() => setSecretId('')}
+                    clearLabel="Clear signing secret ID"
+                    clearButtonContent="Clear"
+                    placeholder="e.g. 00000000-0000-4000-8013-000000000001"
+                    containerClassName="gap-2"
+                    className="rounded-lg px-3 py-2 text-xs font-mono"
+                    clearButtonClassName="min-h-[34px] min-w-6 px-3"
+                  />
                   <p className="text-[11px] text-slate-500">
                     Paste a <code className="font-mono text-slate-700">webhook_signing</code> secret
                     UUID from an administrator. Adds{' '}

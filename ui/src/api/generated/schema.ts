@@ -986,6 +986,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/policies/{id}/subset-estimate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compute stateless server-side subset row and byte volume estimates for a policy draft or version (catalog:read) */
+        post: operations["estimatePolicySubset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/policies/{id}/versions": {
         parameters: {
             query?: never;
@@ -2396,12 +2413,14 @@ export interface components {
         /** @enum {string} */
         DriftPolicy: "warn" | "block_breaking" | "block_all";
         DryRunResponse: {
+            caveats: string[];
             estimated_bytes: number;
             estimated_rows: number;
             partition_count: number;
             partition_ids: string[];
             /** Format: uuid */
             pipeline_id: string;
+            provenance: components["schemas"]["SubsetEstimateProvenance"];
             read_mode: components["schemas"]["PlannedReadMode"];
             warnings: string[];
         };
@@ -2785,6 +2804,33 @@ export interface components {
             };
             exclude_when?: string | null;
             when?: string | null;
+        };
+        PolicySubsetEstimateRequest: {
+            definition?: components["schemas"]["PolicyDefinition"] | null;
+            /** Format: uuid */
+            snapshot_id?: string | null;
+            subsetting?: components["schemas"]["PolicySubsettingConfig"] | null;
+            version?: number | null;
+        };
+        PolicySubsetEstimateResponse: {
+            byte_reduction_pct: number | null;
+            /** Format: uuid */
+            calibrated_run_id: string | null;
+            caveats: string[];
+            /** Format: uuid */
+            policy_id: string;
+            provenance: components["schemas"]["SubsetEstimateProvenance"];
+            row_reduction_pct: number | null;
+            /** Format: uuid */
+            snapshot_id: string | null;
+            subsetting_enabled: boolean;
+            tables: components["schemas"]["TableSubsetEstimate"][];
+            tables_with_missing_stats: number;
+            total_estimated_output_bytes: number | null;
+            total_estimated_output_rows: number | null;
+            total_source_bytes: number | null;
+            total_source_rows: number | null;
+            wave_count: number;
         };
         PolicySubsettingConfig: {
             cycle_break_edges?: components["schemas"]["PolicyCycleBreakEdge"][];
@@ -3358,6 +3404,10 @@ export interface components {
             snapshot_id?: string | null;
         };
         /** @enum {string} */
+        SubsetEstimateProvenance: "catalog_heuristic" | "run_calibrated";
+        /** @enum {string} */
+        SubsetEstimateRole: "root" | "downstream" | "upstream_lookup" | "full" | "truncate";
+        /** @enum {string} */
         SuggestionStatus: "pending" | "accepted" | "rejected" | "overridden";
         SystemStatusResponse: {
             ephemeral: boolean;
@@ -3376,6 +3426,20 @@ export interface components {
             table_name: string;
             table_ref: string;
             total_columns: number;
+        };
+        TableSubsetEstimate: {
+            calibrated: boolean;
+            estimated_output_bytes: number | null;
+            estimated_output_rows: number | null;
+            mode: components["schemas"]["TableMode"];
+            role: components["schemas"]["SubsetEstimateRole"];
+            row_retention_pct: number;
+            schema_name: string;
+            source_bytes: number | null;
+            source_rows: number | null;
+            table_name: string;
+            table_ref: string;
+            wave_index: number;
         };
         /** @enum {string} */
         TargetMode: "raw" | "lake";
@@ -8986,6 +9050,92 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    estimatePolicySubset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PolicySubsetEstimateRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PolicySubsetEstimateResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Payload Too Large (subset estimate request body exceeds 1 MiB limit; empty body) */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation error */
             422: {

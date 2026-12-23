@@ -43,11 +43,20 @@ export interface SubsetCycleEdgeCandidate {
   origin: SubsetEdgeOrigin;
 }
 
+export interface SubsetOrphanedVirtualFk {
+  name: string;
+  childTable: string;
+  parentTable: string;
+  missingChild: boolean;
+  missingParent: boolean;
+}
+
 export interface SubsetGraphPreview {
   valid: boolean;
   error: string | null;
   cycle: string[] | null;
   cycleEdgeCandidates: SubsetCycleEdgeCandidate[];
+  orphanedVirtualFks: SubsetOrphanedVirtualFk[];
   waves: SubsetPreviewWave[];
 }
 
@@ -130,6 +139,7 @@ export function buildSubsetGraphPreview(
       error: null,
       cycle: null,
       cycleEdgeCandidates: [],
+      orphanedVirtualFks: [],
       waves: [],
     };
   }
@@ -137,6 +147,24 @@ export function buildSubsetGraphPreview(
   const policyMap = new Map<string, SubsetTableSummary>();
   for (const t of tables) {
     policyMap.set(tableKey(t.schema_name, t.table_name), t);
+  }
+
+  const virtualFks = (subsetting.virtual_foreign_keys ?? []) as readonly PolicyVirtualForeignKey[];
+  const orphanedVirtualFks: SubsetOrphanedVirtualFk[] = [];
+  for (const vfk of virtualFks) {
+    const childKey = tableKey(vfk.child_schema, vfk.child_table);
+    const parentKey = tableKey(vfk.parent_schema, vfk.parent_table);
+    const missingChild = !policyMap.has(childKey);
+    const missingParent = !policyMap.has(parentKey);
+    if (missingChild || missingParent) {
+      orphanedVirtualFks.push({
+        name: vfk.name,
+        childTable: childKey,
+        parentTable: parentKey,
+        missingChild,
+        missingParent,
+      });
+    }
   }
 
   const targetKey = tableKey(subsetting.target_schema, subsetting.target_table);
@@ -147,6 +175,7 @@ export function buildSubsetGraphPreview(
       error: `Target table "${targetKey}" is not included in the policy allow-list.`,
       cycle: null,
       cycleEdgeCandidates: [],
+      orphanedVirtualFks,
       waves: [],
     };
   }
@@ -156,6 +185,39 @@ export function buildSubsetGraphPreview(
       error: `Target table "${targetKey}" cannot use Truncate mode.`,
       cycle: null,
       cycleEdgeCandidates: [],
+      orphanedVirtualFks,
+      waves: [],
+    };
+  }
+
+  if (orphanedVirtualFks.length > 0) {
+    let error: string;
+    if (orphanedVirtualFks.length === 1) {
+      const orphan = orphanedVirtualFks[0]!;
+      const missingTables = [
+        ...(orphan.missingChild ? [orphan.childTable] : []),
+        ...(orphan.missingParent ? [orphan.parentTable] : []),
+      ];
+      error =
+        missingTables.length === 1
+          ? `Virtual foreign key ${orphan.name} references removed table ${missingTables[0]}.`
+          : `Virtual foreign key ${orphan.name} references removed tables ${missingTables.join(' and ')}.`;
+    } else {
+      const details = orphanedVirtualFks.map((orphan) => {
+        const missingTables = [
+          ...(orphan.missingChild ? [orphan.childTable] : []),
+          ...(orphan.missingParent ? [orphan.parentTable] : []),
+        ];
+        return `${orphan.name} (${missingTables.join(', ')})`;
+      });
+      error = `${orphanedVirtualFks.length} virtual foreign keys reference removed tables: ${details.join(', ')}.`;
+    }
+    return {
+      valid: false,
+      error,
+      cycle: null,
+      cycleEdgeCandidates: [],
+      orphanedVirtualFks,
       waves: [],
     };
   }
@@ -209,7 +271,7 @@ export function buildSubsetGraphPreview(
     }
   }
 
-  for (const vfk of (subsetting.virtual_foreign_keys ?? []) as readonly PolicyVirtualForeignKey[]) {
+  for (const vfk of virtualFks) {
     const childKey = tableKey(vfk.child_schema, vfk.child_table);
     const parentKey = tableKey(vfk.parent_schema, vfk.parent_table);
     if (!activeTables.has(childKey) || !activeTables.has(parentKey)) continue;
@@ -282,6 +344,7 @@ export function buildSubsetGraphPreview(
       error: `Unresolved foreign-key cycle detected (${(detectedCycle as string[]).join(' → ')}). Mark a cycle-breaking edge or set one table to Truncate.`,
       cycle: detectedCycle,
       cycleEdgeCandidates: candidates,
+      orphanedVirtualFks: [],
       waves: [],
     };
   }
@@ -432,6 +495,7 @@ export function buildSubsetGraphPreview(
       error: 'Unable to compute topological execution order due to cyclic dependencies.',
       cycle: unvisited,
       cycleEdgeCandidates: [],
+      orphanedVirtualFks: [],
       waves: [],
     };
   }
@@ -441,6 +505,7 @@ export function buildSubsetGraphPreview(
     error: null,
     cycle: null,
     cycleEdgeCandidates: [],
+    orphanedVirtualFks: [],
     waves,
   };
 }

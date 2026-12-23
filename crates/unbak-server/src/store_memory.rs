@@ -1908,6 +1908,106 @@ struct RunPartitionStatusCounts {
     completed: u32,
 }
 
+/// Aggregate per-table row and byte counters from the latest completed run for the given policy
+/// and connection so downstream and upstream-lookup subset estimates can be calibrated.
+fn latest_completed_run_calibration(
+    guard: &StoreInner,
+    policy_id: Uuid,
+    connection_id: Uuid,
+) -> Option<crate::subset_estimate::RunCalibrationData> {
+    let policy = guard.policies.get(&policy_id)?;
+    if policy.connection_id != connection_id {
+        return None;
+    }
+
+    let policy_versions_by_id: HashMap<Uuid, &PolicyVersion> = guard
+        .policy_versions
+        .range((policy_id, 0)..=(policy_id, u32::MAX))
+        .map(|(_, pv)| (pv.id, pv))
+        .collect();
+    if policy_versions_by_id.is_empty() {
+        return None;
+    }
+
+    for (_, run_id) in guard.runs_by_started_at.iter().rev() {
+        let Some(run) = guard.runs.get(run_id) else {
+            continue;
+        };
+        if run.status != RunStatus::Committed && !run.data_committed {
+            continue;
+        }
+        let Some(pv) = policy_versions_by_id.get(&run.policy_version_id) else {
+            continue;
+        };
+        if let Some(sid) = run.snapshot_id
+            && let Some(snap) = guard.snapshots.get(&sid)
+            && snap.connection_id != connection_id
+        {
+            continue;
+        }
+
+        let mut per_table: BTreeMap<(String, String), crate::subset_estimate::TableRunStats> =
+            BTreeMap::new();
+        if let Some(part_keys) = guard.partitions_by_run.get(&run.id) {
+            for (_, part_id) in part_keys {
+                let Some(part) = guard.partitions.get(part_id) else {
+                    continue;
+                };
+                if part.status != PartitionStatus::Completed {
+                    continue;
+                }
+                let Some(ref manifest) = part.write_manifest else {
+                    continue;
+                };
+                let entry = per_table
+                    .entry((part.table_schema.clone(), part.table_name.clone()))
+                    .or_insert(crate::subset_estimate::TableRunStats {
+                        rows_in: 0,
+                        rows_out: 0,
+                        bytes_written: 0,
+                    });
+                entry.rows_in = entry.rows_in.saturating_add(manifest.rows_in);
+                entry.rows_out = entry.rows_out.saturating_add(manifest.rows_out);
+                entry.bytes_written = entry.bytes_written.saturating_add(manifest.bytes_written);
+            }
+        } else {
+            for part in &run.partitions {
+                if part.status != PartitionStatus::Completed {
+                    continue;
+                }
+                let Some(ref manifest) = part.write_manifest else {
+                    continue;
+                };
+                let entry = per_table
+                    .entry((part.table_schema.clone(), part.table_name.clone()))
+                    .or_insert(crate::subset_estimate::TableRunStats {
+                        rows_in: 0,
+                        rows_out: 0,
+                        bytes_written: 0,
+                    });
+                entry.rows_in = entry.rows_in.saturating_add(manifest.rows_in);
+                entry.rows_out = entry.rows_out.saturating_add(manifest.rows_out);
+                entry.bytes_written = entry.bytes_written.saturating_add(manifest.bytes_written);
+            }
+        }
+
+        if per_table.values().any(|s| s.rows_in > 0) {
+            return Some(crate::subset_estimate::RunCalibrationData {
+                run_id: run.id,
+                sample_percent: pv.definition.subsetting.as_ref().map(|s| s.sample_percent),
+                root_predicate: pv
+                    .definition
+                    .subsetting
+                    .as_ref()
+                    .and_then(|s| s.root_predicate.clone()),
+                per_table,
+            });
+        }
+    }
+
+    None
+}
+
 struct PipelineExecutionContext<'a> {
     pipeline: &'a Pipeline,
     connection: &'a Connection,
@@ -9944,6 +10044,94 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
+    async fn load_policy_subset_estimate_context(
+        &self,
+        policy_id: Uuid,
+        req: &crate::models::PolicySubsetEstimateRequest,
+    ) -> Result<crate::subset_estimate::PolicySubsetEstimateContext> {
+        let guard = self.read()?;
+        let policy = guard
+            .policies
+            .get(&policy_id)
+            .ok_or(ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            })?;
+        let environment = policy.environment;
+        let connection_id = policy.connection_id;
+
+        let snapshot_id = match req.snapshot_id {
+            Some(sid) => {
+                let Some(snap) = guard.snapshots.get(&sid) else {
+                    return Err(ServerError::NotFound {
+                        resource: "snapshot",
+                        id: sid.to_string(),
+                    });
+                };
+                if snap.connection_id != connection_id {
+                    return Err(ServerError::Validation(format!(
+                        "snapshot `{sid}` does not belong to policy connection `{connection_id}`"
+                    )));
+                }
+                Some(sid)
+            }
+            None => guard.latest_snapshot_id_for_connection(connection_id),
+        };
+
+        let (policy_version, mut resolved_definition) = if let Some(ref draft) = req.definition {
+            (req.version.unwrap_or(policy.latest_version), draft.clone())
+        } else if let Some(ver) = req.version {
+            let def = guard
+                .policy_versions
+                .get(&(policy_id, ver))
+                .map(|pv| pv.definition.clone())
+                .ok_or(ServerError::NotFound {
+                    resource: "policy_version",
+                    id: format!("{policy_id}:v{ver}"),
+                })?;
+            (ver, def)
+        } else if policy.latest_version > 0 {
+            let def = guard
+                .policy_versions
+                .get(&(policy_id, policy.latest_version))
+                .map(|pv| pv.definition.clone())
+                .unwrap_or(crate::models::PolicyDefinition {
+                    tables: Vec::new(),
+                    subsetting: None,
+                });
+            (policy.latest_version, def)
+        } else {
+            (
+                0,
+                crate::models::PolicyDefinition {
+                    tables: Vec::new(),
+                    subsetting: None,
+                },
+            )
+        };
+
+        if let Some(ref subsetting_override) = req.subsetting {
+            resolved_definition.subsetting = Some(subsetting_override.clone());
+        }
+
+        let catalog_tables: Arc<Vec<CatalogTableDto>> = snapshot_id
+            .and_then(|sid| guard.catalog_tables.get(&sid))
+            .map(Arc::clone)
+            .unwrap_or_default();
+
+        let run_calibration = latest_completed_run_calibration(&guard, policy_id, connection_id);
+
+        Ok(crate::subset_estimate::PolicySubsetEstimateContext {
+            policy_id,
+            policy_version,
+            snapshot_id,
+            environment,
+            definition: resolved_definition,
+            catalog_tables,
+            run_calibration,
+        })
+    }
+
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>> {
         self.list_pipelines_filtered(PipelineListParams::default())
             .await
@@ -11223,13 +11411,39 @@ impl MetadataStore for InMemoryStore {
             connection: conn,
             policy_version: pv,
         } = guard.resolve_pipeline_execution_context(pipeline_id)?;
+        let policy = guard
+            .policies
+            .get(&pipeline.policy_id)
+            .ok_or(ServerError::NotFound {
+                resource: "policy",
+                id: pipeline.policy_id.to_string(),
+            })?;
         let (mode, planned) = plan_deterministic_partitions(&conn.kind, pv, 4)?;
         let partition_ids: Vec<String> = planned.into_iter().map(|p| p.partition_id).collect();
         let partition_count = partition_ids.len();
-        let estimated_rows = u64::try_from(partition_count)
-            .unwrap_or(0)
-            .saturating_mul(1000);
-        let estimated_bytes = estimated_rows.saturating_mul(256);
+
+        let snapshot_id = guard.latest_snapshot_id_for_connection(pipeline.connection_id);
+        let catalog_tables: Arc<Vec<CatalogTableDto>> = snapshot_id
+            .and_then(|sid| guard.catalog_tables.get(&sid))
+            .map(Arc::clone)
+            .unwrap_or_default();
+        let run_calibration =
+            latest_completed_run_calibration(&guard, pipeline.policy_id, pipeline.connection_id);
+        let estimate = crate::subset_estimate::compute_policy_subset_estimate(
+            &crate::subset_estimate::PolicySubsetEstimateInput {
+                policy_id: pipeline.policy_id,
+                policy_version: pv.version,
+                snapshot_id,
+                environment: policy.environment,
+                definition: &pv.definition,
+                catalog_tables: catalog_tables.as_slice(),
+                run_calibration: run_calibration.as_ref(),
+            },
+        )?;
+        let estimated_rows = estimate.total_estimated_output_rows.unwrap_or(0);
+        let estimated_bytes = estimate.total_estimated_output_bytes.unwrap_or(0);
+        let provenance = estimate.provenance;
+        let caveats = estimate.caveats;
 
         let warnings = guard.dry_run_drift_warnings(pipeline, pv);
 
@@ -11241,6 +11455,8 @@ impl MetadataStore for InMemoryStore {
             estimated_rows,
             partition_ids,
             warnings,
+            provenance,
+            caveats,
         })
     }
 

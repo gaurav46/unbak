@@ -6,6 +6,7 @@ import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import type { PolicyColumnRule, PolicyTableRule, TransformPresetRecord } from '../api/types';
+import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { SessionProvider } from '../context/SessionContext';
 import { POLICY_CLINICAL, SNAP_CLINICAL_FULL } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
@@ -93,9 +94,11 @@ function renderHarness(props?: { initialColumnRule?: PolicyColumnRule; canPrevie
   const session = issueMockSession('alex.steward');
   return render(
     <QueryClientProvider client={queryClient}>
-      <SessionProvider initialSession={session}>
-        <DrawerHostHarness {...props} />
-      </SessionProvider>
+      <LiveAnnouncerProvider>
+        <SessionProvider initialSession={session}>
+          <DrawerHostHarness {...props} />
+        </SessionProvider>
+      </LiveAnnouncerProvider>
     </QueryClientProvider>,
   );
 }
@@ -171,7 +174,7 @@ describe('TransformPresetDrawer', () => {
     expect(trigger).toHaveFocus();
   });
 
-  it('announces live preview loading and completion via a persistent polite role="status" region', async () => {
+  it('announces live preview loading and completion through LiveAnnouncerProvider without duplicate polite live attributes', async () => {
     const user = userEvent.setup();
     renderHarness({ canPreview: true });
 
@@ -179,36 +182,41 @@ describe('TransformPresetDrawer', () => {
 
     const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
     const previewCard = within(dialog).getByTestId('transform-preset-live-preview');
+    const announcer = screen.getByTestId('live-announcer');
 
-    // Persistent role="status" container is mounted immediately with polite live attributes.
-    const statusRegion = within(previewCard).getByTestId('transform-preset-preview-status');
-    expect(statusRegion).toHaveAttribute('role', 'status');
-    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
-    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
-    expect(statusRegion).toHaveTextContent(/updating live preview/i);
+    // Local preview status text node has no duplicate polite live-region attributes.
+    const statusNode = within(previewCard).getByTestId('transform-preset-preview-status');
+    expect(statusNode).not.toHaveAttribute('role');
+    expect(statusNode).not.toHaveAttribute('aria-live');
+    expect(statusNode).not.toHaveAttribute('aria-atomic');
+    expect(statusNode).toHaveTextContent(/updating live preview/i);
+    expect(announcer).toHaveTextContent(/updating live preview/i);
 
     // Initial loading fallback uses LoadingStatus (role="status").
     const initialLoading = within(previewCard).getByText(/loading sample preview/i);
     expect(initialLoading).toHaveAttribute('role', 'status');
 
-    // Once debounced preview resolves, the persistent status region announces completion.
+    // Once debounced preview resolves, the shared live announcer speaks completion once.
     await waitFor(() => {
-      expect(statusRegion).toHaveTextContent(/live preview updated: \d+ samples? shown\./i);
+      expect(announcer).toHaveTextContent(/live preview updated: \d+ samples? shown\./i);
     });
+    expect(statusNode).toHaveTextContent(/live preview updated: \d+ samples? shown\./i);
     expect(within(previewCard).queryByText(/loading sample preview/i)).not.toBeInTheDocument();
 
-    // Updating a parameter triggers loading and completion announcements again on the same region.
+    // Updating a parameter triggers loading and completion announcements again via live-announcer.
     const keyInput = within(dialog).getByLabelText(/^key name$/i);
     await user.clear(keyInput);
     await user.type(keyInput, 'alternate-mrn-key');
 
-    expect(statusRegion).toHaveTextContent(/updating live preview/i);
     await waitFor(() => {
-      expect(statusRegion).toHaveTextContent(/live preview updated: \d+ samples? shown\./i);
+      expect(announcer).toHaveTextContent(/updating live preview/i);
+    });
+    await waitFor(() => {
+      expect(announcer).toHaveTextContent(/live preview updated: \d+ samples? shown\./i);
     });
   });
 
-  it('announces live preview errors with role="alert" and clears the polite status region', async () => {
+  it('announces live preview errors with role="alert" without duplicating into live-announcer', async () => {
     const user = userEvent.setup();
     server.use(
       http.post(`${API_BASE}/policies/:id/preview`, () =>
@@ -224,32 +232,36 @@ describe('TransformPresetDrawer', () => {
     const session = issueMockSession('alex.steward');
     render(
       <QueryClientProvider client={queryClient}>
-        <SessionProvider initialSession={session}>
-          <TransformPresetDrawer
-            policyId={POLICY_CLINICAL}
-            snapshotId={SNAP_CLINICAL_FULL}
-            environment="lower-env"
-            tableRule={SAMPLE_TABLE_RULE}
-            columnRule={SAMPLE_COLUMN_RULE}
-            presets={SAMPLE_PRESETS}
-            editable
-            canAuthor
-            canPreview
-            onUpdateColumn={vi.fn()}
-            onClose={onClose}
-          />
-        </SessionProvider>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={SAMPLE_TABLE_RULE}
+              columnRule={SAMPLE_COLUMN_RULE}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview
+              onUpdateColumn={vi.fn()}
+              onClose={onClose}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
       </QueryClientProvider>,
     );
 
     const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
     const previewCard = within(dialog).getByTestId('transform-preset-live-preview');
-    const statusRegion = within(previewCard).getByTestId('transform-preset-preview-status');
+    const statusNode = within(previewCard).getByTestId('transform-preset-preview-status');
+    const announcer = screen.getByTestId('live-announcer');
 
     expect(await within(previewCard).findByRole('alert')).toHaveTextContent(
       /preview engine unavailable/i,
     );
-    expect(statusRegion).toHaveTextContent('');
+    expect(statusNode).toHaveTextContent('');
+    expect(announcer).not.toHaveTextContent(/preview engine unavailable/i);
 
     await user.keyboard('{Escape}');
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -452,9 +464,11 @@ describe('TransformPresetDrawer', () => {
       onUpdateSpy,
       ...render(
         <QueryClientProvider client={queryClient}>
-          <SessionProvider initialSession={session}>
-            <StatefulHarness />
-          </SessionProvider>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <StatefulHarness />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
         </QueryClientProvider>,
       ),
     };
@@ -821,6 +835,15 @@ describe('TransformPresetDrawer', () => {
     expect(items).toHaveLength(2);
     expect(items[0]).toHaveTextContent(warnings[0]);
     expect(items[1]).toHaveTextContent(warnings[1]);
+
+    // Shared live announcer speaks both sample count and policy validation warning summary.
+    const announcer = screen.getByTestId('live-announcer');
+    await waitFor(() => {
+      expect(announcer).toHaveTextContent(/live preview updated: 2 samples shown\./i);
+      expect(announcer).toHaveTextContent(/2 policy validation warnings:/i);
+      expect(announcer).toHaveTextContent(warnings[0]);
+      expect(announcer).toHaveTextContent(warnings[1]);
+    });
   });
 
   it('supports configuring fake link_group, shows sibling chips and coherent linked preview, validates input, and preserves link_group across kind changes', async () => {
@@ -897,10 +920,43 @@ describe('TransformPresetDrawer', () => {
     expect(within(siblings).getByText('first_name')).toBeInTheDocument();
     expect(within(siblings).getByText('last_name')).toBeInTheDocument();
 
-    // Linked preview strip renders coherent row-aligned outputs across linked columns.
+    // Linked preview renders an accessible semantic table inside a focusable ScrollableRegion.
     const linkedPreview = await within(dialog).findByTestId('transform-preset-linked-preview');
     expect(linkedPreview).toHaveTextContent('Linked preview (patient_identity)');
-    expect(linkedPreview).toHaveTextContent('@synthetic.invalid');
+
+    const linkedRegion = within(linkedPreview).getByRole('region', {
+      name: 'Linked preview (patient_identity)',
+    });
+    expect(linkedRegion).toHaveAttribute('tabindex', '0');
+
+    const linkedTable = within(linkedRegion).getByRole('table', {
+      name: 'Linked preview (patient_identity)',
+    });
+    const columnHeaders = within(linkedTable).getAllByRole('columnheader');
+    expect(columnHeaders).toHaveLength(3);
+    const [firstNameHeader, lastNameHeader, emailHeader] = columnHeaders;
+    expect(firstNameHeader).toHaveAccessibleName('first_name');
+    expect(firstNameHeader).toHaveAttribute('scope', 'col');
+    expect(lastNameHeader).toHaveAccessibleName('last_name');
+    expect(lastNameHeader).toHaveAttribute('scope', 'col');
+    expect(emailHeader).toHaveAccessibleName('email (current column)');
+    expect(emailHeader).toHaveAttribute('scope', 'col');
+    if (!emailHeader) {
+      throw new Error('Expected email columnheader to be present');
+    }
+    expect(within(emailHeader).getByText('(current column)')).toHaveClass('sr-only');
+
+    const rows = within(linkedTable).getAllByRole('row');
+    expect(rows.length).toBeGreaterThanOrEqual(2);
+    const dataRows = rows.slice(1);
+    for (const row of dataRows) {
+      const cells = within(row).getAllByRole('cell');
+      expect(cells).toHaveLength(3);
+      const [firstNameCell, lastNameCell, emailCell] = cells;
+      expect(firstNameCell?.textContent?.trim()).not.toBe('');
+      expect(lastNameCell?.textContent?.trim()).not.toBe('');
+      expect(emailCell).toHaveTextContent('@synthetic.invalid');
+    }
 
     // Changing Synthetic kind preserves link_group.
     const kindSelect = within(dialog).getByRole('combobox', { name: 'Synthetic kind' });
@@ -915,9 +971,10 @@ describe('TransformPresetDrawer', () => {
       within(dialog).getByText(/ascii letters, numbers, underscores, and hyphens/i),
     ).toBeInTheDocument();
 
-    // Clear button removes link_group and hides sibling chips.
+    // Clear button removes link_group, hides sibling chips, and restores focus to the input.
     await user.click(within(dialog).getByRole('button', { name: /clear link group/i }));
     expect(linkGroupInput).toHaveValue('');
+    expect(linkGroupInput).toHaveFocus();
     expect(within(dialog).queryByTestId('link-group-siblings')).not.toBeInTheDocument();
   });
 
@@ -971,5 +1028,920 @@ describe('TransformPresetDrawer', () => {
     const moveCall = onUpdateColumn.mock.calls.at(-1)?.[0] as Partial<PolicyColumnRule> | undefined;
     expect(moveCall?.transform_params?.path_rules?.[0]?.path).toBe('$.patient.dob');
     expect(moveCall?.transform_params?.path_rules?.[1]?.path).toBe('$.patient.ssn');
+  });
+
+  it.each([
+    {
+      action: 'json_mask' as const,
+      path: '$.patient.ssn',
+      expectedText: '"patient"',
+    },
+    {
+      action: 'xml_mask' as const,
+      path: '/record/patient/ssn',
+      expectedText: '<record>',
+    },
+  ])(
+    'renders $action Before and After payload previews inside keyboard-focusable ScrollableRegion landmarks',
+    async ({ action, path, expectedText }) => {
+      const user = userEvent.setup();
+      renderHarness({
+        canPreview: true,
+        initialColumnRule: {
+          column: 'clinical_payload',
+          action,
+          classification: 'phi.direct',
+          transform_params: {
+            path_rules: [
+              {
+                path,
+                action: 'redact',
+                transform_params: { mask_char: '*', keep_last: 4 },
+              },
+            ],
+            on_parse_error: 'null',
+          },
+        },
+      });
+
+      await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+
+      const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
+      const payloadPreview = await within(dialog).findByTestId('semi-structured-payload-preview');
+
+      const beforeRegion = within(payloadPreview).getByRole('region', {
+        name: 'Before masking payload preview',
+      });
+      const afterRegion = within(payloadPreview).getByRole('region', {
+        name: 'After masking payload preview',
+      });
+
+      for (const region of [beforeRegion, afterRegion]) {
+        expect(region).toHaveAttribute('role', 'region');
+        expect(region).toHaveAttribute('tabindex', '0');
+        expect(region).toHaveClass('overflow-y-auto', 'focus-visible:outline-offset-[-2px]');
+        const pre = region.querySelector('pre');
+        expect(pre).not.toBeNull();
+        expect(pre).not.toHaveClass('overflow-y-auto');
+        expect(pre).toHaveTextContent(expectedText);
+      }
+
+      // Collapsing Live payload preview unmounts both ScrollableRegion landmarks cleanly.
+      await user.click(within(dialog).getByRole('button', { name: /live payload preview/i }));
+      expect(
+        within(dialog).queryByTestId('semi-structured-payload-preview'),
+      ).not.toBeInTheDocument();
+      expect(
+        within(dialog).queryByRole('region', { name: 'Before masking payload preview' }),
+      ).not.toBeInTheDocument();
+      expect(
+        within(dialog).queryByRole('region', { name: 'After masking payload preview' }),
+      ).not.toBeInTheDocument();
+    },
+  );
+
+  it('clears invalid link_group drafts on preset and action changes without reviving stale errors', async () => {
+    const user = userEvent.setup();
+    const fakePreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000403',
+      name: 'Household Identity Name',
+      description: 'Coherent synthetic household first name',
+      action: 'fake',
+      key_name: 'patient-token-key',
+      transform_params: { kind: 'first_name', link_group: 'household_identity' },
+      built_in: false,
+      created_by: 'casey.admin',
+      created_at: '2026-04-01T00:00:00Z',
+      updated_at: '2026-04-01T00:00:00Z',
+    };
+
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'first_name',
+        action: 'fake',
+        classification: 'phi.direct',
+        key_name: 'patient-token-key',
+        transform_params: { kind: 'first_name', link_group: 'patient_identity' },
+      },
+      initialPresets: [...SAMPLE_PRESETS, fakePreset],
+    });
+
+    const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    const linkGroupInput = within(dialog).getByLabelText('Link group');
+    expect(linkGroupInput).toHaveValue('patient_identity');
+
+    // Type an invalid link group.
+    await user.clear(linkGroupInput);
+    await user.click(linkGroupInput);
+    await user.paste('patient identity!');
+    expect(linkGroupInput).toHaveValue('patient identity!');
+    expect(
+      within(dialog).getByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).toBeInTheDocument();
+
+    // Selecting a preset clears the stale invalid draft and shows the preset's link_group.
+    await user.selectOptions(
+      within(dialog).getByRole('combobox', { name: 'Workspace preset' }),
+      fakePreset.id,
+    );
+    expect(linkGroupInput).toHaveValue('household_identity');
+    expect(
+      within(dialog).queryByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).not.toBeInTheDocument();
+
+    // Enter an invalid draft again, switch away from fake, and switch back to fake.
+    await user.clear(linkGroupInput);
+    await user.click(linkGroupInput);
+    await user.paste('bad group!');
+    expect(
+      within(dialog).getByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).toBeInTheDocument();
+
+    const actionSelect = within(dialog).getByRole('combobox', { name: 'Action' });
+    await user.selectOptions(actionSelect, 'tokenize');
+    expect(within(dialog).queryByLabelText('Link group')).not.toBeInTheDocument();
+
+    await user.selectOptions(actionSelect, 'fake');
+    const restoredInput = within(dialog).getByLabelText('Link group');
+    expect(restoredInput).toHaveValue('');
+    expect(
+      within(dialog).queryByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it('blocks preset creation and updates while a link_group validation error is active', async () => {
+    const user = userEvent.setup();
+    const createSpy = vi.fn();
+    const updateSpy = vi.fn();
+
+    const customFakePreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000404',
+      name: 'Patient Name Synthetic',
+      description: 'Coherent synthetic name',
+      action: 'fake',
+      key_name: 'patient-token-key',
+      transform_params: { kind: 'first_name', link_group: 'patient_identity' },
+      built_in: false,
+      created_by: 'casey.admin',
+      created_at: '2026-04-01T00:00:00Z',
+      updated_at: '2026-04-01T00:00:00Z',
+    };
+
+    server.use(
+      http.post(`${API_BASE}/transform-presets`, async ({ request }) => {
+        const body = (await request.json()) as {
+          name: string;
+          description?: string;
+          action: string;
+          key_name?: string | null;
+          transform_params?: unknown;
+        };
+        createSpy(body);
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-0000-0000-000000000498',
+            name: body.name,
+            description: body.description ?? '',
+            action: body.action,
+            key_name: body.key_name ?? null,
+            transform_params: body.transform_params ?? null,
+            built_in: false,
+            created_by: 'casey.admin',
+            created_at: '2026-04-01T00:00:00Z',
+            updated_at: '2026-04-01T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+      http.patch(`${API_BASE}/transform-presets/:id`, async ({ params, request }) => {
+        const body = (await request.json()) as {
+          name: string;
+          description?: string;
+          action: string;
+          key_name?: string | null;
+          transform_params?: unknown;
+        };
+        updateSpy(params.id, body);
+        return HttpResponse.json({
+          id: String(params.id),
+          name: body.name,
+          description: body.description ?? '',
+          action: body.action,
+          key_name: body.key_name ?? null,
+          transform_params: body.transform_params ?? null,
+          built_in: false,
+          created_by: 'casey.admin',
+          created_at: '2026-04-01T00:00:00Z',
+          updated_at: '2026-04-01T00:00:00Z',
+        });
+      }),
+    );
+
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'first_name',
+        action: 'fake',
+        classification: 'phi.direct',
+        key_name: 'patient-token-key',
+        preset_id: customFakePreset.id,
+        transform_params: { kind: 'first_name', link_group: 'patient_identity' },
+      },
+      initialPresets: [...SAMPLE_PRESETS, customFakePreset],
+    });
+
+    const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    const linkGroupInput = within(dialog).getByLabelText('Link group');
+
+    // Open Edit preset form, enter an invalid link group, and verify update is blocked.
+    await user.click(within(dialog).getByRole('button', { name: /edit preset patient name/i }));
+    fireEvent.change(linkGroupInput, { target: { value: 'patient identity!' } });
+    const editForm = within(dialog).getByTestId('preset-save-form');
+    expect(within(editForm).getByRole('alert')).toHaveTextContent(
+      'Fix the invalid link group before saving this preset.',
+    );
+    expect(within(editForm).getByRole('button', { name: /save changes/i })).toBeDisabled();
+    fireEvent.submit(editForm);
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // Cancel edit and open Save as preset; creation must also be blocked.
+    await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
+    await user.click(within(dialog).getByRole('button', { name: /save as preset/i }));
+    const saveForm = within(dialog).getByTestId('preset-save-form');
+    const nameInput = within(saveForm).getByRole('textbox', { name: 'Preset name' });
+    await user.click(nameInput);
+    await user.paste('Blocked Preset');
+
+    expect(within(saveForm).getByRole('alert')).toHaveTextContent(
+      'Fix the invalid link group before saving this preset.',
+    );
+    const createBtn = within(saveForm).getByRole('button', { name: /create preset/i });
+    expect(createBtn).toBeDisabled();
+    fireEvent.submit(saveForm);
+    expect(createSpy).not.toHaveBeenCalled();
+
+    // Fixing the link group clears the error, re-enables Create preset, and persists the new value.
+    await user.clear(linkGroupInput);
+    await user.click(linkGroupInput);
+    await user.paste('patient_identity_v2');
+    expect(within(saveForm).queryByRole('alert')).not.toBeInTheDocument();
+    expect(createBtn).toBeEnabled();
+
+    await user.click(createBtn);
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(createSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'Blocked Preset',
+        action: 'fake',
+        transform_params: { kind: 'first_name', link_group: 'patient_identity_v2' },
+      }),
+    );
+  });
+
+  it('isolates invalid link_group drafts across tables with identical column names', async () => {
+    const user = userEvent.setup();
+
+    function MultiTableHarness() {
+      const [activeTable, setActiveTable] = useState<'Patients' | 'Providers'>('Patients');
+      const [rulesByTable, setRulesByTable] = useState<
+        Record<'Patients' | 'Providers', PolicyColumnRule>
+      >({
+        Patients: {
+          column: 'first_name',
+          action: 'fake',
+          classification: 'phi.direct',
+          key_name: 'patient-token-key',
+          transform_params: { kind: 'first_name', link_group: 'patient_identity' },
+        },
+        Providers: {
+          column: 'first_name',
+          action: 'fake',
+          classification: 'phi.direct',
+          key_name: 'patient-token-key',
+          transform_params: { kind: 'first_name', link_group: 'provider_identity' },
+        },
+      });
+
+      const columnRule = rulesByTable[activeTable];
+      const tableRule: PolicyTableRule = {
+        schema_name: 'dbo',
+        table_name: activeTable,
+        entity_type: activeTable === 'Patients' ? 'patient' : 'provider',
+        entity_key_column: 'id',
+        columns: [columnRule],
+        rows: [],
+      };
+
+      return (
+        <div>
+          <button
+            type="button"
+            onClick={() =>
+              setActiveTable((prev) => (prev === 'Patients' ? 'Providers' : 'Patients'))
+            }
+          >
+            Switch table
+          </button>
+          <TransformPresetDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId={SNAP_CLINICAL_FULL}
+            environment="lower-env"
+            tableRule={tableRule}
+            columnRule={columnRule}
+            presets={SAMPLE_PRESETS}
+            editable
+            canAuthor
+            canPreview={false}
+            onUpdateColumn={(patch) =>
+              setRulesByTable((prev) => ({
+                ...prev,
+                [activeTable]: { ...prev[activeTable], ...patch },
+              }))
+            }
+            onClose={vi.fn()}
+          />
+        </div>
+      );
+    }
+
+    const queryClient = createQueryClient();
+    const session = issueMockSession('casey.admin');
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <MultiTableHarness />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    const linkGroupInput = within(dialog).getByLabelText('Link group');
+    expect(linkGroupInput).toHaveValue('patient_identity');
+
+    // Enter an invalid draft on dbo.Patients.first_name.
+    await user.clear(linkGroupInput);
+    await user.click(linkGroupInput);
+    await user.paste('patient identity!');
+    expect(
+      within(dialog).getByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).toBeInTheDocument();
+
+    // Switch to dbo.Providers.first_name without remounting the drawer.
+    fireEvent.click(screen.getByRole('button', { name: /switch table/i }));
+    expect(within(dialog).getByLabelText('Link group')).toHaveValue('provider_identity');
+    expect(
+      within(dialog).queryByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).not.toBeInTheDocument();
+
+    // Save as preset is not blocked on dbo.Providers.first_name.
+    await user.click(within(dialog).getByRole('button', { name: /save as preset/i }));
+    const saveForm = within(dialog).getByTestId('preset-save-form');
+    expect(within(saveForm).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(saveForm).getByRole('button', { name: /create preset/i })).toBeEnabled();
+  });
+
+  it('edits all five leaf action parameters inside json_mask path rules', async () => {
+    const user = userEvent.setup();
+    const { onUpdateSpy } = renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'clinical_payload',
+        action: 'json_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          path_rules: [
+            {
+              path: '$.patient.ssn',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+            {
+              path: '$.patient.mrn',
+              action: 'tokenize',
+              key_name: 'patient-token-key',
+              transform_params: { format_preserving: false },
+            },
+            {
+              path: '$.patient.name',
+              action: 'fake',
+              transform_params: { kind: 'full_name' },
+            },
+            {
+              path: '$.patient.dob',
+              action: 'date_shift',
+              key_name: 'patient-token-key',
+              transform_params: { max_days: 90, generalize_over_89: false },
+            },
+            {
+              path: '$.patient.age',
+              action: 'generalize',
+              transform_params: { mode: { bucket: 10 } },
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    // 1. redact
+    const redactCard = screen.getByTestId('path-rule-0');
+    const maskCharInput = within(redactCard).getByLabelText('Mask char');
+    expect(maskCharInput).toHaveValue('*');
+    fireEvent.change(maskCharInput, { target: { value: '#' } });
+    expect(maskCharInput).toHaveValue('#');
+
+    const keepLastInput = within(redactCard).getByLabelText('Keep last (0–4)');
+    expect(keepLastInput).toHaveValue(4);
+    fireEvent.change(keepLastInput, { target: { value: '2' } });
+    expect(keepLastInput).toHaveValue(2);
+    fireEvent.change(keepLastInput, { target: { value: '' } });
+    expect(keepLastInput).toHaveValue(null);
+
+    // 2. tokenize
+    const tokenizeCard = screen.getByTestId('path-rule-1');
+    const fpeCheckbox = within(tokenizeCard).getByRole('checkbox', {
+      name: 'Format-preserving (FPE)',
+    });
+    expect(fpeCheckbox).not.toBeChecked();
+    await user.click(fpeCheckbox);
+    expect(fpeCheckbox).toBeChecked();
+
+    // 3. fake
+    const fakeCard = screen.getByTestId('path-rule-2');
+    const fakeSelect = within(fakeCard).getByRole('combobox', { name: 'Fake category' });
+    expect(fakeSelect).toHaveValue('full_name');
+    expect(within(fakeSelect).getByRole('option', { name: 'Auto (infer from path)' })).toHaveValue(
+      '',
+    );
+    await user.selectOptions(fakeSelect, 'email');
+    expect(fakeSelect).toHaveValue('email');
+    await user.selectOptions(fakeSelect, '');
+    expect(fakeSelect).toHaveValue('');
+    const clearFakeCall = onUpdateSpy.mock.calls.at(-1)?.[0] as
+      Partial<PolicyColumnRule> | undefined;
+    expect(clearFakeCall?.transform_params?.path_rules?.[2]?.transform_params).toBeUndefined();
+
+    // 4. date_shift
+    const dateShiftCard = screen.getByTestId('path-rule-3');
+    const maxDaysInput = within(dateShiftCard).getByLabelText('Max shift days');
+    expect(maxDaysInput).toHaveAttribute('max', '3650');
+    expect(maxDaysInput).toHaveValue(90);
+    fireEvent.change(maxDaysInput, { target: { value: '365' } });
+    expect(maxDaysInput).toHaveValue(365);
+    fireEvent.change(maxDaysInput, { target: { value: '' } });
+    expect(maxDaysInput).toHaveValue(null);
+
+    const hipaaCheckbox = within(dateShiftCard).getByRole('checkbox', {
+      name: 'HIPAA Safe Harbor age > 89 top-coding',
+    });
+    expect(hipaaCheckbox).not.toBeChecked();
+    await user.click(hipaaCheckbox);
+    expect(hipaaCheckbox).toBeChecked();
+
+    // 5. generalize
+    const generalizeCard = screen.getByTestId('path-rule-4');
+    const modeSelect = within(generalizeCard).getByRole('combobox', { name: 'Mode' });
+    expect(modeSelect).toHaveValue('bucket');
+    const bucketInput = within(generalizeCard).getByLabelText('Bucket width');
+    expect(bucketInput).toHaveValue(10);
+    fireEvent.change(bucketInput, { target: { value: '5' } });
+    expect(bucketInput).toHaveValue(5);
+    fireEvent.change(bucketInput, { target: { value: '' } });
+    expect(bucketInput).toHaveValue(null);
+
+    await user.selectOptions(modeSelect, 'zip3_safe_harbor');
+    expect(modeSelect).toHaveValue('zip3_safe_harbor');
+    expect(within(generalizeCard).queryByLabelText('Bucket width')).not.toBeInTheDocument();
+
+    await user.selectOptions(modeSelect, '');
+    expect(modeSelect).toHaveValue('');
+    const clearGeneralizeCall = onUpdateSpy.mock.calls.at(-1)?.[0] as
+      Partial<PolicyColumnRule> | undefined;
+    expect(
+      clearGeneralizeCall?.transform_params?.path_rules?.[4]?.transform_params,
+    ).toBeUndefined();
+  });
+
+  it('edits leaf action parameters inside xml_mask path rules across all five leaf actions', async () => {
+    const user = userEvent.setup();
+    const { onUpdateSpy } = renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'xml_document',
+        action: 'xml_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          path_rules: [
+            {
+              path: '/record/patient/ssn',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+            {
+              path: '/record/patient/mrn',
+              action: 'tokenize',
+              key_name: 'patient-token-key',
+            },
+            {
+              path: '/record/patient/name',
+              action: 'fake',
+            },
+            {
+              path: '/record/patient/dob',
+              action: 'date_shift',
+              key_name: 'patient-token-key',
+              transform_params: { max_days: 120 },
+            },
+            {
+              path: '/record/patient/zip',
+              action: 'generalize',
+              transform_params: { mode: 'year_only' },
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    // redact
+    const redactCard = screen.getByTestId('path-rule-0');
+    fireEvent.change(within(redactCard).getByLabelText('Mask char'), { target: { value: 'X' } });
+    fireEvent.change(within(redactCard).getByLabelText('Keep last (0–4)'), {
+      target: { value: '3' },
+    });
+
+    // tokenize
+    const tokenizeCard = screen.getByTestId('path-rule-1');
+    await user.click(
+      within(tokenizeCard).getByRole('checkbox', { name: 'Format-preserving (FPE)' }),
+    );
+
+    // fake
+    const fakeCard = screen.getByTestId('path-rule-2');
+    await user.selectOptions(
+      within(fakeCard).getByRole('combobox', { name: 'Fake category' }),
+      'phone',
+    );
+
+    // date_shift
+    const dateShiftCard = screen.getByTestId('path-rule-3');
+    fireEvent.change(within(dateShiftCard).getByLabelText('Max shift days'), {
+      target: { value: '45' },
+    });
+    await user.click(
+      within(dateShiftCard).getByRole('checkbox', {
+        name: 'HIPAA Safe Harbor age > 89 top-coding',
+      }),
+    );
+
+    // generalize
+    const generalizeCard = screen.getByTestId('path-rule-4');
+    await user.selectOptions(
+      within(generalizeCard).getByRole('combobox', { name: 'Mode' }),
+      'bucket',
+    );
+    fireEvent.change(within(generalizeCard).getByLabelText('Bucket width'), {
+      target: { value: '20' },
+    });
+
+    const lastCall = onUpdateSpy.mock.calls.at(-1)?.[0] as Partial<PolicyColumnRule> | undefined;
+    expect(lastCall?.transform_params?.path_rules).toEqual([
+      {
+        path: '/record/patient/ssn',
+        action: 'redact',
+        transform_params: { mask_char: 'X', keep_last: 3 },
+      },
+      {
+        path: '/record/patient/mrn',
+        action: 'tokenize',
+        key_name: 'patient-token-key',
+        transform_params: { format_preserving: true },
+      },
+      {
+        path: '/record/patient/name',
+        action: 'fake',
+        transform_params: { kind: 'phone' },
+      },
+      {
+        path: '/record/patient/dob',
+        action: 'date_shift',
+        key_name: 'patient-token-key',
+        transform_params: { max_days: 45, generalize_over_89: true },
+      },
+      {
+        path: '/record/patient/zip',
+        action: 'generalize',
+        transform_params: { mode: { bucket: 20 } },
+      },
+    ]);
+  });
+
+  it('clamps an unblurred top-level generalize bucket draft on preset submit and clears mode to null on Auto', async () => {
+    const user = userEvent.setup();
+    let capturedCreateBody: {
+      name: string;
+      action: string;
+      transform_params?: unknown;
+    } | null = null;
+    server.use(
+      http.post(`${API_BASE}/transform-presets`, async ({ request }) => {
+        capturedCreateBody = (await request.json()) as {
+          name: string;
+          action: string;
+          transform_params?: unknown;
+        };
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-0000-0000-000000000501',
+            name: capturedCreateBody.name,
+            description: '',
+            action: capturedCreateBody.action,
+            key_name: null,
+            transform_params: capturedCreateBody.transform_params ?? null,
+            built_in: false,
+            created_by: 'casey.admin',
+            created_at: '2026-04-01T00:00:00Z',
+            updated_at: '2026-04-01T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    const { onUpdateSpy } = renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'age',
+        action: 'generalize',
+        classification: 'phi.quasi',
+        transform_params: { mode: { bucket: 10 } },
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /save as preset/i }));
+    const saveForm = screen.getByTestId('preset-save-form');
+    await user.type(within(saveForm).getByRole('textbox', { name: 'Preset name' }), 'Age Bucket');
+
+    const bucketInput = screen.getByRole('spinbutton', { name: 'Bucket width' });
+    fireEvent.change(bucketInput, { target: { value: '1' } });
+    expect(bucketInput).toHaveValue(1);
+    fireEvent.submit(saveForm);
+
+    await waitFor(() => {
+      expect(capturedCreateBody).not.toBeNull();
+    });
+    expect(capturedCreateBody).toMatchObject({
+      name: 'Age Bucket',
+      action: 'generalize',
+      transform_params: { mode: { bucket: 2 } },
+    });
+    expect(bucketInput).toHaveValue(2);
+
+    // Clearing mode to Auto passes null at top level.
+    const modeSelect = screen.getByRole('combobox', { name: 'Generalization mode' });
+    await user.selectOptions(modeSelect, '');
+    const clearModeCall = onUpdateSpy.mock.calls.at(-1)?.[0] as
+      Partial<PolicyColumnRule> | undefined;
+    expect(clearModeCall?.transform_params).toBeNull();
+  });
+
+  it('keeps focus inside transform-preset-drawer on Delete path rule, Clear link group, and preset form save', async () => {
+    const user = userEvent.setup();
+    render(
+      <main id="main-content" tabIndex={-1}>
+        <span>Background workspace</span>
+      </main>,
+    );
+
+    // 1. Delete path rule (3 -> 2 -> 1) keeps focus inside the drawer and never falls back to #main-content or body.
+    const pathDrawer = renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'clinical_payload',
+        action: 'json_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          path_rules: [
+            {
+              path: '$.patient.ssn',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+            {
+              path: '$.patient.dob',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+            {
+              path: '$.patient.name',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 2 },
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+    const drawer = screen.getByTestId('transform-preset-drawer');
+    const deleteRule2 = within(drawer).getByRole('button', { name: 'Delete path rule 2' });
+    deleteRule2.focus();
+    await user.keyboard('{Enter}');
+    expect(within(drawer).getByRole('button', { name: 'Delete path rule 2' })).toHaveFocus();
+    expect(drawer.contains(document.activeElement)).toBe(true);
+
+    // Deleting from 2 -> 1 disables the remaining Delete button, so focus moves to Add rule inside the drawer.
+    await user.keyboard('{Enter}');
+    expect(within(drawer).getByTestId('add-path-rule-button')).toHaveFocus();
+    expect(drawer.contains(document.activeElement)).toBe(true);
+    expect(document.getElementById('main-content')).not.toHaveFocus();
+    pathDrawer.unmount();
+
+    // 2. Clear link group restores focus to the Link group input inside the drawer.
+    const linkDrawer = renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'email',
+        action: 'fake',
+        classification: 'phi.direct',
+        key_name: 'patient-token-key',
+        transform_params: { kind: 'email', link_group: 'patient_identity' },
+      },
+    });
+    const linkDialog = screen.getByTestId('transform-preset-drawer');
+    const clearLinkGroupBtn = within(linkDialog).getByRole('button', { name: /clear link group/i });
+    clearLinkGroupBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(within(linkDialog).getByLabelText('Link group')).toHaveFocus();
+    expect(linkDialog.contains(document.activeElement)).toBe(true);
+
+    // 3. Saving a new preset via the inline preset form restores focus inside the drawer.
+    await user.click(within(linkDialog).getByRole('button', { name: /save as preset/i }));
+    const presetForm = within(linkDialog).getByTestId('preset-save-form');
+    await user.type(within(presetForm).getByLabelText(/preset name/i), 'Focus Test Preset');
+    const createBtn = within(presetForm).getByRole('button', { name: /create preset/i });
+    createBtn.focus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(within(linkDialog).queryByTestId('preset-save-form')).not.toBeInTheDocument();
+    });
+    expect(linkDialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
+    linkDrawer.unmount();
+  });
+
+  it('supports cast target_type, NumericDraft clearing/clamping for keep_last, max_days, and bucket, unregistered keys, and pending path diff preview inside path rules', async () => {
+    const user = userEvent.setup();
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'payload',
+        action: 'json_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          path_rules: [
+            {
+              path: '$.patient.ssn',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 2 },
+            },
+            {
+              path: '$.patient.id',
+              action: 'tokenize',
+              key_name: 'legacy-patient-key',
+              transform_params: { format_preserving: true },
+            },
+            {
+              path: '$.patient.dob',
+              action: 'date_shift',
+              transform_params: { max_days: 90, generalize_over_89: false },
+            },
+            {
+              path: '$.patient.score',
+              action: 'generalize',
+              transform_params: { mode: { bucket: 10 } },
+            },
+            {
+              path: '$.patient.age',
+              action: 'cast',
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    // 1. Unregistered key on path rule 1 displays `<key> (unregistered)` and badge instead of Default preview key.
+    const tokenizeCard = screen.getByTestId('path-rule-1');
+    const keySelect = await within(tokenizeCard).findByRole('combobox', { name: 'Key reference' });
+    await waitFor(() => {
+      expect(keySelect).toHaveValue('legacy-patient-key');
+    });
+    expect(
+      within(tokenizeCard).getByRole('option', { name: 'legacy-patient-key (unregistered)' }),
+    ).toBeInTheDocument();
+    expect(within(tokenizeCard).getByText('Unregistered')).toBeInTheDocument();
+
+    // 2. Clearing keep_last does not snap back while typing and clamps out-of-range values on blur.
+    const redactCard = screen.getByTestId('path-rule-0');
+    const keepLastInput = within(redactCard).getByRole('spinbutton', { name: /keep last/i });
+    expect(keepLastInput).toHaveValue(2);
+    await user.clear(keepLastInput);
+    expect(keepLastInput).toHaveValue(null);
+    await user.type(keepLastInput, '99');
+    expect(keepLastInput).toHaveValue(99);
+    fireEvent.blur(keepLastInput);
+    expect(keepLastInput).toHaveValue(4);
+
+    // 3. Clearing max_days does not snap back while typing and clamps to 1..3650 on blur.
+    const dateShiftCard = screen.getByTestId('path-rule-2');
+    const maxDaysInput = within(dateShiftCard).getByRole('spinbutton', { name: 'Max shift days' });
+    expect(maxDaysInput).toHaveValue(90);
+    await user.clear(maxDaysInput);
+    expect(maxDaysInput).toHaveValue(null);
+    await user.type(maxDaysInput, '0');
+    expect(maxDaysInput).toHaveValue(0);
+    fireEvent.blur(maxDaysInput);
+    expect(maxDaysInput).toHaveValue(1);
+
+    // 4. Clearing bucket width does not snap back while typing and clamps to >= 2 on blur.
+    const generalizeCard = screen.getByTestId('path-rule-3');
+    const bucketInput = within(generalizeCard).getByRole('spinbutton', { name: 'Bucket width' });
+    expect(bucketInput).toHaveValue(10);
+    await user.clear(bucketInput);
+    expect(bucketInput).toHaveValue(null);
+    await user.type(bucketInput, '1');
+    expect(bucketInput).toHaveValue(1);
+    fireEvent.blur(bucketInput);
+    expect(bucketInput).toHaveValue(2);
+
+    // 5. Selecting cast target_type works for simple types, decimal, and fixed_size_binary.
+    const castCard = screen.getByTestId('path-rule-4');
+    const castSelect = within(castCard).getByRole('combobox', { name: 'Target logical type' });
+    await user.selectOptions(castSelect, 'int32');
+    expect(castSelect).toHaveValue('int32');
+
+    // Pending path diff preview reflects the live edits in the drawer.
+    const diffPreview = screen.getByTestId('pending-path-diff-preview');
+    expect(diffPreview).toHaveTextContent('$.patient.ssn');
+    expect(diffPreview).toHaveTextContent('redact(mask_char=*, keep_last=2)');
+    expect(diffPreview).toHaveTextContent('redact(mask_char=*, keep_last=4)');
+    expect(diffPreview).toHaveTextContent('$.patient.age');
+    expect(diffPreview).toHaveTextContent('cast(target_type=int32)');
+
+    // Also test decimal and fixed_size_binary inside path rule cast.
+    await user.selectOptions(castSelect, 'decimal');
+    const precisionInput = within(castCard).getByRole('spinbutton', { name: 'Precision' });
+    await user.clear(precisionInput);
+    expect(precisionInput).toHaveValue(null);
+    await user.type(precisionInput, '20');
+    fireEvent.blur(precisionInput);
+    expect(diffPreview).toHaveTextContent('cast(target_type=decimal(20,2))');
+
+    await user.selectOptions(castSelect, 'fixed_size_binary');
+    const byteLenInput = within(castCard).getByRole('spinbutton', { name: 'Byte length' });
+    await user.clear(byteLenInput);
+    expect(byteLenInput).toHaveValue(null);
+    await user.type(byteLenInput, '32');
+    fireEvent.blur(byteLenInput);
+    expect(diffPreview).toHaveTextContent('cast(target_type=fixed_size_binary(32))');
+  });
+
+  it('preserves read-only mode on path rule leaf controls when editable is false', () => {
+    const queryClient = createQueryClient();
+    const session = issueMockSession('pat.viewer');
+    const rule: PolicyColumnRule = {
+      column: 'payload',
+      action: 'json_mask',
+      classification: 'phi.direct',
+      transform_params: {
+        path_rules: [
+          {
+            path: '$.patient.age',
+            action: 'cast',
+            transform_params: { target_type: 'int32' },
+          },
+        ],
+        on_parse_error: 'null',
+      },
+    };
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <TransformPresetDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId={SNAP_CLINICAL_FULL}
+            environment="lower-env"
+            tableRule={{ ...SAMPLE_TABLE_RULE, columns: [rule] }}
+            columnRule={rule}
+            presets={SAMPLE_PRESETS}
+            editable={false}
+            canAuthor={false}
+            canPreview={false}
+            onUpdateColumn={vi.fn()}
+            onClose={vi.fn()}
+          />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const castCard = screen.getByTestId('path-rule-0');
+    expect(within(castCard).getByRole('combobox', { name: 'Target logical type' })).toBeDisabled();
+    expect(within(castCard).getByRole('combobox', { name: 'Leaf action' })).toBeDisabled();
   });
 });

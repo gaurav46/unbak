@@ -14,6 +14,7 @@ import {
   type SuccessBody,
 } from '../api/client';
 import { getRunPollIntervalMs } from '../api/hooks';
+import { buildSubsetGraphPreview } from '../lib/subsetGraph';
 import type {
   AbortRunRequest,
   ApiTokenStatus,
@@ -61,6 +62,8 @@ import type {
   PolicyPrivacySummaryRequest,
   SeedSampleDatasetResponse,
   PolicyPrivacySummaryResponse,
+  PolicySubsetEstimateRequest,
+  PolicySubsetEstimateResponse,
   PolicyVersionState,
   PostJobScript,
   PostJobScriptExecution,
@@ -89,7 +92,10 @@ import type {
   SecretUsageRef,
   SensitivityRecommendationGroup,
   StartRunRequest,
+  SubsetEstimateProvenance,
+  SubsetEstimateRole,
   TablePrivacySummary,
+  TableSubsetEstimate,
   TestConnectionRequest,
   TestSinkRequest,
   TransformParams,
@@ -1997,6 +2003,253 @@ async function verifyMockAuditEntries() {
     signed_entries: signedEntries,
     algorithm: PQC_SIG_ALGORITHM,
     error,
+  };
+}
+
+function computeMockSubsetEstimate(
+  policyId: string,
+  connectionId: string,
+  snapshotId: string | null,
+  definition: PolicyDefinition,
+): PolicySubsetEstimateResponse {
+  const catalog = snapshotId ? state.catalogs.get(snapshotId) : undefined;
+  const catalogTables = catalog?.tables ?? [];
+  const catalogByKey = new Map(catalogTables.map((t) => [`${t.schema_name}.${t.table_name}`, t]));
+
+  const subsetting = definition.subsetting ?? null;
+  const samplePercent = subsetting?.sample_percent ?? 100;
+  const proportionalRatio = Math.max(0, Math.min(1, samplePercent / 100));
+  const hasRootPredicate = Boolean(subsetting?.root_predicate?.trim());
+
+  // Check latest committed run for this policy and connection for run calibration.
+  const policyVersionById = new Map(
+    state.policyVersions.filter((pv) => pv.policy_id === policyId).map((pv) => [pv.id, pv]),
+  );
+  let calibratedRunId: string | null = null;
+  let calibratedSamplePercent: number | null = null;
+  const runStatsByTable = new Map<string, { rows_in: number; rows_out: number }>();
+
+  const candidateRuns = [...state.runs]
+    .filter(
+      (r) =>
+        (r.status === 'committed' || r.data_committed) &&
+        policyVersionById.has(r.policy_version_id),
+    )
+    .sort((a, b) => b.started_at.localeCompare(a.started_at));
+
+  for (const run of candidateRuns) {
+    if (run.snapshot_id) {
+      const snap = state.snapshots.find((s) => s.id === run.snapshot_id);
+      if (snap && snap.connection_id !== connectionId) continue;
+    }
+    const perTable = new Map<string, { rows_in: number; rows_out: number }>();
+    for (const part of run.partitions) {
+      if (part.status !== 'completed' || !part.write_manifest) continue;
+      const key = `${part.table_schema}.${part.table_name}`;
+      const prev = perTable.get(key) ?? { rows_in: 0, rows_out: 0 };
+      prev.rows_in += part.write_manifest.rows_in;
+      prev.rows_out += part.write_manifest.rows_out;
+      perTable.set(key, prev);
+    }
+    if ([...perTable.values()].some((s) => s.rows_in > 0)) {
+      calibratedRunId = run.id;
+      const pv = policyVersionById.get(run.policy_version_id);
+      calibratedSamplePercent = pv?.definition.subsetting?.sample_percent ?? null;
+      for (const [k, v] of perTable) {
+        runStatsByTable.set(k, v);
+      }
+      break;
+    }
+  }
+
+  interface StepEntry {
+    schema_name: string;
+    table_name: string;
+    table_ref: string;
+    wave_index: number;
+    mode: 'de_identify' | 'truncate';
+    role: SubsetEstimateRole;
+  }
+
+  const steps: StepEntry[] = [];
+  let waveCount: number;
+
+  if (subsetting) {
+    const preview = buildSubsetGraphPreview(definition.tables, catalogTables, subsetting);
+    if (!preview.valid) {
+      throw validation(preview.error ?? 'invalid subsetting configuration');
+    }
+    waveCount = preview.waves.length;
+    for (const wave of preview.waves) {
+      for (const step of wave.steps) {
+        const dotIdx = step.table.indexOf('.');
+        const schemaName = dotIdx >= 0 ? step.table.slice(0, dotIdx) : 'dbo';
+        const tableName = dotIdx >= 0 ? step.table.slice(dotIdx + 1) : step.table;
+        steps.push({
+          schema_name: schemaName,
+          table_name: tableName,
+          table_ref: step.table,
+          wave_index: wave.index,
+          mode: step.mode,
+          role: step.role,
+        });
+      }
+    }
+  } else {
+    waveCount = definition.tables.length > 0 ? 1 : 0;
+    const sortedTables = [...definition.tables].sort((a, b) =>
+      `${a.schema_name}.${a.table_name}`.localeCompare(`${b.schema_name}.${b.table_name}`),
+    );
+    for (const tbl of sortedTables) {
+      const mode = tbl.mode ?? 'de_identify';
+      steps.push({
+        schema_name: tbl.schema_name,
+        table_name: tbl.table_name,
+        table_ref: `${tbl.schema_name}.${tbl.table_name}`,
+        wave_index: 0,
+        mode,
+        role: mode === 'truncate' ? 'truncate' : 'full',
+      });
+    }
+  }
+
+  let usedRunCalibration = false;
+  let sumSourceRows = 0;
+  let anySourceRows = false;
+  let sumOutputRows = 0;
+  let anyOutputRows = false;
+  let sumSourceBytes = 0;
+  let anySourceBytes = false;
+  let sumOutputBytes = 0;
+  let anyOutputBytes = false;
+  const missingStatsTables: string[] = [];
+
+  const ratioToPct = (r: number) => Math.round(Math.max(0, Math.min(1, r)) * 1000) / 10;
+  const scaleCount = (source: number, r: number) =>
+    Math.min(source, Math.max(0, Math.round(source * Math.max(0, Math.min(1, r)))));
+
+  const tables: TableSubsetEstimate[] = steps.map((step) => {
+    const catTbl = catalogByKey.get(step.table_ref);
+    const sourceRows = catTbl?.estimated_rows ?? null;
+    const sourceBytes = catTbl?.estimated_bytes ?? null;
+    if (sourceRows == null || sourceBytes == null) {
+      missingStatsTables.push(step.table_ref);
+    }
+
+    let ratio: number;
+    let calibrated = false;
+    if (step.role === 'truncate') {
+      ratio = 0.0;
+    } else if (step.role === 'full') {
+      ratio = 1.0;
+    } else if (step.role === 'root') {
+      ratio = proportionalRatio;
+    } else {
+      const stats = runStatsByTable.get(step.table_ref);
+      if (stats && stats.rows_in > 0) {
+        const observed = Math.max(0, Math.min(1, stats.rows_out / stats.rows_in));
+        ratio =
+          calibratedSamplePercent &&
+          calibratedSamplePercent > 0 &&
+          calibratedSamplePercent !== samplePercent
+            ? Math.max(0, Math.min(1, observed * (samplePercent / calibratedSamplePercent)))
+            : observed;
+        calibrated = true;
+        usedRunCalibration = true;
+      } else {
+        ratio = proportionalRatio;
+      }
+    }
+
+    const estRows =
+      step.role === 'truncate' ? 0 : sourceRows != null ? scaleCount(sourceRows, ratio) : null;
+    const estBytes =
+      step.role === 'truncate' ? 0 : sourceBytes != null ? scaleCount(sourceBytes, ratio) : null;
+
+    if (sourceRows != null) {
+      sumSourceRows += sourceRows;
+      anySourceRows = true;
+    }
+    if (estRows != null) {
+      sumOutputRows += estRows;
+      anyOutputRows = true;
+    }
+    if (sourceBytes != null) {
+      sumSourceBytes += sourceBytes;
+      anySourceBytes = true;
+    }
+    if (estBytes != null) {
+      sumOutputBytes += estBytes;
+      anyOutputBytes = true;
+    }
+
+    return {
+      schema_name: step.schema_name,
+      table_name: step.table_name,
+      table_ref: step.table_ref,
+      wave_index: step.wave_index,
+      mode: step.mode,
+      role: step.role,
+      source_rows: sourceRows,
+      source_bytes: sourceBytes,
+      estimated_output_rows: estRows,
+      estimated_output_bytes: estBytes,
+      row_retention_pct: ratioToPct(ratio),
+      calibrated,
+    };
+  });
+
+  const isEmpty = tables.length === 0;
+  const totalSourceRows = isEmpty ? 0 : anySourceRows ? sumSourceRows : null;
+  const totalOutputRows = isEmpty ? 0 : anyOutputRows ? sumOutputRows : null;
+  const totalSourceBytes = isEmpty ? 0 : anySourceBytes ? sumSourceBytes : null;
+  const totalOutputBytes = isEmpty ? 0 : anyOutputBytes ? sumOutputBytes : null;
+
+  const calcReduction = (src: number | null, out: number | null): number | null => {
+    if (src == null || out == null) return null;
+    if (src === 0) return 0;
+    return ratioToPct(1 - Math.min(out, src) / src);
+  };
+
+  const caveats: string[] = [];
+  if (hasRootPredicate) {
+    caveats.push(
+      'Root filter predicate is active: row and byte estimates are approximations because predicate selectivity is not evaluated against source backup pages.',
+    );
+  }
+  if (!snapshotId || catalogTables.length === 0) {
+    caveats.push(
+      'No discovered catalog snapshot statistics are available for this connection; row and byte totals are unknown until discovery completes.',
+    );
+  } else if (missingStatsTables.length > 0) {
+    const count = missingStatsTables.length;
+    const previewNames = missingStatsTables.slice(0, 3).join(', ');
+    const suffix = count > 3 ? ` and ${count - 3} more` : '';
+    caveats.push(
+      `Partial catalog coverage: ${count} table${count === 1 ? '' : 's'} (${previewNames}${suffix}) ${count === 1 ? 'is' : 'are'} missing row or byte statistics and ${count === 1 ? 'is' : 'are'} excluded from totals rather than counted as 0.`,
+    );
+  }
+
+  const provenance: SubsetEstimateProvenance = usedRunCalibration
+    ? 'run_calibrated'
+    : 'catalog_heuristic';
+
+  return {
+    policy_id: policyId,
+    snapshot_id: snapshotId,
+    provenance,
+    calibrated_run_id: usedRunCalibration ? calibratedRunId : null,
+    subsetting_enabled: Boolean(subsetting),
+    total_source_rows: totalSourceRows,
+    total_estimated_output_rows: totalOutputRows,
+    total_source_bytes: totalSourceBytes,
+    total_estimated_output_bytes: totalOutputBytes,
+    row_reduction_pct: calcReduction(totalSourceRows, totalOutputRows),
+    byte_reduction_pct: calcReduction(totalSourceBytes, totalOutputBytes),
+    tables_with_missing_stats: missingStatsTables.length,
+    wave_count: waveCount,
+    tables,
+    caveats,
   };
 }
 
@@ -5605,6 +5858,59 @@ export const handlers: HttpHandler[] = [
     return summary;
   }),
 
+  route('post', '/policies/{id}/subset-estimate', async ({ params, request, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const policy = state.policies.find((p) => p.id === params.id);
+    if (!policy) throw notFound('policy', params.id ?? '');
+    const body = await jsonBody<PolicySubsetEstimateRequest>(request);
+
+    let snapshotId: string | null;
+    if (body.snapshot_id) {
+      const snap = state.snapshots.find((s) => s.id === body.snapshot_id);
+      if (!snap) throw notFound('snapshot', body.snapshot_id);
+      if (snap.connection_id !== policy.connection_id) {
+        throw validation(
+          `snapshot \`${body.snapshot_id}\` does not belong to policy connection \`${policy.connection_id}\``,
+        );
+      }
+      snapshotId = snap.id;
+    } else {
+      const connSnaps = state.snapshots
+        .filter((s) => s.connection_id === policy.connection_id)
+        .sort((a, b) => b.discovered_at.localeCompare(a.discovered_at));
+      snapshotId = connSnaps[0]?.id ?? null;
+    }
+
+    let resolvedDefinition: PolicyDefinition;
+    if (body.definition) {
+      resolvedDefinition = body.definition;
+    } else if (body.version != null) {
+      const ver = state.policyVersions.find(
+        (v) => v.policy_id === policy.id && v.version === body.version,
+      );
+      if (!ver) throw notFound('policy_version', `${policy.id}:v${body.version}`);
+      resolvedDefinition = ver.definition;
+    } else if (policy.latest_version > 0) {
+      const latestVer = state.policyVersions.find(
+        (v) => v.policy_id === policy.id && v.version === policy.latest_version,
+      );
+      resolvedDefinition = latestVer?.definition ?? { tables: [] };
+    } else {
+      resolvedDefinition = { tables: [] };
+    }
+
+    if (body.subsetting !== undefined && body.subsetting !== null) {
+      resolvedDefinition = { ...resolvedDefinition, subsetting: body.subsetting };
+    }
+
+    return computeMockSubsetEstimate(
+      policy.id,
+      policy.connection_id,
+      snapshotId,
+      resolvedDefinition,
+    );
+  }),
+
   // ---- Transform presets ----
   route('get', '/transform-presets', ({ caller }) => {
     requirePermission(caller, 'catalog:read');
@@ -6613,14 +6919,26 @@ export const handlers: HttpHandler[] = [
         : `${c.schema_name}.${c.table_name}`;
       warnings.push(`${c.severity} schema drift (${c.change_kind}): ${target} [${c.id}]`);
     }
+    const connSnaps = state.snapshots
+      .filter((s) => s.connection_id === pipeline.connection_id)
+      .sort((a, b) => b.discovered_at.localeCompare(a.discovered_at));
+    const latestSnapId = connSnaps[0]?.id ?? null;
+    const estimate = computeMockSubsetEstimate(
+      pipeline.policy_id,
+      pipeline.connection_id,
+      latestSnapId,
+      pv.definition,
+    );
     return {
       pipeline_id: pipeline.id,
       read_mode: 'selective' as const,
       partition_count: specs.length,
       partition_ids: specs.map((s) => s.partitionId),
-      estimated_rows: specs.length * 26_000,
-      estimated_bytes: specs.length * 26_000 * 96,
+      estimated_rows: estimate.total_estimated_output_rows ?? 0,
+      estimated_bytes: estimate.total_estimated_output_bytes ?? 0,
       warnings,
+      provenance: estimate.provenance,
+      caveats: estimate.caveats,
     };
   }),
   route(

@@ -1,3 +1,4 @@
+import { useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -11,6 +12,7 @@ import { createInitialMockState, PERMISSION_CATALOG, toProfile } from '../mocks/
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 import { RolesTab } from './user-management/RolesTab';
+import { ConcurrentUpdateBanner } from './user-management/shared';
 import { UsersTab } from './user-management/UsersTab';
 
 async function openMoreMenu(user: ReturnType<typeof userEvent.setup>, card: HTMLElement) {
@@ -1477,5 +1479,191 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await user.keyboard('{Enter}');
     expect(document.activeElement).not.toBe(document.body);
     expect(permissionSelect).toHaveFocus();
+  });
+
+  it('restores focus via restoreFocusTo or #main-content when ConcurrentUpdateBanner unmounts', async () => {
+    const user = userEvent.setup();
+
+    function BannerHarness({ withTarget }: { withTarget: boolean }) {
+      const [show, setShow] = useState(true);
+      const targetRef = useRef<HTMLInputElement | null>(null);
+      return (
+        <LiveAnnouncerProvider>
+          <main id="main-content" tabIndex={-1}>
+            <input ref={targetRef} aria-label="Target field" />
+            {show && (
+              <ConcurrentUpdateBanner
+                testId="standalone-conflict-banner"
+                message="Another admin updated this record."
+                onReloadLatest={() => setShow(false)}
+                onKeepEdits={() => setShow(false)}
+                restoreFocusTo={withTarget ? targetRef : undefined}
+              />
+            )}
+          </main>
+        </LiveAnnouncerProvider>
+      );
+    }
+
+    // With restoreFocusTo: Reload latest restores focus to targetRef.
+    const withRef = render(<BannerHarness withTarget={true} />);
+    const reloadBtn = screen.getByRole('button', { name: /reload latest/i });
+    reloadBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.queryByTestId('standalone-conflict-banner')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Target field')).toHaveFocus();
+    withRef.unmount();
+
+    // Without restoreFocusTo: Keep my edits falls back to #main-content.
+    render(<BannerHarness withTarget={false} />);
+    const keepBtn = screen.getByRole('button', { name: /keep my edits/i });
+    keepBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.queryByTestId('standalone-conflict-banner')).not.toBeInTheDocument();
+    expect(document.getElementById('main-content')).toHaveFocus();
+  });
+
+  it('restores focus on role-conflict-banner, role-deleted-banner, user-conflict-banner, pinned-editing-user-banner, and UsersTab EmptyState reset', async () => {
+    const user = userEvent.setup();
+
+    // 1. RolesTab: role-conflict-banner (Keep my edits & Reload latest) and role-deleted-banner (Return to roles).
+    const roleState = createInitialMockState();
+    const customRole: RoleRecord = {
+      id: '00000000-0000-4000-8020-000000000077',
+      name: 'focus_auditor',
+      display_name: 'Focus Auditor',
+      description: 'Initial description',
+      built_in: false,
+      permissions: ['catalog:read', 'audit:read'],
+      user_count: 0,
+      created_at: '2026-11-01T10:00:00Z',
+      updated_at: '2026-11-01T10:00:00Z',
+    };
+    let currentRoles: RoleRecord[] = [...roleState.roles, customRole];
+    server.use(http.get(`${API_BASE}/roles`, () => HttpResponse.json(currentRoles)));
+    const rolesQueryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    const rolesView = render(
+      <LiveAnnouncerProvider>
+        <QueryClientProvider client={rolesQueryClient}>
+          <main id="main-content" tabIndex={-1}>
+            <RolesTab permissions={PERMISSION_CATALOG} />
+          </main>
+        </QueryClientProvider>
+      </LiveAnnouncerProvider>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: /focus auditor/i }));
+    const roleForm = screen.getByRole('form', { name: /edit role focus_auditor/i });
+    const roleDisplayInput = within(roleForm).getByLabelText(/display name/i);
+    await user.type(roleDisplayInput, ' Draft');
+
+    currentRoles = currentRoles.map((r) =>
+      r.id === customRole.id ? { ...r, description: 'Server update 1' } : r,
+    );
+    await act(async () => {
+      await rolesQueryClient.invalidateQueries({ queryKey: ['roles'] });
+    });
+
+    const roleConflict1 = await screen.findByTestId('role-conflict-banner');
+    const keepRoleBtn = within(roleConflict1).getByRole('button', { name: /keep my edits/i });
+    keepRoleBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(roleDisplayInput).toHaveFocus();
+
+    currentRoles = currentRoles.map((r) =>
+      r.id === customRole.id ? { ...r, description: 'Server update 2' } : r,
+    );
+    await act(async () => {
+      await rolesQueryClient.invalidateQueries({ queryKey: ['roles'] });
+    });
+
+    const roleConflict2 = await screen.findByTestId('role-conflict-banner');
+    const reloadRoleBtn = within(roleConflict2).getByRole('button', { name: /reload latest/i });
+    reloadRoleBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(roleDisplayInput).toHaveFocus();
+
+    // Deleted role banner Return to roles restores focus to the Roles heading.
+    await user.type(roleDisplayInput, ' unsaved');
+    currentRoles = currentRoles.filter((r) => r.id !== customRole.id);
+    await act(async () => {
+      await rolesQueryClient.invalidateQueries({ queryKey: ['roles'] });
+    });
+    const deletedBanner = await screen.findByTestId('role-deleted-banner');
+    const returnBtn = within(deletedBanner).getByRole('button', { name: /return to roles/i });
+    returnBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      screen.getByRole('heading', { name: /role definitions & permission matrix/i }),
+    ).toHaveFocus();
+    rolesView.unmount();
+
+    // 2. UsersTab: user-conflict-banner, pinned-editing-user-banner Clear filter, and EmptyState Reset filters.
+    const userState = createInitialMockState();
+    let currentUsers: UserProfile[] = userState.users.map((u) => toProfile(u, userState));
+    const alexId = currentUsers.find((u) => u.username === 'alex.steward')!.id;
+    const adminUser = currentUsers.find((u) => u.username === 'casey.admin')!;
+    server.use(
+      http.get(`${API_BASE}/users`, () => HttpResponse.json(currentUsers)),
+      http.get(`${API_BASE}/roles`, () => HttpResponse.json(userState.roles)),
+    );
+    const usersQueryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <LiveAnnouncerProvider>
+        <QueryClientProvider client={usersQueryClient}>
+          <main id="main-content" tabIndex={-1}>
+            <UsersTab
+              currentUserId={adminUser.id}
+              callerPermissions={adminUser.permissions}
+              permissions={PERMISSION_CATALOG}
+            />
+          </main>
+        </QueryClientProvider>
+      </LiveAnnouncerProvider>,
+    );
+
+    const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
+    await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
+    const userEditForm = within(alexCard).getByRole('form', {
+      name: /edit access for alex\.steward/i,
+    });
+    const userDisplayInput = within(userEditForm).getByLabelText(/display name/i);
+    await user.type(userDisplayInput, ' Local');
+
+    // Trigger user-conflict-banner and resolve with Keep my edits.
+    currentUsers = currentUsers.map((u) =>
+      u.id === alexId ? { ...u, display_name: 'Alex Concurrent' } : u,
+    );
+    await act(async () => {
+      await usersQueryClient.invalidateQueries({ queryKey: ['users'] });
+    });
+    const userConflict = await screen.findByTestId('user-conflict-banner');
+    const keepUserBtn = within(userConflict).getByRole('button', { name: /keep my edits/i });
+    keepUserBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(userDisplayInput).toHaveFocus();
+
+    // Filter out the dirty edited user to show pinned-editing-user-banner, then activate Clear filter.
+    const searchInput = screen.getByRole('searchbox', { name: /search users/i });
+    await user.type(searchInput, 'casey');
+    const pinnedBanner = await screen.findByTestId('pinned-editing-user-banner');
+    const clearFilterBtn = within(pinnedBanner).getByRole('button', { name: /clear filter/i });
+    clearFilterBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(searchInput).toHaveFocus();
+
+    // Close the editor and filter to zero matches to show EmptyState Reset filters.
+    await user.click(within(alexCard).getByRole('button', { name: /close editor/i }));
+    const discardDialog = screen.queryByRole('dialog');
+    if (discardDialog) {
+      await user.click(within(discardDialog).getByRole('button', { name: /discard/i }));
+    }
+    await user.type(searchInput, 'no-such-user-xyz');
+    const resetFiltersBtn = screen.getByRole('button', { name: /reset filters/i });
+    resetFiltersBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(searchInput).toHaveFocus();
   });
 });

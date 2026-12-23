@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState, type RefObject } from 'react';
 import { AlertTriangle, Info, Lock } from 'lucide-react';
-import { useListRemovalFocus } from '../../lib/useDismissFocusRestore';
+import { useDismissFocusRestore, useListRemovalFocus } from '../../lib/useDismissFocusRestore';
 import type {
   Permission,
   PermissionEffect,
@@ -559,6 +559,8 @@ export interface ConcurrentUpdateBannerProps {
   onKeepEdits: () => void;
   disabled?: boolean;
   testId?: string;
+  /** Optional element to focus when the banner unmounts after resolving a conflict; falls back to `#main-content`. */
+  restoreFocusTo?: RefObject<HTMLElement | null>;
 }
 
 export function ConcurrentUpdateBanner({
@@ -567,9 +569,14 @@ export function ConcurrentUpdateBanner({
   onKeepEdits,
   disabled = false,
   testId,
+  restoreFocusTo,
 }: ConcurrentUpdateBannerProps) {
   const announce = useLiveAnnounce();
   const announcedRef = useRef<string | null>(null);
+  const armFocusRestore = useDismissFocusRestore({
+    restoreOnUnmount: true,
+    returnFocusRef: restoreFocusTo,
+  });
 
   useEffect(() => {
     const announcement = `Updated by another admin. ${message}`;
@@ -578,6 +585,16 @@ export function ConcurrentUpdateBanner({
       announce(announcement);
     }
   }, [announce, message]);
+
+  const handleReloadLatest = () => {
+    armFocusRestore();
+    onReloadLatest();
+  };
+
+  const handleKeepEdits = () => {
+    armFocusRestore();
+    onKeepEdits();
+  };
 
   return (
     <div
@@ -596,14 +613,14 @@ export function ConcurrentUpdateBanner({
         <button
           type="button"
           disabled={disabled}
-          onClick={onReloadLatest}
+          onClick={handleReloadLatest}
           className="inline-flex min-h-8 items-center rounded-full bg-amber-700 px-3.5 py-1 text-xs font-semibold text-white hover:bg-amber-800 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
         >
           Reload latest
         </button>
         <OutlinedButton
           disabled={disabled}
-          onClick={onKeepEdits}
+          onClick={handleKeepEdits}
           className="min-h-8 rounded-full border-amber-400! bg-white! px-3.5 py-1 text-xs font-semibold text-amber-950! hover:bg-amber-100!"
         >
           Keep my edits

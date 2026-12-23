@@ -1000,6 +1000,31 @@ fn build_paths() -> Value {
         "/api/policies/{id}/privacy-summary",
         json!({ "post": privacy_summary_op }),
     );
+    let mut subset_estimate_op = op(
+        "estimatePolicySubset",
+        "policies",
+        "Compute stateless server-side subset row and byte volume estimates for a policy draft or version (catalog:read)",
+        true,
+        json!([id_param.clone()]),
+        Some(req_body("PolicySubsetEstimateRequest")),
+        "200",
+        ref_schema("PolicySubsetEstimateResponse"),
+    );
+    if let Some(responses) = subset_estimate_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "413".to_owned(),
+            json!({
+                "description": "Payload Too Large (subset estimate request body exceeds 1 MiB limit; empty body)"
+            }),
+        );
+    }
+    add(
+        "/api/policies/{id}/subset-estimate",
+        json!({ "post": subset_estimate_op }),
+    );
     let mut create_pipeline_op = op(
         "createPipeline",
         "pipelines",
@@ -3529,6 +3554,101 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "SubsetEstimateProvenance",
+        json!({ "type": "string", "enum": ["catalog_heuristic", "run_calibrated"] }),
+    );
+    add(
+        "SubsetEstimateRole",
+        json!({ "type": "string", "enum": ["root", "downstream", "upstream_lookup", "full", "truncate"] }),
+    );
+    add(
+        "PolicySubsetEstimateRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "definition": { "anyOf": [ref_schema("PolicyDefinition"), { "type": "null" }] },
+                "subsetting": { "anyOf": [ref_schema("PolicySubsettingConfig"), { "type": "null" }] },
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "version": { "type": ["integer", "null"], "minimum": 1 }
+            }
+        }),
+    );
+    add(
+        "TableSubsetEstimate",
+        json!({
+            "type": "object",
+            "required": [
+                "schema_name",
+                "table_name",
+                "table_ref",
+                "wave_index",
+                "mode",
+                "role",
+                "source_rows",
+                "source_bytes",
+                "estimated_output_rows",
+                "estimated_output_bytes",
+                "row_retention_pct",
+                "calibrated"
+            ],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "table_ref": { "type": "string" },
+                "wave_index": { "type": "integer", "minimum": 0 },
+                "mode": ref_schema("TableMode"),
+                "role": ref_schema("SubsetEstimateRole"),
+                "source_rows": { "type": ["integer", "null"], "minimum": 0 },
+                "source_bytes": { "type": ["integer", "null"], "minimum": 0 },
+                "estimated_output_rows": { "type": ["integer", "null"], "minimum": 0 },
+                "estimated_output_bytes": { "type": ["integer", "null"], "minimum": 0 },
+                "row_retention_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+                "calibrated": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "PolicySubsetEstimateResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "policy_id",
+                "snapshot_id",
+                "provenance",
+                "calibrated_run_id",
+                "subsetting_enabled",
+                "total_source_rows",
+                "total_estimated_output_rows",
+                "total_source_bytes",
+                "total_estimated_output_bytes",
+                "row_reduction_pct",
+                "byte_reduction_pct",
+                "tables_with_missing_stats",
+                "wave_count",
+                "tables",
+                "caveats"
+            ],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "provenance": ref_schema("SubsetEstimateProvenance"),
+                "calibrated_run_id": { "type": ["string", "null"], "format": "uuid" },
+                "subsetting_enabled": { "type": "boolean" },
+                "total_source_rows": { "type": ["integer", "null"], "minimum": 0 },
+                "total_estimated_output_rows": { "type": ["integer", "null"], "minimum": 0 },
+                "total_source_bytes": { "type": ["integer", "null"], "minimum": 0 },
+                "total_estimated_output_bytes": { "type": ["integer", "null"], "minimum": 0 },
+                "row_reduction_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+                "byte_reduction_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+                "tables_with_missing_stats": { "type": "integer", "minimum": 0 },
+                "wave_count": { "type": "integer", "minimum": 0 },
+                "tables": { "type": "array", "items": ref_schema("TableSubsetEstimate") },
+                "caveats": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
         "TablePrivacySummary",
         json!({
             "type": "object",
@@ -4018,7 +4138,17 @@ fn build_schemas() -> Value {
         "DryRunResponse",
         json!({
             "type": "object",
-            "required": ["pipeline_id", "read_mode", "partition_count", "estimated_bytes", "estimated_rows", "partition_ids", "warnings"],
+            "required": [
+                "pipeline_id",
+                "read_mode",
+                "partition_count",
+                "estimated_bytes",
+                "estimated_rows",
+                "partition_ids",
+                "warnings",
+                "provenance",
+                "caveats"
+            ],
             "properties": {
                 "pipeline_id": { "type": "string", "format": "uuid" },
                 "read_mode": ref_schema("PlannedReadMode"),
@@ -4026,7 +4156,9 @@ fn build_schemas() -> Value {
                 "estimated_bytes": { "type": "integer", "minimum": 0 },
                 "estimated_rows": { "type": "integer", "minimum": 0 },
                 "partition_ids": { "type": "array", "items": { "type": "string" } },
-                "warnings": { "type": "array", "items": { "type": "string" } }
+                "warnings": { "type": "array", "items": { "type": "string" } },
+                "provenance": ref_schema("SubsetEstimateProvenance"),
+                "caveats": { "type": "array", "items": { "type": "string" } }
             }
         }),
     );
