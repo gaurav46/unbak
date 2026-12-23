@@ -5,7 +5,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import * as hooksModule from '../api/hooks';
 import { setRunPollIntervalMs } from '../api/hooks';
-import type { ComplianceReport, LineageEdge, Pipeline, Run, RunPartition } from '../api/types';
+import type {
+  ComplianceReport,
+  LineageEdge,
+  Pipeline,
+  Run,
+  RunLogEntry,
+  RunPartition,
+} from '../api/types';
 import * as FormControlsModule from '../components/FormControls';
 import { publishMockRealtimePacket } from '../lib/realtime/mockRealtimeBus';
 import * as runMetricsModule from '../lib/runMetrics';
@@ -13,6 +20,7 @@ import * as runPartitionsModule from '../lib/runPartitions';
 import { PIPELINE_CLAIMS, PIPELINE_CLINICAL, POLICY_CLINICAL, POLICY_PROD } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
+import { setJobLogRenderObserver } from './PipelinesRunsScreen';
 
 function runListPage(
   runs: unknown[],
@@ -27,7 +35,10 @@ function runListPage(
 
 describe('PipelinesRunsScreen', () => {
   beforeEach(() => setRunPollIntervalMs(20));
-  afterEach(() => setRunPollIntervalMs(2000));
+  afterEach(() => {
+    setJobLogRenderObserver(null);
+    setRunPollIntervalMs(2000);
+  });
 
   it('preselects the highest approved policy version and blocks submission when no approved version exists', async () => {
     const user = userEvent.setup();
@@ -6781,6 +6792,221 @@ describe('PipelinesRunsScreen', () => {
     } finally {
       setIntervalSpy.mockRestore();
       vi.useRealTimers();
+    }
+  });
+
+  it('virtualizes multi-page job logs (< 40 mounted rows for 1,000 entries), measures wrapped rows without overlap, and isolates renders from RunDetail timers and search typing', async () => {
+    setRunPollIntervalMs(60_000);
+    const user = userEvent.setup({ delay: null });
+    const runId = '00000000-0000-4000-800c-000000009601';
+    const totalEntries = 1_000;
+    const pageSize = 200;
+
+    const allLogEntries: RunLogEntry[] = Array.from({ length: totalEntries }, (_, i) => ({
+      run_id: runId,
+      seq: i + 1,
+      timestamp: `2026-12-06T03:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}Z`,
+      level: i % 50 === 0 ? 'error' : i % 20 === 0 ? 'warn' : 'info',
+      partition_id: `dbo.Events#${i % 4}`,
+      attempt: 1,
+      stage: 'extract',
+      worker_id: 'worker-01',
+      message:
+        i === 0
+          ? 'Wrapped multi-line stack trace payload: line 1 / line 2 / line 3 across container width'
+          : `Structured synthetic log line #${i + 1}`,
+    }));
+
+    const activeRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'running',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000009601',
+          run_id: runId,
+          partition_id: 'dbo.Events#0',
+          table_schema: 'dbo',
+          table_name: 'Events',
+          spec: { kind: 'full_table' },
+          status: 'pending',
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: new Date(Date.now() + 60_000).toISOString(),
+          attempts: 1,
+          max_attempts: 3,
+          error_kind: 'timeout',
+          error_detail: 'Synthetic retry backoff',
+          write_manifest: null,
+        },
+      ],
+      rows_in: 10_000,
+      rows_out: 8_000,
+      bytes_written: 1_048_576,
+      partitions_completed: 0,
+      data_committed: false,
+      post_job_results: [],
+      partitions_total: 1,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T03:00:00Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage-9601',
+    };
+
+    const capturedTickCallbacks: Array<() => void> = [];
+    const realSetInterval = window.setInterval.bind(window);
+    const setIntervalSpy = vi.spyOn(window, 'setInterval').mockImplementation(((
+      handler: TimerHandler,
+      timeout?: number,
+    ) => {
+      if (timeout === 1_000 && typeof handler === 'function') {
+        capturedTickCallbacks.push(handler as () => void);
+      }
+      return realSetInterval(handler, timeout);
+    }) as typeof window.setInterval);
+
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement): DOMRect {
+        const seqAttr = this.getAttribute('data-log-seq');
+        if (seqAttr !== null) {
+          const height = seqAttr === '1' ? 96 : 34;
+          return {
+            x: 0,
+            y: 0,
+            width: 760,
+            height,
+            top: 0,
+            left: 0,
+            right: 760,
+            bottom: height,
+            toJSON: () => ({}),
+          };
+        }
+        return {
+          x: 0,
+          y: 0,
+          width: 0,
+          height: 0,
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          toJSON: () => ({}),
+        };
+      });
+
+    let panelRenders = 0;
+    let listRenders = 0;
+    setJobLogRenderObserver((component) => {
+      if (component === 'JobLogPanel') {
+        panelRenders += 1;
+      } else {
+        listRenders += 1;
+      }
+    });
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([activeRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(activeRun)),
+      http.get(`${API_BASE}/runs/${runId}/logs`, ({ request }) => {
+        const url = new URL(request.url);
+        const cursorParam = url.searchParams.get('cursor');
+        const cursor = cursorParam ? Number.parseInt(cursorParam, 10) : 0;
+        const slice = allLogEntries.slice(cursor, cursor + pageSize);
+        const nextCursor = cursor + slice.length < totalEntries ? cursor + slice.length : null;
+        return HttpResponse.json({
+          run_id: runId,
+          entries: slice,
+          total_retained: totalEntries,
+          total_matching: totalEntries,
+          dropped_count: 0,
+          truncated: false,
+          next_cursor: nextCursor,
+          available_partitions: ['dbo.Events#0', 'dbo.Events#1', 'dbo.Events#2', 'dbo.Events#3'],
+          available_attempts: [1],
+        });
+      }),
+    );
+
+    try {
+      renderAppAs('riley.operator', 'pipelines');
+      const runArticle = await screen.findByRole('article', { name: `Run ${runId}` });
+      await user.click(within(runArticle).getByRole('tab', { name: /^job log$/i }));
+
+      expect(
+        await within(runArticle).findByText(/Wrapped multi-line stack trace payload/i),
+      ).toBeInTheDocument();
+
+      // Load 4 additional 200-line pages to reach 1,000 retained entries in the panel.
+      for (let page = 2; page <= 5; page += 1) {
+        await user.click(within(runArticle).getByRole('button', { name: /load more logs/i }));
+        await waitFor(() => {
+          expect(
+            within(runArticle).getByText(
+              new RegExp(`Showing ${(page * pageSize).toLocaleString()} of 1,000 lines`),
+            ),
+          ).toBeInTheDocument();
+        });
+      }
+
+      const logsRegion = within(runArticle).getByRole('region', { name: 'Job execution logs' });
+      const initialRows = logsRegion.querySelectorAll<HTMLElement>('[data-log-seq]');
+      expect(initialRows.length).toBeGreaterThan(0);
+      expect(initialRows.length).toBeLessThan(40);
+      expect(
+        within(logsRegion).queryByText('Structured synthetic log line #500'),
+      ).not.toBeInTheDocument();
+
+      // Dynamic height measurement: seq 1 measured 96px, so seq 2 must start at >= 96px (no overlap).
+      const secondRow = logsRegion.querySelector<HTMLElement>('[data-log-seq="2"]');
+      expect(secondRow).not.toBeNull();
+      expect(secondRow?.style.transform).toBe('translateY(96px)');
+
+      // Scroll down to mid-stream (entry 500) and verify virtualized window updates while staying bounded.
+      logsRegion.scrollTop = 500 * 34;
+      fireEvent.scroll(logsRegion);
+
+      await waitFor(() => {
+        expect(
+          within(logsRegion).getByText('Structured synthetic log line #500'),
+        ).toBeInTheDocument();
+      });
+      expect(
+        within(logsRegion).queryByText(/Wrapped multi-line stack trace payload/i),
+      ).not.toBeInTheDocument();
+      const scrolledRows = logsRegion.querySelectorAll<HTMLElement>('[data-log-seq]');
+      expect(scrolledRows.length).toBeLessThan(40);
+
+      // Parent timer isolation: RunDetail's 1-second nowMs & countdownNowMs ticks must produce 0 JobLogPanel/JobLogList renders.
+      expect(capturedTickCallbacks.length).toBeGreaterThanOrEqual(2);
+      panelRenders = 0;
+      listRenders = 0;
+      for (let tick = 0; tick < 3; tick += 1) {
+        act(() => {
+          for (const cb of capturedTickCallbacks) {
+            cb();
+          }
+        });
+      }
+      expect(panelRenders).toBe(0);
+      expect(listRenders).toBe(0);
+
+      // Search keystroke isolation: typing into searchInput before debounce settles produces 0 JobLogList renders.
+      const searchInput = within(runArticle).getByLabelText(/search job logs/i);
+      panelRenders = 0;
+      listRenders = 0;
+      await user.type(searchInput, 'timeout');
+      expect(panelRenders).toBeGreaterThan(0);
+      expect(listRenders).toBe(0);
+    } finally {
+      rectSpy.mockRestore();
+      setIntervalSpy.mockRestore();
     }
   });
 });

@@ -5551,6 +5551,141 @@ function RunDetail({
   );
 }
 
+const JOB_LOG_ROW_ESTIMATE_PX = 34;
+const EMPTY_RUN_LOG_ENTRIES: readonly RunLogEntry[] = [];
+
+type JobLogRenderObserver = (component: 'JobLogPanel' | 'JobLogList') => void;
+let jobLogRenderObserver: JobLogRenderObserver | null = null;
+
+/**
+ * Registers a render observer for JobLogPanel and JobLogList performance regression tests.
+ * @testOnly
+ */
+export function setJobLogRenderObserver(observer: JobLogRenderObserver | null): void {
+  jobLogRenderObserver = observer;
+}
+
+interface JobLogRowProps {
+  entry: RunLogEntry;
+  rowIndex: number;
+  start: number;
+  measureRef: (node: HTMLDivElement | null) => void;
+}
+
+const JobLogRow = memo(function JobLogRow({ entry, rowIndex, start, measureRef }: JobLogRowProps) {
+  const isError = entry.level === 'error';
+  const isWarn = entry.level === 'warn';
+  const rowClass = isError
+    ? 'bg-rose-50/90 hover:bg-rose-100/60'
+    : isWarn
+      ? 'bg-amber-50/60 hover:bg-amber-50/90'
+      : 'hover:bg-slate-100/70';
+  const levelBadgeClass = isError
+    ? 'bg-rose-100 border border-rose-200 text-rose-800'
+    : isWarn
+      ? 'bg-amber-100 border border-amber-200 text-amber-900'
+      : 'bg-slate-200/80 text-slate-700';
+  const partitionBadgeClass = isError
+    ? 'bg-white border border-rose-200 text-rose-800'
+    : isWarn
+      ? 'bg-white border border-amber-200 text-slate-700'
+      : 'bg-white border border-slate-200 text-slate-600';
+
+  return (
+    <div
+      ref={measureRef}
+      data-index={rowIndex}
+      data-log-seq={entry.seq}
+      style={{
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        width: '100%',
+        transform: `translateY(${start}px)`,
+      }}
+      className={`flex items-baseline gap-2.5 border-b border-slate-200/70 px-3 py-1.5 ${rowClass}`}
+    >
+      <span className={`shrink-0 tabular-nums ${isError ? 'text-rose-800/80' : 'text-slate-500'}`}>
+        {entry.timestamp}
+      </span>
+      <span
+        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${levelBadgeClass}`}
+      >
+        {entry.level}
+      </span>
+      <span className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] ${partitionBadgeClass}`}>
+        {entry.partition_id} · #{entry.attempt}
+      </span>
+      <span
+        className={
+          isError
+            ? 'min-w-0 text-rose-900 font-medium break-words'
+            : isWarn
+              ? 'min-w-0 text-amber-950 break-words'
+              : 'min-w-0 text-slate-800 break-words'
+        }
+      >
+        {entry.message}
+      </span>
+    </div>
+  );
+});
+
+interface JobLogListProps {
+  entries: readonly RunLogEntry[];
+}
+
+const JobLogList = memo(function JobLogList({ entries }: JobLogListProps) {
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    jobLogRenderObserver?.('JobLogList');
+  });
+
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
+  const rowVirtualizer = useVirtualizer({
+    count: entries.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => JOB_LOG_ROW_ESTIMATE_PX,
+    overscan: 6,
+    initialRect: { width: 760, height: 420 },
+    getItemKey: (index) => entries[index]?.seq ?? index,
+    measureElement: (element) => {
+      const height = element.getBoundingClientRect().height;
+      return height > 0 ? height : JOB_LOG_ROW_ESTIMATE_PX;
+    },
+    observeElementRect: observeElementRectWithFallback,
+  });
+
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const totalHeight = rowVirtualizer.getTotalSize();
+
+  return (
+    <ScrollableRegion
+      ref={scrollContainerRef}
+      axis="both"
+      ariaLabel="Job execution logs"
+      className="max-h-[420px] rounded-lg border border-slate-200 bg-slate-50/80 font-mono text-xs leading-relaxed"
+    >
+      <div className="relative min-w-[640px]" style={{ height: `${totalHeight}px` }}>
+        {virtualRows.map((virtualRow) => {
+          const entry = entries[virtualRow.index];
+          if (!entry) return null;
+          return (
+            <JobLogRow
+              key={entry.seq}
+              entry={entry}
+              rowIndex={virtualRow.index}
+              start={virtualRow.start}
+              measureRef={rowVirtualizer.measureElement}
+            />
+          );
+        })}
+      </div>
+    </ScrollableRegion>
+  );
+});
+
 interface JobLogPanelProps {
   run: Run;
 }
@@ -5578,6 +5713,10 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
     filterKey: string;
     message: string;
   } | null>(null);
+
+  useEffect(() => {
+    jobLogRenderObserver?.('JobLogPanel');
+  });
 
   const parsedAttempt = attemptFilter ? Number.parseInt(attemptFilter, 10) : undefined;
   const activeFilters = {
@@ -5635,25 +5774,31 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
     return [...set].sort((a, b) => a - b);
   }, [availableAttempts, runPartitions]);
 
-  const allEntries = (() => {
-    const firstPage = data?.entries ?? [];
-    if (!activeAppendedPages || activeAppendedPages.entries.length === 0) {
+  const firstPageEntries = data?.entries;
+  const activeAppendedEntries = activeAppendedPages?.entries;
+  const allEntries = useMemo(() => {
+    const firstPage = firstPageEntries ?? EMPTY_RUN_LOG_ENTRIES;
+    if (!activeAppendedEntries || activeAppendedEntries.length === 0) {
       return firstPage;
     }
     const seen = new Set(firstPage.map((e) => e.seq));
     const merged = [...firstPage];
-    for (const entry of activeAppendedPages.entries) {
+    for (const entry of activeAppendedEntries) {
       if (!seen.has(entry.seq)) {
         seen.add(entry.seq);
         merged.push(entry);
       }
     }
     return merged;
-  })();
+  }, [firstPageEntries, activeAppendedEntries]);
 
-  const lastLoadedSeq = allEntries.reduce<number | null>(
-    (max, entry) => (max === null || entry.seq > max ? entry.seq : max),
-    null,
+  const lastLoadedSeq = useMemo(
+    () =>
+      allEntries.reduce<number | null>(
+        (max, entry) => (max === null || entry.seq > max ? entry.seq : max),
+        null,
+      ),
+    [allEntries],
   );
   const nextCursor = activeAppendedPages
     ? activeAppendedPages.nextCursor
@@ -5774,7 +5919,11 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
               value={searchInput}
               onChange={(e) => {
                 setSearchInput(e.target.value);
-                resetPagination();
+                if (appendedPages && appendedPages.filterKey !== activeFilterKey) {
+                  setAppendedPages(null);
+                }
+                setLoadMoreError(null);
+                setTailStatus(null);
               }}
               placeholder="Search logs…"
               className="w-52 pl-8 pr-2.5 py-1.5 text-xs"
@@ -5824,68 +5973,7 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
         />
       ) : (
         <>
-          <ScrollableRegion
-            axis="both"
-            ariaLabel="Job execution logs"
-            className="max-h-[420px] rounded-lg border border-slate-200 bg-slate-50/80 font-mono text-xs leading-relaxed"
-          >
-            <div className="divide-y divide-slate-200/70 min-w-[640px]">
-              {allEntries.map((entry) => {
-                const isError = entry.level === 'error';
-                const isWarn = entry.level === 'warn';
-                const rowClass = isError
-                  ? 'bg-rose-50/90 hover:bg-rose-100/60'
-                  : isWarn
-                    ? 'bg-amber-50/60 hover:bg-amber-50/90'
-                    : 'hover:bg-slate-100/70';
-                const levelBadgeClass = isError
-                  ? 'bg-rose-100 border border-rose-200 text-rose-800'
-                  : isWarn
-                    ? 'bg-amber-100 border border-amber-200 text-amber-900'
-                    : 'bg-slate-200/80 text-slate-700';
-                const partitionBadgeClass = isError
-                  ? 'bg-white border border-rose-200 text-rose-800'
-                  : isWarn
-                    ? 'bg-white border border-amber-200 text-slate-700'
-                    : 'bg-white border border-slate-200 text-slate-600';
-                return (
-                  <div
-                    key={entry.seq}
-                    className={`flex items-baseline gap-2.5 px-3 py-1.5 ${rowClass}`}
-                  >
-                    <span
-                      className={`shrink-0 tabular-nums ${
-                        isError ? 'text-rose-800/80' : 'text-slate-500'
-                      }`}
-                    >
-                      {entry.timestamp}
-                    </span>
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${levelBadgeClass}`}
-                    >
-                      {entry.level}
-                    </span>
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] ${partitionBadgeClass}`}
-                    >
-                      {entry.partition_id} · #{entry.attempt}
-                    </span>
-                    <span
-                      className={
-                        isError
-                          ? 'text-rose-900 font-medium break-words'
-                          : isWarn
-                            ? 'text-amber-950 break-words'
-                            : 'text-slate-800 break-words'
-                      }
-                    >
-                      {entry.message}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          </ScrollableRegion>
+          <JobLogList entries={allEntries} />
 
           {activeLoadMoreError && (
             <div
