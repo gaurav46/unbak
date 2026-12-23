@@ -175,10 +175,15 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
       subheader: 'Live Sync · Offline',
       tooltipTransport: 'SharedWorker WS',
       expectedCopy: [
-        /Live updates are offline\./i,
-        /Check that the unbak server is running and reload if needed\./i,
+        /Live updates are offline/i,
+        /Your active session stays signed in\. Check that the unbak server is running and retry live sync\./i,
       ],
-      unexpectedCopy: [/Connected and listening for live updates/i, /SharedWorker WS/i],
+      unexpectedCopy: [
+        /reload/i,
+        /REST API reachable/i,
+        /Connected and listening for live updates/i,
+        /SharedWorker WS/i,
+      ],
     },
   ])(
     'renders user-friendly header label and empty-state copy for $state ($transport)',
@@ -234,6 +239,68 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
     const retryButton = within(dialog).getByRole('button', { name: /retry connection/i });
     await user.click(retryButton);
 
+    expect(retryConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it('invokes retryConnection when clicking Retry connection in the disconnected empty popover', async () => {
+    const user = userEvent.setup();
+    const retryConnection = vi.fn();
+
+    render(
+      <RealtimeTestProviders
+        connectionState="disconnected"
+        transportKind="shared-worker"
+        actionOverrides={{ retryConnection }}
+      >
+        <RealtimeHeaderControls onNavigate={vi.fn()} />
+      </RealtimeTestProviders>,
+    );
+
+    const badge = screen.getByRole('group', { name: 'Live sync status: disconnected' });
+    expect(badge).toHaveTextContent('Offline');
+
+    await user.click(screen.getByRole('button', { name: /^live notifications$/i }));
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    expect(within(dialog).getByText(/your active session stays signed in/i)).toBeInTheDocument();
+    expect(within(dialog).queryByText(/reload/i)).not.toBeInTheDocument();
+    expect(within(dialog).queryByText(/REST API reachable/i)).not.toBeInTheDocument();
+
+    const retryButton = within(dialog).getByRole('button', { name: /retry connection/i });
+    await user.click(retryButton);
+
+    expect(retryConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders an offline recovery banner with Retry connection above populated feed items when disconnected', async () => {
+    const user = userEvent.setup();
+    const retryConnection = vi.fn();
+
+    render(
+      <RealtimeTestProviders
+        connectionState="disconnected"
+        transportKind="shared-worker"
+        feedOverrides={{
+          feed: [{ event: SAMPLE_EVENT, read: false }],
+          unreadCount: 1,
+        }}
+        actionOverrides={{ retryConnection }}
+      >
+        <RealtimeHeaderControls onNavigate={vi.fn()} />
+      </RealtimeTestProviders>,
+    );
+
+    await user.click(screen.getByRole('button', { name: /live notifications \(1 unread\)/i }));
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+
+    const bannerHeading = within(dialog).getByText(/live updates are offline/i);
+    const feedItem = within(dialog).getByText(SAMPLE_EVENT.summary);
+    expect(within(dialog).getByText(/your active session stays signed in/i)).toBeInTheDocument();
+    expect(within(dialog).queryByText(/REST API reachable/i)).not.toBeInTheDocument();
+    expect(
+      bannerHeading.compareDocumentPosition(feedItem) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    await user.click(within(dialog).getByRole('button', { name: /retry connection/i }));
     expect(retryConnection).toHaveBeenCalledTimes(1);
   });
 
@@ -580,5 +647,119 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
       { screen: 'security', params: { tab: 'pqc' } },
       expect.any(Object),
     );
+  });
+
+  it('marks clicked toast events read and decrements unreadCount while keeping close-button dismissals unread', async () => {
+    const user = userEvent.setup();
+    const onNavigate = vi.fn();
+    const markReadSpy = vi.fn();
+    const dismissToastSpy = vi.fn();
+
+    function StatefulToastAndBellHarness() {
+      const [feed, setFeed] = useState<readonly LiveNotificationItem[]>([
+        { event: PQC_ROTATED_EVENT, read: false },
+        { event: SAMPLE_EVENT, read: false },
+      ]);
+      const [toasts, setToasts] = useState<readonly RealtimeEvent[]>([
+        PQC_ROTATED_EVENT,
+        SAMPLE_EVENT,
+      ]);
+      const unreadCount = feed.reduce((acc, item) => acc + (item.read ? 0 : 1), 0);
+
+      const markRead = (eventId: string) => {
+        markReadSpy(eventId);
+        setFeed((prev) =>
+          prev.map((item) => (item.event.id === eventId ? { ...item, read: true } : item)),
+        );
+      };
+
+      const dismissToast = (eventId: string) => {
+        dismissToastSpy(eventId);
+        setToasts((prev) => prev.filter((item) => item.id !== eventId));
+      };
+
+      return (
+        <RealtimeTestProviders
+          connectionState="connected"
+          feedOverrides={{ feed, unreadCount }}
+          toasts={toasts}
+          actionOverrides={{ markRead, dismissToast }}
+        >
+          <RealtimeHeaderControls onNavigate={onNavigate} />
+          <RealtimeToastStack onNavigate={onNavigate} />
+        </RealtimeTestProviders>
+      );
+    }
+
+    render(<StatefulToastAndBellHarness />);
+
+    expect(
+      screen.getByRole('button', { name: /live notifications \(2 unread\)/i }),
+    ).toBeInTheDocument();
+
+    // Clicking "View in Approvals" marks the event read, dismisses the toast, and decrements unreadCount.
+    await user.click(screen.getByRole('button', { name: /view in approvals/i }));
+    expect(markReadSpy).toHaveBeenCalledWith(SAMPLE_EVENT.id);
+    expect(dismissToastSpy).toHaveBeenCalledWith(SAMPLE_EVENT.id);
+    expect(onNavigate).toHaveBeenCalledWith(
+      { screen: 'approvals', params: { versionId: SAMPLE_EVENT.resource_id } },
+      expect.any(Object),
+    );
+    expect(
+      screen.getByRole('button', { name: /live notifications \(1 unread\)/i }),
+    ).toBeInTheDocument();
+
+    // Clicking the toast close X button dismisses the toast without marking the item read.
+    await user.click(
+      screen.getByRole('button', { name: `Dismiss notification: ${PQC_ROTATED_EVENT.summary}` }),
+    );
+    expect(dismissToastSpy).toHaveBeenCalledWith(PQC_ROTATED_EVENT.id);
+    expect(markReadSpy).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByRole('button', { name: /live notifications \(1 unread\)/i }),
+    ).toBeInTheDocument();
+
+    // Opening the Live Activity popover confirms the X-dismissed item is still unread while the clicked toast is read.
+    await user.click(screen.getByRole('button', { name: /live notifications \(1 unread\)/i }));
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    expect(
+      within(dialog).getByRole('button', { name: `Mark read: ${PQC_ROTATED_EVENT.summary}` }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole('button', { name: `Mark read: ${SAMPLE_EVENT.summary}` }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('waits to mark a clicked toast read until deferred navigation completes', async () => {
+    const user = userEvent.setup();
+    const markReadSpy = vi.fn();
+    const dismissToastSpy = vi.fn();
+    let completeNavigation: (() => void) | undefined;
+    const onNavigate = vi.fn((_route, options?: { onComplete?: () => void }) => {
+      completeNavigation = options?.onComplete;
+      return false;
+    });
+
+    render(
+      <RealtimeTestProviders
+        connectionState="connected"
+        feedOverrides={{
+          feed: [{ event: SAMPLE_EVENT, read: false }],
+          unreadCount: 1,
+        }}
+        toasts={[SAMPLE_EVENT]}
+        actionOverrides={{ markRead: markReadSpy, dismissToast: dismissToastSpy }}
+      >
+        <RealtimeToastStack onNavigate={onNavigate} />
+      </RealtimeTestProviders>,
+    );
+
+    await user.click(screen.getByRole('button', { name: /view in approvals/i }));
+    expect(markReadSpy).not.toHaveBeenCalled();
+    expect(dismissToastSpy).not.toHaveBeenCalled();
+
+    completeNavigation?.();
+    expect(markReadSpy).toHaveBeenCalledWith(SAMPLE_EVENT.id);
+    expect(dismissToastSpy).toHaveBeenCalledWith(SAMPLE_EVENT.id);
   });
 });

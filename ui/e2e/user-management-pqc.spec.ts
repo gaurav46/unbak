@@ -118,7 +118,14 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
     await expect(page.getByText(/audit signatures verified locally in browser/i)).toBeVisible();
 
     // 4. Sign out and sign in as the newly provisioned custom-role user `taylor.auditor` (using rotated ML-KEM-768 v2!).
-    await page.getByRole('button', { name: /sign out/i }).click();
+    await page
+      .getByRole('region', { name: /signed-in user/i })
+      .getByRole('button', { name: /account menu$/i })
+      .click();
+    await page
+      .getByRole('menu', { name: /^account menu$/i })
+      .getByRole('menuitem', { name: /sign out/i })
+      .click();
     await page.getByRole('button', { name: /security details/i }).click();
     await expect(page.getByText('pqc-kem-v2')).toBeVisible();
     await page.getByLabel('Username').fill('taylor.auditor');

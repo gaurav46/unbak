@@ -8,12 +8,12 @@
  * The `--md-*` roles below are the single source of truth for colour. Light (the default) sits
  * on a white surface; dark applies when `<html data-theme="dark">` (see `context/ThemeContext`).
  *
- * The Tailwind palette the screens use (slate, indigo, emerald, amber, rose, sky, white) is
- * remapped onto these roles in `@theme inline`, so every screen follows the active theme without
+ * The Tailwind palette the screens use (slate, indigo, emerald, amber, rose, sky, violet, white)
+ * is remapped onto these roles in `@theme inline`, so every screen follows the active theme without
  * per-screen `dark:` variants:
  *   slate   -> neutral surfaces, dividers, outlines and text
  *   indigo  -> primary (teal)
- *   emerald -> success, amber -> warning, rose -> error, sky -> tertiary (info)
+ *   emerald -> success, amber -> warning, rose -> error, sky -> tertiary (info), violet -> accent
  *   white   -> the card surface. Strong fills (indigo-600, rose-600, slate-900, …) invert in dark,
  *              so `text-white` on them stays readable in both themes.
  * New code can use the semantic names (`bg-surface`, `text-on-surface-variant`, `bg-primary`, …).
@@ -79,6 +79,13 @@
   --md-tertiary-border: #b5d3f2;
   --md-tertiary: #265d8a;
   --md-on-tertiary-container: #1f4562;
+
+  --md-accent-tint: #f5f3ff;
+  --md-accent-container: #ede9fe;
+  --md-accent-border: #ddd6fe;
+  --md-accent-soft: #8b5cf6;
+  --md-accent: #6d28d9;
+  --md-on-accent-container: #5b21b6;
 }
 
 :root[data-theme='dark'] {
@@ -139,6 +146,13 @@
   --md-tertiary-border: #2d4960;
   --md-tertiary: #8ec5f8;
   --md-on-tertiary-container: #cce5ff;
+
+  --md-accent-tint: #26183d;
+  --md-accent-container: #322050;
+  --md-accent-border: #5a3d8a;
+  --md-accent-soft: #9474db;
+  --md-accent: #c4b5fd;
+  --md-on-accent-container: #ddd6fe;
 }
 
 @theme inline {
@@ -243,6 +257,18 @@
   --color-sky-800: var(--md-on-tertiary-container);
   --color-sky-900: var(--md-on-tertiary-container);
   --color-sky-950: var(--md-on-tertiary-container);
+
+  --color-violet-50: var(--md-accent-tint);
+  --color-violet-100: var(--md-accent-container);
+  --color-violet-200: var(--md-accent-border);
+  --color-violet-300: var(--md-accent-soft);
+  --color-violet-400: var(--md-accent-soft);
+  --color-violet-500: var(--md-accent);
+  --color-violet-600: var(--md-accent);
+  --color-violet-700: var(--md-on-accent-container);
+  --color-violet-800: var(--md-on-accent-container);
+  --color-violet-900: var(--md-on-accent-container);
+  --color-violet-950: var(--md-on-accent-container);
 }
 
 @layer base {

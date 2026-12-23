@@ -48,6 +48,7 @@ import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { SecureContextBanner } from '../../components/SecureContextBanner';
 import { useLiveAnnounce } from '../../context/LiveAnnouncerContext';
 import { formatRoleLabel } from '../../context/SessionContext';
+import { useDismissFocusRestore } from '../../lib/useDismissFocusRestore';
 import { sealChallengedPassword } from '../../lib/pqcChallenge';
 import { useMenuButton } from '../../lib/useMenuButton';
 import { isWebCryptoAvailable } from '../../lib/pqcCommon';
@@ -261,7 +262,15 @@ export function UsersTab({
     setRoleFilter(nextRole);
   };
 
+  const hasActiveFilters = Boolean(search.trim() || statusFilter !== 'all' || roleFilter !== 'all');
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const armFilterResetFocus = useDismissFocusRestore({
+    isVisible: hasActiveFilters,
+    returnFocusRef: searchInputRef,
+  });
+
   const handleResetFilters = () => {
+    armFilterResetFocus();
     setSearch('');
     setStatusFilter('all');
     setRoleFilter('all');
@@ -341,8 +350,6 @@ export function UsersTab({
     setResetUserId(null);
   };
 
-  const hasActiveFilters = Boolean(search.trim() || statusFilter !== 'all' || roleFilter !== 'all');
-
   return (
     <AsyncSection
       isLoading={usersQuery.isLoading}
@@ -387,6 +394,7 @@ export function UsersTab({
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
                   <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
                     <TextInput
+                      ref={searchInputRef}
                       type="search"
                       aria-label="Search users"
                       placeholder="Search username, name, or role…"
@@ -1490,6 +1498,7 @@ function EditUserAccessPanel({
   }>({});
   const [error, setError] = useState<string | null>(null);
   const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
+  const displayNameInputRef = useRef<HTMLInputElement | null>(null);
 
   const isDirty =
     displayName !== baseline.display_name ||
@@ -1741,6 +1750,7 @@ function EditUserAccessPanel({
           onReloadLatest={reloadLatest}
           onKeepEdits={keepMyEdits}
           disabled={pending}
+          restoreFocusTo={displayNameInputRef}
         />
       )}
 
@@ -1753,6 +1763,7 @@ function EditUserAccessPanel({
           {(controlProps) => (
             <TextInput
               {...controlProps}
+              ref={displayNameInputRef}
               type="text"
               required
               value={displayName}

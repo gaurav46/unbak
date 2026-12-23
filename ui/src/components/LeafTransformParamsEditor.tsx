@@ -1,0 +1,860 @@
+import {
+  useEffect,
+  useId,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+  type RefObject,
+} from 'react';
+import type {
+  ColumnAction,
+  FakeKind,
+  GeneralizeMode,
+  LogicalTypeParam,
+  SecretRef,
+  TransformParams,
+} from '../api/types';
+import { FAKE_KINDS, formatFakeKind, SIMPLE_CAST_TYPES } from '../lib/transformParams';
+import { Checkbox, FormField, Select, TextInput } from './FormControls';
+
+type GeneralizeModeKey = '' | 'zip3_safe_harbor' | 'year_only' | 'bucket';
+
+type CastTypeKey = '' | (typeof SIMPLE_CAST_TYPES)[number] | 'decimal' | 'fixed_size_binary';
+
+interface NumericDraft {
+  source: string;
+  value: string;
+}
+
+function parseIntegerDraft(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+function generalizeModeKey(mode: GeneralizeMode | null | undefined): GeneralizeModeKey {
+  if (!mode) return '';
+  if (typeof mode === 'string') return mode;
+  if ('bucket' in mode) return 'bucket';
+  return '';
+}
+
+function castTypeKey(target: LogicalTypeParam | null | undefined): CastTypeKey {
+  if (!target) return '';
+  if (typeof target === 'string') return target;
+  if ('decimal' in target) return 'decimal';
+  if ('fixed_size_binary' in target) return 'fixed_size_binary';
+  return '';
+}
+
+export interface KeyReferenceFieldProps {
+  id?: string;
+  label: string;
+  emptyOptionLabel: string;
+  placeholder: string;
+  value: string | null | undefined;
+  tokenizationKeys: readonly SecretRef[];
+  canReadKeys: boolean;
+  editable: boolean;
+  compact?: boolean;
+  showUnregisteredBadge?: boolean;
+  onChange: (nextKey: string | null) => void;
+}
+
+export function KeyReferenceField({
+  id,
+  label,
+  emptyOptionLabel,
+  placeholder,
+  value,
+  tokenizationKeys,
+  canReadKeys,
+  editable,
+  compact = false,
+  showUnregisteredBadge = false,
+  onChange,
+}: KeyReferenceFieldProps) {
+  const generatedId = useId();
+  const controlId = id ?? generatedId;
+  const trimmedValue = value?.trim() ?? '';
+  const useSelect = canReadKeys || tokenizationKeys.length > 0;
+  const isUnregistered =
+    useSelect && trimmedValue.length > 0 && !tokenizationKeys.some((k) => k.name === trimmedValue);
+
+  return (
+    <div className={compact ? 'space-y-1' : 'space-y-1.5'}>
+      <div className="flex items-center justify-between gap-2">
+        <label
+          htmlFor={controlId}
+          className={
+            compact
+              ? 'block text-[11px] font-medium text-slate-700'
+              : 'block text-xs font-medium text-slate-700'
+          }
+        >
+          {label}
+        </label>
+        {showUnregisteredBadge && isUnregistered && (
+          <span className="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-700">
+            Unregistered
+          </span>
+        )}
+      </div>
+      {useSelect ? (
+        <Select
+          id={controlId}
+          disabled={!editable}
+          value={value ?? ''}
+          onChange={(e) => onChange(e.target.value || null)}
+          className={
+            compact
+              ? 'w-full rounded-md bg-white px-2 py-1.5 font-mono text-xs'
+              : 'w-full rounded-md px-2.5 py-1.5 font-mono text-xs'
+          }
+        >
+          <option value="">{emptyOptionLabel}</option>
+          {isUnregistered && <option value={trimmedValue}>{trimmedValue} (unregistered)</option>}
+          {tokenizationKeys.map((k) => (
+            <option key={k.id} value={k.name}>
+              {compact ? k.name : `${k.name} (v${k.version})`}
+            </option>
+          ))}
+        </Select>
+      ) : (
+        <TextInput
+          id={controlId}
+          disabled={!editable}
+          value={value ?? ''}
+          onChange={(e) => onChange(e.target.value || null)}
+          placeholder={placeholder}
+          className={
+            compact
+              ? 'w-full rounded-md bg-white px-2 py-1.5 font-mono text-xs'
+              : 'w-full rounded-md px-2.5 py-1.5 font-mono text-xs'
+          }
+        />
+      )}
+    </div>
+  );
+}
+
+export interface LeafTransformParamsEditorProps {
+  action: ColumnAction;
+  params: TransformParams | null | undefined;
+  editable: boolean;
+  maxKeepLast: number;
+  isLowerEnvPhiDirect?: boolean;
+  draftSourceKey: string;
+  compact?: boolean;
+  onChange: (nextParams: TransformParams | null) => void;
+  /** Optional extra content rendered inside the `fake` section (e.g., top-level link group controls). */
+  extraFakeContent?: ReactNode;
+  /** Optional ref populated with a flush callback that resolves & clears pending numeric drafts. */
+  flushRef?: RefObject<(() => TransformParams | null) | null>;
+}
+
+const MAX_SHIFT_DAYS = 3650;
+
+export function LeafTransformParamsEditor({
+  action,
+  params,
+  editable,
+  maxKeepLast,
+  isLowerEnvPhiDirect = false,
+  draftSourceKey,
+  compact = false,
+  onChange,
+  extraFakeContent,
+  flushRef,
+}: LeafTransformParamsEditorProps) {
+  const [keepLastDraft, setKeepLastDraft] = useState<NumericDraft | null>(null);
+  const [maxDaysDraft, setMaxDaysDraft] = useState<NumericDraft | null>(null);
+  const [bucketWidthDraft, setBucketWidthDraft] = useState<NumericDraft | null>(null);
+  const [precisionDraft, setPrecisionDraft] = useState<NumericDraft | null>(null);
+  const [scaleDraft, setScaleDraft] = useState<NumericDraft | null>(null);
+  const [fixedLenDraft, setFixedLenDraft] = useState<NumericDraft | null>(null);
+
+  const gModeKey = generalizeModeKey(params?.mode);
+  const cTypeKey = castTypeKey(params?.target_type);
+  const currentBucketWidth =
+    params?.mode && typeof params.mode === 'object' && 'bucket' in params.mode
+      ? params.mode.bucket
+      : 10;
+  const currentDecimal =
+    params?.target_type && typeof params.target_type === 'object' && 'decimal' in params.target_type
+      ? params.target_type.decimal
+      : { precision: 18, scale: 2 };
+  const currentFixedLen =
+    params?.target_type &&
+    typeof params.target_type === 'object' &&
+    'fixed_size_binary' in params.target_type
+      ? params.target_type.fixed_size_binary
+      : 16;
+
+  const fullDraftSourceKey = `${draftSourceKey}:${action}:${gModeKey}:${cTypeKey}`;
+
+  const displayedKeepLast =
+    keepLastDraft && keepLastDraft.source === fullDraftSourceKey
+      ? keepLastDraft.value
+      : params?.keep_last !== undefined && params?.keep_last !== null
+        ? String(params.keep_last)
+        : '';
+  const displayedMaxDays =
+    maxDaysDraft && maxDaysDraft.source === fullDraftSourceKey
+      ? maxDaysDraft.value
+      : params?.max_days !== undefined && params?.max_days !== null
+        ? String(params.max_days)
+        : '';
+  const displayedBucketWidth =
+    bucketWidthDraft && bucketWidthDraft.source === fullDraftSourceKey
+      ? bucketWidthDraft.value
+      : String(currentBucketWidth);
+  const displayedPrecision =
+    precisionDraft && precisionDraft.source === fullDraftSourceKey
+      ? precisionDraft.value
+      : String(currentDecimal.precision);
+  const displayedScale =
+    scaleDraft && scaleDraft.source === fullDraftSourceKey
+      ? scaleDraft.value
+      : String(currentDecimal.scale);
+  const displayedFixedLen =
+    fixedLenDraft && fixedLenDraft.source === fullDraftSourceKey
+      ? fixedLenDraft.value
+      : String(currentFixedLen);
+
+  useEffect(() => {
+    if (!flushRef) return;
+    flushRef.current = () => {
+      let nextParams: TransformParams | null = params ?? null;
+
+      if (action === 'redact' && keepLastDraft && keepLastDraft.source === fullDraftSourceKey) {
+        const parsed = parseIntegerDraft(keepLastDraft.value);
+        if (parsed !== null) {
+          const clamped = Math.min(maxKeepLast, Math.max(0, parsed));
+          if (clamped !== params?.keep_last) {
+            nextParams = { ...nextParams, keep_last: clamped };
+          }
+        }
+      }
+
+      if (action === 'date_shift' && maxDaysDraft && maxDaysDraft.source === fullDraftSourceKey) {
+        const parsed = parseIntegerDraft(maxDaysDraft.value);
+        if (parsed !== null) {
+          const clamped = Math.min(MAX_SHIFT_DAYS, Math.max(1, parsed));
+          if (clamped !== params?.max_days) {
+            nextParams = { ...nextParams, max_days: clamped };
+          }
+        }
+      }
+
+      if (
+        action === 'generalize' &&
+        gModeKey === 'bucket' &&
+        bucketWidthDraft &&
+        bucketWidthDraft.source === fullDraftSourceKey
+      ) {
+        const parsed = parseIntegerDraft(bucketWidthDraft.value);
+        if (parsed !== null) {
+          const clamped = Math.max(2, parsed);
+          if (clamped !== currentBucketWidth) {
+            nextParams = { ...nextParams, mode: { bucket: clamped } };
+          }
+        }
+      }
+
+      if (action === 'cast' && cTypeKey === 'decimal') {
+        let nextPrecision = currentDecimal.precision;
+        let nextScale = currentDecimal.scale;
+        let changed = false;
+
+        if (precisionDraft && precisionDraft.source === fullDraftSourceKey) {
+          const parsed = parseIntegerDraft(precisionDraft.value);
+          if (parsed !== null) {
+            const clamped = Math.min(38, Math.max(1, parsed));
+            if (clamped !== nextPrecision) {
+              nextPrecision = clamped;
+              changed = true;
+            }
+          }
+        }
+
+        if (scaleDraft && scaleDraft.source === fullDraftSourceKey) {
+          const parsed = parseIntegerDraft(scaleDraft.value);
+          if (parsed !== null) {
+            const clamped = Math.min(nextPrecision, Math.max(0, parsed));
+            if (clamped !== nextScale) {
+              nextScale = clamped;
+              changed = true;
+            }
+          }
+        }
+
+        if (nextScale > nextPrecision) {
+          nextScale = nextPrecision;
+          changed = true;
+        }
+
+        if (changed) {
+          nextParams = {
+            ...nextParams,
+            target_type: {
+              decimal: {
+                precision: nextPrecision,
+                scale: nextScale,
+              },
+            },
+          };
+        }
+      }
+
+      if (
+        action === 'cast' &&
+        cTypeKey === 'fixed_size_binary' &&
+        fixedLenDraft &&
+        fixedLenDraft.source === fullDraftSourceKey
+      ) {
+        const parsed = parseIntegerDraft(fixedLenDraft.value);
+        if (parsed !== null) {
+          const clamped = Math.max(1, parsed);
+          if (clamped !== currentFixedLen) {
+            nextParams = { ...nextParams, target_type: { fixed_size_binary: clamped } };
+          }
+        }
+      }
+
+      setKeepLastDraft(null);
+      setMaxDaysDraft(null);
+      setBucketWidthDraft(null);
+      setPrecisionDraft(null);
+      setScaleDraft(null);
+      setFixedLenDraft(null);
+
+      return nextParams;
+    };
+    return () => {
+      flushRef.current = null;
+    };
+  }, [
+    flushRef,
+    action,
+    params,
+    maxKeepLast,
+    gModeKey,
+    cTypeKey,
+    currentBucketWidth,
+    currentDecimal.precision,
+    currentDecimal.scale,
+    currentFixedLen,
+    fullDraftSourceKey,
+    keepLastDraft,
+    maxDaysDraft,
+    bucketWidthDraft,
+    precisionDraft,
+    scaleDraft,
+    fixedLenDraft,
+  ]);
+
+  const inputClass = compact
+    ? 'mt-1 w-full rounded-md bg-white px-2 py-1 text-xs'
+    : 'mt-1 w-full rounded-md px-2.5 py-1.5 text-xs';
+  const selectClass = compact
+    ? 'mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs'
+    : 'mt-1 w-full rounded-md px-2.5 py-1.5 text-xs';
+  const labelClass = compact
+    ? 'block text-[11px] font-medium text-slate-700'
+    : 'block text-xs font-medium text-slate-700';
+
+  if (action === 'redact') {
+    const maskCharInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
+      <TextInput
+        {...extraProps}
+        disabled={!editable}
+        maxLength={1}
+        value={params?.mask_char ?? ''}
+        onChange={(e) =>
+          onChange({
+            ...params,
+            mask_char: e.target.value || undefined,
+          })
+        }
+        placeholder="*"
+        className={`${inputClass} font-mono`}
+      />
+    );
+
+    const keepLastInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
+      <TextInput
+        {...extraProps}
+        disabled={!editable}
+        type="number"
+        min={0}
+        max={maxKeepLast}
+        placeholder="4"
+        value={displayedKeepLast}
+        onChange={(e) => {
+          const raw = e.target.value;
+          setKeepLastDraft({ source: fullDraftSourceKey, value: raw });
+          const trimmed = raw.trim();
+          if (!/^\d+$/.test(trimmed)) return;
+          const parsed = Number.parseInt(trimmed, 10);
+          if (parsed >= 0 && parsed <= maxKeepLast && parsed !== params?.keep_last) {
+            onChange({
+              ...params,
+              keep_last: parsed,
+            });
+          }
+        }}
+        onBlur={() => {
+          const parsed = parseIntegerDraft(displayedKeepLast);
+          setKeepLastDraft(null);
+          if (parsed === null) return;
+          const clamped = Math.min(maxKeepLast, Math.max(0, parsed));
+          if (clamped !== params?.keep_last) {
+            onChange({
+              ...params,
+              keep_last: clamped,
+            });
+          }
+        }}
+        className={inputClass}
+      />
+    );
+
+    if (compact) {
+      return (
+        <div className="grid grid-cols-2 gap-2">
+          <label className={labelClass}>
+            Mask char
+            {maskCharInput()}
+          </label>
+          <label className={labelClass}>
+            Keep last (0–{maxKeepLast}){keepLastInput()}
+          </label>
+        </div>
+      );
+    }
+
+    return (
+      <div className="space-y-3">
+        <FormField
+          label="Mask character"
+          hint="Single non-whitespace character"
+          className="space-y-1"
+        >
+          {(controlProps) => maskCharInput(controlProps)}
+        </FormField>
+        <FormField
+          label="Keep last characters"
+          hint={
+            isLowerEnvPhiDirect
+              ? '0–4 characters allowed for PHI in lower-env'
+              : '0–8 trailing characters preserved'
+          }
+          className="space-y-1"
+        >
+          {(controlProps) => keepLastInput(controlProps)}
+        </FormField>
+      </div>
+    );
+  }
+
+  if (action === 'tokenize') {
+    return (
+      <label
+        className={
+          compact
+            ? 'flex items-center gap-2 text-xs text-slate-700 cursor-pointer'
+            : 'flex items-start gap-2 pt-1 cursor-pointer'
+        }
+      >
+        <Checkbox
+          disabled={!editable}
+          checked={Boolean(params?.format_preserving)}
+          onChange={(e) =>
+            onChange({
+              format_preserving: e.target.checked,
+            })
+          }
+          className={compact ? undefined : 'mt-0.5'}
+        />
+        <span className="text-xs text-slate-700 leading-snug">
+          {compact ? 'Format-preserving (FPE)' : 'Format-preserving (Feistel FPE)'}
+        </span>
+      </label>
+    );
+  }
+
+  if (action === 'fake') {
+    return (
+      <div className="space-y-3">
+        <div className="space-y-1.5">
+          <label className={labelClass}>
+            {compact ? 'Fake category' : 'Synthetic kind'}
+            <Select
+              disabled={!editable}
+              value={params?.kind ?? ''}
+              onChange={(e) => {
+                const nextKind = e.target.value ? (e.target.value as FakeKind) : undefined;
+                if (compact && !nextKind && !params?.link_group) {
+                  onChange(null);
+                  return;
+                }
+                onChange({
+                  ...params,
+                  kind: nextKind,
+                });
+              }}
+              className={selectClass}
+            >
+              <option value="">
+                {compact ? 'Auto (infer from path)' : 'Auto (infer from column)'}
+              </option>
+              {FAKE_KINDS.map((k) => (
+                <option key={k} value={k}>
+                  {formatFakeKind(k)}
+                </option>
+              ))}
+            </Select>
+          </label>
+        </div>
+        {extraFakeContent}
+      </div>
+    );
+  }
+
+  if (action === 'date_shift') {
+    const maxDaysInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
+      <TextInput
+        {...extraProps}
+        disabled={!editable}
+        type="number"
+        min={1}
+        max={MAX_SHIFT_DAYS}
+        placeholder="180"
+        value={displayedMaxDays}
+        onChange={(e) => {
+          const raw = e.target.value;
+          setMaxDaysDraft({ source: fullDraftSourceKey, value: raw });
+          const trimmed = raw.trim();
+          if (!/^\d+$/.test(trimmed)) return;
+          const parsed = Number.parseInt(trimmed, 10);
+          if (parsed >= 1 && parsed <= MAX_SHIFT_DAYS && parsed !== params?.max_days) {
+            onChange({
+              ...params,
+              max_days: parsed,
+            });
+          }
+        }}
+        onBlur={() => {
+          const parsed = parseIntegerDraft(displayedMaxDays);
+          setMaxDaysDraft(null);
+          if (parsed === null) return;
+          const clamped = Math.min(MAX_SHIFT_DAYS, Math.max(1, parsed));
+          if (clamped !== params?.max_days) {
+            onChange({
+              ...params,
+              max_days: clamped,
+            });
+          }
+        }}
+        className={inputClass}
+      />
+    );
+
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        {compact ? (
+          <label className={labelClass}>
+            Max shift days
+            {maxDaysInput()}
+          </label>
+        ) : (
+          <FormField label="Max shift days" hint="Must be at least 1 day" className="space-y-1">
+            {(controlProps) => maxDaysInput(controlProps)}
+          </FormField>
+        )}
+        <label
+          className={
+            compact
+              ? 'flex items-center gap-2 text-xs text-slate-700 cursor-pointer'
+              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
+          }
+        >
+          <Checkbox
+            disabled={!editable}
+            checked={Boolean(params?.generalize_over_89)}
+            onChange={(e) =>
+              onChange({
+                ...params,
+                generalize_over_89: e.target.checked,
+              })
+            }
+            className={compact ? undefined : 'mt-0.5'}
+          />
+          <span className="text-xs text-slate-700 leading-snug">
+            {compact
+              ? 'HIPAA Safe Harbor age > 89 top-coding'
+              : 'Generalize age > 89 (HIPAA Safe Harbor)'}
+          </span>
+        </label>
+      </div>
+    );
+  }
+
+  if (action === 'generalize') {
+    const bucketInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
+      <TextInput
+        {...extraProps}
+        disabled={!editable}
+        type="number"
+        min={2}
+        value={displayedBucketWidth}
+        onChange={(e) => {
+          const raw = e.target.value;
+          setBucketWidthDraft({ source: fullDraftSourceKey, value: raw });
+          const trimmed = raw.trim();
+          if (!/^\d+$/.test(trimmed)) return;
+          const parsed = Number.parseInt(trimmed, 10);
+          if (parsed >= 2 && parsed !== currentBucketWidth) {
+            onChange({ mode: { bucket: parsed } });
+          }
+        }}
+        onBlur={() => {
+          const parsed = parseIntegerDraft(displayedBucketWidth);
+          setBucketWidthDraft(null);
+          if (parsed === null) return;
+          const clamped = Math.max(2, parsed);
+          if (clamped !== currentBucketWidth) {
+            onChange({ mode: { bucket: clamped } });
+          }
+        }}
+        className={inputClass}
+      />
+    );
+
+    return (
+      <div className={compact ? 'grid grid-cols-1 gap-2 sm:grid-cols-2' : 'space-y-3'}>
+        <div className={compact ? undefined : 'space-y-1.5'}>
+          <label className={labelClass}>
+            {compact ? 'Mode' : 'Generalization mode'}
+            <Select
+              disabled={!editable}
+              value={gModeKey}
+              onChange={(e) => {
+                const val = e.target.value as GeneralizeModeKey;
+                if (!val) {
+                  onChange(null);
+                } else if (val === 'bucket') {
+                  onChange({ mode: { bucket: currentBucketWidth } });
+                } else {
+                  onChange({ mode: val });
+                }
+              }}
+              className={selectClass}
+            >
+              <option value="">{compact ? 'Auto' : 'Auto (infer from column)'}</option>
+              <option value="zip3_safe_harbor">ZIP3 Safe Harbor</option>
+              <option value="year_only">Year only</option>
+              <option value="bucket">Numeric bucket</option>
+            </Select>
+          </label>
+        </div>
+        {gModeKey === 'bucket' &&
+          (compact ? (
+            <label className={labelClass}>
+              Bucket width
+              {bucketInput()}
+            </label>
+          ) : (
+            <FormField label="Bucket width" hint="Must be at least 2" className="space-y-1">
+              {(controlProps) => bucketInput(controlProps)}
+            </FormField>
+          ))}
+      </div>
+    );
+  }
+
+  if (action === 'cast') {
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        <div className={compact ? undefined : 'space-y-1.5'}>
+          <label className={labelClass}>
+            Target logical type
+            <Select
+              disabled={!editable}
+              value={cTypeKey}
+              onChange={(e) => {
+                const val = e.target.value as CastTypeKey;
+                if (!val) {
+                  onChange(null);
+                } else if (val === 'decimal') {
+                  onChange({ target_type: { decimal: currentDecimal } });
+                } else if (val === 'fixed_size_binary') {
+                  onChange({ target_type: { fixed_size_binary: currentFixedLen } });
+                } else {
+                  onChange({ target_type: val });
+                }
+              }}
+              className={selectClass}
+            >
+              <option value="">Default (utf8)</option>
+              {SIMPLE_CAST_TYPES.map((t) => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+              <option value="decimal">decimal(precision, scale)</option>
+              <option value="fixed_size_binary">fixed_size_binary(length)</option>
+            </Select>
+          </label>
+        </div>
+        {cTypeKey === 'decimal' && (
+          <div className="grid grid-cols-2 gap-2">
+            <label className={labelClass}>
+              Precision
+              <TextInput
+                disabled={!editable}
+                type="number"
+                min={1}
+                max={38}
+                value={displayedPrecision}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setPrecisionDraft({ source: fullDraftSourceKey, value: raw });
+                  const trimmed = raw.trim();
+                  if (!/^\d+$/.test(trimmed)) return;
+                  const parsed = Number.parseInt(trimmed, 10);
+                  if (parsed >= 1 && parsed <= 38 && parsed !== currentDecimal.precision) {
+                    const nextScale = Math.min(currentDecimal.scale, parsed);
+                    if (nextScale !== currentDecimal.scale) {
+                      setScaleDraft(null);
+                    }
+                    onChange({
+                      target_type: {
+                        decimal: {
+                          precision: parsed,
+                          scale: nextScale,
+                        },
+                      },
+                    });
+                  }
+                }}
+                onBlur={() => {
+                  const parsed = parseIntegerDraft(displayedPrecision);
+                  setPrecisionDraft(null);
+                  if (parsed === null) return;
+                  const clamped = Math.min(38, Math.max(1, parsed));
+                  const nextScale = Math.min(currentDecimal.scale, clamped);
+                  if (nextScale !== currentDecimal.scale) {
+                    setScaleDraft(null);
+                  }
+                  if (clamped !== currentDecimal.precision || nextScale !== currentDecimal.scale) {
+                    onChange({
+                      target_type: {
+                        decimal: {
+                          precision: clamped,
+                          scale: nextScale,
+                        },
+                      },
+                    });
+                  }
+                }}
+                className={compact ? inputClass : 'mt-1 w-full rounded-md px-2 py-1 text-xs'}
+              />
+            </label>
+            <label className={labelClass}>
+              Scale
+              <TextInput
+                disabled={!editable}
+                type="number"
+                min={0}
+                max={currentDecimal.precision}
+                value={displayedScale}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setScaleDraft({ source: fullDraftSourceKey, value: raw });
+                  const trimmed = raw.trim();
+                  if (!/^\d+$/.test(trimmed)) return;
+                  const parsed = Number.parseInt(trimmed, 10);
+                  if (
+                    parsed >= 0 &&
+                    parsed <= currentDecimal.precision &&
+                    parsed !== currentDecimal.scale
+                  ) {
+                    onChange({
+                      target_type: {
+                        decimal: {
+                          precision: currentDecimal.precision,
+                          scale: parsed,
+                        },
+                      },
+                    });
+                  }
+                }}
+                onBlur={() => {
+                  const parsed = parseIntegerDraft(displayedScale);
+                  setScaleDraft(null);
+                  if (parsed === null) return;
+                  const clamped = Math.min(currentDecimal.precision, Math.max(0, parsed));
+                  if (clamped !== currentDecimal.scale) {
+                    onChange({
+                      target_type: {
+                        decimal: {
+                          precision: currentDecimal.precision,
+                          scale: clamped,
+                        },
+                      },
+                    });
+                  }
+                }}
+                className={compact ? inputClass : 'mt-1 w-full rounded-md px-2 py-1 text-xs'}
+              />
+            </label>
+          </div>
+        )}
+        {cTypeKey === 'fixed_size_binary' && (
+          <label className={labelClass}>
+            Byte length
+            <TextInput
+              disabled={!editable}
+              type="number"
+              min={1}
+              value={displayedFixedLen}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setFixedLenDraft({ source: fullDraftSourceKey, value: raw });
+                const trimmed = raw.trim();
+                if (!/^\d+$/.test(trimmed)) return;
+                const parsed = Number.parseInt(trimmed, 10);
+                if (parsed >= 1 && parsed !== currentFixedLen) {
+                  onChange({
+                    target_type: {
+                      fixed_size_binary: parsed,
+                    },
+                  });
+                }
+              }}
+              onBlur={() => {
+                const parsed = parseIntegerDraft(displayedFixedLen);
+                setFixedLenDraft(null);
+                if (parsed === null) return;
+                const clamped = Math.max(1, parsed);
+                if (clamped !== currentFixedLen) {
+                  onChange({
+                    target_type: {
+                      fixed_size_binary: clamped,
+                    },
+                  });
+                }
+              }}
+              className={inputClass}
+            />
+          </label>
+        )}
+      </div>
+    );
+  }
+
+  return null;
+}

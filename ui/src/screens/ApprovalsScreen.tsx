@@ -54,6 +54,7 @@ import {
 } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import type { ScreenId } from '../lib/screenMeta';
+import { formatTransformParamsForDiff } from '../lib/transformParams';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 
@@ -558,7 +559,8 @@ function ApprovalCard({
       if (entryItem.changeType === 'removed' || !entryItem.target.startsWith('column ')) {
         return null;
       }
-      const columnName = entryItem.target.slice('column '.length);
+      const columnTarget = entryItem.target.slice('column '.length);
+      const columnName = columnTarget.split(' · ')[0] ?? columnTarget;
       const indexedTable = tableIndexByKey.get(entryItem.table);
       const columnRule = indexedTable?.columnsByName.get(columnName);
       if (!indexedTable || !columnRule) return null;
@@ -570,7 +572,7 @@ function ApprovalCard({
       return (
         <OutlinedButton
           tone={isSelected ? 'primary' : 'neutral'}
-          aria-label={`Preview ${entryItem.table}.${columnName}`}
+          aria-label={`Preview ${entryItem.table}.${columnTarget}`}
           aria-pressed={isSelected}
           onClick={(e) =>
             onPreviewColumn(
@@ -806,6 +808,71 @@ function ApprovalCard({
           </div>
         ) : (
           <div id={fullPanelId} role="tabpanel" aria-labelledby={fullTabId} className="space-y-3">
+            {(() => {
+              const subsetting = version.definition.subsetting;
+              const cycleBreaks = subsetting?.cycle_break_edges ?? [];
+              const virtualFks = subsetting?.virtual_foreign_keys ?? [];
+              return (
+                <section
+                  aria-label="Policy subsetting"
+                  data-testid="full-policy-subsetting"
+                  className="rounded-lg border border-slate-200 bg-white overflow-hidden"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3.5 py-2 text-xs">
+                    <span className="font-semibold text-slate-900">Subsetting</span>
+                    {subsetting ? (
+                      <span className="font-mono text-[11px] text-slate-700">
+                        {subsetting.target_schema}.{subsetting.target_table} @{' '}
+                        {subsetting.sample_percent}%
+                      </span>
+                    ) : (
+                      <span className="text-[11px] text-slate-600">
+                        Disabled — all non-truncated tables copy 100% of rows
+                      </span>
+                    )}
+                  </div>
+                  {subsetting && (
+                    <div className="space-y-2 px-3.5 py-2.5 text-xs text-slate-700">
+                      <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px]">
+                        <span>seed={subsetting.seed_ref}</span>
+                        <span>lookup={subsetting.lookup_mode ?? 'full'}</span>
+                        {subsetting.root_predicate && (
+                          <span>where {subsetting.root_predicate}</span>
+                        )}
+                        {cycleBreaks.length > 0 && (
+                          <span>
+                            cycle_breaks=
+                            {cycleBreaks
+                              .map(
+                                (edge) =>
+                                  `${edge.from_schema}.${edge.from_table}:${edge.constraint_name}`,
+                              )
+                              .join(', ')}
+                          </span>
+                        )}
+                      </div>
+                      {virtualFks.length > 0 && (
+                        <div>
+                          <span className="font-semibold text-slate-700">
+                            Virtual foreign keys ({virtualFks.length}):
+                          </span>
+                          <ul className="mt-1 space-y-1 font-mono text-[11px] text-slate-800">
+                            {virtualFks.map((vfk) => (
+                              <li key={vfk.name}>
+                                {vfk.name}: {vfk.child_schema}.{vfk.child_table}(
+                                {vfk.child_columns.join(', ')}) → {vfk.parent_schema}.
+                                {vfk.parent_table}({vfk.parent_columns.join(', ')})
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+              );
+            })()}
+
             {tables.length === 0 ? (
               <p className="text-xs text-slate-600">
                 No tables allowed in this policy version (deny-by-default).
@@ -862,7 +929,7 @@ function ApprovalCard({
                                 Classification
                               </th>
                               <th scope="col" className="px-3.5 py-2">
-                                Key / Entity
+                                Parameters / Key / Entity
                               </th>
                               {canPreview && (
                                 <th scope="col" className="px-3.5 py-2 text-right">
@@ -876,6 +943,7 @@ function ApprovalCard({
                               const metaParts = [
                                 col.key_name ? `key=${col.key_name}` : null,
                                 col.entity_type ? `entity=${col.entity_type}` : null,
+                                ...formatTransformParamsForDiff(col.transform_params),
                               ].filter(Boolean);
                               const isSelected =
                                 activePreview !== null &&

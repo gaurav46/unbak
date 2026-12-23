@@ -1775,6 +1775,16 @@ pub trait MetadataStore: Send + Sync {
         req: &crate::models::PolicyPrivacySummaryRequest,
     ) -> Result<crate::privacy::PolicyPrivacySummaryContext>;
 
+    /// Load policy definition, catalog table metadata, and optional latest completed run
+    /// manifest statistics for computing a policy's subset volume estimate off the store read lock.
+    ///
+    /// Never mutates policy versions and never accesses raw or unmasked cell values.
+    async fn load_policy_subset_estimate_context(
+        &self,
+        policy_id: Uuid,
+        req: &crate::models::PolicySubsetEstimateRequest,
+    ) -> Result<crate::subset_estimate::PolicySubsetEstimateContext>;
+
     /// List all pipelines.
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>>;
 

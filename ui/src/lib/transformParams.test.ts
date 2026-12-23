@@ -268,8 +268,57 @@ describe('transformParams helpers', () => {
     ).toBe('2 paths · fallback: fail_run');
 
     expect(formatTransformParamsForDiff(sanitized)).toEqual([
-      'paths=[$.patient.ssn:redact, $.patient.nested:null]',
+      'paths=[$.patient.ssn:redact(mask_char=*, keep_last=4), $.patient.nested:null]',
       'on_parse_error=fail_run',
+    ]);
+  });
+
+  it('recursively serializes path_rules key_name and nested transform_params for all leaf actions', () => {
+    const formatted = formatTransformParamsForDiff({
+      path_rules: [
+        {
+          path: '$.patient.id',
+          action: 'tokenize',
+          key_name: 'legacy-patient-key',
+          transform_params: { format_preserving: true },
+        },
+        {
+          path: '$.patient.name',
+          action: 'fake',
+          key_name: 'fake-seed-key',
+          transform_params: { kind: 'full_name' },
+        },
+        {
+          path: '$.patient.dob',
+          action: 'date_shift',
+          key_name: 'dob-key',
+          transform_params: { max_days: 90, generalize_over_89: true },
+        },
+        {
+          path: '$.patient.age',
+          action: 'generalize',
+          transform_params: { mode: { bucket: 5 } },
+        },
+        {
+          path: '$.patient.score',
+          action: 'cast',
+          transform_params: { target_type: 'int32' },
+        },
+        {
+          path: '$.patient.balance',
+          action: 'cast',
+          transform_params: { target_type: { decimal: { precision: 12, scale: 2 } } },
+        },
+        {
+          path: '$.patient.digest',
+          action: 'cast',
+          transform_params: { target_type: { fixed_size_binary: 16 } },
+        },
+      ],
+    });
+
+    expect(formatted).toEqual([
+      'paths=[$.patient.id:tokenize(key=legacy-patient-key, fpe=true), $.patient.name:fake(key=fake-seed-key, kind=full_name), $.patient.dob:date_shift(key=dob-key, max_days=90, over_89=true), $.patient.age:generalize(mode=Bucket(5)), $.patient.score:cast(target_type=int32), $.patient.balance:cast(target_type=decimal(12,2)), $.patient.digest:cast(target_type=fixed_size_binary(16))]',
     ]);
   });
 });

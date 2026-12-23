@@ -351,6 +351,20 @@ export function summarizeColumnParams(
 }
 
 /**
+ * Human-readable description of a single semi-structured path rule's action,
+ * optional key_name, and nested transform_params for approval diffs.
+ */
+export function formatPathRuleActionForDiff(rule: PathRuleParam): string {
+  const details: string[] = [];
+  const trimmedKey = rule.key_name?.trim();
+  if (trimmedKey) {
+    details.push(`key=${trimmedKey}`);
+  }
+  details.push(...formatTransformParamsForDiff(rule.transform_params));
+  return details.length > 0 ? `${rule.action}(${details.join(', ')})` : rule.action;
+}
+
+/**
  * Human-readable description of explicit `transform_params` for approval diffs.
  */
 export function formatTransformParamsForDiff(params: TransformParams | null | undefined): string[] {
@@ -384,7 +398,9 @@ export function formatTransformParamsForDiff(params: TransformParams | null | un
     parts.push(`target_type=${formatLogicalTypeParam(params.target_type)}`);
   }
   if (params.path_rules && params.path_rules.length > 0) {
-    parts.push(`paths=[${params.path_rules.map((r) => `${r.path}:${r.action}`).join(', ')}]`);
+    parts.push(
+      `paths=[${params.path_rules.map((r) => `${r.path}:${formatPathRuleActionForDiff(r)}`).join(', ')}]`,
+    );
   }
   if (params.on_parse_error !== undefined && params.on_parse_error !== null) {
     parts.push(`on_parse_error=${params.on_parse_error}`);

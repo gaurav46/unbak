@@ -2889,6 +2889,118 @@ pub struct PolicyPrivacySummaryResponse {
     pub total_recommendations: u32,
 }
 
+/// Provenance of a subset volume estimate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubsetEstimateProvenance {
+    /// Derived purely from catalog table row/byte metadata and proportional subsetting heuristics.
+    #[default]
+    CatalogHeuristic,
+    /// Downstream and/or upstream-lookup retention ratios calibrated from the latest completed run
+    /// manifest for the same policy and connection.
+    RunCalibrated,
+}
+
+/// Canonical subsetting role assigned to a table in a subset estimate (mirrors `SubsetTableRole`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubsetEstimateRole {
+    /// Target root table sampled deterministically by percentage and optional root predicate.
+    Root,
+    /// Downstream dependent table filtered by kept parent foreign keys.
+    Downstream,
+    /// Upstream lookup table filtered by referenced keys from subsetted tables.
+    UpstreamLookup,
+    /// Full copy table (all rows retained, subject to table-level row rules).
+    Full,
+    /// Truncated table (schema-only, zero output rows).
+    Truncate,
+}
+
+/// Request body for `POST /api/policies/{id}/subset-estimate`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PolicySubsetEstimateRequest {
+    /// Optional unsaved draft policy definition to evaluate instead of a saved policy version.
+    #[serde(default)]
+    pub definition: Option<PolicyDefinition>,
+    /// Optional unsaved draft subsetting config override applied to the resolved policy definition.
+    #[serde(default)]
+    pub subsetting: Option<PolicySubsettingConfig>,
+    /// Optional snapshot ID override (defaults to the latest discovered snapshot for the policy connection).
+    #[serde(default)]
+    pub snapshot_id: Option<Uuid>,
+    /// Optional saved policy version number to evaluate when `definition` is omitted (defaults to latest version).
+    #[serde(default)]
+    pub version: Option<u32>,
+}
+
+/// Per-table source and estimated output row/byte breakdown returned by
+/// `POST /api/policies/{id}/subset-estimate`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TableSubsetEstimate {
+    /// Source schema name (for example `"dbo"`).
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Schema-qualified table reference (`"schema.table"`).
+    pub table_ref: String,
+    /// Zero-based topological execution wave index.
+    pub wave_index: u32,
+    /// Table execution mode (`de_identify` or `truncate`).
+    pub mode: TableMode,
+    /// Canonical subsetting role for this table.
+    pub role: SubsetEstimateRole,
+    /// Catalog-reported pre-subset row count (`None` when missing from catalog stats).
+    pub source_rows: Option<u64>,
+    /// Catalog-reported pre-subset byte volume (`None` when missing from catalog stats).
+    pub source_bytes: Option<u64>,
+    /// Estimated post-subset output row count (`None` when source rows are unknown for non-truncate tables).
+    pub estimated_output_rows: Option<u64>,
+    /// Estimated post-subset output byte volume (`None` when source bytes are unknown for non-truncate tables).
+    pub estimated_output_bytes: Option<u64>,
+    /// Estimated row retention percentage in `[0.0, 100.0]`, rounded to 1 decimal place.
+    pub row_retention_pct: f64,
+    /// Whether this table's retention ratio was calibrated from a prior completed run manifest.
+    pub calibrated: bool,
+}
+
+/// Server-authoritative subset row and data-volume estimate returned by
+/// `POST /api/policies/{id}/subset-estimate`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PolicySubsetEstimateResponse {
+    /// Target policy ID.
+    pub policy_id: Uuid,
+    /// Resolved snapshot ID used for catalog metadata, if any.
+    pub snapshot_id: Option<Uuid>,
+    /// Whether retention ratios were calibrated from a completed run or derived from catalog heuristics.
+    pub provenance: SubsetEstimateProvenance,
+    /// Latest completed run ID used for calibration when `provenance == run_calibrated`.
+    pub calibrated_run_id: Option<Uuid>,
+    /// Whether percentage subsetting is enabled on the evaluated policy definition.
+    pub subsetting_enabled: bool,
+    /// Sum of known pre-subset source rows across included tables (`None` if all tables lack row stats).
+    pub total_source_rows: Option<u64>,
+    /// Sum of known estimated output rows across included tables (`None` if all tables lack row stats).
+    pub total_estimated_output_rows: Option<u64>,
+    /// Sum of known pre-subset source bytes across included tables (`None` if all tables lack byte stats).
+    pub total_source_bytes: Option<u64>,
+    /// Sum of known estimated output bytes across included tables (`None` if all tables lack byte stats).
+    pub total_estimated_output_bytes: Option<u64>,
+    /// Overall row reduction percentage in `[0.0, 100.0]` (`None` when row totals are unknown).
+    pub row_reduction_pct: Option<f64>,
+    /// Overall byte volume reduction percentage in `[0.0, 100.0]` (`None` when byte totals are unknown).
+    pub byte_reduction_pct: Option<f64>,
+    /// Count of included tables missing `estimated_rows` or `estimated_bytes` in catalog metadata.
+    pub tables_with_missing_stats: u32,
+    /// Number of topological execution waves in the compiled plan.
+    pub wave_count: u32,
+    /// Per-table estimates ordered by `(wave_index, table_ref)`.
+    pub tables: Vec<TableSubsetEstimate>,
+    /// Human-readable caveats describing estimation approximations or missing catalog coverage.
+    pub caveats: Vec<String>,
+}
+
 /// Pipeline schema-drift execution gate policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3543,14 +3655,20 @@ pub struct DryRunResponse {
     pub read_mode: PlannedReadMode,
     /// Number of deterministic partitions planned.
     pub partition_count: usize,
-    /// Estimated total input bytes.
+    /// Estimated total output bytes.
     pub estimated_bytes: u64,
     /// Estimated total output rows.
     pub estimated_rows: u64,
     /// Deterministic partition IDs (hex SHA-256).
     pub partition_ids: Vec<String>,
-    /// Non-fatal planning warnings.
+    /// Non-fatal planning warnings (such as unresolved schema drift).
     pub warnings: Vec<String>,
+    /// Provenance of the row and byte estimates (`catalog_heuristic` or `run_calibrated`).
+    #[serde(default)]
+    pub provenance: SubsetEstimateProvenance,
+    /// Estimation caveats (for example active `root_predicate` approximation or missing catalog stats).
+    #[serde(default)]
+    pub caveats: Vec<String>,
 }
 
 /// Execution status of a pipeline run.

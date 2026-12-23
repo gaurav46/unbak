@@ -12,7 +12,12 @@ async function signIn(page: Page, username: string) {
 }
 
 async function signOut(page: Page) {
-  await page.getByRole('button', { name: /sign out/i }).click();
+  const signedInRegion = page.getByRole('region', { name: /signed-in user/i });
+  await signedInRegion.getByRole('button', { name: /account menu$/i }).click();
+  await page
+    .getByRole('menu', { name: /^account menu$/i })
+    .getByRole('menuitem', { name: /sign out/i })
+    .click();
   await expect(page.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
 }
 

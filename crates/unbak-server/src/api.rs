@@ -99,6 +99,9 @@ pub const PREVIEW_MAX_BODY_BYTES: usize = 128 * 1024;
 /// Maximum JSON request body size accepted by `POST /api/policies/{id}/privacy-summary` (1 MiB).
 pub const PRIVACY_SUMMARY_MAX_BODY_BYTES: usize = 1024 * 1024;
 
+/// Maximum JSON request body size accepted by `POST /api/policies/{id}/subset-estimate` (1 MiB).
+pub const SUBSET_ESTIMATE_MAX_BODY_BYTES: usize = 1024 * 1024;
+
 /// Maximum request body size accepted by `POST /api/crypto/pqc-challenge` (1 KiB).
 ///
 /// The endpoint takes no request body; this cap prevents unauthenticated callers from sending
@@ -474,6 +477,18 @@ pub fn build_router(mut state: AppState) -> Router {
             state.request_timeout,
         ));
 
+    let subset_estimate_route = Router::new()
+        .route(
+            "/api/policies/{id}/subset-estimate",
+            post(policy_subset_estimate),
+        )
+        .layer(DefaultBodyLimit::max(SUBSET_ESTIMATE_MAX_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(SUBSET_ESTIMATE_MAX_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.request_timeout,
+        ));
+
     let pqc_challenge_route = Router::new()
         .route("/api/crypto/pqc-challenge", post(issue_pqc_challenge))
         .layer(DefaultBodyLimit::max(PQC_CHALLENGE_MAX_BODY_BYTES))
@@ -701,6 +716,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .merge(auth_tokens_route)
         .merge(preview_route)
         .merge(privacy_summary_route)
+        .merge(subset_estimate_route)
         .merge(pqc_challenge_route)
         .merge(http_routes)
         .merge(ws_routes)
@@ -2785,6 +2801,25 @@ async fn policy_privacy_summary(
     })
     .await
     .map_err(|err| ServerError::Internal(format!("privacy summary task failed: {err}")))?;
+    Ok(Json(resp))
+}
+
+async fn policy_subset_estimate(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<crate::models::PolicySubsetEstimateRequest>,
+) -> Result<Json<crate::models::PolicySubsetEstimateResponse>> {
+    user.require_permission(Permission::CatalogRead)?;
+    let ctx = state
+        .store
+        .load_policy_subset_estimate_context(policy_id, &req)
+        .await?;
+    let resp = tokio::task::spawn_blocking(move || {
+        crate::subset_estimate::compute_policy_subset_estimate(&ctx.as_input())
+    })
+    .await
+    .map_err(|err| ServerError::Internal(format!("subset estimate task failed: {err}")))??;
     Ok(Json(resp))
 }
 

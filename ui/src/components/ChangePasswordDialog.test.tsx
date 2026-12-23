@@ -150,7 +150,11 @@ describe('Self-service password change & server-side logout', () => {
     expect(await checkTokenValidity(activeToken!)).toBe(200);
 
     const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
-    await user.click(within(signedInRegion).getByRole('button', { name: /^sign out$/i }));
+    await user.click(
+      within(signedInRegion).getByRole('button', { name: /^pat\.viewer account menu$/i }),
+    );
+    const desktopMenu = screen.getByRole('menu', { name: /^account menu$/i });
+    await user.click(within(desktopMenu).getByRole('menuitem', { name: /sign out/i }));
 
     // User lands on LoginScreen and client bearer token is cleared.
     expect(await screen.findByRole('button', { name: /^sign in$/i })).toBeVisible();

@@ -3130,4 +3130,56 @@ describe('PolicyEditorScreen', () => {
       expect(screen.queryByTestId('policy-editor-no-approver-callout')).not.toBeInTheDocument();
     });
   });
+
+  it('resets SubsettingPanel local virtual FK draft state when switching policy versions or policies', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'policies');
+
+    await screen.findByRole('heading', { level: 1, name: /policy editor/i });
+
+    // Wait for the latest version's tables to load so the subsetting toggle is enabled.
+    await waitFor(() => {
+      const panel = screen.getByTestId('policy-subsetting-panel');
+      expect(within(panel).getByLabelText('Enable percentage subsetting')).not.toBeDisabled();
+    });
+    const enableToggle = within(screen.getByTestId('policy-subsetting-panel')).getByLabelText(
+      'Enable percentage subsetting',
+    );
+    if (!(enableToggle as HTMLInputElement).checked) {
+      await user.click(enableToggle);
+    }
+
+    await user.click(
+      within(screen.getByTestId('policy-subsetting-panel')).getByRole('button', {
+        name: /add virtual fk/i,
+      }),
+    );
+    expect(screen.getByTestId('virtual-fk-editor')).toBeInTheDocument();
+
+    // Switching to an older version and back resets the keyed SubsettingPanel draft state.
+    const versionSelect = screen.getByRole('combobox', { name: /policy version/i });
+    await user.selectOptions(versionSelect, '2');
+    expect(screen.queryByTestId('virtual-fk-editor')).not.toBeInTheDocument();
+
+    await user.selectOptions(versionSelect, '3');
+    expect(screen.queryByTestId('virtual-fk-editor')).not.toBeInTheDocument();
+
+    // Re-open the virtual FK editor, then switch to another policy and discard unsaved changes.
+    await user.click(
+      within(screen.getByTestId('policy-subsetting-panel')).getByRole('button', {
+        name: /add virtual fk/i,
+      }),
+    );
+    expect(screen.getByTestId('virtual-fk-editor')).toBeInTheDocument();
+
+    const policiesAside = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(policiesAside).getByRole('button', { name: /claims sandbox subset/i }));
+    const switchDialog = await screen.findByRole('dialog', { name: /unsaved policy changes/i });
+    await user.click(within(switchDialog).getByRole('button', { name: /discard changes/i }));
+
+    expect(
+      await screen.findByRole('heading', { name: /claims sandbox subset/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId('virtual-fk-editor')).not.toBeInTheDocument();
+  });
 });

@@ -390,4 +390,101 @@ describe('PreSubmitDiffDialog', () => {
     await screen.findByRole('dialog', { name: /review changes before submitting v1/i });
     expect(screen.queryByTestId('pre-submit-no-approver-callout')).not.toBeInTheDocument();
   });
+
+  it('displays structured per-path diff entries when only nested json_mask path rule params or keys change', async () => {
+    const policy = makePolicy({ latest_version: 2, latest_approved_version: 1 });
+    const v1Def: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'ClinicalNotes',
+          columns: [
+            {
+              column: 'payload',
+              action: 'json_mask',
+              classification: 'phi.direct',
+              transform_params: {
+                path_rules: [
+                  {
+                    path: '$.patient.ssn',
+                    action: 'redact',
+                    transform_params: { mask_char: '*', keep_last: 2 },
+                  },
+                  {
+                    path: '$.patient.id',
+                    action: 'tokenize',
+                    key_name: 'legacy-key',
+                    transform_params: { format_preserving: false },
+                  },
+                ],
+                on_parse_error: 'null',
+              },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    };
+    const v2Def: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'ClinicalNotes',
+          columns: [
+            {
+              column: 'payload',
+              action: 'json_mask',
+              classification: 'phi.direct',
+              transform_params: {
+                path_rules: [
+                  {
+                    path: '$.patient.ssn',
+                    action: 'redact',
+                    transform_params: { mask_char: '*', keep_last: 4 },
+                  },
+                  {
+                    path: '$.patient.id',
+                    action: 'tokenize',
+                    key_name: 'patient-token-key',
+                    transform_params: { format_preserving: true },
+                  },
+                ],
+                on_parse_error: 'null',
+              },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    };
+    const baseline = makeVersion(1, v1Def, { state: 'approved' });
+    const candidate = makeVersion(2, v2Def);
+
+    server.use(
+      http.get(`${API_BASE}/policies/${POLICY_ID}/export`, () =>
+        HttpResponse.json({
+          export_version: '1',
+          policy,
+          version: baseline,
+          approvals: [],
+        } satisfies PolicyExport),
+      ),
+    );
+
+    renderDialog({ policy, candidate });
+
+    const dialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v2/i,
+    });
+    const table = await within(dialog).findByTestId('pre-submit-diff-table');
+    expect(within(dialog).getByText('2 changes')).toBeInTheDocument();
+    expect(within(table).getByText('column payload · path $.patient.ssn')).toBeInTheDocument();
+    expect(within(table).getByText('redact(mask_char=*, keep_last=2)')).toBeInTheDocument();
+    expect(within(table).getByText('redact(mask_char=*, keep_last=4)')).toBeInTheDocument();
+    expect(within(table).getByText('column payload · path $.patient.id')).toBeInTheDocument();
+    expect(within(table).getByText('tokenize(key=legacy-key, fpe=false)')).toBeInTheDocument();
+    expect(
+      within(table).getByText('tokenize(key=patient-token-key, fpe=true)'),
+    ).toBeInTheDocument();
+  });
 });

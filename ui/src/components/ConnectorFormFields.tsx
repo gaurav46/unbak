@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode, type RefObject } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { AlertTriangle, ChevronDown, ChevronRight, Loader2, ShieldCheck, X } from 'lucide-react';
 import { ApiClientError } from '../api/client';
 import type {
@@ -21,6 +21,7 @@ import {
   TextInput,
 } from './FormControls';
 import { StepStatusIndicator } from './StepStatusIndicator';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 const SOURCE_KINDS = [
@@ -1741,6 +1742,8 @@ export function TestResultBox({
   savingWithoutLiveVerification?: boolean;
 }) {
   const headingId = useId();
+  const announce = useLiveAnnounce();
+  const lastAnnouncedStatusKeyRef = useRef<string | null>(null);
   const armFocusRestore = useDismissFocusRestore({
     returnFocusRef,
     restoreOnUnmount: true,
@@ -1771,7 +1774,50 @@ export function TestResultBox({
 
   const isVerifiedPass = effective.ok && effective.status === 'pass';
   const isPartial = !isVerifiedPass && effective.status === 'warning';
+  const isFatal = !pollIssue && !isVerifiedPass && !isPartial;
   const isCheckingAgain = Boolean(pollIssue && probeJobQuery.isRechecking);
+
+  const effectiveStatusKey = pollIssue
+    ? 'poll-issue'
+    : isVerifiedPass
+      ? 'pass'
+      : isRunningOnWorker
+        ? 'running'
+        : isQueuedForWorker
+          ? 'queued'
+          : isPartial
+            ? 'partial'
+            : 'fatal';
+
+  const politeAnnouncement =
+    effectiveStatusKey === 'pass'
+      ? 'Verification passed.'
+      : effectiveStatusKey === 'running'
+        ? activeWorkerId
+          ? `Partial check: running on worker ${activeWorkerId}.`
+          : 'Partial check: running on worker.'
+        : effectiveStatusKey === 'queued'
+          ? 'Partial check: queued for worker.'
+          : effectiveStatusKey === 'partial'
+            ? 'Partial check.'
+            : null;
+
+  useEffect(() => {
+    if (lastAnnouncedStatusKeyRef.current === effectiveStatusKey) return;
+    lastAnnouncedStatusKeyRef.current = effectiveStatusKey;
+    if (politeAnnouncement) {
+      announce(politeAnnouncement);
+    }
+  }, [announce, effectiveStatusKey, politeAnnouncement]);
+
+  const fatalSummary = isFatal
+    ? (() => {
+        const fatalSteps = displaySteps.filter((step) => step.status === 'fatal');
+        return fatalSteps.length > 0
+          ? `Verification failed: ${fatalSteps.map((step) => `${step.name} — ${step.message}`).join('; ')}`
+          : 'Verification failed.';
+      })()
+    : '';
 
   const statusLabel = pollIssue
     ? pollIssue.statusLabel
@@ -1792,9 +1838,9 @@ export function TestResultBox({
         : 'border-rose-200 bg-rose-50 text-rose-700';
 
   return (
-    <div
-      role={isVerifiedPass && !pollIssue ? 'status' : 'alert'}
+    <section
       aria-labelledby={headingId}
+      data-testid="test-result-box"
       className="overflow-hidden rounded-lg border border-slate-200 bg-white shadow-xs"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-3.5 py-2.5">
@@ -1836,17 +1882,28 @@ export function TestResultBox({
         )}
       </div>
 
-      {pollIssue && (
+      {pollIssue ? (
         <div className="px-3.5 pt-3">
-          <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+          <div
+            role="alert"
+            data-testid="test-result-alert"
+            className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+          >
             <AlertTriangle
               className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
               aria-hidden="true"
             />
-            <p className="min-w-0">{pollIssue.message}</p>
+            <p className="min-w-0">
+              <span className="sr-only">{pollIssue.statusLabel}: </span>
+              {pollIssue.message}
+            </p>
           </div>
         </div>
-      )}
+      ) : isFatal ? (
+        <div role="alert" data-testid="test-result-alert" className="sr-only">
+          {fatalSummary}
+        </div>
+      ) : null}
 
       <ul className="space-y-2.5 px-3.5 py-3">
         {displaySteps.map((step, idx) => (
@@ -1942,6 +1999,6 @@ export function TestResultBox({
           )}
         </div>
       </div>
-    </div>
+    </section>
   );
 }

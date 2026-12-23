@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -552,7 +552,7 @@ describe('AppShell sticky header offset', () => {
     expect(screen.queryByTestId('rail-storage-mode-indicator')).not.toBeInTheDocument();
   });
 
-  it('guards all three Sign out controls with UnsavedChangesDialog when edits are unsaved', async () => {
+  it('guards both desktop account menu and mobile drawer Sign out controls with UnsavedChangesDialog when edits are unsaved', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward', 'policies');
     await screen.findByText('v3');
@@ -567,16 +567,15 @@ describe('AppShell sticky header offset', () => {
 
     const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
 
-    // 1. Desktop header Sign out button opens UnsavedChangesDialog; Stay keeps user signed in.
-    await user.click(within(signedInRegion).getByRole('button', { name: /^sign out$/i }));
-    const headerDialog = await screen.findByRole('dialog', { name: /unsaved policy changes/i });
-    await user.click(within(headerDialog).getByRole('button', { name: /^stay$/i }));
+    // No standalone desktop header Sign out button is rendered, while role badges remain visible.
     expect(
-      screen.queryByRole('dialog', { name: /unsaved policy changes/i }),
+      within(signedInRegion).queryByRole('button', { name: /sign out/i }),
     ).not.toBeInTheDocument();
-    expect(screen.getByRole('region', { name: 'Signed-in user' })).toBeInTheDocument();
+    expect(within(signedInRegion).getByRole('list', { name: 'Roles' })).toHaveTextContent(
+      'Data Steward',
+    );
 
-    // 2. Desktop user menu Sign out item opens UnsavedChangesDialog; Stay keeps user signed in.
+    // 1. Desktop user menu Sign out item opens UnsavedChangesDialog; Stay keeps user signed in.
     await user.click(
       within(signedInRegion).getByRole('button', { name: /^alex\.steward account menu$/i }),
     );
@@ -587,8 +586,9 @@ describe('AppShell sticky header offset', () => {
     expect(
       screen.queryByRole('dialog', { name: /unsaved policy changes/i }),
     ).not.toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Signed-in user' })).toBeInTheDocument();
 
-    // 3. Mobile drawer Sign out button opens UnsavedChangesDialog; Discard changes signs out and clears drafts.
+    // 2. Mobile drawer Sign out button opens UnsavedChangesDialog; Discard changes signs out and clears drafts.
     await user.click(
       within(signedInRegion).getByRole('button', {
         name: /account and theme menu for alex\.steward/i,
@@ -615,10 +615,163 @@ describe('AppShell sticky header offset', () => {
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
     const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
-    await user.click(within(signedInRegion).getByRole('button', { name: /^sign out$/i }));
+    await user.click(
+      within(signedInRegion).getByRole('button', { name: /^alex\.steward account menu$/i }),
+    );
+    const desktopMenu = screen.getByRole('menu', { name: /^account menu$/i });
+    await user.click(within(desktopMenu).getByRole('menuitem', { name: /sign out/i }));
     const dialog = await screen.findByRole('dialog', { name: /unsaved policy changes/i });
     await user.click(within(dialog).getByRole('button', { name: /save as v4 & continue/i }));
 
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+  });
+
+  it('uses matching UserCog and KeyRound icons for Account & API Tokens and Change password across desktop and mobile menus', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+
+    await user.click(
+      within(signedInRegion).getByRole('button', { name: /^casey\.admin account menu$/i }),
+    );
+    const desktopMenu = screen.getByRole('menu', { name: /^account menu$/i });
+    const desktopAccountItem = within(desktopMenu).getByRole('menuitem', {
+      name: /account & api tokens/i,
+    });
+    const desktopChangePasswordItem = within(desktopMenu).getByRole('menuitem', {
+      name: /change password/i,
+    });
+    expect(desktopAccountItem.querySelector('svg.lucide-user-cog')).not.toBeNull();
+    expect(desktopAccountItem.querySelector('svg.lucide-key-round')).toBeNull();
+    expect(desktopChangePasswordItem.querySelector('svg.lucide-key-round')).not.toBeNull();
+
+    await user.keyboard('{Escape}');
+
+    await user.click(
+      within(signedInRegion).getByRole('button', {
+        name: /account and theme menu for casey\.admin/i,
+      }),
+    );
+    const mobileMenu = screen.getByRole('dialog', { name: /account and theme menu/i });
+    const mobileAccountLink = within(mobileMenu).getByRole('link', {
+      name: /account & api tokens/i,
+    });
+    const mobileChangePasswordButton = within(mobileMenu).getByRole('button', {
+      name: /change password/i,
+    });
+    expect(mobileAccountLink.querySelector('svg.lucide-user-cog')).not.toBeNull();
+    expect(mobileAccountLink.querySelector('svg.lucide-key-round')).toBeNull();
+    expect(mobileChangePasswordButton.querySelector('svg.lucide-key-round')).not.toBeNull();
+  });
+
+  it('auto-scrolls the active nav tab into view on mount and screen changes, respects reduced motion, and refreshes scroll cues', async () => {
+    const user = userEvent.setup();
+    let reduceMotion = false;
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query === '(prefers-reduced-motion: reduce)' ? reduceMotion : false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    const scrollCalls: Array<{
+      href: string | null;
+      options: boolean | ScrollIntoViewOptions | undefined;
+    }> = [];
+    let scrollLeftValue = 0;
+
+    const originalScrollIntoViewDesc = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      'scrollIntoView',
+    );
+    const scrollIntoViewMock = vi.fn(function (
+      this: HTMLElement,
+      options?: boolean | ScrollIntoViewOptions,
+    ) {
+      scrollCalls.push({ href: this.getAttribute('href'), options });
+      if (this.getAttribute('href') === '/security') {
+        scrollLeftValue = 340;
+      } else if (this.getAttribute('href') === '/users') {
+        scrollLeftValue = 260;
+      }
+    });
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      writable: true,
+      value: scrollIntoViewMock,
+    });
+
+    try {
+      renderAppAs('casey.admin', 'security');
+      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 });
+
+      const nav = screen.getByRole('navigation', { name: 'Primary navigation' });
+      const wrapper = screen.getByTestId('primary-nav-scroll-wrapper');
+      Object.defineProperty(nav, 'clientWidth', { configurable: true, value: 300 });
+      Object.defineProperty(nav, 'scrollWidth', { configurable: true, value: 640 });
+      Object.defineProperty(nav, 'scrollLeft', {
+        configurable: true,
+        get: () => scrollLeftValue,
+        set: (value: number) => {
+          scrollLeftValue = value;
+        },
+      });
+
+      expect(scrollCalls).toContainEqual({
+        href: '/security',
+        options: { block: 'nearest', inline: 'nearest', behavior: 'smooth' },
+      });
+
+      // Switch to reduced motion and navigate to Users & Access.
+      reduceMotion = true;
+      await user.click(within(nav).getByRole('link', { name: /users & access/i }));
+      await screen.findByRole('heading', { name: 'Users & Access', level: 1 });
+
+      expect(scrollCalls).toContainEqual({
+        href: '/users',
+        options: { block: 'nearest', inline: 'nearest', behavior: 'auto' },
+      });
+      await waitFor(() => {
+        expect(wrapper).toHaveAttribute('data-can-scroll-left', 'true');
+        expect(wrapper).toHaveAttribute('data-can-scroll-right', 'true');
+      });
+    } finally {
+      if (originalScrollIntoViewDesc) {
+        Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', originalScrollIntoViewDesc);
+      } else {
+        Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+      }
+    }
+  });
+
+  it('guards active-tab auto-scroll cleanly when scrollIntoView is unavailable', async () => {
+    const originalScrollIntoViewDesc = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      'scrollIntoView',
+    );
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      writable: true,
+      value: undefined,
+    });
+
+    try {
+      renderAppAs('casey.admin', 'users');
+      expect(
+        await screen.findByRole('heading', { name: 'Users & Access', level: 1 }),
+      ).toBeVisible();
+    } finally {
+      if (originalScrollIntoViewDesc) {
+        Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', originalScrollIntoViewDesc);
+      } else {
+        Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+      }
+    }
   });
 });
