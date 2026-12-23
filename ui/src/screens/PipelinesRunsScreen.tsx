@@ -4391,7 +4391,10 @@ const TableRollupDurationCell = memo(function TableRollupDurationCell({
   runActive: boolean;
 }) {
   const isLive =
-    runActive && !table.allTerminal && table.latestFinishMs === null && table.earliestStartMs !== null;
+    runActive &&
+    !table.allTerminal &&
+    table.latestFinishMs === null &&
+    table.earliestStartMs !== null;
   const nowMs = useLiveClock(isLive);
   const { elapsedSeconds } = evaluateTableRollupMetrics(table, isLive ? nowMs : undefined);
   return (
@@ -5237,7 +5240,9 @@ function RunDetail({
                                                     <td className="px-3 py-2 text-right tabular-nums whitespace-nowrap">
                                                       <PartitionDurationValue
                                                         startedAt={p.started_at}
-                                                        finishedAt={p.finished_at ?? run.finished_at}
+                                                        finishedAt={
+                                                          p.finished_at ?? run.finished_at
+                                                        }
                                                         runActive={runActive}
                                                       />
                                                     </td>

@@ -7051,8 +7051,8 @@ describe('PipelinesRunsScreen', () => {
       const scrolledRows = logsRegion.querySelectorAll<HTMLElement>('[data-log-seq]');
       expect(scrolledRows.length).toBeLessThan(40);
 
-      // Parent timer isolation: RunDetail's 1-second nowMs & countdownNowMs ticks must produce 0 JobLogPanel/JobLogList renders.
-      expect(capturedTickCallbacks.length).toBeGreaterThanOrEqual(2);
+      // Parent timer isolation: the shared ref-counted 1-second useLiveClock tick must produce 0 JobLogPanel/JobLogList renders.
+      expect(capturedTickCallbacks).toHaveLength(1);
       panelRenders = 0;
       listRenders = 0;
       for (let tick = 0; tick < 3; tick += 1) {
