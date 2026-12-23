@@ -9,7 +9,10 @@ use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use unbak_core::{SecretBytes, Sensitive, Zeroizing};
 use unbak_policy::{
-    JsonPath, MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST, MAX_PATH_RULES, MAX_REDACT_KEEP_LAST, XPath,
+    MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST, MAX_REDACT_KEEP_LAST, SemiStructuredFormat,
+    SemiStructuredLeafAction, SemiStructuredValidationError,
+    validate_lower_env_parse_error_fallback, validate_lower_env_semi_structured_sub_rule,
+    validate_semi_structured_path_entry, validate_semi_structured_path_rules_bounds,
 };
 use uuid::Uuid;
 
@@ -37,22 +40,22 @@ use crate::models::{
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
     LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse, NotificationChannel,
-    NotificationDelivery, ParseErrorFallback, Permission, PermissionOverride, Pipeline,
-    PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
-    PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    RecordPostJobResultRequest, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
-    Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SecretRef, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, TransformParams,
-    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    NotificationDelivery, Permission, PermissionOverride, Pipeline, PipelineScheduleStatus, Policy,
+    PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion,
+    PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
+    ReportProbeProgressRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
+    RunLogLevel, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
+    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, TransformParams, TransformPresetRecord,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest,
+    UserProfile,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -2749,82 +2752,29 @@ pub fn validate_transform_params(
         )));
     }
 
-    if matches!(action, ColumnAction::JsonMask | ColumnAction::XmlMask) {
+    if let Some(format) = semi_structured_format(action) {
         let Some(path_rules) = params.path_rules.as_ref() else {
             return Err(ServerError::Validation(format!(
                 "{target_desc} `{}` requires `path_rules` with at least one path rule",
                 action.as_str()
             )));
         };
-        if path_rules.is_empty() {
-            return Err(ServerError::Validation(format!(
-                "{target_desc} `{}` requires at least one entry in `path_rules`",
-                action.as_str()
-            )));
-        }
-        if path_rules.len() > MAX_PATH_RULES {
-            return Err(ServerError::Validation(format!(
-                "{target_desc} `{}` exceeds maximum of {MAX_PATH_RULES} path rules (got {})",
-                action.as_str(),
-                path_rules.len()
-            )));
-        }
+        validate_semi_structured_path_rules_bounds(format, path_rules.len())
+            .map_err(|err| map_semi_structured_validation_error(err, action, target_desc))?;
 
         let fallback = params.on_parse_error.unwrap_or_default();
-        if environment == Some(PolicyEnvironment::LowerEnv) {
-            match effective_label {
-                Some(ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi)
-                    if fallback == ParseErrorFallback::Keep =>
-                {
-                    return Err(ServerError::Validation(format!(
-                        "lower-env policy forbids `on_parse_error: keep` for `{}` on {} {target_desc}",
-                        action.as_str(),
-                        effective_label.map_or("phi", ClassificationLabel::as_str)
-                    )));
-                }
-                Some(ClassificationLabel::Secret)
-                    if matches!(
-                        fallback,
-                        ParseErrorFallback::Keep | ParseErrorFallback::Redact
-                    ) =>
-                {
-                    return Err(ServerError::Validation(format!(
-                        "lower-env policy forbids `on_parse_error: {}` for `{}` on secret {target_desc}",
-                        fallback.as_str(),
-                        action.as_str()
-                    )));
-                }
-                _ => {}
-            }
+        if environment == Some(PolicyEnvironment::LowerEnv)
+            && let Some(label) = effective_label
+        {
+            validate_lower_env_parse_error_fallback(label, fallback)
+                .map_err(|err| map_semi_structured_validation_error(err, action, target_desc))?;
         }
 
         for (idx, sub) in path_rules.iter().enumerate() {
             let sub_desc = format!("{target_desc} path_rules[{idx}]");
-            match action {
-                ColumnAction::JsonMask => {
-                    if let Err(err) = JsonPath::parse(&sub.path) {
-                        return Err(ServerError::Validation(format!(
-                            "{sub_desc} invalid JSONPath: {err}"
-                        )));
-                    }
-                }
-                ColumnAction::XmlMask => {
-                    if let Err(err) = XPath::parse(&sub.path) {
-                        return Err(ServerError::Validation(format!(
-                            "{sub_desc} invalid XPath: {err}"
-                        )));
-                    }
-                }
-                _ => {}
-            }
-
-            if matches!(sub.action, ColumnAction::JsonMask | ColumnAction::XmlMask) {
-                return Err(ServerError::Validation(format!(
-                    "{sub_desc} cannot nest `{}` inside `{}`",
-                    sub.action.as_str(),
-                    action.as_str()
-                )));
-            }
+            let leaf = semi_structured_leaf_action(sub.action, None);
+            validate_semi_structured_path_entry(format, idx, &sub.path, leaf)
+                .map_err(|err| map_semi_structured_validation_error(err, action, target_desc))?;
 
             if let Some(key) = sub.key_name.as_deref() {
                 if !action_supports_key_name(sub.action) {
@@ -2840,31 +2790,12 @@ pub fn validate_transform_params(
                 }
             }
 
-            if environment == Some(PolicyEnvironment::LowerEnv) {
-                match effective_label {
-                    Some(
-                        ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi,
-                    ) if sub.action == ColumnAction::Keep => {
-                        return Err(ServerError::Validation(format!(
-                            "lower-env policy forbids `keep` sub-rule in `{}` on {} {sub_desc}",
-                            action.as_str(),
-                            effective_label.map_or("phi", ClassificationLabel::as_str)
-                        )));
-                    }
-                    Some(ClassificationLabel::Secret)
-                        if is_lower_env_action_forbidden(
-                            ClassificationLabel::Secret,
-                            sub.action,
-                        ) =>
-                    {
-                        return Err(ServerError::Validation(format!(
-                            "lower-env policy forbids `{}` sub-rule in `{}` on secret {sub_desc}",
-                            sub.action.as_str(),
-                            action.as_str()
-                        )));
-                    }
-                    _ => {}
-                }
+            if environment == Some(PolicyEnvironment::LowerEnv)
+                && let Some(label) = effective_label
+            {
+                validate_lower_env_semi_structured_sub_rule(label, idx, leaf).map_err(|err| {
+                    map_semi_structured_validation_error(err, action, target_desc)
+                })?;
             }
 
             if let Some(sub_params) = sub.transform_params.as_deref() {
@@ -2880,6 +2811,112 @@ pub fn validate_transform_params(
     }
 
     Ok(())
+}
+
+const fn semi_structured_format(action: ColumnAction) -> Option<SemiStructuredFormat> {
+    match action {
+        ColumnAction::JsonMask => Some(SemiStructuredFormat::Json),
+        ColumnAction::XmlMask => Some(SemiStructuredFormat::Xml),
+        _ => None,
+    }
+}
+
+const fn semi_structured_leaf_action(
+    action: ColumnAction,
+    keep_last: Option<usize>,
+) -> SemiStructuredLeafAction {
+    match action {
+        ColumnAction::Keep => SemiStructuredLeafAction::Keep,
+        ColumnAction::Drop => SemiStructuredLeafAction::Drop,
+        ColumnAction::Null => SemiStructuredLeafAction::Null,
+        ColumnAction::Redact => SemiStructuredLeafAction::Redact {
+            keep_last: match keep_last {
+                Some(n) => n,
+                None => 0,
+            },
+        },
+        ColumnAction::Tokenize => SemiStructuredLeafAction::Tokenize,
+        ColumnAction::Fake => SemiStructuredLeafAction::Fake,
+        ColumnAction::DateShift => SemiStructuredLeafAction::DateShift,
+        ColumnAction::Generalize => SemiStructuredLeafAction::Generalize,
+        ColumnAction::Cast => SemiStructuredLeafAction::Cast,
+        ColumnAction::JsonMask => SemiStructuredLeafAction::JsonMask,
+        ColumnAction::XmlMask => SemiStructuredLeafAction::XmlMask,
+    }
+}
+
+fn map_semi_structured_validation_error(
+    err: SemiStructuredValidationError,
+    action: ColumnAction,
+    target_desc: &str,
+) -> ServerError {
+    let message = match err {
+        SemiStructuredValidationError::EmptyPathRules { format } => {
+            format!(
+                "{target_desc} `{}` requires at least one entry in `path_rules`",
+                format.rule_label()
+            )
+        }
+        SemiStructuredValidationError::TooManyPathRules { format, count, max } => {
+            format!(
+                "{target_desc} `{}` exceeds maximum of {max} path rules (got {count})",
+                format.rule_label()
+            )
+        }
+        SemiStructuredValidationError::InvalidPath {
+            format,
+            index,
+            reason,
+        } => {
+            format!(
+                "{target_desc} path_rules[{index}] invalid {}: {reason}",
+                format.path_kind()
+            )
+        }
+        SemiStructuredValidationError::NestedMaskForbidden {
+            outer_format,
+            nested_format,
+            index,
+        } => {
+            format!(
+                "{target_desc} path_rules[{index}] cannot nest `{}` inside `{}`",
+                nested_format.rule_label(),
+                outer_format.rule_label()
+            )
+        }
+        SemiStructuredValidationError::LowerEnvParseErrorFallbackForbidden { label, fallback } => {
+            format!(
+                "lower-env policy forbids `on_parse_error: {}` for `{}` on {} {target_desc}",
+                fallback.as_str(),
+                action.as_str(),
+                label.as_str()
+            )
+        }
+        SemiStructuredValidationError::LowerEnvSubRuleForbidden {
+            label,
+            index,
+            action: leaf_action,
+        } => match (label, leaf_action) {
+            (
+                ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi,
+                SemiStructuredLeafAction::Redact { keep_last },
+            ) => {
+                format!(
+                    "lower-env policy forbids `redact` with keep_last > {MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST} on {} {target_desc} path_rules[{index}] (got {keep_last})",
+                    label.as_str()
+                )
+            }
+            _ => {
+                format!(
+                    "lower-env policy forbids `{}` sub-rule in `{}` on {} {target_desc} path_rules[{index}]",
+                    leaf_action.as_str(),
+                    action.as_str(),
+                    label.as_str()
+                )
+            }
+        },
+    };
+    ServerError::Validation(message)
 }
 
 /// Validate an ASCII SQL identifier (`^[A-Za-z_][A-Za-z0-9_]*$`, max 128 chars).
@@ -6466,7 +6503,7 @@ mod tests {
 
     #[test]
     fn json_mask_and_xml_mask_validation_enforces_rules_and_deny_unknown_fields() {
-        use crate::models::{PathRuleParam, TransformParams};
+        use crate::models::{ParseErrorFallback, PathRuleParam, TransformParams};
 
         // Unknown fields on TransformParams and PathRuleParam are rejected.
         assert!(
@@ -6555,6 +6592,154 @@ mod tests {
                 "column `public.events.doc`",
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn semi_structured_validation_preserves_bounds_and_path_error_messages() {
+        use crate::models::{PathRuleParam, TransformParams};
+
+        let empty_rules = TransformParams {
+            path_rules: Some(Vec::new()),
+            ..Default::default()
+        };
+        let err = validate_transform_params(
+            ColumnAction::JsonMask,
+            &empty_rules,
+            Some(PolicyEnvironment::ProdAnalytics),
+            Some(ClassificationLabel::Public),
+            "column `public.events.payload`",
+        )
+        .expect_err("empty path_rules rejected");
+        assert_eq!(
+            err.to_string(),
+            "validation error: column `public.events.payload` `json_mask` requires at least one entry in `path_rules`"
+        );
+
+        let too_many = TransformParams {
+            path_rules: Some(
+                (0..=unbak_policy::MAX_PATH_RULES)
+                    .map(|i| PathRuleParam {
+                        path: format!("$.f{i}"),
+                        action: ColumnAction::Null,
+                        key_name: None,
+                        transform_params: None,
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let err = validate_transform_params(
+            ColumnAction::JsonMask,
+            &too_many,
+            Some(PolicyEnvironment::ProdAnalytics),
+            Some(ClassificationLabel::Public),
+            "column `public.events.payload`",
+        )
+        .expect_err("excessive path_rules rejected");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "validation error: column `public.events.payload` `json_mask` exceeds maximum of {} path rules (got {})",
+                unbak_policy::MAX_PATH_RULES,
+                unbak_policy::MAX_PATH_RULES + 1
+            )
+        );
+
+        let bad_xpath = TransformParams {
+            path_rules: Some(vec![PathRuleParam {
+                path: "not/rooted".to_owned(),
+                action: ColumnAction::Null,
+                key_name: None,
+                transform_params: None,
+            }]),
+            ..Default::default()
+        };
+        let err = validate_transform_params(
+            ColumnAction::XmlMask,
+            &bad_xpath,
+            Some(PolicyEnvironment::ProdAnalytics),
+            Some(ClassificationLabel::Public),
+            "column `public.events.doc`",
+        )
+        .expect_err("invalid xpath rejected");
+        assert!(
+            err.to_string().starts_with(
+                "validation error: column `public.events.doc` path_rules[0] invalid XPath:"
+            ),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn semi_structured_validation_preserves_lower_env_error_messages() {
+        use crate::models::{ParseErrorFallback, PathRuleParam, TransformParams};
+
+        let secret_redact_fallback = TransformParams {
+            path_rules: Some(vec![PathRuleParam {
+                path: "$.token".to_owned(),
+                action: ColumnAction::Null,
+                key_name: None,
+                transform_params: None,
+            }]),
+            on_parse_error: Some(ParseErrorFallback::Redact),
+            ..Default::default()
+        };
+        let err = validate_transform_params(
+            ColumnAction::JsonMask,
+            &secret_redact_fallback,
+            Some(PolicyEnvironment::LowerEnv),
+            Some(ClassificationLabel::Secret),
+            "column `public.events.payload`",
+        )
+        .expect_err("secret redact fallback rejected in lower-env");
+        assert_eq!(
+            err.to_string(),
+            "validation error: lower-env policy forbids `on_parse_error: redact` for `json_mask` on secret column `public.events.payload`"
+        );
+
+        let secret_redact_sub = TransformParams {
+            path_rules: Some(vec![PathRuleParam {
+                path: "$.token".to_owned(),
+                action: ColumnAction::Redact,
+                key_name: None,
+                transform_params: None,
+            }]),
+            ..Default::default()
+        };
+        let err = validate_transform_params(
+            ColumnAction::JsonMask,
+            &secret_redact_sub,
+            Some(PolicyEnvironment::LowerEnv),
+            Some(ClassificationLabel::Secret),
+            "column `public.events.payload`",
+        )
+        .expect_err("secret redact sub-rule rejected in lower-env");
+        assert_eq!(
+            err.to_string(),
+            "validation error: lower-env policy forbids `redact` sub-rule in `json_mask` on secret column `public.events.payload` path_rules[0]"
+        );
+
+        let phi_keep_sub = TransformParams {
+            path_rules: Some(vec![PathRuleParam {
+                path: "$.note".to_owned(),
+                action: ColumnAction::Keep,
+                key_name: None,
+                transform_params: None,
+            }]),
+            ..Default::default()
+        };
+        let err = validate_transform_params(
+            ColumnAction::JsonMask,
+            &phi_keep_sub,
+            Some(PolicyEnvironment::LowerEnv),
+            Some(ClassificationLabel::FreeTextPossiblePhi),
+            "column `public.events.payload`",
+        )
+        .expect_err("free_text_possible_phi keep sub-rule rejected in lower-env");
+        assert_eq!(
+            err.to_string(),
+            "validation error: lower-env policy forbids `keep` sub-rule in `json_mask` on free_text_possible_phi column `public.events.payload` path_rules[0]"
         );
     }
 }
