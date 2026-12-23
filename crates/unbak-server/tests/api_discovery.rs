@@ -1104,3 +1104,148 @@ async fn scheduler_tick_reaps_expired_pending_discovery_job_and_broadcasts_event
             .is_some_and(|d| d.contains("300s"))
     );
 }
+
+#[tokio::test]
+async fn list_connections_and_get_connection_populate_latest_snapshot_id() {
+    use unbak_server::models::Connection;
+
+    // Backward-compatible deserialization: JSON omitting `latest_snapshot_id` defaults to `None`.
+    let legacy_json = json!({
+        "id": Uuid::new_v4(),
+        "name": "legacy-conn",
+        "kind": "mssql-bak",
+        "config": {},
+        "secret_id": null,
+        "created_by": null,
+        "created_at": "2026-12-01T00:00:00Z"
+    });
+    let deserialized: Connection =
+        serde_json::from_value(legacy_json).expect("deserialize legacy connection");
+    assert_eq!(deserialized.latest_snapshot_id, None);
+
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "operator.latest.snap",
+        "SyntheticPass!1234",
+        vec![Role::Operator],
+    )
+    .await;
+
+    let (status, conn_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "latest-snap-source",
+            "kind": "mssql-bak",
+            "config": { "uri": "synthetic/latest.bak" },
+            "secret_id": null
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Connection = serde_json::from_value(conn_val).expect("created connection");
+    assert_eq!(created.latest_snapshot_id, None);
+
+    // Before discovery, GET /api/connections returns latest_snapshot_id: null.
+    let (status, list_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/connections",
+        Some(&operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let connections: Vec<Connection> = serde_json::from_value(list_val).expect("connections");
+    assert_eq!(connections.len(), 1);
+    assert_eq!(connections[0].id, created.id);
+    assert_eq!(connections[0].latest_snapshot_id, None);
+    assert_eq!(
+        store
+            .get_connection(created.id)
+            .await
+            .expect("get connection")
+            .latest_snapshot_id,
+        None
+    );
+
+    // Discover first snapshot.
+    let mut snap_ids = Vec::new();
+    for key in ["nightly-2026-12-01.bak", "nightly-2026-12-02.bak"] {
+        let (status, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/connections/{}/discover", created.id),
+            Some(&operator_tok),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        let (status, lease_val) = send_json(
+            &app,
+            Method::POST,
+            "/api/worker/discovery/lease",
+            Some(&operator_tok),
+            Some(json!({ "worker_id": "worker-latest-1", "lease_ttl_secs": 60 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let lease_resp: LeaseDiscoveryJobResponse =
+            serde_json::from_value(lease_val).expect("lease resp");
+        let leased = lease_resp.lease.expect("leased job");
+
+        let complete_req = CompleteDiscoveryJobRequest {
+            worker_id: "worker-latest-1".to_owned(),
+            snapshot_key: key.to_owned(),
+            database_name: Some("SyntheticClinic".to_owned()),
+            backup_lsn: None,
+            tables: Vec::new(),
+            suggestions: Vec::new(),
+        };
+        let (status, complete_val) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/worker/discovery/{}/complete", leased.job.id),
+            Some(&operator_tok),
+            Some(serde_json::to_value(&complete_req).expect("serialize complete")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let completed: CompleteDiscoveryJobResponse =
+            serde_json::from_value(complete_val).expect("complete resp");
+        snap_ids.push(completed.snapshot.id);
+
+        // Verify GET /api/connections and get_connection reflect the newly discovered snapshot.
+        let (status, list_val) = send_json(
+            &app,
+            Method::GET,
+            "/api/connections",
+            Some(&operator_tok),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let connections: Vec<Connection> = serde_json::from_value(list_val).expect("connections");
+        assert_eq!(
+            connections[0].latest_snapshot_id,
+            Some(completed.snapshot.id)
+        );
+        assert_eq!(
+            store
+                .get_connection(created.id)
+                .await
+                .expect("get connection")
+                .latest_snapshot_id,
+            Some(completed.snapshot.id)
+        );
+    }
+
+    assert_ne!(snap_ids[0], snap_ids[1]);
+}

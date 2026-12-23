@@ -2327,7 +2327,7 @@ impl StoreInner {
                     })
                     .unwrap_or_default();
                 ConnectionOverview {
-                    connection: conn.clone(),
+                    connection: self.connection_with_latest_snapshot(conn),
                     snapshots,
                     discovery_jobs,
                 }
@@ -2919,6 +2919,12 @@ impl StoreInner {
         self.snapshots_by_connection
             .get(&connection_id)
             .and_then(|entries| entries.last().map(|(_, snap_id)| *snap_id))
+    }
+
+    fn connection_with_latest_snapshot(&self, conn: &Connection) -> Connection {
+        let mut hydrated = conn.clone();
+        hydrated.latest_snapshot_id = self.latest_snapshot_id_for_connection(conn.id);
+        hydrated
     }
 
     fn insert_suggestion(
@@ -3605,6 +3611,7 @@ impl InMemoryStore {
                     secret_id: None,
                     created_by: Some(actor_id),
                     created_at: now,
+                    latest_snapshot_id: None,
                 },
             );
         }
@@ -4608,7 +4615,11 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_connections(&self) -> Result<Vec<Connection>> {
         let guard = self.read()?;
-        Ok(guard.connections.values().cloned().collect())
+        Ok(guard
+            .connections
+            .values()
+            .map(|conn| guard.connection_with_latest_snapshot(conn))
+            .collect())
     }
 
     async fn list_connections_overview(&self) -> Result<Vec<ConnectionOverview>> {
@@ -4629,7 +4640,7 @@ impl MetadataStore for InMemoryStore {
         guard
             .connections
             .get(&connection_id)
-            .cloned()
+            .map(|conn| guard.connection_with_latest_snapshot(conn))
             .ok_or_else(|| ServerError::NotFound {
                 resource: "connection",
                 id: connection_id.to_string(),
@@ -4685,6 +4696,7 @@ impl MetadataStore for InMemoryStore {
                 secret_id: req.secret_id,
                 created_by: Some(actor.id()),
                 created_at: Timestamp::now(),
+                latest_snapshot_id: None,
             };
             guard.connections.insert(conn.id, conn.clone());
             let audit_event = AuditEvent {
@@ -4802,17 +4814,19 @@ impl MetadataStore for InMemoryStore {
                 secret_id: next_secret_id,
                 created_by: existing.created_by,
                 created_at: existing.created_at,
+                latest_snapshot_id: None,
             };
             guard.connections.insert(connection_id, updated.clone());
+            let hydrated = guard.connection_with_latest_snapshot(&updated);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "connection.update".to_owned(),
                 resource_kind: "connection".to_owned(),
-                resource_id: updated.id.to_string(),
-                metadata: json!({"name": updated.name, "kind": updated.kind}),
+                resource_id: hydrated.id.to_string(),
+                metadata: json!({"name": hydrated.name, "kind": hydrated.kind}),
             };
-            Ok((updated, audit_event))
+            Ok((hydrated, audit_event))
         })
         .await
     }

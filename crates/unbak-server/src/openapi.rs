@@ -2183,7 +2183,8 @@ fn build_schemas() -> Value {
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
-                "created_at": { "type": "string", "format": "date-time" }
+                "created_at": { "type": "string", "format": "date-time" },
+                "latest_snapshot_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -4518,6 +4519,10 @@ mod tests {
         assert!(paths.contains_key("/api/policies/{id}/versions/{v}/approve"));
         assert!(paths.contains_key("/api/samples/{id}/unmask"));
         assert!(paths.contains_key("/api/connections/credential-keys"));
+        assert_eq!(
+            schemas["Connection"]["properties"]["latest_snapshot_id"],
+            json!({ "type": ["string", "null"], "format": "uuid" })
+        );
         assert!(paths.contains_key("/api/connections/{id}/discover"));
         assert!(paths.contains_key("/api/connections/{id}/discovery-jobs"));
         assert!(paths.contains_key("/api/connections/{id}/discovery-jobs/{job_id}/cancel"));

@@ -2079,6 +2079,8 @@ export interface components {
             /** Format: uuid */
             id: string;
             kind: string;
+            /** Format: uuid */
+            latest_snapshot_id?: string | null;
             name: string;
             /** Format: uuid */
             secret_id?: string | null;

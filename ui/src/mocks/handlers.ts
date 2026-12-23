@@ -2941,17 +2941,34 @@ export const handlers: HttpHandler[] = [
   // --- connections, sinks, snapshots, catalog -------------------------------------------------
   route('get', '/connections', ({ caller }) => {
     requirePermission(caller, 'catalog:read');
-    return state.connections;
+    return state.connections.map((connection) => {
+      const latest = [...state.snapshots]
+        .filter((s) => s.connection_id === connection.id)
+        .sort((a, b) => b.discovered_at.localeCompare(a.discovered_at))[0];
+      return {
+        ...connection,
+        latest_snapshot_id: latest?.id ?? null,
+      };
+    });
   }),
   route('get', '/connections/overview', ({ caller }) => {
     requirePermission(caller, 'catalog:read');
-    return state.connections.map((connection) => ({
-      connection,
-      snapshots: state.snapshots.filter((s) => s.connection_id === connection.id),
-      discovery_jobs: state.discoveryJobs
-        .filter((j) => j.connection_id === connection.id)
-        .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id)),
-    }));
+    return state.connections.map((connection) => {
+      const snapshots = state.snapshots.filter((s) => s.connection_id === connection.id);
+      const latest = [...snapshots].sort((a, b) =>
+        b.discovered_at.localeCompare(a.discovered_at),
+      )[0];
+      return {
+        connection: {
+          ...connection,
+          latest_snapshot_id: latest?.id ?? null,
+        },
+        snapshots,
+        discovery_jobs: state.discoveryJobs
+          .filter((j) => j.connection_id === connection.id)
+          .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id)),
+      };
+    });
   }),
   route('get', '/connections/credential-keys', ({ caller }) => {
     requireAnyPermission(caller, ['connections:manage', 'keys:read']);
