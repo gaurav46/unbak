@@ -1,10 +1,12 @@
-import { act, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { setRunPollIntervalMs } from '../api/hooks';
-import type { Pipeline, Run } from '../api/types';
+import type { ComplianceReport, LineageEdge, Pipeline, Run, RunPartition } from '../api/types';
+import * as FormControlsModule from '../components/FormControls';
+import * as runPartitionsModule from '../lib/runPartitions';
 import { PIPELINE_CLAIMS, PIPELINE_CLINICAL, POLICY_CLINICAL, POLICY_PROD } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -3884,5 +3886,432 @@ describe('PipelinesRunsScreen', () => {
     await user.click(within(dialog).getByRole('button', { name: /^clone pipeline$/i }));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(capturedCloneBody).toHaveProperty('target_mode', 'raw');
+  });
+
+  it('virtualizes large partition tables (< 40 mounted rows for 500 partitions) and updates visible rows on scroll', async () => {
+    setRunPollIntervalMs(60_000);
+    const runId = '00000000-0000-4000-800d-000000009501';
+    const partitions: RunPartition[] = Array.from({ length: 500 }, (_, i) => ({
+      id: `vp-${i}`,
+      run_id: runId,
+      partition_id: `dbo.Events#${String(i).padStart(3, '0')}`,
+      table_schema: 'dbo',
+      table_name: 'Events',
+      spec: {},
+      status: i % 25 === 0 ? 'failed' : i < 300 ? 'completed' : 'pending',
+      attempts: i < 300 || i % 25 === 0 ? 1 : 0,
+      max_attempts: 3,
+      lease_owner: null,
+      lease_expires_at: null,
+      checkpoint: null,
+      error_kind: i % 25 === 0 ? 'timeout' : null,
+      error_detail: i % 25 === 0 ? `Synthetic timeout on partition ${i}` : null,
+      write_manifest:
+        i < 300 && i % 25 !== 0
+          ? {
+              partition_id: `dbo.Events#${String(i).padStart(3, '0')}`,
+              rows_in: 500,
+              rows_out: 500,
+              bytes_written: 16384,
+              artifact_ids: [`art-${i}`],
+            }
+          : null,
+    }));
+
+    const largeRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      status: 'running',
+      read_mode: 'streaming',
+      partitions,
+      partitions_completed: 288,
+      partitions_total: 500,
+      rows_in: 144_000,
+      rows_out: 144_000,
+      bytes_written: 4_718_592,
+      key_versions: { hmac: 3 },
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T00:00:00Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage-9501',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([largeRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(largeRun)),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+    const partitionsRegion = within(detail).getByRole('region', { name: 'Run partitions table' });
+    const table = within(partitionsRegion).getByRole('table', { name: 'Run partitions' });
+    expect(table).toHaveAttribute('aria-rowcount', '501');
+    expect(table).toHaveAttribute('aria-colcount', '7');
+
+    const initialDataRows = within(table).getAllByRole('row').slice(1);
+    expect(initialDataRows.length).toBeGreaterThan(0);
+    expect(initialDataRows.length).toBeLessThan(40);
+    expect(within(table).getByText('dbo.Events#000')).toBeInTheDocument();
+    expect(within(table).queryByText('dbo.Events#250')).not.toBeInTheDocument();
+
+    // Scroll down to row 250 and confirm virtualized window updates.
+    partitionsRegion.scrollTop = 250 * 44;
+    fireEvent.scroll(partitionsRegion);
+
+    await waitFor(() => {
+      expect(within(table).getByText('dbo.Events#250')).toBeInTheDocument();
+    });
+    expect(within(table).queryByText('dbo.Events#000')).not.toBeInTheDocument();
+    const scrolledDataRows = within(table).getAllByRole('row').slice(1);
+    expect(scrolledDataRows.length).toBeLessThan(40);
+  });
+
+  it('virtualizes compliance summary and column lineage lists while preserving full CSV and JSON exports', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-800d-000000009502';
+    const downloadedBlobs: Blob[] = [];
+    const createObjectUrlSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation((obj) => {
+      if (obj instanceof Blob) downloadedBlobs.push(obj);
+      return `blob:mock-large-export-${downloadedBlobs.length}`;
+    });
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    const committedRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      status: 'committed',
+      read_mode: 'streaming',
+      partitions: [],
+      partitions_completed: 0,
+      partitions_total: 0,
+      rows_in: 50_000,
+      rows_out: 50_000,
+      bytes_written: 1_048_576,
+      key_versions: { hmac: 3 },
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T00:00:00Z',
+      finished_at: '2026-12-06T00:01:00Z',
+      commit_id: 'commit-9502',
+      stage_id: 'stage-9502',
+    };
+
+    const report: ComplianceReport = {
+      id: '00000000-0000-4000-800e-000000009502',
+      run_id: runId,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      approver_ids: ['00000000-0000-4000-8001-000000000003'],
+      column_summary: Array.from({ length: 500 }, (_, i) => ({
+        table: `dbo.WideTable_${String(i % 10).padStart(2, '0')}`,
+        column: `col_${String(i).padStart(4, '0')}`,
+        rule: i % 2 === 0 ? 'tokenize' : 'keep',
+        classification: i % 2 === 0 ? 'pii' : 'public',
+      })),
+      row_rule_hits: {},
+      key_versions: { hmac: 3 },
+      rows_in: 50_000,
+      rows_out: 50_000,
+      leak_scan_passed: true,
+      fuzzy_pages_measured: 2,
+      snapshot_hash: 'sha256:snap9502',
+      report_hash: 'sha256:rep9502',
+      created_at: '2026-12-06T00:01:00Z',
+    };
+
+    const lineage: LineageEdge[] = Array.from({ length: 500 }, (_, i) => ({
+      id: `00000000-0000-4000-800f-${String(i).padStart(12, '0')}`,
+      run_id: runId,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      source_table: `dbo.WideTable_${String(i % 10).padStart(2, '0')}`,
+      source_column: `col_${String(i).padStart(4, '0')}`,
+      rule: i % 2 === 0 ? 'tokenize' : 'keep',
+      dest_table: `lowerenv.wide_table_${String(i % 10).padStart(2, '0')}`,
+      dest_column: `col_${String(i).padStart(4, '0')}_out`,
+      created_at: '2026-12-06T00:01:00Z',
+    }));
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([committedRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(committedRun)),
+      http.get(`${API_BASE}/runs/${runId}/compliance-report`, () => HttpResponse.json(report)),
+      http.get(`${API_BASE}/runs/${runId}/lineage`, () => HttpResponse.json(lineage)),
+    );
+
+    try {
+      renderAppAs('pat.viewer', 'pipelines');
+
+      const complianceSection = (
+        await screen.findByRole('heading', { name: /compliance report/i })
+      ).closest('section')!;
+      const lineageSection = (
+        await screen.findByRole('heading', { name: /column lineage/i })
+      ).closest('section')!;
+
+      await within(complianceSection).findByRole('button', { name: /export csv/i });
+      await within(lineageSection).findByRole('button', { name: /export csv/i });
+
+      const complianceRegion = within(complianceSection).getByRole('region', {
+        name: 'Compliance column summary table',
+      });
+      const complianceTable = within(complianceRegion).getByRole('table', {
+        name: 'Compliance column summary',
+      });
+      expect(complianceTable).toHaveAttribute('aria-rowcount', '501');
+      const complianceRows = within(complianceTable).getAllByRole('row').slice(1);
+      expect(complianceRows.length).toBeGreaterThan(0);
+      expect(complianceRows.length).toBeLessThan(40);
+      expect(within(complianceTable).getByText('col_0000')).toBeInTheDocument();
+      expect(within(complianceTable).queryByText('col_0499')).not.toBeInTheDocument();
+
+      const lineageItems = within(lineageSection).getAllByRole('listitem');
+      expect(lineageItems.length).toBeGreaterThan(0);
+      expect(lineageItems.length).toBeLessThan(40);
+      expect(within(lineageSection).getByText(/col_0000_out/)).toBeInTheDocument();
+      expect(within(lineageSection).queryByText(/col_0499_out/)).not.toBeInTheDocument();
+
+      // Exports must still contain all 500 items despite virtualization.
+      await user.click(within(complianceSection).getByRole('button', { name: /export csv/i }));
+      await user.click(within(complianceSection).getByRole('button', { name: /export json/i }));
+      await user.click(within(lineageSection).getByRole('button', { name: /export csv/i }));
+      await user.click(within(lineageSection).getByRole('button', { name: /export json/i }));
+
+      expect(downloadedBlobs).toHaveLength(4);
+      const readBlob = (blob: Blob): Promise<string> =>
+        new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+          reader.onerror = () => reject(reader.error ?? new Error('FileReader error'));
+          reader.readAsText(blob);
+        });
+
+      const complianceCsv = await readBlob(downloadedBlobs[0]!);
+      expect(complianceCsv).toContain('col_0000');
+      expect(complianceCsv).toContain('col_0499');
+
+      const complianceJson = JSON.parse(await readBlob(downloadedBlobs[1]!)) as ComplianceReport;
+      expect(complianceJson.column_summary).toHaveLength(500);
+
+      const lineageCsv = await readBlob(downloadedBlobs[2]!);
+      expect(lineageCsv).toContain('col_0000_out');
+      expect(lineageCsv).toContain('col_0499_out');
+
+      const lineageJson = JSON.parse(await readBlob(downloadedBlobs[3]!)) as LineageEdge[];
+      expect(lineageJson).toHaveLength(500);
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+      anchorClickSpy.mockRestore();
+    }
+  });
+
+  it('isolates abort reason typing so partition rows and partition rollup memoization do not re-run', async () => {
+    const user = userEvent.setup();
+    setRunPollIntervalMs(60_000);
+    const runId = '00000000-0000-4000-800d-000000009503';
+    const partitions: RunPartition[] = Array.from({ length: 12 }, (_, i) => ({
+      id: `iso-${i}`,
+      run_id: runId,
+      partition_id: `dbo.Patients#${i}`,
+      table_schema: 'dbo',
+      table_name: 'Patients',
+      spec: {},
+      status: i < 4 ? 'completed' : i < 8 ? 'failed' : 'leased',
+      attempts: 1,
+      max_attempts: 3,
+      lease_owner: i >= 8 ? 'worker-01' : null,
+      lease_expires_at: null,
+      checkpoint: null,
+      error_kind: i >= 4 && i < 8 ? 'timeout' : null,
+      error_detail: i >= 4 && i < 8 ? 'Partition timed out' : null,
+      write_manifest:
+        i < 4
+          ? {
+              partition_id: `dbo.Patients#${i}`,
+              rows_in: 1000,
+              rows_out: 1000,
+              bytes_written: 8192,
+              artifact_ids: [`art-${i}`],
+            }
+          : null,
+    }));
+
+    const runningRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      status: 'running',
+      read_mode: 'streaming',
+      partitions,
+      partitions_completed: 4,
+      partitions_total: 12,
+      rows_in: 4000,
+      rows_out: 4000,
+      bytes_written: 32_768,
+      key_versions: { hmac: 3 },
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T00:00:00Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage-9503',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([runningRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(runningRun)),
+    );
+
+    const summarizeSpy = vi.spyOn(runPartitionsModule, 'summarizeRunPartitions');
+    const actionButtonSpy = vi.spyOn(FormControlsModule, 'ActionButton');
+
+    try {
+      renderAppAs('riley.operator', 'pipelines');
+
+      const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+      expect(within(detail).getByText('Partitions 4 / 12')).toBeInTheDocument();
+
+      summarizeSpy.mockClear();
+      actionButtonSpy.mockClear();
+
+      const abortInput = within(detail).getByLabelText(/abort reason/i);
+      await user.type(abortInput, 'Planned maintenance');
+
+      expect(summarizeSpy).not.toHaveBeenCalled();
+      expect(actionButtonSpy).not.toHaveBeenCalled();
+      expect(within(detail).getByRole('button', { name: /^abort run$/i })).toBeEnabled();
+
+      await user.click(within(detail).getByRole('button', { name: /^abort run$/i }));
+      expect(
+        within(detail).getByText(/4 of 12 partitions completed · 4 active · 4,000 rows written/i),
+      ).toBeInTheDocument();
+      expect(summarizeSpy).not.toHaveBeenCalled();
+      expect(actionButtonSpy).not.toHaveBeenCalled();
+    } finally {
+      summarizeSpy.mockRestore();
+      actionButtonSpy.mockRestore();
+    }
+  });
+
+  it('expands all compliance summary and column lineage rows during Print PDF and restores virtualization on afterprint', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-800d-000000009504';
+    const committedRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      status: 'committed',
+      read_mode: 'streaming',
+      partitions: [],
+      partitions_completed: 0,
+      partitions_total: 0,
+      rows_in: 50_000,
+      rows_out: 50_000,
+      bytes_written: 1_048_576,
+      key_versions: { hmac: 3 },
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T00:00:00Z',
+      finished_at: '2026-12-06T00:01:00Z',
+      commit_id: 'commit-9504',
+      stage_id: 'stage-9504',
+    };
+
+    const report: ComplianceReport = {
+      id: '00000000-0000-4000-800e-000000009504',
+      run_id: runId,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      approver_ids: ['00000000-0000-4000-8001-000000000003'],
+      column_summary: Array.from({ length: 500 }, (_, i) => ({
+        table: 'dbo.AuditWide',
+        column: `print_col_${String(i).padStart(4, '0')}`,
+        rule: 'keep',
+        classification: 'public',
+      })),
+      row_rule_hits: {},
+      key_versions: { hmac: 3 },
+      rows_in: 50_000,
+      rows_out: 50_000,
+      leak_scan_passed: true,
+      fuzzy_pages_measured: 1,
+      snapshot_hash: 'sha256:snap9504',
+      report_hash: 'sha256:rep9504',
+      created_at: '2026-12-06T00:01:00Z',
+    };
+
+    const lineage: LineageEdge[] = Array.from({ length: 500 }, (_, i) => ({
+      id: `00000000-0000-4000-801f-${String(i).padStart(12, '0')}`,
+      run_id: runId,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      source_table: 'dbo.AuditWide',
+      source_column: `print_col_${String(i).padStart(4, '0')}`,
+      rule: 'keep',
+      dest_table: 'lowerenv.audit_wide',
+      dest_column: `print_col_${String(i).padStart(4, '0')}_out`,
+      created_at: '2026-12-06T00:01:00Z',
+    }));
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([committedRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(committedRun)),
+      http.get(`${API_BASE}/runs/${runId}/compliance-report`, () => HttpResponse.json(report)),
+      http.get(`${API_BASE}/runs/${runId}/lineage`, () => HttpResponse.json(lineage)),
+    );
+
+    let complianceRowsDuringPrint = 0;
+    let lineageItemsDuringPrint = 0;
+    const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {
+      const complianceSec = screen
+        .getByRole('heading', { name: /compliance report/i })
+        .closest('section')!;
+      const lineageSec = screen
+        .getByRole('heading', { name: /column lineage/i })
+        .closest('section')!;
+      complianceRowsDuringPrint = within(complianceSec).getAllByRole('row').length - 1;
+      lineageItemsDuringPrint = within(lineageSec).getAllByRole('listitem').length;
+    });
+
+    try {
+      renderAppAs('pat.viewer', 'pipelines');
+
+      const complianceSection = (
+        await screen.findByRole('heading', { name: /compliance report/i })
+      ).closest('section')!;
+      const lineageSection = (
+        await screen.findByRole('heading', { name: /column lineage/i })
+      ).closest('section')!;
+      await within(complianceSection).findByRole('button', { name: /print pdf/i });
+      await within(lineageSection).findByRole('button', { name: /export csv/i });
+
+      // Before printing, both lists are virtualized.
+      expect(within(complianceSection).getAllByRole('row').length - 1).toBeLessThan(40);
+      expect(within(lineageSection).getAllByRole('listitem').length).toBeLessThan(40);
+
+      // Clicking Print PDF synchronously expands all 500 rows before window.print() runs.
+      await user.click(within(complianceSection).getByRole('button', { name: /print pdf/i }));
+      expect(printSpy).toHaveBeenCalledTimes(1);
+      expect(complianceRowsDuringPrint).toBe(500);
+      expect(lineageItemsDuringPrint).toBe(500);
+      expect(within(complianceSection).getByText('print_col_0499')).toBeInTheDocument();
+      expect(within(lineageSection).getByText(/print_col_0499_out/)).toBeInTheDocument();
+
+      // After printing completes, virtualization is restored.
+      act(() => {
+        window.dispatchEvent(new Event('afterprint'));
+      });
+      await waitFor(() => {
+        expect(within(complianceSection).getAllByRole('row').length - 1).toBeLessThan(40);
+        expect(within(lineageSection).getAllByRole('listitem').length).toBeLessThan(40);
+      });
+    } finally {
+      printSpy.mockRestore();
+    }
   });
 });
