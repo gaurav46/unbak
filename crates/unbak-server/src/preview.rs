@@ -48,6 +48,9 @@ pub const DEFAULT_PREVIEW_REDACT_KEEP_LAST: usize = 4;
 /// Default numeric bucket width for `generalize` previews on numeric columns.
 pub const DEFAULT_PREVIEW_BUCKET_WIDTH: i64 = 10;
 
+/// Upper bound on preallocated `policy_columns` capacity during preview compilation.
+const MAX_PREVIEW_POLICY_COLUMNS_PREALLOC: usize = 256;
+
 /// Catalog metadata and cached samples loaded from [`crate::store::MetadataStore`] for a preview.
 #[derive(Debug)]
 pub struct PolicyPreviewContext {
@@ -310,7 +313,7 @@ pub fn execute_policy_preview(
     };
 
     let table_ref = format!("{}.{}", table_rule.schema_name, table_rule.table_name);
-    let mut results = Vec::with_capacity(target_columns.len());
+    let mut results = Vec::with_capacity(target_columns.len().min(MAX_PREVIEW_COLUMNS));
 
     for col_rule in target_columns {
         results.push(preview_single_column(
@@ -888,7 +891,12 @@ fn collect_compiler_warnings(
     };
 
     let mut classifications = BTreeMap::new();
-    let mut policy_columns = Vec::with_capacity(table_rule.columns.len().max(1));
+    let mut policy_columns = Vec::with_capacity(
+        table_rule
+            .columns
+            .len()
+            .clamp(1, MAX_PREVIEW_POLICY_COLUMNS_PREALLOC),
+    );
     let mut included_policy_cols = BTreeSet::new();
 
     if let Some(label) = effective_classification {
