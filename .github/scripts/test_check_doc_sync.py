@@ -129,6 +129,11 @@ def _create_valid_fixture(root: Path) -> None:
     _write(
         root,
         "docs/DEVELOPMENT.md",
+        "## 3. Repository tour\n\n"
+        "| Path | What it is |\n"
+        "|---|---|\n"
+        "| `migrations/` | Reversible Postgres schema (`0001_initial_schema` core, "
+        "`0002_rbac_permissions_pqc` RBAC & PQC) |\n\n"
         "### 5.2 The control-plane server\n\n"
         "```bash\n"
         "cargo run -p unbak-server -- --bind 127.0.0.1:8080 --cors-origin http://localhost:5173\n"
@@ -362,7 +367,8 @@ def _create_valid_fixture(root: Path) -> None:
         "## Final Verified Workspace Snapshot (`main`, 2026-12-21)\n\n"
         "| Gate | Result | Details |\n"
         "|---|---|---|\n"
-        "| RBAC & events | **VERIFIED** | **3** granular RBAC permissions, **4** `RealtimeEventKind` variants, **4** PQC-challenged endpoints |\n",
+        "| Metadata DB migrations, RBAC & key security | **VERIFIED** | Embedded reversible migrations `0001`–`0002` (`0001_initial_schema`, `0002_rbac_permissions_pqc` in `crates/unbak-server/src/sql.rs`); **3** granular RBAC permissions, **4** `RealtimeEventKind` variants, **4** PQC-challenged endpoints |\n"
+        "| Local dev stack image bump (2026-12-21, after #210) | **PASS** | `deploy/docker-compose.yml` on `postgres:19-alpine` (all 1 `migrations/*.up.sql` init scripts apply cleanly) |\n",
     )
     _write(
         root,
@@ -489,6 +495,29 @@ def _create_valid_fixture(root: Path) -> None:
         "npm run test:e2e\n"
         "```\n",
     )
+    _write(root, "migrations/0001_initial_schema.up.sql", "-- up 0001\n")
+    _write(root, "migrations/0001_initial_schema.down.sql", "-- down 0001\n")
+    _write(root, "migrations/0002_rbac_permissions_pqc.up.sql", "-- up 0002\n")
+    _write(root, "migrations/0002_rbac_permissions_pqc.down.sql", "-- down 0002\n")
+    _write(
+        root,
+        "README.md",
+        "# unbak\n\n"
+        "## Repository Layout\n\n"
+        "| Path | Purpose |\n"
+        "|---|---|\n"
+        "| [migrations/](migrations/0001_initial_schema.up.sql) | Reversible Postgres schema "
+        "(`0001_initial_schema`: core; `0002_rbac_permissions_pqc`: RBAC & PQC) |\n",
+    )
+    _write(
+        root,
+        "docs/adr/0003-control-plane-axum-postgres.md",
+        "# ADR 0003\n\n"
+        "## Implementation status\n"
+        "All 2 reversible PostgreSQL migration pairs "
+        "(`0001`–`0002`, from `0001_initial_schema` through `0002_rbac_permissions_pqc` in `migrations/`) "
+        "are embedded.\n",
+    )
 
 
 class CheckDocSyncTest(unittest.TestCase):
@@ -501,6 +530,7 @@ class CheckDocSyncTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
         self.assertIn("Doc-sync contract check passed", proc.stdout)
+        self.assertIn("17 migration(s) verified.", proc.stdout)
 
     def test_valid_fixture_passes_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -527,6 +557,7 @@ class CheckDocSyncTest(unittest.TestCase):
             self.assertIn("3 worker flag(s)", proc.stdout)
             self.assertIn("3 UI proxy CORS doc(s)", proc.stdout)
             self.assertIn("8 UI CI command(s)", proc.stdout)
+            self.assertIn("2 migration(s) verified.", proc.stdout)
 
     def test_codeowners_missing_directory_pattern_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1603,6 +1634,96 @@ struct SampleArgs {
             self.assertEqual(count, 0)
             self.assertEqual(len(errors), 1)
             self.assertIn("jobs.ui", errors[0])
+
+    def test_migrations_docs_pass_on_valid_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            count, errors = check_doc_sync.check_migrations_docs(root)
+            self.assertEqual(count, 2)
+            self.assertEqual(errors, [])
+
+    def test_migrations_missing_down_pair_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            (root / "migrations" / "0002_rbac_permissions_pqc.down.sql").unlink()
+            _, errors = check_doc_sync.check_migrations_docs(root)
+            self.assertTrue(
+                any(
+                    "0002_rbac_permissions_pqc.up.sql" in err
+                    and "0002_rbac_permissions_pqc.down.sql" in err
+                    for err in errors
+                ),
+                msg=f"expected missing .down.sql error, got {errors}",
+            )
+
+    def test_migrations_missing_stem_in_each_doc_fails(self) -> None:
+        doc_targets = (
+            "README.md",
+            "docs/DEVELOPMENT.md",
+            "docs/adr/0003-control-plane-axum-postgres.md",
+            "docs/plan/status.md",
+        )
+        for rel_path in doc_targets:
+            with self.subTest(doc=rel_path):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    root = Path(tmpdir)
+                    _create_valid_fixture(root)
+                    target = root / rel_path
+                    updated = target.read_text(encoding="utf-8").replace(
+                        "`0002_rbac_permissions_pqc`", "`0001_initial_schema`"
+                    )
+                    target.write_text(updated, encoding="utf-8")
+                    _, errors = check_doc_sync.check_migrations_docs(root)
+                    self.assertTrue(
+                        any(
+                            rel_path in err and "0002_rbac_permissions_pqc" in err
+                            for err in errors
+                        ),
+                        msg=f"expected missing stem error for {rel_path}, got {errors}",
+                    )
+
+    def test_migrations_stale_count_and_upper_range_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            adr_path = root / "docs/adr/0003-control-plane-axum-postgres.md"
+            adr_path.write_text(
+                adr_path.read_text(encoding="utf-8")
+                .replace("All 2 reversible PostgreSQL migration pairs", "All 1 reversible PostgreSQL migration pairs")
+                .replace("`0001`–`0002`", "`0001`–`0001`"),
+                encoding="utf-8",
+            )
+            status_path = root / "docs/plan/status.md"
+            status_path.write_text(
+                status_path.read_text(encoding="utf-8").replace("`0001`–`0002`", "`0001`–`0001`"),
+                encoding="utf-8",
+            )
+            _, errors = check_doc_sync.check_migrations_docs(root)
+            self.assertTrue(
+                any(
+                    "docs/adr/0003-control-plane-axum-postgres.md" in err
+                    and "1 reversible PostgreSQL migration pairs" in err
+                    for err in errors
+                ),
+                msg=f"expected stale count error in ADR 0003, got {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "docs/adr/0003-control-plane-axum-postgres.md" in err
+                    and "`0001`–`0001`" in err
+                    for err in errors
+                ),
+                msg=f"expected stale range error in ADR 0003, got {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "docs/plan/status.md" in err and "`0001`–`0001`" in err
+                    for err in errors
+                ),
+                msg=f"expected stale range error in docs/plan/status.md, got {errors}",
+            )
 
 
 class PreCommitHookParityTest(unittest.TestCase):
