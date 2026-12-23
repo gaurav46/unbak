@@ -581,114 +581,101 @@ fn sort_secret_usage_refs(refs: &mut [SecretUsageRef]) {
     });
 }
 
+fn distinct_policy_definition_key_names(definition: &PolicyDefinition) -> HashSet<&str> {
+    definition
+        .tables
+        .iter()
+        .flat_map(|t| t.columns.iter())
+        .filter_map(|c| c.key_name.as_deref())
+        .collect()
+}
+
 fn policy_versions_referencing_key_name(guard: &StoreInner, key_name: &str) -> Vec<SecretUsageRef> {
-    let mut seen_policies = BTreeSet::new();
-    let mut refs = Vec::new();
-    for ((policy_id, _version), pv) in &guard.policy_versions {
-        if seen_policies.contains(policy_id) {
-            continue;
-        }
-        let references_key = pv.definition.tables.iter().any(|t| {
-            t.columns
-                .iter()
-                .any(|c| c.key_name.as_deref() == Some(key_name))
-        });
-        if references_key && seen_policies.insert(*policy_id) {
+    let Some(policy_counts) = guard.policies_by_key_name.get(key_name) else {
+        return Vec::new();
+    };
+    policy_counts
+        .keys()
+        .map(|policy_id| {
             let name = guard
                 .policies
                 .get(policy_id)
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| policy_id.to_string());
-            refs.push(SecretUsageRef {
+            SecretUsageRef {
                 resource_kind: "policy".to_owned(),
                 resource_id: *policy_id,
                 resource_name: name,
-            });
-        }
-    }
-    refs
+            }
+        })
+        .collect()
 }
 
-fn compute_secrets_used_by(
-    guard: &StoreInner,
-    secrets: &[SecretRef],
-) -> HashMap<Uuid, Vec<SecretUsageRef>> {
+fn compute_secrets_used_by(guard: &StoreInner, secrets: &mut [SecretRef]) {
     if secrets.is_empty() {
-        return HashMap::new();
+        return;
     }
 
-    let mut requested_ids = HashSet::with_capacity(secrets.len());
-    let mut name_to_ids: HashMap<&str, Vec<Uuid>> = HashMap::with_capacity(secrets.len());
-    for secret in secrets {
-        requested_ids.insert(secret.id);
-        name_to_ids
-            .entry(secret.name.as_str())
-            .or_default()
-            .push(secret.id);
-    }
+    let has_non_policy_refs = !guard.connections.is_empty()
+        || !guard.sinks.is_empty()
+        || !guard.notification_channels.is_empty()
+        || (guard.smtp_settings.configured && guard.smtp_settings.secret_id.is_some())
+        || !guard.probe_jobs.is_empty();
 
-    let mut usage_by_secret: HashMap<Uuid, Vec<SecretUsageRef>> =
-        HashMap::with_capacity(requested_ids.len());
+    if has_non_policy_refs {
+        let index_by_id: HashMap<Uuid, usize> = secrets
+            .iter()
+            .enumerate()
+            .map(|(idx, secret)| (secret.id, idx))
+            .collect();
 
-    for conn in guard.connections.values() {
-        for secret_id in [conn.secret_id, conn.ssh_tunnel_secret_id]
-            .into_iter()
-            .flatten()
-        {
-            if requested_ids.contains(&secret_id) {
-                usage_by_secret
-                    .entry(secret_id)
-                    .or_default()
-                    .push(SecretUsageRef {
+        for conn in guard.connections.values() {
+            for secret_id in [conn.secret_id, conn.ssh_tunnel_secret_id]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(&idx) = index_by_id.get(&secret_id) {
+                    secrets[idx].used_by.push(SecretUsageRef {
                         resource_kind: "connection".to_owned(),
                         resource_id: conn.id,
                         resource_name: conn.name.clone(),
                     });
+                }
             }
         }
-    }
 
-    for sink in guard.sinks.values() {
-        for secret_id in [sink.secret_id, sink.ssh_tunnel_secret_id]
-            .into_iter()
-            .flatten()
-        {
-            if requested_ids.contains(&secret_id) {
-                usage_by_secret
-                    .entry(secret_id)
-                    .or_default()
-                    .push(SecretUsageRef {
+        for sink in guard.sinks.values() {
+            for secret_id in [sink.secret_id, sink.ssh_tunnel_secret_id]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(&idx) = index_by_id.get(&secret_id) {
+                    secrets[idx].used_by.push(SecretUsageRef {
                         resource_kind: "sink".to_owned(),
                         resource_id: sink.id,
                         resource_name: sink.name.clone(),
                     });
+                }
             }
         }
-    }
 
-    for ch in guard.notification_channels.values() {
-        if let Some(secret_id) = ch.secret_id
-            && requested_ids.contains(&secret_id)
-        {
-            usage_by_secret
-                .entry(secret_id)
-                .or_default()
-                .push(SecretUsageRef {
+        for ch in guard.notification_channels.values() {
+            if let Some(secret_id) = ch.secret_id
+                && let Some(&idx) = index_by_id.get(&secret_id)
+            {
+                secrets[idx].used_by.push(SecretUsageRef {
                     resource_kind: "notification_channel".to_owned(),
                     resource_id: ch.id,
                     resource_name: ch.name.clone(),
                 });
+            }
         }
-    }
 
-    if let Some(secret_id) = guard.smtp_settings.secret_id
-        && guard.smtp_settings.configured
-        && requested_ids.contains(&secret_id)
-    {
-        usage_by_secret
-            .entry(secret_id)
-            .or_default()
-            .push(SecretUsageRef {
+        if let Some(secret_id) = guard.smtp_settings.secret_id
+            && guard.smtp_settings.configured
+            && let Some(&idx) = index_by_id.get(&secret_id)
+        {
+            secrets[idx].used_by.push(SecretUsageRef {
                 resource_kind: "smtp_settings".to_owned(),
                 resource_id: Uuid::nil(),
                 resource_name: guard
@@ -697,22 +684,19 @@ fn compute_secrets_used_by(
                     .clone()
                     .unwrap_or_else(|| "Workspace SMTP Relay".to_owned()),
             });
-    }
+        }
 
-    for entry in guard.probe_jobs.values() {
-        if matches!(
-            entry.job.status,
-            ProbeJobStatus::Pending | ProbeJobStatus::Leased
-        ) {
-            for secret_id in [entry.target.secret_id, entry.target.ssh_tunnel_secret_id]
-                .into_iter()
-                .flatten()
-            {
-                if requested_ids.contains(&secret_id) {
-                    usage_by_secret
-                        .entry(secret_id)
-                        .or_default()
-                        .push(SecretUsageRef {
+        for entry in guard.probe_jobs.values() {
+            if matches!(
+                entry.job.status,
+                ProbeJobStatus::Pending | ProbeJobStatus::Leased
+            ) {
+                for secret_id in [entry.target.secret_id, entry.target.ssh_tunnel_secret_id]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(&idx) = index_by_id.get(&secret_id) {
+                        secrets[idx].used_by.push(SecretUsageRef {
                             resource_kind: "probe_job".to_owned(),
                             resource_id: entry.job.id,
                             resource_name: format!(
@@ -720,59 +704,32 @@ fn compute_secrets_used_by(
                                 entry.target.connector_kind, entry.job.id
                             ),
                         });
-                }
-            }
-        }
-    }
-
-    let mut current_policy_id: Option<Uuid> = None;
-    let mut current_policy_name: Option<String> = None;
-    let mut seen_secrets_for_policy: HashSet<Uuid> = HashSet::new();
-    for ((policy_id, _version), pv) in &guard.policy_versions {
-        if current_policy_id != Some(*policy_id) {
-            current_policy_id = Some(*policy_id);
-            current_policy_name = None;
-            seen_secrets_for_policy.clear();
-        }
-        if seen_secrets_for_policy.len() == requested_ids.len() {
-            continue;
-        }
-        for table in &pv.definition.tables {
-            for col in &table.columns {
-                if let Some(key_name) = col.key_name.as_deref()
-                    && let Some(secret_ids) = name_to_ids.get(key_name)
-                {
-                    for &secret_id in secret_ids {
-                        if seen_secrets_for_policy.insert(secret_id) {
-                            let resource_name = current_policy_name
-                                .get_or_insert_with(|| {
-                                    guard
-                                        .policies
-                                        .get(policy_id)
-                                        .map(|p| p.name.clone())
-                                        .unwrap_or_else(|| policy_id.to_string())
-                                })
-                                .clone();
-                            usage_by_secret
-                                .entry(secret_id)
-                                .or_default()
-                                .push(SecretUsageRef {
-                                    resource_kind: "policy".to_owned(),
-                                    resource_id: *policy_id,
-                                    resource_name,
-                                });
-                        }
                     }
                 }
             }
         }
     }
 
-    for refs in usage_by_secret.values_mut() {
-        sort_secret_usage_refs(refs);
+    for secret in secrets.iter_mut() {
+        if let Some(policy_counts) = guard.policies_by_key_name.get(&secret.name) {
+            secret.used_by.reserve(policy_counts.len());
+            for policy_id in policy_counts.keys() {
+                let resource_name = guard
+                    .policies
+                    .get(policy_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| policy_id.to_string());
+                secret.used_by.push(SecretUsageRef {
+                    resource_kind: "policy".to_owned(),
+                    resource_id: *policy_id,
+                    resource_name,
+                });
+            }
+        }
+        if secret.used_by.len() > 1 {
+            sort_secret_usage_refs(&mut secret.used_by);
+        }
     }
-
-    usage_by_secret
 }
 
 fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsageRef> {
@@ -2177,6 +2134,7 @@ struct StoreInner {
     policies: BTreeMap<Uuid, Policy>,
     policy_versions: BTreeMap<(Uuid, u32), PolicyVersion>,
     policy_version_targets: HashMap<Uuid, PolicyTargetIndex>,
+    policies_by_key_name: HashMap<String, BTreeMap<Uuid, usize>>,
     approvals: BTreeMap<Uuid, Vec<ApprovalRecord>>,
     pipelines: BTreeMap<Uuid, Pipeline>,
     pipelines_by_policy: BTreeMap<Uuid, BTreeSet<Uuid>>,
@@ -2423,6 +2381,7 @@ impl StoreInner {
             policies: BTreeMap::new(),
             policy_versions: BTreeMap::new(),
             policy_version_targets: HashMap::new(),
+            policies_by_key_name: HashMap::new(),
             approvals: BTreeMap::new(),
             pipelines: BTreeMap::new(),
             pipelines_by_policy: BTreeMap::new(),
@@ -2964,14 +2923,53 @@ impl StoreInner {
         }
     }
 
+    fn index_policy_version_key_names(&mut self, policy_id: Uuid, definition: &PolicyDefinition) {
+        for key_name in distinct_policy_definition_key_names(definition) {
+            let count = self
+                .policies_by_key_name
+                .entry(key_name.to_owned())
+                .or_default()
+                .entry(policy_id)
+                .or_insert(0);
+            *count = count.saturating_add(1);
+        }
+    }
+
+    fn unindex_policy_version_key_names(&mut self, policy_id: Uuid, definition: &PolicyDefinition) {
+        for key_name in distinct_policy_definition_key_names(definition) {
+            if let Some(policy_counts) = self.policies_by_key_name.get_mut(key_name) {
+                if let Some(count) = policy_counts.get_mut(&policy_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        policy_counts.remove(&policy_id);
+                    }
+                }
+                if policy_counts.is_empty() {
+                    self.policies_by_key_name.remove(key_name);
+                }
+            }
+        }
+    }
+
     fn insert_policy_version(&mut self, pv: PolicyVersion) {
         let key = (pv.policy_id, pv.version);
         let pv_id = pv.id;
+        let policy_id = pv.policy_id;
         let target_index = PolicyTargetIndex::from_definition(&pv.definition);
+        self.index_policy_version_key_names(policy_id, &pv.definition);
         if let Some(prev) = self.policy_versions.insert(key, pv) {
             self.policy_version_targets.remove(&prev.id);
+            self.unindex_policy_version_key_names(prev.policy_id, &prev.definition);
         }
         self.policy_version_targets.insert(pv_id, target_index);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn remove_policy_version(&mut self, key: (Uuid, u32)) -> Option<PolicyVersion> {
+        let prev = self.policy_versions.remove(&key)?;
+        self.policy_version_targets.remove(&prev.id);
+        self.unindex_policy_version_key_names(prev.policy_id, &prev.definition);
+        Some(prev)
     }
 
     fn references_change_with_index(
@@ -6372,10 +6370,7 @@ impl InMemoryStore {
             .filter(|s| predicate(&s.meta))
             .map(|s| s.meta.clone())
             .collect();
-        let mut usage_by_secret = compute_secrets_used_by(&guard, &secrets);
-        for meta in &mut secrets {
-            meta.used_by = usage_by_secret.remove(&meta.id).unwrap_or_default();
-        }
+        compute_secrets_used_by(&guard, &mut secrets);
         Ok(secrets)
     }
 
@@ -7665,119 +7660,147 @@ impl MetadataStore for InMemoryStore {
             ));
         }
 
-        let (existing_name, existing_purpose, existing_kek_id, expected_version, existing_envelope) = {
-            let guard = self.read()?;
-            let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
-                resource: "secret",
-                id: secret_id.to_string(),
-            })?;
-            if let Some(ref candidate_name) = next_name {
-                if guard
-                    .secrets
-                    .values()
-                    .any(|s| s.meta.id != secret_id && s.meta.name == *candidate_name)
-                {
-                    return Err(ServerError::Conflict(format!(
-                        "secret `{candidate_name}` already exists",
-                    )));
-                }
-                if *candidate_name != stored.meta.name {
-                    let policy_refs =
-                        policy_versions_referencing_key_name(&guard, &stored.meta.name);
-                    if !policy_refs.is_empty() {
-                        let names = policy_refs
-                            .into_iter()
-                            .map(|r| format!("policy: {}", r.resource_name))
-                            .collect::<Vec<_>>()
-                            .join(", ");
+        struct PreparedSecretCrypto {
+            target_kek_id: String,
+            expected_version: u32,
+            updated_material: Option<StoredSecretMaterial>,
+            value_updated: bool,
+            kek_changed: bool,
+        }
+
+        let prepared_crypto = if req.pqc_encrypted_secret.is_some() || requested_kek_id.is_some() {
+            let (existing_purpose, existing_kek_id, expected_version, existing_envelope) = {
+                let guard = self.read()?;
+                let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
+                if let Some(ref candidate_name) = next_name {
+                    if guard
+                        .secrets
+                        .values()
+                        .any(|s| s.meta.id != secret_id && s.meta.name == *candidate_name)
+                    {
                         return Err(ServerError::Conflict(format!(
-                            "secret `{}` is referenced by {} and cannot be renamed",
-                            stored.meta.name, names
+                            "secret `{candidate_name}` already exists",
                         )));
                     }
+                    if *candidate_name != stored.meta.name {
+                        let policy_refs =
+                            policy_versions_referencing_key_name(&guard, &stored.meta.name);
+                        if !policy_refs.is_empty() {
+                            let names = policy_refs
+                                .into_iter()
+                                .map(|r| format!("policy: {}", r.resource_name))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            return Err(ServerError::Conflict(format!(
+                                "secret `{}` is referenced by {} and cannot be renamed",
+                                stored.meta.name, names
+                            )));
+                        }
+                    }
                 }
-            }
-            let envelope = match &stored.material {
-                StoredSecretMaterial::Envelope(w) => Some(w.expose_secret().clone()),
-                StoredSecretMaterial::PreWrapped => None,
-            };
-            (
-                stored.meta.name.clone(),
-                stored.meta.purpose.clone(),
-                stored.meta.kek_id.clone(),
-                stored.meta.version,
-                envelope,
-            )
-        };
-
-        let target_kek_id = requested_kek_id
-            .clone()
-            .unwrap_or_else(|| existing_kek_id.clone());
-
-        let (updated_material, value_updated, kek_changed) = if let Some(envelope) =
-            req.pqc_encrypted_secret.as_ref()
-        {
-            if is_server_generated_secret_purpose(&existing_purpose) {
-                return Err(ServerError::Validation(format!(
-                    "secret purpose `{existing_purpose}` is server-generated and does not accept uploaded secret values; use rotate for KEK re-wrapping or update only the logical name",
-                )));
-            }
-            let challenge = envelope
-                .challenge
-                .as_deref()
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .ok_or_else(|| {
-                    ServerError::Validation(
-                        "pqc_encrypted_secret requires a single-use challenge from POST /api/crypto/pqc-challenge"
-                            .to_owned(),
-                    )
-                })?;
-            let secret_id_str = secret_id.to_string();
-            let aad = format!("keys.update:{secret_id_str}:{existing_purpose}:{challenge}");
-            let decrypted = self
-                .decrypt_pqc_credential(&aad, challenge, envelope)
-                .await?;
-            if decrypted.expose_secret().is_empty() {
-                return Err(ServerError::Validation(
-                    "decrypted secret value must be non-empty".to_owned(),
-                ));
-            }
-            let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
-            let wrapped = cipher
-                .wrap_secret(
-                    &secret_id_str,
-                    &existing_purpose,
-                    decrypted.expose_secret().as_bytes(),
+                let envelope = match &stored.material {
+                    StoredSecretMaterial::Envelope(w) => Some(w.expose_secret().clone()),
+                    StoredSecretMaterial::PreWrapped => None,
+                };
+                (
+                    stored.meta.purpose.clone(),
+                    stored.meta.kek_id.clone(),
+                    stored.meta.version,
+                    envelope,
                 )
-                .await
-                .map_err(map_key_error)?;
-            (
-                Some(StoredSecretMaterial::Envelope(Box::new(Sensitive::new(
-                    wrapped,
-                )))),
-                true,
-                target_kek_id != existing_kek_id,
-            )
-        } else if target_kek_id != existing_kek_id {
-            let rewrapped = if let Some(wrapped) = existing_envelope {
+            };
+
+            let target_kek_id = requested_kek_id
+                .clone()
+                .unwrap_or_else(|| existing_kek_id.clone());
+
+            let (updated_material, value_updated, kek_changed) = if let Some(envelope) =
+                req.pqc_encrypted_secret.as_ref()
+            {
+                if is_server_generated_secret_purpose(&existing_purpose) {
+                    return Err(ServerError::Validation(format!(
+                        "secret purpose `{existing_purpose}` is server-generated and does not accept uploaded secret values; use rotate for KEK re-wrapping or update only the logical name",
+                    )));
+                }
+                let challenge = envelope
+                    .challenge
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .ok_or_else(|| {
+                        ServerError::Validation(
+                            "pqc_encrypted_secret requires a single-use challenge from POST /api/crypto/pqc-challenge"
+                                .to_owned(),
+                        )
+                    })?;
+                let secret_id_str = secret_id.to_string();
+                let aad = format!("keys.update:{secret_id_str}:{existing_purpose}:{challenge}");
+                let decrypted = self
+                    .decrypt_pqc_credential(&aad, challenge, envelope)
+                    .await?;
+                if decrypted.expose_secret().is_empty() {
+                    return Err(ServerError::Validation(
+                        "decrypted secret value must be non-empty".to_owned(),
+                    ));
+                }
                 let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
-                let next = cipher
-                    .rewrap_dek(&wrapped, Some(&target_kek_id))
+                let wrapped = cipher
+                    .wrap_secret(
+                        &secret_id_str,
+                        &existing_purpose,
+                        decrypted.expose_secret().as_bytes(),
+                    )
                     .await
                     .map_err(map_key_error)?;
-                Some(StoredSecretMaterial::Envelope(Box::new(Sensitive::new(
-                    next,
-                ))))
+                (
+                    Some(StoredSecretMaterial::Envelope(Box::new(Sensitive::new(
+                        wrapped,
+                    )))),
+                    true,
+                    target_kek_id != existing_kek_id,
+                )
+            } else if target_kek_id != existing_kek_id {
+                let rewrapped = if let Some(wrapped) = existing_envelope {
+                    let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+                    let next = cipher
+                        .rewrap_dek(&wrapped, Some(&target_kek_id))
+                        .await
+                        .map_err(map_key_error)?;
+                    Some(StoredSecretMaterial::Envelope(Box::new(Sensitive::new(
+                        next,
+                    ))))
+                } else {
+                    None
+                };
+                (rewrapped, false, true)
             } else {
-                None
+                (None, false, false)
             };
-            (rewrapped, false, true)
+
+            Some(PreparedSecretCrypto {
+                target_kek_id,
+                expected_version,
+                updated_material,
+                value_updated,
+                kek_changed,
+            })
         } else {
-            (None, false, false)
+            None
         };
 
         self.audited_write(|guard| {
+            let current_name = guard
+                .secrets
+                .get(&secret_id)
+                .map(|s| s.meta.name.clone())
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
+
             if let Some(ref candidate_name) = next_name {
                 if guard
                     .secrets
@@ -7788,8 +7811,8 @@ impl MetadataStore for InMemoryStore {
                         "secret `{candidate_name}` already exists",
                     )));
                 }
-                if *candidate_name != existing_name {
-                    let policy_refs = policy_versions_referencing_key_name(guard, &existing_name);
+                if *candidate_name != current_name {
+                    let policy_refs = policy_versions_referencing_key_name(guard, &current_name);
                     if !policy_refs.is_empty() {
                         let names = policy_refs
                             .into_iter()
@@ -7797,36 +7820,40 @@ impl MetadataStore for InMemoryStore {
                             .collect::<Vec<_>>()
                             .join(", ");
                         return Err(ServerError::Conflict(format!(
-                            "secret `{existing_name}` is referenced by {names} and cannot be renamed",
+                            "secret `{current_name}` is referenced by {names} and cannot be renamed",
                         )));
                     }
                 }
             }
+
+            let value_updated = prepared_crypto.as_ref().is_some_and(|p| p.value_updated);
 
             let (updated_meta, previous_name) = {
                 let stored = guard.secrets.get_mut(&secret_id).ok_or(ServerError::NotFound {
                     resource: "secret",
                     id: secret_id.to_string(),
                 })?;
-                if (value_updated || kek_changed) && stored.meta.version != expected_version {
-                    return Err(ServerError::Conflict(format!(
-                        "secret `{}` was concurrently modified (expected version {expected_version}, found {}); retry the update",
-                        stored.meta.name, stored.meta.version
-                    )));
-                }
-                let previous_name = stored.meta.name.clone();
-                if let Some(ref new_name) = next_name {
-                    stored.meta.name = new_name.clone();
-                }
-                if value_updated || kek_changed {
-                    stored.meta.kek_id = target_kek_id.clone();
+                if let Some(crypto) = prepared_crypto
+                    && (crypto.value_updated || crypto.kek_changed)
+                {
+                    if stored.meta.version != crypto.expected_version {
+                        return Err(ServerError::Conflict(format!(
+                            "secret `{}` was concurrently modified (expected version {}, found {}); retry the update",
+                            stored.meta.name, crypto.expected_version, stored.meta.version
+                        )));
+                    }
+                    stored.meta.kek_id = crypto.target_kek_id;
                     stored.meta.version = stored.meta.version.checked_add(1).ok_or_else(|| {
                         ServerError::Internal("secret version overflow".to_owned())
                     })?;
                     stored.meta.rotated_at = Some(Timestamp::now());
-                    if let Some(new_mat) = updated_material {
+                    if let Some(new_mat) = crypto.updated_material {
                         stored.material = new_mat;
                     }
+                }
+                let previous_name = stored.meta.name.clone();
+                if let Some(ref new_name) = next_name {
+                    stored.meta.name = new_name.clone();
                 }
                 (stored.meta.clone(), previous_name)
             };
@@ -27444,7 +27471,7 @@ mod tests {
                     archived_by: None,
                 },
             );
-            guard.policy_versions.insert((policy_id, 1), pv);
+            guard.insert_policy_version(pv);
         }
         let rename_err = store
             .update_secret(
@@ -27475,7 +27502,7 @@ mod tests {
         // Remove policy reference and verify deletion succeeds.
         {
             let mut guard = store.write().expect("write lock");
-            guard.policy_versions.remove(&(policy_id, 1));
+            guard.remove_policy_version((policy_id, 1));
         }
         let deleted = store
             .delete_secret(&admin, created.id)
@@ -27909,23 +27936,20 @@ mod tests {
         let orphan_policy_id = Uuid::new_v4();
         {
             let mut guard = store.write().expect("write lock");
-            guard.policy_versions.insert(
-                (orphan_policy_id, 1),
-                PolicyVersion {
-                    id: Uuid::new_v4(),
-                    policy_id: orphan_policy_id,
-                    version: 1,
-                    state: PolicyVersionState::Draft,
-                    author_id: admin.id(),
-                    author_display_name: None,
-                    author_username: None,
-                    definition: make_def(Some(&tok_secret.name)),
-                    definition_hash: "orphan-hash".to_owned(),
-                    created_at: Timestamp::now(),
-                    submitted_at: None,
-                    finalized_at: None,
-                },
-            );
+            guard.insert_policy_version(PolicyVersion {
+                id: Uuid::new_v4(),
+                policy_id: orphan_policy_id,
+                version: 1,
+                state: PolicyVersionState::Draft,
+                author_id: admin.id(),
+                author_display_name: None,
+                author_username: None,
+                definition: make_def(Some(&tok_secret.name)),
+                definition_hash: "orphan-hash".to_owned(),
+                created_at: Timestamp::now(),
+                submitted_at: None,
+                finalized_at: None,
+            });
         }
 
         // Verify list_secrets matches compute_secret_used_by for every secret.
@@ -28050,6 +28074,7 @@ mod tests {
         let admin = mk_fast_user(&store, "perf-admin", vec![Role::Admin]).await;
 
         let mut secret_names = Vec::with_capacity(50);
+        let mut cred_secret_ids = Vec::new();
         for i in 0..50 {
             let purpose = if i % 5 == 0 {
                 "connection_auth"
@@ -28075,12 +28100,31 @@ mod tests {
                 )
                 .await
                 .expect("create secret");
+            if purpose == "connection_auth" {
+                cred_secret_ids.push(s.id);
+            }
             secret_names.push(s.name);
         }
 
-        // Seed 200 historical policy versions (20 policies x 10 versions, 5 tables x 8 columns each).
+        // Seed 200 connections and 200 historical policy versions (20 policies x 10 versions, 5 tables x 8 columns each).
         {
             let mut guard = store.write().expect("write lock");
+            for c_idx in 0..200usize {
+                let conn_id = Uuid::new_v4();
+                guard.connections.insert(
+                    conn_id,
+                    Connection {
+                        id: conn_id,
+                        name: format!("Scale Connection {c_idx:03}"),
+                        kind: "postgres".to_owned(),
+                        config: json!({}),
+                        secret_id: Some(cred_secret_ids[c_idx % cred_secret_ids.len()]),
+                        created_by: Some(admin.id()),
+                        created_at: Timestamp::now(),
+                        latest_snapshot_id: None,
+                    },
+                );
+            }
             for p_idx in 0..20usize {
                 let policy_id = Uuid::new_v4();
                 guard.policies.insert(
@@ -28130,26 +28174,23 @@ mod tests {
                             }
                         })
                         .collect();
-                    guard.policy_versions.insert(
-                        (policy_id, version),
-                        PolicyVersion {
-                            id: Uuid::new_v4(),
-                            policy_id,
-                            version,
-                            state: PolicyVersionState::Approved,
-                            author_id: admin.id(),
-                            author_display_name: None,
-                            author_username: None,
-                            definition: PolicyDefinition {
-                                subsetting: None,
-                                tables,
-                            },
-                            definition_hash: format!("hash-{p_idx}-{version}"),
-                            created_at: Timestamp::now(),
-                            submitted_at: Some(Timestamp::now()),
-                            finalized_at: Some(Timestamp::now()),
+                    guard.insert_policy_version(PolicyVersion {
+                        id: Uuid::new_v4(),
+                        policy_id,
+                        version,
+                        state: PolicyVersionState::Approved,
+                        author_id: admin.id(),
+                        author_display_name: None,
+                        author_username: None,
+                        definition: PolicyDefinition {
+                            subsetting: None,
+                            tables,
                         },
-                    );
+                        definition_hash: format!("hash-{p_idx}-{version}"),
+                        created_at: Timestamp::now(),
+                        submitted_at: Some(Timestamp::now()),
+                        finalized_at: Some(Timestamp::now()),
+                    });
                 }
             }
         }
@@ -28214,6 +28255,607 @@ mod tests {
         assert!(
             lookup_elapsed < single_pass_elapsed,
             "expected O(1) get_secret_metadata ({lookup_elapsed:?}) to be faster than list_secrets ({single_pass_elapsed:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn policies_by_key_name_index_tracks_replacement_removal_and_rename_only_updates() {
+        use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule, TableMode};
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "idx-admin", vec![Role::Admin]).await;
+
+        let key_alpha = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "key-alpha".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create key-alpha");
+        let key_beta = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "key-beta".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create key-beta");
+        let key_gamma = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "key-gamma".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create key-gamma");
+
+        let make_pv = |policy_id: Uuid, version: u32, key_names: &[&str]| PolicyVersion {
+            id: Uuid::new_v4(),
+            policy_id,
+            version,
+            state: PolicyVersionState::Approved,
+            author_id: admin.id(),
+            author_display_name: None,
+            author_username: None,
+            definition: PolicyDefinition {
+                subsetting: None,
+                tables: vec![PolicyTableRule {
+                    mode: TableMode::DeIdentify,
+                    schema_name: "dbo".to_owned(),
+                    table_name: "records".to_owned(),
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: key_names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, kn)| PolicyColumnRule {
+                            column: format!("col_{i}"),
+                            classification: Some(ClassificationLabel::PhiDirect),
+                            action: ColumnAction::Tokenize,
+                            entity_type: Some("patient".to_owned()),
+                            key_name: Some((*kn).to_owned()),
+                            transform_params: None,
+                            preset_id: None,
+                        })
+                        .collect(),
+                    rows: Vec::new(),
+                }],
+            },
+            definition_hash: format!("hash-{policy_id}-{version}"),
+            created_at: Timestamp::now(),
+            submitted_at: Some(Timestamp::now()),
+            finalized_at: Some(Timestamp::now()),
+        };
+
+        let policy_id = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.policies.insert(
+                policy_id,
+                Policy {
+                    id: policy_id,
+                    name: "Index Policy".to_owned(),
+                    description: String::new(),
+                    connection_id: Uuid::new_v4(),
+                    sink_id: Uuid::new_v4(),
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                    created_by: admin.id(),
+                    created_at: Timestamp::now(),
+                    latest_version: 2,
+                    latest_version_state: Some(PolicyVersionState::Approved),
+                    latest_approved_version: Some(2),
+                    archived_at: None,
+                    archived_by: None,
+                },
+            );
+            // v1 references key-alpha across three columns -> deduplicated to count 1.
+            guard.insert_policy_version(make_pv(
+                policy_id,
+                1,
+                &["key-alpha", "key-alpha", "key-alpha"],
+            ));
+            assert_eq!(
+                guard
+                    .policies_by_key_name
+                    .get("key-alpha")
+                    .and_then(|m| m.get(&policy_id)),
+                Some(&1),
+                "duplicate key_name columns within a single version must count once"
+            );
+
+            // v2 also references key-alpha -> count becomes 2.
+            guard.insert_policy_version(make_pv(policy_id, 2, &["key-alpha"]));
+            assert_eq!(
+                guard
+                    .policies_by_key_name
+                    .get("key-alpha")
+                    .and_then(|m| m.get(&policy_id)),
+                Some(&2)
+            );
+
+            // Replacing v1 with key-beta decrements key-alpha to 1 and adds key-beta with count 1.
+            guard.insert_policy_version(make_pv(policy_id, 1, &["key-beta"]));
+            assert_eq!(
+                guard
+                    .policies_by_key_name
+                    .get("key-alpha")
+                    .and_then(|m| m.get(&policy_id)),
+                Some(&1)
+            );
+            assert_eq!(
+                guard
+                    .policies_by_key_name
+                    .get("key-beta")
+                    .and_then(|m| m.get(&policy_id)),
+                Some(&1)
+            );
+
+            // Removing v2 drops key-alpha count to 0 and removes the empty map entry completely.
+            assert!(guard.remove_policy_version((policy_id, 2)).is_some());
+            assert!(
+                !guard.policies_by_key_name.contains_key("key-alpha"),
+                "zero-count key_name entry must be removed from policies_by_key_name"
+            );
+            assert_eq!(
+                guard
+                    .policies_by_key_name
+                    .get("key-beta")
+                    .and_then(|m| m.get(&policy_id)),
+                Some(&1)
+            );
+        }
+
+        // Rename-only update on unknown secret returns NotFound.
+        let not_found_err = store
+            .update_secret(
+                &admin,
+                Uuid::new_v4(),
+                UpdateSecretRequest {
+                    name: Some("missing-key".to_owned()),
+                    kek_id: None,
+                    pqc_encrypted_secret: None,
+                    reason: "rename missing".to_owned(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            not_found_err,
+            ServerError::NotFound {
+                resource: "secret",
+                ..
+            }
+        ));
+
+        // Rename-only update to an existing name returns Conflict.
+        let dup_err = store
+            .update_secret(
+                &admin,
+                key_alpha.id,
+                UpdateSecretRequest {
+                    name: Some(key_gamma.name.clone()),
+                    kek_id: None,
+                    pqc_encrypted_secret: None,
+                    reason: "duplicate name".to_owned(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(dup_err, ServerError::Conflict(ref msg) if msg.contains("already exists"))
+        );
+
+        // Rename-only update on key-beta (still referenced by v1) returns Conflict.
+        let blocked_err = store
+            .update_secret(
+                &admin,
+                key_beta.id,
+                UpdateSecretRequest {
+                    name: Some("key-beta-renamed".to_owned()),
+                    kek_id: None,
+                    pqc_encrypted_secret: None,
+                    reason: "rename referenced".to_owned(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(blocked_err, ServerError::Conflict(ref msg) if msg.contains("Index Policy"))
+        );
+
+        // No-op rename on referenced key-beta succeeds without bumping version.
+        let noop_beta = store
+            .update_secret(
+                &admin,
+                key_beta.id,
+                UpdateSecretRequest {
+                    name: Some(key_beta.name.clone()),
+                    kek_id: None,
+                    pqc_encrypted_secret: None,
+                    reason: "same name".to_owned(),
+                },
+            )
+            .await
+            .expect("no-op rename on referenced key");
+        assert_eq!(noop_beta.version, key_beta.version);
+        assert_eq!(noop_beta.used_by.len(), 1);
+        assert_eq!(noop_beta.used_by[0].resource_name, "Index Policy");
+
+        // Rename-only update on unreferenced key-alpha succeeds without bumping version.
+        let renamed_alpha = store
+            .update_secret(
+                &admin,
+                key_alpha.id,
+                UpdateSecretRequest {
+                    name: Some("key-alpha-renamed".to_owned()),
+                    kek_id: None,
+                    pqc_encrypted_secret: None,
+                    reason: "rename unreferenced".to_owned(),
+                },
+            )
+            .await
+            .expect("rename unreferenced key-alpha");
+        assert_eq!(renamed_alpha.name, "key-alpha-renamed");
+        assert_eq!(renamed_alpha.version, key_alpha.version);
+        assert_eq!(renamed_alpha.kek_id, key_alpha.kek_id);
+        assert!(renamed_alpha.used_by.is_empty());
+
+        // Removing v1 clears key-beta from the index so it can now be deleted.
+        {
+            let mut guard = store.write().expect("write lock");
+            assert!(guard.remove_policy_version((policy_id, 1)).is_some());
+            assert!(!guard.policies_by_key_name.contains_key("key-beta"));
+        }
+        let deleted_beta = store
+            .delete_secret(&admin, key_beta.id)
+            .await
+            .expect("delete key-beta after v1 removal");
+        assert!(deleted_beta.deleted);
+    }
+
+    #[tokio::test]
+    async fn indexed_secret_usage_outperforms_full_policy_version_scan_across_mutations() {
+        use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule, TableMode};
+        use std::time::Instant;
+
+        fn full_scan_policy_refs(guard: &StoreInner, key_name: &str) -> Vec<SecretUsageRef> {
+            let mut seen_policies = BTreeSet::new();
+            let mut refs = Vec::new();
+            for ((policy_id, _version), pv) in &guard.policy_versions {
+                if seen_policies.contains(policy_id) {
+                    continue;
+                }
+                let references_key = pv.definition.tables.iter().any(|t| {
+                    t.columns
+                        .iter()
+                        .any(|c| c.key_name.as_deref() == Some(key_name))
+                });
+                if references_key && seen_policies.insert(*policy_id) {
+                    let name = guard
+                        .policies
+                        .get(policy_id)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| policy_id.to_string());
+                    refs.push(SecretUsageRef {
+                        resource_kind: "policy".to_owned(),
+                        resource_id: *policy_id,
+                        resource_name: name,
+                    });
+                }
+            }
+            refs
+        }
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "bench-admin", vec![Role::Admin]).await;
+
+        let mut referenced_keys = Vec::with_capacity(20);
+        for i in 0..20usize {
+            let created = store
+                .create_secret(
+                    &admin,
+                    CreateSecretRequest {
+                        name: format!("bench-ref-key-{i:02}"),
+                        purpose: "tokenization".to_owned(),
+                        kek_id: Some("default".to_owned()),
+                        ciphertext_hex: None,
+                        wrapped_dek_hex: None,
+                        pqc_encrypted_secret: None,
+                    },
+                )
+                .await
+                .expect("create referenced key");
+            referenced_keys.push(created);
+        }
+
+        let rename_target = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "bench-rename-key".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create rename target");
+
+        let rotate_target = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "bench-rotate-key".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create rotate target");
+
+        const ITERS: usize = 10;
+        let mut delete_targets = Vec::with_capacity(ITERS);
+        for i in 0..ITERS {
+            let created = store
+                .create_secret(
+                    &admin,
+                    CreateSecretRequest {
+                        name: format!("bench-delete-key-{i:02}"),
+                        purpose: "tokenization".to_owned(),
+                        kek_id: Some("default".to_owned()),
+                        ciphertext_hex: None,
+                        wrapped_dek_hex: None,
+                        pqc_encrypted_secret: None,
+                    },
+                )
+                .await
+                .expect("create delete target");
+            delete_targets.push(created);
+        }
+
+        // Seed 300 historical policy versions (30 policies x 10 versions, 5 tables x 8 columns each).
+        {
+            let mut guard = store.write().expect("write lock");
+            for p_idx in 0..30usize {
+                let policy_id = Uuid::new_v4();
+                guard.policies.insert(
+                    policy_id,
+                    Policy {
+                        id: policy_id,
+                        name: format!("Bench Policy {p_idx:02}"),
+                        description: String::new(),
+                        connection_id: Uuid::new_v4(),
+                        sink_id: Uuid::new_v4(),
+                        environment: PolicyEnvironment::ProdAnalytics,
+                        target_mode: TargetMode::Lake,
+                        created_by: admin.id(),
+                        created_at: Timestamp::now(),
+                        latest_version: 10,
+                        latest_version_state: Some(PolicyVersionState::Approved),
+                        latest_approved_version: Some(10),
+                        archived_at: None,
+                        archived_by: None,
+                    },
+                );
+                for version in 1..=10u32 {
+                    let tables = (0..5usize)
+                        .map(|t_idx| {
+                            let columns = (0..8usize)
+                                .map(|c_idx| {
+                                    let key_idx = (p_idx + t_idx + c_idx) % referenced_keys.len();
+                                    PolicyColumnRule {
+                                        column: format!("col_{c_idx}"),
+                                        classification: Some(ClassificationLabel::PhiDirect),
+                                        action: ColumnAction::Tokenize,
+                                        entity_type: Some("patient".to_owned()),
+                                        key_name: Some(referenced_keys[key_idx].name.clone()),
+                                        transform_params: None,
+                                        preset_id: None,
+                                    }
+                                })
+                                .collect();
+                            PolicyTableRule {
+                                mode: TableMode::DeIdentify,
+                                schema_name: "dbo".to_owned(),
+                                table_name: format!("table_{t_idx}"),
+                                entity_type: None,
+                                entity_key_column: None,
+                                columns,
+                                rows: Vec::new(),
+                            }
+                        })
+                        .collect();
+                    guard.insert_policy_version(PolicyVersion {
+                        id: Uuid::new_v4(),
+                        policy_id,
+                        version,
+                        state: PolicyVersionState::Approved,
+                        author_id: admin.id(),
+                        author_display_name: None,
+                        author_username: None,
+                        definition: PolicyDefinition {
+                            subsetting: None,
+                            tables,
+                        },
+                        definition_hash: format!("bench-hash-{p_idx}-{version}"),
+                        created_at: Timestamp::now(),
+                        submitted_at: Some(Timestamp::now()),
+                        finalized_at: Some(Timestamp::now()),
+                    });
+                }
+            }
+        }
+
+        // Verify exact parity between indexed lookup and full policy-version scan.
+        {
+            let guard = store.read().expect("read lock");
+            for key in &referenced_keys {
+                assert_eq!(
+                    policy_versions_referencing_key_name(&guard, &key.name),
+                    full_scan_policy_refs(&guard, &key.name),
+                    "indexed policy refs must match full scan for {}",
+                    key.name
+                );
+            }
+            assert!(policy_versions_referencing_key_name(&guard, &rename_target.name).is_empty());
+            assert!(full_scan_policy_refs(&guard, &rename_target.name).is_empty());
+        }
+
+        // Baseline: full policy-version scan across 300 versions for list (1 scan per key),
+        // rename (3 scans before optimization), delete (1 scan), and rotate (1 scan).
+        let baseline_list_start = Instant::now();
+        for _ in 0..ITERS {
+            let guard = store.read().expect("read lock");
+            for stored in guard.secrets.values() {
+                let _ = full_scan_policy_refs(&guard, &stored.meta.name);
+            }
+        }
+        let baseline_list_elapsed = baseline_list_start.elapsed();
+
+        let baseline_update_start = Instant::now();
+        for _ in 0..ITERS {
+            let guard = store.read().expect("read lock");
+            for _ in 0..3 {
+                let _ = full_scan_policy_refs(&guard, &rename_target.name);
+            }
+        }
+        let baseline_update_elapsed = baseline_update_start.elapsed();
+
+        let baseline_delete_start = Instant::now();
+        for item in &delete_targets {
+            let guard = store.read().expect("read lock");
+            let _ = full_scan_policy_refs(&guard, &item.name);
+        }
+        let baseline_delete_elapsed = baseline_delete_start.elapsed();
+
+        let baseline_rotate_start = Instant::now();
+        for _ in 0..ITERS {
+            let guard = store.read().expect("read lock");
+            let _ = full_scan_policy_refs(&guard, &rotate_target.name);
+        }
+        let baseline_rotate_elapsed = baseline_rotate_start.elapsed();
+
+        // Indexed paths: measure real `list_secrets` (read lock only, no audit signing) and
+        // measure the lock-held usage checks performed by `update_secret`, `delete_secret`, and
+        // `rotate_secret` apples-to-apples without debug ML-DSA-65 audit signing overhead.
+        let indexed_list_start = Instant::now();
+        for _ in 0..ITERS {
+            let listed = store.list_secrets().await.expect("list_secrets");
+            assert!(!listed.is_empty());
+        }
+        let indexed_list_elapsed = indexed_list_start.elapsed();
+
+        let indexed_update_start = Instant::now();
+        for _ in 0..ITERS {
+            let guard = store.read().expect("read lock");
+            let refs = policy_versions_referencing_key_name(&guard, &rename_target.name);
+            assert!(refs.is_empty());
+            let used = compute_secret_used_by(&guard, rename_target.id);
+            assert!(used.is_empty());
+        }
+        let indexed_update_elapsed = indexed_update_start.elapsed();
+
+        let indexed_delete_start = Instant::now();
+        for item in &delete_targets {
+            let guard = store.read().expect("read lock");
+            let used = compute_secret_used_by(&guard, item.id);
+            assert!(used.is_empty());
+        }
+        let indexed_delete_elapsed = indexed_delete_start.elapsed();
+
+        let indexed_rotate_start = Instant::now();
+        for _ in 0..ITERS {
+            let guard = store.read().expect("read lock");
+            let used = compute_secret_used_by(&guard, rotate_target.id);
+            assert!(used.is_empty());
+        }
+        let indexed_rotate_elapsed = indexed_rotate_start.elapsed();
+
+        // Exercise the real mutation methods end-to-end against the 300-version store.
+        let updated = store
+            .update_secret(
+                &admin,
+                rename_target.id,
+                UpdateSecretRequest {
+                    name: Some("bench-rename-key-next".to_owned()),
+                    kek_id: None,
+                    pqc_encrypted_secret: None,
+                    reason: "benchmark rename".to_owned(),
+                },
+            )
+            .await
+            .expect("update_secret rename");
+        assert_eq!(updated.name, "bench-rename-key-next");
+        assert!(updated.used_by.is_empty());
+
+        let deleted = store
+            .delete_secret(&admin, delete_targets[0].id)
+            .await
+            .expect("delete_secret");
+        assert!(deleted.deleted);
+
+        let rotated = store
+            .rotate_secret(
+                &admin,
+                rotate_target.id,
+                RotateSecretRequest {
+                    kek_id: "kek-v2".to_owned(),
+                    reason: "benchmark rotate".to_owned(),
+                },
+            )
+            .await
+            .expect("rotate_secret");
+        assert_eq!(rotated.kek_id, "kek-v2");
+        assert!(rotated.used_by.is_empty());
+
+        eprintln!(
+            "300 policy versions ({ITERS} iters): \
+             list baseline={baseline_list_elapsed:?} vs indexed={indexed_list_elapsed:?}; \
+             update baseline={baseline_update_elapsed:?} vs indexed={indexed_update_elapsed:?}; \
+             delete baseline={baseline_delete_elapsed:?} vs indexed={indexed_delete_elapsed:?}; \
+             rotate baseline={baseline_rotate_elapsed:?} vs indexed={indexed_rotate_elapsed:?}"
+        );
+
+        assert!(
+            indexed_list_elapsed < baseline_list_elapsed,
+            "expected indexed list_secrets ({indexed_list_elapsed:?}) < full scan ({baseline_list_elapsed:?})"
+        );
+        assert!(
+            indexed_update_elapsed < baseline_update_elapsed,
+            "expected indexed update_secret usage check ({indexed_update_elapsed:?}) < full scan ({baseline_update_elapsed:?})"
+        );
+        assert!(
+            indexed_delete_elapsed < baseline_delete_elapsed,
+            "expected indexed delete_secret usage check ({indexed_delete_elapsed:?}) < full scan ({baseline_delete_elapsed:?})"
+        );
+        assert!(
+            indexed_rotate_elapsed < baseline_rotate_elapsed,
+            "expected indexed rotate_secret usage check ({indexed_rotate_elapsed:?}) < full scan ({baseline_rotate_elapsed:?})"
         );
     }
 
