@@ -104,6 +104,43 @@ function renderHarness(props?: { initialColumnRule?: PolicyColumnRule; canPrevie
 }
 
 describe('TransformPresetDrawer', () => {
+  it('uses semantic scrim backdrop classes in light and dark mode and preserves 360px/460px drawer widths', async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderHarness({ canPreview: false });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+
+    const backdrop = screen.getByRole('presentation');
+    expect(backdrop).toHaveClass('justify-end', 'bg-scrim/40', 'dark:bg-scrim/60');
+    expect(backdrop).not.toHaveClass('bg-slate-900/25');
+    expect(screen.getByTestId('transform-preset-drawer')).toHaveClass(
+      'max-w-[360px]',
+      'border-l',
+      'border-outline',
+    );
+
+    unmount();
+
+    renderHarness({
+      canPreview: false,
+      initialColumnRule: {
+        column: 'payload_json',
+        action: 'json_mask',
+        classification: 'phi.direct',
+      },
+    });
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+
+    const wideBackdrop = screen.getByRole('presentation');
+    expect(wideBackdrop).toHaveClass('justify-end', 'bg-scrim/40', 'dark:bg-scrim/60');
+    expect(wideBackdrop).not.toHaveClass('bg-slate-900/25');
+    expect(screen.getByTestId('transform-preset-drawer')).toHaveClass(
+      'max-w-[460px]',
+      'border-l',
+      'border-outline',
+    );
+  });
+
   it('renders as an accessible modal dialog, traps Tab and Shift+Tab focus, handles two-stage Escape, and restores trigger focus', async () => {
     const user = userEvent.setup();
     renderHarness({ canPreview: false });

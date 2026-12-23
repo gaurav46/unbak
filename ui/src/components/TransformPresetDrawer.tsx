@@ -64,7 +64,7 @@ import {
 import { InlineConfirmAction } from './InlineConfirmAction';
 import { KeyReferenceField, LeafTransformParamsEditor } from './LeafTransformParamsEditor';
 import { LoadingStatus } from './LiveStatusRegion';
-import { ModalDialog } from './ModalDialog';
+import { SlideOverDrawer } from './SlideOverDrawer';
 import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 import { TransformPresetOptions } from './TransformPresetOptions';
@@ -643,7 +643,7 @@ export function TransformPresetDrawer({
   };
 
   return (
-    <ModalDialog
+    <SlideOverDrawer
       open
       onClose={onClose}
       labelledBy={titleId}
@@ -651,8 +651,7 @@ export function TransformPresetDrawer({
       returnFocusRef={returnFocusRef}
       preventClose={Boolean(presetFormMode) || effectiveConfirmingDelete}
       dialogTestId="transform-preset-drawer"
-      backdropClassName="fixed inset-0 z-50 flex justify-end bg-slate-900/25"
-      className={`flex h-full w-full ${isSemiStructured || isOverrideMode ? 'max-w-[460px]' : 'max-w-[360px]'} flex-col border-l border-slate-200 bg-white shadow-2xl`}
+      widthClassName={isSemiStructured || isOverrideMode ? 'max-w-[460px]' : 'max-w-[360px]'}
       header={
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <div className="min-w-0">
@@ -1592,6 +1591,6 @@ export function TransformPresetDrawer({
           <code className="font-mono font-semibold text-slate-800">{effectiveRule.action}</code>.
         </p>
       )}
-    </ModalDialog>
+    </SlideOverDrawer>
   );
 }
