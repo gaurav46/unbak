@@ -1234,54 +1234,79 @@ export function TransformPresetDrawer({
                         <div className="mb-1.5 text-[11px] font-semibold text-slate-700">
                           Linked preview ({activeLinkGroup})
                         </div>
-                        <div className="divide-y divide-slate-100 rounded-md border border-slate-200 bg-slate-50/70">
-                          {Array.from(
-                            {
-                              length: Math.min(3, previewResponse.columns[0]?.samples.length ?? 0),
-                            },
-                            (_, rowIdx) => (
-                              <div
-                                key={rowIdx}
-                                className="flex items-center gap-1.5 px-2 py-1 font-mono text-[11px] text-slate-700"
-                              >
-                                {previewResponse.columns.map((colResult, colIdx) => {
-                                  const sample = colResult.samples[rowIdx];
-                                  const display = colResult.dropped
-                                    ? 'dropped'
-                                    : sample?.output === null || sample?.output === undefined
-                                      ? 'NULL'
-                                      : sample.output;
+                        <ScrollableRegion
+                          axis="x"
+                          ariaLabel={`Linked preview (${activeLinkGroup})`}
+                          className="rounded-md border border-slate-200 bg-slate-50/70"
+                        >
+                          <table
+                            aria-label={`Linked preview (${activeLinkGroup})`}
+                            className="w-full border-collapse text-left font-mono text-[11px]"
+                          >
+                            <thead>
+                              <tr className="border-b border-slate-200 bg-slate-100/70">
+                                {previewResponse.columns.map((colResult) => {
                                   const isCurrent = colResult.column === columnRule.column;
                                   return (
-                                    <div
+                                    <th
                                       key={colResult.column}
-                                      className="flex min-w-0 flex-1 items-center gap-1.5"
+                                      scope="col"
+                                      className={`whitespace-nowrap px-2 py-1 ${
+                                        isCurrent
+                                          ? 'font-semibold text-indigo-800'
+                                          : 'font-medium text-slate-600'
+                                      }`}
                                     >
-                                      {colIdx > 0 && (
-                                        <span
-                                          className="shrink-0 text-slate-300"
-                                          aria-hidden="true"
-                                        >
-                                          |
-                                        </span>
+                                      {colResult.column}
+                                      {isCurrent && (
+                                        <>
+                                          {' '}
+                                          <span className="sr-only">(current column)</span>
+                                        </>
                                       )}
-                                      <span
-                                        className={`truncate ${
-                                          isCurrent
-                                            ? 'font-semibold text-indigo-800'
-                                            : 'text-slate-700'
-                                        }`}
-                                        title={`${colResult.column}: ${display}`}
-                                      >
-                                        {display}
-                                      </span>
-                                    </div>
+                                    </th>
                                   );
                                 })}
-                              </div>
-                            ),
-                          )}
-                        </div>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {Array.from(
+                                {
+                                  length: Math.min(
+                                    3,
+                                    previewResponse.columns[0]?.samples.length ?? 0,
+                                  ),
+                                },
+                                (_, rowIdx) => (
+                                  <tr key={rowIdx}>
+                                    {previewResponse.columns.map((colResult) => {
+                                      const sample = colResult.samples[rowIdx];
+                                      const display = colResult.dropped
+                                        ? 'dropped'
+                                        : sample?.output === null || sample?.output === undefined
+                                          ? 'NULL'
+                                          : sample.output;
+                                      const isCurrent = colResult.column === columnRule.column;
+                                      return (
+                                        <td
+                                          key={colResult.column}
+                                          className={`whitespace-nowrap px-2 py-1 ${
+                                            isCurrent
+                                              ? 'font-semibold text-indigo-800'
+                                              : 'text-slate-700'
+                                          }`}
+                                          title={`${colResult.column}: ${display}`}
+                                        >
+                                          {display}
+                                        </td>
+                                      );
+                                    })}
+                                  </tr>
+                                ),
+                              )}
+                            </tbody>
+                          </table>
+                        </ScrollableRegion>
                       </div>
                     )}
                   </div>
