@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
 use arrow_array::{Array, Float32Array, Float64Array, RecordBatch};
 use arrow_schema::{DataType, Schema, SchemaRef};
@@ -14,6 +14,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+use tokio::sync::{mpsc, oneshot};
 use unbak_core::{BudgetPermit, Ctx, Error, PartitionId, Result};
 
 use crate::metadata::{ColumnMetric, DataFileEntry, create_unique_tmp_path};
@@ -274,66 +275,202 @@ impl Drop for ActiveParquetFile {
     }
 }
 
-enum ActiveOrPermit {
-    Active(Box<ActiveParquetFile>),
-    InitialPermit(BudgetPermit),
-}
+const WORKER_CHANNEL_CAPACITY: usize = 1;
 
-enum BlockingWriteOutcome {
+enum WorkerWriteOutcome {
     Buffered {
-        active: Box<ActiveParquetFile>,
         writer_memory_bytes: usize,
+        held_permit_bytes: usize,
     },
     Rolled(DataFileEntry),
 }
 
-struct BlockingWriteParams {
-    active_or_permit: ActiveOrPermit,
-    target_path: PathBuf,
+enum WorkerCommand {
+    WriteBatch {
+        annotated_batch: RecordBatch,
+        permit: Option<BudgetPermit>,
+        file_seq: u64,
+        reply_tx: oneshot::Sender<Result<WorkerWriteOutcome>>,
+    },
+    Finish {
+        reply_tx: oneshot::Sender<Result<Option<DataFileEntry>>>,
+    },
+    #[cfg(test)]
+    PanicForTest,
+}
+
+struct WorkerState {
+    table_location: PathBuf,
+    run_id: String,
+    partition_id: PartitionId,
     annotated_schema: SchemaRef,
-    annotated_batch: RecordBatch,
-    iceberg_schema: IcebergSchema,
+    iceberg_schema: Arc<IcebergSchema>,
     zstd_level: ZstdLevel,
     target_file_size_bytes: u64,
     effective_max_row_group_bytes: usize,
 }
 
-fn write_batch_blocking(params: BlockingWriteParams) -> Result<BlockingWriteOutcome> {
-    let BlockingWriteParams {
-        active_or_permit,
-        target_path,
-        annotated_schema,
-        annotated_batch,
-        iceberg_schema,
-        zstd_level,
-        target_file_size_bytes,
-        effective_max_row_group_bytes,
-    } = params;
+struct WorkerShutdownGuard {
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
 
-    let mut file = match active_or_permit {
-        ActiveOrPermit::Active(existing) => existing,
-        ActiveOrPermit::InitialPermit(permit) => {
-            let props = build_writer_properties(zstd_level, effective_max_row_group_bytes);
-            Box::new(ActiveParquetFile::open(
-                target_path,
-                annotated_schema,
-                props,
-                iceberg_schema.fields.len(),
-                permit,
-            )?)
+impl Drop for WorkerShutdownGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.done;
+        let mut finished = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *finished = true;
+        cvar.notify_all();
+    }
+}
+
+struct PersistentWorker {
+    cmd_tx: Option<mpsc::Sender<WorkerCommand>>,
+    join_handle: Option<tokio::task::JoinHandle<()>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl PersistentWorker {
+    fn spawn(state: WorkerState) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel(WORKER_CHANNEL_CAPACITY);
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_for_worker = Arc::clone(&done);
+        let join_handle = tokio::task::spawn_blocking(move || {
+            // Declare `_shutdown_guard` before calling `run_parquet_worker` so it drops last —
+            // strictly after `active`, `cmd_rx`, and `state` drop on exit or unwind, ensuring
+            // `ArrowWriter` is freed before `BudgetPermit` and any unfinalized `.tmp-*` file is
+            // deleted before synchronous waiters wake up.
+            let _shutdown_guard = WorkerShutdownGuard {
+                done: done_for_worker,
+            };
+            run_parquet_worker(&state, cmd_rx);
+        });
+        Self {
+            cmd_tx: Some(cmd_tx),
+            join_handle: Some(join_handle),
+            done,
         }
+    }
+
+    async fn shutdown_async(mut self) {
+        drop(self.cmd_tx.take());
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.await;
+        }
+    }
+
+    fn shutdown_blocking(mut self) {
+        drop(self.cmd_tx.take());
+        if self.join_handle.take().is_some() {
+            let (lock, cvar) = &*self.done;
+            let mut finished = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*finished {
+                finished = cvar
+                    .wait(finished)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+    }
+}
+
+fn run_parquet_worker(state: &WorkerState, mut cmd_rx: mpsc::Receiver<WorkerCommand>) {
+    let mut active: Option<Box<ActiveParquetFile>> = None;
+
+    while let Some(cmd) = cmd_rx.blocking_recv() {
+        match cmd {
+            WorkerCommand::WriteBatch {
+                annotated_batch,
+                permit,
+                file_seq,
+                reply_tx,
+            } => {
+                let res = handle_worker_write_batch(
+                    state,
+                    &mut active,
+                    annotated_batch,
+                    permit,
+                    file_seq,
+                    &reply_tx,
+                );
+                let is_err = res.is_err();
+                if reply_tx.send(res).is_err() {
+                    drop(active.take());
+                    break;
+                }
+                if is_err {
+                    drop(active.take());
+                }
+            }
+            WorkerCommand::Finish { reply_tx } => {
+                let res = active
+                    .take()
+                    .map(|file| file.finish_and_rename(&state.iceberg_schema))
+                    .transpose();
+                let _ = reply_tx.send(res);
+                break;
+            }
+            #[cfg(test)]
+            #[allow(clippy::panic)]
+            WorkerCommand::PanicForTest => {
+                panic!("simulated parquet worker panic");
+            }
+        }
+    }
+}
+
+fn handle_worker_write_batch(
+    state: &WorkerState,
+    active: &mut Option<Box<ActiveParquetFile>>,
+    annotated_batch: RecordBatch,
+    permit: Option<BudgetPermit>,
+    file_seq: u64,
+    reply_tx: &oneshot::Sender<Result<WorkerWriteOutcome>>,
+) -> Result<WorkerWriteOutcome> {
+    let mut file = if let Some(mut existing) = active.take() {
+        if let Some(extra) = permit {
+            existing.merge_permit(extra)?;
+        }
+        existing
+    } else {
+        let initial_permit = permit.ok_or_else(|| {
+            Error::bug("PartitionParquetWriter worker missing initial BudgetPermit on open")
+        })?;
+        let target_path = deterministic_data_file_path(
+            &state.table_location,
+            &state.run_id,
+            &state.partition_id,
+            file_seq,
+        )?;
+        let props = build_writer_properties(state.zstd_level, state.effective_max_row_group_bytes);
+        Box::new(ActiveParquetFile::open(
+            target_path,
+            Arc::clone(&state.annotated_schema),
+            props,
+            state.iceberg_schema.fields.len(),
+            initial_permit,
+        )?)
     };
 
     let (encoded_bytes, writer_memory_bytes) =
-        file.write_batch(&annotated_batch, effective_max_row_group_bytes)?;
+        file.write_batch(&annotated_batch, state.effective_max_row_group_bytes)?;
 
     // Drop the incoming batch before finalizing or checking retained writer memory so transient
     // batch memory is freed promptly.
     drop(annotated_batch);
 
-    if encoded_bytes >= target_file_size_bytes {
-        let entry = file.finish_and_rename(&iceberg_schema)?;
-        Ok(BlockingWriteOutcome::Rolled(entry))
+    if reply_tx.is_closed() {
+        // Async caller cancelled mid-write: drop `file` here (ArrowWriter -> BudgetPermit ->
+        // remove `.tmp-*`) without renaming an unacknowledged Parquet file.
+        drop(file);
+        return Err(Error::Cancelled);
+    }
+
+    if encoded_bytes >= state.target_file_size_bytes {
+        let entry = file.finish_and_rename(&state.iceberg_schema)?;
+        Ok(WorkerWriteOutcome::Rolled(entry))
     } else {
         // Keep the full upfront row-group reservation across batches until this file rolls or
         // finishes so subsequent batches never call blocking `acquire_cancellable` while holding
@@ -344,16 +481,17 @@ fn write_batch_blocking(params: BlockingWriteParams) -> Result<BlockingWriteOutc
             .ok_or_else(|| {
                 Error::data("PartitionParquetWriter", "writer memory estimate overflow")
             })?;
-        let held_bytes = file.writer_permit_bytes();
-        if retained_bytes > held_bytes {
+        let held_permit_bytes = file.writer_permit_bytes();
+        if retained_bytes > held_permit_bytes {
             return Err(Error::BudgetExceeded {
                 requested: retained_bytes,
-                capacity: held_bytes,
+                capacity: held_permit_bytes,
             });
         }
-        Ok(BlockingWriteOutcome::Buffered {
-            active: file,
+        *active = Some(file);
+        Ok(WorkerWriteOutcome::Buffered {
             writer_memory_bytes,
+            held_permit_bytes,
         })
     }
 }
@@ -379,9 +517,9 @@ fn write_batch_blocking(params: BlockingWriteParams) -> Result<BlockingWriteOutc
 ///   Subsequent batches never call blocking `acquire_cancellable` while holding an active permit,
 ///   eliminating hold-and-wait ABBA deadlocks across concurrent partitions and bounded worker
 ///   channels as well as reserve-after-allocate regressions.
-/// - Every [`BudgetPermit`] is moved into the `spawn_blocking` closure so dropping or cancelling
-///   an async future mid-write never releases permits before the blocking thread frees its
-///   buffers.
+/// - Every [`BudgetPermit`] is moved into the persistent `spawn_blocking` worker so dropping or
+///   cancelling an async future mid-write never releases permits before the blocking thread frees
+///   its buffers.
 /// - Row-group flushes and Parquet file roll boundaries depend strictly on configuration and the
 ///   batch stream (never dynamic budget contention), preserving deterministic output (ADR 0010).
 ///
@@ -393,11 +531,13 @@ pub struct PartitionParquetWriter {
     partition_id: PartitionId,
     file_seq: u64,
     annotated_schema: SchemaRef,
-    iceberg_schema: IcebergSchema,
+    iceberg_schema: Arc<IcebergSchema>,
     zstd_level: ZstdLevel,
     options: PartitionParquetWriterOptions,
     effective_max_row_group_bytes: usize,
-    active: Option<Box<ActiveParquetFile>>,
+    worker: Option<PersistentWorker>,
+    has_active_file: bool,
+    held_permit_bytes: usize,
     buffered_writer_bytes: usize,
 }
 
@@ -409,8 +549,14 @@ impl std::fmt::Debug for PartitionParquetWriter {
             .field("partition_id", &self.partition_id)
             .field("file_seq", &self.file_seq)
             .field("options", &self.options)
-            .field("has_active_file", &self.active.is_some())
+            .field("has_active_file", &self.has_active_file)
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PartitionParquetWriter {
+    fn drop(&mut self) {
+        self.abort_active();
     }
 }
 
@@ -490,11 +636,13 @@ impl PartitionParquetWriter {
             partition_id: *partition_id,
             file_seq: initial_file_seq,
             annotated_schema,
-            iceberg_schema: iceberg_schema.clone(),
+            iceberg_schema: Arc::new(iceberg_schema.clone()),
             zstd_level,
             options,
             effective_max_row_group_bytes,
-            active: None,
+            worker: None,
+            has_active_file: false,
+            held_permit_bytes: 0,
             buffered_writer_bytes: 0,
         })
     }
@@ -508,13 +656,48 @@ impl PartitionParquetWriter {
     /// Return whether an active `.tmp-*` file is currently open.
     #[must_use]
     pub const fn has_active_file(&self) -> bool {
-        self.active.is_some()
+        self.has_active_file
     }
 
     /// Immediately close and delete any open `.tmp-*` file and reset buffered memory accounting.
     pub fn abort_active(&mut self) {
-        drop(self.active.take());
+        if let Some(worker) = self.worker.take() {
+            worker.shutdown_blocking();
+        }
+        self.reset_active_state();
+    }
+
+    async fn shutdown_worker_async(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.shutdown_async().await;
+        }
+        self.reset_active_state();
+    }
+
+    const fn reset_active_state(&mut self) {
+        self.has_active_file = false;
+        self.held_permit_bytes = 0;
         self.buffered_writer_bytes = 0;
+    }
+
+    fn ensure_worker(&mut self) -> &PersistentWorker {
+        self.worker.get_or_insert_with(|| {
+            PersistentWorker::spawn(WorkerState {
+                table_location: self.table_location.clone(),
+                run_id: self.run_id.clone(),
+                partition_id: self.partition_id,
+                annotated_schema: Arc::clone(&self.annotated_schema),
+                iceberg_schema: Arc::clone(&self.iceberg_schema),
+                zstd_level: self.zstd_level,
+                target_file_size_bytes: self.options.target_file_size_bytes,
+                effective_max_row_group_bytes: self.effective_max_row_group_bytes,
+            })
+        })
+    }
+
+    #[cfg(test)]
+    const fn has_worker(&self) -> bool {
+        self.worker.is_some()
     }
 
     /// Stream a single Arrow [`RecordBatch`] into the partition's rolling Parquet writer.
@@ -535,7 +718,7 @@ impl PartitionParquetWriter {
     ) -> Result<Option<DataFileEntry>> {
         let res = self.write_batch_inner(ctx, batch).await;
         if res.is_err() {
-            self.abort_active();
+            self.shutdown_worker_async().await;
         }
         res
     }
@@ -569,7 +752,7 @@ impl PartitionParquetWriter {
 
         // Validate total peak memory (existing buffered ArrowWriter state + incoming batch)
         // against budget capacity upfront so acquiring the incremental delta can never
-        // self-deadlock against the permit already held by `self.active`.
+        // self-deadlock against the permit already held by the active file on the worker.
         let needed_during_write = self
             .buffered_writer_bytes
             .checked_add(reserve_bytes)
@@ -587,68 +770,77 @@ impl PartitionParquetWriter {
             RecordBatch::try_new(Arc::clone(&self.annotated_schema), batch.columns().to_vec())
                 .map_err(|err| Error::arrow("PartitionParquetWriter::write_batch", &err))?;
 
-        let target_path = deterministic_data_file_path(
-            &self.table_location,
-            &self.run_id,
-            &self.partition_id,
-            self.file_seq,
-        )?;
-
-        let active_or_permit = self
-            .prepare_active_or_permit(ctx, reserve_bytes, needed_during_write, budget_capacity)
+        let permit = self
+            .prepare_batch_permit(ctx, reserve_bytes, needed_during_write, budget_capacity)
             .await?;
 
-        let params = BlockingWriteParams {
-            active_or_permit,
-            target_path,
-            annotated_schema: Arc::clone(&self.annotated_schema),
-            annotated_batch,
-            iceberg_schema: self.iceberg_schema.clone(),
-            zstd_level: self.zstd_level,
-            target_file_size_bytes: self.options.target_file_size_bytes,
-            effective_max_row_group_bytes: self.effective_max_row_group_bytes,
-        };
-
-        // All BudgetPermits are moved inside `params` into the blocking thread so cancelling or
-        // dropping this future mid-write never releases permits while the blocking thread still
-        // holds `ActiveParquetFile` and `annotated_batch`.
-        let outcome = tokio::task::spawn_blocking(move || write_batch_blocking(params))
-            .await
-            .map_err(|_| {
+        let file_seq = self.file_seq;
+        let cmd_tx = self
+            .ensure_worker()
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| {
                 Error::transient(
                     "PartitionParquetWriter::write_batch",
-                    "parquet writer task aborted",
+                    "parquet writer worker channel closed",
                 )
-            })??;
+            })?
+            .clone();
+
+        // All BudgetPermits are moved inside `cmd` into the persistent blocking worker so
+        // cancelling or dropping this future mid-write never releases permits before the blocking
+        // thread frees `ActiveParquetFile` and `annotated_batch`.
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let cmd = WorkerCommand::WriteBatch {
+            annotated_batch,
+            permit,
+            file_seq,
+            reply_tx,
+        };
+        if cmd_tx.send(cmd).await.is_err() {
+            return Err(Error::transient(
+                "PartitionParquetWriter::write_batch",
+                "parquet writer worker channel closed",
+            ));
+        }
+        drop(cmd_tx);
+
+        let outcome = reply_rx.await.map_err(|_| {
+            Error::transient(
+                "PartitionParquetWriter::write_batch",
+                "parquet writer task aborted",
+            )
+        })??;
 
         match outcome {
-            BlockingWriteOutcome::Rolled(entry) => {
-                self.buffered_writer_bytes = 0;
+            WorkerWriteOutcome::Rolled(entry) => {
+                self.reset_active_state();
                 self.file_seq = self.file_seq.checked_add(1).ok_or_else(|| {
                     Error::data("PartitionParquetWriter", "file sequence overflow")
                 })?;
                 Ok(Some(entry))
             }
-            BlockingWriteOutcome::Buffered {
-                active,
+            WorkerWriteOutcome::Buffered {
                 writer_memory_bytes,
+                held_permit_bytes,
             } => {
-                self.active = Some(active);
+                self.has_active_file = true;
+                self.held_permit_bytes = held_permit_bytes;
                 self.buffered_writer_bytes = writer_memory_bytes;
                 Ok(None)
             }
         }
     }
 
-    async fn prepare_active_or_permit(
-        &mut self,
+    async fn prepare_batch_permit(
+        &self,
         ctx: &Ctx,
         reserve_bytes: usize,
         needed_during_write: usize,
         budget_capacity: usize,
-    ) -> Result<ActiveOrPermit> {
-        if let Some(mut active) = self.active.take() {
-            let current_held = active.writer_permit_bytes();
+    ) -> Result<Option<BudgetPermit>> {
+        if self.has_active_file {
+            let current_held = self.held_permit_bytes;
             if needed_during_write > current_held {
                 let extra_needed =
                     needed_during_write
@@ -656,20 +848,19 @@ impl PartitionParquetWriter {
                         .ok_or_else(|| {
                             Error::bug("checked_sub failed while sizing extra writer BudgetPermit")
                         })?;
-                // Never block on `ctx.budget()` while holding `active.writer_permit` (that would
+                // Never block on `ctx.budget()` while holding the active file's permit (that would
                 // create a hold-and-wait ABBA deadlock across concurrent partitions or bounded
                 // worker channels). If a later batch exceeds the upfront headroom, attempt a
                 // single non-blocking top-up before encoding and fail fast if unavailable.
                 let Some(extra) = ctx.budget().try_acquire(extra_needed)? else {
-                    drop(active);
                     return Err(Error::BudgetExceeded {
                         requested: needed_during_write,
                         capacity: current_held,
                     });
                 };
-                active.merge_permit(extra)?;
+                return Ok(Some(extra));
             }
-            Ok(ActiveOrPermit::Active(active))
+            Ok(None)
         } else {
             // Holding 0 permits: acquire the active file's full row-group working-set permit
             // (`effective_max_row_group_bytes + PARQUET_WRITER_OVERHEAD_BYTES + batch_array_bytes`,
@@ -691,7 +882,7 @@ impl PartitionParquetWriter {
                     .await?
             } else {
                 // When `effective_max_row_group_bytes + reserve_bytes > budget_capacity`, never
-                // consume 100% of `budget_capacity` on `self.active`: an upstream bounded-channel
+                // consume 100% of `budget_capacity` on the active file: an upstream bounded-channel
                 // producer (for example `WorkerRunner` doing source I/O or transforms between
                 // batch 0 and batch 1) would deadlock waiting on `ByteBudget` while `IcebergSink`
                 // waits on `batches.next().await`. Acquire `reserve_bytes` at 0 held bytes, then
@@ -718,7 +909,7 @@ impl PartitionParquetWriter {
                 }
                 permit
             };
-            Ok(ActiveOrPermit::InitialPermit(initial))
+            Ok(Some(initial))
         }
     }
 
@@ -732,36 +923,64 @@ impl PartitionParquetWriter {
     /// or [`Error::Io`] on disk errors.
     pub async fn finish(mut self, ctx: &Ctx) -> Result<Option<DataFileEntry>> {
         if ctx.is_cancelled() {
-            self.abort_active();
+            self.shutdown_worker_async().await;
             return Err(Error::Cancelled);
         }
 
-        let Some(active) = self.active.take() else {
-            self.buffered_writer_bytes = 0;
+        let Some(mut worker) = self.worker.take() else {
+            self.reset_active_state();
             return Ok(None);
         };
-        self.buffered_writer_bytes = 0;
+        let had_active_file = self.has_active_file;
+        self.reset_active_state();
 
-        // `active` already owns the `BudgetPermit` covering its buffered `ArrowWriter` memory and
-        // moves directly into `spawn_blocking`, releasing the permit only after `ArrowWriter` is
-        // finalized and dropped on the blocking thread.
-        let iceberg_schema = self.iceberg_schema.clone();
-        let res = tokio::task::spawn_blocking(move || active.finish_and_rename(&iceberg_schema))
+        if !had_active_file {
+            worker.shutdown_async().await;
+            return Ok(None);
+        }
+
+        let Some(cmd_tx) = worker.cmd_tx.take() else {
+            worker.shutdown_async().await;
+            return Err(Error::transient(
+                "PartitionParquetWriter::finish",
+                "parquet writer finish worker channel closed",
+            ));
+        };
+
+        // The active file already owns the `BudgetPermit` covering its buffered `ArrowWriter`
+        // memory on the persistent blocking worker, releasing the permit only after `ArrowWriter`
+        // is finalized and dropped on the blocking thread.
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if cmd_tx
+            .send(WorkerCommand::Finish { reply_tx })
             .await
-            .map_err(|_| {
-                Error::transient(
-                    "PartitionParquetWriter::finish",
-                    "parquet writer finish task aborted",
-                )
-            });
+            .is_err()
+        {
+            drop(cmd_tx);
+            worker.shutdown_async().await;
+            return Err(Error::transient(
+                "PartitionParquetWriter::finish",
+                "parquet writer finish worker channel closed",
+            ));
+        }
+        drop(cmd_tx);
 
-        match res {
-            Ok(Ok(entry)) => {
+        let reply = reply_rx.await.map_err(|_| {
+            Error::transient(
+                "PartitionParquetWriter::finish",
+                "parquet writer finish task aborted",
+            )
+        });
+        worker.shutdown_async().await;
+
+        match reply {
+            Ok(Ok(Some(entry))) => {
                 self.file_seq = self.file_seq.checked_add(1).ok_or_else(|| {
                     Error::data("PartitionParquetWriter", "file sequence overflow")
                 })?;
                 Ok(Some(entry))
             }
+            Ok(Ok(None)) => Ok(None),
             Ok(Err(err)) | Err(err) => Err(err),
         }
     }
@@ -1485,6 +1704,7 @@ mod tests {
                 .is_none()
         );
         assert!(!empty_writer.has_active_file());
+        assert!(!empty_writer.has_worker());
         assert_eq!(empty_writer.file_seq(), 0);
         assert!(empty_writer.finish(&ctx).await.expect("finish").is_none());
         assert_eq!(budget.stats().in_use, 0);
@@ -1820,6 +2040,329 @@ mod tests {
         assert!(matches!(guard_res, Err(Error::BudgetExceeded { .. })));
         assert_eq!(guard_budget.stats().in_use, 0);
         assert!(!guard_writer.has_active_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn has_any_tmp_files(dir: &Path) -> bool {
+        fs::read_dir(dir.join("data"))
+            .expect("read_dir")
+            .filter_map(std::result::Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+    }
+
+    #[tokio::test]
+    async fn persistent_worker_reuses_worker_across_batches_and_rollovers() {
+        let (dir, schema, iceberg_schema, pid, budget) = rolling_test_fixture("worker-rollover");
+        let ctx = Ctx::new(
+            RunId::new("worker-roll"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let batch = make_synthetic_writer_batch(&schema, 64, "rollover");
+        let opts = PartitionParquetWriterOptions {
+            zstd_level: DEFAULT_ZSTD_LEVEL,
+            batch_budget_bytes: 1024 * 1024,
+            // Force frequent rollovers after a few batches.
+            target_file_size_bytes: 2 * 1024,
+            max_row_group_bytes: 128 * 1024,
+        };
+
+        let mut writer = PartitionParquetWriter::new(
+            &dir,
+            "worker-roll",
+            &pid,
+            schema.as_ref(),
+            &iceberg_schema,
+            opts,
+        )
+        .expect("writer");
+        assert!(!writer.has_worker());
+
+        let mut entries = Vec::new();
+        for _ in 0..8 {
+            if let Some(entry) = writer.write_batch(&ctx, &batch).await.expect("write") {
+                entries.push(entry);
+            }
+            assert!(
+                writer.has_worker(),
+                "persistent worker must stay alive across batches and rollovers"
+            );
+        }
+        if let Some(entry) = writer.finish(&ctx).await.expect("finish") {
+            entries.push(entry);
+        }
+
+        assert!(
+            entries.len() >= 2,
+            "expected at least 2 rolled files, got {}",
+            entries.len()
+        );
+        let total_rows: u64 = entries.iter().map(|e| e.record_count).sum();
+        assert_eq!(total_rows, 8 * 64);
+        for (seq, entry) in entries.iter().enumerate() {
+            let expected = deterministic_data_file_path(
+                &dir,
+                "worker-roll",
+                &pid,
+                u64::try_from(seq).expect("u64"),
+            )
+            .expect("expected path");
+            assert_eq!(Path::new(&entry.file_path), expected.as_path());
+            let (_, batches) = read_parquet_batches(Path::new(&entry.file_path)).expect("read");
+            let read_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(u64::try_from(read_rows).expect("u64"), entry.record_count);
+        }
+        assert_eq!(budget.stats().in_use, 0);
+        assert!(!has_any_tmp_files(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persistent_worker_cleans_up_on_cancellation_and_abort_active() {
+        let (dir, schema, iceberg_schema, pid, budget) = rolling_test_fixture("worker-cancel");
+        let cancel = CancellationToken::new();
+        let ctx = Ctx::new(
+            RunId::new("worker-cancel"),
+            Arc::clone(&budget),
+            cancel.clone(),
+        );
+        let batch = make_synthetic_writer_batch(&schema, 32, "cancel");
+        let opts = PartitionParquetWriterOptions {
+            zstd_level: DEFAULT_ZSTD_LEVEL,
+            batch_budget_bytes: 1024 * 1024,
+            target_file_size_bytes: 1024 * 1024,
+            max_row_group_bytes: 256 * 1024,
+        };
+
+        // 1. Cancellation before `finish` shuts down worker, releases permits, deletes `.tmp-*`.
+        let mut writer = PartitionParquetWriter::new(
+            &dir,
+            "worker-cancel",
+            &pid,
+            schema.as_ref(),
+            &iceberg_schema,
+            opts,
+        )
+        .expect("writer");
+        assert!(
+            writer
+                .write_batch(&ctx, &batch)
+                .await
+                .expect("w0")
+                .is_none()
+        );
+        assert!(writer.has_active_file());
+        assert!(writer.has_worker());
+        assert!(budget.stats().in_use > 0);
+        assert!(has_any_tmp_files(&dir));
+
+        cancel.cancel();
+        assert!(matches!(writer.finish(&ctx).await, Err(Error::Cancelled)));
+        assert_eq!(budget.stats().in_use, 0);
+        assert!(!has_any_tmp_files(&dir));
+
+        // 2. Explicit `abort_active` synchronously cleans up worker, permits, and `.tmp-*`.
+        let fresh_ctx = Ctx::new(
+            RunId::new("worker-abort"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let mut abort_writer = PartitionParquetWriter::new(
+            &dir,
+            "worker-abort",
+            &pid,
+            schema.as_ref(),
+            &iceberg_schema,
+            opts,
+        )
+        .expect("abort writer");
+        assert!(
+            abort_writer
+                .write_batch(&fresh_ctx, &batch)
+                .await
+                .expect("w0")
+                .is_none()
+        );
+        assert!(has_any_tmp_files(&dir));
+        abort_writer.abort_active();
+        assert!(!abort_writer.has_active_file());
+        assert!(!abort_writer.has_worker());
+        assert_eq!(abort_writer.buffered_writer_bytes, 0);
+        assert_eq!(abort_writer.held_permit_bytes, 0);
+        assert_eq!(budget.stats().in_use, 0);
+        assert!(!has_any_tmp_files(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persistent_worker_maps_panic_and_closed_channel_to_transient_and_resets_state() {
+        let (dir, schema, iceberg_schema, pid, budget) = rolling_test_fixture("worker-faults");
+        let ctx = Ctx::new(
+            RunId::new("worker-faults"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let batch = make_synthetic_writer_batch(&schema, 16, "fault");
+        let opts = PartitionParquetWriterOptions {
+            zstd_level: DEFAULT_ZSTD_LEVEL,
+            batch_budget_bytes: 1024 * 1024,
+            target_file_size_bytes: 1024 * 1024,
+            max_row_group_bytes: 256 * 1024,
+        };
+
+        // 1. Simulated worker panic resets writer state, releases permits, and removes `.tmp-*`.
+        let mut panic_writer = PartitionParquetWriter::new(
+            &dir,
+            "worker-panic",
+            &pid,
+            schema.as_ref(),
+            &iceberg_schema,
+            opts,
+        )
+        .expect("panic writer");
+        assert!(
+            panic_writer
+                .write_batch(&ctx, &batch)
+                .await
+                .expect("w0")
+                .is_none()
+        );
+        assert!(panic_writer.has_active_file());
+        panic_writer
+            .worker
+            .as_ref()
+            .expect("worker")
+            .cmd_tx
+            .as_ref()
+            .expect("cmd_tx")
+            .send(WorkerCommand::PanicForTest)
+            .await
+            .expect("send panic");
+
+        let panic_res = panic_writer.write_batch(&ctx, &batch).await;
+        assert!(matches!(panic_res, Err(Error::Transient { .. })));
+        assert!(!panic_writer.has_active_file());
+        assert!(!panic_writer.has_worker());
+        assert_eq!(panic_writer.buffered_writer_bytes, 0);
+        assert_eq!(panic_writer.held_permit_bytes, 0);
+        assert_eq!(budget.stats().in_use, 0);
+        assert!(!has_any_tmp_files(&dir));
+
+        // 2. Closed channel on `write_batch` maps to `Error::Transient` and cleans up.
+        let mut closed_write = PartitionParquetWriter::new(
+            &dir,
+            "worker-closed-write",
+            &pid,
+            schema.as_ref(),
+            &iceberg_schema,
+            opts,
+        )
+        .expect("closed write");
+        assert!(
+            closed_write
+                .write_batch(&ctx, &batch)
+                .await
+                .expect("w0")
+                .is_none()
+        );
+        drop(closed_write.worker.as_mut().expect("worker").cmd_tx.take());
+        let closed_res = closed_write.write_batch(&ctx, &batch).await;
+        assert!(matches!(closed_res, Err(Error::Transient { .. })));
+        assert!(!closed_write.has_active_file());
+        assert!(!closed_write.has_worker());
+        assert_eq!(closed_write.buffered_writer_bytes, 0);
+        assert_eq!(closed_write.held_permit_bytes, 0);
+        assert_eq!(budget.stats().in_use, 0);
+        assert!(!has_any_tmp_files(&dir));
+
+        // 3. Closed channel on `finish` maps to `Error::Transient` and cleans up.
+        let mut closed_finish = PartitionParquetWriter::new(
+            &dir,
+            "worker-closed-finish",
+            &pid,
+            schema.as_ref(),
+            &iceberg_schema,
+            opts,
+        )
+        .expect("closed finish");
+        assert!(
+            closed_finish
+                .write_batch(&ctx, &batch)
+                .await
+                .expect("w0")
+                .is_none()
+        );
+        drop(closed_finish.worker.as_mut().expect("worker").cmd_tx.take());
+        let finish_res = closed_finish.finish(&ctx).await;
+        assert!(matches!(finish_res, Err(Error::Transient { .. })));
+        assert_eq!(budget.stats().in_use, 0);
+        assert!(!has_any_tmp_files(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persistent_worker_budget_exhaustion_top_up_cleans_tmp_and_permits() {
+        let (dir, schema, iceberg_schema, pid, _) = rolling_test_fixture("worker-topup-exhaust");
+        let small_batch = make_synthetic_writer_batch(&schema, 16, "small");
+        let medium_batch = make_synthetic_writer_batch(&schema, 512, "medium");
+
+        // Configure budget so batch 0 opens with speculative headroom (`max_row_group_bytes` >
+        // `capacity`), then an external holder claims remaining budget so batch 1's non-blocking
+        // top-up fails with `BudgetExceeded`.
+        let budget = Arc::new(ByteBudget::new(220 * 1024).expect("budget"));
+        let ctx = Ctx::new(
+            RunId::new("worker-topup"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let opts = PartitionParquetWriterOptions {
+            zstd_level: DEFAULT_ZSTD_LEVEL,
+            batch_budget_bytes: 1024 * 1024,
+            target_file_size_bytes: 1024 * 1024,
+            max_row_group_bytes: 256 * 1024,
+        };
+
+        let mut writer = PartitionParquetWriter::new(
+            &dir,
+            "worker-topup",
+            &pid,
+            schema.as_ref(),
+            &iceberg_schema,
+            opts,
+        )
+        .expect("writer");
+        assert!(
+            writer
+                .write_batch(&ctx, &small_batch)
+                .await
+                .expect("batch 0")
+                .is_none()
+        );
+        assert!(writer.has_active_file());
+        assert!(has_any_tmp_files(&dir));
+
+        // Claim remaining available budget externally so the top-up `try_acquire` returns `None`.
+        let remaining = budget.available();
+        let external_permit = if remaining > 0 {
+            budget.try_acquire(remaining).expect("try_acquire")
+        } else {
+            None
+        };
+
+        let res = writer.write_batch(&ctx, &medium_batch).await;
+        assert!(matches!(res, Err(Error::BudgetExceeded { .. })));
+        assert!(!writer.has_active_file());
+        assert!(!writer.has_worker());
+        assert_eq!(writer.buffered_writer_bytes, 0);
+        assert_eq!(writer.held_permit_bytes, 0);
+        assert!(!has_any_tmp_files(&dir));
+
+        drop(external_permit);
+        assert_eq!(budget.stats().in_use, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
