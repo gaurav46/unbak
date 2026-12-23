@@ -3445,6 +3445,43 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     let slim_arr = slim_runs["runs"].as_array().expect("slim runs array");
     assert!(!slim_arr.is_empty());
     assert_eq!(slim_runs["total"].as_u64(), Some(slim_arr.len() as u64));
+
+    // Server-side `q` run ID search matches full UUID, 8-char prefix, and `run-<8-char>` label.
+    let prefix_8 = &rerun_id[..8];
+    for q_param in [
+        rerun_id.to_owned(),
+        prefix_8.to_uppercase(),
+        format!("run-{prefix_8}"),
+    ] {
+        let (st, q_resp) = send_json(
+            &h.app,
+            Method::GET,
+            &format!("/api/runs?q={q_param}&limit=1&offset=0"),
+            Some(&h.viewer_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let matches = q_resp["runs"].as_array().expect("q runs array");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["id"].as_str(), Some(rerun_id));
+        assert_eq!(q_resp["total"].as_u64(), Some(1));
+        assert_eq!(q_resp["has_more"].as_bool(), Some(false));
+    }
+
+    // Non-matching `q` returns empty array and total=0.
+    let (st, no_match_resp) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?q=run-00000000-0000-0000-0000-000000000000",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(no_match_resp["runs"].as_array().map(Vec::len), Some(0));
+    assert_eq!(no_match_resp["total"].as_u64(), Some(0));
+    assert_eq!(no_match_resp["has_more"].as_bool(), Some(false));
     for run in slim_arr {
         assert_eq!(
             run["partitions"].as_array().map(Vec::len),

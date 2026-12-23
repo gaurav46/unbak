@@ -9462,6 +9462,8 @@ export interface operations {
                 pipeline_id?: string;
                 /** @description Filter runs by execution status */
                 status?: components["schemas"]["RunStatus"];
+                /** @description Case-insensitive substring search against run UUID (an optional leading `run-` prefix is stripped) */
+                q?: string;
                 /** @description Maximum number of runs to return (default 50, max 500) */
                 limit?: number;
                 /** @description Zero-based starting offset into the newest-first run history (default 0) */

@@ -939,12 +939,14 @@ pub struct PipelineListParams {
 }
 
 /// Filter and pagination parameters for [`MetadataStore::list_runs`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunListParams {
     /// Optional pipeline UUID filter.
     pub pipeline_id: Option<Uuid>,
     /// Optional run status filter.
     pub status: Option<RunStatus>,
+    /// Optional case-insensitive substring filter on run UUID (an optional leading `run-` prefix is stripped).
+    pub q: Option<String>,
     /// Maximum number of runs to return (clamped to `1..=MAX_RUNS_PAGE_LIMIT`).
     pub limit: Option<usize>,
     /// Zero-based starting offset into the `started_at DESC` run history.
@@ -967,7 +969,7 @@ impl RunListParams {
                 "`from` timestamp must be less than or equal to `to` timestamp".to_owned(),
             ));
         }
-        Ok(*self)
+        Ok(self.clone())
     }
 }
 
