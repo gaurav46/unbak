@@ -3632,6 +3632,7 @@ fn build_schemas() -> Value {
                 "policy_id": { "type": "string", "format": "uuid" },
                 "policy_version": { "type": "integer", "minimum": 1 },
                 "target_mode": ref_schema("TargetMode"),
+                "drift_policy": ref_schema("DriftPolicy"),
                 "schedule_cron": { "type": ["string", "null"] },
                 "schedule_timezone": { "type": ["string", "null"] }
             }

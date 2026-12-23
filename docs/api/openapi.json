@@ -6120,6 +6120,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "drift_policy": {
+            "$ref": "#/components/schemas/DriftPolicy"
+          },
           "name": {
             "type": "string"
           },

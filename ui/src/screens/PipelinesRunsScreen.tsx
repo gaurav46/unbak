@@ -2091,7 +2091,6 @@ function ClonePipelineModal({
   const [selectedVersion, setSelectedVersion] = useState<number | null>(
     () => source?.policy_version ?? null,
   );
-  const [targetMode, setTargetMode] = useState<TargetMode>(() => source?.target_mode ?? 'raw');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy>(() => source?.drift_policy ?? 'warn');
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>(() =>
     initialScheduleMode(source?.schedule_cron),
@@ -2128,6 +2127,8 @@ function ClonePipelineModal({
 
   if (!source) return null;
 
+  const effectiveTargetMode: TargetMode = selectedPolicy?.target_mode ?? source.target_mode;
+
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!name.trim()) {
@@ -2151,7 +2152,7 @@ function ClonePipelineModal({
           policy_version: effectiveVersion,
           connection_id: selectedPolicy?.connection_id ?? source.connection_id,
           sink_id: selectedPolicy?.sink_id ?? source.sink_id,
-          target_mode: targetMode,
+          target_mode: effectiveTargetMode,
           drift_policy: driftPolicy,
           schedule_cron: trimmedCron || null,
           schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
@@ -2227,10 +2228,6 @@ function ClonePipelineModal({
                 const nextId = e.target.value;
                 setPolicyId(nextId);
                 setSelectedVersion(null);
-                const nextPolicy = availablePolicies.find((p) => p.id === nextId);
-                if (nextPolicy) {
-                  setTargetMode(nextPolicy.target_mode);
-                }
                 setError(null);
               }}
               className="mt-1 w-full rounded-md px-2 py-1.5"
@@ -2268,17 +2265,7 @@ function ClonePipelineModal({
             </Select>
           </label>
 
-          <label className="block">
-            <span className="font-medium text-slate-700">Target mode</span>
-            <Select
-              value={targetMode}
-              onChange={(e) => setTargetMode(e.target.value as TargetMode)}
-              className="mt-1 w-full rounded-md px-2 py-1.5"
-            >
-              <option value="raw">raw</option>
-              <option value="lake">lake</option>
-            </Select>
-          </label>
+          <ReadOnlyTargetModeField targetMode={effectiveTargetMode} />
 
           <label className="block">
             <span className="font-medium text-slate-700">Schema-drift gate</span>
@@ -2287,9 +2274,11 @@ function ClonePipelineModal({
               onChange={(e) => setDriftPolicy(e.target.value as DriftPolicy)}
               className="mt-1 w-full rounded-md px-2 py-1.5"
             >
-              <option value="warn">Warn only</option>
-              <option value="block_breaking">Block breaking</option>
-              <option value="block_all">Block all</option>
+              {DRIFT_POLICY_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
             </Select>
           </label>
 
@@ -2367,7 +2356,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
 
   const [name, setName] = useState(pipeline.name);
   const [policyVersion, setPolicyVersion] = useState<number>(pipeline.policy_version);
-  const [targetMode, setTargetMode] = useState<TargetMode>(pipeline.target_mode);
+  const [driftPolicy, setDriftPolicy] = useState<DriftPolicy>(pipeline.drift_policy);
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>(() =>
     initialScheduleMode(pipeline.schedule_cron),
   );
@@ -2414,7 +2403,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
         body: {
           name: name.trim(),
           policy_version: policyVersion,
-          target_mode: targetMode,
+          drift_policy: driftPolicy,
           schedule_cron: trimmedCron || null,
           schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
         },
@@ -2475,17 +2464,24 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
             )}
           </Select>
         </label>
-        <label className="block">
-          <span className="font-medium text-slate-700">Target mode</span>
-          <Select
-            value={targetMode}
-            onChange={(e) => setTargetMode(e.target.value as TargetMode)}
-            className="mt-1 w-full rounded-md px-2 py-1"
-          >
-            <option value="raw">raw</option>
-            <option value="lake">lake</option>
-          </Select>
-        </label>
+        <ReadOnlyTargetModeField targetMode={pipeline.target_mode} />
+        <div>
+          <label className="block">
+            <span className="font-medium text-slate-700">Schema-drift gate</span>
+            <Select
+              value={driftPolicy}
+              onChange={(e) => setDriftPolicy(e.target.value as DriftPolicy)}
+              className="mt-1 w-full rounded-md px-2 py-1"
+            >
+              {DRIFT_POLICY_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </Select>
+          </label>
+          <p className="mt-1 text-[11px] text-slate-500">Applies to future runs.</p>
+        </div>
         <div className="sm:col-span-2">
           <ScheduleEditorFields
             cronFieldId={`edit-pipeline-schedule-cron-${pipeline.id}`}
@@ -2800,13 +2796,14 @@ function CreatePipelineForm({
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>('manual');
   const [cron, setCron] = useState('');
   const [scheduleTimezone, setScheduleTimezone] = useState('UTC');
-  const [targetMode, setTargetMode] = useState<TargetMode | ''>('');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const missingPolicies = !policiesQuery.isLoading && policies.length === 0;
   const policy = policies.find((p) => p.id === policyId) ?? policies[0];
+  const defaultDriftPolicy: DriftPolicy =
+    policy?.environment === 'lower-env' ? 'block_breaking' : 'warn';
   const approvedVersionsQuery = usePolicyVersionSummaries(policy?.id ?? null, 'approved');
   const approvedVersions = approvedVersionsQuery.data ?? [];
   const effectiveVersion =
@@ -2849,7 +2846,7 @@ function CreatePipelineForm({
         policy_version: effectiveVersion,
         connection_id: policy.connection_id,
         sink_id: policy.sink_id,
-        target_mode: targetMode || policy.target_mode,
+        target_mode: policy.target_mode,
         ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
         schedule_cron: trimmedCron || null,
         schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
@@ -2954,33 +2951,27 @@ function CreatePipelineForm({
           )}
         </Select>
       </label>
-      <label className="block">
-        <span className="font-medium text-slate-700">Target mode</span>
-        <Select
-          value={targetMode}
-          onChange={(e) => setTargetMode(e.target.value as TargetMode | '')}
-          className="mt-1 w-full rounded-md px-2 py-1"
-        >
-          <option value="">policy default ({policy?.target_mode ?? '—'})</option>
-          <option value="raw">raw</option>
-          <option value="lake">lake</option>
-        </Select>
-      </label>
-      <label className="block">
-        <span className="font-medium text-slate-700">Schema drift policy</span>
-        <Select
-          value={driftPolicy}
-          onChange={(e) => setDriftPolicy(e.target.value as DriftPolicy | '')}
-          className="mt-1 w-full rounded-md px-2 py-1"
-        >
-          <option value="">
-            environment default ({policy?.environment === 'lower-env' ? 'block_breaking' : 'warn'})
-          </option>
-          <option value="warn">warn (allow run with warnings)</option>
-          <option value="block_breaking">block_breaking (block unresolved breaking drift)</option>
-          <option value="block_all">block_all (block any unresolved drift)</option>
-        </Select>
-      </label>
+      <ReadOnlyTargetModeField targetMode={policy?.target_mode ?? null} />
+      <div>
+        <label className="block">
+          <span className="font-medium text-slate-700">Schema-drift gate</span>
+          <Select
+            value={driftPolicy}
+            onChange={(e) => setDriftPolicy(e.target.value as DriftPolicy | '')}
+            className="mt-1 w-full rounded-md px-2 py-1"
+          >
+            <option value="">Environment default ({formatDriftPolicy(defaultDriftPolicy)})</option>
+            {DRIFT_POLICY_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </Select>
+        </label>
+        <p className="mt-1 text-[11px] text-slate-500">
+          Controls whether unresolved schema drift warns or blocks future runs.
+        </p>
+      </div>
       <div className="sm:col-span-2">
         <ScheduleEditorFields
           cronFieldId="create-pipeline-schedule-cron"
@@ -3033,7 +3024,7 @@ function CreatePipelineForm({
         </div>
       )}
       <p className="sm:col-span-2 text-slate-500">
-        The source connection and sink come from the selected policy.
+        The source connection, sink, and target mode come from the selected policy.
       </p>
       <FormErrorSummary error={error} className="sm:col-span-2" />
       <div className="sm:col-span-2">
@@ -4090,13 +4081,35 @@ function JobLogPanel({ run }: JobLogPanelProps) {
   );
 }
 
+const DRIFT_POLICY_LABELS: Record<DriftPolicy, string> = {
+  warn: 'Warn only',
+  block_breaking: 'Block breaking',
+  block_all: 'Block all',
+};
+
+const DRIFT_POLICY_OPTIONS: readonly { value: DriftPolicy; label: string }[] = [
+  { value: 'warn', label: DRIFT_POLICY_LABELS.warn },
+  { value: 'block_breaking', label: DRIFT_POLICY_LABELS.block_breaking },
+  { value: 'block_all', label: DRIFT_POLICY_LABELS.block_all },
+];
+
 function formatDriftPolicy(policy: DriftPolicy): string {
-  switch (policy) {
-    case 'warn':
-      return 'Warn';
-    case 'block_breaking':
-      return 'Block breaking';
-    case 'block_all':
-      return 'Block all';
-  }
+  return DRIFT_POLICY_LABELS[policy];
+}
+
+function ReadOnlyTargetModeField({ targetMode }: { targetMode: TargetMode | null }) {
+  return (
+    <div>
+      <span className="block font-medium text-slate-700">Target mode</span>
+      <div
+        data-testid="readonly-target-mode"
+        className="mt-1 flex min-h-[30px] items-center gap-2 rounded-md border border-slate-200 bg-slate-100/80 px-2.5 py-1"
+      >
+        <span className="inline-flex items-center rounded-full bg-slate-200/80 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700">
+          {targetMode ?? '—'}
+        </span>
+        <span className="text-[11px] text-slate-600">Inherited from policy</span>
+      </div>
+    </div>
+  );
 }

@@ -3237,6 +3237,7 @@ export interface components {
         UpdatePipelineRequest: {
             /** Format: uuid */
             connection_id?: string;
+            drift_policy?: components["schemas"]["DriftPolicy"];
             name?: string;
             /** Format: uuid */
             policy_id?: string;

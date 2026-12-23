@@ -9168,6 +9168,7 @@ impl MetadataStore for InMemoryStore {
             let next_policy_id = req.policy_id.unwrap_or(existing.policy_id);
             let next_policy_version = req.policy_version.unwrap_or(existing.policy_version);
             let next_target_mode = req.target_mode.unwrap_or(existing.target_mode);
+            let next_drift_policy = req.drift_policy.unwrap_or(existing.drift_policy);
             let tz_updated = parsed_incoming_tz.is_some();
             let (effective_tz_name, effective_tz) = match parsed_incoming_tz {
                 Some(None) => (None, TimeZone::UTC),
@@ -9250,7 +9251,7 @@ impl MetadataStore for InMemoryStore {
                 policy_id: next_policy_id,
                 policy_version: next_policy_version,
                 target_mode: next_target_mode,
-                drift_policy: existing.drift_policy,
+                drift_policy: next_drift_policy,
                 schedule_cron: next_schedule_cron,
                 schedule_timezone: next_schedule_timezone,
                 schedule_enabled: next_schedule_enabled,
@@ -9296,6 +9297,7 @@ impl MetadataStore for InMemoryStore {
                     "connection_id": updated.connection_id,
                     "sink_id": updated.sink_id,
                     "target_mode": target_mode_label(updated.target_mode),
+                    "drift_policy": updated.drift_policy.as_str(),
                     "schedule_cron": updated.schedule_cron,
                     "schedule_timezone": updated.schedule_timezone,
                     "schedule_enabled": updated.schedule_enabled,
