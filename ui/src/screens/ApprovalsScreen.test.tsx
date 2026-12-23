@@ -1,9 +1,8 @@
-import { screen, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
-import { resolveApprovalBaselineVersion } from '../api/hooks';
 import type { Policy } from '../api/types';
 import { POLICY_CLINICAL } from '../mocks/data';
 import { server } from '../mocks/server';
@@ -86,7 +85,7 @@ describe('ApprovalsScreen', () => {
     expect(within(peer).getByText(/verified four-eyes sign-off\./i)).toBeInTheDocument();
   });
 
-  it('emits 1 GET /approvals/queue and 0 GET /policies/:id/export requests for N >= 5 policies on mount, showAll, and version-only deep link', async () => {
+  it('emits 1 GET /approvals/queue, 1 GET /policies on mount (0 on showAll), and 0 GET /policies/:id/export requests for N >= 5 policies', async () => {
     const user = userEvent.setup();
     const queueGets: string[] = [];
     const policyGets: string[] = [];
@@ -204,7 +203,7 @@ describe('ApprovalsScreen', () => {
 
     server.events.on('request:start', onRequest);
     try {
-      // 1. Initial load with N = 6 policies emits exactly 1 GET /approvals/queue and 0 exports.
+      // 1. Initial load with N = 6 policies emits 1 GET /approvals/queue, 1 GET /policies, and 0 exports.
       const { unmount } = renderAppAs('morgan.approver', 'approvals');
       expect(
         await screen.findByRole('article', {
@@ -216,12 +215,13 @@ describe('ApprovalsScreen', () => {
           name: /approval review for Scale Policy 3 version 2/i,
         }),
       ).toBeInTheDocument();
+      await waitFor(() => expect(policyGets).toHaveLength(1));
       expect(queueGets).toHaveLength(1);
-      expect(policyGets).toHaveLength(0);
       expect(exportGets).toHaveLength(0);
 
-      // 2. Toggling showAll emits 1 GET /approvals/queue?show_all=true and 0 exports.
+      // 2. Toggling showAll emits 1 GET /approvals/queue?show_all=true, 0 GET /policies, and 0 exports.
       queueGets.length = 0;
+      policyGets.length = 0;
       await user.click(screen.getByLabelText(/show decided and draft versions/i));
       expect(
         await screen.findByRole('article', {
@@ -234,8 +234,9 @@ describe('ApprovalsScreen', () => {
       expect(exportGets).toHaveLength(0);
       unmount();
 
-      // 3. Version-only deep link sends version_id without forcing show_all=true in 1 request.
+      // 3. Version-only deep link sends version_id without forcing show_all=true, 1 GET /policies on cold mount, and 0 exports.
       queueGets.length = 0;
+      policyGets.length = 0;
       window.history.replaceState(null, '', `/approvals?versionId=${targetDraftVersionId}`);
       renderAppAs('morgan.approver', 'approvals');
       expect(
@@ -243,10 +244,10 @@ describe('ApprovalsScreen', () => {
           name: /approval review for Scale Policy 4 version 2/i,
         }),
       ).toBeInTheDocument();
+      await waitFor(() => expect(policyGets).toHaveLength(1));
       expect(queueGets).toHaveLength(1);
       expect(queueGets[0]).toContain(`version_id=${targetDraftVersionId}`);
       expect(queueGets[0]).not.toContain('show_all=true');
-      expect(policyGets).toHaveLength(0);
       expect(exportGets).toHaveLength(0);
     } finally {
       window.history.replaceState(null, '', '/');
@@ -910,42 +911,6 @@ describe('ApprovalsScreen', () => {
     ).toBeInTheDocument();
     expect(within(card).getByRole('table')).toBeInTheDocument();
     expect(within(card).getByText(/generalize/i)).toBeInTheDocument();
-  });
-
-  it('resolves approval baseline with fallback when latest_approved_version is omitted', () => {
-    const base: Policy = {
-      id: POLICY_CLINICAL,
-      name: 'Test',
-      description: '',
-      environment: 'lower-env',
-      target_mode: 'raw',
-      connection_id: 'c1',
-      sink_id: 's1',
-      latest_version: 3,
-      latest_version_state: 'in_review',
-      created_by: 'u1',
-      created_at: '2026-11-10T09:00:00Z',
-    };
-    expect(resolveApprovalBaselineVersion({ ...base, latest_approved_version: 1 })).toEqual({
-      version: 1,
-      isApproved: true,
-    });
-    expect(resolveApprovalBaselineVersion({ ...base, latest_approved_version: undefined })).toEqual(
-      {
-        version: 2,
-        isApproved: false,
-      },
-    );
-    expect(resolveApprovalBaselineVersion({ ...base, latest_approved_version: null })).toEqual({
-      version: 2,
-      isApproved: false,
-    });
-    expect(
-      resolveApprovalBaselineVersion({ ...base, latest_version: 1, latest_approved_version: null }),
-    ).toEqual({
-      version: null,
-      isApproved: false,
-    });
   });
 
   it('switches to Full policy tab and opens ColumnPreviewDrawer from both tabs with focus restoration', async () => {

@@ -177,12 +177,18 @@ export function publishMockRealtimePacket(packet: Omit<MockRealtimePacket, 'orig
   }
 }
 
-/** Test helper: simulate receiving a real-time packet from another concurrent user / tab. */
+/**
+ * Test helper: simulate receiving a real-time packet from another concurrent user / tab.
+ * @testOnly
+ */
 export function emitSimulatedRemotePacket(packet: Omit<MockRealtimePacket, 'originTabId'>): void {
   dispatchPacketLocally({ ...packet, originTabId: 'remote-simulated-tab' }, true);
 }
 
-/** Clean up test listeners between Vitest runs. */
+/**
+ * Clean up test listeners between Vitest runs.
+ * @testOnly
+ */
 export function resetMockRealtimeBus(): void {
   subscribers.clear();
 }

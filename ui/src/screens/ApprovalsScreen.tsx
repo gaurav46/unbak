@@ -90,7 +90,15 @@ export function ApprovalsScreen({
     hasPermission('samples:view_masked') &&
     (hasPermission('policies:approve') || hasPermission('policies:author'));
   const announce = useLiveAnnounce();
-  const { copiedValue: copiedLinkUrl, copy: copyLink } = useCopyFeedback();
+  const { copiedValue: copiedLinkUrl, copy: copyLink } = useCopyFeedback<string>({
+    allowExecCommandFallback: true,
+    onSuccess: (_url, label) => {
+      if (label) announce(`Copied link to ${label}`);
+    },
+    onError: (_error, label) => {
+      if (label) announce(`Unable to copy link to ${label}.`);
+    },
+  });
   const [showAll, setShowAll] = useState(false);
   // Versions decided during this visit stay on screen so the reviewer sees the outcome.
   const [decidedIds, setDecidedIds] = useState<ReadonlySet<string>>(new Set());
@@ -109,18 +117,7 @@ export function ApprovalsScreen({
     versionId: selectedVersionId,
     enabled: canReadCatalog,
   });
-  const queuePolicies = useMemo(() => entries.map((entry) => entry.policy), [entries]);
-  const hasApprovedQueueEntry = useMemo(
-    () => entries.some((entry) => entry.current.version.state === 'approved'),
-    [entries],
-  );
-  const governanceReadiness = useGovernanceStageReadiness({
-    enabled: canReadCatalog,
-    fetchPolicies: false,
-    policiesOverride: queuePolicies,
-    hasApprovedPolicyOverride: hasApprovedQueueEntry,
-    policiesReadyOverride: !isLoading,
-  });
+  const governanceReadiness = useGovernanceStageReadiness({ enabled: canReadCatalog });
   const handleSelectStage = resolveStageSelectHandler(onSelectScreen, onNavigate);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [lastDecidedId, setLastDecidedId] = useState<string | null>(null);
@@ -330,8 +327,7 @@ export function ApprovalsScreen({
               highlighted={matchedEntry?.current.version.id === entry.current.version.id}
               copiedLinkUrl={copiedLinkUrl}
               onCopyLink={(url, label) => {
-                copyLink(url);
-                announce(`Copied link to ${label}`);
+                void copyLink(url, label);
               }}
               onOpenPolicy={onOpenPolicy}
               canPreview={canPreview}
@@ -417,22 +413,12 @@ function ApprovalCard({
   const [commentError, setCommentError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [auditOpen, setAuditOpen] = useState(false);
-  const [hashCopied, setHashCopied] = useState(false);
   const [confirmingDecision, setConfirmingDecision] = useState<'approve' | 'reject' | null>(null);
   const [pendingDecision, setPendingDecision] = useState<'approve' | 'reject' | null>(null);
   const [baselineMode, setBaselineMode] = useState<'approved' | 'previous'>('approved');
-  const copyTimerRef = useRef<number | null>(null);
   const changesTabRef = useRef<HTMLButtonElement | null>(null);
   const fullTabRef = useRef<HTMLButtonElement | null>(null);
   const commentRef = useRef<HTMLTextAreaElement | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-    };
-  }, []);
 
   const { policy, current, previous } = entry;
   const version = current.version;
@@ -492,22 +478,13 @@ function ApprovalCard({
   const fullPanelId = `approval-panel-full-${version.id}`;
   const commentErrorId = `approval-comment-error-${version.id}`;
 
-  const handleCopyHash = async () => {
-    try {
-      if (!navigator.clipboard?.writeText) {
-        throw new Error('Clipboard API unavailable');
-      }
-      await navigator.clipboard.writeText(version.definition_hash);
-      setHashCopied(true);
-      announce(`Copied verification hash for ${policy.name} v${version.version}`);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = window.setTimeout(() => setHashCopied(false), 2000);
-    } catch {
-      announce('Unable to copy verification hash.');
-    }
-  };
+  const { copiedValue: copiedHash, copy: copyHash } = useCopyFeedback({
+    resetMs: 2000,
+    onSuccess: () => announce(`Copied verification hash for ${policy.name} v${version.version}`),
+    onError: () => announce('Unable to copy verification hash.'),
+  });
+  const hashCopied = copiedHash !== null;
+  const handleCopyHash = () => copyHash(version.definition_hash);
   const activeBaselineDefinition = activeBaseline?.version.definition;
   const diff = useMemo(
     () =>

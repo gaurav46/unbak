@@ -9,7 +9,7 @@ import {
   buildCurlExampleSnippet,
   buildTokenFileSnippet,
   escapePosixSingleQuoted,
-  formatExpiry,
+  getExpiryInfo,
   isViteDevProxyUrl,
   resolveDefaultServerUrl,
   validateServerUrl,
@@ -223,6 +223,22 @@ describe('AccountScreen', () => {
       expect(writeText).toHaveBeenLastCalledWith(
         `curl -fsS -H 'Authorization: Bearer ${revealedValue}' '${window.location.origin}/api/auth/me'`,
       );
+
+      // Port 5173 displays the non-operator Vite proxy warning while keeping curl copy enabled.
+      await user.clear(serverUrlInput);
+      await user.type(serverUrlInput, 'http://localhost:5173');
+      expect(within(banner).getByTestId('vite-proxy-warning')).toHaveTextContent(
+        /point requests directly at unbak-server/i,
+      );
+      expect(within(banner).getByRole('button', { name: /^copy curl example$/i })).toBeEnabled();
+
+      // Invalid URL renders inline alert and disables curl copy while keeping token copy enabled.
+      await user.clear(serverUrlInput);
+      await user.type(serverUrlInput, 'ftp://unbak.example.com');
+      expect(serverUrlInput).toHaveAttribute('aria-invalid', 'true');
+      expect(within(banner).getByRole('alert')).toHaveTextContent(/http:\/\/ or https:\/\//i);
+      expect(within(banner).getByRole('button', { name: /^copy curl example$/i })).toBeDisabled();
+      expect(within(banner).getByRole('button', { name: /^copy token$/i })).toBeEnabled();
     },
   );
 
@@ -359,7 +375,7 @@ describe('AccountScreen', () => {
 
     // Direct helper checks including <24h remaining.
     expect(
-      formatExpiry(
+      getExpiryInfo(
         {
           id: 'tok-under-day',
           name: 'under-day',
@@ -371,10 +387,10 @@ describe('AccountScreen', () => {
         },
         fixedNow,
       ),
-    ).toBe('Dec 15, 2026 (<1d left)');
+    ).toEqual({ label: 'Dec 15, 2026 (<1d left)', expiringSoon: true });
 
     expect(
-      formatExpiry(
+      getExpiryInfo(
         {
           id: 'tok-long',
           name: 'long-lived',
@@ -386,7 +402,7 @@ describe('AccountScreen', () => {
         },
         fixedNow,
       ),
-    ).toBe('Jan 15, 2027 (31d left)');
+    ).toEqual({ label: 'Jan 15, 2027 (31d left)', expiringSoon: false });
 
     renderAppAs('riley.operator', 'account');
 

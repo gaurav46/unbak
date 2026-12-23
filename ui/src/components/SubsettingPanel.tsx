@@ -1,18 +1,21 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { memo, useEffect, useMemo, useRef } from 'react';
 import { AlertTriangle, GitBranch, X } from 'lucide-react';
 import type {
   CatalogTable,
   LookupTableMode,
   PolicyCycleBreakEdge,
   PolicySubsettingConfig,
-  PolicyTableRule,
 } from '../api/types';
-import { buildSubsetGraphPreview, type SubsetPreviewRole } from '../lib/subsetGraph';
+import {
+  buildSubsetGraphPreview,
+  type SubsetPreviewRole,
+  type SubsetTableSummary,
+} from '../lib/subsetGraph';
 import { Checkbox, Select, TextInput } from './FormControls';
 import { restoreFocusOrFallback } from './LiveStatusRegion';
 
 export interface SubsettingPanelProps {
-  tables: readonly PolicyTableRule[];
+  tables: readonly SubsetTableSummary[];
   catalogTables: readonly CatalogTable[];
   subsetting: PolicySubsettingConfig | null | undefined;
   editable: boolean;
@@ -53,7 +56,7 @@ function roleLabel(role: SubsetPreviewRole, samplePercent: number): string {
   }
 }
 
-export function SubsettingPanel({
+export const SubsettingPanel = memo(function SubsettingPanel({
   tables,
   catalogTables,
   subsetting,
@@ -388,4 +391,4 @@ export function SubsettingPanel({
       )}
     </section>
   );
-}
+});

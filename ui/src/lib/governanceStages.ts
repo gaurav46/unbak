@@ -76,17 +76,6 @@ export interface UseGovernanceStageReadinessOptions {
   hasConnectionsOverride?: boolean;
   /** Optional live snapshot presence from screens that subscribe to per-connection snapshots. */
   hasSnapshotsOverride?: boolean;
-  /**
-   * Set to `false` on screens like `ApprovalsScreen` that already fetch `/approvals/queue`
-   * and intentionally avoid emitting a separate `GET /policies` request.
-   */
-  fetchPolicies?: boolean;
-  /** Optional policy list already loaded by the host screen (used when `fetchPolicies` is false). */
-  policiesOverride?: readonly Policy[];
-  /** Optional approval completion hint when the host screen already inspects policy versions. */
-  hasApprovedPolicyOverride?: boolean;
-  /** Optional settled flag from host screen when `fetchPolicies` is false. */
-  policiesReadyOverride?: boolean;
 }
 
 export interface GovernanceStageReadiness {
@@ -108,7 +97,6 @@ export function useGovernanceStageReadiness(
   options: UseGovernanceStageReadinessOptions = {},
 ): GovernanceStageReadiness {
   const enabled = options.enabled ?? true;
-  const fetchPolicies = options.fetchPolicies ?? true;
   const queryClient = useQueryClient();
 
   // Share the exact `['connections', 'overview']` cache key with `useConnectionsOverview`
@@ -127,7 +115,7 @@ export function useGovernanceStageReadiness(
     queryFn: ({ signal }) => apiCall('get', '/connections', { signal }),
   });
 
-  const policiesQuery = usePolicies(enabled && fetchPolicies);
+  const policiesQuery = usePolicies(enabled);
   const pipelinesQuery = usePipelines(enabled);
 
   const connections =
@@ -145,11 +133,10 @@ export function useGovernanceStageReadiness(
       ? options.hasSnapshotsOverride
       : (overviewQuery.data?.some((entry) => entry.snapshots.length > 0) ?? false));
 
-  const policies = policiesQuery.data ?? options.policiesOverride ?? [];
+  const policies = policiesQuery.data ?? [];
   const pipelines = pipelinesQuery.data ?? [];
   const hasPolicies = enabled && policies.length > 0;
-  const hasApprovedPolicy =
-    enabled && Boolean(options.hasApprovedPolicyOverride || hasAnyApprovedPolicy(policies));
+  const hasApprovedPolicy = enabled && hasAnyApprovedPolicy(policies);
   const hasPipelines = enabled && pipelines.length > 0;
 
   let hasReviewedInCache = false;
@@ -190,10 +177,8 @@ export function useGovernanceStageReadiness(
   );
 
   const completedCount = GOVERNANCE_STAGES.filter((stage) => completedStages[stage.id]).length;
-  const policiesReady = fetchPolicies
-    ? policiesQuery.isSuccess
-    : Boolean(options.policiesReadyOverride ?? true);
-  const isReady = enabled && overviewQuery.isSuccess && policiesReady && pipelinesQuery.isSuccess;
+  const isReady =
+    enabled && overviewQuery.isSuccess && policiesQuery.isSuccess && pipelinesQuery.isSuccess;
 
   return {
     completedStages,

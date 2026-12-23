@@ -29,6 +29,7 @@ import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
+import { useCopyFeedback } from '../lib/useCopyFeedback';
 
 const TTL_PRESETS = [
   { days: 7, label: '7 days' },
@@ -67,7 +68,7 @@ interface ExpiryInfo {
   expiringSoon: boolean;
 }
 
-function getExpiryInfo(tok: ApiTokenSummary, nowMs = Date.now()): ExpiryInfo {
+export function getExpiryInfo(tok: ApiTokenSummary, nowMs = Date.now()): ExpiryInfo {
   const formatted = formatDate(tok.expires_at);
   if (tok.status !== 'active') {
     return { label: formatted, expiringSoon: false };
@@ -85,10 +86,6 @@ function getExpiryInfo(tok: ApiTokenSummary, nowMs = Date.now()): ExpiryInfo {
     label: `${formatted} (${remainingDays}d left)`,
     expiringSoon: remainingDays <= EXPIRING_SOON_DAYS,
   };
-}
-
-export function formatExpiry(tok: ApiTokenSummary, nowMs = Date.now()): string {
-  return getExpiryInfo(tok, nowMs).label;
 }
 
 function TokenStatusBadge({ status }: { status: ApiTokenStatus }) {
@@ -110,6 +107,122 @@ function TokenStatusBadge({ status }: { status: ApiTokenStatus }) {
     <span className="inline-flex items-center rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-700">
       Revoked
     </span>
+  );
+}
+
+interface ServerUrlFieldProps {
+  className?: string;
+  value: string;
+  onChange: (value: string) => void;
+  validation: ServerUrlValidation;
+  showViteProxyWarning: boolean;
+  copyError: string | null;
+  hintText: string;
+  proxyWarningSubject: 'workers' | 'requests';
+  inputId: string;
+  hintId: string;
+  warningId: string;
+  errorId: string;
+}
+
+function ServerUrlField({
+  className,
+  value,
+  onChange,
+  validation,
+  showViteProxyWarning,
+  copyError,
+  hintText,
+  proxyWarningSubject,
+  inputId,
+  hintId,
+  warningId,
+  errorId,
+}: ServerUrlFieldProps) {
+  return (
+    <div className={className}>
+      <label
+        htmlFor={inputId}
+        className={`block text-xs font-medium mb-1 ${
+          copyError ? 'text-amber-950' : 'text-emerald-900'
+        }`}
+      >
+        Server URL
+      </label>
+      <TextInput
+        id={inputId}
+        type="url"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        aria-invalid={!validation.ok}
+        aria-describedby={
+          validation.ok
+            ? [hintId, showViteProxyWarning ? warningId : null].filter(Boolean).join(' ')
+            : errorId
+        }
+        className={`w-full rounded-lg px-3 py-1.5 text-xs font-mono ${
+          validation.ok ? '' : 'border-rose-600'
+        }`}
+      />
+      {validation.ok ? (
+        <>
+          <p
+            id={hintId}
+            className={`mt-1 text-[11px] ${copyError ? 'text-amber-900' : 'text-emerald-800'}`}
+          >
+            {hintText}
+          </p>
+          {showViteProxyWarning && (
+            <p
+              id={warningId}
+              data-testid="vite-proxy-warning"
+              className="mt-1.5 flex items-start gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900"
+            >
+              <AlertTriangle
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-800"
+                aria-hidden="true"
+              />
+              <span>
+                Port 5173 routes through the Vite dev proxy. Point {proxyWarningSubject} directly at
+                unbak-server (typically http://127.0.0.1:8080) unless proxy routing is intentional.
+              </span>
+            </p>
+          )}
+        </>
+      ) : (
+        <p id={errorId} role="alert" className="mt-1 text-[11px] font-medium text-rose-800">
+          {validation.error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+interface CopyCurlButtonProps {
+  copied: boolean;
+  disabled: boolean;
+  onClick: () => void;
+}
+
+function CopyCurlButton({ copied, disabled, onClick }: CopyCurlButtonProps) {
+  return (
+    <OutlinedButton
+      onClick={onClick}
+      disabled={disabled}
+      className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap"
+    >
+      {copied ? (
+        <>
+          <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+          Copied
+        </>
+      ) : (
+        <>
+          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+          Copy curl example
+        </>
+      )}
+    </OutlinedButton>
   );
 }
 
@@ -316,7 +429,11 @@ export function AccountScreen() {
   const [serverUrl, setServerUrl] = useState<string>(defaultServerUrl);
   const [kekFile, setKekFile] = useState('');
   const [allowedBackupDir, setAllowedBackupDir] = useState('');
-  const [copiedMode, setCopiedMode] = useState<'token' | 'worker' | 'curl' | null>(null);
+  const {
+    copiedKey: copiedMode,
+    copy: copyValue,
+    reset: resetCopyFeedback,
+  } = useCopyFeedback<'token' | 'worker' | 'curl'>({ resetMs: 1800 });
   const [hasCopied, setHasCopied] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
   const [confirmingDismiss, setConfirmingDismiss] = useState(false);
@@ -368,16 +485,12 @@ export function AccountScreen() {
   const keepOpenButtonRef = useRef<HTMLButtonElement | null>(null);
   const tokensHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const restoreModalFocusRef = useRef(true);
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (copyTimerRef.current !== null) {
-        clearTimeout(copyTimerRef.current);
-      }
     };
   }, []);
 
@@ -393,14 +506,10 @@ export function AccountScreen() {
   const permCount = user.permissions.length;
 
   function clearRevealedToken() {
-    if (copyTimerRef.current !== null) {
-      clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = null;
-    }
+    resetCopyFeedback();
     setRevealedToken(null);
     setKekFile('');
     setAllowedBackupDir('');
-    setCopiedMode(null);
     setHasCopied(false);
     setCopyError(null);
     setConfirmingDismiss(false);
@@ -457,15 +566,11 @@ export function AccountScreen() {
           if (!mountedRef.current) return;
           restoreModalFocusRef.current = false;
           setCreateOpen(false);
-          if (copyTimerRef.current !== null) {
-            clearTimeout(copyTimerRef.current);
-            copyTimerRef.current = null;
-          }
+          resetCopyFeedback();
           setRevealedToken(created);
           setServerUrl(defaultServerUrl());
           setKekFile('');
           setAllowedBackupDir('');
-          setCopiedMode(null);
           setHasCopied(false);
           setCopyError(null);
           setConfirmingDismiss(false);
@@ -509,50 +614,21 @@ export function AccountScreen() {
       }
     }
 
-    if (copyTimerRef.current !== null) {
-      clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = null;
-    }
-
-    const writeText =
-      typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function'
-        ? navigator.clipboard.writeText.bind(navigator.clipboard)
-        : null;
-
-    if (!writeText) {
-      setCopiedMode(null);
-      const failureMsg =
-        'Clipboard unavailable. Select and copy the token below before dismissing.';
-      setCopyError(failureMsg);
-      selectRevealedTokenText();
-      announce(failureMsg);
-      return;
-    }
-
-    try {
-      await writeText(text);
-    } catch {
-      if (!mountedRef.current) return;
-      setCopiedMode(null);
-      const failureMsg =
-        'Clipboard unavailable. Select and copy the token below before dismissing.';
-      setCopyError(failureMsg);
-      selectRevealedTokenText();
-      announce(failureMsg);
-      return;
-    }
-
+    const ok = await copyValue(text, mode);
     if (!mountedRef.current) return;
+    if (!ok) {
+      const failureMsg =
+        'Clipboard unavailable. Select and copy the token below before dismissing.';
+      setCopyError(failureMsg);
+      selectRevealedTokenText();
+      announce(failureMsg);
+      return;
+    }
+
     setCopyError(null);
     setHasCopied(true);
     setConfirmingDismiss(false);
-    setCopiedMode(mode);
     announce(label);
-    copyTimerRef.current = setTimeout(() => {
-      if (mountedRef.current) {
-        setCopiedMode(null);
-      }
-    }, 1800);
   }
 
   function handleDismissBanner() {
@@ -831,76 +907,24 @@ export function AccountScreen() {
                     copyError ? 'border-amber-200' : 'border-emerald-200'
                   }`}
                 >
-                  <div>
-                    <label
-                      htmlFor={serverUrlInputId}
-                      className={`block text-xs font-medium mb-1 ${
-                        copyError ? 'text-amber-950' : 'text-emerald-900'
-                      }`}
-                    >
-                      Server URL
-                    </label>
-                    <TextInput
-                      id={serverUrlInputId}
-                      type="url"
-                      value={serverUrl}
-                      onChange={(e) => {
-                        setServerUrl(e.target.value);
-                        if (copiedMode === 'worker' || copiedMode === 'curl') {
-                          setCopiedMode(null);
-                        }
-                      }}
-                      aria-invalid={!serverUrlValidation.ok}
-                      aria-describedby={
-                        serverUrlValidation.ok
-                          ? [serverUrlHintId, showViteProxyWarning ? serverUrlWarningId : null]
-                              .filter(Boolean)
-                              .join(' ')
-                          : serverUrlErrorId
+                  <ServerUrlField
+                    value={serverUrl}
+                    onChange={(nextValue) => {
+                      setServerUrl(nextValue);
+                      if (copiedMode === 'worker' || copiedMode === 'curl') {
+                        resetCopyFeedback();
                       }
-                      className={`w-full rounded-lg px-3 py-1.5 text-xs font-mono ${
-                        serverUrlValidation.ok ? '' : 'border-rose-600'
-                      }`}
-                    />
-                    {serverUrlValidation.ok ? (
-                      <>
-                        <p
-                          id={serverUrlHintId}
-                          className={`mt-1 text-[11px] ${
-                            copyError ? 'text-amber-900' : 'text-emerald-800'
-                          }`}
-                        >
-                          Defaults to the local control-plane server. Edit if workers reach a
-                          different host.
-                        </p>
-                        {showViteProxyWarning && (
-                          <p
-                            id={serverUrlWarningId}
-                            data-testid="vite-proxy-warning"
-                            className="mt-1.5 flex items-start gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900"
-                          >
-                            <AlertTriangle
-                              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-800"
-                              aria-hidden="true"
-                            />
-                            <span>
-                              Port 5173 routes through the Vite dev proxy. Point workers directly at
-                              unbak-server (typically http://127.0.0.1:8080) unless proxy routing is
-                              intentional.
-                            </span>
-                          </p>
-                        )}
-                      </>
-                    ) : (
-                      <p
-                        id={serverUrlErrorId}
-                        role="alert"
-                        className="mt-1 text-[11px] font-medium text-rose-800"
-                      >
-                        {serverUrlValidation.error}
-                      </p>
-                    )}
-                  </div>
+                    }}
+                    validation={serverUrlValidation}
+                    showViteProxyWarning={showViteProxyWarning}
+                    copyError={copyError}
+                    hintText="Defaults to the local control-plane server. Edit if workers reach a different host."
+                    proxyWarningSubject="workers"
+                    inputId={serverUrlInputId}
+                    hintId={serverUrlHintId}
+                    warningId={serverUrlWarningId}
+                    errorId={serverUrlErrorId}
+                  />
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     <div>
@@ -920,7 +944,7 @@ export function AccountScreen() {
                         onChange={(e) => {
                           setKekFile(e.target.value);
                           if (copiedMode === 'worker') {
-                            setCopiedMode(null);
+                            resetCopyFeedback();
                           }
                         }}
                         aria-invalid={!kekFileValidation.ok}
@@ -968,7 +992,7 @@ export function AccountScreen() {
                         onChange={(e) => {
                           setAllowedBackupDir(e.target.value);
                           if (copiedMode === 'worker') {
-                            setCopiedMode(null);
+                            resetCopyFeedback();
                           }
                         }}
                         aria-invalid={!allowedBackupDirValidation.ok}
@@ -1056,23 +1080,11 @@ export function AccountScreen() {
                         </>
                       )}
                     </OutlinedButton>
-                    <OutlinedButton
-                      onClick={() => void handleCopy('curl')}
+                    <CopyCurlButton
+                      copied={copiedMode === 'curl'}
                       disabled={!serverUrlValidation.ok}
-                      className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap"
-                    >
-                      {copiedMode === 'curl' ? (
-                        <>
-                          <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
-                          Copied
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                          Copy curl example
-                        </>
-                      )}
-                    </OutlinedButton>
+                      onClick={() => void handleCopy('curl')}
+                    />
                   </div>
                 </div>
               ) : (
@@ -1081,94 +1093,31 @@ export function AccountScreen() {
                     copyError ? 'border-amber-200' : 'border-emerald-200'
                   }`}
                 >
-                  <div className="flex-1 min-w-[240px]">
-                    <label
-                      htmlFor={serverUrlInputId}
-                      className={`block text-xs font-medium mb-1 ${
-                        copyError ? 'text-amber-950' : 'text-emerald-900'
-                      }`}
-                    >
-                      Server URL
-                    </label>
-                    <TextInput
-                      id={serverUrlInputId}
-                      type="url"
-                      value={serverUrl}
-                      onChange={(e) => {
-                        setServerUrl(e.target.value);
-                        if (copiedMode === 'curl') {
-                          setCopiedMode(null);
-                        }
-                      }}
-                      aria-invalid={!serverUrlValidation.ok}
-                      aria-describedby={
-                        serverUrlValidation.ok
-                          ? [serverUrlHintId, showViteProxyWarning ? serverUrlWarningId : null]
-                              .filter(Boolean)
-                              .join(' ')
-                          : serverUrlErrorId
+                  <ServerUrlField
+                    className="flex-1 min-w-[240px]"
+                    value={serverUrl}
+                    onChange={(nextValue) => {
+                      setServerUrl(nextValue);
+                      if (copiedMode === 'curl') {
+                        resetCopyFeedback();
                       }
-                      className={`w-full rounded-lg px-3 py-1.5 text-xs font-mono ${
-                        serverUrlValidation.ok ? '' : 'border-rose-600'
-                      }`}
-                    />
-                    {serverUrlValidation.ok ? (
-                      <>
-                        <p
-                          id={serverUrlHintId}
-                          className={`mt-1 text-[11px] ${
-                            copyError ? 'text-amber-900' : 'text-emerald-800'
-                          }`}
-                        >
-                          Used as the base URL in copied curl examples; edit if clients reach a
-                          different host.
-                        </p>
-                        {showViteProxyWarning && (
-                          <p
-                            id={serverUrlWarningId}
-                            data-testid="vite-proxy-warning"
-                            className="mt-1.5 flex items-start gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900"
-                          >
-                            <AlertTriangle
-                              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-800"
-                              aria-hidden="true"
-                            />
-                            <span>
-                              Port 5173 routes through the Vite dev proxy. Point requests directly
-                              at unbak-server (typically http://127.0.0.1:8080) unless proxy routing
-                              is intentional.
-                            </span>
-                          </p>
-                        )}
-                      </>
-                    ) : (
-                      <p
-                        id={serverUrlErrorId}
-                        role="alert"
-                        className="mt-1 text-[11px] font-medium text-rose-800"
-                      >
-                        {serverUrlValidation.error}
-                      </p>
-                    )}
-                  </div>
+                    }}
+                    validation={serverUrlValidation}
+                    showViteProxyWarning={showViteProxyWarning}
+                    copyError={copyError}
+                    hintText="Used as the base URL in copied curl examples; edit if clients reach a different host."
+                    proxyWarningSubject="requests"
+                    inputId={serverUrlInputId}
+                    hintId={serverUrlHintId}
+                    warningId={serverUrlWarningId}
+                    errorId={serverUrlErrorId}
+                  />
                   <div className="flex flex-wrap items-center gap-2 sm:pt-5">
-                    <OutlinedButton
-                      onClick={() => void handleCopy('curl')}
+                    <CopyCurlButton
+                      copied={copiedMode === 'curl'}
                       disabled={!serverUrlValidation.ok}
-                      className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap"
-                    >
-                      {copiedMode === 'curl' ? (
-                        <>
-                          <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
-                          Copied
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                          Copy curl example
-                        </>
-                      )}
-                    </OutlinedButton>
+                      onClick={() => void handleCopy('curl')}
+                    />
                   </div>
                 </div>
               )}
