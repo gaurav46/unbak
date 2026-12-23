@@ -3889,9 +3889,7 @@ impl StoreInner {
                     {
                         Some(wrapped.expose_secret().clone())
                     }
-                    StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped { .. } => {
-                        None
-                    }
+                    StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped => None,
                 })
         });
 
@@ -5217,7 +5215,7 @@ impl InMemoryStore {
                 id,
                 StoredSecret {
                     meta,
-                    material: StoredSecretMaterial::Envelope(Sensitive::new(wrapped)),
+                    material: StoredSecretMaterial::Envelope(Box::new(Sensitive::new(wrapped))),
                     bound_target: None,
                 },
             );
@@ -28208,9 +28206,11 @@ mod tests {
                         kind: "postgres".to_owned(),
                         config: json!({}),
                         secret_id: Some(cred_secret_ids[c_idx % cred_secret_ids.len()]),
+                        ssh_tunnel_secret_id: None,
                         created_by: Some(admin.id()),
                         created_at: Timestamp::now(),
                         latest_snapshot_id: None,
+                        is_sample: false,
                     },
                 );
             }
@@ -31838,6 +31838,7 @@ mod tests {
                     kind: "postgres".to_owned(),
                     config: json!({ "host": "localhost", "port": 5432 }),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -31851,6 +31852,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({ "endpoint": "http://localhost:8123", "database": "analytics" }),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
