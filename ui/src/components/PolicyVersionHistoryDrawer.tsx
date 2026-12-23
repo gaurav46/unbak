@@ -379,8 +379,10 @@ function PolicyVersionHistoryDrawerContent({
                   />
                 ) : (
                   <PolicyDiffTable
+                    key={`${policy.id}:${selectedVersion.id}:v${latestVersionNumber}`}
                     entries={diffEntries}
                     ariaLabel={`Diff v${selectedVersion.version} to v${latestVersionNumber}`}
+                    keyPrefix={`${policy.id}:${selectedVersion.id}:v${latestVersionNumber}`}
                     emptyMessage={`No rule differences between v${selectedVersion.version} and v${latestVersionNumber}.`}
                     compact
                     testId="version-history-diff-table"

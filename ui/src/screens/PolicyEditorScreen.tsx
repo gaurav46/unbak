@@ -2585,13 +2585,26 @@ function PolicyVersionEditor({
             />
           ) : (
             <PolicyDiffTable
+              key={`${policy.id}:${latestApprovedVersion?.id ?? 'initial'}:${
+                isViewingHistory
+                  ? `v${selectedVersionNumber}`
+                  : dirty
+                    ? `draft-v${policy.latest_version}`
+                    : `v${policy.latest_version}`
+              }`}
               entries={baselineDiff}
               ariaLabel={
                 latestApprovedVersion
                   ? `${policy.name} diff against approved v${latestApprovedVersion.version}`
                   : `${policy.name} initial version diff`
               }
-              keyPrefix={`${policy.id}-baseline`}
+              keyPrefix={`${policy.id}:${latestApprovedVersion?.id ?? 'initial'}:${
+                isViewingHistory
+                  ? `v${selectedVersionNumber}`
+                  : dirty
+                    ? `draft-v${policy.latest_version}`
+                    : `v${policy.latest_version}`
+              }`}
               beforeLabel={
                 latestApprovedVersion ? `Approved v${latestApprovedVersion.version}` : 'Baseline'
               }

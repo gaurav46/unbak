@@ -4194,7 +4194,6 @@ interface RunPartitionRowProps {
   partition: RunPartition;
   rowIndex: number;
   start: number;
-  size: number;
   runActive: boolean;
   runFinishedAt: string | null | undefined;
   canRetryStatus: boolean;
@@ -4211,7 +4210,6 @@ const RunPartitionRow = memo(function RunPartitionRow({
   partition: p,
   rowIndex,
   start,
-  size,
   runActive,
   runFinishedAt,
   canRetryStatus,
@@ -4238,7 +4236,6 @@ const RunPartitionRow = memo(function RunPartitionRow({
         top: 0,
         left: 0,
         width: '100%',
-        minHeight: `${size}px`,
         transform: `translateY(${start}px)`,
       }}
       className={`grid ${PARTITION_TABLE_GRID_COLS} items-center border-b border-slate-100 ${
@@ -4364,6 +4361,7 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
     estimateSize: () => PARTITION_ROW_ESTIMATE_PX,
     overscan: 6,
     initialRect: { width: 1000, height: 360 },
+    getItemKey: (index) => partitions[index]?.id ?? index,
     measureElement: (element) => {
       const height = element.getBoundingClientRect().height;
       return height > 0 ? height : PARTITION_ROW_ESTIMATE_PX;
@@ -4431,7 +4429,6 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
                 partition={partition}
                 rowIndex={virtualRow.index}
                 start={virtualRow.start}
-                size={virtualRow.size}
                 runActive={runActive}
                 runFinishedAt={runFinishedAt}
                 canRetryStatus={canRetryStatus}
@@ -5433,6 +5430,7 @@ function RunDetail({
                 )}
                 {partitionsViewMode === 'flat' ? (
                   <RunPartitionsTable
+                    key={run.id}
                     partitions={run.partitions}
                     runStatus={run.status}
                     runActive={runActive}
