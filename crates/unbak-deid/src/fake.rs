@@ -240,7 +240,7 @@ pub fn generate_fake_opt(
 ///
 /// When `linked` is `true`, [`FakeKind::LastName`] reads word `b` to match [`FakeKind::FullName`]
 /// and [`FakeKind::Email`]; when `linked` is `false`, existing unlinked indexing is preserved.
-fn format_fake_into(
+pub(crate) fn format_fake_into(
     kind: FakeKind,
     seed: &[u8; 32],
     linked: bool,

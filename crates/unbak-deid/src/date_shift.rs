@@ -1,6 +1,7 @@
 //! Per-entity deterministic date/timestamp shifting, HIPAA Safe Harbor DOB > 89 bucketing,
 //! and optional `patient ↔ member` link inheritance (plan §3.4).
 
+use std::fmt;
 use std::sync::Arc;
 
 use arrow_array::builder::{Date32Builder, PrimitiveBuilder};
@@ -96,26 +97,40 @@ fn digest_to_day_offset(digest: &[u8; 32], max_days: u16) -> i32 {
     }
 }
 
-struct DateShiftPrefixes {
+/// Cache key for per-batch date-shift offset vectors shared across columnar and semi-structured
+/// date rules.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DateOffsetCacheKey<'a> {
+    pub(crate) entity_key_column: &'a str,
+    pub(crate) entity_type: &'a EntityType,
+    pub(crate) key_ref: &'a str,
+    pub(crate) max_days: u16,
+}
+
+pub(crate) struct DateShiftPrefixes {
     primary_present: FramedHmacPrefix,
     patient_present: Option<FramedHmacPrefix>,
     absent_offset: i32,
     max_days: u16,
 }
 
+impl fmt::Debug for DateShiftPrefixes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DateShiftPrefixes")
+            .field("has_patient_present", &self.patient_present.is_some())
+            .field("max_days", &self.max_days)
+            .finish_non_exhaustive()
+    }
+}
+
 impl DateShiftPrefixes {
-    fn new(
-        key: &SecretBytes,
-        entity_type: &EntityType,
-        max_days: u16,
-        links: Option<&EntityLinkMap>,
-    ) -> Self {
+    pub(crate) fn new(key: &SecretBytes, entity_type: &EntityType, max_days: u16) -> Self {
         let domain_prefix = FramedHmacPrefix::new(key, DOMAIN_DATE_SHIFT);
         let primary_entity = domain_prefix.with_part(entity_type.domain_tag().as_bytes());
         let primary_present = primary_entity.with_part(ENTITY_KEY_PRESENT_TAG);
         let absent_digest = primary_entity.finalize_with(&[ENTITY_KEY_ABSENT_TAG]);
         let absent_offset = digest_to_day_offset(&absent_digest, max_days);
-        let patient_present = if links.is_some() && *entity_type == EntityType::Member {
+        let patient_present = if *entity_type == EntityType::Member {
             Some(
                 domain_prefix
                     .with_part(EntityType::Patient.domain_tag().as_bytes())
@@ -132,7 +147,7 @@ impl DateShiftPrefixes {
         }
     }
 
-    fn offset_for(
+    pub(crate) fn offset_for(
         &self,
         entity_type: &EntityType,
         entity_opt: Option<&str>,
@@ -209,7 +224,7 @@ impl OffsetLookup<'_> {
                 return *slot;
             }
             let prefixes = self.prefixes.get_or_insert_with(|| {
-                DateShiftPrefixes::new(self.key, self.entity_type, self.max_days, self.links)
+                DateShiftPrefixes::new(self.key, self.entity_type, self.max_days)
             });
             let offset =
                 prefixes.offset_for(self.entity_type, self.entity_keys.get(orig_row), self.links);
@@ -221,7 +236,7 @@ impl OffsetLookup<'_> {
             return offset;
         }
         let prefixes = self.prefixes.get_or_insert_with(|| {
-            DateShiftPrefixes::new(self.key, self.entity_type, self.max_days, self.links)
+            DateShiftPrefixes::new(self.key, self.entity_type, self.max_days)
         });
         #[cfg(test)]
         if let Some(stats) = self.stats.as_deref_mut() {
