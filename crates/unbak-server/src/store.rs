@@ -42,16 +42,17 @@ use crate::models::{
     PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
     PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
     ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    ReportProbeProgressRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
-    RunLogLevel, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
-    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, TransformParams, TransformPresetRecord, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
+    Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SecretRef, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, TransformParams,
+    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpsertDocRequest, UserProfile,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -770,6 +771,55 @@ pub fn validate_notification_environments(
         }
     }
     deduped
+}
+
+/// Minimum interval (in seconds) between consecutive `last_used_at` updates for the same
+/// personal API token (5 minutes) so read-heavy traffic does not contend on writes.
+pub const API_TOKEN_LAST_USED_THROTTLE_SECS: i64 = 300;
+
+/// Validate and normalize optional permission-subset `scopes` for a personal API token.
+///
+/// - `None` returns `Ok(None)` (legacy/unscoped full live-permission inheritance).
+/// - `Some([])` is rejected with [`ServerError::Validation`].
+/// - Any permission not present in `caller_effective` is rejected with [`ServerError::Validation`].
+/// - Duplicate permissions are deduplicated and returned in canonical [`Permission`] order.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if `scopes` is empty or contains any permission not held by
+/// the caller.
+pub fn validate_api_token_scopes(
+    requested: Option<&[Permission]>,
+    caller_effective: &[Permission],
+) -> Result<Option<Vec<Permission>>> {
+    let Some(list) = requested else {
+        return Ok(None);
+    };
+    if list.is_empty() {
+        return Err(ServerError::Validation(
+            "scopes must contain at least one permission when provided".to_owned(),
+        ));
+    }
+    let effective_set: std::collections::BTreeSet<Permission> =
+        caller_effective.iter().copied().collect();
+    let mut normalized = std::collections::BTreeSet::new();
+    let mut missing = Vec::new();
+    for &perm in list {
+        if !effective_set.contains(&perm) {
+            if !missing.contains(&perm) {
+                missing.push(perm);
+            }
+        } else {
+            normalized.insert(perm);
+        }
+    }
+    if !missing.is_empty() {
+        let names: Vec<&'static str> = missing.iter().map(|p| p.as_str()).collect();
+        return Err(ServerError::Validation(format!(
+            "cannot grant scopes outside your effective permissions: {}",
+            names.join(", ")
+        )));
+    }
+    Ok(Some(normalized.into_iter().collect()))
 }
 
 /// Validate and normalize a [`CreateApiTokenRequest`] name and expiration duration.
@@ -1611,6 +1661,24 @@ pub trait MetadataStore: Send + Sync {
         actor: &AuthUser,
         run_id: Uuid,
         req: CommitRunRequest,
+    ) -> Result<Run>;
+
+    /// Transition a run into [`RunStatus::PostJob`] immediately after `sink.commit` succeeds,
+    /// recording `commit_id` and `data_committed = true` while post-job SQL scripts execute.
+    async fn start_run_post_job(
+        &self,
+        actor: &AuthUser,
+        run_id: Uuid,
+        req: StartPostJobRequest,
+    ) -> Result<Run>;
+
+    /// Record a post-job SQL script execution result for a run, appending a tamper-evident audit
+    /// entry and transitioning the run to `Failed` when a `fail_run` script fails.
+    async fn record_run_post_job_result(
+        &self,
+        actor: &AuthUser,
+        run_id: Uuid,
+        req: RecordPostJobResultRequest,
     ) -> Result<Run>;
 
     /// Abort a run before commit and append an audit entry.

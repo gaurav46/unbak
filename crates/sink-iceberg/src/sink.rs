@@ -10,13 +10,14 @@ use arrow_schema::Schema;
 use async_trait::async_trait;
 use futures::StreamExt;
 use unbak_core::{
-    CommitInfo, Ctx, Error, MAX_BUDGET_CAPACITY, Partition, PartitionId, PartitionWrite, Result,
-    SendableBatchStream, Sink, StageHandle, TableId, TargetSchema, TypeMapper, WriteMode,
-    validate_commit_writes,
+    CommitInfo, Ctx, Error, MAX_BUDGET_CAPACITY, Partition, PartitionId, PartitionWrite,
+    PostCommitSqlOutcome, PostCommitSqlRequest, Result, SendableBatchStream, Sink, StageHandle,
+    TableId, TargetSchema, TypeMapper, WriteMode, validate_commit_writes,
 };
 use unbak_types::LOGICAL_TYPE_METADATA_KEY;
 
 use crate::catalog::{CatalogError, LakeCatalog};
+use crate::duckdb::{CliDuckDbExecutor, DuckDbSqlExecutor, render_duckdb_views_from_catalog};
 use crate::metadata::{
     DataFileEntry, SnapshotCommitParams, SnapshotManifest, TableMetadataV2, current_timestamp_ms,
     deterministic_snapshot_id, deterministic_table_uuid,
@@ -73,11 +74,16 @@ pub struct IcebergConfig {
     /// so producer channel permits and the active Parquet writer reservation coexist without
     /// backpressure stalls.
     pub max_row_group_bytes: usize,
+    /// Whether `DuckDB` post-commit SQL execution is enabled for this Iceberg sink (default `false`).
+    pub duckdb_post_job_enabled: bool,
+    /// Optional path to the `duckdb` CLI binary used when `duckdb_post_job_enabled` is `true` and
+    /// no custom [`DuckDbSqlExecutor`] is installed.
+    pub duckdb_binary_path: Option<PathBuf>,
 }
 
 impl IcebergConfig {
     /// Construct an [`IcebergConfig`] with default ZSTD level (`3`), 64 MiB batch budget, 128 MiB
-    /// target file size, and 16 MiB max row-group size.
+    /// target file size, 16 MiB max row-group size, and `DuckDB` post-commit execution disabled.
     pub fn new(warehouse_root: impl Into<PathBuf>, default_namespace: impl Into<String>) -> Self {
         Self {
             warehouse_root: warehouse_root.into(),
@@ -86,7 +92,23 @@ impl IcebergConfig {
             batch_budget_bytes: DEFAULT_BATCH_BUDGET_BYTES,
             target_file_size_bytes: DEFAULT_TARGET_FILE_SIZE_BYTES,
             max_row_group_bytes: DEFAULT_MAX_ROW_GROUP_BYTES,
+            duckdb_post_job_enabled: false,
+            duckdb_binary_path: None,
         }
+    }
+
+    /// Enable or disable `DuckDB` post-commit SQL execution against committed Iceberg views.
+    #[must_use]
+    pub const fn with_duckdb_post_job_enabled(mut self, enabled: bool) -> Self {
+        self.duckdb_post_job_enabled = enabled;
+        self
+    }
+
+    /// Override the `duckdb` CLI binary path used by the default [`CliDuckDbExecutor`].
+    #[must_use]
+    pub fn with_duckdb_binary_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.duckdb_binary_path = Some(path.into());
+        self
     }
 
     /// Override the Parquet ZSTD compression level (`1..=22`).
@@ -151,6 +173,7 @@ pub struct IcebergSink {
     catalog: Arc<dyn LakeCatalog>,
     type_mapper: IcebergTypeMapper,
     stages: RwLock<HashMap<String, Arc<StageEntry>>>,
+    duckdb_executor: Option<Arc<dyn DuckDbSqlExecutor>>,
 }
 
 impl std::fmt::Debug for IcebergSink {
@@ -223,7 +246,15 @@ impl IcebergSink {
             catalog,
             type_mapper: IcebergTypeMapper,
             stages: RwLock::new(HashMap::new()),
+            duckdb_executor: None,
         })
+    }
+
+    /// Attach a custom [`DuckDbSqlExecutor`] used when `config.duckdb_post_job_enabled` is `true`.
+    #[must_use]
+    pub fn with_duckdb_executor(mut self, executor: Arc<dyn DuckDbSqlExecutor>) -> Self {
+        self.duckdb_executor = Some(executor);
+        self
     }
 
     /// Borrow the sink's configuration.
@@ -756,6 +787,60 @@ impl Sink for IcebergSink {
 
     fn type_mapper(&self) -> &dyn TypeMapper {
         &self.type_mapper
+    }
+
+    async fn execute_post_commit_sql(
+        &self,
+        ctx: &Ctx,
+        request: &PostCommitSqlRequest,
+    ) -> Result<PostCommitSqlOutcome> {
+        const CONTEXT: &str = "sink-iceberg::post_commit_sql";
+        if !self.config.duckdb_post_job_enabled {
+            return Err(Error::data(
+                CONTEXT,
+                "DuckDB post-job SQL execution is disabled for this Iceberg sink",
+            ));
+        }
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if request.timeout.is_zero() {
+            return Err(Error::data(
+                CONTEXT,
+                "post-commit SQL timeout must be greater than zero",
+            ));
+        }
+        if request.sql.trim().is_empty() {
+            return Err(Error::data(
+                CONTEXT,
+                "post-commit SQL script must not be empty",
+            ));
+        }
+
+        let views_sql = render_duckdb_views_from_catalog(self.catalog.as_ref()).await?;
+        tracing::info!(
+            run_id = %ctx.run_id(),
+            catalog = %self.catalog.catalog_name(),
+            script_name = %request.script_name,
+            commit_id = %request.commit_id,
+            timeout_ms = request.timeout.as_millis(),
+            "executing Iceberg DuckDB post-commit SQL script"
+        );
+
+        if let Some(executor) = &self.duckdb_executor {
+            return executor
+                .execute(ctx, &views_sql, &request.sql, request.timeout)
+                .await;
+        }
+
+        let default_executor = self
+            .config
+            .duckdb_binary_path
+            .as_ref()
+            .map_or_else(CliDuckDbExecutor::default, CliDuckDbExecutor::new);
+        default_executor
+            .execute(ctx, &views_sql, &request.sql, request.timeout)
+            .await
     }
 }
 
@@ -1811,6 +1896,148 @@ mod tests {
             .expect_err("write after commit must fail");
         assert!(matches!(post_commit_err, Error::InvalidInput { .. }));
         assert!(post_commit_err.to_string().contains("already finalized"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn execute_post_commit_sql_respects_duckdb_flag_and_renders_committed_views() {
+        use std::sync::Mutex as StdMutex;
+        use std::time::Duration;
+
+        use futures::stream;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{ByteBudget, RunId};
+        use unbak_types::LogicalType;
+
+        struct RecordingExecutor {
+            seen: StdMutex<Vec<(String, String)>>,
+        }
+
+        #[async_trait]
+        impl DuckDbSqlExecutor for RecordingExecutor {
+            async fn execute(
+                &self,
+                ctx: &Ctx,
+                views_sql: &str,
+                script_sql: &str,
+                _timeout: Duration,
+            ) -> Result<PostCommitSqlOutcome> {
+                if ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                self.seen
+                    .lock()
+                    .expect("lock")
+                    .push((views_sql.to_owned(), script_sql.to_owned()));
+                Ok(PostCommitSqlOutcome {
+                    summary: "DuckDB validation passed".to_owned(),
+                    rows_affected: Some(2),
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbak_iceberg_post_commit_{}_{}",
+            std::process::id(),
+            current_timestamp_ms()
+        ));
+        let catalog = Arc::new(InMemorySqlCatalog::new("test_lake").expect("catalog"));
+        let arrow_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+        ]));
+        let target = TargetSchema {
+            table: TableId::new("dbo", "orders"),
+            arrow_schema: Arc::clone(&arrow_schema),
+            primary_key: vec!["id".to_owned()],
+        };
+        let budget = Arc::new(ByteBudget::new(4 * 1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(
+            RunId::new("iceberg-post-job"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+
+        // 1. Disabled by default -> clear configuration error.
+        let disabled_sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo"),
+            Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+        )
+        .expect("disabled sink");
+        let h = disabled_sink
+            .prepare(&ctx, &target, WriteMode::Lake)
+            .await
+            .expect("prepare");
+        let p = make_range_partition(&target.table, 0);
+        let w = disabled_sink
+            .write(
+                &ctx,
+                &h,
+                &p,
+                Box::pin(stream::iter(vec![Ok(make_int64_batch(
+                    &arrow_schema,
+                    vec![1, 2],
+                ))])),
+            )
+            .await
+            .expect("write");
+        let commit_info = disabled_sink
+            .commit(&ctx, h, vec![w])
+            .await
+            .expect("commit");
+
+        let req = PostCommitSqlRequest {
+            script_name: "Check Row Counts".to_owned(),
+            sql: "SELECT count(*) FROM dbo_orders;".to_owned(),
+            timeout: Duration::from_secs(30),
+            commit_id: commit_info.commit_id.clone(),
+        };
+        let disabled_err = disabled_sink
+            .execute_post_commit_sql(&ctx, &req)
+            .await
+            .expect_err("disabled DuckDB must error");
+        assert!(
+            disabled_err
+                .to_string()
+                .contains("DuckDB post-job SQL execution is disabled")
+        );
+
+        // 2. Enabled -> renders committed views from catalog and passes to DuckDbSqlExecutor.
+        let recorder = Arc::new(RecordingExecutor {
+            seen: StdMutex::new(Vec::new()),
+        });
+        let enabled_sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo").with_duckdb_post_job_enabled(true),
+            Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+        )
+        .expect("enabled sink")
+        .with_duckdb_executor(Arc::clone(&recorder) as Arc<dyn DuckDbSqlExecutor>);
+
+        let outcome = enabled_sink
+            .execute_post_commit_sql(&ctx, &req)
+            .await
+            .expect("enabled DuckDB succeeds");
+        assert_eq!(outcome.summary, "DuckDB validation passed");
+        assert_eq!(outcome.rows_affected, Some(2));
+
+        {
+            let seen = recorder.seen.lock().expect("lock");
+            assert_eq!(seen.len(), 1);
+            assert!(seen[0].0.contains("CREATE OR REPLACE VIEW \"dbo_orders\""));
+            assert!(seen[0].0.contains("iceberg_scan("));
+            assert_eq!(seen[0].1, "SELECT count(*) FROM dbo_orders;");
+        }
+
+        // 3. Cancelled context returns Error::Cancelled.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let cancel_ctx = Ctx::new(RunId::new("iceberg-cancel"), budget, cancel);
+        let cancel_err = enabled_sink
+            .execute_post_commit_sql(&cancel_ctx, &req)
+            .await
+            .expect_err("cancelled must fail");
+        assert!(matches!(cancel_err, Error::Cancelled));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

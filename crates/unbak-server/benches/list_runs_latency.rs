@@ -60,12 +60,15 @@ async fn run_benchmark() {
                 status: PartitionStatus::Completed,
                 lease_owner: None,
                 lease_expires_at: None,
+                next_attempt_at: None,
                 attempts: 1,
                 max_attempts: DEFAULT_MAX_ATTEMPTS,
                 checkpoint: None,
                 write_manifest: None,
                 error_kind: None,
                 error_detail: None,
+                started_at: None,
+                finished_at: None,
             });
         }
         let run_ts = base_ts + SignedDuration::from_secs(i64::from(run_idx));
@@ -94,6 +97,8 @@ async fn run_benchmark() {
                 finished_at: Some(run_ts),
                 partitions_total: 256,
                 partitions_completed: 256,
+                data_committed: true,
+                post_job_results: Vec::new(),
                 partitions: stored_parts,
             })
             .expect("seed historical run");
@@ -243,6 +248,8 @@ async fn run_high_history_benchmark() {
                 finished_at: Some(run_ts),
                 partitions_total: 1,
                 partitions_completed: 1,
+                data_committed: false,
+                post_job_results: Vec::new(),
                 partitions: Vec::new(),
             })
             .expect("seed high-history run");

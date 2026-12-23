@@ -443,7 +443,9 @@ test.describe('Accessibility: skip link, document titles, landmarks, and live an
     await expect(page).toHaveTitle('Account Settings - unbak');
     await expectValidAriaControls('Account Settings (collapsed)');
 
-    const permissionsBtn = page.getByRole('button', { name: /tokens inherit your/i });
+    const permissionsBtn = page.getByRole('button', {
+      name: /personal api tokens can be scoped/i,
+    });
     await expect(permissionsBtn).toHaveAttribute('aria-expanded', 'false');
     await expect(permissionsBtn).not.toHaveAttribute('aria-controls');
     await permissionsBtn.click();

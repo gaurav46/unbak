@@ -55,6 +55,13 @@
             "format": "uuid",
             "type": "string"
           },
+          "last_used_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -68,6 +75,15 @@
             "format": "date-time",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "scopes": {
+            "items": {
+              "$ref": "#/components/schemas/Permission"
+            },
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -1100,6 +1116,12 @@
           },
           "leak_scan_passed": {
             "type": "boolean"
+          },
+          "post_job_results": {
+            "items": {
+              "$ref": "#/components/schemas/RecordPostJobResultRequest"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -1458,6 +1480,16 @@
             "maxLength": 80,
             "minLength": 1,
             "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "$ref": "#/components/schemas/Permission"
+            },
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1614,6 +1646,32 @@
             "type": "string"
           },
           "policy_version": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "post_job_scripts": {
+            "items": {
+              "$ref": "#/components/schemas/PostJobScriptInput"
+            },
+            "type": "array"
+          },
+          "retry_backoff_multiplier": {
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "retry_initial_delay_secs": {
+            "maximum": 3600,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_attempts": {
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_delay_secs": {
+            "maximum": 86400,
             "minimum": 1,
             "type": "integer"
           },
@@ -3321,6 +3379,32 @@
             "minimum": 1,
             "type": "integer"
           },
+          "post_job_scripts": {
+            "items": {
+              "$ref": "#/components/schemas/PostJobScript"
+            },
+            "type": "array"
+          },
+          "retry_backoff_multiplier": {
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "retry_initial_delay_secs": {
+            "maximum": 3600,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_attempts": {
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_delay_secs": {
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          },
           "schedule_cron": {
             "type": [
               "string",
@@ -3357,6 +3441,11 @@
           "consecutive_failures",
           "failure_warning_window_hours",
           "failure_auto_disable_window_hours",
+          "post_job_scripts",
+          "retry_max_attempts",
+          "retry_initial_delay_secs",
+          "retry_max_delay_secs",
+          "retry_backoff_multiplier",
           "created_by",
           "created_at"
         ],
@@ -4093,6 +4182,151 @@
         ],
         "type": "object"
       },
+      "PostJobFailurePolicy": {
+        "enum": [
+          "fail_run",
+          "warn_continue"
+        ],
+        "type": "string"
+      },
+      "PostJobScript": {
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "on_failure": {
+            "$ref": "#/components/schemas/PostJobFailurePolicy"
+          },
+          "sql": {
+            "type": "string"
+          },
+          "timeout_secs": {
+            "maximum": 3600,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "sql",
+          "enabled",
+          "timeout_secs",
+          "on_failure"
+        ],
+        "type": "object"
+      },
+      "PostJobScriptExecution": {
+        "properties": {
+          "destination_kind": {
+            "type": "string"
+          },
+          "duration_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error_summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "on_failure": {
+            "$ref": "#/components/schemas/PostJobFailurePolicy"
+          },
+          "output_summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "script_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "script_name": {
+            "type": "string"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/PostJobScriptStatus"
+          }
+        },
+        "required": [
+          "script_id",
+          "script_name",
+          "destination_kind",
+          "status",
+          "on_failure",
+          "duration_ms"
+        ],
+        "type": "object"
+      },
+      "PostJobScriptInput": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "on_failure": {
+            "$ref": "#/components/schemas/PostJobFailurePolicy"
+          },
+          "sql": {
+            "type": "string"
+          },
+          "timeout_secs": {
+            "maximum": 3600,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "PostJobScriptStatus": {
+        "enum": [
+          "pending",
+          "running",
+          "succeeded",
+          "warned",
+          "failed",
+          "skipped"
+        ],
+        "type": "string"
+      },
       "PqcChallengeResponse": {
         "properties": {
           "challenge": {
@@ -4782,6 +5016,50 @@
         ],
         "type": "object"
       },
+      "RecordPostJobResultRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "destination_kind": {
+            "type": "string"
+          },
+          "duration_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error_summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "on_failure": {
+            "$ref": "#/components/schemas/PostJobFailurePolicy"
+          },
+          "output_summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "script_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "script_name": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PostJobScriptStatus"
+          }
+        },
+        "required": [
+          "script_id",
+          "script_name",
+          "destination_kind",
+          "status"
+        ],
+        "type": "object"
+      },
       "ReportProbeProgressRequest": {
         "properties": {
           "steps": {
@@ -5138,6 +5416,9 @@
               "null"
             ]
           },
+          "data_committed": {
+            "type": "boolean"
+          },
           "finished_at": {
             "format": "date-time",
             "type": [
@@ -5185,6 +5466,12 @@
           "policy_version_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "post_job_results": {
+            "items": {
+              "$ref": "#/components/schemas/PostJobScriptExecution"
+            },
+            "type": "array"
           },
           "read_mode": {
             "$ref": "#/components/schemas/PlannedReadMode"
@@ -5235,6 +5522,8 @@
           "started_at",
           "partitions_total",
           "partitions_completed",
+          "data_committed",
+          "post_job_results",
           "partitions"
         ],
         "type": "object"
@@ -5413,6 +5702,13 @@
               "null"
             ]
           },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -5434,6 +5730,13 @@
             "minimum": 1,
             "type": "integer"
           },
+          "next_attempt_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "partition_id": {
             "type": "string"
           },
@@ -5442,6 +5745,13 @@
             "type": "string"
           },
           "spec": {},
+          "started_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "status": {
             "$ref": "#/components/schemas/PartitionStatus"
           },
@@ -5480,6 +5790,7 @@
           "planned",
           "running",
           "committing",
+          "post_job",
           "committed",
           "failed",
           "aborted"
@@ -5856,6 +6167,18 @@
           "connection_id",
           "snapshot_key",
           "discovered_at"
+        ],
+        "type": "object"
+      },
+      "StartPostJobRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "commit_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "commit_id"
         ],
         "type": "object"
       },
@@ -6394,6 +6717,32 @@
             "minimum": 1,
             "type": "integer"
           },
+          "post_job_scripts": {
+            "items": {
+              "$ref": "#/components/schemas/PostJobScriptInput"
+            },
+            "type": "array"
+          },
+          "retry_backoff_multiplier": {
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "retry_initial_delay_secs": {
+            "maximum": 3600,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_attempts": {
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_delay_secs": {
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          },
           "schedule_cron": {
             "type": [
               "string",
@@ -6437,6 +6786,26 @@
             ]
           },
           "failure_warning_window_hours": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_backoff_multiplier": {
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "retry_initial_delay_secs": {
+            "maximum": 3600,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_attempts": {
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_delay_secs": {
+            "maximum": 86400,
             "minimum": 1,
             "type": "integer"
           },
@@ -15138,6 +15507,206 @@
           }
         ],
         "summary": "Download unioned, redacted execution logs across all partition attempts for a run up to 1 MiB (catalog:read)",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/api/runs/{id}/post-job": {
+      "post": {
+        "operationId": "startRunPostJob",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartPostJobRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Transition a run into post_job after sink data commit succeeds (runs:execute)",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/api/runs/{id}/post-job/results": {
+      "post": {
+        "operationId": "recordRunPostJobResult",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordPostJobResultRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Record a sanitized post-job SQL script execution result and audit entry (runs:execute)",
         "tags": [
           "runs"
         ]

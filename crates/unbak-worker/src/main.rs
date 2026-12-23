@@ -294,12 +294,15 @@ mod tests {
             status: PartitionStatus::Leased,
             lease_owner: Some("w-main".to_owned()),
             lease_expires_at: None,
+            next_attempt_at: None,
             attempts: 1,
             max_attempts: 3,
             checkpoint: None,
             write_manifest: None,
             error_kind: None,
             error_detail: None,
+            started_at: None,
+            finished_at: None,
         };
         let mut done_part = part.clone();
         done_part.status = PartitionStatus::Completed;
@@ -455,12 +458,15 @@ mod tests {
             status: PartitionStatus::Leased,
             lease_owner: Some("w-cred".to_owned()),
             lease_expires_at: None,
+            next_attempt_at: None,
             attempts: 1,
             max_attempts: 3,
             checkpoint: None,
             write_manifest: None,
             error_kind: None,
             error_detail: None,
+            started_at: None,
+            finished_at: None,
         };
         let mut done_part = part.clone();
         done_part.status = PartitionStatus::Completed;

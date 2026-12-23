@@ -14,6 +14,8 @@ import {
   Activity,
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Copy,
   Download,
@@ -98,11 +100,17 @@ import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PermissionNotice } from '../components/PermissionNotice';
+import {
+  PostJobScriptsEditor,
+  draftsToPostJobScriptInputs,
+  postJobScriptsToDrafts,
+  type PostJobScriptDraft,
+} from '../components/PostJobScriptsEditor';
 import { ProgressBar, type ProgressBarTone } from '../components/ProgressBar';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { StageHandoffBar } from '../components/StageHandoffBar';
-import { RunStatusBadge } from '../components/StatusBadge';
+import { PostJobScriptStatusBadge, RunStatusBadge } from '../components/StatusBadge';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
@@ -131,6 +139,13 @@ import {
   formatShortHash,
   formatTimestamp,
 } from '../lib/format';
+import {
+  buildTableRollups,
+  computeElapsedSeconds,
+  formatElapsedDuration,
+  formatRunThroughput,
+  type TableRollupStatus,
+} from '../lib/runMetrics';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { buildAbsoluteRouteUrl, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
@@ -141,6 +156,7 @@ const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
   'planned',
   'running',
   'committing',
+  'post_job',
   'committed',
   'failed',
   'aborted',
@@ -167,6 +183,36 @@ function progressToneForRun(status: RunStatus): ProgressBarTone {
   if (status === 'committed') return 'success';
   if (status === 'aborted') return 'warning';
   return 'primary';
+}
+
+function TableRollupStatusBadge({ status }: { status: TableRollupStatus }) {
+  const styles: Record<TableRollupStatus, { badge: string; dot: string }> = {
+    failed: {
+      badge: 'bg-rose-100 text-rose-900',
+      dot: 'bg-rose-600',
+    },
+    completed: {
+      badge: 'bg-emerald-100 text-emerald-900',
+      dot: 'bg-emerald-600',
+    },
+    running: {
+      badge: 'bg-indigo-100 text-indigo-900',
+      dot: 'bg-indigo-600',
+    },
+    pending: {
+      badge: 'bg-slate-100 text-slate-700',
+      dot: 'bg-slate-500',
+    },
+  };
+  const style = styles[status];
+  return (
+    <span
+      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-semibold ${style.badge}`}
+    >
+      <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} aria-hidden="true" />
+      {status}
+    </span>
+  );
 }
 
 export interface PipelinesRunsScreenProps {
@@ -1668,6 +1714,9 @@ export function PipelinesRunsScreen({
                       <th scope="col" className="px-4 py-2.5">
                         Duration
                       </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Throughput
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200/80">
@@ -1676,6 +1725,7 @@ export function PipelinesRunsScreen({
                       const completedParts = run.partitions_completed;
                       const totalParts = run.partitions_total;
                       const isCopied = copiedId === run.id;
+                      const runThroughput = formatRunThroughput(run);
 
                       return (
                         <tr
@@ -1733,6 +1783,9 @@ export function PipelinesRunsScreen({
                           </td>
                           <td className="px-4 py-2.5 tabular-nums text-slate-600 whitespace-nowrap">
                             {formatRunDuration(run)}
+                          </td>
+                          <td className="px-4 py-2.5 tabular-nums text-slate-600 whitespace-nowrap">
+                            {runThroughput.combined}
                           </td>
                         </tr>
                       );
@@ -2587,6 +2640,9 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   );
   const [scheduleCron, setScheduleCron] = useState(pipeline.schedule_cron ?? '');
   const [scheduleTimezone, setScheduleTimezone] = useState(pipeline.schedule_timezone ?? 'UTC');
+  const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>(() =>
+    postJobScriptsToDrafts(pipeline.post_job_scripts ?? []),
+  );
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -2628,6 +2684,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
           drift_policy: driftPolicy,
           schedule_cron: trimmedCron || null,
           schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
+          post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
         },
       },
       {
@@ -2724,6 +2781,17 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
             }}
           />
         </div>
+        <div className="sm:col-span-2">
+          <PostJobScriptsEditor
+            idPrefix={`edit-pipeline-${pipeline.id}`}
+            scripts={postJobScripts}
+            onChange={(next) => {
+              setPostJobScripts(next);
+              setError(null);
+            }}
+            disabled={update.isPending}
+          />
+        </div>
       </div>
 
       <p className="text-[11px] text-slate-500">
@@ -2760,6 +2828,70 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   );
 }
 
+function formatBackoffDuration(secs: number): string {
+  const rounded = Math.max(1, Math.round(secs));
+  if (rounded < 60) return `${rounded}s`;
+  const mins = Math.floor(rounded / 60);
+  const remSecs = rounded % 60;
+  if (mins < 60) return remSecs === 0 ? `${mins}m` : `${mins}m ${remSecs}s`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins === 0 ? `${hours}h` : `${hours}h ${remMins}m`;
+}
+
+function formatBackoffSchedulePreview(
+  maxAttempts: number,
+  initialDelaySecs: number,
+  maxDelaySecs: number,
+  multiplier: number,
+): string | null {
+  if (
+    !Number.isInteger(maxAttempts) ||
+    maxAttempts < 1 ||
+    maxAttempts > 20 ||
+    !Number.isInteger(initialDelaySecs) ||
+    initialDelaySecs < 1 ||
+    initialDelaySecs > 3600 ||
+    !Number.isInteger(maxDelaySecs) ||
+    maxDelaySecs < initialDelaySecs ||
+    maxDelaySecs > 86400 ||
+    !Number.isFinite(multiplier) ||
+    multiplier < 1 ||
+    multiplier > 10
+  ) {
+    return null;
+  }
+  if (maxAttempts === 1) {
+    return 'No automatic retries (single attempt).';
+  }
+  const retryCount = maxAttempts - 1;
+  const shown = Math.min(retryCount, 5);
+  const delays: string[] = [];
+  for (let i = 0; i < shown; i += 1) {
+    const raw = initialDelaySecs * multiplier ** i;
+    const capped = Math.min(maxDelaySecs, raw);
+    delays.push(formatBackoffDuration(capped));
+  }
+  const suffix = retryCount > shown ? ', …' : '';
+  return `Exponential backoff with jitter: ${delays.join(', ')}${suffix}`;
+}
+
+function formatRetryCountdown(nextAttemptAt: string, nowMs: number): string {
+  const targetMs = Date.parse(nextAttemptAt);
+  if (!Number.isFinite(targetMs)) return 'scheduled';
+  const remainingSecs = Math.ceil((targetMs - nowMs) / 1000);
+  if (remainingSecs <= 0) return 'due now';
+  if (remainingSecs < 60) return `in ${remainingSecs}s`;
+  if (remainingSecs < 3600) {
+    const mins = Math.floor(remainingSecs / 60);
+    const secs = remainingSecs % 60;
+    return `in ${mins}m ${secs}s`;
+  }
+  const hours = Math.floor(remainingSecs / 3600);
+  const mins = Math.floor((remainingSecs % 3600) / 60);
+  return `in ${hours}h ${mins}m`;
+}
+
 function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClose: () => void }) {
   const updateSchedule = useUpdatePipelineSchedule();
   const [mode, setMode] = useState<ScheduleMode>(() =>
@@ -2784,6 +2916,18 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const [pauseDaysInput, setPauseDaysInput] = useState(
     String(Math.max(1, Math.round((pipeline.failure_auto_disable_window_hours ?? 168) / 24))),
   );
+  const [retryMaxAttemptsInput, setRetryMaxAttemptsInput] = useState(
+    String(pipeline.retry_max_attempts ?? 5),
+  );
+  const [retryInitialDelayInput, setRetryInitialDelayInput] = useState(
+    String(pipeline.retry_initial_delay_secs ?? 10),
+  );
+  const [retryMultiplierInput, setRetryMultiplierInput] = useState(
+    String(pipeline.retry_backoff_multiplier ?? 2),
+  );
+  const [retryMaxDelayInput, setRetryMaxDelayInput] = useState(
+    String(pipeline.retry_max_delay_secs ?? 300),
+  );
   const [error, setError] = useState<string | null>(null);
 
   const { trimmedCron, isCronInvalid } = validateScheduleCron(mode, cronInput, timezone);
@@ -2794,6 +2938,10 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const parsedWarnDays = Number.parseInt(warnDaysInput, 10);
   const parsedPauseCount = Number.parseInt(pauseCountInput, 10);
   const parsedPauseDays = Number.parseInt(pauseDaysInput, 10);
+  const parsedRetryMaxAttempts = Number.parseInt(retryMaxAttemptsInput, 10);
+  const parsedRetryInitialDelay = Number.parseInt(retryInitialDelayInput, 10);
+  const parsedRetryMaxDelay = Number.parseInt(retryMaxDelayInput, 10);
+  const parsedRetryMultiplier = Number.parseFloat(retryMultiplierInput);
 
   let guardrailError: string | null = null;
   if (!Number.isInteger(parsedWarnCount) || parsedWarnCount < 1) {
@@ -2810,7 +2958,42 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     }
   }
 
-  const canSave = !isCronInvalid && guardrailError === null;
+  let retryPolicyError: string | null = null;
+  if (
+    !Number.isInteger(parsedRetryMaxAttempts) ||
+    parsedRetryMaxAttempts < 1 ||
+    parsedRetryMaxAttempts > 20
+  ) {
+    retryPolicyError = 'Max attempts must be an integer between 1 and 20.';
+  } else if (
+    !Number.isInteger(parsedRetryInitialDelay) ||
+    parsedRetryInitialDelay < 1 ||
+    parsedRetryInitialDelay > 3600
+  ) {
+    retryPolicyError = 'Initial delay must be between 1 and 3600 seconds.';
+  } else if (
+    !Number.isFinite(parsedRetryMultiplier) ||
+    parsedRetryMultiplier < 1 ||
+    parsedRetryMultiplier > 10
+  ) {
+    retryPolicyError = 'Backoff multiplier must be between 1.0 and 10.0.';
+  } else if (
+    !Number.isInteger(parsedRetryMaxDelay) ||
+    parsedRetryMaxDelay < parsedRetryInitialDelay ||
+    parsedRetryMaxDelay > 86400
+  ) {
+    retryPolicyError = 'Max backoff must be at least the initial delay and at most 86400 seconds.';
+  }
+
+  const backoffPreview = formatBackoffSchedulePreview(
+    parsedRetryMaxAttempts,
+    parsedRetryInitialDelay,
+    parsedRetryMaxDelay,
+    parsedRetryMultiplier,
+  );
+
+  const validationError = guardrailError ?? retryPolicyError;
+  const canSave = !isCronInvalid && validationError === null;
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -2832,6 +3015,10 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
           failure_warning_window_hours: parsedWarnDays * 24,
           failure_auto_disable_count: autoPauseEnabled ? parsedPauseCount : null,
           failure_auto_disable_window_hours: parsedPauseDays * 24,
+          retry_max_attempts: parsedRetryMaxAttempts,
+          retry_initial_delay_secs: parsedRetryInitialDelay,
+          retry_max_delay_secs: parsedRetryMaxDelay,
+          retry_backoff_multiplier: parsedRetryMultiplier,
         },
       },
       {
@@ -2880,84 +3067,161 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         />
       </div>
 
-      <div className="space-y-2.5 pt-2 border-t border-slate-200">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
-            Failure Guardrails
-          </span>
-          <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={autoPauseEnabled}
-              onChange={(e) => {
-                setAutoPauseEnabled(e.target.checked);
-                setError(null);
-              }}
-              className="h-3.5 w-3.5 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-            />
-            Auto-pause enabled
-          </label>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-slate-200">
+        <div className="rounded-md border border-slate-200 bg-white p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+              Failure Guardrails
+            </span>
+            <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoPauseEnabled}
+                onChange={(e) => {
+                  setAutoPauseEnabled(e.target.checked);
+                  setError(null);
+                }}
+                className="h-3.5 w-3.5 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+              />
+              Auto-pause enabled
+            </label>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Warn after failures</span>
+              <TextInput
+                type="number"
+                min={1}
+                value={warnCountInput}
+                onChange={(e) => {
+                  setWarnCountInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            </label>
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Within days (warning)</span>
+              <TextInput
+                type="number"
+                min={1}
+                value={warnDaysInput}
+                onChange={(e) => {
+                  setWarnDaysInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            </label>
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Auto-pause after failures</span>
+              <TextInput
+                type="number"
+                min={2}
+                disabled={!autoPauseEnabled}
+                value={pauseCountInput}
+                onChange={(e) => {
+                  setPauseCountInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-50"
+              />
+            </label>
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Within days (auto-pause)</span>
+              <TextInput
+                type="number"
+                min={1}
+                disabled={!autoPauseEnabled}
+                value={pauseDaysInput}
+                onChange={(e) => {
+                  setPauseDaysInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-50"
+              />
+            </label>
+          </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-2.5">
-          <label className="block space-y-1">
-            <span className="text-slate-600 font-medium">Warn after failures</span>
-            <TextInput
-              type="number"
-              min={1}
-              value={warnCountInput}
-              onChange={(e) => {
-                setWarnCountInput(e.target.value);
-                setError(null);
-              }}
-              className="w-full rounded-md px-2.5 py-1.5 text-xs"
-            />
-          </label>
-          <label className="block space-y-1">
-            <span className="text-slate-600 font-medium">Within days (warning)</span>
-            <TextInput
-              type="number"
-              min={1}
-              value={warnDaysInput}
-              onChange={(e) => {
-                setWarnDaysInput(e.target.value);
-                setError(null);
-              }}
-              className="w-full rounded-md px-2.5 py-1.5 text-xs"
-            />
-          </label>
-          <label className="block space-y-1">
-            <span className="text-slate-600 font-medium">Auto-pause after failures</span>
-            <TextInput
-              type="number"
-              min={2}
-              disabled={!autoPauseEnabled}
-              value={pauseCountInput}
-              onChange={(e) => {
-                setPauseCountInput(e.target.value);
-                setError(null);
-              }}
-              className="w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-50"
-            />
-          </label>
-          <label className="block space-y-1">
-            <span className="text-slate-600 font-medium">Within days (auto-pause)</span>
-            <TextInput
-              type="number"
-              min={1}
-              disabled={!autoPauseEnabled}
-              value={pauseDaysInput}
-              onChange={(e) => {
-                setPauseDaysInput(e.target.value);
-                setError(null);
-              }}
-              className="w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-50"
-            />
-          </label>
+        <div className="rounded-md border border-slate-200 bg-white p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+              Retry Policy
+            </span>
+            <span className="text-[11px] text-slate-500">Per-partition backoff</span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Max attempts</span>
+              <TextInput
+                type="number"
+                min={1}
+                max={20}
+                value={retryMaxAttemptsInput}
+                onChange={(e) => {
+                  setRetryMaxAttemptsInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            </label>
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Initial delay (sec)</span>
+              <TextInput
+                type="number"
+                min={1}
+                max={3600}
+                value={retryInitialDelayInput}
+                onChange={(e) => {
+                  setRetryInitialDelayInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            </label>
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Backoff multiplier</span>
+              <TextInput
+                type="number"
+                min={1}
+                max={10}
+                step={0.5}
+                value={retryMultiplierInput}
+                onChange={(e) => {
+                  setRetryMultiplierInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            </label>
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Max backoff (sec)</span>
+              <TextInput
+                type="number"
+                min={1}
+                max={86400}
+                value={retryMaxDelayInput}
+                onChange={(e) => {
+                  setRetryMaxDelayInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            </label>
+          </div>
+
+          {backoffPreview && (
+            <p className="text-[11px] font-mono text-slate-600 bg-slate-50 rounded px-2 py-1 border border-slate-200">
+              {backoffPreview}
+            </p>
+          )}
         </div>
       </div>
 
-      <FormErrorSummary error={guardrailError ?? error} />
+      <FormErrorSummary error={validationError ?? error} />
 
       <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-slate-200">
         <OutlinedButton
@@ -3017,6 +3281,7 @@ function CreatePipelineForm({
   const [cron, setCron] = useState('');
   const [scheduleTimezone, setScheduleTimezone] = useState('UTC');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
+  const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>([]);
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -3063,6 +3328,7 @@ function CreatePipelineForm({
         ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
         schedule_cron: trimmedCron || null,
         schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
+        post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
       },
       { onSuccess: onDone, onError: (err) => setError(errorMessage(err)) },
     );
@@ -3267,6 +3533,17 @@ function CreatePipelineForm({
           Unable to load approved versions: {errorMessage(approvedVersionsQuery.error)}
         </div>
       )}
+      <div className="sm:col-span-2">
+        <PostJobScriptsEditor
+          idPrefix="create-pipeline"
+          scripts={postJobScripts}
+          onChange={(next) => {
+            setPostJobScripts(next);
+            setError(null);
+          }}
+          disabled={create.isPending}
+        />
+      </div>
       <p className="sm:col-span-2 text-slate-500">
         The source connection, sink, and target mode come from the selected policy.
       </p>
@@ -3887,19 +4164,33 @@ function RunDetail({
   const announce = useLiveAnnounce();
   const runQuery = useRun(runId);
   const run = runQuery.data;
-  const committed = run?.status === 'committed';
+  const committed = run?.status === 'committed' || Boolean(run?.data_committed);
   const canRerunStatus = run?.status === 'failed' || run?.status === 'aborted';
   const reportQuery = useComplianceReport(runId, committed);
   const lineageQuery = useRunLineage(runId, committed);
   const rerun = useStartRun();
   const { mutate: mutateRetryFailed, isPending: isRetryFailedPending } = useRetryFailedPartitions();
   const downloadLogs = useDownloadRunLogs();
-  const [activeTab, setActiveTab] = useState<'partitions' | 'logs'>('partitions');
+  const [activeTab, setActiveTab] = useState<'partitions' | 'logs' | 'post_job'>('partitions');
   const [rerunError, setRerunError] = useState<string | null>(null);
   const [retryError, setRetryError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [retryingPartitionId, setRetryingPartitionId] = useState<string | null>(null);
+  const [retryingTableKey, setRetryingTableKey] = useState<string | null>(null);
+  const [toggledTables, setToggledTables] = useState<Record<string, boolean>>({});
+  const [partitionsViewOverride, setPartitionsViewOverride] = useState<'tables' | 'flat' | null>(
+    null,
+  );
   const [isPrinting, setIsPrinting] = useState(false);
+  const runActive = run ? isRunActive(run) : false;
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!runActive) return;
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1_000);
+    return () => window.clearInterval(timer);
+  }, [runActive, run?.id]);
 
   const partitionSummary = useMemo(
     () => summarizeRunPartitions(run?.partitions),
@@ -3922,11 +4213,43 @@ function RunDetail({
   }, []);
 
   const currentRunId = run?.id;
+  const handleToggleTable = useCallback((tableKey: string, currentlyExpanded: boolean) => {
+    setToggledTables((prev) => ({ ...prev, [tableKey]: !currentlyExpanded }));
+  }, []);
+
+  const handleRetryTable = useCallback(
+    (tableKey: string, partitionIds: string[]) => {
+      if (!currentRunId || partitionIds.length === 0) return;
+      setRetryError(null);
+      setRetryingPartitionId(null);
+      setRetryingTableKey(tableKey);
+      setToggledTables((prev) => ({ ...prev, [tableKey]: true }));
+      mutateRetryFailed(
+        { runId: currentRunId, body: { partition_ids: partitionIds } },
+        {
+          onSuccess: () => {
+            setRetryingTableKey(null);
+            announce(`Retried failed partitions for ${tableKey} on run ${currentRunId}`);
+          },
+          onError: (err) => {
+            setRetryingTableKey(null);
+            setRetryError(errorMessage(err));
+          },
+        },
+      );
+    },
+    [currentRunId, mutateRetryFailed, announce],
+  );
+
   const handleRetryPartition = useCallback(
-    (partitionId: string) => {
+    (partitionId: string, tableKey?: string) => {
       if (!currentRunId) return;
       setRetryError(null);
+      setRetryingTableKey(null);
       setRetryingPartitionId(partitionId);
+      if (tableKey) {
+        setToggledTables((prev) => ({ ...prev, [tableKey]: true }));
+      }
       mutateRetryFailed(
         { runId: currentRunId, body: { partition_ids: [partitionId] } },
         {
@@ -3948,6 +4271,18 @@ function RunDetail({
     flushSync(() => setIsPrinting(true));
     window.print();
   }, []);
+  const hasRetryingPartitions = Boolean(
+    run?.partitions.some((p) => p.status === 'pending' && Boolean(p.next_attempt_at)),
+  );
+  const [countdownNowMs, setCountdownNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!hasRetryingPartitions) return;
+    const id = window.setInterval(() => {
+      setCountdownNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [hasRetryingPartitions]);
 
   if (runQuery.isLoading) {
     return (
@@ -3985,6 +4320,12 @@ function RunDetail({
       : undefined;
   const total = run.partitions.length;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+  const tableRollups = buildTableRollups(run.partitions, nowMs);
+  const partitionsViewMode: 'tables' | 'flat' =
+    partitionsViewOverride ?? (total >= 100 ? 'flat' : 'tables');
+  const runElapsedSeconds = computeElapsedSeconds(run.started_at, run.finished_at, nowMs);
+  const runDurationLabel = formatElapsedDuration(runElapsedSeconds);
+  const runThroughput = formatRunThroughput(run, nowMs);
   const report = reportQuery.data;
   const leakScanFailed = report?.leak_scan_passed === false;
   const isCopied = copiedId === run.id;
@@ -4014,6 +4355,17 @@ function RunDetail({
   const handleRetryAllFailed = () => {
     setRetryError(null);
     setRetryingPartitionId(null);
+    setRetryingTableKey(null);
+    const failedTableKeys = tableRollups
+      .filter((t) => t.failedPartitions > 0)
+      .map((t) => t.tableKey);
+    if (failedTableKeys.length > 0) {
+      setToggledTables((prev) => {
+        const next = { ...prev };
+        for (const key of failedTableKeys) next[key] = true;
+        return next;
+      });
+    }
     mutateRetryFailed(
       { runId: run.id, body: {} },
       {
@@ -4047,9 +4399,19 @@ function RunDetail({
     );
   };
 
-  const detailTabs: readonly TabItem<'partitions' | 'logs'>[] = [
-    { id: 'partitions', label: `Partitions (${total})` },
+  const postJobResults = run.post_job_results ?? [];
+  const postJobFailedCount = postJobResults.filter((r) => r.status === 'failed').length;
+  const postJobWarnedCount = postJobResults.filter((r) => r.status === 'warned').length;
+  const detailTabs: readonly TabItem<'partitions' | 'logs' | 'post_job'>[] = [
+    {
+      id: 'partitions',
+      label:
+        tableRollups.length > 0
+          ? `Tables (${tableRollups.length}) & Partitions (${total})`
+          : `Tables & Partitions (${total})`,
+    },
     { id: 'logs', label: 'Job Log' },
+    { id: 'post_job', label: `Post-Job Scripts (${postJobResults.length})` },
   ];
 
   return (
@@ -4113,8 +4475,18 @@ function RunDetail({
             </OutlinedButton>
           </div>
           <div className="flex flex-wrap items-center gap-3">
-            <span className="text-xs text-slate-600">
+            <span className="text-xs text-slate-600 tabular-nums">
               Read mode <strong>{run.read_mode}</strong>
+              {' · '}Duration <strong>{runDurationLabel}</strong>
+              {runThroughput.rowsPerSec ? (
+                <>
+                  {' · '}
+                  {runThroughput.rowsPerSec}
+                  {runThroughput.mbPerSec ? ` · ${runThroughput.mbPerSec}` : ''}
+                </>
+              ) : (
+                ' · —'
+              )}
               {run.commit_id && (
                 <>
                   {' '}
@@ -4147,7 +4519,9 @@ function RunDetail({
                 tone="primary"
                 disabled={!canExecute || !hasActiveStage || isRetryFailedPending}
                 disabledReason={retryDisabledReason}
-                pending={isRetryFailedPending && retryingPartitionId === null}
+                pending={
+                  isRetryFailedPending && retryingPartitionId === null && retryingTableKey === null
+                }
                 pendingLabel="Retrying…"
                 onClick={handleRetryAllFailed}
                 icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
@@ -4158,6 +4532,38 @@ function RunDetail({
             )}
           </div>
         </div>
+
+        {run.data_committed && run.status === 'failed' && (
+          <div
+            role="status"
+            className="flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+            <div>
+              <p className="font-semibold">
+                Data snapshot committed — post-job SQL stage failed ({postJobFailedCount}{' '}
+                {postJobFailedCount === 1 ? 'script' : 'scripts'})
+              </p>
+              <p className="mt-0.5 text-amber-900">
+                Committed destination data was preserved and was not rolled back. Inspect the
+                Post-Job Scripts tab for sanitized error details.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {run.data_committed && run.status === 'committed' && postJobWarnedCount > 0 && (
+          <div
+            role="status"
+            className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50/80 px-3.5 py-2 text-xs text-amber-950"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+            <span>
+              Data snapshot committed with {postJobWarnedCount} post-job script{' '}
+              {postJobWarnedCount === 1 ? 'warning' : 'warnings'} (warn &amp; continue policy).
+            </span>
+          </div>
+        )}
 
         {run.status === 'running' && failedPartitionsCount > 0 && (
           <div
@@ -4188,12 +4594,20 @@ function RunDetail({
 
         <div>
           <div className="flex flex-wrap justify-between gap-2 text-xs text-slate-600 mb-1">
-            <span className="font-semibold text-slate-800">
+            <span className="font-semibold text-slate-800 tabular-nums">
               Partitions {done} / {total}
+              {tableRollups.length > 0 && (
+                <>
+                  {' · '}
+                  {tableRollups.length} {tableRollups.length === 1 ? 'table' : 'tables'}
+                </>
+              )}
             </span>
-            <span>
+            <span className="tabular-nums">
               {formatNumber(run.rows_in)} rows in · {formatNumber(run.rows_out)} rows out ·{' '}
               {formatBytes(run.bytes_written)}
+              {runThroughput.rowsPerSec ? ` · ${runThroughput.rowsPerSec}` : ''}
+              {runThroughput.mbPerSec ? ` · ${runThroughput.mbPerSec}` : ''}
             </span>
           </div>
           <ProgressBar
@@ -4212,23 +4626,493 @@ function RunDetail({
           tabListClassName="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2.5"
           renderPanel={(tabId) =>
             tabId === 'partitions' ? (
-              <RunPartitionsTable
-                partitions={run.partitions}
-                runStatus={run.status}
-                canExecute={canExecute}
-                hasActiveStage={hasActiveStage}
-                isRetryPending={isRetryFailedPending}
-                retryingPartitionId={retryingPartitionId}
-                retryDisabledReason={retryDisabledReason}
-                onRetryPartition={handleRetryPartition}
-              />
-            ) : (
+              <div className="space-y-2.5">
+                {total > 0 && (
+                  <div className="flex items-center justify-end gap-1.5 text-xs">
+                    <div
+                      role="group"
+                      aria-label="Partitions view mode"
+                      className="inline-flex rounded-lg border border-outline-variant bg-surface-container-low p-0.5"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={partitionsViewMode === 'tables'}
+                        onClick={() => setPartitionsViewOverride('tables')}
+                        className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                          partitionsViewMode === 'tables'
+                            ? 'bg-surface text-on-surface shadow-2xs'
+                            : 'text-on-surface-variant hover:text-on-surface'
+                        }`}
+                      >
+                        By table ({tableRollups.length})
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={partitionsViewMode === 'flat'}
+                        onClick={() => setPartitionsViewOverride('flat')}
+                        className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                          partitionsViewMode === 'flat'
+                            ? 'bg-surface text-on-surface shadow-2xs'
+                            : 'text-on-surface-variant hover:text-on-surface'
+                        }`}
+                      >
+                        All partitions ({total})
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {partitionsViewMode === 'flat' ? (
+                  <RunPartitionsTable
+                    partitions={run.partitions}
+                    runStatus={run.status}
+                    canExecute={canExecute}
+                    hasActiveStage={hasActiveStage}
+                    isRetryPending={isRetryFailedPending}
+                    retryingPartitionId={retryingPartitionId}
+                    retryDisabledReason={retryDisabledReason}
+                    onRetryPartition={handleRetryPartition}
+                  />
+                ) : (
+                  <ScrollableRegion
+                    ariaLabel="Run partitions table"
+                    className="rounded-lg border border-slate-200"
+                  >
+                    <table className="min-w-full text-left text-xs">
+                      <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
+                        <tr>
+                          <th scope="col" className="px-3 py-2">
+                            Table
+                          </th>
+                          <th scope="col" className="px-3 py-2">
+                            Status
+                          </th>
+                          <th scope="col" className="px-3 py-2">
+                            Partitions
+                          </th>
+                          <th scope="col" className="px-3 py-2 text-right">
+                            Rows / Bytes
+                          </th>
+                          <th scope="col" className="px-3 py-2 text-right">
+                            Duration
+                          </th>
+                          <th scope="col" className="px-3 py-2 text-right">
+                            Throughput
+                          </th>
+                          <th scope="col" className="px-3 py-2 text-right">
+                            Actions
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200/80">
+                        {tableRollups.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="px-3 py-4 text-center text-slate-500">
+                              No partitions recorded for this run.
+                            </td>
+                          </tr>
+                        ) : (
+                          tableRollups.map((table) => {
+                            const isExpanded =
+                              toggledTables[table.tableKey] ??
+                              (table.failedPartitions > 0 ||
+                                table.leasedPartitions > 0 ||
+                                table.partitions.some(
+                                  (p) => p.status === 'pending' && Boolean(p.next_attempt_at),
+                                ));
+                            const isTableFailed = table.status === 'failed';
+                            const tablePct =
+                              table.totalPartitions > 0
+                                ? Math.round(
+                                    (table.completedPartitions / table.totalPartitions) * 100,
+                                  )
+                                : 0;
+                            const tableFailedIds = table.partitions
+                              .filter((p) => p.status === 'failed')
+                              .map((p) => p.partition_id);
+                            const canRetryTable =
+                              tableFailedIds.length > 0 &&
+                              (run.status === 'failed' || run.status === 'running');
+                            const barFillClass = isTableFailed
+                              ? 'bg-rose-600'
+                              : table.status === 'completed'
+                                ? 'bg-emerald-600'
+                                : 'bg-indigo-600';
+                            const barTrackClass = isTableFailed ? 'bg-rose-100' : 'bg-slate-200';
+
+                            return (
+                              <Fragment key={table.tableKey}>
+                                <tr
+                                  className={
+                                    isTableFailed
+                                      ? 'bg-rose-50/60 hover:bg-rose-50 transition-colors'
+                                      : 'hover:bg-slate-50/80 transition-colors'
+                                  }
+                                >
+                                  <td className="px-3 py-2.5 whitespace-nowrap">
+                                    <button
+                                      type="button"
+                                      aria-expanded={isExpanded}
+                                      aria-label={
+                                        isExpanded
+                                          ? `Collapse ${table.tableKey}`
+                                          : `Expand ${table.tableKey}`
+                                      }
+                                      onClick={() => handleToggleTable(table.tableKey, isExpanded)}
+                                      className="inline-flex items-center gap-2 font-mono font-semibold text-slate-900 hover:text-indigo-700"
+                                    >
+                                      {isExpanded ? (
+                                        <ChevronDown
+                                          className="h-3.5 w-3.5 text-slate-500 shrink-0"
+                                          aria-hidden="true"
+                                        />
+                                      ) : (
+                                        <ChevronRight
+                                          className="h-3.5 w-3.5 text-slate-500 shrink-0"
+                                          aria-hidden="true"
+                                        />
+                                      )}
+                                      <span>{table.tableKey}</span>
+                                    </button>
+                                  </td>
+                                  <td className="px-3 py-2.5 whitespace-nowrap">
+                                    <TableRollupStatusBadge status={table.status} />
+                                  </td>
+                                  <td className="px-3 py-2.5 whitespace-nowrap">
+                                    <div className="flex items-center gap-2">
+                                      <div
+                                        className={`w-16 h-1.5 rounded-full overflow-hidden ${barTrackClass}`}
+                                        aria-hidden="true"
+                                      >
+                                        <div
+                                          className={`h-full rounded-full ${barFillClass}`}
+                                          style={{ width: `${tablePct}%` }}
+                                        />
+                                      </div>
+                                      <span className="tabular-nums text-slate-700">
+                                        {table.completedPartitions} / {table.totalPartitions}
+                                      </span>
+                                    </div>
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
+                                    <div className="font-medium text-slate-900">
+                                      {formatNumber(table.rowsOut)}
+                                    </div>
+                                    <div className="text-[11px] text-slate-500">
+                                      {formatNumber(table.rowsIn)} in ·{' '}
+                                      {formatBytes(table.bytesWritten)}
+                                    </div>
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right tabular-nums text-slate-800 whitespace-nowrap">
+                                    {formatElapsedDuration(table.elapsedSeconds)}
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
+                                    {table.rowsPerSec ? (
+                                      <>
+                                        <div className="text-slate-800">{table.rowsPerSec}</div>
+                                        {table.mbPerSec && (
+                                          <div className="text-[11px] text-slate-500">
+                                            {table.mbPerSec}
+                                          </div>
+                                        )}
+                                      </>
+                                    ) : (
+                                      <span className="text-slate-400">—</span>
+                                    )}
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                                    {canRetryTable ? (
+                                      <ActionButton
+                                        tone="outlined-primary"
+                                        disabled={
+                                          !canExecute || !hasActiveStage || isRetryFailedPending
+                                        }
+                                        disabledReason={retryDisabledReason}
+                                        pending={
+                                          isRetryFailedPending &&
+                                          retryingTableKey === table.tableKey
+                                        }
+                                        pendingLabel="Retrying…"
+                                        onClick={() =>
+                                          handleRetryTable(table.tableKey, tableFailedIds)
+                                        }
+                                        aria-label={`Retry table ${table.tableKey}`}
+                                        className="rounded-full px-2.5 py-1 text-xs font-semibold"
+                                      >
+                                        Retry table
+                                      </ActionButton>
+                                    ) : (
+                                      <span className="text-slate-400">—</span>
+                                    )}
+                                  </td>
+                                </tr>
+                                {isExpanded && (
+                                  <tr className="bg-slate-50/70">
+                                    <td colSpan={7} className="p-0">
+                                      <div className="pl-8 pr-3 py-2.5 border-t border-slate-200/70">
+                                        <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
+                                          <table
+                                            className="min-w-full text-left text-xs"
+                                            aria-label={`Partitions for ${table.tableKey}`}
+                                          >
+                                            <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
+                                              <tr>
+                                                <th scope="col" className="px-3 py-2">
+                                                  Partition
+                                                </th>
+                                                <th scope="col" className="px-3 py-2">
+                                                  Status
+                                                </th>
+                                                <th scope="col" className="px-3 py-2">
+                                                  Attempts
+                                                </th>
+                                                <th scope="col" className="px-3 py-2 text-right">
+                                                  Duration
+                                                </th>
+                                                <th scope="col" className="px-3 py-2">
+                                                  Lease owner
+                                                </th>
+                                                <th scope="col" className="px-3 py-2">
+                                                  Error detail
+                                                </th>
+                                                <th scope="col" className="px-3 py-2 text-right">
+                                                  Rows out
+                                                </th>
+                                                <th scope="col" className="px-3 py-2 text-right">
+                                                  Actions
+                                                </th>
+                                              </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-slate-100">
+                                              {table.partitions.map((p) => {
+                                                const isFailed = p.status === 'failed';
+                                                const isRetrying =
+                                                  p.status === 'pending' &&
+                                                  Boolean(p.next_attempt_at);
+                                                const canRetryRow =
+                                                  (isFailed || isRetrying) &&
+                                                  (run.status === 'failed' ||
+                                                    run.status === 'running');
+                                                const partElapsed = computeElapsedSeconds(
+                                                  p.started_at,
+                                                  p.finished_at,
+                                                  nowMs,
+                                                );
+                                                return (
+                                                  <tr
+                                                    key={p.id}
+                                                    className={
+                                                      isFailed
+                                                        ? 'bg-rose-50/70'
+                                                        : isRetrying
+                                                          ? 'bg-amber-50/60'
+                                                          : undefined
+                                                    }
+                                                  >
+                                                    <td className="px-3 py-2 whitespace-nowrap">
+                                                      <div
+                                                        className="font-mono font-medium text-slate-900"
+                                                        title={p.partition_id}
+                                                      >
+                                                        {p.partition_id
+                                                          ? formatShortHash(p.partition_id)
+                                                          : '—'}
+                                                      </div>
+                                                      <div className="font-mono text-[11px] text-slate-500">
+                                                        {p.table_schema}.{p.table_name}
+                                                      </div>
+                                                    </td>
+                                                    <td className="px-3 py-2 whitespace-nowrap">
+                                                      <span
+                                                        className={
+                                                          isFailed
+                                                            ? 'inline-flex items-center rounded-lg bg-rose-100 px-2 py-0.5 font-semibold text-rose-900'
+                                                            : isRetrying
+                                                              ? 'inline-flex items-center rounded-lg bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 tabular-nums'
+                                                              : p.status === 'completed'
+                                                                ? 'inline-flex items-center rounded-lg bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900'
+                                                                : p.status === 'leased'
+                                                                  ? 'inline-flex items-center rounded-lg bg-indigo-100 px-2 py-0.5 font-semibold text-indigo-900'
+                                                                  : undefined
+                                                        }
+                                                      >
+                                                        {isRetrying && p.next_attempt_at
+                                                          ? `retrying · ${formatRetryCountdown(p.next_attempt_at, countdownNowMs)}`
+                                                          : p.status}
+                                                        {p.error_kind ? ` (${p.error_kind})` : ''}
+                                                      </span>
+                                                    </td>
+                                                    <td className="px-3 py-2 tabular-nums">
+                                                      {p.attempts}/{p.max_attempts}
+                                                    </td>
+                                                    <td className="px-3 py-2 text-right tabular-nums whitespace-nowrap">
+                                                      {formatElapsedDuration(partElapsed)}
+                                                    </td>
+                                                    <td className="px-3 py-2 font-mono">
+                                                      {p.lease_owner ?? '—'}
+                                                    </td>
+                                                    <td
+                                                      className={
+                                                        p.error_detail
+                                                          ? isRetrying
+                                                            ? 'px-3 py-2 font-mono text-amber-900 break-words max-w-md'
+                                                            : 'px-3 py-2 font-mono text-rose-800 break-words max-w-md'
+                                                          : 'px-3 py-2 text-slate-500'
+                                                      }
+                                                    >
+                                                      {p.error_detail ?? '—'}
+                                                    </td>
+                                                    <td className="px-3 py-2 text-right tabular-nums">
+                                                      {p.write_manifest
+                                                        ? formatNumber(p.write_manifest.rows_out)
+                                                        : '—'}
+                                                    </td>
+                                                    <td className="px-3 py-2 text-right whitespace-nowrap">
+                                                      {canRetryRow ? (
+                                                        <ActionButton
+                                                          tone="outlined-primary"
+                                                          disabled={
+                                                            !canExecute ||
+                                                            !hasActiveStage ||
+                                                            isRetryFailedPending
+                                                          }
+                                                          disabledReason={retryDisabledReason}
+                                                          pending={
+                                                            isRetryFailedPending &&
+                                                            retryingPartitionId === p.partition_id
+                                                          }
+                                                          pendingLabel="Retrying…"
+                                                          onClick={() =>
+                                                            handleRetryPartition(
+                                                              p.partition_id,
+                                                              table.tableKey,
+                                                            )
+                                                          }
+                                                          aria-label={
+                                                            isRetrying
+                                                              ? `Retry partition ${p.partition_id} now`
+                                                              : `Retry partition ${p.partition_id}`
+                                                          }
+                                                          className="rounded-full px-2.5 py-1 text-xs font-semibold"
+                                                        >
+                                                          {isRetrying ? 'Retry Now' : 'Retry'}
+                                                        </ActionButton>
+                                                      ) : (
+                                                        <span className="text-slate-400">—</span>
+                                                      )}
+                                                    </td>
+                                                  </tr>
+                                                );
+                                              })}
+                                            </tbody>
+                                          </table>
+                                        </div>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                )}
+                              </Fragment>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </ScrollableRegion>
+                )}
+              </div>
+            ) : tabId === 'logs' ? (
               <JobLogPanel key={run.id} run={run} />
+            ) : (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-slate-800">Data Commit Status:</span>
+                    <span
+                      className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                        run.data_committed
+                          ? 'bg-emerald-100 text-emerald-900'
+                          : 'bg-slate-200 text-slate-700'
+                      }`}
+                    >
+                      {run.data_committed ? 'Committed (Preserved)' : 'Not Yet Committed'}
+                    </span>
+                  </div>
+                  <span className="text-slate-600">
+                    {postJobResults.length}{' '}
+                    {postJobResults.length === 1 ? 'script recorded' : 'scripts recorded'}
+                  </span>
+                </div>
+
+                {postJobResults.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50/50 px-4 py-6 text-center text-xs text-slate-600">
+                    No post-job SQL scripts were executed for this run.
+                  </div>
+                ) : (
+                  <ScrollableRegion
+                    ariaLabel="Post-job script executions table"
+                    className="rounded-lg border border-slate-200"
+                  >
+                    <table className="min-w-full text-left text-xs">
+                      <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
+                        <tr>
+                          <th scope="col" className="px-3 py-2">
+                            Script Name
+                          </th>
+                          <th scope="col" className="px-3 py-2">
+                            Destination
+                          </th>
+                          <th scope="col" className="px-3 py-2">
+                            Status
+                          </th>
+                          <th scope="col" className="px-3 py-2 text-right">
+                            Duration
+                          </th>
+                          <th scope="col" className="px-3 py-2">
+                            Output / Error Summary
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {postJobResults.map((item) => (
+                          <tr key={item.script_id} className="align-top">
+                            <td className="px-3 py-2.5 font-medium text-slate-900">
+                              <div>{item.script_name}</div>
+                              <div className="mt-0.5 text-[11px] font-normal text-slate-500">
+                                Policy:{' '}
+                                {item.on_failure === 'fail_run' ? 'Fail run' : 'Warn & continue'}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2.5 text-slate-700">{item.destination_kind}</td>
+                            <td className="px-3 py-2.5">
+                              <PostJobScriptStatusBadge status={item.status} />
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono text-slate-700">
+                              {item.duration_ms >= 1000
+                                ? `${(item.duration_ms / 1000).toFixed(1)}s`
+                                : `${item.duration_ms}ms`}
+                            </td>
+                            <td className="px-3 py-2.5 text-slate-700">
+                              {item.error_summary ? (
+                                <span className="font-mono text-[11px] text-rose-700">
+                                  {item.error_summary}
+                                </span>
+                              ) : item.output_summary ? (
+                                <span>{item.output_summary}</span>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </ScrollableRegion>
+                )}
+              </div>
             )
           }
         />
 
-        {canExecute && isRunActive(run) && (
+        {canExecute && isRunActive(run) && !run.data_committed && (
           <RunAbortControls
             key={run.id}
             runId={run.id}

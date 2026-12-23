@@ -60,6 +60,9 @@ import type {
   PolicyPrivacySummaryRequest,
   PolicyPrivacySummaryResponse,
   PolicyVersionState,
+  PostJobScript,
+  PostJobScriptExecution,
+  PostJobScriptInput,
   PqcEncryptedEnvelope,
   PreviewSamplePair,
   PreviewSampleSource,
@@ -748,6 +751,7 @@ function revokeUserTokens(
 
 const ALLOWED_API_TOKEN_TTL_DAYS = new Set([7, 30, 90, 180, 365]);
 const MAX_ACTIVE_API_TOKENS_PER_USER = 25;
+const API_TOKEN_LAST_USED_THROTTLE_MS = 5 * 60 * 1000;
 
 function personalTokenStatus(
   tok: { revoked_at: string | null; expires_at: string },
@@ -766,7 +770,9 @@ function toApiTokenSummary(
     id: tok.id,
     name: tok.name,
     pqc_key_id: tok.pqc_key_id,
+    scopes: tok.scopes ? [...tok.scopes] : null,
     created_at: tok.created_at,
+    last_used_at: tok.last_used_at,
     expires_at: tok.expires_at,
     revoked_at: tok.revoked_at,
     status: personalTokenStatus(tok, nowMs),
@@ -932,10 +938,27 @@ function authenticate(request: Request): UserProfile {
   if (!header.startsWith('Bearer ')) {
     throw unauthorized('Authorization header must use Bearer scheme');
   }
-  const userId = state.tokens.get(header.slice('Bearer '.length));
+  const rawToken = header.slice('Bearer '.length);
+  const userId = state.tokens.get(rawToken);
   const u = state.users.find((candidate) => candidate.id === userId);
   if (!u || !u.active) throw unauthorized('invalid or expired bearer token');
-  return toProfile(u, state);
+  const profile = toProfile(u, state);
+  const personalTok = state.personalTokens.find((tok) => tok.raw_token === rawToken);
+  if (personalTok) {
+    const nowMs = Date.now();
+    if (personalTokenStatus(personalTok, nowMs) !== 'active') {
+      throw unauthorized('invalid or expired bearer token');
+    }
+    if (personalTok.scopes) {
+      const allowed = new Set(personalTok.scopes);
+      profile.permissions = profile.permissions.filter((p) => allowed.has(p));
+    }
+    const prevMs = personalTok.last_used_at ? Date.parse(personalTok.last_used_at) : Number.NaN;
+    if (Number.isNaN(prevMs) || nowMs - prevMs >= API_TOKEN_LAST_USED_THROTTLE_MS) {
+      personalTok.last_used_at = new Date(nowMs).toISOString();
+    }
+  }
+  return profile;
 }
 
 /** Register a handler for a route the server serves; the result type is the server's. */
@@ -1774,6 +1797,33 @@ async function decide(
   };
 }
 
+function normalizeMockPostJobScripts(inputs: PostJobScriptInput[]): PostJobScript[] {
+  const seenNames = new Set<string>();
+  return inputs.map((item, idx) => {
+    const name = item.name.trim();
+    const sql = item.sql.trim();
+    if (!name) throw validation(`post-job script #${idx + 1} name must be non-empty`);
+    if (!sql) throw validation(`post-job script \`${name}\` SQL must be non-empty`);
+    const lower = name.toLowerCase();
+    if (seenNames.has(lower)) {
+      throw validation(`duplicate post-job script name \`${name}\``);
+    }
+    seenNames.add(lower);
+    const timeout = item.timeout_secs ?? 120;
+    if (timeout < 1 || timeout > 3600) {
+      throw validation(`post-job script \`${name}\` timeout_secs must be between 1 and 3600`);
+    }
+    return {
+      id: item.id ?? nextMockId(MOCK_ID_KIND.pipeline),
+      name,
+      sql: item.sql,
+      enabled: item.enabled ?? true,
+      timeout_secs: timeout,
+      on_failure: item.on_failure ?? 'fail_run',
+    };
+  });
+}
+
 /** Advance a mock run one step per poll, standing in for workers and the commit step. */
 function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
   if (run.status === 'planned') {
@@ -1783,9 +1833,14 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
   if (run.status !== 'running') return 'unchanged';
   const next = run.partitions.find((p) => p.status !== 'completed');
   if (next) {
-    const rows = 25_000 + run.partitions.indexOf(next) * 1_250;
+    const idx = run.partitions.indexOf(next);
+    const rows = 25_000 + idx * 1_250;
+    const finishedMs = Date.now();
+    const durationMs = 18_000 + idx * 4_500;
     next.status = 'completed';
-    next.attempts = 1;
+    next.attempts = Math.max(1, next.attempts);
+    next.started_at = next.started_at ?? new Date(finishedMs - durationMs).toISOString();
+    next.finished_at = new Date(finishedMs).toISOString();
     next.write_manifest = {
       partition_id: next.partition_id,
       rows_in: rows,
@@ -1801,10 +1856,30 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
     return 'progressed';
   }
   run.status = 'committed';
+  run.data_committed = true;
   run.commit_id = `commit-${run.id.slice(-6)}`;
   run.finished_at = new Date().toISOString();
   const pipeline = state.pipelines.find((p) => p.id === run.pipeline_id);
   const pv = state.policyVersions.find((v) => v.id === run.policy_version_id);
+  if (pipeline && run.post_job_results.length === 0 && pipeline.post_job_scripts.length > 0) {
+    const sink = state.sinks.find((s) => s.id === pipeline.sink_id);
+    const destinationKind = sink?.kind ?? 'clickhouse';
+    const finishedAt = run.finished_at;
+    run.post_job_results = pipeline.post_job_scripts.map((script, idx): PostJobScriptExecution => ({
+      script_id: script.id,
+      script_name: script.name,
+      destination_kind: destinationKind,
+      status: script.enabled ? 'succeeded' : 'skipped',
+      on_failure: script.on_failure,
+      duration_ms: script.enabled ? 180 + idx * 95 : 0,
+      output_summary: script.enabled
+        ? `Executed ${Math.max(1, script.sql.split(';').filter((s) => s.trim()).length)} statement(s) cleanly.`
+        : 'Script disabled; skipped.',
+      error_summary: null,
+      started_at: finishedAt,
+      finished_at: finishedAt,
+    }));
+  }
   if (!pipeline || !pv) return 'committed';
   const report: ComplianceReport = {
     id: nextMockId(MOCK_ID_KIND.report),
@@ -2120,6 +2195,30 @@ export const handlers: HttpHandler[] = [
       if (!ALLOWED_API_TOKEN_TTL_DAYS.has(body.expires_in_days)) {
         throw validation('expires_in_days must be one of 7, 30, 90, 180, or 365 days');
       }
+      let normalizedScopes: Permission[] | null = null;
+      if (body.scopes !== undefined && body.scopes !== null) {
+        if (!Array.isArray(body.scopes) || body.scopes.length === 0) {
+          throw validation('scopes must contain at least one permission when provided');
+        }
+        const callerSet = new Set(caller.permissions);
+        const missing: string[] = [];
+        const deduped: Permission[] = [];
+        const seen = new Set<Permission>();
+        for (const perm of body.scopes) {
+          if (!callerSet.has(perm)) {
+            if (!missing.includes(perm)) missing.push(perm);
+          } else if (!seen.has(perm)) {
+            seen.add(perm);
+            deduped.push(perm);
+          }
+        }
+        if (missing.length > 0) {
+          throw validation(
+            `cannot grant scopes outside your effective permissions: ${missing.join(', ')}`,
+          );
+        }
+        normalizedScopes = deduped;
+      }
       const nowMs = Date.now();
       const activeCount = state.personalTokens.filter(
         (tok) => tok.user_id === caller.id && personalTokenStatus(tok, nowMs) === 'active',
@@ -2150,7 +2249,9 @@ export const handlers: HttpHandler[] = [
         name,
         raw_token: rawToken,
         pqc_key_id: pqc.tokenKeyId,
+        scopes: normalizedScopes,
         created_at: createdAt,
+        last_used_at: null,
         expires_at: expiresAt,
         revoked_at: null,
       };
@@ -2165,6 +2266,7 @@ export const handlers: HttpHandler[] = [
         metadata: {
           token_id: id,
           name,
+          scopes: stored.scopes,
           expires_at: expiresAt,
           pqc_key_id: stored.pqc_key_id,
           token_signature_algorithm: PQC_SIG_ALGORITHM,
@@ -4435,7 +4537,10 @@ export const handlers: HttpHandler[] = [
     const activeRun = state.runs.find(
       (r) =>
         policyVersionIds.has(r.policy_version_id) &&
-        (r.status === 'planned' || r.status === 'running' || r.status === 'committing'),
+        (r.status === 'planned' ||
+          r.status === 'running' ||
+          r.status === 'committing' ||
+          r.status === 'post_job'),
     );
     if (activeRun) {
       throw conflict(
@@ -5564,6 +5669,11 @@ export const handlers: HttpHandler[] = [
         failure_warning_window_hours: source.failure_warning_window_hours,
         failure_auto_disable_count: source.failure_auto_disable_count,
         failure_auto_disable_window_hours: source.failure_auto_disable_window_hours,
+        post_job_scripts: source.post_job_scripts.map((s) => ({ ...s })),
+        retry_max_attempts: source.retry_max_attempts,
+        retry_initial_delay_secs: source.retry_initial_delay_secs,
+        retry_max_delay_secs: source.retry_max_delay_secs,
+        retry_backoff_multiplier: source.retry_backoff_multiplier,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -5628,6 +5738,26 @@ export const handlers: HttpHandler[] = [
         scheduleEnabled = true;
         nextRunAt = validated.nextRunIso;
       }
+      const retryMaxAttempts = body.retry_max_attempts ?? 5;
+      const retryInitialDelaySecs = body.retry_initial_delay_secs ?? 10;
+      const retryMaxDelaySecs = body.retry_max_delay_secs ?? 300;
+      const retryBackoffMultiplier = body.retry_backoff_multiplier ?? 2;
+      if (retryMaxAttempts < 1 || retryMaxAttempts > 20) {
+        throw validation('retry_max_attempts must be between 1 and 20');
+      }
+      if (retryInitialDelaySecs < 1 || retryInitialDelaySecs > 3600) {
+        throw validation('retry_initial_delay_secs must be between 1 and 3600');
+      }
+      if (retryMaxDelaySecs < retryInitialDelaySecs || retryMaxDelaySecs > 86400) {
+        throw validation('retry_max_delay_secs must be between retry_initial_delay_secs and 86400');
+      }
+      if (
+        !Number.isFinite(retryBackoffMultiplier) ||
+        retryBackoffMultiplier < 1 ||
+        retryBackoffMultiplier > 10
+      ) {
+        throw validation('retry_backoff_multiplier must be between 1.0 and 10.0');
+      }
       const driftPolicy =
         body.drift_policy ?? (policy.environment === 'lower-env' ? 'block_breaking' : 'warn');
       const created = {
@@ -5653,6 +5783,11 @@ export const handlers: HttpHandler[] = [
         failure_warning_window_hours: 96,
         failure_auto_disable_count: 30,
         failure_auto_disable_window_hours: 168,
+        post_job_scripts: normalizeMockPostJobScripts(body.post_job_scripts ?? []),
+        retry_max_attempts: retryMaxAttempts,
+        retry_initial_delay_secs: retryInitialDelaySecs,
+        retry_max_delay_secs: retryMaxDelaySecs,
+        retry_backoff_multiplier: retryBackoffMultiplier,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -5677,7 +5812,10 @@ export const handlers: HttpHandler[] = [
     const activeRun = state.runs.find(
       (r) =>
         r.pipeline_id === pipelineId &&
-        (r.status === 'planned' || r.status === 'running' || r.status === 'committing'),
+        (r.status === 'planned' ||
+          r.status === 'running' ||
+          r.status === 'committing' ||
+          r.status === 'post_job'),
     );
     if (activeRun) {
       throw conflict(
@@ -5781,6 +5919,29 @@ export const handlers: HttpHandler[] = [
       );
     }
 
+    const nextRetryMaxAttempts = body.retry_max_attempts ?? existing.retry_max_attempts;
+    const nextRetryInitialDelaySecs =
+      body.retry_initial_delay_secs ?? existing.retry_initial_delay_secs;
+    const nextRetryMaxDelaySecs = body.retry_max_delay_secs ?? existing.retry_max_delay_secs;
+    const nextRetryBackoffMultiplier =
+      body.retry_backoff_multiplier ?? existing.retry_backoff_multiplier;
+    if (nextRetryMaxAttempts < 1 || nextRetryMaxAttempts > 20) {
+      throw validation('retry_max_attempts must be between 1 and 20');
+    }
+    if (nextRetryInitialDelaySecs < 1 || nextRetryInitialDelaySecs > 3600) {
+      throw validation('retry_initial_delay_secs must be between 1 and 3600');
+    }
+    if (nextRetryMaxDelaySecs < nextRetryInitialDelaySecs || nextRetryMaxDelaySecs > 86400) {
+      throw validation('retry_max_delay_secs must be between retry_initial_delay_secs and 86400');
+    }
+    if (
+      !Number.isFinite(nextRetryBackoffMultiplier) ||
+      nextRetryBackoffMultiplier < 1 ||
+      nextRetryBackoffMultiplier > 10
+    ) {
+      throw validation('retry_backoff_multiplier must be between 1.0 and 10.0');
+    }
+
     existing.name = nextName;
     existing.connection_id = nextConnectionId;
     existing.sink_id = nextSinkId;
@@ -5792,6 +5953,13 @@ export const handlers: HttpHandler[] = [
     existing.schedule_timezone = nextScheduleTimezone;
     existing.schedule_enabled = nextScheduleEnabled;
     existing.next_run_at = nextRunAt;
+    if (body.post_job_scripts !== undefined) {
+      existing.post_job_scripts = normalizeMockPostJobScripts(body.post_job_scripts);
+    }
+    existing.retry_max_attempts = nextRetryMaxAttempts;
+    existing.retry_initial_delay_secs = nextRetryInitialDelaySecs;
+    existing.retry_max_delay_secs = nextRetryMaxDelaySecs;
+    existing.retry_backoff_multiplier = nextRetryBackoffMultiplier;
 
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -5827,7 +5995,10 @@ export const handlers: HttpHandler[] = [
     const activeRun = state.runs.find(
       (r) =>
         r.pipeline_id === pipelineId &&
-        (r.status === 'planned' || r.status === 'running' || r.status === 'committing'),
+        (r.status === 'planned' ||
+          r.status === 'running' ||
+          r.status === 'committing' ||
+          r.status === 'post_job'),
     );
     if (activeRun) {
       throw conflict(
@@ -5960,6 +6131,30 @@ export const handlers: HttpHandler[] = [
       throw validation('failure_auto_disable_window_hours must be at least 1');
     }
 
+    const nextRetryMaxAttempts = body.retry_max_attempts ?? pipe.retry_max_attempts;
+    const nextRetryInitialDelaySecs =
+      body.retry_initial_delay_secs ?? pipe.retry_initial_delay_secs;
+    const nextRetryMaxDelaySecs = body.retry_max_delay_secs ?? pipe.retry_max_delay_secs;
+    const nextRetryBackoffMultiplier =
+      body.retry_backoff_multiplier ?? pipe.retry_backoff_multiplier;
+
+    if (nextRetryMaxAttempts < 1 || nextRetryMaxAttempts > 20) {
+      throw validation('retry_max_attempts must be between 1 and 20');
+    }
+    if (nextRetryInitialDelaySecs < 1 || nextRetryInitialDelaySecs > 3600) {
+      throw validation('retry_initial_delay_secs must be between 1 and 3600');
+    }
+    if (nextRetryMaxDelaySecs < nextRetryInitialDelaySecs || nextRetryMaxDelaySecs > 86400) {
+      throw validation('retry_max_delay_secs must be between retry_initial_delay_secs and 86400');
+    }
+    if (
+      !Number.isFinite(nextRetryBackoffMultiplier) ||
+      nextRetryBackoffMultiplier < 1 ||
+      nextRetryBackoffMultiplier > 10
+    ) {
+      throw validation('retry_backoff_multiplier must be between 1.0 and 10.0');
+    }
+
     const wasEnabled = pipe.schedule_enabled;
     const wasAutoDisabled = Boolean(pipe.auto_disabled_at);
 
@@ -5971,6 +6166,10 @@ export const handlers: HttpHandler[] = [
     pipe.failure_warning_window_hours = nextWarnWindowHours;
     pipe.failure_auto_disable_count = nextAutoDisableCount;
     pipe.failure_auto_disable_window_hours = nextAutoDisableWindowHours;
+    pipe.retry_max_attempts = nextRetryMaxAttempts;
+    pipe.retry_initial_delay_secs = nextRetryInitialDelaySecs;
+    pipe.retry_max_delay_secs = nextRetryMaxDelaySecs;
+    pipe.retry_backoff_multiplier = nextRetryBackoffMultiplier;
 
     if (nextCron === null) {
       pipe.auto_disabled_at = null;
@@ -6048,13 +6247,16 @@ export const handlers: HttpHandler[] = [
         spec: {},
         status: 'pending',
         attempts: 0,
-        max_attempts: 3,
+        max_attempts: pipeline.retry_max_attempts,
         lease_owner: null,
         lease_expires_at: null,
+        next_attempt_at: null,
         checkpoint: null,
         error_kind: null,
         error_detail: null,
         write_manifest: null,
+        started_at: null,
+        finished_at: null,
       }));
       const keyNames = new Set(
         pv.definition.tables.flatMap((t) => t.columns.map((c) => c.key_name).filter(Boolean)),
@@ -6069,6 +6271,8 @@ export const handlers: HttpHandler[] = [
         read_mode: 'selective',
         partitions_total: partitions.length,
         partitions_completed: 0,
+        data_committed: false,
+        post_job_results: [],
         partitions,
         rows_in: 0,
         rows_out: 0,
@@ -6243,8 +6447,9 @@ export const handlers: HttpHandler[] = [
           const id = rawId.trim();
           const match = run.partitions.find((p) => p.partition_id === id || p.id === id);
           if (!match) throw notFound('run_partition', id);
-          if (match.status !== 'failed') {
-            throw conflict(`partition ${match.partition_id} is not in failed status`);
+          const isRetryingBackoff = match.status === 'pending' && Boolean(match.next_attempt_at);
+          if (match.status !== 'failed' && !isRetryingBackoff) {
+            throw conflict(`partition ${match.partition_id} is not in failed or retrying status`);
           }
           return match;
         })
@@ -6256,12 +6461,18 @@ export const handlers: HttpHandler[] = [
 
     const uniqueTargets = Array.from(new Set(targets));
     for (const part of uniqueTargets) {
+      const wasFailed = part.status === 'failed';
       part.status = 'pending';
       part.lease_owner = null;
       part.lease_expires_at = null;
+      part.next_attempt_at = null;
       part.error_kind = null;
       part.error_detail = null;
+      part.finished_at = null;
       part.max_attempts += additionalAttempts;
+      if (wasFailed) {
+        part.max_attempts += additionalAttempts;
+      }
     }
     run.status = 'running';
     run.finished_at = null;

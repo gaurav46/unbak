@@ -819,6 +819,11 @@ pub struct CreateApiTokenRequest {
     pub name: String,
     /// Expiration duration in days from the allowed preset list (`7`, `30`, `90`, `180`, `365`).
     pub expires_in_days: u16,
+    /// Optional subset of the caller's live effective permissions to scope this token to.
+    ///
+    /// When omitted (`None`), the token inherits all of the owner's live effective permissions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<Permission>>,
 }
 
 /// Metadata summary for a personal API token (never contains the cleartext secret or SHA-256 hash).
@@ -830,8 +835,12 @@ pub struct ApiTokenSummary {
     pub name: String,
     /// Active `ML-DSA-65` signing key identifier used when minting this token.
     pub pqc_key_id: Option<String>,
+    /// Immutable permission scopes granted to this token (`None` = inherits all live permissions).
+    pub scopes: Option<Vec<Permission>>,
     /// Creation timestamp in UTC.
     pub created_at: Timestamp,
+    /// Last UTC timestamp when this token authenticated a request (`None` = never used).
+    pub last_used_at: Option<Timestamp>,
     /// Expiration timestamp in UTC.
     pub expires_at: Timestamp,
     /// Revocation timestamp in UTC, if revoked.
@@ -2883,6 +2892,39 @@ pub const DEFAULT_FAILURE_AUTO_DISABLE_COUNT: u32 = 30;
 /// Default minimum streak window (in hours) before auto-pausing a scheduled pipeline (7 days).
 pub const DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS: u32 = 168;
 
+/// Default maximum partition attempts per run (initial attempt + 4 retries).
+pub const DEFAULT_RETRY_MAX_ATTEMPTS: u32 = 5;
+
+/// Minimum allowed `retry_max_attempts`.
+pub const MIN_RETRY_MAX_ATTEMPTS: u32 = 1;
+
+/// Maximum allowed `retry_max_attempts`.
+pub const MAX_RETRY_MAX_ATTEMPTS: u32 = 20;
+
+/// Default initial exponential backoff delay in seconds before the first retry.
+pub const DEFAULT_RETRY_INITIAL_DELAY_SECS: u32 = 10;
+
+/// Minimum allowed `retry_initial_delay_secs`.
+pub const MIN_RETRY_INITIAL_DELAY_SECS: u32 = 1;
+
+/// Maximum allowed `retry_initial_delay_secs`.
+pub const MAX_RETRY_INITIAL_DELAY_SECS: u32 = 3600;
+
+/// Default maximum exponential backoff cap in seconds.
+pub const DEFAULT_RETRY_MAX_DELAY_SECS: u32 = 300;
+
+/// Maximum allowed `retry_max_delay_secs` (24 hours).
+pub const MAX_RETRY_MAX_DELAY_SECS: u32 = 86_400;
+
+/// Default exponential backoff multiplier.
+pub const DEFAULT_RETRY_BACKOFF_MULTIPLIER: f64 = 2.0;
+
+/// Minimum allowed `retry_backoff_multiplier`.
+pub const MIN_RETRY_BACKOFF_MULTIPLIER: f64 = 1.0;
+
+/// Maximum allowed `retry_backoff_multiplier`.
+pub const MAX_RETRY_BACKOFF_MULTIPLIER: f64 = 10.0;
+
 const fn default_failure_warning_count() -> Option<u32> {
     Some(DEFAULT_FAILURE_WARNING_COUNT)
 }
@@ -2899,8 +2941,166 @@ const fn default_failure_auto_disable_window_hours() -> u32 {
     DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS
 }
 
-/// Pipeline binding a connection, sink, and approved policy version.
+/// Failure handling policy for a post-job SQL script.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostJobFailurePolicy {
+    /// Fail the run when the script errors or times out (committed data is preserved).
+    #[default]
+    FailRun,
+    /// Log a sanitized warning and continue executing subsequent post-job scripts.
+    WarnContinue,
+}
+
+impl PostJobFailurePolicy {
+    /// Return the canonical snake_case representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FailRun => "fail_run",
+            Self::WarnContinue => "warn_continue",
+        }
+    }
+}
+
+/// Default execution timeout for a post-job SQL script (60 seconds).
+pub const DEFAULT_POST_JOB_SCRIPT_TIMEOUT_SECS: u32 = 60;
+
+/// Maximum permitted timeout for a post-job SQL script (1 hour).
+pub const MAX_POST_JOB_SCRIPT_TIMEOUT_SECS: u32 = 3600;
+
+/// Maximum number of post-job SQL scripts permitted on a single pipeline.
+pub const MAX_POST_JOB_SCRIPTS_PER_PIPELINE: usize = 32;
+
+/// Maximum UTF-8 byte length of a single post-job SQL script body (64 KiB).
+pub const MAX_POST_JOB_SCRIPT_SQL_BYTES: usize = 64 * 1024;
+
+const fn default_post_job_timeout_secs() -> u32 {
+    DEFAULT_POST_JOB_SCRIPT_TIMEOUT_SECS
+}
+
+/// Named post-commit SQL script attached to a [`Pipeline`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PostJobScript {
+    /// Stable script identifier.
+    pub id: Uuid,
+    /// Human-readable script name (unique within the pipeline).
+    pub name: String,
+    /// SQL text executed against the destination after `sink.commit` succeeds.
+    pub sql: String,
+    /// Whether this script runs during the post-job stage.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Per-script execution timeout in seconds (`1..=3600`).
+    #[serde(default = "default_post_job_timeout_secs")]
+    pub timeout_secs: u32,
+    /// Failure handling policy (`fail_run` or `warn_continue`).
+    #[serde(default)]
+    pub on_failure: PostJobFailurePolicy,
+}
+
+/// Input payload for creating or updating a [`PostJobScript`] on a pipeline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PostJobScriptInput {
+    /// Optional existing script ID (preserved on edit; generated if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+    /// Human-readable script name (unique within the pipeline).
+    pub name: String,
+    /// SQL text executed against the destination after `sink.commit` succeeds.
+    pub sql: String,
+    /// Whether this script runs during the post-job stage (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Per-script execution timeout in seconds (`1..=3600`, defaults to `60`).
+    #[serde(default = "default_post_job_timeout_secs")]
+    pub timeout_secs: u32,
+    /// Failure handling policy (`fail_run` or `warn_continue`, defaults to `fail_run`).
+    #[serde(default)]
+    pub on_failure: PostJobFailurePolicy,
+}
+
+/// Execution status of a single post-job SQL script within a [`Run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostJobScriptStatus {
+    /// Queued to run after data commit.
+    Pending,
+    /// Currently executing against the destination.
+    Running,
+    /// Completed without error.
+    Succeeded,
+    /// Failed with `warn_continue`; warning recorded and execution continued.
+    Warned,
+    /// Failed with `fail_run`; data commit was preserved.
+    Failed,
+    /// Disabled or skipped after a preceding `fail_run` failure.
+    Skipped,
+}
+
+impl PostJobScriptStatus {
+    /// Return the canonical snake_case representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Warned => "warned",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+/// Recorded execution result for a single post-job SQL script on a [`Run`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PostJobScriptExecution {
+    /// Script identifier.
+    pub script_id: Uuid,
+    /// Script name at execution time.
+    pub script_name: String,
+    /// Destination sink kind (for example `"clickhouse"` or `"iceberg"`).
+    pub destination_kind: String,
+    /// Final execution status.
+    pub status: PostJobScriptStatus,
+    /// Failure handling policy active for this execution.
+    pub on_failure: PostJobFailurePolicy,
+    /// Execution duration in milliseconds.
+    pub duration_ms: u64,
+    /// Value-free output summary when the script succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_summary: Option<String>,
+    /// Sanitized SQL error summary when the script failed or warned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_summary: Option<String>,
+    /// Optional execution start timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+    /// Optional execution completion timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+}
+
+const fn default_retry_max_attempts() -> u32 {
+    DEFAULT_RETRY_MAX_ATTEMPTS
+}
+
+const fn default_retry_initial_delay_secs() -> u32 {
+    DEFAULT_RETRY_INITIAL_DELAY_SECS
+}
+
+const fn default_retry_max_delay_secs() -> u32 {
+    DEFAULT_RETRY_MAX_DELAY_SECS
+}
+
+const fn default_retry_backoff_multiplier() -> f64 {
+    DEFAULT_RETRY_BACKOFF_MULTIPLIER
+}
+
+/// Pipeline binding a connection, sink, and approved policy version.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Pipeline {
     /// Unique pipeline ID.
     pub id: Uuid,
@@ -2959,6 +3159,21 @@ pub struct Pipeline {
     /// Minimum hours spanned by the failure streak before auto-pausing (default: 168 / 7 days).
     #[serde(default = "default_failure_auto_disable_window_hours")]
     pub failure_auto_disable_window_hours: u32,
+    /// Ordered post-commit SQL scripts executed sequentially after `sink.commit` succeeds.
+    #[serde(default)]
+    pub post_job_scripts: Vec<PostJobScript>,
+    /// Maximum execution attempts per partition for transient failures (`1..=20`, default: `5`).
+    #[serde(default = "default_retry_max_attempts")]
+    pub retry_max_attempts: u32,
+    /// Initial exponential backoff delay in seconds before the first retry (`1..=3600`, default: `10`).
+    #[serde(default = "default_retry_initial_delay_secs")]
+    pub retry_initial_delay_secs: u32,
+    /// Maximum exponential backoff cap in seconds (`>= retry_initial_delay_secs`, default: `300`).
+    #[serde(default = "default_retry_max_delay_secs")]
+    pub retry_max_delay_secs: u32,
+    /// Exponential backoff multiplier (`1.0..=10.0`, default: `2.0`).
+    #[serde(default = "default_retry_backoff_multiplier")]
+    pub retry_backoff_multiplier: f64,
     /// Creator user ID.
     pub created_by: Uuid,
     /// Creation timestamp.
@@ -2989,6 +3204,21 @@ pub struct CreatePipelineRequest {
     /// Optional IANA timezone identifier for evaluating `schedule_cron` (defaults to `UTC` when `None`).
     #[serde(default)]
     pub schedule_timezone: Option<String>,
+    /// Optional ordered post-commit SQL scripts to attach to this pipeline.
+    #[serde(default)]
+    pub post_job_scripts: Vec<PostJobScriptInput>,
+    /// Optional maximum partition attempts (`1..=20`, defaults to `5`).
+    #[serde(default)]
+    pub retry_max_attempts: Option<u32>,
+    /// Optional initial backoff delay in seconds (`1..=3600`, defaults to `10`).
+    #[serde(default)]
+    pub retry_initial_delay_secs: Option<u32>,
+    /// Optional maximum backoff cap in seconds (`>= retry_initial_delay_secs`, defaults to `300`).
+    #[serde(default)]
+    pub retry_max_delay_secs: Option<u32>,
+    /// Optional exponential backoff multiplier (`1.0..=10.0`, defaults to `2.0`).
+    #[serde(default)]
+    pub retry_backoff_multiplier: Option<f64>,
 }
 
 /// Request body for `PATCH /api/pipelines/{id}`.
@@ -3029,6 +3259,21 @@ pub struct UpdatePipelineRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub schedule_timezone: Option<Option<String>>,
+    /// Optional updated ordered list of post-commit SQL scripts (omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_job_scripts: Option<Vec<PostJobScriptInput>>,
+    /// Optional updated maximum partition attempts (`1..=20`, omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_max_attempts: Option<u32>,
+    /// Optional updated initial backoff delay in seconds (`1..=3600`, omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_initial_delay_secs: Option<u32>,
+    /// Optional updated maximum backoff cap in seconds (`>= retry_initial_delay_secs`, omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_max_delay_secs: Option<u32>,
+    /// Optional updated exponential backoff multiplier (`1.0..=10.0`, omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_backoff_multiplier: Option<f64>,
 }
 
 /// Response returned by `DELETE /api/pipelines/{id}`.
@@ -3041,7 +3286,7 @@ pub struct DeletePipelineResponse {
 }
 
 /// Request body for `PATCH /api/pipelines/{id}/schedule`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UpdatePipelineScheduleRequest {
     /// Optional 5-field cron expression.
     ///
@@ -3092,10 +3337,22 @@ pub struct UpdatePipelineScheduleRequest {
     /// Optional auto-disable window duration in hours (`>= 1`). Omitted preserves the existing value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_auto_disable_window_hours: Option<u32>,
+    /// Optional maximum partition attempts (`1..=20`). Omitted preserves the existing value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_max_attempts: Option<u32>,
+    /// Optional initial backoff delay in seconds (`1..=3600`). Omitted preserves the existing value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_initial_delay_secs: Option<u32>,
+    /// Optional maximum backoff cap in seconds (`>= retry_initial_delay_secs`). Omitted preserves the existing value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_max_delay_secs: Option<u32>,
+    /// Optional exponential backoff multiplier (`1.0..=10.0`). Omitted preserves the existing value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_backoff_multiplier: Option<f64>,
 }
 
 /// Repeated-failure alert triggered on a pipeline when a partition fails terminally.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PipelineFailureAlert {
     /// The pipeline reached its consecutive failure warning threshold for the first time in this streak.
     Warning {
@@ -3202,7 +3459,7 @@ pub struct BulkPipelineScheduleError {
 }
 
 /// Response returned by `POST /api/pipelines/bulk-schedule`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BulkPipelineScheduleResponse {
     /// Pipelines whose schedule state was updated.
     pub updated: Vec<Pipeline>,
@@ -3274,7 +3531,9 @@ pub enum RunStatus {
     Running,
     /// All partitions completed; coordinator is committing.
     Committing,
-    /// Atomically committed to sink.
+    /// Data committed to sink; executing post-job SQL scripts.
+    PostJob,
+    /// Atomically committed to sink (and all enabled post-job scripts completed without `fail_run` failure).
     Committed,
     /// Terminated due to unrecoverable partition failure.
     Failed,
@@ -3332,6 +3591,9 @@ pub struct RunPartition {
     pub lease_owner: Option<String>,
     /// Lease expiration timestamp in UTC.
     pub lease_expires_at: Option<Timestamp>,
+    /// Scheduled UTC timestamp when a backed-off pending partition becomes eligible for re-lease.
+    #[serde(default)]
+    pub next_attempt_at: Option<Timestamp>,
     /// Number of execution attempts so far.
     pub attempts: u32,
     /// Maximum allowed attempts for transient failures.
@@ -3344,6 +3606,12 @@ pub struct RunPartition {
     pub error_kind: Option<String>,
     /// Value-free error detail on failure.
     pub error_detail: Option<String>,
+    /// UTC timestamp when a worker first leased this partition.
+    #[serde(default)]
+    pub started_at: Option<Timestamp>,
+    /// UTC timestamp when this partition completed or permanently failed.
+    #[serde(default)]
+    pub finished_at: Option<Timestamp>,
 }
 
 /// Pipeline run record.
@@ -3388,6 +3656,12 @@ pub struct Run {
     /// Number of partitions that have completed for this run.
     #[serde(default)]
     pub partitions_completed: u32,
+    /// Whether destination data commit succeeded (remains `true` even if a `fail_run` post-job script later fails).
+    #[serde(default)]
+    pub data_committed: bool,
+    /// Ordered post-job SQL script execution outcomes for this run.
+    #[serde(default)]
+    pub post_job_results: Vec<PostJobScriptExecution>,
     /// Partition rows belonging to this run.
     pub partitions: Vec<RunPartition>,
 }
@@ -3430,6 +3704,45 @@ pub struct CommitRunRequest {
     /// Number of fuzzy/changed backup pages measured.
     #[serde(default)]
     pub fuzzy_pages_measured: u64,
+    /// Optional ordered post-job SQL script outcomes executed after `sink.commit`.
+    #[serde(default)]
+    pub post_job_results: Vec<RecordPostJobResultRequest>,
+}
+
+/// Request body for `POST /api/runs/{id}/post-job` transitioning a run into [`RunStatus::PostJob`]
+/// after `sink.commit` succeeds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartPostJobRequest {
+    /// Sink commit / snapshot / swap identifier returned by `sink.commit`.
+    pub commit_id: String,
+}
+
+/// Request body for `POST /api/runs/{id}/post-job/results` recording one post-job SQL script
+/// execution outcome.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RecordPostJobResultRequest {
+    /// Script identifier.
+    pub script_id: Uuid,
+    /// Script name at execution time.
+    pub script_name: String,
+    /// Destination sink kind (for example `"clickhouse"` or `"iceberg"`).
+    pub destination_kind: String,
+    /// Final script status.
+    pub status: PostJobScriptStatus,
+    /// Failure handling policy active for this script.
+    #[serde(default)]
+    pub on_failure: PostJobFailurePolicy,
+    /// Wall-clock execution duration in milliseconds.
+    #[serde(default)]
+    pub duration_ms: u64,
+    /// Optional value-free output summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_summary: Option<String>,
+    /// Optional raw or sanitized SQL error summary (always re-sanitized server-side).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_summary: Option<String>,
 }
 
 const fn default_true() -> bool {

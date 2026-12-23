@@ -1213,6 +1213,14 @@ fn build_paths() -> Value {
         json!({ "post": op("commitRun", "runs", "Commit a completed run and generate immutable compliance report (runs:execute)", true, json!([id_param.clone()]), Some(req_body("CommitRunRequest")), "200", ref_schema("Run")) }),
     );
     add(
+        "/api/runs/{id}/post-job",
+        json!({ "post": op("startRunPostJob", "runs", "Transition a run into post_job after sink data commit succeeds (runs:execute)", true, json!([id_param.clone()]), Some(req_body("StartPostJobRequest")), "200", ref_schema("Run")) }),
+    );
+    add(
+        "/api/runs/{id}/post-job/results",
+        json!({ "post": op("recordRunPostJobResult", "runs", "Record a sanitized post-job SQL script execution result and audit entry (runs:execute)", true, json!([id_param.clone()]), Some(req_body("RecordPostJobResultRequest")), "200", ref_schema("Run")) }),
+    );
+    add(
         "/api/runs/{id}/abort",
         json!({ "post": op("abortRun", "runs", "Abort an uncommitted run (runs:execute)", true, json!([id_param.clone()]), Some(req_body("AbortRunRequest")), "200", ref_schema("Run")) }),
     );
@@ -2049,7 +2057,12 @@ fn build_schemas() -> Value {
             "required": ["name", "expires_in_days"],
             "properties": {
                 "name": { "type": "string", "minLength": 1, "maxLength": 80 },
-                "expires_in_days": { "type": "integer", "enum": [7, 30, 90, 180, 365] }
+                "expires_in_days": { "type": "integer", "enum": [7, 30, 90, 180, 365] },
+                "scopes": {
+                    "type": ["array", "null"],
+                    "minItems": 1,
+                    "items": ref_schema("Permission")
+                }
             }
         }),
     );
@@ -2062,7 +2075,12 @@ fn build_schemas() -> Value {
                 "id": { "type": "string", "format": "uuid" },
                 "name": { "type": "string" },
                 "pqc_key_id": { "type": ["string", "null"] },
+                "scopes": {
+                    "type": ["array", "null"],
+                    "items": ref_schema("Permission")
+                },
                 "created_at": { "type": "string", "format": "date-time" },
+                "last_used_at": { "type": ["string", "null"], "format": "date-time" },
                 "expires_at": { "type": "string", "format": "date-time" },
                 "revoked_at": { "type": ["string", "null"], "format": "date-time" },
                 "status": ref_schema("ApiTokenStatus")
@@ -3673,6 +3691,64 @@ fn build_schemas() -> Value {
         json!({ "type": "string", "enum": ["warn", "block_breaking", "block_all"] }),
     );
     add(
+        "PostJobFailurePolicy",
+        json!({ "type": "string", "enum": ["fail_run", "warn_continue"] }),
+    );
+    add(
+        "PostJobScript",
+        json!({
+            "type": "object",
+            "required": ["id", "name", "sql", "enabled", "timeout_secs", "on_failure"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "sql": { "type": "string" },
+                "enabled": { "type": "boolean" },
+                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
+                "on_failure": ref_schema("PostJobFailurePolicy")
+            }
+        }),
+    );
+    add(
+        "PostJobScriptInput",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "sql"],
+            "properties": {
+                "id": { "type": ["string", "null"], "format": "uuid" },
+                "name": { "type": "string" },
+                "sql": { "type": "string" },
+                "enabled": { "type": "boolean" },
+                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
+                "on_failure": ref_schema("PostJobFailurePolicy")
+            }
+        }),
+    );
+    add(
+        "PostJobScriptStatus",
+        json!({ "type": "string", "enum": ["pending", "running", "succeeded", "warned", "failed", "skipped"] }),
+    );
+    add(
+        "PostJobScriptExecution",
+        json!({
+            "type": "object",
+            "required": ["script_id", "script_name", "destination_kind", "status", "on_failure", "duration_ms"],
+            "properties": {
+                "script_id": { "type": "string", "format": "uuid" },
+                "script_name": { "type": "string" },
+                "destination_kind": { "type": "string" },
+                "status": ref_schema("PostJobScriptStatus"),
+                "on_failure": ref_schema("PostJobFailurePolicy"),
+                "duration_ms": { "type": "integer", "minimum": 0 },
+                "output_summary": { "type": ["string", "null"] },
+                "error_summary": { "type": ["string", "null"] },
+                "started_at": { "type": ["string", "null"], "format": "date-time" },
+                "finished_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
         "Pipeline",
         json!({
             "type": "object",
@@ -3689,6 +3765,11 @@ fn build_schemas() -> Value {
                 "consecutive_failures",
                 "failure_warning_window_hours",
                 "failure_auto_disable_window_hours",
+                "post_job_scripts",
+                "retry_max_attempts",
+                "retry_initial_delay_secs",
+                "retry_max_delay_secs",
+                "retry_backoff_multiplier",
                 "created_by",
                 "created_at"
             ],
@@ -3715,6 +3796,11 @@ fn build_schemas() -> Value {
                 "failure_warning_window_hours": { "type": "integer", "minimum": 1 },
                 "failure_auto_disable_count": { "type": ["integer", "null"], "minimum": 1 },
                 "failure_auto_disable_window_hours": { "type": "integer", "minimum": 1 },
+                "post_job_scripts": { "type": "array", "items": ref_schema("PostJobScript") },
+                "retry_max_attempts": { "type": "integer", "minimum": 1, "maximum": 20 },
+                "retry_initial_delay_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
+                "retry_max_delay_secs": { "type": "integer", "minimum": 1, "maximum": 86400 },
+                "retry_backoff_multiplier": { "type": "number", "minimum": 1.0, "maximum": 10.0 },
                 "created_by": { "type": "string", "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" }
             }
@@ -3734,7 +3820,12 @@ fn build_schemas() -> Value {
                 "target_mode": ref_schema("TargetMode"),
                 "drift_policy": ref_schema("DriftPolicy"),
                 "schedule_cron": { "type": ["string", "null"] },
-                "schedule_timezone": { "type": ["string", "null"] }
+                "schedule_timezone": { "type": ["string", "null"] },
+                "post_job_scripts": { "type": "array", "items": ref_schema("PostJobScriptInput") },
+                "retry_max_attempts": { "type": "integer", "minimum": 1, "maximum": 20 },
+                "retry_initial_delay_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
+                "retry_max_delay_secs": { "type": "integer", "minimum": 1, "maximum": 86400 },
+                "retry_backoff_multiplier": { "type": "number", "minimum": 1.0, "maximum": 10.0 }
             }
         }),
     );
@@ -3751,7 +3842,12 @@ fn build_schemas() -> Value {
                 "target_mode": ref_schema("TargetMode"),
                 "drift_policy": ref_schema("DriftPolicy"),
                 "schedule_cron": { "type": ["string", "null"] },
-                "schedule_timezone": { "type": ["string", "null"] }
+                "schedule_timezone": { "type": ["string", "null"] },
+                "post_job_scripts": { "type": "array", "items": ref_schema("PostJobScriptInput") },
+                "retry_max_attempts": { "type": "integer", "minimum": 1, "maximum": 20 },
+                "retry_initial_delay_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
+                "retry_max_delay_secs": { "type": "integer", "minimum": 1, "maximum": 86400 },
+                "retry_backoff_multiplier": { "type": "number", "minimum": 1.0, "maximum": 10.0 }
             }
         }),
     );
@@ -3777,7 +3873,11 @@ fn build_schemas() -> Value {
                 "failure_warning_count": { "type": ["integer", "null"], "minimum": 1 },
                 "failure_warning_window_hours": { "type": "integer", "minimum": 1 },
                 "failure_auto_disable_count": { "type": ["integer", "null"], "minimum": 1 },
-                "failure_auto_disable_window_hours": { "type": "integer", "minimum": 1 }
+                "failure_auto_disable_window_hours": { "type": "integer", "minimum": 1 },
+                "retry_max_attempts": { "type": "integer", "minimum": 1, "maximum": 20 },
+                "retry_initial_delay_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
+                "retry_max_delay_secs": { "type": "integer", "minimum": 1, "maximum": 86400 },
+                "retry_backoff_multiplier": { "type": "number", "minimum": 1.0, "maximum": 10.0 }
             }
         }),
     );
@@ -3876,7 +3976,7 @@ fn build_schemas() -> Value {
     );
     add(
         "RunStatus",
-        json!({ "type": "string", "enum": ["planned", "running", "committing", "committed", "failed", "aborted"] }),
+        json!({ "type": "string", "enum": ["planned", "running", "committing", "post_job", "committed", "failed", "aborted"] }),
     );
     add(
         "PartitionStatus",
@@ -3911,12 +4011,15 @@ fn build_schemas() -> Value {
                 "status": ref_schema("PartitionStatus"),
                 "lease_owner": { "type": ["string", "null"] },
                 "lease_expires_at": { "type": ["string", "null"], "format": "date-time" },
+                "next_attempt_at": { "type": ["string", "null"], "format": "date-time" },
                 "attempts": { "type": "integer", "minimum": 0 },
                 "max_attempts": { "type": "integer", "minimum": 1 },
                 "checkpoint": {},
                 "write_manifest": { "anyOf": [ref_schema("PartitionWriteManifest"), { "type": "null" }] },
                 "error_kind": { "type": ["string", "null"] },
-                "error_detail": { "type": ["string", "null"] }
+                "error_detail": { "type": ["string", "null"] },
+                "started_at": { "type": ["string", "null"], "format": "date-time" },
+                "finished_at": { "type": ["string", "null"], "format": "date-time" }
             }
         }),
     );
@@ -3924,7 +4027,7 @@ fn build_schemas() -> Value {
         "Run",
         json!({
             "type": "object",
-            "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions_total", "partitions_completed", "partitions"],
+            "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions_total", "partitions_completed", "data_committed", "post_job_results", "partitions"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "pipeline_id": { "type": ["string", "null"], "format": "uuid" },
@@ -3944,6 +4047,8 @@ fn build_schemas() -> Value {
                 "finished_at": { "type": ["string", "null"], "format": "date-time" },
                 "partitions_total": { "type": "integer", "minimum": 0 },
                 "partitions_completed": { "type": "integer", "minimum": 0 },
+                "data_committed": { "type": "boolean" },
+                "post_job_results": { "type": "array", "items": ref_schema("PostJobScriptExecution") },
                 "partitions": { "type": "array", "items": ref_schema("RunPartition") }
             }
         }),
@@ -3966,7 +4071,37 @@ fn build_schemas() -> Value {
             "properties": {
                 "commit_id": { "type": "string" },
                 "leak_scan_passed": { "type": "boolean" },
-                "fuzzy_pages_measured": { "type": "integer", "minimum": 0 }
+                "fuzzy_pages_measured": { "type": "integer", "minimum": 0 },
+                "post_job_results": { "type": "array", "items": ref_schema("RecordPostJobResultRequest") }
+            }
+        }),
+    );
+    add(
+        "StartPostJobRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["commit_id"],
+            "properties": {
+                "commit_id": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "RecordPostJobResultRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["script_id", "script_name", "destination_kind", "status"],
+            "properties": {
+                "script_id": { "type": "string", "format": "uuid" },
+                "script_name": { "type": "string" },
+                "destination_kind": { "type": "string" },
+                "status": ref_schema("PostJobScriptStatus"),
+                "on_failure": ref_schema("PostJobFailurePolicy"),
+                "duration_ms": { "type": "integer", "minimum": 0 },
+                "output_summary": { "type": ["string", "null"] },
+                "error_summary": { "type": ["string", "null"] }
             }
         }),
     );

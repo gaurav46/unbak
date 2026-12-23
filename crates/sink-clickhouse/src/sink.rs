@@ -15,9 +15,10 @@ use reqwest::{Client, StatusCode, Url};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
-    BudgetPermit, CommitInfo, Ctx, Error, MAX_BUDGET_CAPACITY, Partition, PartitionWrite, Result,
-    RunId, SendableBatchStream, Sensitive, Sink, StageHandle, TableId, TargetSchema, TypeMapper,
-    WriteMode, Zeroizing, validate_commit_writes,
+    BudgetPermit, CommitInfo, Ctx, Error, MAX_BUDGET_CAPACITY, Partition, PartitionWrite,
+    PostCommitSqlOutcome, PostCommitSqlRequest, Result, RunId, SendableBatchStream, Sensitive,
+    Sink, StageHandle, TableId, TargetSchema, TypeMapper, WriteMode, Zeroizing,
+    validate_commit_writes,
 };
 
 use crate::native::{AppendBoundedOutcome, CachedNativeSchema, PreparedNativeBlock};
@@ -1402,6 +1403,175 @@ impl Sink for ClickHouseSink {
     fn type_mapper(&self) -> &dyn TypeMapper {
         &self.type_mapper
     }
+
+    async fn execute_post_commit_sql(
+        &self,
+        ctx: &Ctx,
+        request: &PostCommitSqlRequest,
+    ) -> Result<PostCommitSqlOutcome> {
+        const CONTEXT: &str = "sink-clickhouse::post_commit_sql";
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if request.timeout.is_zero() {
+            return Err(Error::data(
+                CONTEXT,
+                "post-commit SQL timeout must be greater than zero",
+            ));
+        }
+
+        let statements = split_sql_statements(&request.sql);
+        if statements.is_empty() {
+            return Err(Error::data(
+                CONTEXT,
+                "post-commit SQL script contains no executable statements",
+            ));
+        }
+
+        let stmt_count = statements.len();
+        tracing::info!(
+            run_id = %ctx.run_id(),
+            database = %self.config.database,
+            script_name = %request.script_name,
+            commit_id = %request.commit_id,
+            statements = stmt_count,
+            timeout_ms = request.timeout.as_millis(),
+            "executing ClickHouse post-commit SQL script"
+        );
+
+        let run_future = async {
+            for stmt in statements {
+                self.execute_ddl(ctx, stmt, CredentialRole::Commit, CONTEXT, true)
+                    .await?;
+            }
+            Ok::<(), Error>(())
+        };
+
+        match tokio::time::timeout(request.timeout, run_future).await {
+            Ok(Ok(())) => Ok(PostCommitSqlOutcome {
+                summary: if stmt_count == 1 {
+                    "1 statement executed on ClickHouse".to_owned()
+                } else {
+                    format!("{stmt_count} statements executed on ClickHouse")
+                },
+                rows_affected: None,
+            }),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(Error::transient(
+                CONTEXT,
+                "post-commit SQL script timed out",
+            )),
+        }
+    }
+}
+
+/// Split a SQL script into non-empty top-level statements separated by `;`, ignoring semicolons
+/// inside single-quoted literals, double-quoted/backtick identifiers, and `--` / `/* */` comments.
+fn split_sql_statements(sql: &str) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut chars = sql.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+
+    while let Some(ch) = chars.next() {
+        if in_line_comment {
+            if ch == '\n' {
+                in_line_comment = false;
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_block_comment {
+            if ch == '*' && chars.peek() == Some(&'/') {
+                let _ = chars.next();
+                in_block_comment = false;
+                current.push(' ');
+            }
+            continue;
+        }
+        if in_single {
+            current.push(ch);
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    current.push(escaped);
+                }
+            } else if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    if let Some(doubled) = chars.next() {
+                        current.push(doubled);
+                    }
+                } else {
+                    in_single = false;
+                }
+            }
+            continue;
+        }
+        if in_double {
+            current.push(ch);
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    if let Some(doubled) = chars.next() {
+                        current.push(doubled);
+                    }
+                } else {
+                    in_double = false;
+                }
+            }
+            continue;
+        }
+        if in_backtick {
+            current.push(ch);
+            if ch == '`' {
+                in_backtick = false;
+            }
+            continue;
+        }
+
+        if ch == '-' && chars.peek() == Some(&'-') {
+            let _ = chars.next();
+            in_line_comment = true;
+            continue;
+        }
+        if ch == '/' && chars.peek() == Some(&'*') {
+            let _ = chars.next();
+            in_block_comment = true;
+            continue;
+        }
+        if ch == '\'' {
+            in_single = true;
+            current.push(ch);
+            continue;
+        }
+        if ch == '"' {
+            in_double = true;
+            current.push(ch);
+            continue;
+        }
+        if ch == '`' {
+            in_backtick = true;
+            current.push(ch);
+            continue;
+        }
+        if ch == ';' {
+            let trimmed = current.trim();
+            if !trimmed.is_empty() {
+                statements.push(trimmed.to_owned());
+            }
+            current.clear();
+            continue;
+        }
+        current.push(ch);
+    }
+
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        statements.push(trimmed.to_owned());
+    }
+    statements
 }
 
 async fn execute_insert_request(
@@ -2377,5 +2547,134 @@ mod tests {
         assert_eq!(budget.stats().in_use, 0);
 
         shutdown.cancel();
+    }
+
+    #[test]
+    fn split_sql_statements_handles_quotes_and_comments() {
+        let sql = "\
+-- lead comment; ignored
+INSERT INTO demo_users VALUES ('a;b', 'it''s;fine');
+/* block; comment */
+SYSTEM REFRESH VIEW mv_one;
+SYSTEM REFRESH VIEW mv_two;
+";
+        let stmts = split_sql_statements(sql);
+        assert_eq!(stmts.len(), 3);
+        assert_eq!(
+            stmts[0],
+            "INSERT INTO demo_users VALUES ('a;b', 'it''s;fine')"
+        );
+        assert_eq!(stmts[1], "SYSTEM REFRESH VIEW mv_one");
+        assert_eq!(stmts[2], "SYSTEM REFRESH VIEW mv_two");
+    }
+
+    #[tokio::test]
+    async fn execute_post_commit_sql_runs_statements_sanitizes_errors_and_honors_cancel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use unbak_core::ByteBudget;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let received = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let received_srv = Arc::clone(&received);
+
+        let server = tokio::spawn(async move {
+            for idx in 0..3usize {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.expect("read");
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (headers, body) = req_text.split_once("\r\n\r\n").unwrap_or((&req_text, ""));
+                received_srv
+                    .lock()
+                    .expect("lock")
+                    .push((headers.to_owned(), body.to_owned()));
+
+                let response = if idx < 2 {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 400 Bad Request\r\nX-ClickHouse-Exception-Code: 62\r\nContent-Length: 44\r\nConnection: close\r\n\r\nSyntax error near secret_row_val='999-88-77'"
+                };
+                stream.write_all(response.as_bytes()).await.expect("write");
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let cfg = ClickHouseConfig::new(format!("http://{addr}"), "staging_orders")
+            .with_commit_credentials(ClickHouseCredentials::new(
+                "unbak_committer",
+                format!(
+                    "ch-test-{}",
+                    std::hash::BuildHasher::hash_one(
+                        &std::collections::hash_map::RandomState::new(),
+                        std::time::SystemTime::now()
+                    )
+                ),
+            ));
+        let sink = ClickHouseSink::new(cfg).expect("sink");
+        let budget = Arc::new(ByteBudget::new(64 * 1024).expect("budget"));
+        let ctx = Ctx::new(
+            RunId::new("run-post-job"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+
+        let outcome = sink
+            .execute_post_commit_sql(
+                &ctx,
+                &PostCommitSqlRequest {
+                    script_name: "Refresh Views".to_owned(),
+                    sql: "SYSTEM REFRESH VIEW mv_a;\nSYSTEM REFRESH VIEW mv_b;".to_owned(),
+                    timeout: Duration::from_secs(5),
+                    commit_id: "ch-exchange-1".to_owned(),
+                },
+            )
+            .await
+            .expect("post-commit SQL succeeds");
+        assert_eq!(outcome.summary, "2 statements executed on ClickHouse");
+
+        let err = sink
+            .execute_post_commit_sql(
+                &ctx,
+                &PostCommitSqlRequest {
+                    script_name: "Bad SQL".to_owned(),
+                    sql: "SELECT FROM broken".to_owned(),
+                    timeout: Duration::from_secs(5),
+                    commit_id: "ch-exchange-1".to_owned(),
+                },
+            )
+            .await
+            .expect_err("HTTP 400 must fail");
+        let err_msg = err.to_string();
+        assert!(err_msg.contains("exception_code=62"));
+        assert!(!err_msg.contains("999-88-77"));
+        assert!(!err_msg.contains("secret_row_val"));
+
+        // Cancelled token returns Error::Cancelled immediately without hitting server.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let cancel_ctx = Ctx::new(RunId::new("run-cancel"), budget, cancelled);
+        let cancel_err = sink
+            .execute_post_commit_sql(
+                &cancel_ctx,
+                &PostCommitSqlRequest {
+                    script_name: "Cancelled".to_owned(),
+                    sql: "SELECT 1".to_owned(),
+                    timeout: Duration::from_secs(5),
+                    commit_id: "ch-exchange-1".to_owned(),
+                },
+            )
+            .await
+            .expect_err("cancelled must fail");
+        assert!(matches!(cancel_err, Error::Cancelled));
+
+        server.await.expect("server join");
+        let captured = received.lock().expect("lock");
+        assert_eq!(captured.len(), 3);
+        assert!(captured[0].0.contains("x-clickhouse-user: unbak_committer"));
+        assert_eq!(captured[0].1, "SYSTEM REFRESH VIEW mv_a");
+        assert_eq!(captured[1].1, "SYSTEM REFRESH VIEW mv_b");
     }
 }

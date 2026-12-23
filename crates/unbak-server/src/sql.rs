@@ -199,6 +199,38 @@ pub const MIGRATION_0017_UP: &str =
 pub const MIGRATION_0017_DOWN: &str =
     include_str!("../../../migrations/0017_discovery_jobs_cancelled_status.down.sql");
 
+/// Embedded SQL for `migrations/0018_api_token_scopes_and_last_used.up.sql`.
+pub const MIGRATION_0018_UP: &str =
+    include_str!("../../../migrations/0018_api_token_scopes_and_last_used.up.sql");
+
+/// Embedded SQL for `migrations/0018_api_token_scopes_and_last_used.down.sql`.
+pub const MIGRATION_0018_DOWN: &str =
+    include_str!("../../../migrations/0018_api_token_scopes_and_last_used.down.sql");
+
+/// Embedded SQL for `migrations/0019_run_partition_timing.up.sql`.
+pub const MIGRATION_0019_UP: &str =
+    include_str!("../../../migrations/0019_run_partition_timing.up.sql");
+
+/// Embedded SQL for `migrations/0019_run_partition_timing.down.sql`.
+pub const MIGRATION_0019_DOWN: &str =
+    include_str!("../../../migrations/0019_run_partition_timing.down.sql");
+
+/// Embedded SQL for `migrations/0020_pipeline_post_job_scripts.up.sql`.
+pub const MIGRATION_0020_UP: &str =
+    include_str!("../../../migrations/0020_pipeline_post_job_scripts.up.sql");
+
+/// Embedded SQL for `migrations/0020_pipeline_post_job_scripts.down.sql`.
+pub const MIGRATION_0020_DOWN: &str =
+    include_str!("../../../migrations/0020_pipeline_post_job_scripts.down.sql");
+
+/// Embedded SQL for `migrations/0021_partition_retry_backoff.up.sql`.
+pub const MIGRATION_0021_UP: &str =
+    include_str!("../../../migrations/0021_partition_retry_backoff.up.sql");
+
+/// Embedded SQL for `migrations/0021_partition_retry_backoff.down.sql`.
+pub const MIGRATION_0021_DOWN: &str =
+    include_str!("../../../migrations/0021_partition_retry_backoff.down.sql");
+
 /// List all persisted custom workspace transform presets in deterministic creation order.
 pub const LIST_TRANSFORM_PRESETS_SQL: &str = r#"
 SELECT id, name, description, action, key_name, transform_params,
@@ -320,7 +352,7 @@ WITH candidate AS (
     FROM run_partitions
     WHERE ($3::uuid IS NULL OR run_id = $3)
       AND (
-          status = 'pending'
+          (status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= now()))
           OR (status = 'leased' AND lease_expires_at <= now())
       )
       AND attempts < max_attempts
@@ -332,7 +364,10 @@ UPDATE run_partitions rp
 SET status = 'leased',
     lease_owner = $1,
     lease_expires_at = now() + make_interval(secs => $2),
+    next_attempt_at = NULL,
     attempts = rp.attempts + 1,
+    started_at = COALESCE(rp.started_at, now()),
+    finished_at = NULL,
     updated_at = now()
 FROM candidate
 WHERE rp.id = candidate.id
@@ -370,6 +405,8 @@ SET status = 'completed',
     write_manifest = $3,
     lease_owner = NULL,
     lease_expires_at = NULL,
+    finished_at = COALESCE(finished_at, now()),
+    next_attempt_at = NULL,
     updated_at = now()
 WHERE id = $1
   AND (
@@ -379,8 +416,9 @@ WHERE id = $1
 RETURNING *;
 "#;
 
-/// Record a partition failure, returning it to `pending` when `retryable` and retries remain, or
-/// marking it permanently `failed`.
+/// Record a partition failure, returning it to `pending` with capped exponential backoff and
+/// bounded jitter (`next_attempt_at`) when `retryable` and retries remain, or marking it
+/// permanently `failed`.
 ///
 /// Parameters:
 /// - `$1`: `partition_row_id` (`UUID`)
@@ -389,20 +427,51 @@ RETURNING *;
 /// - `$4`: `error_kind` (`TEXT`)
 /// - `$5`: `error_detail` (`TEXT`)
 pub const FAIL_PARTITION_SQL: &str = r#"
-UPDATE run_partitions
+WITH policy AS (
+    SELECT
+        COALESCE(p.retry_initial_delay_secs, 10)::double precision AS initial_delay_secs,
+        COALESCE(p.retry_max_delay_secs, 300)::double precision AS max_delay_secs,
+        COALESCE(p.retry_backoff_multiplier, 2.0)::double precision AS multiplier
+    FROM run_partitions rp
+    JOIN runs r ON r.id = rp.run_id
+    LEFT JOIN pipelines p ON p.id = r.pipeline_id
+    WHERE rp.id = $1
+)
+UPDATE run_partitions rp
 SET status = CASE
-        WHEN $3 AND attempts < max_attempts THEN 'pending'
+        WHEN $3 AND rp.attempts < rp.max_attempts THEN 'pending'
         ELSE 'failed'
     END,
     lease_owner = NULL,
     lease_expires_at = NULL,
+    next_attempt_at = CASE
+        WHEN $3 AND rp.attempts < rp.max_attempts THEN
+            now() + make_interval(
+                secs => LEAST(
+                    policy.max_delay_secs,
+                    GREATEST(
+                        1.0,
+                        LEAST(
+                            policy.max_delay_secs,
+                            policy.initial_delay_secs * POWER(policy.multiplier, GREATEST(rp.attempts - 1, 0))
+                        ) * (0.85 + random() * 0.30)
+                    )
+                )
+            )
+        ELSE NULL
+    END,
     error_kind = $4,
     error_detail = $5,
+    finished_at = CASE
+        WHEN $3 AND attempts < max_attempts THEN finished_at
+        ELSE COALESCE(finished_at, now())
+    END,
     updated_at = now()
-WHERE id = $1
-  AND status = 'leased'
-  AND lease_owner = $2
-RETURNING *;
+FROM policy
+WHERE rp.id = $1
+  AND rp.status = 'leased'
+  AND rp.lease_owner = $2
+RETURNING rp.*;
 "#;
 
 /// Append an entry with optional NIST FIPS 204 `ML-DSA-65` detached signature to `audit_log`.
@@ -494,8 +563,8 @@ WHERE user_id = $1
 RETURNING id;
 "#;
 
-/// Persist a newly minted bearer or personal API token with its SHA-256 digest and `ML-DSA-65`
-/// signing metadata.
+/// Persist a newly minted bearer or personal API token with its SHA-256 digest, `ML-DSA-65`
+/// signing metadata, and optional permission-subset scopes.
 ///
 /// Parameters:
 /// - `$1`: `id` (`UUID`)
@@ -506,11 +575,12 @@ RETURNING id;
 /// - `$6`: `created_at` (`TIMESTAMPTZ`)
 /// - `$7`: `pqc_key_id` (`TEXT`, nullable)
 /// - `$8`: `pqc_signature_b64` (`TEXT`, nullable)
+/// - `$9`: `scopes` (`TEXT[]`, nullable; `NULL` = inherit all live permissions)
 pub const INSERT_API_TOKEN_SQL: &str = r#"
 INSERT INTO api_tokens (
-    id, user_id, name, token_hash, expires_at, created_at, pqc_key_id, pqc_signature_b64
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-RETURNING id, user_id, name, pqc_key_id, created_at, expires_at, revoked_at;
+    id, user_id, name, token_hash, expires_at, created_at, pqc_key_id, pqc_signature_b64, scopes
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+RETURNING id, user_id, name, pqc_key_id, scopes, created_at, last_used_at, expires_at, revoked_at;
 "#;
 
 /// List a user's API token metadata ordered newest first (never returns secrets or hashes).
@@ -518,10 +588,29 @@ RETURNING id, user_id, name, pqc_key_id, created_at, expires_at, revoked_at;
 /// Parameters:
 /// - `$1`: `user_id` (`UUID`)
 pub const LIST_USER_API_TOKENS_SQL: &str = r#"
-SELECT id, name, pqc_key_id, created_at, expires_at, revoked_at
+SELECT id, name, pqc_key_id, scopes, created_at, last_used_at, expires_at, revoked_at
 FROM api_tokens
 WHERE user_id = $1
 ORDER BY created_at DESC, id DESC;
+"#;
+
+/// Throttled update of `last_used_at` for an active personal API token.
+///
+/// Skips redundant writes when `last_used_at` was already updated within the last `$3` seconds.
+///
+/// Parameters:
+/// - `$1`: `id` (`UUID`)
+/// - `$2`: `used_at` (`TIMESTAMPTZ`)
+/// - `$3`: `throttle_secs` (`BIGINT`, e.g. `300`)
+pub const TOUCH_API_TOKEN_LAST_USED_SQL: &str = r#"
+UPDATE api_tokens
+SET last_used_at = $2
+WHERE id = $1
+  AND revoked_at IS NULL
+  AND (
+      last_used_at IS NULL
+      OR last_used_at <= $2 - make_interval(secs => $3::double precision)
+  );
 "#;
 
 /// Revoke a single active API token owned by `user_id`.
@@ -1038,6 +1127,47 @@ mod tests {
         assert!(MIGRATION_0017_UP.contains("'cancelled'"));
         assert!(MIGRATION_0017_DOWN.contains("discovery_jobs_status_check"));
         assert!(MIGRATION_0017_DOWN.contains("WHERE status = 'cancelled'"));
+
+        // Migration 0018: personal API token permission-subset scopes and last-used tracking.
+        assert!(MIGRATION_0018_UP.contains("ADD COLUMN scopes TEXT[]"));
+        assert!(MIGRATION_0018_UP.contains("ADD COLUMN last_used_at TIMESTAMPTZ"));
+        assert!(MIGRATION_0018_UP.contains("api_tokens_scopes_non_empty"));
+        assert!(
+            MIGRATION_0018_DOWN.contains("DROP CONSTRAINT IF EXISTS api_tokens_scopes_non_empty")
+        );
+        assert!(MIGRATION_0018_DOWN.contains("DROP COLUMN IF EXISTS last_used_at"));
+        assert!(MIGRATION_0018_DOWN.contains("DROP COLUMN IF EXISTS scopes;"));
+
+        // Migration 0019: partition execution timing columns.
+        assert!(MIGRATION_0019_UP.contains("ALTER TABLE run_partitions"));
+        assert!(MIGRATION_0019_UP.contains("ADD COLUMN started_at TIMESTAMPTZ"));
+        assert!(MIGRATION_0019_UP.contains("ADD COLUMN finished_at TIMESTAMPTZ"));
+        assert!(MIGRATION_0019_DOWN.contains("DROP COLUMN IF EXISTS finished_at"));
+        assert!(MIGRATION_0019_DOWN.contains("DROP COLUMN IF EXISTS started_at"));
+        assert!(LEASE_NEXT_PARTITION_SQL.contains("started_at = COALESCE(rp.started_at, now())"));
+        assert!(COMPLETE_PARTITION_SQL.contains("finished_at = COALESCE(finished_at, now())"));
+        assert!(FAIL_PARTITION_SQL.contains("finished_at = CASE"));
+
+        // Migration 0021: partition retry backoff timestamp & per-pipeline retry policy.
+        assert!(MIGRATION_0021_UP.contains("ADD COLUMN retry_max_attempts"));
+        assert!(MIGRATION_0021_UP.contains("ADD COLUMN retry_initial_delay_secs"));
+        assert!(MIGRATION_0021_UP.contains("ADD COLUMN retry_max_delay_secs"));
+        assert!(MIGRATION_0021_UP.contains("ADD COLUMN retry_backoff_multiplier"));
+        assert!(MIGRATION_0021_UP.contains("chk_pipelines_retry_delay_bounds"));
+        assert!(MIGRATION_0021_UP.contains("ADD COLUMN next_attempt_at TIMESTAMPTZ"));
+        assert!(MIGRATION_0021_UP.contains("idx_run_partitions_leaseable"));
+        assert!(MIGRATION_0021_DOWN.contains("DROP COLUMN IF EXISTS next_attempt_at;"));
+        assert!(
+            MIGRATION_0021_DOWN
+                .contains("DROP CONSTRAINT IF EXISTS chk_pipelines_retry_delay_bounds")
+        );
+        assert!(
+            LEASE_NEXT_PARTITION_SQL
+                .contains("next_attempt_at IS NULL OR next_attempt_at <= now()")
+        );
+        assert!(LEASE_NEXT_PARTITION_SQL.contains("next_attempt_at = NULL"));
+        assert!(FAIL_PARTITION_SQL.contains("next_attempt_at = CASE"));
+        assert!(FAIL_PARTITION_SQL.contains("POWER(policy.multiplier"));
     }
 
     #[test]
@@ -1166,5 +1296,15 @@ mod tests {
             mounted_migrations, expected_up_migrations,
             "deploy/docker-compose.yml postgres volumes must mount every migrations/*.up.sql file in lexical order"
         );
+    }
+
+    #[test]
+    fn migration_0020_defines_post_job_scripts_and_run_status() {
+        assert!(MIGRATION_0020_UP.contains("post_job_scripts"));
+        assert!(MIGRATION_0020_UP.contains("post_job"));
+        assert!(MIGRATION_0020_UP.contains("data_committed"));
+        assert!(MIGRATION_0020_UP.contains("run_post_job_executions"));
+        assert!(MIGRATION_0020_DOWN.contains("DROP COLUMN IF EXISTS post_job_scripts"));
+        assert!(MIGRATION_0020_DOWN.contains("DROP TABLE IF EXISTS run_post_job_executions"));
     }
 }

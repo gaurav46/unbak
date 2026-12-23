@@ -29,8 +29,8 @@ pub use catalog::{
     SQL_LOAD_TABLE,
 };
 pub use duckdb::{
-    DuckDbViewSpec, escape_sql_string_literal, render_duckdb_views_from_catalog,
-    render_duckdb_views_sql,
+    CliDuckDbExecutor, DuckDbSqlExecutor, DuckDbViewSpec, escape_sql_string_literal,
+    render_duckdb_views_from_catalog, render_duckdb_views_sql,
 };
 pub use metadata::{
     ColumnMetric, DEFAULT_LAST_PARTITION_ID, DataFileEntry, ICEBERG_FORMAT_VERSION,

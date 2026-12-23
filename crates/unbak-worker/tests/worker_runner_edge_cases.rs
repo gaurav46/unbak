@@ -532,12 +532,15 @@ fn mk_run_partition(pid: &str) -> RunPartition {
         status: PartitionStatus::Leased,
         lease_owner: Some("w-loop".to_owned()),
         lease_expires_at: None,
+        next_attempt_at: None,
         attempts: 1,
         max_attempts: 3,
         checkpoint: None,
         write_manifest: None,
         error_kind: None,
         error_detail: None,
+        started_at: None,
+        finished_at: None,
     }
 }
 

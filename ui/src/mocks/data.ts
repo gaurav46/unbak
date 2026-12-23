@@ -1063,7 +1063,9 @@ interface MockPersonalApiToken {
   name: string;
   raw_token: string;
   pqc_key_id: string | null;
+  scopes: Permission[] | null;
   created_at: string;
+  last_used_at: string | null;
   expires_at: string;
   revoked_at: string | null;
 }
@@ -2005,6 +2007,28 @@ export function createInitialMockState(): MockState {
       failure_warning_window_hours: 96,
       failure_auto_disable_count: 30,
       failure_auto_disable_window_hours: 168,
+      post_job_scripts: [
+        {
+          id: '00000000-0000-4000-8000-000000009101',
+          name: 'Refresh Materialized Views',
+          sql: 'REFRESH MATERIALIZED VIEW analytics.mv_encounters_daily;\nSYSTEM RELOAD DICTIONARIES;',
+          enabled: true,
+          timeout_secs: 120,
+          on_failure: 'fail_run',
+        },
+        {
+          id: '00000000-0000-4000-8000-000000009102',
+          name: 'Grant Analytics Read Role',
+          sql: 'GRANT SELECT ON analytics.* TO bi_readers;',
+          enabled: true,
+          timeout_secs: 60,
+          on_failure: 'warn_continue',
+        },
+      ],
+      retry_max_attempts: 5,
+      retry_initial_delay_secs: 10,
+      retry_max_delay_secs: 300,
+      retry_backoff_multiplier: 2,
       created_by: OPERATOR,
       created_at: '2026-11-19T09:00:00Z',
     },
@@ -2031,6 +2055,20 @@ export function createInitialMockState(): MockState {
       failure_warning_window_hours: 96,
       failure_auto_disable_count: 30,
       failure_auto_disable_window_hours: 168,
+      post_job_scripts: [
+        {
+          id: '00000000-0000-4000-8000-000000009201',
+          name: 'Validate Committed Claims Row Count',
+          sql: 'SELECT count(*) AS total_claims FROM claims_claims;',
+          enabled: true,
+          timeout_secs: 90,
+          on_failure: 'warn_continue',
+        },
+      ],
+      retry_max_attempts: 5,
+      retry_initial_delay_secs: 10,
+      retry_max_delay_secs: 300,
+      retry_backoff_multiplier: 2,
       created_by: OPERATOR,
       created_at: '2026-11-14T09:00:00Z',
     },
@@ -2185,7 +2223,9 @@ export function createInitialMockState(): MockState {
       name: 'nightly-iceberg-ci',
       raw_token: 'unbak_pqt_seeded_nightly_iceberg_ci',
       pqc_key_id: 'pqc-token-v1',
+      scopes: ['runs:execute'],
       created_at: '2026-11-28T10:00:00Z',
+      last_used_at: '2026-12-23T11:00:00Z',
       expires_at: '2026-12-28T10:00:00Z',
       revoked_at: null,
     },
@@ -2195,7 +2235,9 @@ export function createInitialMockState(): MockState {
       name: 'dev-laptop-old',
       raw_token: 'unbak_pqt_seeded_dev_laptop_old',
       pqc_key_id: 'pqc-token-v1',
+      scopes: null,
       created_at: '2026-10-02T14:30:00Z',
+      last_used_at: null,
       expires_at: '2026-10-09T14:30:00Z',
       revoked_at: '2026-10-05T09:15:00Z',
     },

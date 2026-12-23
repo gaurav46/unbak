@@ -5,8 +5,14 @@
 //! injection.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
 
-use unbak_core::{Error, Result};
+use async_trait::async_trait;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use unbak_core::{Ctx, Error, PostCommitSqlOutcome, Result, sanitize_sql_error};
 
 use crate::catalog::{CatalogTableEntry, LakeCatalog};
 use crate::type_mapper::{MAX_IDENT_LEN, validate_ident};
@@ -138,6 +144,133 @@ pub async fn render_duckdb_views_from_catalog(catalog: &dyn LakeCatalog) -> Resu
     let entries = catalog.list_tables().await?;
     let specs: Vec<DuckDbViewSpec> = entries.iter().map(DuckDbViewSpec::from).collect();
     render_duckdb_views_sql(&specs)
+}
+
+/// Asynchronous executor for running `DuckDB` post-commit SQL scripts against committed Iceberg
+/// views rendered by [`render_duckdb_views_sql`].
+#[async_trait]
+pub trait DuckDbSqlExecutor: Send + Sync {
+    /// Execute `views_sql` followed by `script_sql` inside an isolated `DuckDB` session,
+    /// respecting `ctx.cancel()` and `timeout`.
+    ///
+    /// Implementations must sanitize any SQL error message with [`sanitize_sql_error`] so raw
+    /// destination row values are never leaked.
+    async fn execute(
+        &self,
+        ctx: &Ctx,
+        views_sql: &str,
+        script_sql: &str,
+        timeout: Duration,
+    ) -> Result<PostCommitSqlOutcome>;
+}
+
+/// Default [`DuckDbSqlExecutor`] invoking a configured local `duckdb` binary in isolated
+/// `:memory:` mode (`-bail`, no shell interpolation, `kill_on_drop(true)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliDuckDbExecutor {
+    binary_path: PathBuf,
+}
+
+impl CliDuckDbExecutor {
+    /// Construct a [`CliDuckDbExecutor`] targeting `binary_path` (for example `"duckdb"` or
+    /// `"/usr/bin/duckdb"`).
+    #[must_use]
+    pub fn new(binary_path: impl Into<PathBuf>) -> Self {
+        Self {
+            binary_path: binary_path.into(),
+        }
+    }
+
+    /// Borrow the configured `DuckDB` binary path.
+    #[must_use]
+    pub fn binary_path(&self) -> &std::path::Path {
+        &self.binary_path
+    }
+}
+
+impl Default for CliDuckDbExecutor {
+    fn default() -> Self {
+        Self::new("duckdb")
+    }
+}
+
+#[async_trait]
+impl DuckDbSqlExecutor for CliDuckDbExecutor {
+    async fn execute(
+        &self,
+        ctx: &Ctx,
+        views_sql: &str,
+        script_sql: &str,
+        timeout: Duration,
+    ) -> Result<PostCommitSqlOutcome> {
+        const CONTEXT: &str = "sink-iceberg::duckdb_post_commit_sql";
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let mut combined = String::with_capacity(views_sql.len() + script_sql.len() + 2);
+        if !views_sql.trim().is_empty() {
+            combined.push_str(views_sql);
+            combined.push('\n');
+        }
+        combined.push_str(script_sql);
+        combined.push('\n');
+
+        let mut child = Command::new(&self.binary_path)
+            .arg(":memory:")
+            .arg("-bail")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|err| {
+                Error::data(
+                    CONTEXT,
+                    format!("failed to start DuckDB executable: {}", err.kind()),
+                )
+            })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(combined.as_bytes())
+                .await
+                .map_err(Error::Io)?;
+            stdin.shutdown().await.map_err(Error::Io)?;
+        }
+
+        let wait_fut = async {
+            tokio::select! {
+                biased;
+                () = ctx.cancel().cancelled() => Err(Error::Cancelled),
+                output = child.wait_with_output() => output.map_err(Error::Io),
+            }
+        };
+
+        let output = match tokio::time::timeout(timeout, wait_fut).await {
+            Ok(res) => res?,
+            Err(_) => {
+                return Err(Error::transient(
+                    CONTEXT,
+                    "DuckDB post-commit SQL script timed out",
+                ));
+            }
+        };
+
+        if !output.status.success() {
+            let raw_err = String::from_utf8_lossy(&output.stderr);
+            let sanitized = sanitize_sql_error(&raw_err);
+            return Err(Error::data(CONTEXT, sanitized));
+        }
+
+        let view_count = views_sql
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count();
+        Ok(PostCommitSqlOutcome {
+            summary: format!("DuckDB script executed against {view_count} committed view(s)"),
+            rows_affected: None,
+        })
+    }
 }
 
 #[cfg(test)]
