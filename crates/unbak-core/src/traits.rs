@@ -14,7 +14,10 @@ use crate::catalog::{Catalog, SourceCaps};
 use crate::ctx::Ctx;
 use crate::error::Result;
 use crate::plan::{Partition, ReadPlan, SampleRequest, Selection};
-use crate::sink::{CommitInfo, PartitionWrite, StageHandle, TargetSchema, WriteMode};
+use crate::sink::{
+    CommitInfo, PartitionWrite, PostCommitSqlOutcome, PostCommitSqlRequest, StageHandle,
+    TargetSchema, WriteMode,
+};
 
 /// Asynchronous stream of Arrow [`RecordBatch`] values exchanged between pipeline stages.
 pub type SendableBatchStream = Pin<Box<dyn Stream<Item = Result<RecordBatch>> + Send>>;
@@ -100,6 +103,25 @@ pub trait Sink: Send + Sync {
 
     /// Return the sink's [`TypeMapper`] for translating [`unbak_types::LogicalType`] into DDL.
     fn type_mapper(&self) -> &dyn TypeMapper;
+
+    /// Optionally execute a governed post-commit SQL script after [`Self::commit`] succeeds.
+    ///
+    /// Implementations must observe `ctx.cancel()` and `request.timeout`, and must sanitize SQL
+    /// error diagnostics so raw destination row values and sink credentials are never exposed.
+    /// Sinks that do not support post-commit SQL inherit this default error.
+    async fn execute_post_commit_sql(
+        &self,
+        _ctx: &Ctx,
+        _request: &PostCommitSqlRequest,
+    ) -> Result<PostCommitSqlOutcome> {
+        Err(crate::Error::data(
+            "Sink::execute_post_commit_sql",
+            format!(
+                "sink `{}` does not support post-commit SQL execution",
+                self.kind()
+            ),
+        ))
+    }
 }
 
 /// Synchronous Arrow-to-Arrow batch transformation contract (v0).

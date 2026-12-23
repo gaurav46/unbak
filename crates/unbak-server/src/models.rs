@@ -2838,6 +2838,148 @@ const fn default_failure_auto_disable_window_hours() -> u32 {
     DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS
 }
 
+/// Failure handling policy for a post-job SQL script.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostJobFailurePolicy {
+    /// Fail the run when the script errors or times out (committed data is preserved).
+    #[default]
+    FailRun,
+    /// Log a sanitized warning and continue executing subsequent post-job scripts.
+    WarnContinue,
+}
+
+impl PostJobFailurePolicy {
+    /// Return the canonical snake_case representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FailRun => "fail_run",
+            Self::WarnContinue => "warn_continue",
+        }
+    }
+}
+
+/// Default execution timeout for a post-job SQL script (60 seconds).
+pub const DEFAULT_POST_JOB_SCRIPT_TIMEOUT_SECS: u32 = 60;
+
+/// Maximum permitted timeout for a post-job SQL script (1 hour).
+pub const MAX_POST_JOB_SCRIPT_TIMEOUT_SECS: u32 = 3600;
+
+/// Maximum number of post-job SQL scripts permitted on a single pipeline.
+pub const MAX_POST_JOB_SCRIPTS_PER_PIPELINE: usize = 32;
+
+/// Maximum UTF-8 byte length of a single post-job SQL script body (64 KiB).
+pub const MAX_POST_JOB_SCRIPT_SQL_BYTES: usize = 64 * 1024;
+
+const fn default_post_job_timeout_secs() -> u32 {
+    DEFAULT_POST_JOB_SCRIPT_TIMEOUT_SECS
+}
+
+/// Named post-commit SQL script attached to a [`Pipeline`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PostJobScript {
+    /// Stable script identifier.
+    pub id: Uuid,
+    /// Human-readable script name (unique within the pipeline).
+    pub name: String,
+    /// SQL text executed against the destination after `sink.commit` succeeds.
+    pub sql: String,
+    /// Whether this script runs during the post-job stage.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Per-script execution timeout in seconds (`1..=3600`).
+    #[serde(default = "default_post_job_timeout_secs")]
+    pub timeout_secs: u32,
+    /// Failure handling policy (`fail_run` or `warn_continue`).
+    #[serde(default)]
+    pub on_failure: PostJobFailurePolicy,
+}
+
+/// Input payload for creating or updating a [`PostJobScript`] on a pipeline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PostJobScriptInput {
+    /// Optional existing script ID (preserved on edit; generated if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+    /// Human-readable script name (unique within the pipeline).
+    pub name: String,
+    /// SQL text executed against the destination after `sink.commit` succeeds.
+    pub sql: String,
+    /// Whether this script runs during the post-job stage (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Per-script execution timeout in seconds (`1..=3600`, defaults to `60`).
+    #[serde(default = "default_post_job_timeout_secs")]
+    pub timeout_secs: u32,
+    /// Failure handling policy (`fail_run` or `warn_continue`, defaults to `fail_run`).
+    #[serde(default)]
+    pub on_failure: PostJobFailurePolicy,
+}
+
+/// Execution status of a single post-job SQL script within a [`Run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostJobScriptStatus {
+    /// Queued to run after data commit.
+    Pending,
+    /// Currently executing against the destination.
+    Running,
+    /// Completed without error.
+    Succeeded,
+    /// Failed with `warn_continue`; warning recorded and execution continued.
+    Warned,
+    /// Failed with `fail_run`; data commit was preserved.
+    Failed,
+    /// Disabled or skipped after a preceding `fail_run` failure.
+    Skipped,
+}
+
+impl PostJobScriptStatus {
+    /// Return the canonical snake_case representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Warned => "warned",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+/// Recorded execution result for a single post-job SQL script on a [`Run`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PostJobScriptExecution {
+    /// Script identifier.
+    pub script_id: Uuid,
+    /// Script name at execution time.
+    pub script_name: String,
+    /// Destination sink kind (for example `"clickhouse"` or `"iceberg"`).
+    pub destination_kind: String,
+    /// Final execution status.
+    pub status: PostJobScriptStatus,
+    /// Failure handling policy active for this execution.
+    pub on_failure: PostJobFailurePolicy,
+    /// Execution duration in milliseconds.
+    pub duration_ms: u64,
+    /// Value-free output summary when the script succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_summary: Option<String>,
+    /// Sanitized SQL error summary when the script failed or warned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_summary: Option<String>,
+    /// Optional execution start timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+    /// Optional execution completion timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+}
+
 /// Pipeline binding a connection, sink, and approved policy version.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Pipeline {
@@ -2898,6 +3040,9 @@ pub struct Pipeline {
     /// Minimum hours spanned by the failure streak before auto-pausing (default: 168 / 7 days).
     #[serde(default = "default_failure_auto_disable_window_hours")]
     pub failure_auto_disable_window_hours: u32,
+    /// Ordered post-commit SQL scripts executed sequentially after `sink.commit` succeeds.
+    #[serde(default)]
+    pub post_job_scripts: Vec<PostJobScript>,
     /// Creator user ID.
     pub created_by: Uuid,
     /// Creation timestamp.
@@ -2928,6 +3073,9 @@ pub struct CreatePipelineRequest {
     /// Optional IANA timezone identifier for evaluating `schedule_cron` (defaults to `UTC` when `None`).
     #[serde(default)]
     pub schedule_timezone: Option<String>,
+    /// Optional ordered post-commit SQL scripts to attach to this pipeline.
+    #[serde(default)]
+    pub post_job_scripts: Vec<PostJobScriptInput>,
 }
 
 /// Request body for `PATCH /api/pipelines/{id}`.
@@ -2968,6 +3116,9 @@ pub struct UpdatePipelineRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub schedule_timezone: Option<Option<String>>,
+    /// Optional updated ordered list of post-commit SQL scripts (omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_job_scripts: Option<Vec<PostJobScriptInput>>,
 }
 
 /// Response returned by `DELETE /api/pipelines/{id}`.
@@ -3213,7 +3364,9 @@ pub enum RunStatus {
     Running,
     /// All partitions completed; coordinator is committing.
     Committing,
-    /// Atomically committed to sink.
+    /// Data committed to sink; executing post-job SQL scripts.
+    PostJob,
+    /// Atomically committed to sink (and all enabled post-job scripts completed without `fail_run` failure).
     Committed,
     /// Terminated due to unrecoverable partition failure.
     Failed,
@@ -3327,6 +3480,12 @@ pub struct Run {
     /// Number of partitions that have completed for this run.
     #[serde(default)]
     pub partitions_completed: u32,
+    /// Whether destination data commit succeeded (remains `true` even if a `fail_run` post-job script later fails).
+    #[serde(default)]
+    pub data_committed: bool,
+    /// Ordered post-job SQL script execution outcomes for this run.
+    #[serde(default)]
+    pub post_job_results: Vec<PostJobScriptExecution>,
     /// Partition rows belonging to this run.
     pub partitions: Vec<RunPartition>,
 }
@@ -3369,6 +3528,45 @@ pub struct CommitRunRequest {
     /// Number of fuzzy/changed backup pages measured.
     #[serde(default)]
     pub fuzzy_pages_measured: u64,
+    /// Optional ordered post-job SQL script outcomes executed after `sink.commit`.
+    #[serde(default)]
+    pub post_job_results: Vec<RecordPostJobResultRequest>,
+}
+
+/// Request body for `POST /api/runs/{id}/post-job` transitioning a run into [`RunStatus::PostJob`]
+/// after `sink.commit` succeeds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartPostJobRequest {
+    /// Sink commit / snapshot / swap identifier returned by `sink.commit`.
+    pub commit_id: String,
+}
+
+/// Request body for `POST /api/runs/{id}/post-job/results` recording one post-job SQL script
+/// execution outcome.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RecordPostJobResultRequest {
+    /// Script identifier.
+    pub script_id: Uuid,
+    /// Script name at execution time.
+    pub script_name: String,
+    /// Destination sink kind (for example `"clickhouse"` or `"iceberg"`).
+    pub destination_kind: String,
+    /// Final script status.
+    pub status: PostJobScriptStatus,
+    /// Failure handling policy active for this script.
+    #[serde(default)]
+    pub on_failure: PostJobFailurePolicy,
+    /// Wall-clock execution duration in milliseconds.
+    #[serde(default)]
+    pub duration_ms: u64,
+    /// Optional value-free output summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_summary: Option<String>,
+    /// Optional raw or sanitized SQL error summary (always re-sanitized server-side).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_summary: Option<String>,
 }
 
 const fn default_true() -> bool {

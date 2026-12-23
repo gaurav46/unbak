@@ -67,25 +67,28 @@ use crate::models::{
     FailProbeJobRequest, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
     LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
     LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse,
-    NotificationChannel, NotificationChannelKind, NotificationDelivery, PartitionStatus,
-    Permission, PermissionEffect, PermissionOverride, Pipeline, PipelineFailureAlert,
-    PipelineScheduleStatus, PlannedReadMode, Policy, PolicyDecisionResponse, PolicyEnvironment,
-    PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob,
-    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
-    PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
+    MAX_POST_JOB_SCRIPTS_PER_PIPELINE, NotificationChannel, NotificationChannelKind,
+    NotificationDelivery, PartitionStatus, Permission, PermissionEffect, PermissionOverride,
+    Pipeline, PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode, Policy,
+    PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
+    PolicyVersionSummary, PostJobFailurePolicy, PostJobScript, PostJobScriptExecution,
+    PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
+    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogItem,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
     ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
     RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
     RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
     RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogsResponse,
     RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
     SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, TransformPresetRecord,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest,
-    UserProfile,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TargetMode,
+    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpsertDocRequest, UserProfile,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::store::{
@@ -2578,7 +2581,10 @@ impl StoreInner {
             .find(|run| {
                 matches!(
                     run.status,
-                    RunStatus::Planned | RunStatus::Running | RunStatus::Committing
+                    RunStatus::Planned
+                        | RunStatus::Running
+                        | RunStatus::Committing
+                        | RunStatus::PostJob
                 )
             })
     }
@@ -4225,6 +4231,7 @@ impl InMemoryStore {
                 failure_warning_window_hours: DEFAULT_FAILURE_WARNING_WINDOW_HOURS,
                 failure_auto_disable_count: Some(DEFAULT_FAILURE_AUTO_DISABLE_COUNT),
                 failure_auto_disable_window_hours: DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
+                post_job_scripts: Vec::new(),
                 created_by: actor_id,
                 created_at: now,
             };
@@ -4262,6 +4269,8 @@ impl InMemoryStore {
             finished_at: None,
             partitions_total,
             partitions_completed: 0,
+            data_committed: false,
+            post_job_results: Vec::new(),
             partitions: Vec::new(),
         });
 
@@ -8152,7 +8161,10 @@ impl MetadataStore for InMemoryStore {
                 policy_version_ids.contains(&run.policy_version_id)
                     && matches!(
                         run.status,
-                        RunStatus::Planned | RunStatus::Running | RunStatus::Committing
+                        RunStatus::Planned
+                            | RunStatus::Running
+                            | RunStatus::Committing
+                            | RunStatus::PostJob
                     )
             }) {
                 return Err(ServerError::Conflict(format!(
@@ -9170,77 +9182,88 @@ impl MetadataStore for InMemoryStore {
             }
             None => (None, None, false, None),
         };
-        self.audited_write(|guard| {
-            let policy = guard.validate_pipeline_write_bindings(
-                req.connection_id,
-                req.sink_id,
-                req.policy_id,
-                req.policy_version,
-                req.target_mode,
-            )?;
-            if guard.pipelines.values().any(|p| p.name == req.name) {
-                return Err(ServerError::Conflict(format!(
-                    "pipeline `{}` already exists",
-                    req.name
-                )));
-            }
-
-            let drift_policy = req.drift_policy.unwrap_or_else(|| {
-                if policy.environment == PolicyEnvironment::LowerEnv {
-                    DriftPolicy::BlockBreaking
-                } else {
-                    DriftPolicy::Warn
+        let post_job_scripts = validate_and_normalize_post_job_scripts(&req.post_job_scripts)?;
+        let pipeline = self
+            .audited_write(|guard| {
+                let policy = guard.validate_pipeline_write_bindings(
+                    req.connection_id,
+                    req.sink_id,
+                    req.policy_id,
+                    req.policy_version,
+                    req.target_mode,
+                )?;
+                if guard.pipelines.values().any(|p| p.name == req.name) {
+                    return Err(ServerError::Conflict(format!(
+                        "pipeline `{}` already exists",
+                        req.name
+                    )));
                 }
-            });
 
-            let pipeline = Pipeline {
-                id: Uuid::new_v4(),
-                name: req.name,
-                connection_id: req.connection_id,
-                sink_id: req.sink_id,
-                policy_id: req.policy_id,
-                policy_version: req.policy_version,
-                target_mode: req.target_mode,
-                drift_policy,
-                schedule_cron,
-                schedule_timezone,
-                schedule_enabled,
-                next_run_at,
-                last_scheduled_at: None,
-                consecutive_failures: 0,
-                first_failure_at: None,
-                failure_warning_sent_at: None,
-                auto_disabled_at: None,
-                auto_disable_reason: None,
-                failure_warning_count: Some(DEFAULT_FAILURE_WARNING_COUNT),
-                failure_warning_window_hours: DEFAULT_FAILURE_WARNING_WINDOW_HOURS,
-                failure_auto_disable_count: Some(DEFAULT_FAILURE_AUTO_DISABLE_COUNT),
-                failure_auto_disable_window_hours: DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
-                created_by: actor.id(),
-                created_at: now,
-            };
-            guard.index_pipeline(&pipeline);
-            guard.pipelines.insert(pipeline.id, pipeline.clone());
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "pipeline.create".to_owned(),
-                resource_kind: "pipeline".to_owned(),
-                resource_id: pipeline.id.to_string(),
-                metadata: json!({
-                    "name": pipeline.name,
-                    "policy_id": pipeline.policy_id,
-                    "policy_version": pipeline.policy_version,
-                    "drift_policy": pipeline.drift_policy.as_str(),
-                    "schedule_cron": pipeline.schedule_cron,
-                    "schedule_timezone": pipeline.schedule_timezone,
-                    "schedule_enabled": pipeline.schedule_enabled,
-                    "next_run_at": pipeline.next_run_at,
-                }),
-            };
-            Ok((pipeline, audit_event))
-        })
-        .await
+                let drift_policy = req.drift_policy.unwrap_or_else(|| {
+                    if policy.environment == PolicyEnvironment::LowerEnv {
+                        DriftPolicy::BlockBreaking
+                    } else {
+                        DriftPolicy::Warn
+                    }
+                });
+
+                let pipeline = Pipeline {
+                    id: Uuid::new_v4(),
+                    name: req.name,
+                    connection_id: req.connection_id,
+                    sink_id: req.sink_id,
+                    policy_id: req.policy_id,
+                    policy_version: req.policy_version,
+                    target_mode: req.target_mode,
+                    drift_policy,
+                    schedule_cron,
+                    schedule_timezone,
+                    schedule_enabled,
+                    next_run_at,
+                    last_scheduled_at: None,
+                    consecutive_failures: 0,
+                    first_failure_at: None,
+                    failure_warning_sent_at: None,
+                    auto_disabled_at: None,
+                    auto_disable_reason: None,
+                    failure_warning_count: Some(DEFAULT_FAILURE_WARNING_COUNT),
+                    failure_warning_window_hours: DEFAULT_FAILURE_WARNING_WINDOW_HOURS,
+                    failure_auto_disable_count: Some(DEFAULT_FAILURE_AUTO_DISABLE_COUNT),
+                    failure_auto_disable_window_hours: DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
+                    post_job_scripts: post_job_scripts.clone(),
+                    created_by: actor.id(),
+                    created_at: now,
+                };
+                guard.index_pipeline(&pipeline);
+                guard.pipelines.insert(pipeline.id, pipeline.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "pipeline.create".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: pipeline.id.to_string(),
+                    metadata: json!({
+                        "name": pipeline.name,
+                        "policy_id": pipeline.policy_id,
+                        "policy_version": pipeline.policy_version,
+                        "drift_policy": pipeline.drift_policy.as_str(),
+                        "schedule_cron": pipeline.schedule_cron,
+                        "schedule_timezone": pipeline.schedule_timezone,
+                        "schedule_enabled": pipeline.schedule_enabled,
+                        "next_run_at": pipeline.next_run_at,
+                        "post_job_script_count": pipeline.post_job_scripts.len(),
+                    }),
+                };
+                Ok((pipeline, audit_event))
+            })
+            .await?;
+
+        for event in
+            diff_post_job_script_audit_events(actor, pipeline.id, &[], &pipeline.post_job_scripts)
+        {
+            self.append_audit(event).await?;
+        }
+        Ok(pipeline)
     }
 
     async fn clone_pipeline(
@@ -9380,6 +9403,7 @@ impl MetadataStore for InMemoryStore {
                 failure_warning_window_hours: source.failure_warning_window_hours,
                 failure_auto_disable_count: source.failure_auto_disable_count,
                 failure_auto_disable_window_hours: source.failure_auto_disable_window_hours,
+                post_job_scripts: source.post_job_scripts.clone(),
                 created_by: actor.id(),
                 created_at: now,
             };
@@ -9416,63 +9440,72 @@ impl MetadataStore for InMemoryStore {
     ) -> Result<Pipeline> {
         let parsed_incoming_cron = parse_incoming_schedule_cron(req.schedule_cron)?;
         let parsed_incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone)?;
+        let validated_incoming_scripts = match req.post_job_scripts {
+            Some(ref scripts) => Some(validate_and_normalize_post_job_scripts(scripts)?),
+            None => None,
+        };
 
         let now = Timestamp::now();
-        self.audited_write(|guard| {
-            let existing = guard.pipelines.get(&pipeline_id).cloned().ok_or_else(|| {
-                ServerError::NotFound {
-                    resource: "pipeline",
-                    id: pipeline_id.to_string(),
-                }
-            })?;
-
-            if let Some(active_run) = guard.find_blocking_active_run(pipeline_id) {
-                return Err(ServerError::Conflict(format!(
-                    "pipeline `{}` cannot be updated while run `{}` is {}",
-                    existing.name,
-                    active_run.id,
-                    run_status_label(active_run.status)
-                )));
-            }
-
-            let next_name = match req.name {
-                Some(name) => {
-                    let trimmed = name.trim();
-                    if trimmed.is_empty() {
-                        return Err(ServerError::Validation(
-                            "pipeline name must be non-empty".to_owned(),
-                        ));
+        let (updated, script_audit_events) = self
+            .audited_write(|guard| {
+                let existing = guard.pipelines.get(&pipeline_id).cloned().ok_or_else(|| {
+                    ServerError::NotFound {
+                        resource: "pipeline",
+                        id: pipeline_id.to_string(),
                     }
-                    if guard
-                        .pipelines
-                        .values()
-                        .any(|p| p.id != pipeline_id && p.name == trimmed)
-                    {
-                        return Err(ServerError::Conflict(format!(
-                            "pipeline `{trimmed}` already exists"
-                        )));
+                })?;
+
+                if let Some(active_run) = guard.find_blocking_active_run(pipeline_id) {
+                    return Err(ServerError::Conflict(format!(
+                        "pipeline `{}` cannot be updated while run `{}` is {}",
+                        existing.name,
+                        active_run.id,
+                        run_status_label(active_run.status)
+                    )));
+                }
+
+                let next_name = match req.name {
+                    Some(name) => {
+                        let trimmed = name.trim();
+                        if trimmed.is_empty() {
+                            return Err(ServerError::Validation(
+                                "pipeline name must be non-empty".to_owned(),
+                            ));
+                        }
+                        if guard
+                            .pipelines
+                            .values()
+                            .any(|p| p.id != pipeline_id && p.name == trimmed)
+                        {
+                            return Err(ServerError::Conflict(format!(
+                                "pipeline `{trimmed}` already exists"
+                            )));
+                        }
+                        trimmed.to_owned()
                     }
-                    trimmed.to_owned()
-                }
-                None => existing.name.clone(),
-            };
-            let next_connection_id = req.connection_id.unwrap_or(existing.connection_id);
-            let next_sink_id = req.sink_id.unwrap_or(existing.sink_id);
-            let next_policy_id = req.policy_id.unwrap_or(existing.policy_id);
-            let next_policy_version = req.policy_version.unwrap_or(existing.policy_version);
-            let next_target_mode = req.target_mode.unwrap_or(existing.target_mode);
-            let next_drift_policy = req.drift_policy.unwrap_or(existing.drift_policy);
-            let tz_updated = parsed_incoming_tz.is_some();
-            let (effective_tz_name, effective_tz) = match parsed_incoming_tz {
-                Some(None) => (None, TimeZone::UTC),
-                Some(Some((name, tz))) => (Some(name), tz),
-                None => {
-                    let tz = resolve_stored_timezone(existing.schedule_timezone.as_deref())?;
-                    (existing.schedule_timezone.clone(), tz)
-                }
-            };
-            let (next_schedule_cron, next_schedule_timezone, next_schedule_enabled, next_run_at) =
-                match parsed_incoming_cron {
+                    None => existing.name.clone(),
+                };
+                let next_connection_id = req.connection_id.unwrap_or(existing.connection_id);
+                let next_sink_id = req.sink_id.unwrap_or(existing.sink_id);
+                let next_policy_id = req.policy_id.unwrap_or(existing.policy_id);
+                let next_policy_version = req.policy_version.unwrap_or(existing.policy_version);
+                let next_target_mode = req.target_mode.unwrap_or(existing.target_mode);
+                let next_drift_policy = req.drift_policy.unwrap_or(existing.drift_policy);
+                let tz_updated = parsed_incoming_tz.is_some();
+                let (effective_tz_name, effective_tz) = match parsed_incoming_tz {
+                    Some(None) => (None, TimeZone::UTC),
+                    Some(Some((name, tz))) => (Some(name), tz),
+                    None => {
+                        let tz = resolve_stored_timezone(existing.schedule_timezone.as_deref())?;
+                        (existing.schedule_timezone.clone(), tz)
+                    }
+                };
+                let (
+                    next_schedule_cron,
+                    next_schedule_timezone,
+                    next_schedule_enabled,
+                    next_run_at,
+                ) = match parsed_incoming_cron {
                     Some(None) => (None, None, false, None),
                     Some(Some(parsed)) => {
                         let was_manual = existing.schedule_cron.is_none();
@@ -9527,79 +9560,100 @@ impl MetadataStore for InMemoryStore {
                     },
                 };
 
-            guard.validate_pipeline_write_bindings(
-                next_connection_id,
-                next_sink_id,
-                next_policy_id,
-                next_policy_version,
-                next_target_mode,
-            )?;
+                guard.validate_pipeline_write_bindings(
+                    next_connection_id,
+                    next_sink_id,
+                    next_policy_id,
+                    next_policy_version,
+                    next_target_mode,
+                )?;
 
-            let cleared_to_manual = next_schedule_cron.is_none();
-            let updated = Pipeline {
-                id: existing.id,
-                name: next_name,
-                connection_id: next_connection_id,
-                sink_id: next_sink_id,
-                policy_id: next_policy_id,
-                policy_version: next_policy_version,
-                target_mode: next_target_mode,
-                drift_policy: next_drift_policy,
-                schedule_cron: next_schedule_cron,
-                schedule_timezone: next_schedule_timezone,
-                schedule_enabled: next_schedule_enabled,
-                next_run_at,
-                last_scheduled_at: existing.last_scheduled_at,
-                consecutive_failures: existing.consecutive_failures,
-                first_failure_at: existing.first_failure_at,
-                failure_warning_sent_at: existing.failure_warning_sent_at,
-                auto_disabled_at: if cleared_to_manual {
-                    None
+                let next_post_job_scripts = validated_incoming_scripts
+                    .clone()
+                    .unwrap_or_else(|| existing.post_job_scripts.clone());
+                let script_audit_events = if validated_incoming_scripts.is_some() {
+                    diff_post_job_script_audit_events(
+                        actor,
+                        existing.id,
+                        &existing.post_job_scripts,
+                        &next_post_job_scripts,
+                    )
                 } else {
-                    existing.auto_disabled_at
-                },
-                auto_disable_reason: if cleared_to_manual {
-                    None
-                } else {
-                    existing.auto_disable_reason.clone()
-                },
-                failure_warning_count: existing.failure_warning_count,
-                failure_warning_window_hours: existing.failure_warning_window_hours,
-                failure_auto_disable_count: existing.failure_auto_disable_count,
-                failure_auto_disable_window_hours: existing.failure_auto_disable_window_hours,
-                created_by: existing.created_by,
-                created_at: existing.created_at,
-            };
-            if existing.policy_id != updated.policy_id
-                || existing.connection_id != updated.connection_id
-            {
-                guard.unindex_pipeline(&existing);
-                guard.index_pipeline(&updated);
-            }
-            guard.pipelines.insert(updated.id, updated.clone());
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "pipeline.update".to_owned(),
-                resource_kind: "pipeline".to_owned(),
-                resource_id: updated.id.to_string(),
-                metadata: json!({
-                    "name": updated.name,
-                    "policy_id": updated.policy_id,
-                    "policy_version": updated.policy_version,
-                    "connection_id": updated.connection_id,
-                    "sink_id": updated.sink_id,
-                    "target_mode": target_mode_label(updated.target_mode),
-                    "drift_policy": updated.drift_policy.as_str(),
-                    "schedule_cron": updated.schedule_cron,
-                    "schedule_timezone": updated.schedule_timezone,
-                    "schedule_enabled": updated.schedule_enabled,
-                    "next_run_at": updated.next_run_at,
-                }),
-            };
-            Ok((updated, audit_event))
-        })
-        .await
+                    Vec::new()
+                };
+
+                let cleared_to_manual = next_schedule_cron.is_none();
+                let updated = Pipeline {
+                    id: existing.id,
+                    name: next_name,
+                    connection_id: next_connection_id,
+                    sink_id: next_sink_id,
+                    policy_id: next_policy_id,
+                    policy_version: next_policy_version,
+                    target_mode: next_target_mode,
+                    drift_policy: next_drift_policy,
+                    schedule_cron: next_schedule_cron,
+                    schedule_timezone: next_schedule_timezone,
+                    schedule_enabled: next_schedule_enabled,
+                    next_run_at,
+                    last_scheduled_at: existing.last_scheduled_at,
+                    consecutive_failures: existing.consecutive_failures,
+                    first_failure_at: existing.first_failure_at,
+                    failure_warning_sent_at: existing.failure_warning_sent_at,
+                    auto_disabled_at: if cleared_to_manual {
+                        None
+                    } else {
+                        existing.auto_disabled_at
+                    },
+                    auto_disable_reason: if cleared_to_manual {
+                        None
+                    } else {
+                        existing.auto_disable_reason.clone()
+                    },
+                    failure_warning_count: existing.failure_warning_count,
+                    failure_warning_window_hours: existing.failure_warning_window_hours,
+                    failure_auto_disable_count: existing.failure_auto_disable_count,
+                    failure_auto_disable_window_hours: existing.failure_auto_disable_window_hours,
+                    post_job_scripts: next_post_job_scripts,
+                    created_by: existing.created_by,
+                    created_at: existing.created_at,
+                };
+                if existing.policy_id != updated.policy_id
+                    || existing.connection_id != updated.connection_id
+                {
+                    guard.unindex_pipeline(&existing);
+                    guard.index_pipeline(&updated);
+                }
+                guard.pipelines.insert(updated.id, updated.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "pipeline.update".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: updated.id.to_string(),
+                    metadata: json!({
+                        "name": updated.name,
+                        "policy_id": updated.policy_id,
+                        "policy_version": updated.policy_version,
+                        "connection_id": updated.connection_id,
+                        "sink_id": updated.sink_id,
+                        "target_mode": target_mode_label(updated.target_mode),
+                        "drift_policy": updated.drift_policy.as_str(),
+                        "schedule_cron": updated.schedule_cron,
+                        "schedule_timezone": updated.schedule_timezone,
+                        "schedule_enabled": updated.schedule_enabled,
+                        "next_run_at": updated.next_run_at,
+                        "post_job_script_count": updated.post_job_scripts.len(),
+                    }),
+                };
+                Ok(((updated, script_audit_events), audit_event))
+            })
+            .await?;
+
+        for event in script_audit_events {
+            self.append_audit(event).await?;
+        }
+        Ok(updated)
     }
 
     async fn delete_pipeline(
@@ -10162,6 +10216,8 @@ impl MetadataStore for InMemoryStore {
                                 finished_at: None,
                                 partitions_total,
                                 partitions_completed: 0,
+                                data_committed: false,
+                                post_job_results: Vec::new(),
                                 partitions: planned.partitions,
                             };
                             guard.insert_run(run.clone());
@@ -10351,6 +10407,8 @@ impl MetadataStore for InMemoryStore {
                     finished_at: None,
                     partitions_total,
                     partitions_completed: 0,
+                    data_committed: false,
+                    post_job_results: Vec::new(),
                     partitions: Vec::new(),
                 };
                 guard.insert_run(run.clone());
@@ -10615,14 +10673,35 @@ impl MetadataStore for InMemoryStore {
                 });
                 Err(audit_rx)
             } else {
+                let mut post_job_audit_events = Vec::new();
                 let (pipeline_id, policy_version_id, snapshot_id, key_versions, rows_in, rows_out) = {
                     let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
                         resource: "run",
                         id: run_id.to_string(),
                     })?;
-                    run.status = RunStatus::Committed;
+                    let now = Timestamp::now();
+                    for item in &req.post_job_results {
+                        let execution = build_post_job_execution(item, now);
+                        post_job_audit_events.push(post_job_execution_audit_event(
+                            actor,
+                            run.pipeline_id,
+                            run_id,
+                            &execution,
+                        ));
+                        upsert_post_job_execution(&mut run.post_job_results, execution);
+                    }
+                    let post_job_failed = run.post_job_results.iter().any(|r| {
+                        r.status == PostJobScriptStatus::Failed
+                            && r.on_failure == PostJobFailurePolicy::FailRun
+                    });
+                    run.data_committed = true;
+                    run.status = if post_job_failed {
+                        RunStatus::Failed
+                    } else {
+                        RunStatus::Committed
+                    };
                     run.commit_id = Some(req.commit_id.clone());
-                    run.finished_at = Some(Timestamp::now());
+                    run.finished_at = Some(now);
                     (
                         run.pipeline_id,
                         run.policy_version_id,
@@ -10754,16 +10833,23 @@ impl MetadataStore for InMemoryStore {
                         "commit_id": req.commit_id,
                         "compliance_report_id": report.id,
                         "rows_in": rows_in,
-                        "rows_out": rows_out
+                        "rows_out": rows_out,
+                        "data_committed": true,
+                        "final_status": final_run.status,
+                        "post_job_script_count": final_run.post_job_results.len()
                     }),
                 };
                 let audit_rx = audit_permit.enqueue(audit_event);
-                Ok((final_run, audit_rx))
+                Ok((final_run, audit_rx, post_job_audit_events))
             }
         };
         match outcome {
-            Ok((result, audit_rx)) => {
+            Ok((result, audit_rx, post_job_audit_events)) => {
                 await_audit_entry(audit_rx).await?;
+                for event in post_job_audit_events {
+                    let permit = self.reserve_audit_slot().await?;
+                    await_audit_entry(permit.enqueue(event)).await?;
+                }
                 Ok(result)
             }
             Err(audit_rx) => {
@@ -10773,6 +10859,110 @@ impl MetadataStore for InMemoryStore {
                 ))
             }
         }
+    }
+
+    async fn start_run_post_job(
+        &self,
+        actor: &AuthUser,
+        run_id: Uuid,
+        req: StartPostJobRequest,
+    ) -> Result<Run> {
+        if req.commit_id.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "commit_id must be non-empty".to_owned(),
+            ));
+        }
+        self.audited_write(|guard| {
+            let parts = guard.run_partitions_for(run_id);
+            if parts.is_empty() {
+                return Err(ServerError::NotFound {
+                    resource: "run",
+                    id: run_id.to_string(),
+                });
+            }
+            if !parts.iter().all(|p| p.status == PartitionStatus::Completed) {
+                return Err(ServerError::Conflict(
+                    "cannot enter post-job stage until all partitions are completed".to_owned(),
+                ));
+            }
+            let (pipeline_id, final_run) = {
+                let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
+                    resource: "run",
+                    id: run_id.to_string(),
+                })?;
+                if matches!(
+                    run.status,
+                    RunStatus::Committed | RunStatus::Aborted | RunStatus::Failed
+                ) {
+                    return Err(ServerError::Conflict(format!(
+                        "run `{run_id}` is already in terminal state {:?}",
+                        run.status
+                    )));
+                }
+                run.status = RunStatus::PostJob;
+                run.data_committed = true;
+                run.commit_id = Some(req.commit_id.clone());
+                let mut cloned = run.clone();
+                cloned.partitions = parts;
+                (run.pipeline_id, cloned)
+            };
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "run.post_job_start".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: run_id.to_string(),
+                metadata: json!({
+                    "pipeline_id": pipeline_id,
+                    "run_id": run_id,
+                    "commit_id": req.commit_id,
+                    "data_committed": true
+                }),
+            };
+            Ok((final_run, audit_event))
+        })
+        .await
+    }
+
+    async fn record_run_post_job_result(
+        &self,
+        actor: &AuthUser,
+        run_id: Uuid,
+        req: RecordPostJobResultRequest,
+    ) -> Result<Run> {
+        if req.script_name.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "script_name must be non-empty".to_owned(),
+            ));
+        }
+        self.audited_write(|guard| {
+            let parts = guard.run_partitions_for(run_id);
+            let (pipeline_id, execution, final_run) = {
+                let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
+                    resource: "run",
+                    id: run_id.to_string(),
+                })?;
+                if matches!(run.status, RunStatus::Committed | RunStatus::Aborted) {
+                    return Err(ServerError::Conflict(format!(
+                        "cannot record post-job result for terminal run `{run_id}` in state {:?}",
+                        run.status
+                    )));
+                }
+                if run.status != RunStatus::PostJob {
+                    run.status = RunStatus::PostJob;
+                    run.data_committed = true;
+                }
+                let execution = build_post_job_execution(&req, Timestamp::now());
+                upsert_post_job_execution(&mut run.post_job_results, execution.clone());
+                let mut cloned = run.clone();
+                cloned.partitions = parts;
+                (run.pipeline_id, execution, cloned)
+            };
+            let audit_event =
+                post_job_execution_audit_event(actor, pipeline_id, run_id, &execution);
+            Ok((final_run, audit_event))
+        })
+        .await
     }
 
     async fn abort_run(&self, actor: &AuthUser, run_id: Uuid, req: AbortRunRequest) -> Result<Run> {
@@ -10787,9 +10977,12 @@ impl MetadataStore for InMemoryStore {
                     resource: "run",
                     id: run_id.to_string(),
                 })?;
-                if run.status == RunStatus::Committed {
+                if run.status == RunStatus::Committed
+                    || run.status == RunStatus::PostJob
+                    || run.data_committed
+                {
                     return Err(ServerError::Conflict(
-                        "cannot abort an already committed run".to_owned(),
+                        "cannot abort a run whose data snapshot is already committed".to_owned(),
                     ));
                 }
                 run.status = RunStatus::Aborted;
@@ -13821,9 +14014,207 @@ fn run_status_label(status: RunStatus) -> &'static str {
         RunStatus::Planned => "planned",
         RunStatus::Running => "running",
         RunStatus::Committing => "committing",
+        RunStatus::PostJob => "post_job",
         RunStatus::Committed => "committed",
         RunStatus::Failed => "failed",
         RunStatus::Aborted => "aborted",
+    }
+}
+
+fn validate_and_normalize_post_job_scripts(
+    inputs: &[PostJobScriptInput],
+) -> Result<Vec<PostJobScript>> {
+    if inputs.len() > MAX_POST_JOB_SCRIPTS_PER_PIPELINE {
+        return Err(ServerError::Validation(format!(
+            "a pipeline may configure at most {MAX_POST_JOB_SCRIPTS_PER_PIPELINE} post-job scripts"
+        )));
+    }
+    let mut seen_names = HashSet::new();
+    let mut seen_ids = HashSet::new();
+    let mut normalized = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(ServerError::Validation(
+                "post-job script name must be non-empty".to_owned(),
+            ));
+        }
+        if name.len() > 128 {
+            return Err(ServerError::Validation(
+                "post-job script name must be at most 128 characters".to_owned(),
+            ));
+        }
+        if !seen_names.insert(name.to_ascii_lowercase()) {
+            return Err(ServerError::Validation(format!(
+                "duplicate post-job script name `{name}`"
+            )));
+        }
+        if input.sql.trim().is_empty() {
+            return Err(ServerError::Validation(format!(
+                "post-job script `{name}` SQL must be non-empty"
+            )));
+        }
+        if input.sql.len() > MAX_POST_JOB_SCRIPT_SQL_BYTES {
+            return Err(ServerError::Validation(format!(
+                "post-job script `{name}` SQL exceeds maximum size of {MAX_POST_JOB_SCRIPT_SQL_BYTES} bytes"
+            )));
+        }
+        if input.timeout_secs == 0 || input.timeout_secs > MAX_POST_JOB_SCRIPT_TIMEOUT_SECS {
+            return Err(ServerError::Validation(format!(
+                "post-job script `{name}` timeout_secs must be in 1..={MAX_POST_JOB_SCRIPT_TIMEOUT_SECS}"
+            )));
+        }
+        let id = input.id.unwrap_or_else(Uuid::new_v4);
+        if !seen_ids.insert(id) {
+            return Err(ServerError::Validation(format!(
+                "duplicate post-job script id `{id}`"
+            )));
+        }
+        normalized.push(PostJobScript {
+            id,
+            name: name.to_owned(),
+            sql: input.sql.clone(),
+            enabled: input.enabled,
+            timeout_secs: input.timeout_secs,
+            on_failure: input.on_failure,
+        });
+    }
+    Ok(normalized)
+}
+
+fn diff_post_job_script_audit_events(
+    actor: &AuthUser,
+    pipeline_id: Uuid,
+    before: &[PostJobScript],
+    after: &[PostJobScript],
+) -> Vec<AuditEvent> {
+    let before_by_id: HashMap<Uuid, (usize, &PostJobScript)> = before
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| (s.id, (idx, s)))
+        .collect();
+    let after_ids: HashSet<Uuid> = after.iter().map(|s| s.id).collect();
+    let mut events = Vec::new();
+
+    for (idx, script) in after.iter().enumerate() {
+        match before_by_id.get(&script.id) {
+            None => {
+                events.push(AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "pipeline.post_job_script.create".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: pipeline_id.to_string(),
+                    metadata: json!({
+                        "pipeline_id": pipeline_id,
+                        "script_id": script.id,
+                        "script_name": script.name,
+                        "ordinal": idx,
+                        "enabled": script.enabled,
+                        "timeout_secs": script.timeout_secs,
+                        "on_failure": script.on_failure.as_str(),
+                    }),
+                });
+            }
+            Some(&(prev_idx, prev)) if prev_idx != idx || prev != script => {
+                events.push(AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "pipeline.post_job_script.update".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: pipeline_id.to_string(),
+                    metadata: json!({
+                        "pipeline_id": pipeline_id,
+                        "script_id": script.id,
+                        "script_name": script.name,
+                        "ordinal": idx,
+                        "enabled": script.enabled,
+                        "timeout_secs": script.timeout_secs,
+                        "on_failure": script.on_failure.as_str(),
+                    }),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    for prev in before {
+        if !after_ids.contains(&prev.id) {
+            events.push(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "pipeline.post_job_script.delete".to_owned(),
+                resource_kind: "pipeline".to_owned(),
+                resource_id: pipeline_id.to_string(),
+                metadata: json!({
+                    "pipeline_id": pipeline_id,
+                    "script_id": prev.id,
+                    "script_name": prev.name,
+                }),
+            });
+        }
+    }
+
+    events
+}
+
+fn build_post_job_execution(
+    req: &RecordPostJobResultRequest,
+    now: Timestamp,
+) -> PostJobScriptExecution {
+    PostJobScriptExecution {
+        script_id: req.script_id,
+        script_name: req.script_name.trim().to_owned(),
+        destination_kind: req.destination_kind.trim().to_owned(),
+        status: req.status,
+        on_failure: req.on_failure,
+        duration_ms: req.duration_ms,
+        output_summary: req
+            .output_summary
+            .as_deref()
+            .map(unbak_core::sanitize_sql_error),
+        error_summary: req
+            .error_summary
+            .as_deref()
+            .map(unbak_core::sanitize_sql_error),
+        started_at: Some(now),
+        finished_at: Some(now),
+    }
+}
+
+fn upsert_post_job_execution(
+    list: &mut Vec<PostJobScriptExecution>,
+    execution: PostJobScriptExecution,
+) {
+    if let Some(existing) = list.iter_mut().find(|e| e.script_id == execution.script_id) {
+        *existing = execution;
+    } else {
+        list.push(execution);
+    }
+}
+
+fn post_job_execution_audit_event(
+    actor: &AuthUser,
+    pipeline_id: Option<Uuid>,
+    run_id: Uuid,
+    execution: &PostJobScriptExecution,
+) -> AuditEvent {
+    AuditEvent {
+        actor_id: Some(actor.id()),
+        actor_role: actor.primary_role_label(),
+        action: "run.post_job_script.executed".to_owned(),
+        resource_kind: "run".to_owned(),
+        resource_id: run_id.to_string(),
+        metadata: json!({
+            "pipeline_id": pipeline_id,
+            "run_id": run_id,
+            "script_id": execution.script_id,
+            "script_name": execution.script_name,
+            "destination_kind": execution.destination_kind,
+            "status": execution.status.as_str(),
+            "on_failure": execution.on_failure.as_str(),
+            "duration_ms": execution.duration_ms,
+        }),
     }
 }
 
@@ -13969,6 +14360,7 @@ mod tests {
                     drift_policy: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    post_job_scripts: Vec::new(),
                 },
             )
             .await
@@ -15729,6 +16121,7 @@ mod tests {
                     drift_policy: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    post_job_scripts: Vec::new(),
                 },
             )
             .await
@@ -15795,6 +16188,7 @@ mod tests {
                     drift_policy: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    post_job_scripts: Vec::new(),
                 },
             )
             .await
@@ -16923,6 +17317,7 @@ mod tests {
                     drift_policy: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    post_job_scripts: Vec::new(),
                 },
             )
             .await
@@ -17228,6 +17623,7 @@ mod tests {
                     commit_id: "commit-fallback".to_owned(),
                     leak_scan_passed: true,
                     fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
                 },
             )
             .await
@@ -17975,6 +18371,7 @@ mod tests {
                     commit_id: "commit-sample".to_owned(),
                     leak_scan_passed: true,
                     fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
                 },
             )
             .await
@@ -18033,6 +18430,8 @@ mod tests {
                     finished_at: Some(t0),
                     partitions_total: 1024,
                     partitions_completed: 1024,
+                    data_committed: true,
+                    post_job_results: Vec::new(),
                     partitions: Vec::new(),
                 });
             }
@@ -19091,6 +19490,7 @@ mod tests {
                     commit_id: "commit-a".to_owned(),
                     leak_scan_passed: true,
                     fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
                 },
             )
             .await
@@ -19217,6 +19617,8 @@ mod tests {
                     finished_at: None,
                     partitions_total: 1,
                     partitions_completed: 1,
+                    data_committed: false,
+                    post_job_results: Vec::new(),
                     partitions: vec![part],
                 });
             }
@@ -19400,6 +19802,8 @@ mod tests {
                     finished_at: Some(ts),
                     partitions_total: 1_024,
                     partitions_completed: 1_024,
+                    data_committed: true,
+                    post_job_results: Vec::new(),
                     partitions: stale_parts,
                 });
                 expected_newest_first.push(hist_run_id);
@@ -21342,6 +21746,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::Warn),
                     schedule_cron: None,
                     schedule_timezone: None,
+                    post_job_scripts: Vec::new(),
                 },
             )
             .await
@@ -21557,6 +21962,7 @@ mod tests {
                     commit_id: "commit-recovered-1".to_owned(),
                     leak_scan_passed: true,
                     fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
                 },
             )
             .await
@@ -21925,6 +22331,7 @@ mod tests {
                     commit_id: "commit-premature".to_owned(),
                     leak_scan_passed: true,
                     fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
                 },
             )
             .await
@@ -21980,6 +22387,7 @@ mod tests {
                     commit_id: "commit-seq-1".to_owned(),
                     leak_scan_passed: true,
                     fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
                 },
             )
             .await
@@ -22455,6 +22863,7 @@ mod tests {
                     commit_id: "commit-conc-1".to_owned(),
                     leak_scan_passed: true,
                     fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
                 },
             )
             .await
@@ -23629,6 +24038,7 @@ mod tests {
                     schedule_cron: None,
                     schedule_timezone: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
+                    post_job_scripts: Vec::new(),
                 },
             )
             .await
@@ -26410,5 +26820,317 @@ mod tests {
             readiness_elapsed < std::time::Duration::from_millis(1),
             "expected sub-millisecond O(1) readiness read, got {readiness_elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn post_job_scripts_lifecycle_conflict_and_audit() {
+        use crate::models::PartitionWriteManifest;
+
+        let store = InMemoryStore::new();
+        let operator = mk_fast_user(&store, "op-post-job", vec![Role::Operator]).await;
+        let steward = mk_fast_user(&store, "steward-post-job", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "approver-post-job", vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &operator,
+                CreateConnectionRequest {
+                    name: "pj-src-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({ "host": "localhost", "port": 5432 }),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &operator,
+                CreateSinkRequest {
+                    name: "pj-sink-ch".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({ "endpoint": "http://localhost:8123", "database": "analytics" }),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "pj-policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    description: "post-job test policy".to_owned(),
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("create policy");
+        let pv = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_single_col_policy_def(
+                        "public",
+                        "orders",
+                        "id",
+                        Some(ClassificationLabel::Public),
+                        ColumnAction::Keep,
+                    ),
+                },
+            )
+            .await
+            .expect("create policy version");
+        store
+            .submit_policy_version(&steward, policy.id, pv.version)
+            .await
+            .expect("submit policy version");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "ok".to_owned(),
+                },
+            )
+            .await
+            .expect("approve policy version");
+
+        // 1. Create pipeline with two ordered post-job scripts.
+        let pipeline = store
+            .create_pipeline(
+                &operator,
+                CreatePipelineRequest {
+                    name: "pj-pipeline".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    post_job_scripts: vec![
+                        PostJobScriptInput {
+                            id: None,
+                            name: "Refresh materialized views".to_owned(),
+                            sql: "REFRESH MATERIALIZED VIEW analytics.mv_orders;".to_owned(),
+                            enabled: true,
+                            timeout_secs: 120,
+                            on_failure: PostJobFailurePolicy::FailRun,
+                        },
+                        PostJobScriptInput {
+                            id: None,
+                            name: "Grant read roles".to_owned(),
+                            sql: "GRANT SELECT ON analytics.* TO bi_readers;".to_owned(),
+                            enabled: false,
+                            timeout_secs: 60,
+                            on_failure: PostJobFailurePolicy::WarnContinue,
+                        },
+                    ],
+                },
+            )
+            .await
+            .expect("create pipeline with post-job scripts");
+        assert_eq!(pipeline.post_job_scripts.len(), 2);
+        let first_script_id = pipeline.post_job_scripts[0].id;
+
+        // 2. Edit script 1 and delete script 2 while idle.
+        let updated = store
+            .update_pipeline(
+                &operator,
+                pipeline.id,
+                UpdatePipelineRequest {
+                    name: None,
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
+                    policy_version: None,
+                    target_mode: None,
+                    drift_policy: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    post_job_scripts: Some(vec![PostJobScriptInput {
+                        id: Some(first_script_id),
+                        name: "Refresh materialized views".to_owned(),
+                        sql: "SYSTEM RELOAD DICTIONARIES;".to_owned(),
+                        enabled: true,
+                        timeout_secs: 180,
+                        on_failure: PostJobFailurePolicy::FailRun,
+                    }]),
+                },
+            )
+            .await
+            .expect("update pipeline scripts");
+        assert_eq!(updated.post_job_scripts.len(), 1);
+        assert_eq!(updated.post_job_scripts[0].timeout_secs, 180);
+
+        // 3. Start a run, complete its partition, enter post_job, and verify update_pipeline -> 409 Conflict.
+        let run = store
+            .start_run(
+                &operator,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                },
+            )
+            .await
+            .expect("start run");
+        let leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-pj".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease partition")
+            .expect("partition");
+        store
+            .complete_partition(
+                leased.id,
+                CompletePartitionRequest {
+                    worker_id: "worker-pj".to_owned(),
+                    write_manifest: PartitionWriteManifest {
+                        partition_id: leased.partition_id.clone(),
+                        rows_in: 10,
+                        rows_out: 10,
+                        bytes_written: 128,
+                        artifact_ids: vec!["part-0".to_owned()],
+                    },
+                    lineage_edges: Vec::new(),
+                    log_entries: Vec::new(),
+                },
+            )
+            .await
+            .expect("complete partition");
+
+        let post_job_run = store
+            .start_run_post_job(
+                &operator,
+                run.id,
+                StartPostJobRequest {
+                    commit_id: "ch-commit-1".to_owned(),
+                },
+            )
+            .await
+            .expect("enter post_job");
+        assert_eq!(post_job_run.status, RunStatus::PostJob);
+        assert!(post_job_run.data_committed);
+
+        // Updating pipeline during active post_job run must return 409 Conflict.
+        let conflict = store
+            .update_pipeline(
+                &operator,
+                pipeline.id,
+                UpdatePipelineRequest {
+                    name: Some("should-fail".to_owned()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
+                    policy_version: None,
+                    target_mode: None,
+                    drift_policy: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    post_job_scripts: None,
+                },
+            )
+            .await;
+        assert!(matches!(conflict, Err(ServerError::Conflict(_))));
+
+        // Aborting a run whose data snapshot is already committed must be rejected.
+        let abort_err = store
+            .abort_run(
+                &operator,
+                run.id,
+                AbortRunRequest {
+                    reason: "late abort".to_owned(),
+                },
+            )
+            .await;
+        assert!(matches!(abort_err, Err(ServerError::Conflict(_))));
+
+        // 4. Record a failing fail_run script result and commit: data_committed stays true, status is Failed.
+        let recorded = store
+            .record_run_post_job_result(
+                &operator,
+                run.id,
+                RecordPostJobResultRequest {
+                    script_id: first_script_id,
+                    script_name: "Refresh materialized views".to_owned(),
+                    destination_kind: "clickhouse".to_owned(),
+                    status: PostJobScriptStatus::Failed,
+                    on_failure: PostJobFailurePolicy::FailRun,
+                    duration_ms: 412,
+                    output_summary: None,
+                    error_summary: Some(
+                        "ClickHouse HTTP 500 (exception code 47) at https://user:secret@ch.internal/db"
+                            .to_owned(),
+                    ),
+                },
+            )
+            .await
+            .expect("record post-job result");
+        assert_eq!(recorded.post_job_results.len(), 1);
+        let stored_err = recorded.post_job_results[0]
+            .error_summary
+            .as_deref()
+            .unwrap_or("");
+        assert!(
+            !stored_err.contains("secret"),
+            "error summary must be sanitized: {stored_err}"
+        );
+
+        let committed = store
+            .commit_run(
+                &operator,
+                run.id,
+                CommitRunRequest {
+                    commit_id: "ch-commit-1".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
+                },
+            )
+            .await
+            .expect("commit run with failed post-job script");
+        assert!(committed.data_committed);
+        assert_eq!(committed.status, RunStatus::Failed);
+        assert!(store.get_compliance_report(run.id).await.is_ok());
+
+        // 5. Verify tamper-evident audit entries exist for create, edit, delete, and execution.
+        let audit = store
+            .list_audit(AuditListParams {
+                limit: Some(100),
+                ..AuditListParams::default()
+            })
+            .await
+            .expect("list audit");
+        let actions: Vec<&str> = audit.entries.iter().map(|e| e.action.as_str()).collect();
+        assert!(actions.contains(&"pipeline.post_job_script.create"));
+        assert!(actions.contains(&"pipeline.post_job_script.update"));
+        assert!(actions.contains(&"pipeline.post_job_script.delete"));
+        assert!(actions.contains(&"run.post_job_script.executed"));
+        for entry in audit
+            .entries
+            .iter()
+            .filter(|e| e.action.contains("post_job"))
+        {
+            let serialized = serde_json::to_string(&entry.metadata).expect("serialize audit");
+            assert!(
+                !serialized.contains("SYSTEM RELOAD") && !serialized.contains("secret"),
+                "audit metadata must not leak SQL bodies or credentials: {serialized}"
+            );
+        }
     }
 }

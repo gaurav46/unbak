@@ -586,6 +586,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 2,
       partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000301',
@@ -703,6 +705,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 2,
       partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000311',
@@ -811,6 +815,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 3,
       partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000321',
@@ -947,6 +953,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 1,
       partitions_completed: 0,
+      data_committed: false,
+      post_job_results: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000331',
@@ -1024,6 +1032,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 2,
       partitions_completed: 0,
+      data_committed: false,
+      post_job_results: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000341',
@@ -2276,6 +2286,7 @@ describe('PipelinesRunsScreen', () => {
         failure_warning_window_hours: 96,
         failure_auto_disable_count: 30,
         failure_auto_disable_window_hours: 168,
+        post_job_scripts: [],
         created_by: '00000000-0000-4000-8001-000000000002',
         created_at: '2026-11-19T09:00:00Z',
       },
@@ -2301,6 +2312,7 @@ describe('PipelinesRunsScreen', () => {
         failure_warning_window_hours: 96,
         failure_auto_disable_count: 30,
         failure_auto_disable_window_hours: 168,
+        post_job_scripts: [],
         created_by: '00000000-0000-4000-8001-000000000002',
         created_at: '2026-11-14T09:00:00Z',
       },
@@ -2418,6 +2430,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 4,
       partitions_completed: 3,
+      data_committed: false,
+      post_job_results: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000401',
@@ -2742,6 +2756,8 @@ describe('PipelinesRunsScreen', () => {
       stage_id: 'stage-1',
       key_versions: {},
       partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
       partitions_total: 2,
       triggered_by: 'riley.operator',
       started_at: '2026-12-15T03:36:30Z',
@@ -3268,6 +3284,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 4,
       partitions_completed: 4,
+      data_committed: false,
+      post_job_results: [],
       partitions: [],
       rows_in: 1000,
       rows_out: 1000,
@@ -3384,6 +3402,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 4,
       partitions_completed: 4,
+      data_committed: false,
+      post_job_results: [],
       partitions: [],
       rows_in: 100,
       rows_out: 100,
@@ -3649,6 +3669,8 @@ describe('PipelinesRunsScreen', () => {
       rows_out: 100,
       bytes_written: 4096,
       partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -3884,5 +3906,160 @@ describe('PipelinesRunsScreen', () => {
     await user.click(within(dialog).getByRole('button', { name: /^clone pipeline$/i }));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(capturedCloneBody).toHaveProperty('target_mode', 'raw');
+  });
+
+  it('allows operators to add, reorder, disable, and save post-job SQL scripts in EditPipelineForm', async () => {
+    const user = userEvent.setup();
+    let capturedPatchBody: Record<string, unknown> | null = null;
+    server.use(
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}`, async ({ request }) => {
+        capturedPatchBody = (await request.clone().json()) as Record<string, unknown>;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const editBtn = await screen.findByRole('button', {
+      name: /edit clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(editBtn);
+
+    const form = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(within(form).getByText('Refresh Materialized Views')).toBeInTheDocument();
+    expect(within(form).getByText('Grant Analytics Read Role')).toBeInTheDocument();
+
+    // Move script 2 above script 1.
+    await user.click(within(form).getByRole('button', { name: /move script 2 up/i }));
+
+    // Add a 3rd script.
+    await user.click(within(form).getByRole('button', { name: /add script/i }));
+    const nameInputs = within(form).getAllByLabelText(/script name/i);
+    const lastNameInput = nameInputs[nameInputs.length - 1]!;
+    await user.type(lastNameInput, 'Analyze Partition Stats');
+    const sqlInputs = within(form).getAllByLabelText(/sql statements/i);
+    const lastSqlInput = sqlInputs[sqlInputs.length - 1]!;
+    await user.type(lastSqlInput, 'OPTIMIZE TABLE analytics.encounters FINAL;');
+
+    await user.click(within(form).getByRole('button', { name: /save changes/i }));
+    await waitFor(() => expect(capturedPatchBody).not.toBeNull());
+
+    const scripts = (capturedPatchBody as unknown as { post_job_scripts: Array<{ name: string }> })
+      .post_job_scripts;
+    expect(scripts.map((s) => s.name)).toEqual([
+      'Grant Analytics Read Role',
+      'Refresh Materialized Views',
+      'Analyze Partition Stats',
+    ]);
+  });
+
+  it('renders Post-Job Scripts tab and separates data commit status from post-job failure in RunDetail', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-8000-000000009955';
+    const postJobFailedRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8000-000000000302',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      stage_id: 'stage-9955',
+      commit_id: 'commit-9955',
+      key_versions: { phi_key_v1: 3 },
+      rows_in: 1200,
+      rows_out: 1200,
+      bytes_written: 65536,
+      triggered_by: '00000000-0000-4000-8000-000000000002',
+      started_at: '2026-12-10T10:00:00Z',
+      finished_at: '2026-12-10T10:01:05Z',
+      partitions_total: 1,
+      partitions_completed: 1,
+      data_committed: true,
+      post_job_results: [
+        {
+          script_id: '00000000-0000-4000-8000-000000009101',
+          script_name: 'Refresh Materialized Views',
+          destination_kind: 'clickhouse',
+          status: 'succeeded',
+          on_failure: 'fail_run',
+          duration_ms: 420,
+          output_summary: 'Executed 2 statements cleanly.',
+          error_summary: null,
+          started_at: '2026-12-10T10:01:00Z',
+          finished_at: '2026-12-10T10:01:01Z',
+        },
+        {
+          script_id: '00000000-0000-4000-8000-000000009102',
+          script_name: 'Grant Analytics Read Role',
+          destination_kind: 'clickhouse',
+          status: 'failed',
+          on_failure: 'fail_run',
+          duration_ms: 1250,
+          output_summary: null,
+          error_summary: 'ClickHouse HTTP 403 (exception code 497)',
+          started_at: '2026-12-10T10:01:01Z',
+          finished_at: '2026-12-10T10:01:02Z',
+        },
+      ],
+      partitions: [
+        {
+          id: '00000000-0000-4000-8000-000000009956',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-1',
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'dbo.Patients#0',
+            rows_in: 1200,
+            rows_out: 1200,
+            bytes_written: 65536,
+            artifact_ids: ['part-0'],
+          },
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({
+          runs: [postJobFailedRun],
+          total: 1,
+          limit: 50,
+          offset: 0,
+          has_more: false,
+        }),
+      ),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(postJobFailedRun)),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    const runArticle = await screen.findByRole('article', { name: `Run ${runId}` });
+
+    // Banner clearly separates committed data snapshot from post-job script failure.
+    expect(
+      within(runArticle).getByText(/data snapshot committed — post-job sql stage failed/i),
+    ).toBeInTheDocument();
+
+    // Open the Post-Job Scripts tab and verify table rows.
+    await user.click(within(runArticle).getByRole('tab', { name: /post-job scripts \(2\)/i }));
+    expect(within(runArticle).getByText('Committed (Preserved)')).toBeInTheDocument();
+    expect(within(runArticle).getByText('Refresh Materialized Views')).toBeInTheDocument();
+    expect(within(runArticle).getByText('Executed 2 statements cleanly.')).toBeInTheDocument();
+    expect(within(runArticle).getByText('Grant Analytics Read Role')).toBeInTheDocument();
+    expect(
+      within(runArticle).getByText('ClickHouse HTTP 403 (exception code 497)'),
+    ).toBeInTheDocument();
   });
 });

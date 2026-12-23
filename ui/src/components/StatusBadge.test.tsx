@@ -3,12 +3,14 @@ import { describe, expect, it } from 'vitest';
 import type {
   ClassificationLabel,
   PolicyVersionState,
+  PostJobScriptStatus,
   RunStatus,
   SuggestionStatus,
 } from '../api/types';
 import {
   ClassificationBadge,
   PolicyStateBadge,
+  PostJobScriptStatusBadge,
   RunStatusBadge,
   SuggestionStatusBadge,
 } from './StatusBadge';
@@ -50,11 +52,24 @@ describe('StatusBadge components', () => {
     ['planned', 'Planned'],
     ['running', 'Running'],
     ['committing', 'Committing'],
+    ['post_job', 'Post-Job SQL'],
     ['committed', 'Committed'],
     ['failed', 'Failed'],
     ['aborted', 'Aborted'],
   ])('renders RunStatusBadge for %s as %s', (status, expectedText) => {
     render(<RunStatusBadge status={status} />);
+    expect(screen.getByText(expectedText)).toBeInTheDocument();
+  });
+
+  it.each<[PostJobScriptStatus, string]>([
+    ['pending', 'Pending'],
+    ['running', 'Running'],
+    ['succeeded', 'Succeeded'],
+    ['warned', 'Warned'],
+    ['failed', 'Failed'],
+    ['skipped', 'Skipped'],
+  ])('renders PostJobScriptStatusBadge for %s as %s', (status, expectedText) => {
+    render(<PostJobScriptStatusBadge status={status} />);
     expect(screen.getByText(expectedText)).toBeInTheDocument();
   });
 

@@ -1226,6 +1226,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/runs/{id}/post-job": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Transition a run into post_job after sink data commit succeeds (runs:execute) */
+        post: operations["startRunPostJob"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/runs/{id}/post-job/results": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record a sanitized post-job SQL script execution result and audit entry (runs:execute) */
+        post: operations["recordRunPostJobResult"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/runs/{id}/retry-failed": {
         parameters: {
             query?: never;
@@ -2049,6 +2083,7 @@ export interface components {
             commit_id: string;
             fuzzy_pages_measured?: number;
             leak_scan_passed: boolean;
+            post_job_results?: components["schemas"]["RecordPostJobResultRequest"][];
         };
         CompleteDiscoveryJobRequest: {
             backup_lsn?: string | null;
@@ -2182,6 +2217,7 @@ export interface components {
             /** Format: uuid */
             policy_id: string;
             policy_version: number;
+            post_job_scripts?: components["schemas"]["PostJobScriptInput"][];
             schedule_cron?: string | null;
             schedule_timezone?: string | null;
             /** Format: uuid */
@@ -2589,6 +2625,7 @@ export interface components {
             /** Format: uuid */
             policy_id: string;
             policy_version: number;
+            post_job_scripts: components["schemas"]["PostJobScript"][];
             schedule_cron?: string | null;
             schedule_enabled: boolean;
             schedule_timezone?: string | null;
@@ -2763,6 +2800,43 @@ export interface components {
             submitted_at?: string | null;
             version: number;
         };
+        /** @enum {string} */
+        PostJobFailurePolicy: "fail_run" | "warn_continue";
+        PostJobScript: {
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            on_failure: components["schemas"]["PostJobFailurePolicy"];
+            sql: string;
+            timeout_secs: number;
+        };
+        PostJobScriptExecution: {
+            destination_kind: string;
+            duration_ms: number;
+            error_summary?: string | null;
+            /** Format: date-time */
+            finished_at?: string | null;
+            on_failure: components["schemas"]["PostJobFailurePolicy"];
+            output_summary?: string | null;
+            /** Format: uuid */
+            script_id: string;
+            script_name: string;
+            /** Format: date-time */
+            started_at?: string | null;
+            status: components["schemas"]["PostJobScriptStatus"];
+        };
+        PostJobScriptInput: {
+            enabled?: boolean;
+            /** Format: uuid */
+            id?: string | null;
+            name: string;
+            on_failure?: components["schemas"]["PostJobFailurePolicy"];
+            sql: string;
+            timeout_secs?: number;
+        };
+        /** @enum {string} */
+        PostJobScriptStatus: "pending" | "running" | "succeeded" | "warned" | "failed" | "skipped";
         PqcChallengeResponse: {
             challenge: string;
             /** Format: date-time */
@@ -2919,6 +2993,17 @@ export interface components {
             table_ref: string;
             v1_action: string;
         };
+        RecordPostJobResultRequest: {
+            destination_kind: string;
+            duration_ms?: number;
+            error_summary?: string | null;
+            on_failure?: components["schemas"]["PostJobFailurePolicy"];
+            output_summary?: string | null;
+            /** Format: uuid */
+            script_id: string;
+            script_name: string;
+            status: components["schemas"]["PostJobScriptStatus"];
+        };
         ReportProbeProgressRequest: {
             steps: components["schemas"]["ProbeStepResult"][];
             worker_id: string;
@@ -3006,6 +3091,7 @@ export interface components {
         Run: {
             bytes_written: number;
             commit_id?: string | null;
+            data_committed: boolean;
             /** Format: date-time */
             finished_at?: string | null;
             /** Format: uuid */
@@ -3021,6 +3107,7 @@ export interface components {
             pipeline_name?: string | null;
             /** Format: uuid */
             policy_version_id: string;
+            post_job_results: components["schemas"]["PostJobScriptExecution"][];
             read_mode: components["schemas"]["PlannedReadMode"];
             rows_in: number;
             rows_out: number;
@@ -3094,7 +3181,7 @@ export interface components {
             write_manifest?: components["schemas"]["PartitionWriteManifest"] | null;
         };
         /** @enum {string} */
-        RunStatus: "planned" | "running" | "committing" | "committed" | "failed" | "aborted";
+        RunStatus: "planned" | "running" | "committing" | "post_job" | "committed" | "failed" | "aborted";
         SchemaChange: {
             affected_policies: components["schemas"]["AffectedPolicyRef"][];
             affected_policy_ids: string[];
@@ -3189,6 +3276,9 @@ export interface components {
             /** Format: uuid */
             id: string;
             snapshot_key: string;
+        };
+        StartPostJobRequest: {
+            commit_id: string;
         };
         StartRunRequest: {
             partition_count?: number | null;
@@ -3306,6 +3396,7 @@ export interface components {
             /** Format: uuid */
             policy_id?: string;
             policy_version?: number;
+            post_job_scripts?: components["schemas"]["PostJobScriptInput"][];
             schedule_cron?: string | null;
             schedule_timezone?: string | null;
             /** Format: uuid */
@@ -10060,6 +10151,164 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    startRunPostJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartPostJobRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Run"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    recordRunPostJobResult: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecordPostJobResultRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Run"];
                 };
             };
             /** @description Unauthorized */

@@ -2,6 +2,7 @@
 //! validation/commit helpers.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use arrow_schema::SchemaRef;
 
@@ -97,6 +98,99 @@ pub struct CommitInfo {
     pub total_rows: u64,
     /// Total bytes published across all committed partitions.
     pub total_bytes: u64,
+}
+
+/// Request passed to [`crate::Sink::execute_post_commit_sql`] after [`crate::Sink::commit`]
+/// succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostCommitSqlRequest {
+    /// Human-readable script name for diagnostics and audit metadata.
+    pub script_name: String,
+    /// SQL text to execute against the destination.
+    pub sql: String,
+    /// Per-script execution timeout budget.
+    pub timeout: Duration,
+    /// Sink commit identifier returned by [`crate::Sink::commit`].
+    pub commit_id: String,
+}
+
+/// Sanitized, value-free outcome returned by [`crate::Sink::execute_post_commit_sql`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostCommitSqlOutcome {
+    /// Short value-free execution summary suitable for run details and logs.
+    pub summary: String,
+    /// Optional row count reported by the destination (never raw row data).
+    pub rows_affected: Option<u64>,
+}
+
+/// Maximum byte length of a sanitized SQL error summary surfaced to logs and the UI.
+pub const MAX_SANITIZED_SQL_ERROR_LEN: usize = 256;
+
+/// Sanitize a raw SQL execution error so logs, API responses, and UI banners never expose
+/// destination row values, single-quoted literals, credentials, or unbounded error text.
+#[must_use]
+pub fn sanitize_sql_error(raw: &str) -> String {
+    // 1. Replace single-quoted SQL literals ('...' including escaped '') with '<redacted>'.
+    let mut scrubbed = String::with_capacity(raw.len().min(MAX_SANITIZED_SQL_ERROR_LEN));
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            scrubbed.push_str("'<redacted>'");
+            while let Some(inner) = chars.next() {
+                if inner == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        let _ = chars.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else if ch.is_control() {
+            scrubbed.push(' ');
+        } else {
+            scrubbed.push(ch);
+        }
+    }
+
+    // 2. Redact credential-bearing tokens (URLs with userinfo, password=/token=/key=/secret=).
+    let mut tokens: Vec<String> = Vec::new();
+    for token in scrubbed.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if (lower.contains("://") && token.contains('@'))
+            || lower.starts_with("password=")
+            || lower.starts_with("passwd=")
+            || lower.starts_with("token=")
+            || lower.starts_with("secret=")
+            || lower.starts_with("api_key=")
+            || lower.starts_with("x-clickhouse-key")
+        {
+            tokens.push("<redacted>".to_owned());
+        } else {
+            tokens.push(token.to_owned());
+        }
+    }
+
+    let joined = tokens.join(" ");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        return "SQL execution failed".to_owned();
+    }
+
+    if trimmed.len() <= MAX_SANITIZED_SQL_ERROR_LEN {
+        return trimmed.to_owned();
+    }
+
+    let mut cut = 0usize;
+    let max_prefix = MAX_SANITIZED_SQL_ERROR_LEN.saturating_sub(3);
+    for (idx, ch) in trimmed.char_indices() {
+        let next_end = idx.saturating_add(ch.len_utf8());
+        if next_end > max_prefix {
+            break;
+        }
+        cut = next_end;
+    }
+    let prefix = trimmed.get(..cut).unwrap_or("");
+    format!("{prefix}...")
 }
 
 /// Validated partition commit tallies produced by [`validate_commit_writes`].
@@ -615,5 +709,25 @@ mod tests {
                 .to_string()
                 .contains("total_bytes counter overflow")
         );
+    }
+
+    #[test]
+    fn sanitize_sql_error_scrubs_literals_credentials_and_truncates() {
+        let raw = "Binder Error: Duplicate key 'alice@example.com' for '123-45-6789' on https://admin:topsecret@db.example.com:8123/default password=hunter2\nsecond line";
+        let clean = sanitize_sql_error(raw);
+        assert!(!clean.contains("alice@example.com"));
+        assert!(!clean.contains("123-45-6789"));
+        assert!(!clean.contains("topsecret"));
+        assert!(!clean.contains("hunter2"));
+        assert!(!clean.contains('\n'));
+        assert!(clean.contains("'<redacted>'"));
+        assert!(clean.contains("<redacted>"));
+
+        let long = "x".repeat(MAX_SANITIZED_SQL_ERROR_LEN + 100);
+        let truncated = sanitize_sql_error(&long);
+        assert!(truncated.len() <= MAX_SANITIZED_SQL_ERROR_LEN);
+        assert!(truncated.ends_with("..."));
+
+        assert_eq!(sanitize_sql_error("   \n\t  "), "SQL execution failed");
     }
 }

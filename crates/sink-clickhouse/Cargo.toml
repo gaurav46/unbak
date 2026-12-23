@@ -16,7 +16,7 @@ arrow-schema.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 reqwest.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 tokio-util.workspace = true
 tracing.workspace = true
 unbak-core.workspace = true

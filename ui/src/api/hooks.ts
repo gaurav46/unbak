@@ -1074,7 +1074,7 @@ export function useStartRun() {
   });
 }
 
-const ACTIVE_RUN_STATUSES: readonly RunStatus[] = ['planned', 'running', 'committing'];
+const ACTIVE_RUN_STATUSES: readonly RunStatus[] = ['planned', 'running', 'committing', 'post_job'];
 
 export function isRunActive(run: Pick<Run, 'status'>): boolean {
   return ACTIVE_RUN_STATUSES.includes(run.status);

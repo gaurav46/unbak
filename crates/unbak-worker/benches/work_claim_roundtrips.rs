@@ -163,6 +163,7 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
                 schedule_cron: None,
                 schedule_timezone: None,
                 drift_policy: None,
+                post_job_scripts: Vec::new(),
             },
         )
         .await

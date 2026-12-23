@@ -136,6 +136,7 @@ pub async fn setup_bench_pipeline(
                 drift_policy: None,
                 schedule_cron: None,
                 schedule_timezone: None,
+                post_job_scripts: Vec::new(),
             },
         )
         .await

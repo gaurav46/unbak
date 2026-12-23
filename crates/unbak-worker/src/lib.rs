@@ -14,6 +14,7 @@ pub mod discovery;
 pub mod error;
 pub mod lineage;
 pub(crate) mod local_path;
+pub mod post_job;
 pub mod probes;
 pub mod runner;
 pub mod subset;
@@ -27,6 +28,10 @@ pub use discovery::{
 };
 pub use error::{Result, WorkerError};
 pub use lineage::{PartitionExecutionReport, PartitionStats};
+pub use post_job::{
+    PostJobExecutionSummary, PostJobFailurePolicy, PostJobScriptOutcome, PostJobScriptSpec,
+    PostJobScriptStatus, execute_post_job_scripts,
+};
 pub use probes::{
     DEFAULT_MAX_CONCURRENT_PROBES, WORKER_PROBE_TIMEOUT, WorkerProbeRuntime, execute_probe_job,
     poll_probe_once,

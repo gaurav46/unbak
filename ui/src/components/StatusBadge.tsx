@@ -15,6 +15,7 @@ import {
 import type {
   ClassificationLabel,
   PolicyVersionState,
+  PostJobScriptStatus,
   RunStatus,
   SuggestionStatus,
 } from '../api/types';
@@ -98,6 +99,7 @@ const RUN_STATUS_STYLE: Record<RunStatus, [Tone, LucideIcon, string]> = {
   planned: ['slate', Clock, 'Planned'],
   running: ['indigo', Play, 'Running'],
   committing: ['indigo', Play, 'Committing'],
+  post_job: ['sky', Play, 'Post-Job SQL'],
   committed: ['emerald', CheckCircle2, 'Committed'],
   failed: ['rose', XCircle, 'Failed'],
   aborted: ['slate', Ban, 'Aborted'],
@@ -105,6 +107,24 @@ const RUN_STATUS_STYLE: Record<RunStatus, [Tone, LucideIcon, string]> = {
 
 export function RunStatusBadge({ status }: { status: RunStatus }) {
   const [tone, icon, text] = RUN_STATUS_STYLE[status];
+  return (
+    <Badge tone={tone} icon={icon}>
+      {text}
+    </Badge>
+  );
+}
+
+const POST_JOB_STATUS_STYLE: Record<PostJobScriptStatus, [Tone, LucideIcon, string]> = {
+  pending: ['slate', Clock, 'Pending'],
+  running: ['sky', Play, 'Running'],
+  succeeded: ['emerald', CheckCircle2, 'Succeeded'],
+  warned: ['amber', AlertTriangle, 'Warned'],
+  failed: ['rose', XCircle, 'Failed'],
+  skipped: ['slate', Ban, 'Skipped'],
+};
+
+export function PostJobScriptStatusBadge({ status }: { status: PostJobScriptStatus }) {
+  const [tone, icon, text] = POST_JOB_STATUS_STYLE[status];
   return (
     <Badge tone={tone} icon={icon}>
       {text}

@@ -94,6 +94,11 @@ export type ApprovalRecord = Schemas['ApprovalRecord'];
 export type ApprovalDecisionRequest = Schemas['ApprovalDecisionRequest'];
 
 export type Pipeline = Schemas['Pipeline'];
+export type PostJobFailurePolicy = Schemas['PostJobFailurePolicy'];
+export type PostJobScript = Schemas['PostJobScript'];
+export type PostJobScriptInput = Schemas['PostJobScriptInput'];
+export type PostJobScriptStatus = Schemas['PostJobScriptStatus'];
+export type PostJobScriptExecution = Schemas['PostJobScriptExecution'];
 export type PipelineScheduleStatus = Schemas['PipelineScheduleStatus'];
 export type CreatePipelineRequest = Schemas['CreatePipelineRequest'];
 export type ClonePipelineRequest = Schemas['ClonePipelineRequest'];
