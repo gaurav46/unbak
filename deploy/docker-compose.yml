@@ -52,6 +52,7 @@ services:
       - ../migrations/0017_discovery_jobs_cancelled_status.up.sql:/docker-entrypoint-initdb.d/0017_discovery_jobs_cancelled_status.up.sql:ro
       - ../migrations/0018_api_token_scopes_and_last_used.up.sql:/docker-entrypoint-initdb.d/0018_api_token_scopes_and_last_used.up.sql:ro
       - ../migrations/0019_run_partition_timing.up.sql:/docker-entrypoint-initdb.d/0019_run_partition_timing.up.sql:ro
+      - ../migrations/0020_pipeline_post_job_scripts.up.sql:/docker-entrypoint-initdb.d/0020_pipeline_post_job_scripts.up.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${UNBAK_PG_USER:-unbak_dev} -d ${UNBAK_PG_DB:-unbak}"]
       interval: 5s

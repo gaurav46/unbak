@@ -100,11 +100,17 @@ import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PermissionNotice } from '../components/PermissionNotice';
+import {
+  PostJobScriptsEditor,
+  draftsToPostJobScriptInputs,
+  postJobScriptsToDrafts,
+  type PostJobScriptDraft,
+} from '../components/PostJobScriptsEditor';
 import { ProgressBar, type ProgressBarTone } from '../components/ProgressBar';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { StageHandoffBar } from '../components/StageHandoffBar';
-import { RunStatusBadge } from '../components/StatusBadge';
+import { PostJobScriptStatusBadge, RunStatusBadge } from '../components/StatusBadge';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
@@ -150,6 +156,7 @@ const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
   'planned',
   'running',
   'committing',
+  'post_job',
   'committed',
   'failed',
   'aborted',
@@ -2633,6 +2640,9 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   );
   const [scheduleCron, setScheduleCron] = useState(pipeline.schedule_cron ?? '');
   const [scheduleTimezone, setScheduleTimezone] = useState(pipeline.schedule_timezone ?? 'UTC');
+  const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>(() =>
+    postJobScriptsToDrafts(pipeline.post_job_scripts ?? []),
+  );
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -2674,6 +2684,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
           drift_policy: driftPolicy,
           schedule_cron: trimmedCron || null,
           schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
+          post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
         },
       },
       {
@@ -2768,6 +2779,17 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
               setScheduleTimezone(nextTimezone);
               setError(null);
             }}
+          />
+        </div>
+        <div className="sm:col-span-2">
+          <PostJobScriptsEditor
+            idPrefix={`edit-pipeline-${pipeline.id}`}
+            scripts={postJobScripts}
+            onChange={(next) => {
+              setPostJobScripts(next);
+              setError(null);
+            }}
+            disabled={update.isPending}
           />
         </div>
       </div>
@@ -3063,6 +3085,7 @@ function CreatePipelineForm({
   const [cron, setCron] = useState('');
   const [scheduleTimezone, setScheduleTimezone] = useState('UTC');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
+  const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>([]);
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -3109,6 +3132,7 @@ function CreatePipelineForm({
         ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
         schedule_cron: trimmedCron || null,
         schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
+        post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
       },
       { onSuccess: onDone, onError: (err) => setError(errorMessage(err)) },
     );
@@ -3313,6 +3337,17 @@ function CreatePipelineForm({
           Unable to load approved versions: {errorMessage(approvedVersionsQuery.error)}
         </div>
       )}
+      <div className="sm:col-span-2">
+        <PostJobScriptsEditor
+          idPrefix="create-pipeline"
+          scripts={postJobScripts}
+          onChange={(next) => {
+            setPostJobScripts(next);
+            setError(null);
+          }}
+          disabled={create.isPending}
+        />
+      </div>
       <p className="sm:col-span-2 text-slate-500">
         The source connection, sink, and target mode come from the selected policy.
       </p>
@@ -3933,14 +3968,14 @@ function RunDetail({
   const announce = useLiveAnnounce();
   const runQuery = useRun(runId);
   const run = runQuery.data;
-  const committed = run?.status === 'committed';
+  const committed = run?.status === 'committed' || Boolean(run?.data_committed);
   const canRerunStatus = run?.status === 'failed' || run?.status === 'aborted';
   const reportQuery = useComplianceReport(runId, committed);
   const lineageQuery = useRunLineage(runId, committed);
   const rerun = useStartRun();
   const { mutate: mutateRetryFailed, isPending: isRetryFailedPending } = useRetryFailedPartitions();
   const downloadLogs = useDownloadRunLogs();
-  const [activeTab, setActiveTab] = useState<'partitions' | 'logs'>('partitions');
+  const [activeTab, setActiveTab] = useState<'partitions' | 'logs' | 'post_job'>('partitions');
   const [rerunError, setRerunError] = useState<string | null>(null);
   const [retryError, setRetryError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
@@ -4157,7 +4192,10 @@ function RunDetail({
     );
   };
 
-  const detailTabs: readonly TabItem<'partitions' | 'logs'>[] = [
+  const postJobResults = run.post_job_results ?? [];
+  const postJobFailedCount = postJobResults.filter((r) => r.status === 'failed').length;
+  const postJobWarnedCount = postJobResults.filter((r) => r.status === 'warned').length;
+  const detailTabs: readonly TabItem<'partitions' | 'logs' | 'post_job'>[] = [
     {
       id: 'partitions',
       label:
@@ -4166,6 +4204,7 @@ function RunDetail({
           : `Tables & Partitions (${total})`,
     },
     { id: 'logs', label: 'Job Log' },
+    { id: 'post_job', label: `Post-Job Scripts (${postJobResults.length})` },
   ];
 
   return (
@@ -4286,6 +4325,38 @@ function RunDetail({
             )}
           </div>
         </div>
+
+        {run.data_committed && run.status === 'failed' && (
+          <div
+            role="status"
+            className="flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+            <div>
+              <p className="font-semibold">
+                Data snapshot committed — post-job SQL stage failed ({postJobFailedCount}{' '}
+                {postJobFailedCount === 1 ? 'script' : 'scripts'})
+              </p>
+              <p className="mt-0.5 text-amber-900">
+                Committed destination data was preserved and was not rolled back. Inspect the
+                Post-Job Scripts tab for sanitized error details.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {run.data_committed && run.status === 'committed' && postJobWarnedCount > 0 && (
+          <div
+            role="status"
+            className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50/80 px-3.5 py-2 text-xs text-amber-950"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+            <span>
+              Data snapshot committed with {postJobWarnedCount} post-job script{' '}
+              {postJobWarnedCount === 1 ? 'warning' : 'warnings'} (warn &amp; continue policy).
+            </span>
+          </div>
+        )}
 
         {run.status === 'running' && failedPartitionsCount > 0 && (
           <div
@@ -4710,13 +4781,100 @@ function RunDetail({
               </ScrollableRegion>
                 )}
               </div>
-            ) : (
+            ) : tabId === 'logs' ? (
               <JobLogPanel key={run.id} run={run} />
+            ) : (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-slate-800">Data Commit Status:</span>
+                    <span
+                      className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                        run.data_committed
+                          ? 'bg-emerald-100 text-emerald-900'
+                          : 'bg-slate-200 text-slate-700'
+                      }`}
+                    >
+                      {run.data_committed ? 'Committed (Preserved)' : 'Not Yet Committed'}
+                    </span>
+                  </div>
+                  <span className="text-slate-600">
+                    {postJobResults.length}{' '}
+                    {postJobResults.length === 1 ? 'script recorded' : 'scripts recorded'}
+                  </span>
+                </div>
+
+                {postJobResults.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50/50 px-4 py-6 text-center text-xs text-slate-600">
+                    No post-job SQL scripts were executed for this run.
+                  </div>
+                ) : (
+                  <ScrollableRegion
+                    ariaLabel="Post-job script executions table"
+                    className="rounded-lg border border-slate-200"
+                  >
+                    <table className="min-w-full text-left text-xs">
+                      <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
+                        <tr>
+                          <th scope="col" className="px-3 py-2">
+                            Script Name
+                          </th>
+                          <th scope="col" className="px-3 py-2">
+                            Destination
+                          </th>
+                          <th scope="col" className="px-3 py-2">
+                            Status
+                          </th>
+                          <th scope="col" className="px-3 py-2 text-right">
+                            Duration
+                          </th>
+                          <th scope="col" className="px-3 py-2">
+                            Output / Error Summary
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {postJobResults.map((item) => (
+                          <tr key={item.script_id} className="align-top">
+                            <td className="px-3 py-2.5 font-medium text-slate-900">
+                              <div>{item.script_name}</div>
+                              <div className="mt-0.5 text-[11px] font-normal text-slate-500">
+                                Policy:{' '}
+                                {item.on_failure === 'fail_run' ? 'Fail run' : 'Warn & continue'}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2.5 text-slate-700">{item.destination_kind}</td>
+                            <td className="px-3 py-2.5">
+                              <PostJobScriptStatusBadge status={item.status} />
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono text-slate-700">
+                              {item.duration_ms >= 1000
+                                ? `${(item.duration_ms / 1000).toFixed(1)}s`
+                                : `${item.duration_ms}ms`}
+                            </td>
+                            <td className="px-3 py-2.5 text-slate-700">
+                              {item.error_summary ? (
+                                <span className="font-mono text-[11px] text-rose-700">
+                                  {item.error_summary}
+                                </span>
+                              ) : item.output_summary ? (
+                                <span>{item.output_summary}</span>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </ScrollableRegion>
+                )}
+              </div>
             )
           }
         />
 
-        {canExecute && isRunActive(run) && (
+        {canExecute && isRunActive(run) && !run.data_committed && (
           <RunAbortControls
             key={run.id}
             runId={run.id}

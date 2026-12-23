@@ -41,17 +41,18 @@ use crate::models::{
     PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
     PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
     PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
     ReportProbeProgressRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
     ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
     RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
     RunLogLevel, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
     SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, TransformParams, TransformPresetRecord, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, TransformParams, TransformPresetRecord,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest,
+    UserProfile,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -1660,6 +1661,24 @@ pub trait MetadataStore: Send + Sync {
         actor: &AuthUser,
         run_id: Uuid,
         req: CommitRunRequest,
+    ) -> Result<Run>;
+
+    /// Transition a run into [`RunStatus::PostJob`] immediately after `sink.commit` succeeds,
+    /// recording `commit_id` and `data_committed = true` while post-job SQL scripts execute.
+    async fn start_run_post_job(
+        &self,
+        actor: &AuthUser,
+        run_id: Uuid,
+        req: StartPostJobRequest,
+    ) -> Result<Run>;
+
+    /// Record a post-job SQL script execution result for a run, appending a tamper-evident audit
+    /// entry and transitioning the run to `Failed` when a `fail_run` script fails.
+    async fn record_run_post_job_result(
+        &self,
+        actor: &AuthUser,
+        run_id: Uuid,
+        req: RecordPostJobResultRequest,
     ) -> Result<Run>;
 
     /// Abort a run before commit and append an audit entry.

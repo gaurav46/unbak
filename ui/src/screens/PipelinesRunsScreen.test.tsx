@@ -5395,6 +5395,8 @@ describe('PipelinesRunsScreen', () => {
     expect(
       await screen.findByRole('heading', { level: 1, name: /users & access/i }),
     ).toBeInTheDocument();
+  });
+}
 
   it('renders collapsible per-table rollups sorted failed-first with partition durations, tooltips, table retry, and throughput', async () => {
     const runId = '9f4a21c8-0000-4000-800c-0000000007a1';
@@ -5616,4 +5618,161 @@ describe('PipelinesRunsScreen', () => {
     // Missing started_at/finished_at renders plain dash without errors.
     expect(within(partsTable).getAllByText('—').length).toBeGreaterThanOrEqual(1);
   });
+}
+
+  it('allows operators to add, reorder, disable, and save post-job SQL scripts in EditPipelineForm', async () => {
+    const user = userEvent.setup();
+    let capturedPatchBody: Record<string, unknown> | null = null;
+    server.use(
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}`, async ({ request }) => {
+        capturedPatchBody = (await request.clone().json()) as Record<string, unknown>;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const editBtn = await screen.findByRole('button', {
+      name: /edit clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(editBtn);
+
+    const form = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(within(form).getByText('Refresh Materialized Views')).toBeInTheDocument();
+    expect(within(form).getByText('Grant Analytics Read Role')).toBeInTheDocument();
+
+    // Move script 2 above script 1.
+    await user.click(within(form).getByRole('button', { name: /move script 2 up/i }));
+
+    // Add a 3rd script.
+    await user.click(within(form).getByRole('button', { name: /add script/i }));
+    const nameInputs = within(form).getAllByLabelText(/script name/i);
+    const lastNameInput = nameInputs[nameInputs.length - 1]!;
+    await user.type(lastNameInput, 'Analyze Partition Stats');
+    const sqlInputs = within(form).getAllByLabelText(/sql statements/i);
+    const lastSqlInput = sqlInputs[sqlInputs.length - 1]!;
+    await user.type(lastSqlInput, 'OPTIMIZE TABLE analytics.encounters FINAL;');
+
+    await user.click(within(form).getByRole('button', { name: /save changes/i }));
+    await waitFor(() => expect(capturedPatchBody).not.toBeNull());
+
+    const scripts = (capturedPatchBody as unknown as { post_job_scripts: Array<{ name: string }> })
+      .post_job_scripts;
+    expect(scripts.map((s) => s.name)).toEqual([
+      'Grant Analytics Read Role',
+      'Refresh Materialized Views',
+      'Analyze Partition Stats',
+    ]);
+  });
+
+  it('renders Post-Job Scripts tab and separates data commit status from post-job failure in RunDetail', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-8000-000000009955';
+    const postJobFailedRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8000-000000000302',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      stage_id: 'stage-9955',
+      commit_id: 'commit-9955',
+      key_versions: { phi_key_v1: 3 },
+      rows_in: 1200,
+      rows_out: 1200,
+      bytes_written: 65536,
+      triggered_by: '00000000-0000-4000-8000-000000000002',
+      started_at: '2026-12-10T10:00:00Z',
+      finished_at: '2026-12-10T10:01:05Z',
+      partitions_total: 1,
+      partitions_completed: 1,
+      data_committed: true,
+      post_job_results: [
+        {
+          script_id: '00000000-0000-4000-8000-000000009101',
+          script_name: 'Refresh Materialized Views',
+          destination_kind: 'clickhouse',
+          status: 'succeeded',
+          on_failure: 'fail_run',
+          duration_ms: 420,
+          output_summary: 'Executed 2 statements cleanly.',
+          error_summary: null,
+          started_at: '2026-12-10T10:01:00Z',
+          finished_at: '2026-12-10T10:01:01Z',
+        },
+        {
+          script_id: '00000000-0000-4000-8000-000000009102',
+          script_name: 'Grant Analytics Read Role',
+          destination_kind: 'clickhouse',
+          status: 'failed',
+          on_failure: 'fail_run',
+          duration_ms: 1250,
+          output_summary: null,
+          error_summary: 'ClickHouse HTTP 403 (exception code 497)',
+          started_at: '2026-12-10T10:01:01Z',
+          finished_at: '2026-12-10T10:01:02Z',
+        },
+      ],
+      partitions: [
+        {
+          id: '00000000-0000-4000-8000-000000009956',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-1',
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'dbo.Patients#0',
+            rows_in: 1200,
+            rows_out: 1200,
+            bytes_written: 65536,
+            artifact_ids: ['part-0'],
+          },
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({
+          runs: [postJobFailedRun],
+          total: 1,
+          limit: 50,
+          offset: 0,
+          has_more: false,
+        }),
+      ),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(postJobFailedRun)),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    const runArticle = await screen.findByRole('article', { name: `Run ${runId}` });
+
+    // Banner clearly separates committed data snapshot from post-job script failure.
+    expect(
+      within(runArticle).getByText(/data snapshot committed — post-job sql stage failed/i),
+    ).toBeInTheDocument();
+
+    // Open the Post-Job Scripts tab and verify table rows.
+    await user.click(within(runArticle).getByRole('tab', { name: /post-job scripts \(2\)/i }));
+    expect(within(runArticle).getByText('Committed (Preserved)')).toBeInTheDocument();
+    expect(within(runArticle).getByText('Refresh Materialized Views')).toBeInTheDocument();
+    expect(within(runArticle).getByText('Executed 2 statements cleanly.')).toBeInTheDocument();
+    expect(within(runArticle).getByText('Grant Analytics Read Role')).toBeInTheDocument();
+    expect(
+      within(runArticle).getByText('ClickHouse HTTP 403 (exception code 497)'),
+    ).toBeInTheDocument();
+  });
+}
 });

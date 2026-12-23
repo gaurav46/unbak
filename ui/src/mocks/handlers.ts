@@ -60,6 +60,9 @@ import type {
   PolicyPrivacySummaryRequest,
   PolicyPrivacySummaryResponse,
   PolicyVersionState,
+  PostJobScript,
+  PostJobScriptExecution,
+  PostJobScriptInput,
   PqcEncryptedEnvelope,
   PreviewSamplePair,
   PreviewSampleSource,
@@ -1794,6 +1797,33 @@ async function decide(
   };
 }
 
+function normalizeMockPostJobScripts(inputs: PostJobScriptInput[]): PostJobScript[] {
+  const seenNames = new Set<string>();
+  return inputs.map((item, idx) => {
+    const name = item.name.trim();
+    const sql = item.sql.trim();
+    if (!name) throw validation(`post-job script #${idx + 1} name must be non-empty`);
+    if (!sql) throw validation(`post-job script \`${name}\` SQL must be non-empty`);
+    const lower = name.toLowerCase();
+    if (seenNames.has(lower)) {
+      throw validation(`duplicate post-job script name \`${name}\``);
+    }
+    seenNames.add(lower);
+    const timeout = item.timeout_secs ?? 120;
+    if (timeout < 1 || timeout > 3600) {
+      throw validation(`post-job script \`${name}\` timeout_secs must be between 1 and 3600`);
+    }
+    return {
+      id: item.id ?? nextMockId(MOCK_ID_KIND.pipeline),
+      name,
+      sql: item.sql,
+      enabled: item.enabled ?? true,
+      timeout_secs: timeout,
+      on_failure: item.on_failure ?? 'fail_run',
+    };
+  });
+}
+
 /** Advance a mock run one step per poll, standing in for workers and the commit step. */
 function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
   if (run.status === 'planned') {
@@ -1826,10 +1856,30 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
     return 'progressed';
   }
   run.status = 'committed';
+  run.data_committed = true;
   run.commit_id = `commit-${run.id.slice(-6)}`;
   run.finished_at = new Date().toISOString();
   const pipeline = state.pipelines.find((p) => p.id === run.pipeline_id);
   const pv = state.policyVersions.find((v) => v.id === run.policy_version_id);
+  if (pipeline && run.post_job_results.length === 0 && pipeline.post_job_scripts.length > 0) {
+    const sink = state.sinks.find((s) => s.id === pipeline.sink_id);
+    const destinationKind = sink?.kind ?? 'clickhouse';
+    const finishedAt = run.finished_at;
+    run.post_job_results = pipeline.post_job_scripts.map((script, idx): PostJobScriptExecution => ({
+      script_id: script.id,
+      script_name: script.name,
+      destination_kind: destinationKind,
+      status: script.enabled ? 'succeeded' : 'skipped',
+      on_failure: script.on_failure,
+      duration_ms: script.enabled ? 180 + idx * 95 : 0,
+      output_summary: script.enabled
+        ? `Executed ${Math.max(1, script.sql.split(';').filter((s) => s.trim()).length)} statement(s) cleanly.`
+        : 'Script disabled; skipped.',
+      error_summary: null,
+      started_at: finishedAt,
+      finished_at: finishedAt,
+    }));
+  }
   if (!pipeline || !pv) return 'committed';
   const report: ComplianceReport = {
     id: nextMockId(MOCK_ID_KIND.report),
@@ -4487,7 +4537,10 @@ export const handlers: HttpHandler[] = [
     const activeRun = state.runs.find(
       (r) =>
         policyVersionIds.has(r.policy_version_id) &&
-        (r.status === 'planned' || r.status === 'running' || r.status === 'committing'),
+        (r.status === 'planned' ||
+          r.status === 'running' ||
+          r.status === 'committing' ||
+          r.status === 'post_job'),
     );
     if (activeRun) {
       throw conflict(
@@ -5616,6 +5669,7 @@ export const handlers: HttpHandler[] = [
         failure_warning_window_hours: source.failure_warning_window_hours,
         failure_auto_disable_count: source.failure_auto_disable_count,
         failure_auto_disable_window_hours: source.failure_auto_disable_window_hours,
+        post_job_scripts: source.post_job_scripts.map((s) => ({ ...s })),
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -5705,6 +5759,7 @@ export const handlers: HttpHandler[] = [
         failure_warning_window_hours: 96,
         failure_auto_disable_count: 30,
         failure_auto_disable_window_hours: 168,
+        post_job_scripts: normalizeMockPostJobScripts(body.post_job_scripts ?? []),
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -5729,7 +5784,10 @@ export const handlers: HttpHandler[] = [
     const activeRun = state.runs.find(
       (r) =>
         r.pipeline_id === pipelineId &&
-        (r.status === 'planned' || r.status === 'running' || r.status === 'committing'),
+        (r.status === 'planned' ||
+          r.status === 'running' ||
+          r.status === 'committing' ||
+          r.status === 'post_job'),
     );
     if (activeRun) {
       throw conflict(
@@ -5844,6 +5902,9 @@ export const handlers: HttpHandler[] = [
     existing.schedule_timezone = nextScheduleTimezone;
     existing.schedule_enabled = nextScheduleEnabled;
     existing.next_run_at = nextRunAt;
+    if (body.post_job_scripts !== undefined) {
+      existing.post_job_scripts = normalizeMockPostJobScripts(body.post_job_scripts);
+    }
 
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -5879,7 +5940,10 @@ export const handlers: HttpHandler[] = [
     const activeRun = state.runs.find(
       (r) =>
         r.pipeline_id === pipelineId &&
-        (r.status === 'planned' || r.status === 'running' || r.status === 'committing'),
+        (r.status === 'planned' ||
+          r.status === 'running' ||
+          r.status === 'committing' ||
+          r.status === 'post_job'),
     );
     if (activeRun) {
       throw conflict(
@@ -6123,6 +6187,8 @@ export const handlers: HttpHandler[] = [
         read_mode: 'selective',
         partitions_total: partitions.length,
         partitions_completed: 0,
+        data_committed: false,
+        post_job_results: [],
         partitions,
         rows_in: 0,
         rows_out: 0,

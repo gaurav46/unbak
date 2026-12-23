@@ -96,6 +96,8 @@ async fn run_benchmark() {
                 finished_at: Some(run_ts),
                 partitions_total: 256,
                 partitions_completed: 256,
+                data_committed: true,
+                post_job_results: Vec::new(),
                 partitions: stored_parts,
             })
             .expect("seed historical run");

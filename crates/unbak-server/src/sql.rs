@@ -215,6 +215,14 @@ pub const MIGRATION_0019_UP: &str =
 pub const MIGRATION_0019_DOWN: &str =
     include_str!("../../../migrations/0019_run_partition_timing.down.sql");
 
+/// Embedded SQL for `migrations/0020_pipeline_post_job_scripts.up.sql`.
+pub const MIGRATION_0020_UP: &str =
+    include_str!("../../../migrations/0020_pipeline_post_job_scripts.up.sql");
+
+/// Embedded SQL for `migrations/0020_pipeline_post_job_scripts.down.sql`.
+pub const MIGRATION_0020_DOWN: &str =
+    include_str!("../../../migrations/0020_pipeline_post_job_scripts.down.sql");
+
 /// List all persisted custom workspace transform presets in deterministic creation order.
 pub const LIST_TRANSFORM_PRESETS_SQL: &str = r#"
 SELECT id, name, description, action, key_name, transform_params,
@@ -1227,5 +1235,15 @@ mod tests {
             mounted_migrations, expected_up_migrations,
             "deploy/docker-compose.yml postgres volumes must mount every migrations/*.up.sql file in lexical order"
         );
+    }
+
+    #[test]
+    fn migration_0020_defines_post_job_scripts_and_run_status() {
+        assert!(MIGRATION_0020_UP.contains("post_job_scripts"));
+        assert!(MIGRATION_0020_UP.contains("post_job"));
+        assert!(MIGRATION_0020_UP.contains("data_committed"));
+        assert!(MIGRATION_0020_UP.contains("run_post_job_executions"));
+        assert!(MIGRATION_0020_DOWN.contains("DROP COLUMN IF EXISTS post_job_scripts"));
+        assert!(MIGRATION_0020_DOWN.contains("DROP TABLE IF EXISTS run_post_job_executions"));
     }
 }

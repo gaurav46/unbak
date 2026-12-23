@@ -33,6 +33,7 @@ use crate::discovery::{
 };
 use crate::error::{Result, WorkerError};
 use crate::lineage::{PartitionExecutionReport, PartitionStats};
+use crate::post_job::{PostJobExecutionSummary, PostJobScriptSpec, execute_post_job_scripts};
 use crate::probes::{
     DEFAULT_MAX_CONCURRENT_PROBES, WorkerProbeRuntime, execute_leased_probe, poll_probe_once,
 };
@@ -504,6 +505,48 @@ impl WorkerRunner {
         let writes = all_reports.iter().map(|r| r.write.clone()).collect();
         let commit_info = sink.commit(ctx, stage, writes).await?;
         Ok((commit_info, all_reports))
+    }
+
+    /// Execute planned [`Partition`]s across `worker_count` concurrent workers, commit once on
+    /// `sink`, and immediately run enabled `post_job_scripts` in order against the committed
+    /// destination.
+    ///
+    /// A failing post-job script never rolls back the committed snapshot; [`CommitInfo`] is always
+    /// returned alongside [`PostJobExecutionSummary`] so callers can mark the run failed while
+    /// preserving data-commit provenance.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_coordinated_pool_with_post_job_scripts(
+        ctx: &Ctx,
+        worker_count: usize,
+        per_worker_budget_bytes: usize,
+        source: Arc<dyn Source>,
+        transforms: Arc<Vec<Arc<dyn Transform>>>,
+        sink: Arc<dyn Sink>,
+        stage: StageHandle,
+        partitions: Vec<Partition>,
+        post_job_scripts: &[PostJobScriptSpec],
+    ) -> Result<(
+        CommitInfo,
+        Vec<PartitionExecutionReport>,
+        PostJobExecutionSummary,
+    )> {
+        let (commit_info, all_reports) = Self::run_coordinated_pool(
+            ctx,
+            worker_count,
+            per_worker_budget_bytes,
+            source,
+            transforms,
+            Arc::clone(&sink),
+            stage,
+            partitions,
+        )
+        .await?;
+
+        let post_job =
+            execute_post_job_scripts(ctx, sink.as_ref(), &commit_info.commit_id, post_job_scripts)
+                .await?;
+
+        Ok((commit_info, all_reports, post_job))
     }
 }
 

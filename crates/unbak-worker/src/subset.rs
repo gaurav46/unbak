@@ -41,6 +41,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{Result, WorkerError};
 use crate::lineage::PartitionExecutionReport;
+use crate::post_job::{PostJobExecutionSummary, PostJobScriptSpec, execute_post_job_scripts};
 use crate::runner::{WorkerConfig, WorkerRunner};
 
 /// Default in-memory byte budget for [`KeptKeyStore`] before spilling sorted keyed-digest chunks
@@ -2250,6 +2251,8 @@ pub struct MultiTableExecutionReport {
     pub wave_order: Vec<Vec<TableId>>,
     /// Number of kept-key disk spills performed during the run.
     pub kept_key_spills: u64,
+    /// Post-commit SQL script execution summary (empty when no scripts were configured).
+    pub post_job: PostJobExecutionSummary,
 }
 
 enum ValidatedWaveStep {
@@ -2896,6 +2899,42 @@ impl WorkerRunner {
         write_mode: WriteMode,
         table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
     ) -> Result<MultiTableExecutionReport> {
+        Self::run_policy_plan_with_post_job_scripts(
+            ctx,
+            worker_count,
+            per_worker_budget_bytes,
+            kept_key_memory_budget_bytes,
+            source,
+            sink,
+            plan,
+            write_mode,
+            table_transforms,
+            &[],
+        )
+        .await
+    }
+
+    /// Execute a compiled multi-table [`CompiledPolicyPlan`] in topological wave order and
+    /// immediately run enabled `post_job_scripts` in order after all wave commits succeed.
+    ///
+    /// A failing post-job script never rolls back already-committed tables.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError`] on configuration, source, transform, spill, cancellation, or sink
+    /// commit failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_policy_plan_with_post_job_scripts(
+        ctx: &Ctx,
+        worker_count: usize,
+        per_worker_budget_bytes: usize,
+        kept_key_memory_budget_bytes: usize,
+        source: Arc<dyn Source>,
+        sink: Arc<dyn Sink>,
+        plan: &CompiledPolicyPlan,
+        write_mode: WriteMode,
+        table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
+        post_job_scripts: &[PostJobScriptSpec],
+    ) -> Result<MultiTableExecutionReport> {
         if worker_count == 0 {
             return Err(WorkerError::InvalidConfig(
                 "worker_count must be >= 1".to_owned(),
@@ -2986,10 +3025,18 @@ impl WorkerRunner {
         }
 
         let kept_key_spills = key_store.spill_count();
+        let commit_id = table_reports
+            .values()
+            .next_back()
+            .map(|r| r.commit_info.commit_id.clone())
+            .unwrap_or_else(|| format!("subset-{}", ctx.run_id()));
+        let post_job =
+            execute_post_job_scripts(ctx, sink.as_ref(), &commit_id, post_job_scripts).await?;
         Ok(MultiTableExecutionReport {
             table_reports,
             wave_order,
             kept_key_spills,
+            post_job,
         })
     }
 }

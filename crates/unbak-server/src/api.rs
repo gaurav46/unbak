@@ -55,17 +55,17 @@ use crate::models::{
     PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
     PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
     ProbeJobTargetSpec, ProbeStepStatus, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
-    RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
-    SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
-    StartRunRequest, SystemStatusResponse, TestConnectionRequest, TestSinkRequest,
-    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ResetPasswordRequest,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
+    RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SystemStatusResponse,
+    TestConnectionRequest, TestSinkRequest, TransformPresetRecord, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, publish_delivery_recorded_event, replay_notification_delivery,
@@ -609,6 +609,11 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/runs", get(list_runs))
         .route("/api/runs/{id}", get(get_run))
         .route("/api/runs/{id}/commit", post(commit_run))
+        .route("/api/runs/{id}/post-job", post(start_run_post_job))
+        .route(
+            "/api/runs/{id}/post-job/results",
+            post(record_run_post_job_result),
+        )
         .route("/api/runs/{id}/abort", post(abort_run))
         .route("/api/runs/{id}/retry-failed", post(retry_failed_partitions))
         .route(
@@ -3006,21 +3011,95 @@ async fn commit_run(
 ) -> Result<Json<Run>> {
     user.require_permission(Permission::RunsExecute)?;
     let run = state.store.commit_run(&user, run_id, req).await?;
+    let (event_kind, severity, verb) = if run.status == RunStatus::Failed {
+        (
+            RealtimeEventKind::RunFailed,
+            EventSeverity::Warning,
+            "committed data but failed post-job scripts on run",
+        )
+    } else {
+        (
+            RealtimeEventKind::RunCommitted,
+            EventSeverity::Success,
+            "committed run",
+        )
+    };
     emit_event(
         &state,
         &user,
-        RealtimeEventKind::RunCommitted,
+        event_kind,
         "run",
         run.id.to_string(),
         run.pipeline_id.map(|id| id.to_string()),
         format!(
-            "{} committed run {} ({} rows)",
+            "{} {verb} {} ({} rows)",
             user.profile.username,
             &run.id.to_string()[..8],
             run.rows_out
         ),
         None,
-        EventSeverity::Success,
+        severity,
+    );
+    Ok(Json(run))
+}
+
+async fn start_run_post_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(run_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<StartPostJobRequest>,
+) -> Result<Json<Run>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let run = state.store.start_run_post_job(&user, run_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::RunUpdated,
+        "run",
+        run.id.to_string(),
+        run.pipeline_id.map(|id| id.to_string()),
+        format!(
+            "{} started post-job SQL stage on run {}",
+            user.profile.username,
+            &run.id.to_string()[..8],
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(run))
+}
+
+async fn record_run_post_job_result(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(run_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<RecordPostJobResultRequest>,
+) -> Result<Json<Run>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let script_name = req.script_name.clone();
+    let run = state
+        .store
+        .record_run_post_job_result(&user, run_id, req)
+        .await?;
+    let (event_kind, severity) = if run.status == RunStatus::Failed {
+        (RealtimeEventKind::RunFailed, EventSeverity::Warning)
+    } else {
+        (RealtimeEventKind::RunUpdated, EventSeverity::Info)
+    };
+    emit_event(
+        &state,
+        &user,
+        event_kind,
+        "run",
+        run.id.to_string(),
+        run.pipeline_id.map(|id| id.to_string()),
+        format!(
+            "{} recorded post-job script `{script_name}` on run {}",
+            user.profile.username,
+            &run.id.to_string()[..8],
+        ),
+        None,
+        severity,
     );
     Ok(Json(run))
 }
