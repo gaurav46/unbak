@@ -748,6 +748,7 @@ function revokeUserTokens(
 
 const ALLOWED_API_TOKEN_TTL_DAYS = new Set([7, 30, 90, 180, 365]);
 const MAX_ACTIVE_API_TOKENS_PER_USER = 25;
+const API_TOKEN_LAST_USED_THROTTLE_MS = 5 * 60 * 1000;
 
 function personalTokenStatus(
   tok: { revoked_at: string | null; expires_at: string },
@@ -766,7 +767,9 @@ function toApiTokenSummary(
     id: tok.id,
     name: tok.name,
     pqc_key_id: tok.pqc_key_id,
+    scopes: tok.scopes ? [...tok.scopes] : null,
     created_at: tok.created_at,
+    last_used_at: tok.last_used_at,
     expires_at: tok.expires_at,
     revoked_at: tok.revoked_at,
     status: personalTokenStatus(tok, nowMs),
@@ -932,10 +935,27 @@ function authenticate(request: Request): UserProfile {
   if (!header.startsWith('Bearer ')) {
     throw unauthorized('Authorization header must use Bearer scheme');
   }
-  const userId = state.tokens.get(header.slice('Bearer '.length));
+  const rawToken = header.slice('Bearer '.length);
+  const userId = state.tokens.get(rawToken);
   const u = state.users.find((candidate) => candidate.id === userId);
   if (!u || !u.active) throw unauthorized('invalid or expired bearer token');
-  return toProfile(u, state);
+  const profile = toProfile(u, state);
+  const personalTok = state.personalTokens.find((tok) => tok.raw_token === rawToken);
+  if (personalTok) {
+    const nowMs = Date.now();
+    if (personalTokenStatus(personalTok, nowMs) !== 'active') {
+      throw unauthorized('invalid or expired bearer token');
+    }
+    if (personalTok.scopes) {
+      const allowed = new Set(personalTok.scopes);
+      profile.permissions = profile.permissions.filter((p) => allowed.has(p));
+    }
+    const prevMs = personalTok.last_used_at ? Date.parse(personalTok.last_used_at) : Number.NaN;
+    if (Number.isNaN(prevMs) || nowMs - prevMs >= API_TOKEN_LAST_USED_THROTTLE_MS) {
+      personalTok.last_used_at = new Date(nowMs).toISOString();
+    }
+  }
+  return profile;
 }
 
 /** Register a handler for a route the server serves; the result type is the server's. */
@@ -2120,6 +2140,30 @@ export const handlers: HttpHandler[] = [
       if (!ALLOWED_API_TOKEN_TTL_DAYS.has(body.expires_in_days)) {
         throw validation('expires_in_days must be one of 7, 30, 90, 180, or 365 days');
       }
+      let normalizedScopes: Permission[] | null = null;
+      if (body.scopes !== undefined && body.scopes !== null) {
+        if (!Array.isArray(body.scopes) || body.scopes.length === 0) {
+          throw validation('scopes must contain at least one permission when provided');
+        }
+        const callerSet = new Set(caller.permissions);
+        const missing: string[] = [];
+        const deduped: Permission[] = [];
+        const seen = new Set<Permission>();
+        for (const perm of body.scopes) {
+          if (!callerSet.has(perm)) {
+            if (!missing.includes(perm)) missing.push(perm);
+          } else if (!seen.has(perm)) {
+            seen.add(perm);
+            deduped.push(perm);
+          }
+        }
+        if (missing.length > 0) {
+          throw validation(
+            `cannot grant scopes outside your effective permissions: ${missing.join(', ')}`,
+          );
+        }
+        normalizedScopes = deduped;
+      }
       const nowMs = Date.now();
       const activeCount = state.personalTokens.filter(
         (tok) => tok.user_id === caller.id && personalTokenStatus(tok, nowMs) === 'active',
@@ -2150,7 +2194,9 @@ export const handlers: HttpHandler[] = [
         name,
         raw_token: rawToken,
         pqc_key_id: pqc.tokenKeyId,
+        scopes: normalizedScopes,
         created_at: createdAt,
+        last_used_at: null,
         expires_at: expiresAt,
         revoked_at: null,
       };
@@ -2165,6 +2211,7 @@ export const handlers: HttpHandler[] = [
         metadata: {
           token_id: id,
           name,
+          scopes: stored.scopes,
           expires_at: expiresAt,
           pqc_key_id: stored.pqc_key_id,
           token_signature_algorithm: PQC_SIG_ALGORITHM,

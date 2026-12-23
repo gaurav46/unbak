@@ -88,14 +88,15 @@ use crate::models::{
 };
 use crate::notifications::ResolvedEventScope;
 use crate::store::{
-    ActivePolicyContext, AuditExportResult, AuditListParams, AuditSortOrder,
-    DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_RUN_LOGS_PAGE_LIMIT,
-    DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER,
-    MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS,
-    MAX_CUSTOM_TRANSFORM_PRESETS, MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES,
-    MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES, MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES,
-    MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES,
-    MAX_RUN_LOG_BYTES_PER_RUN, MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
+    API_TOKEN_LAST_USED_THROTTLE_SECS, ActivePolicyContext, AuditExportResult, AuditListParams,
+    AuditSortOrder, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_NOTIFICATION_DELIVERIES_LIMIT,
+    DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT,
+    MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT,
+    MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS, MAX_NOTIFICATION_CHANNELS,
+    MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
+    MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
+    MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, MAX_RUN_LOG_BYTES_PER_RUN,
+    MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
     MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser,
     PasswordChangeRevocations, PipelineListParams, RunListParams, RunLogListParams,
     SchemaChangeListParams, SecretTargetBinding, allowed_credential_secret_purposes_for_target,
@@ -106,12 +107,13 @@ use crate::store::{
     is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_server_generated_secret_purpose,
     policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
     sanitize_error_detail, sanitize_text_bounded_bytes, target_endpoint_changed,
-    validate_api_token_request, validate_connection_config, validate_custom_rule_pack,
-    validate_custom_transform_preset, validate_notification_channel_name,
-    validate_notification_environments, validate_notification_events,
-    validate_notification_pipeline_ids, validate_notification_webhook_url,
-    validate_object_store_url, validate_password_strength, validate_policy_definition,
-    validate_policy_definition_with_lookup, validate_role_slug, validate_username,
+    validate_api_token_request, validate_api_token_scopes, validate_connection_config,
+    validate_custom_rule_pack, validate_custom_transform_preset,
+    validate_notification_channel_name, validate_notification_environments,
+    validate_notification_events, validate_notification_pipeline_ids,
+    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
+    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
+    validate_username,
 };
 
 struct CredentialSecretRefCheck<'a> {
@@ -742,6 +744,8 @@ struct StoredToken {
     user_id: Uuid,
     expires_at: Timestamp,
     personal_token_id: Option<Uuid>,
+    /// Optional immutable permission subset enforced on every authentication (`None` = inherit all).
+    scopes: Option<Vec<Permission>>,
 }
 
 struct StoredPersonalToken {
@@ -750,7 +754,9 @@ struct StoredPersonalToken {
     name: String,
     token_hash: TokenHashKey,
     pqc_key_id: Option<String>,
+    scopes: Option<Vec<Permission>>,
     created_at: Timestamp,
+    last_used_at: Option<Timestamp>,
     expires_at: Timestamp,
     revoked_at: Option<Timestamp>,
 }
@@ -771,7 +777,9 @@ impl StoredPersonalToken {
             id: self.id,
             name: self.name.clone(),
             pqc_key_id: self.pqc_key_id.clone(),
+            scopes: self.scopes.clone(),
             created_at: self.created_at,
+            last_used_at: self.last_used_at,
             expires_at: self.expires_at,
             revoked_at: self.revoked_at,
             status: self.status(now),
@@ -3971,6 +3979,7 @@ pub struct InMemoryStore {
     argon2_limiter: Argon2Limiter,
     pqc_verify_count: Arc<AtomicUsize>,
     token_auth_count: Arc<AtomicUsize>,
+    token_last_used_write_count: Arc<AtomicUsize>,
     allowed_backup_dir: Option<PathBuf>,
     notification_deliveries: Arc<StdMutex<VecDeque<NotificationDelivery>>>,
     #[cfg(test)]
@@ -4068,6 +4077,7 @@ impl InMemoryStore {
             argon2_limiter,
             pqc_verify_count: Arc::new(AtomicUsize::new(0)),
             token_auth_count: Arc::new(AtomicUsize::new(0)),
+            token_last_used_write_count: Arc::new(AtomicUsize::new(0)),
             allowed_backup_dir: None,
             notification_deliveries: Arc::new(StdMutex::new(VecDeque::new())),
             #[cfg(test)]
@@ -4195,6 +4205,12 @@ impl InMemoryStore {
     /// store instance (shared across clones).
     pub fn token_auth_count(&self) -> usize {
         self.token_auth_count.load(Ordering::Relaxed)
+    }
+
+    /// Return the number of throttled `last_used_at` writes persisted for personal API tokens on
+    /// this store instance (shared across clones).
+    pub fn token_last_used_write_count(&self) -> usize {
+        self.token_last_used_write_count.load(Ordering::Relaxed)
     }
 
     /// Return a cloned handle to this store's per-instance [`Argon2Limiter`] so [`crate::AppState`]
@@ -5307,6 +5323,7 @@ impl MetadataStore for InMemoryStore {
                 user_id,
                 expires_at,
                 personal_token_id: None,
+                scopes: None,
             },
         );
         Ok(())
@@ -5314,21 +5331,57 @@ impl MetadataStore for InMemoryStore {
 
     async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<UserProfile> {
         self.token_auth_count.fetch_add(1, Ordering::Relaxed);
-        let guard = self.read()?;
         let now = Timestamp::now();
-        let key = TokenHashKey(*token_hash);
-        let tok = guard
-            .tokens_by_hash
-            .get(&key)
-            .filter(|t| t.expires_at > now)
-            .ok_or_else(|| {
-                ServerError::Unauthorized("invalid or expired bearer token".to_owned())
-            })?;
-        guard
-            .users
-            .get(&tok.user_id)
-            .map(|u| guard.user_profile(u))
-            .ok_or_else(|| ServerError::Unauthorized("token owner not found".to_owned()))
+        let (profile, should_touch) = {
+            let guard = self.read()?;
+            let key = TokenHashKey(*token_hash);
+            let tok = guard
+                .tokens_by_hash
+                .get(&key)
+                .filter(|t| t.expires_at > now)
+                .ok_or_else(|| {
+                    ServerError::Unauthorized("invalid or expired bearer token".to_owned())
+                })?;
+            let mut profile = guard
+                .users
+                .get(&tok.user_id)
+                .map(|u| guard.user_profile(u))
+                .ok_or_else(|| ServerError::Unauthorized("token owner not found".to_owned()))?;
+            if let Some(scopes) = &tok.scopes {
+                profile.permissions.retain(|p| scopes.contains(p));
+            }
+            let should_touch = tok.personal_token_id.and_then(|pid| {
+                let rec = guard.personal_tokens.get(&pid)?;
+                let needs_update = match rec.last_used_at {
+                    None => true,
+                    Some(prev) => {
+                        now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
+                    }
+                };
+                needs_update.then_some(pid)
+            });
+            (profile, should_touch)
+        };
+
+        // Best-effort, non-blocking throttled timestamp update: never block or fail auth.
+        if let Some(pid) = should_touch
+            && let Ok(mut wguard) = self.inner.try_write()
+            && let Some(rec) = wguard.personal_tokens.get_mut(&pid)
+        {
+            let still_stale = match rec.last_used_at {
+                None => true,
+                Some(prev) => {
+                    now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
+                }
+            };
+            if still_stale {
+                rec.last_used_at = Some(now);
+                self.token_last_used_write_count
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        Ok(profile)
     }
 
     async fn list_connections(&self) -> Result<Vec<Connection>> {
@@ -12206,6 +12259,7 @@ impl MetadataStore for InMemoryStore {
                     user_id,
                     expires_at,
                     personal_token_id: None,
+                    scopes: None,
                 },
             );
         }
@@ -12220,6 +12274,7 @@ impl MetadataStore for InMemoryStore {
         let (name, ttl_hours) = validate_api_token_request(&req.name, req.expires_in_days)?;
         let user_id = actor.id();
 
+        let requested_scopes = req.scopes.as_deref();
         {
             let guard = self.read()?;
             let user = guard.users.get(&user_id).ok_or_else(|| {
@@ -12230,6 +12285,22 @@ impl MetadataStore for InMemoryStore {
                     "authenticated user account is inactive".to_owned(),
                 ));
             }
+            let live_profile = guard.user_profile(user);
+            let effective_allowed: Vec<Permission> = live_profile
+                .permissions
+                .iter()
+                .copied()
+                .filter(|p| actor.profile.permissions.contains(p))
+                .collect();
+            if requested_scopes.is_none()
+                && effective_allowed.len() < live_profile.permissions.len()
+            {
+                return Err(ServerError::Validation(
+                    "scoped tokens must specify explicit scopes within their own permissions"
+                        .to_owned(),
+                ));
+            }
+            let _ = validate_api_token_scopes(requested_scopes, &effective_allowed)?;
             if guard.count_active_personal_tokens_locked(user_id, Timestamp::now())
                 >= MAX_ACTIVE_API_TOKENS_PER_USER
             {
@@ -12264,6 +12335,22 @@ impl MetadataStore for InMemoryStore {
                     "authenticated user account is inactive".to_owned(),
                 ));
             }
+            let live_profile = guard.user_profile(user);
+            let effective_allowed: Vec<Permission> = live_profile
+                .permissions
+                .iter()
+                .copied()
+                .filter(|p| actor.profile.permissions.contains(p))
+                .collect();
+            if requested_scopes.is_none()
+                && effective_allowed.len() < live_profile.permissions.len()
+            {
+                return Err(ServerError::Validation(
+                    "scoped tokens must specify explicit scopes within their own permissions"
+                        .to_owned(),
+                ));
+            }
+            let validated_scopes = validate_api_token_scopes(requested_scopes, &effective_allowed)?;
             let now = Timestamp::now();
             guard.prune_expired_tokens_locked(now);
             guard.prune_inactive_personal_tokens_locked(user_id, now);
@@ -12281,6 +12368,7 @@ impl MetadataStore for InMemoryStore {
                     user_id,
                     expires_at,
                     personal_token_id: Some(token_id),
+                    scopes: validated_scopes.clone(),
                 },
             );
             let stored = StoredPersonalToken {
@@ -12289,7 +12377,9 @@ impl MetadataStore for InMemoryStore {
                 name,
                 token_hash: TokenHashKey(token_hash),
                 pqc_key_id: Some(pqc_key_id),
+                scopes: validated_scopes,
                 created_at,
+                last_used_at: None,
                 expires_at,
                 revoked_at: None,
             };
@@ -12300,7 +12390,7 @@ impl MetadataStore for InMemoryStore {
                 .entry(user_id)
                 .or_default()
                 .push(token_id);
-let audit_event = AuditEvent {
+            let audit_event = AuditEvent {
                 actor_id: Some(user_id),
                 actor_role: actor.primary_role_label(),
                 action: "auth.token.create".to_owned(),
@@ -12309,13 +12399,14 @@ let audit_event = AuditEvent {
                 metadata: json!({
                     "token_id": summary.id,
                     "name": summary.name,
+                    "scopes": summary.scopes,
                     "expires_at": summary.expires_at,
                     "pqc_key_id": summary.pqc_key_id,
                     "token_signature_algorithm": PQC_SIG_ALGORITHM,
                 }),
             };
-Ok((summary, audit_event))
-}).await?;
+            Ok((summary, audit_event))
+        }).await?;
 
         Ok(CreateApiTokenResponse {
             token: summary,
@@ -16519,6 +16610,7 @@ mod tests {
                         user_id: revoked_user.id(),
                         expires_at: exp,
                         personal_token_id: None,
+                        scopes: None,
                     },
                 );
                 guard
@@ -16541,6 +16633,7 @@ mod tests {
                     user_id: active_user.id(),
                     expires_at: future,
                     personal_token_id: None,
+                    scopes: None,
                 },
             );
             guard
@@ -16559,6 +16652,7 @@ mod tests {
                         user_id: *uid,
                         expires_at: future,
                         personal_token_id: None,
+                        scopes: None,
                     },
                 );
                 guard.user_tokens.entry(*uid).or_default().insert(k);

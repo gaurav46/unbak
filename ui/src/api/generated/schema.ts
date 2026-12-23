@@ -1798,10 +1798,13 @@ export interface components {
             expires_at: string;
             /** Format: uuid */
             id: string;
+            /** Format: date-time */
+            last_used_at?: string | null;
             name: string;
             pqc_key_id?: string | null;
             /** Format: date-time */
             revoked_at?: string | null;
+            scopes?: components["schemas"]["Permission"][] | null;
             status: components["schemas"]["ApiTokenStatus"];
         };
         /** @enum {string} */
@@ -2138,6 +2141,7 @@ export interface components {
             /** @enum {integer} */
             expires_in_days: 7 | 30 | 90 | 180 | 365;
             name: string;
+            scopes?: components["schemas"]["Permission"][] | null;
         };
         CreateApiTokenResponse: {
             access_token: string;

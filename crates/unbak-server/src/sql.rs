@@ -199,6 +199,14 @@ pub const MIGRATION_0017_UP: &str =
 pub const MIGRATION_0017_DOWN: &str =
     include_str!("../../../migrations/0017_discovery_jobs_cancelled_status.down.sql");
 
+/// Embedded SQL for `migrations/0018_api_token_scopes_and_last_used.up.sql`.
+pub const MIGRATION_0018_UP: &str =
+    include_str!("../../../migrations/0018_api_token_scopes_and_last_used.up.sql");
+
+/// Embedded SQL for `migrations/0018_api_token_scopes_and_last_used.down.sql`.
+pub const MIGRATION_0018_DOWN: &str =
+    include_str!("../../../migrations/0018_api_token_scopes_and_last_used.down.sql");
+
 /// List all persisted custom workspace transform presets in deterministic creation order.
 pub const LIST_TRANSFORM_PRESETS_SQL: &str = r#"
 SELECT id, name, description, action, key_name, transform_params,
@@ -494,8 +502,8 @@ WHERE user_id = $1
 RETURNING id;
 "#;
 
-/// Persist a newly minted bearer or personal API token with its SHA-256 digest and `ML-DSA-65`
-/// signing metadata.
+/// Persist a newly minted bearer or personal API token with its SHA-256 digest, `ML-DSA-65`
+/// signing metadata, and optional permission-subset scopes.
 ///
 /// Parameters:
 /// - `$1`: `id` (`UUID`)
@@ -506,11 +514,12 @@ RETURNING id;
 /// - `$6`: `created_at` (`TIMESTAMPTZ`)
 /// - `$7`: `pqc_key_id` (`TEXT`, nullable)
 /// - `$8`: `pqc_signature_b64` (`TEXT`, nullable)
+/// - `$9`: `scopes` (`TEXT[]`, nullable; `NULL` = inherit all live permissions)
 pub const INSERT_API_TOKEN_SQL: &str = r#"
 INSERT INTO api_tokens (
-    id, user_id, name, token_hash, expires_at, created_at, pqc_key_id, pqc_signature_b64
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-RETURNING id, user_id, name, pqc_key_id, created_at, expires_at, revoked_at;
+    id, user_id, name, token_hash, expires_at, created_at, pqc_key_id, pqc_signature_b64, scopes
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+RETURNING id, user_id, name, pqc_key_id, scopes, created_at, last_used_at, expires_at, revoked_at;
 "#;
 
 /// List a user's API token metadata ordered newest first (never returns secrets or hashes).
@@ -518,10 +527,29 @@ RETURNING id, user_id, name, pqc_key_id, created_at, expires_at, revoked_at;
 /// Parameters:
 /// - `$1`: `user_id` (`UUID`)
 pub const LIST_USER_API_TOKENS_SQL: &str = r#"
-SELECT id, name, pqc_key_id, created_at, expires_at, revoked_at
+SELECT id, name, pqc_key_id, scopes, created_at, last_used_at, expires_at, revoked_at
 FROM api_tokens
 WHERE user_id = $1
 ORDER BY created_at DESC, id DESC;
+"#;
+
+/// Throttled update of `last_used_at` for an active personal API token.
+///
+/// Skips redundant writes when `last_used_at` was already updated within the last `$3` seconds.
+///
+/// Parameters:
+/// - `$1`: `id` (`UUID`)
+/// - `$2`: `used_at` (`TIMESTAMPTZ`)
+/// - `$3`: `throttle_secs` (`BIGINT`, e.g. `300`)
+pub const TOUCH_API_TOKEN_LAST_USED_SQL: &str = r#"
+UPDATE api_tokens
+SET last_used_at = $2
+WHERE id = $1
+  AND revoked_at IS NULL
+  AND (
+      last_used_at IS NULL
+      OR last_used_at <= $2 - make_interval(secs => $3::double precision)
+  );
 "#;
 
 /// Revoke a single active API token owned by `user_id`.
@@ -1038,6 +1066,14 @@ mod tests {
         assert!(MIGRATION_0017_UP.contains("'cancelled'"));
         assert!(MIGRATION_0017_DOWN.contains("discovery_jobs_status_check"));
         assert!(MIGRATION_0017_DOWN.contains("WHERE status = 'cancelled'"));
+
+        // Migration 0018: personal API token permission-subset scopes and last-used tracking.
+        assert!(MIGRATION_0018_UP.contains("ADD COLUMN scopes TEXT[]"));
+        assert!(MIGRATION_0018_UP.contains("ADD COLUMN last_used_at TIMESTAMPTZ"));
+        assert!(MIGRATION_0018_UP.contains("api_tokens_scopes_non_empty"));
+        assert!(MIGRATION_0018_DOWN.contains("DROP CONSTRAINT IF EXISTS api_tokens_scopes_non_empty"));
+        assert!(MIGRATION_0018_DOWN.contains("DROP COLUMN IF EXISTS last_used_at"));
+        assert!(MIGRATION_0018_DOWN.contains("DROP COLUMN IF EXISTS scopes;"));
     }
 
     #[test]
