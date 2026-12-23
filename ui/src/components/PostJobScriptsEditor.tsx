@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import type { PostJobFailurePolicy, PostJobScriptInput } from '../api/types';
+import { Select, Switch, TextInput } from './FormControls';
 
 export interface PostJobScriptDraft {
   clientKey: string;
@@ -62,6 +63,7 @@ interface PostJobScriptsEditorProps {
   onChange: (next: PostJobScriptDraft[]) => void;
   disabled?: boolean;
   idPrefix: string;
+  headingLevel?: 'h3' | 'h4';
 }
 
 const FAILURE_POLICY_LABELS: Record<PostJobFailurePolicy, string> = {
@@ -74,7 +76,9 @@ export function PostJobScriptsEditor({
   onChange,
   disabled = false,
   idPrefix,
+  headingLevel = 'h3',
 }: PostJobScriptsEditorProps) {
+  const HeadingTag = headingLevel;
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>(() => {
     const initial: Record<string, boolean> = {};
     if (scripts[0]) {
@@ -130,7 +134,9 @@ export function PostJobScriptsEditor({
         <div className="space-y-0.5">
           <div className="flex items-center gap-2">
             <Terminal className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-            <h4 className="text-sm font-semibold text-slate-900">Post-Job Scripts</h4>
+            <HeadingTag className="text-sm font-semibold text-slate-900">
+              Post-Job Scripts
+            </HeadingTag>
             <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
               {scripts.length}
             </span>
@@ -162,6 +168,7 @@ export function PostJobScriptsEditor({
         <ol className="space-y-2.5">
           {scripts.map((script, index) => {
             const expanded = isExpanded(script.clientKey);
+            const scriptLabel = script.name.trim() || `Untitled script #${index + 1}`;
             const lineCount = Math.max(4, script.sql.split('\n').length);
             const nameInputId = `${idPrefix}-post-job-name-${index}`;
             const timeoutInputId = `${idPrefix}-post-job-timeout-${index}`;
@@ -192,24 +199,28 @@ export function PostJobScriptsEditor({
                       {index + 1}
                     </span>
                     <span className="truncate text-sm font-semibold text-slate-900">
-                      {script.name.trim() || `Untitled script #${index + 1}`}
+                      {scriptLabel}
                     </span>
                   </button>
 
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={disabled}
-                      onClick={() => updateScript(index, { enabled: !script.enabled })}
-                      aria-pressed={script.enabled}
-                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
-                        script.enabled
-                          ? 'bg-emerald-100 text-emerald-900 hover:bg-emerald-200/80'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200/80'
-                      } disabled:cursor-not-allowed disabled:opacity-50`}
-                    >
-                      {script.enabled ? 'Enabled' : 'Disabled'}
-                    </button>
+                    <div className="inline-flex items-center gap-1.5">
+                      <Switch
+                        size="sm"
+                        checked={script.enabled}
+                        disabled={disabled}
+                        onClick={() => updateScript(index, { enabled: !script.enabled })}
+                        aria-label={`Enable ${scriptLabel}`}
+                      />
+                      <span
+                        aria-hidden="true"
+                        className={`text-[11px] font-semibold ${
+                          script.enabled ? 'text-emerald-900' : 'text-slate-600'
+                        }`}
+                      >
+                        {script.enabled ? 'Enabled' : 'Disabled'}
+                      </span>
+                    </div>
                     <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
                       {script.timeout_secs}s
                     </span>
@@ -256,7 +267,7 @@ export function PostJobScriptsEditor({
                         >
                           Script Name
                         </label>
-                        <input
+                        <TextInput
                           id={nameInputId}
                           type="text"
                           required
@@ -264,7 +275,7 @@ export function PostJobScriptsEditor({
                           value={script.name}
                           onChange={(e) => updateScript(index, { name: e.target.value })}
                           placeholder="e.g. Refresh Materialized Views"
-                          className="mt-1 w-full rounded-lg border border-outline bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none disabled:bg-slate-100"
+                          className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-sm focus:border-indigo-500"
                         />
                       </div>
 
@@ -275,7 +286,7 @@ export function PostJobScriptsEditor({
                         >
                           Timeout (secs)
                         </label>
-                        <input
+                        <TextInput
                           id={timeoutInputId}
                           type="number"
                           min={1}
@@ -291,7 +302,7 @@ export function PostJobScriptsEditor({
                               ),
                             })
                           }
-                          className="mt-1 w-full rounded-lg border border-outline bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none disabled:bg-slate-100"
+                          className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-sm focus:border-indigo-500"
                         />
                       </div>
 
@@ -302,7 +313,7 @@ export function PostJobScriptsEditor({
                         >
                           On Failure
                         </label>
-                        <select
+                        <Select
                           id={failureSelectId}
                           disabled={disabled}
                           value={script.on_failure}
@@ -311,11 +322,11 @@ export function PostJobScriptsEditor({
                               on_failure: e.target.value as PostJobFailurePolicy,
                             })
                           }
-                          className="mt-1 w-full rounded-lg border border-outline bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none disabled:bg-slate-100"
+                          className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-sm focus:border-indigo-500"
                         >
                           <option value="fail_run">Fail run</option>
                           <option value="warn_continue">Warn &amp; continue</option>
-                        </select>
+                        </Select>
                       </div>
                     </div>
 
@@ -326,10 +337,10 @@ export function PostJobScriptsEditor({
                       >
                         SQL Statements
                       </label>
-                      <div className="mt-1 flex overflow-hidden rounded-lg border border-outline bg-slate-950 font-mono text-xs text-slate-100 focus-within:border-indigo-500">
+                      <div className="mt-1 flex rounded-lg border border-outline bg-slate-950 font-mono text-xs text-slate-100 focus-within:border-indigo-500">
                         <div
                           aria-hidden="true"
-                          className="select-none border-r border-slate-800 bg-slate-900 px-2.5 py-2 text-right leading-5 text-slate-500"
+                          className="select-none rounded-l-[7px] border-r border-slate-800 bg-slate-900 px-2.5 py-2 text-right leading-5 text-slate-500"
                         >
                           {Array.from({ length: lineCount }, (_, idx) => (
                             <div key={idx}>{idx + 1}</div>
@@ -344,7 +355,7 @@ export function PostJobScriptsEditor({
                           onChange={(e) => updateScript(index, { sql: e.target.value })}
                           placeholder="REFRESH MATERIALIZED VIEW analytics.mv_orders;"
                           spellCheck={false}
-                          className="w-full resize-y bg-transparent px-3 py-2 font-mono text-xs leading-5 text-slate-100 placeholder:text-slate-500 focus:outline-none disabled:opacity-60"
+                          className="w-full resize-y rounded-r-[7px] bg-transparent px-3 py-2 font-mono text-xs leading-5 text-slate-100 placeholder:text-slate-500 disabled:opacity-60"
                         />
                       </div>
                     </div>

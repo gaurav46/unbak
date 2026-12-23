@@ -2890,6 +2890,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
         <div className="sm:col-span-2">
           <PostJobScriptsEditor
             idPrefix={`edit-pipeline-${pipeline.id}`}
+            headingLevel="h4"
             scripts={postJobScripts}
             onChange={(next) => {
               setPostJobScripts(next);
@@ -3642,6 +3643,7 @@ function CreatePipelineForm({
       <div className="sm:col-span-2">
         <PostJobScriptsEditor
           idPrefix="create-pipeline"
+          headingLevel="h3"
           scripts={postJobScripts}
           onChange={(next) => {
             setPostJobScripts(next);
