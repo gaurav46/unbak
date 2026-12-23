@@ -947,3 +947,472 @@ async fn discovery_dispatches_enabled_custom_rule_packs_alongside_builtins() {
 
     server_handle.abort();
 }
+
+fn build_wide_synthetic_table(
+    table_name: &str,
+    column_count: usize,
+    row_count: usize,
+) -> (TableMeta, RecordBatch) {
+    let mut columns = Vec::with_capacity(column_count);
+    let mut fields = Vec::with_capacity(column_count);
+    let mut arrays: Vec<Arc<dyn arrow_array::Array>> = Vec::with_capacity(column_count);
+
+    for idx in 0..column_count {
+        let col_name = match idx {
+            0 => "ssn".to_owned(),
+            1 => "email".to_owned(),
+            _ => format!("clinical_notes_{idx:03}"),
+        };
+        columns.push(ColumnMeta {
+            ordinal: u32::try_from(idx).expect("ordinal fits u32"),
+            name: col_name.clone(),
+            native_type: NativeType::new("text"),
+            logical_type: LogicalType::Utf8,
+            nullable: true,
+            is_primary_key: false,
+        });
+        fields.push(Field::new(&col_name, DataType::Utf8, true));
+
+        let values: Vec<Option<String>> = (0..row_count)
+            .map(|row| match idx {
+                0 => Some(format!("900-{:02}-{:04}", (row % 89) + 10, 1000 + row)),
+                1 => Some(format!("member.{row}@example.invalid")),
+                _ => Some(format!(
+                    "Synthetic visit note #{row} for column {idx}: routine follow-up with \
+                     unstructured observations and reference code REF-{idx:03}-{row:04}."
+                )),
+            })
+            .collect();
+        arrays.push(Arc::new(StringArray::from(values)));
+    }
+
+    let table_meta = TableMeta {
+        id: TableId::new("dbo", table_name),
+        columns,
+        primary_key: Vec::new(),
+        foreign_keys: Vec::new(),
+        estimated_rows: Some(u64::try_from(row_count).expect("u64")),
+        estimated_bytes: None,
+    };
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).expect("wide batch");
+    (table_meta, batch)
+}
+
+struct RecordingDiscoveryClient {
+    leased: std::sync::Mutex<Option<unbak_server::models::LeasedDiscoveryJob>>,
+    heartbeats: std::sync::atomic::AtomicUsize,
+    completed: std::sync::Mutex<Option<unbak_server::models::CompleteDiscoveryJobRequest>>,
+    failed: std::sync::Mutex<Option<String>>,
+}
+
+#[async_trait::async_trait]
+impl DiscoveryLeaseClient for RecordingDiscoveryClient {
+    async fn lease_next_discovery(
+        &self,
+        _worker_id: &str,
+        _lease_ttl_secs: i64,
+    ) -> unbak_worker::Result<Option<unbak_server::models::LeasedDiscoveryJob>> {
+        Ok(self.leased.lock().expect("leased lock").take())
+    }
+
+    async fn heartbeat_discovery(
+        &self,
+        job_id: uuid::Uuid,
+        worker_id: &str,
+        _lease_ttl_secs: i64,
+    ) -> unbak_worker::Result<DiscoveryJob> {
+        self.heartbeats
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(DiscoveryJob {
+            id: job_id,
+            connection_id: uuid::Uuid::new_v4(),
+            status: DiscoveryJobStatus::Leased,
+            requested_by: None,
+            lease_owner: Some(worker_id.to_owned()),
+            lease_expires_at: None,
+            snapshot_id: None,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: None,
+            created_at: jiff::Timestamp::now(),
+            started_at: Some(jiff::Timestamp::now()),
+            finished_at: None,
+        })
+    }
+
+    async fn complete_discovery(
+        &self,
+        job_id: uuid::Uuid,
+        req: unbak_server::models::CompleteDiscoveryJobRequest,
+    ) -> unbak_worker::Result<unbak_server::models::CompleteDiscoveryJobResponse> {
+        let tables_discovered = u32::try_from(req.tables.len()).unwrap_or(u32::MAX);
+        let suggestions_registered = u32::try_from(req.suggestions.len()).unwrap_or(u32::MAX);
+        let snapshot_key = req.snapshot_key.clone();
+        let database_name = req.database_name.clone();
+        let backup_lsn = req.backup_lsn.clone();
+        *self.completed.lock().expect("completed lock") = Some(req);
+        let now = jiff::Timestamp::now();
+        let snap_id = uuid::Uuid::new_v4();
+        let conn_id = uuid::Uuid::new_v4();
+        Ok(unbak_server::models::CompleteDiscoveryJobResponse {
+            job: DiscoveryJob {
+                id: job_id,
+                connection_id: conn_id,
+                status: DiscoveryJobStatus::Completed,
+                requested_by: None,
+                lease_owner: Some("worker-wide-1".to_owned()),
+                lease_expires_at: None,
+                snapshot_id: Some(snap_id),
+                tables_discovered,
+                suggestions_registered,
+                error_detail: None,
+                created_at: now,
+                started_at: Some(now),
+                finished_at: Some(now),
+            },
+            snapshot: SourceSnapshot {
+                id: snap_id,
+                connection_id: conn_id,
+                snapshot_key,
+                database_name,
+                backup_lsn,
+                content_hash: None,
+                discovered_at: now,
+            },
+            schema_changes_detected: 0,
+            breaking_changes_detected: 0,
+            idempotent_retry: false,
+        })
+    }
+
+    async fn fail_discovery(
+        &self,
+        job_id: uuid::Uuid,
+        worker_id: &str,
+        error_detail: &str,
+    ) -> unbak_worker::Result<DiscoveryJob> {
+        *self.failed.lock().expect("failed lock") = Some(error_detail.to_owned());
+        Ok(DiscoveryJob {
+            id: job_id,
+            connection_id: uuid::Uuid::new_v4(),
+            status: DiscoveryJobStatus::Failed,
+            requested_by: None,
+            lease_owner: Some(worker_id.to_owned()),
+            lease_expires_at: None,
+            snapshot_id: None,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: Some(error_detail.to_owned()),
+            created_at: jiff::Timestamp::now(),
+            started_at: Some(jiff::Timestamp::now()),
+            finished_at: Some(jiff::Timestamp::now()),
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn process_leased_discovery_sends_heartbeats_during_wide_table_classification() {
+    let mut backend = InMemoryPostgresBackend::new();
+    let (table_meta, batch) = build_wide_synthetic_table("wide_clinical_notes", 260, 256);
+    backend
+        .add_table_batches(table_meta, &[batch])
+        .expect("insert wide table");
+    let source = Arc::new(PostgresSource::new(Arc::new(backend)));
+
+    let now = jiff::Timestamp::now();
+    let conn_id = uuid::Uuid::new_v4();
+    let conn = Connection {
+        id: conn_id,
+        name: "wide-synthetic-pg".to_owned(),
+        kind: "postgres".to_owned(),
+        config: json!({ "host": "db.example.invalid" }),
+        secret_id: None,
+        created_by: None,
+        created_at: now,
+    };
+    let leased = unbak_server::models::LeasedDiscoveryJob {
+        job: DiscoveryJob {
+            id: uuid::Uuid::new_v4(),
+            connection_id: conn_id,
+            status: DiscoveryJobStatus::Leased,
+            requested_by: None,
+            lease_owner: Some("worker-wide-1".to_owned()),
+            lease_expires_at: None,
+            snapshot_id: None,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: None,
+            created_at: now,
+            started_at: Some(now),
+            finished_at: None,
+        },
+        connection: conn,
+        custom_rule_packs: Vec::new(),
+    };
+
+    let client = RecordingDiscoveryClient {
+        leased: std::sync::Mutex::new(Some(leased)),
+        heartbeats: std::sync::atomic::AtomicUsize::new(0),
+        completed: std::sync::Mutex::new(None),
+        failed: std::sync::Mutex::new(None),
+    };
+
+    // Spawn a concurrent async task on the same single-threaded Tokio runtime to prove
+    // async worker threads stay responsive during wide-table classification.
+    let concurrent_ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ticks_bg = Arc::clone(&concurrent_ticks);
+    let stop_ticker = CancellationToken::new();
+    let stop_ticker_bg = stop_ticker.clone();
+    let ticker_handle = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(25));
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = stop_ticker_bg.cancelled() => break,
+                _ = interval.tick() => {
+                    ticks_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+    });
+
+    let budget = Arc::new(ByteBudget::new(64 * 1024 * 1024).expect("budget"));
+    let source_for_exec = Arc::clone(&source);
+    let handled = unbak_worker::poll_discovery_once_with(
+        &client,
+        "worker-wide-1",
+        2,
+        Arc::clone(&budget),
+        CancellationToken::new(),
+        move |wid, conn, custom_packs, b, c| async move {
+            let ctx = Ctx::new(RunId::new("wide-heartbeat-test"), b, c);
+            discover_and_classify_source(&ctx, &wid, &conn, source_for_exec.as_ref(), &custom_packs)
+                .await
+        },
+    )
+    .await
+    .expect("poll_discovery_once_with");
+
+    stop_ticker.cancel();
+    ticker_handle.await.expect("ticker task");
+
+    assert!(handled, "expected leased job to be processed");
+    assert!(
+        client.failed.lock().expect("failed lock").is_none(),
+        "discovery job should not fail"
+    );
+    assert!(
+        client.heartbeats.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "process_leased_discovery must deliver lease heartbeats on a single-threaded runtime while wide-table classification runs on spawn_blocking"
+    );
+    assert!(
+        concurrent_ticks.load(std::sync::atomic::Ordering::SeqCst) >= 5,
+        "concurrent async tasks on the same single-threaded runtime must remain responsive during classification"
+    );
+
+    let completed = client
+        .completed
+        .lock()
+        .expect("completed lock")
+        .take()
+        .expect("discovery job must complete");
+    assert_eq!(completed.tables.len(), 1);
+    assert!(
+        completed.suggestions.len() >= 2,
+        "expected SSN and email suggestions on wide table"
+    );
+    let serialized = serde_json::to_string(&completed).expect("serialize");
+    assert!(!serialized.contains("900-10-1000"));
+    assert!(!serialized.contains("member.0@example.invalid"));
+    assert_eq!(
+        budget.stats().in_use,
+        0,
+        "ByteBudget permits must be released after completion"
+    );
+}
+
+struct SamplingSignalSource {
+    inner: PostgresSource,
+    sampling_done: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl unbak_core::Source for SamplingSignalSource {
+    fn kind(&self) -> &'static str {
+        self.inner.kind()
+    }
+
+    async fn discover(&self, ctx: &Ctx) -> unbak_core::Result<unbak_core::Catalog> {
+        self.inner.discover(ctx).await
+    }
+
+    async fn sample(
+        &self,
+        ctx: &Ctx,
+        req: unbak_core::SampleRequest,
+    ) -> unbak_core::Result<unbak_core::SendableBatchStream> {
+        let mut inner_stream = self.inner.sample(ctx, req).await?;
+        let mut collected = Vec::new();
+        while let Some(item) = futures::StreamExt::next(&mut inner_stream).await {
+            collected.push(item);
+        }
+        let notify = Arc::clone(&self.sampling_done);
+        let stream = futures::stream::unfold(
+            (collected.into_iter(), Some(notify)),
+            |(mut iter, notify)| async move {
+                match iter.next() {
+                    Some(batch) => Some((batch, (iter, notify))),
+                    None => {
+                        if let Some(n) = notify {
+                            n.notify_one();
+                        }
+                        None
+                    }
+                }
+            },
+        );
+        Ok(Box::pin(stream))
+    }
+
+    async fn plan(
+        &self,
+        ctx: &Ctx,
+        sel: &unbak_core::Selection,
+    ) -> unbak_core::Result<unbak_core::ReadPlan> {
+        self.inner.plan(ctx, sel).await
+    }
+
+    async fn read(
+        &self,
+        ctx: &Ctx,
+        part: &unbak_core::Partition,
+    ) -> unbak_core::Result<unbak_core::SendableBatchStream> {
+        self.inner.read(ctx, part).await
+    }
+
+    fn capabilities(&self) -> unbak_core::SourceCaps {
+        self.inner.capabilities()
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn discover_and_classify_source_aborts_on_cancellation_during_wide_classification() {
+    let mut backend = InMemoryPostgresBackend::new();
+    let (table_meta, batch) = build_wide_synthetic_table("wide_cancel_target", 240, 256);
+    backend
+        .add_table_batches(table_meta, &[batch])
+        .expect("insert wide table");
+
+    let sampling_done = Arc::new(tokio::sync::Notify::new());
+    let source = SamplingSignalSource {
+        inner: PostgresSource::new(Arc::new(backend)),
+        sampling_done: Arc::clone(&sampling_done),
+    };
+
+    let budget = Arc::new(ByteBudget::new(64 * 1024 * 1024).expect("budget"));
+    let cancel = CancellationToken::new();
+    let ctx = Ctx::new(
+        RunId::new("wide-cancel-test"),
+        Arc::clone(&budget),
+        cancel.clone(),
+    );
+    let conn = Connection {
+        id: uuid::Uuid::new_v4(),
+        name: "wide-cancel-pg".to_owned(),
+        kind: "postgres".to_owned(),
+        config: json!({ "host": "db.example.invalid" }),
+        secret_id: None,
+        created_by: None,
+        created_at: jiff::Timestamp::now(),
+    };
+
+    let cancel_trigger = cancel.clone();
+    let canceller = tokio::spawn(async move {
+        sampling_done.notified().await;
+        // Yield so discover_and_classify_source enters spawn_blocking before cancelling.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        cancel_trigger.cancel();
+    });
+
+    let err = discover_and_classify_source(&ctx, "worker-cancel-wide", &conn, &source, &[])
+        .await
+        .expect_err("cancellation during wide classification must abort discovery");
+
+    canceller.await.expect("canceller task");
+    assert!(
+        matches!(
+            err,
+            unbak_worker::WorkerError::Core(unbak_core::Error::Cancelled)
+        ),
+        "expected WorkerError::Core(Error::Cancelled), got {err:?}"
+    );
+    assert_eq!(
+        budget.stats().in_use,
+        0,
+        "ByteBudget permits must be released after cancellation"
+    );
+}
+
+#[tokio::test]
+async fn discover_and_classify_source_releases_byte_budget_sequentially_per_table() {
+    let conn = Connection {
+        id: uuid::Uuid::new_v4(),
+        name: "seq-budget-pg".to_owned(),
+        kind: "postgres".to_owned(),
+        config: json!({ "host": "db.example.invalid" }),
+        secret_id: None,
+        created_by: None,
+        created_at: jiff::Timestamp::now(),
+    };
+
+    // Measure exact single-table peak ByteBudget consumption first.
+    let mut single_backend = InMemoryPostgresBackend::new();
+    let (probe_meta, probe_batch) = build_wide_synthetic_table("seq_table_probe", 12, 64);
+    single_backend
+        .add_table_batches(probe_meta, &[probe_batch])
+        .expect("insert probe table");
+    let probe_source = PostgresSource::new(Arc::new(single_backend));
+    let probe_budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("probe budget"));
+    let probe_ctx = Ctx::new(
+        RunId::new("seq-budget-probe"),
+        Arc::clone(&probe_budget),
+        CancellationToken::new(),
+    );
+    discover_and_classify_source(&probe_ctx, "worker-seq-probe", &conn, &probe_source, &[])
+        .await
+        .expect("single-table probe discovery");
+    let single_table_peak = probe_budget.stats().peak_in_use;
+    assert!(single_table_peak > 0);
+    assert_eq!(probe_budget.stats().in_use, 0);
+
+    // Run 4 identical tables under a ByteBudget equal to single-table peak (far below 2 tables
+    // held simultaneously), proving per-table permit release after each spawn_blocking task.
+    let mut multi_backend = InMemoryPostgresBackend::new();
+    for table_idx in 0..4 {
+        let (table_meta, batch) =
+            build_wide_synthetic_table(&format!("seq_table_{table_idx}"), 12, 64);
+        multi_backend
+            .add_table_batches(table_meta, &[batch])
+            .expect("insert table");
+    }
+    let multi_source = PostgresSource::new(Arc::new(multi_backend));
+    let tight_budget = Arc::new(ByteBudget::new(single_table_peak).expect("tight budget"));
+    let multi_ctx = Ctx::new(
+        RunId::new("seq-budget-multi"),
+        Arc::clone(&tight_budget),
+        CancellationToken::new(),
+    );
+
+    let completed =
+        discover_and_classify_source(&multi_ctx, "worker-seq-budget", &conn, &multi_source, &[])
+            .await
+            .expect("sequential per-table ByteBudget release must succeed under single-table cap");
+    assert_eq!(completed.tables.len(), 4);
+    assert!(
+        tight_budget.stats().peak_in_use <= single_table_peak,
+        "peak ByteBudget usage across 4 tables ({}) must not exceed single-table sampling ({single_table_peak})",
+        tight_budget.stats().peak_in_use
+    );
+    assert_eq!(tight_budget.stats().in_use, 0);
+}

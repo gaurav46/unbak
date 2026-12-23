@@ -11,10 +11,11 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use futures::StreamExt;
 use source_mssql_bak::{BakReader, MssqlBakSource};
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use unbak_classify::{Classifier, ClassifierConfig, RulePack, SampleMasker};
 use unbak_core::{
-    BudgetPermit, ByteBudget, Catalog, Ctx, Projection, RunId, SampleRequest, Source,
+    BudgetPermit, ByteBudget, Catalog, Ctx, Projection, RunId, SampleRequest, Source, TableMeta,
 };
 use unbak_server::models::{
     CatalogColumnDto, CatalogFkDto, CatalogTableDto, CompleteDiscoveryJobRequest, Connection,
@@ -39,6 +40,9 @@ const MAX_SANITIZED_ERROR_LEN: usize = 200;
 /// non-regular file, and backup decode failures so discovery status cannot act as a
 /// file-existence oracle.
 pub const UNIFORM_LOCAL_SOURCE_ERROR: &str = "failed to read or decode source backup";
+
+/// Lazily initialized shared [`Classifier`] for the built-in `hipaa-18` and `secrets` rule packs.
+static BUILTIN_CLASSIFIER: OnceCell<Arc<Classifier>> = OnceCell::const_new();
 
 /// Execute a leased discovery job against the registered source under `budget` and `cancel`,
 /// returning a [`CompleteDiscoveryJobRequest`] populated with catalog metadata and masked-only
@@ -102,13 +106,10 @@ pub async fn discover_and_classify_source(
     custom_rule_packs: &[RulePack],
 ) -> Result<CompleteDiscoveryJobRequest> {
     let catalog = source.discover(ctx).await?;
-    let mut packs = Vec::with_capacity(2 + custom_rule_packs.len());
-    packs.push(RulePack::hipaa_18());
-    packs.push(RulePack::secrets());
-    packs.extend(custom_rule_packs.iter().cloned());
-    let classifier = Classifier::new(&packs, ClassifierConfig::default()).map_err(|err| {
-        WorkerError::InvalidConfig(format!("failed to initialize classification packs: {err}"))
-    })?;
+    if ctx.is_cancelled() {
+        return Err(WorkerError::Core(unbak_core::Error::Cancelled));
+    }
+    let classifier = resolve_classifier(custom_rule_packs).await?;
     let masker = SampleMasker::new();
 
     let mut suggestions = Vec::new();
@@ -117,45 +118,21 @@ pub async fn discover_and_classify_source(
             return Err(WorkerError::Core(unbak_core::Error::Cancelled));
         }
 
-        let (batches, _permits) =
+        let (batches, permits) =
             sample_table_batches(ctx, source, table, DEFAULT_DISCOVERY_SAMPLE_ROWS).await?;
-        let table_suggestions = classifier.classify_table(table, &batches);
+        let table_result = classify_and_mask_table_blocking(
+            Arc::clone(&classifier),
+            masker.clone(),
+            table.clone(),
+            batches,
+            ctx.cancel().clone(),
+        )
+        .await;
+        // Release ByteBudget permits immediately after the blocking task finishes this table so
+        // peak memory stays bounded to a single table even on cancellation or error.
+        drop(permits);
 
-        for suggestion in table_suggestions {
-            let mut masked_samples = Vec::new();
-            for batch in &batches {
-                if masked_samples.len() >= MAX_MASKED_SAMPLES_PER_COLUMN {
-                    break;
-                }
-                let remaining = MAX_MASKED_SAMPLES_PER_COLUMN.saturating_sub(masked_samples.len());
-                for preview in masker
-                    .mask_column(
-                        batch,
-                        &suggestion.column,
-                        suggestion.suggested_label,
-                        remaining,
-                    )
-                    .into_iter()
-                    .flatten()
-                {
-                    if masked_samples.len() >= MAX_MASKED_SAMPLES_PER_COLUMN {
-                        break;
-                    }
-                    masked_samples.push(preview);
-                }
-            }
-
-            suggestions.push(ReportedClassificationSuggestion {
-                table_ref: suggestion.table,
-                column_name: suggestion.column,
-                suggested_label: suggestion.suggested_label,
-                detector: suggestion.detector,
-                score: f64::from(suggestion.score),
-                match_rate: Some(f64::from(suggestion.match_rate)),
-                masked_samples,
-            });
-        }
-        // `_permits` and `batches` drop here, releasing ByteBudget capacity before the next table.
+        suggestions.extend(table_result?);
     }
 
     let (snapshot_key, backup_lsn) = derive_snapshot_identity(connection, &catalog);
@@ -169,6 +146,144 @@ pub async fn discover_and_classify_source(
         tables,
         suggestions,
     })
+}
+
+async fn resolve_classifier(custom_rule_packs: &[RulePack]) -> Result<Arc<Classifier>> {
+    if custom_rule_packs.is_empty() {
+        BUILTIN_CLASSIFIER
+            .get_or_try_init(|| async {
+                tokio::task::spawn_blocking(|| {
+                    let packs = [RulePack::hipaa_18(), RulePack::secrets()];
+                    Classifier::new(&packs, ClassifierConfig::default())
+                        .map(Arc::new)
+                        .map_err(|err| {
+                            WorkerError::InvalidConfig(format!(
+                                "failed to initialize classification packs: {err}"
+                            ))
+                        })
+                })
+                .await
+                .map_err(|err| WorkerError::TaskJoin(err.to_string()))?
+            })
+            .await
+            .map(Arc::clone)
+    } else {
+        let custom = custom_rule_packs.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut packs = Vec::with_capacity(2 + custom.len());
+            packs.push(RulePack::hipaa_18());
+            packs.push(RulePack::secrets());
+            packs.extend(custom);
+            Classifier::new(&packs, ClassifierConfig::default())
+                .map(Arc::new)
+                .map_err(|err| {
+                    WorkerError::InvalidConfig(format!(
+                        "failed to initialize classification packs: {err}"
+                    ))
+                })
+        })
+        .await
+        .map_err(|err| WorkerError::TaskJoin(err.to_string()))?
+    }
+}
+
+async fn classify_and_mask_table_blocking(
+    classifier: Arc<Classifier>,
+    masker: SampleMasker,
+    table: TableMeta,
+    batches: Vec<RecordBatch>,
+    cancel: CancellationToken,
+) -> Result<Vec<ReportedClassificationSuggestion>> {
+    tokio::task::spawn_blocking(move || {
+        classify_and_mask_table(&classifier, &masker, table, batches, &cancel)
+    })
+    .await
+    .map_err(|err| WorkerError::TaskJoin(err.to_string()))?
+}
+
+fn classify_and_mask_table(
+    classifier: &Classifier,
+    masker: &SampleMasker,
+    table: TableMeta,
+    batches: Vec<RecordBatch>,
+    cancel: &CancellationToken,
+) -> Result<Vec<ReportedClassificationSuggestion>> {
+    if cancel.is_cancelled() {
+        drop(batches);
+        return Err(WorkerError::Core(unbak_core::Error::Cancelled));
+    }
+
+    let mut table_suggestions = Vec::new();
+    let mut single_col_table = TableMeta {
+        id: table.id,
+        columns: Vec::with_capacity(1),
+        primary_key: Vec::new(),
+        foreign_keys: Vec::new(),
+        estimated_rows: None,
+        estimated_bytes: None,
+    };
+
+    for column in table.columns {
+        if cancel.is_cancelled() {
+            drop(batches);
+            return Err(WorkerError::Core(unbak_core::Error::Cancelled));
+        }
+        single_col_table.columns.clear();
+        single_col_table.columns.push(column);
+        table_suggestions.extend(classifier.classify_table(&single_col_table, &batches));
+    }
+
+    table_suggestions.sort_by(|a, b| {
+        a.table
+            .cmp(&b.table)
+            .then_with(|| a.column.cmp(&b.column))
+            .then_with(|| a.suggested_label.cmp(&b.suggested_label))
+            .then_with(|| a.detector.cmp(&b.detector))
+    });
+
+    let mut reported = Vec::with_capacity(table_suggestions.len());
+    for suggestion in table_suggestions {
+        if cancel.is_cancelled() {
+            drop(batches);
+            return Err(WorkerError::Core(unbak_core::Error::Cancelled));
+        }
+
+        let mut masked_samples = Vec::new();
+        for batch in &batches {
+            if masked_samples.len() >= MAX_MASKED_SAMPLES_PER_COLUMN {
+                break;
+            }
+            let remaining = MAX_MASKED_SAMPLES_PER_COLUMN.saturating_sub(masked_samples.len());
+            for preview in masker
+                .mask_column(
+                    batch,
+                    &suggestion.column,
+                    suggestion.suggested_label,
+                    remaining,
+                )
+                .into_iter()
+                .flatten()
+            {
+                if masked_samples.len() >= MAX_MASKED_SAMPLES_PER_COLUMN {
+                    break;
+                }
+                masked_samples.push(preview);
+            }
+        }
+
+        reported.push(ReportedClassificationSuggestion {
+            table_ref: suggestion.table,
+            column_name: suggestion.column,
+            suggested_label: suggestion.suggested_label,
+            detector: suggestion.detector,
+            score: f64::from(suggestion.score),
+            match_rate: Some(f64::from(suggestion.match_rate)),
+            masked_samples,
+        });
+    }
+
+    drop(batches);
+    Ok(reported)
 }
 
 /// Poll `client` once for a pending discovery job, execute it under `budget` and `cancel` with
@@ -738,5 +853,183 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn resolve_classifier_caches_builtin_packs_and_compiles_custom_packs_separately() {
+        let first = resolve_classifier(&[]).await.expect("builtin classifier");
+        let second = resolve_classifier(&[])
+            .await
+            .expect("cached builtin classifier");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "empty custom_rule_packs must reuse the cached built-in Arc<Classifier>"
+        );
+
+        let custom_pack = RulePack {
+            name: "synthetic-custom-pack".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Synthetic unit test custom pack".to_owned(),
+            rules: vec![unbak_classify::ColumnRule {
+                id: "custom.unit_chart_id".to_owned(),
+                description: "Synthetic unit chart identifier".to_owned(),
+                label: unbak_classify::SensitivityLabel::PhiDirect,
+                name_pattern: "(?:^|_)unit_chart_id(?:$|_)".to_owned(),
+                preferred_types: vec![unbak_classify::ColumnTypeClass::String],
+                required_types: Vec::new(),
+                base_score: 0.9,
+                type_match_bonus: 0.05,
+            }],
+        };
+        let custom = resolve_classifier(&[custom_pack])
+            .await
+            .expect("custom classifier");
+        assert!(
+            !Arc::ptr_eq(&first, &custom),
+            "custom rule packs must compile a distinct Classifier instance"
+        );
+        assert_eq!(custom.rule_packs().len(), first.rule_packs().len() + 1);
+
+        let invalid_pack = RulePack {
+            name: "invalid-regex-pack".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Invalid regex".to_owned(),
+            rules: vec![unbak_classify::ColumnRule {
+                id: "custom.broken".to_owned(),
+                description: "Broken regex".to_owned(),
+                label: unbak_classify::SensitivityLabel::Pii,
+                name_pattern: "[unclosed".to_owned(),
+                preferred_types: Vec::new(),
+                required_types: Vec::new(),
+                base_score: 0.8,
+                type_match_bonus: 0.0,
+            }],
+        };
+        let err = resolve_classifier(&[invalid_pack])
+            .await
+            .expect_err("invalid custom rule pack must fail");
+        assert!(matches!(err, WorkerError::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn classify_and_mask_table_matches_direct_classifier_and_honors_cancellation() {
+        use arrow_array::{Int64Array, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use unbak_core::{ColumnMeta, TableId};
+        use unbak_types::{LogicalType, NativeType};
+
+        let table = TableMeta {
+            id: TableId::new("dbo", "synthetic_members"),
+            columns: vec![
+                ColumnMeta {
+                    name: "email".to_owned(),
+                    ordinal: 0,
+                    native_type: NativeType::new("varchar"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                    is_primary_key: false,
+                },
+                ColumnMeta {
+                    name: "member_id".to_owned(),
+                    ordinal: 1,
+                    native_type: NativeType::new("bigint"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                    is_primary_key: true,
+                },
+                ColumnMeta {
+                    name: "ssn".to_owned(),
+                    ordinal: 2,
+                    native_type: NativeType::new("varchar"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                    is_primary_key: false,
+                },
+            ],
+            primary_key: vec!["member_id".to_owned()],
+            foreign_keys: Vec::new(),
+            estimated_rows: Some(2),
+            estimated_bytes: Some(128),
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("email", DataType::Utf8, true),
+            Field::new("member_id", DataType::Int64, false),
+            Field::new("ssn", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("alex.synthetic@example.invalid"),
+                    Some("pat.synthetic@example.invalid"),
+                ])),
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![
+                    Some("900-12-3456"),
+                    Some("900-98-7654"),
+                ])),
+            ],
+        )
+        .expect("batch");
+
+        let classifier = Classifier::with_builtin_packs().expect("builtin classifier");
+        let masker = SampleMasker::new();
+
+        // Reference output from direct classify_table + mask_column.
+        let expected: Vec<ReportedClassificationSuggestion> = classifier
+            .classify_table(&table, std::slice::from_ref(&batch))
+            .into_iter()
+            .map(|suggestion| {
+                let masked_samples = masker
+                    .mask_column(
+                        &batch,
+                        &suggestion.column,
+                        suggestion.suggested_label,
+                        MAX_MASKED_SAMPLES_PER_COLUMN,
+                    )
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                ReportedClassificationSuggestion {
+                    table_ref: suggestion.table,
+                    column_name: suggestion.column,
+                    suggested_label: suggestion.suggested_label,
+                    detector: suggestion.detector,
+                    score: f64::from(suggestion.score),
+                    match_rate: Some(f64::from(suggestion.match_rate)),
+                    masked_samples,
+                }
+            })
+            .collect();
+
+        let actual = classify_and_mask_table(
+            &classifier,
+            &masker,
+            table.clone(),
+            vec![batch.clone()],
+            &CancellationToken::new(),
+        )
+        .expect("classify_and_mask_table");
+
+        assert_eq!(actual.len(), expected.len());
+        for (a, e) in actual.iter().zip(expected.iter()) {
+            assert_eq!(a.table_ref, e.table_ref);
+            assert_eq!(a.column_name, e.column_name);
+            assert_eq!(a.suggested_label, e.suggested_label);
+            assert_eq!(a.detector, e.detector);
+            assert!((a.score - e.score).abs() < f64::EPSILON);
+            assert_eq!(a.match_rate, e.match_rate);
+            assert_eq!(a.masked_samples, e.masked_samples);
+        }
+
+        // Pre-cancelled token must abort immediately with Error::Cancelled.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = classify_and_mask_table(&classifier, &masker, table, vec![batch], &cancelled)
+            .expect_err("cancelled token must abort");
+        assert!(matches!(
+            err,
+            WorkerError::Core(unbak_core::Error::Cancelled)
+        ));
     }
 }
