@@ -1,6 +1,7 @@
-import { useCallback, useRef, useState, type SubmitEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
   AlertTriangle,
+  ArrowUpRight,
   Check,
   Copy,
   Info,
@@ -8,12 +9,13 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   ShieldAlert,
   Trash2,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useDeleteKey, useKeyMetadata, useKeys, useRotateKey } from '../api/hooks';
-import type { SecretRef } from '../api/types';
+import type { SecretRef, SecretUsageRef } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
 import { CreateSecretDialog, type SecretPurposeValue } from '../components/CreateSecretDialog';
 import { EditSecretDialog, formatUsageChipLabel } from '../components/EditSecretDialog';
@@ -23,6 +25,7 @@ import {
   FormErrorSummary,
   FormField,
   OutlinedButton,
+  Select,
   TextInput,
   focusFieldById,
 } from '../components/FormControls';
@@ -32,7 +35,111 @@ import { PermissionNotice } from '../components/PermissionNotice';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
+import {
+  isModifiedClick,
+  serializeRoute,
+  type AppRoute,
+  type KeysUnusedParam,
+} from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
+
+const KNOWN_SECRET_PURPOSES: readonly SecretPurposeValue[] = [
+  'tokenization',
+  'date_shift',
+  'fake_seed',
+  'connection_credential',
+  'backup_cert',
+  'webhook_signing',
+];
+
+function usageTargetRoute(usage: SecretUsageRef): { route: AppRoute; screenLabel: string } | null {
+  switch (usage.resource_kind) {
+    case 'connection':
+      return {
+        route: { screen: 'connections', params: { connectionId: usage.resource_id } },
+        screenLabel: 'Connections',
+      };
+    case 'sink':
+      return {
+        route: { screen: 'connections', params: {} },
+        screenLabel: 'Connections & Sinks',
+      };
+    case 'policy':
+      return {
+        route: { screen: 'policies', params: { policyId: usage.resource_id } },
+        screenLabel: 'Policy Editor',
+      };
+    case 'notification_channel':
+      return {
+        route: { screen: 'security', params: { tab: 'notifications' } },
+        screenLabel: 'Security & Alerts',
+      };
+    case 'probe_job':
+    default:
+      return null;
+  }
+}
+
+interface UsageChipProps {
+  usage: SecretUsageRef;
+  onNavigate?: (route: AppRoute) => boolean | void;
+  onBeforeNavigate?: () => void;
+}
+
+function UsageChip({ usage, onNavigate, onBeforeNavigate }: UsageChipProps) {
+  const label = formatUsageChipLabel(usage);
+  const target = usageTargetRoute(usage);
+
+  if (target && onNavigate) {
+    return (
+      <a
+        href={serializeRoute(target.route)}
+        aria-label={`Open ${label} in ${target.screenLabel}`}
+        onClick={(event) => {
+          if (isModifiedClick(event)) return;
+          event.preventDefault();
+          onBeforeNavigate?.();
+          onNavigate(target.route);
+        }}
+        className="inline-flex items-center gap-1 rounded-full border border-indigo-300 bg-white px-2.5 py-0.5 text-[11px] font-medium text-indigo-800 hover:bg-indigo-50 focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-indigo-700 whitespace-nowrap transition-colors"
+      >
+        <span>{label}</span>
+        <ArrowUpRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+      </a>
+    );
+  }
+
+  if (usage.resource_kind === 'probe_job') {
+    return (
+      <span
+        title="Transient connection test job — no dedicated screen"
+        className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 whitespace-nowrap"
+      >
+        {label}
+      </span>
+    );
+  }
+
+  return (
+    <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700 whitespace-nowrap">
+      {label}
+    </span>
+  );
+}
+
+interface KeysFilterParams {
+  secretId?: string;
+  purpose?: string;
+  unused?: KeysUnusedParam;
+}
+
+export interface KeysSecretsScreenProps {
+  selectedSecretId?: string | null;
+  selectedPurpose?: string | null;
+  selectedUnused?: boolean;
+  onUpdateFilterParams?: (params: KeysFilterParams) => void;
+  onNavigate?: (route: AppRoute) => boolean | void;
+}
 
 function truncateSecretId(id: string): string {
   return id.length > 13 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
@@ -54,7 +161,13 @@ function purposeBadgeClass(purpose: string): string {
   }
 }
 
-export function KeysSecretsScreen() {
+export function KeysSecretsScreen({
+  selectedSecretId = null,
+  selectedPurpose = null,
+  selectedUnused = false,
+  onUpdateFilterParams,
+  onNavigate,
+}: KeysSecretsScreenProps = {}) {
   const { hasPermission } = useSession();
   const canReadKeys = hasPermission('keys:read');
   const canManageKeys = hasPermission('keys:manage');
@@ -62,6 +175,53 @@ export function KeysSecretsScreen() {
   const keysQuery = useKeys(canReadKeys);
   const rotateKey = useRotateKey();
   const deleteKey = useDeleteKey();
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [localPurposeFilter, setLocalPurposeFilter] = useState<string>(selectedPurpose ?? 'all');
+  const [localUnusedOnly, setLocalUnusedOnly] = useState<boolean>(selectedUnused);
+
+  const purposeFilter = onUpdateFilterParams ? (selectedPurpose ?? 'all') : localPurposeFilter;
+  const unusedOnly = onUpdateFilterParams ? selectedUnused : localUnusedOnly;
+
+  const updatePurposeFilter = useCallback(
+    (nextPurpose: string) => {
+      if (onUpdateFilterParams) {
+        onUpdateFilterParams({
+          ...(selectedSecretId ? { secretId: selectedSecretId } : {}),
+          ...(nextPurpose !== 'all' ? { purpose: nextPurpose } : {}),
+          ...(unusedOnly ? { unused: 'true' } : {}),
+        });
+      } else {
+        setLocalPurposeFilter(nextPurpose);
+      }
+    },
+    [onUpdateFilterParams, selectedSecretId, unusedOnly],
+  );
+
+  const toggleUnusedOnly = useCallback(() => {
+    const nextUnused = !unusedOnly;
+    if (onUpdateFilterParams) {
+      onUpdateFilterParams({
+        ...(selectedSecretId ? { secretId: selectedSecretId } : {}),
+        ...(purposeFilter !== 'all' ? { purpose: purposeFilter } : {}),
+        ...(nextUnused ? { unused: 'true' } : {}),
+      });
+    } else {
+      setLocalUnusedOnly(nextUnused);
+    }
+  }, [onUpdateFilterParams, purposeFilter, selectedSecretId, unusedOnly]);
+
+  const handleClearFilters = useCallback(() => {
+    setSearchQuery('');
+    if (onUpdateFilterParams) {
+      onUpdateFilterParams({
+        ...(selectedSecretId ? { secretId: selectedSecretId } : {}),
+      });
+    } else {
+      setLocalPurposeFilter('all');
+      setLocalUnusedOnly(false);
+    }
+  }, [onUpdateFilterParams, selectedSecretId]);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createDefaultPurpose, setCreateDefaultPurpose] =
@@ -188,7 +348,78 @@ export function KeysSecretsScreen() {
     );
   };
 
-  const secrets = [...(keysQuery.data ?? [])].sort((a, b) => a.name.localeCompare(b.name));
+  const keysData = keysQuery.data;
+  const secrets = useMemo(
+    () => [...(keysData ?? [])].sort((a, b) => a.name.localeCompare(b.name)),
+    [keysData],
+  );
+
+  const purposeOptions = useMemo(() => {
+    const seen = new Set<string>(KNOWN_SECRET_PURPOSES);
+    const extras: string[] = [];
+    for (const secret of secrets) {
+      if (!seen.has(secret.purpose)) {
+        seen.add(secret.purpose);
+        extras.push(secret.purpose);
+      }
+    }
+    if (purposeFilter !== 'all' && !seen.has(purposeFilter)) {
+      seen.add(purposeFilter);
+      extras.push(purposeFilter);
+    }
+    extras.sort((a, b) => a.localeCompare(b));
+    return [...KNOWN_SECRET_PURPOSES, ...extras];
+  }, [secrets, purposeFilter]);
+
+  const normalizedSearch = searchQuery.trim().toLowerCase();
+  const hasActiveFilters = normalizedSearch.length > 0 || purposeFilter !== 'all' || unusedOnly;
+
+  const filteredSecrets = useMemo(
+    () =>
+      secrets.filter((secret) => {
+        if (purposeFilter !== 'all' && secret.purpose !== purposeFilter) {
+          return false;
+        }
+        if (unusedOnly && (secret.used_by ?? []).length > 0) {
+          return false;
+        }
+        if (normalizedSearch.length > 0) {
+          const matches =
+            secret.name.toLowerCase().includes(normalizedSearch) ||
+            secret.id.toLowerCase().includes(normalizedSearch) ||
+            secret.kek_id.toLowerCase().includes(normalizedSearch);
+          if (!matches) return false;
+        }
+        return true;
+      }),
+    [secrets, purposeFilter, unusedOnly, normalizedSearch],
+  );
+
+  const selectedSecret = useMemo(
+    () => (selectedSecretId ? (secrets.find((s) => s.id === selectedSecretId) ?? null) : null),
+    [secrets, selectedSecretId],
+  );
+  const isSelectedSecretHidden = Boolean(
+    selectedSecret && !filteredSecrets.some((s) => s.id === selectedSecret.id),
+  );
+
+  const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
+  const lastScrolledSecretIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!selectedSecretId) {
+      lastScrolledSecretIdRef.current = null;
+      return;
+    }
+    if (lastScrolledSecretIdRef.current === selectedSecretId) return;
+    const rowEl = rowRefs.current.get(selectedSecretId);
+    if (rowEl) {
+      lastScrolledSecretIdRef.current = selectedSecretId;
+      if (typeof rowEl.scrollIntoView === 'function') {
+        rowEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }
+  }, [selectedSecretId, filteredSecrets]);
 
   return (
     <div className="space-y-6">
@@ -305,155 +536,270 @@ export function KeysSecretsScreen() {
                 />
               }
             >
-              <ScrollableRegion ariaLabel="Keys and secrets table">
-                <table className="min-w-full text-left text-xs">
-                  <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
-                    <tr>
-                      <th scope="col" className="px-3 py-2.5">
-                        Name
-                      </th>
-                      <th scope="col" className="px-3 py-2.5">
-                        Secret ID
-                      </th>
-                      <th scope="col" className="px-3 py-2.5">
-                        Purpose
-                      </th>
-                      <th scope="col" className="px-3 py-2.5">
-                        KEK ID
-                      </th>
-                      <th scope="col" className="px-3 py-2.5">
-                        Algorithm
-                      </th>
-                      <th scope="col" className="px-3 py-2.5">
-                        Version
-                      </th>
-                      <th scope="col" className="px-3 py-2.5">
-                        Created
-                      </th>
-                      <th scope="col" className="px-3 py-2.5">
-                        Last Rotated
-                      </th>
-                      <th scope="col" className="px-3 py-2.5">
-                        Used By
-                      </th>
-                      <th scope="col" className="px-3 py-2.5 text-right">
-                        Actions
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {secrets.map((secret) => {
-                      const usedBy = secret.used_by ?? [];
-                      return (
-                        <tr key={secret.id} className="hover:bg-slate-50/70">
-                          <td className="px-3 py-3 font-mono font-semibold text-slate-900">
-                            {secret.name}
-                          </td>
-                          <td className="px-3 py-3 whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1.5">
-                              <code
-                                className="font-mono text-[11px] text-slate-700"
-                                title={secret.id}
-                              >
-                                {truncateSecretId(secret.id)}
-                              </code>
-                              <button
-                                type="button"
-                                onClick={() => handleCopySecretId(secret)}
-                                aria-label={
-                                  copiedSecretId === secret.id
-                                    ? `Copied ID for secret ${secret.name}`
-                                    : `Copy ID for secret ${secret.name}`
-                                }
-                                className="inline-flex items-center gap-1 rounded-md border border-outline bg-white px-1.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-teal-700"
-                              >
-                                {copiedSecretId === secret.id ? (
-                                  <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
-                                ) : (
-                                  <Copy className="h-3 w-3 text-slate-500" aria-hidden="true" />
-                                )}
-                                <span>{copiedSecretId === secret.id ? 'Copied' : 'Copy ID'}</span>
-                              </button>
-                            </div>
-                          </td>
-                          <td className="px-3 py-3 whitespace-nowrap">
-                            <span
-                              className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${purposeBadgeClass(secret.purpose)}`}
-                            >
-                              {secret.purpose}
-                            </span>
-                          </td>
-                          <td className="px-3 py-3 font-mono text-slate-700 whitespace-nowrap">
-                            {secret.kek_id}
-                          </td>
-                          <td className="px-3 py-3 font-mono text-slate-600 whitespace-nowrap">
-                            {secret.algorithm}
-                          </td>
-                          <td className="px-3 py-3 font-mono font-semibold text-slate-800 whitespace-nowrap">
-                            v{secret.version}
-                          </td>
-                          <td className="px-3 py-3 text-slate-600 whitespace-nowrap">
-                            {formatTimestamp(secret.created_at)}
-                          </td>
-                          <td className="px-3 py-3 text-slate-600 whitespace-nowrap">
-                            {secret.rotated_at ? formatTimestamp(secret.rotated_at) : '—'}
-                          </td>
-                          <td className="px-3 py-3">
-                            {usedBy.length === 0 ? (
-                              <span className="text-slate-400">Unused</span>
-                            ) : (
-                              <div className="flex flex-wrap gap-1">
-                                {usedBy.map((usage) => (
-                                  <span
-                                    key={`${usage.resource_kind}:${usage.resource_id}`}
-                                    className="inline-flex rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 whitespace-nowrap"
-                                  >
-                                    {formatUsageChipLabel(usage)}
-                                  </span>
-                                ))}
+              <div
+                role="search"
+                aria-label="Filter keys and secrets"
+                className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 sm:px-5 py-3"
+              >
+                <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-0">
+                  <div className="relative w-full sm:w-72">
+                    <Search
+                      className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500"
+                      aria-hidden="true"
+                    />
+                    <TextInput
+                      type="search"
+                      aria-label="Search keys and secrets"
+                      placeholder="Search by name, secret ID, or KEK…"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      className="w-full rounded-lg py-1.5 pl-9 pr-3 text-sm"
+                    />
+                  </div>
+                  <Select
+                    aria-label="Filter by purpose"
+                    value={purposeFilter}
+                    onChange={(e) => updatePurposeFilter(e.target.value)}
+                    className="rounded-lg px-3 py-1.5 text-sm"
+                  >
+                    <option value="all">All purposes</option>
+                    {purposeOptions.map((purpose) => (
+                      <option key={purpose} value={purpose}>
+                        {purpose}
+                      </option>
+                    ))}
+                  </Select>
+                  <button
+                    type="button"
+                    aria-pressed={unusedOnly}
+                    onClick={toggleUnusedOnly}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-colors focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-indigo-700 whitespace-nowrap ${
+                      unusedOnly
+                        ? 'border-indigo-700 bg-indigo-50 text-indigo-900'
+                        : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    Unused only
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-3 shrink-0">
+                  <span className="text-xs text-slate-600" data-testid="keys-filter-count">
+                    Showing {filteredSecrets.length} of {secrets.length}{' '}
+                    {secrets.length === 1 ? 'secret' : 'secrets'}
+                  </span>
+                  {hasActiveFilters && (
+                    <button
+                      type="button"
+                      onClick={handleClearFilters}
+                      className="text-xs font-semibold text-indigo-700 hover:text-indigo-900 hover:underline focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-indigo-700 whitespace-nowrap"
+                    >
+                      Clear filters
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {isSelectedSecretHidden && selectedSecret && (
+                <div className="mx-4 sm:mx-5 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-xs text-indigo-900">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Info className="h-4 w-4 text-indigo-700 shrink-0" aria-hidden="true" />
+                    <span>
+                      Deep-linked secret{' '}
+                      <strong className="font-mono">{selectedSecret.name}</strong> is hidden by
+                      active filters.
+                    </span>
+                  </div>
+                  <OutlinedButton
+                    tone="primary"
+                    onClick={handleClearFilters}
+                    className="rounded-full px-3 py-1 text-xs font-semibold whitespace-nowrap"
+                  >
+                    Show secret
+                  </OutlinedButton>
+                </div>
+              )}
+
+              {filteredSecrets.length === 0 ? (
+                <EmptyState
+                  icon={KeyRound}
+                  surface="plain"
+                  title="No keys or secrets match the current filters."
+                  description="Adjust your search query, purpose selection, or unused filter to see matching keys."
+                  action={{
+                    label: 'Clear filters',
+                    onClick: handleClearFilters,
+                  }}
+                />
+              ) : (
+                <ScrollableRegion ariaLabel="Keys and secrets table">
+                  <table className="min-w-full text-left text-xs">
+                    <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
+                      <tr>
+                        <th scope="col" className="px-3 py-2.5">
+                          Name
+                        </th>
+                        <th scope="col" className="px-3 py-2.5">
+                          Secret ID
+                        </th>
+                        <th scope="col" className="px-3 py-2.5">
+                          Purpose
+                        </th>
+                        <th scope="col" className="px-3 py-2.5">
+                          KEK ID
+                        </th>
+                        <th scope="col" className="px-3 py-2.5">
+                          Algorithm
+                        </th>
+                        <th scope="col" className="px-3 py-2.5">
+                          Version
+                        </th>
+                        <th scope="col" className="px-3 py-2.5">
+                          Created
+                        </th>
+                        <th scope="col" className="px-3 py-2.5">
+                          Last Rotated
+                        </th>
+                        <th scope="col" className="px-3 py-2.5">
+                          Used By
+                        </th>
+                        <th scope="col" className="px-3 py-2.5 text-right">
+                          Actions
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredSecrets.map((secret) => {
+                        const usedBy = secret.used_by ?? [];
+                        const isSelected = selectedSecretId === secret.id;
+                        return (
+                          <tr
+                            key={secret.id}
+                            ref={(el) => {
+                              if (el) {
+                                rowRefs.current.set(secret.id, el);
+                              } else {
+                                rowRefs.current.delete(secret.id);
+                              }
+                            }}
+                            data-selected={isSelected ? 'true' : undefined}
+                            className={
+                              isSelected
+                                ? 'border-l-4 border-l-indigo-600 bg-indigo-50/70 hover:bg-indigo-50'
+                                : 'hover:bg-slate-50/70'
+                            }
+                          >
+                            <td className="px-3 py-3 font-mono font-semibold text-slate-900">
+                              {secret.name}
+                            </td>
+                            <td className="px-3 py-3 whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5">
+                                <code
+                                  className="font-mono text-[11px] text-slate-700"
+                                  title={secret.id}
+                                >
+                                  {truncateSecretId(secret.id)}
+                                </code>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopySecretId(secret)}
+                                  aria-label={
+                                    copiedSecretId === secret.id
+                                      ? `Copied ID for secret ${secret.name}`
+                                      : `Copy ID for secret ${secret.name}`
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-md border border-outline bg-white px-1.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-teal-700"
+                                >
+                                  {copiedSecretId === secret.id ? (
+                                    <Check
+                                      className="h-3 w-3 text-emerald-700"
+                                      aria-hidden="true"
+                                    />
+                                  ) : (
+                                    <Copy className="h-3 w-3 text-slate-500" aria-hidden="true" />
+                                  )}
+                                  <span>{copiedSecretId === secret.id ? 'Copied' : 'Copy ID'}</span>
+                                </button>
                               </div>
-                            )}
-                          </td>
-                          <td className="px-3 py-3 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center justify-end gap-1">
-                              <OutlinedButton
-                                disabled={!canManageKeys}
-                                disabledReason="Editing keys and secrets requires the Admin role."
-                                onClick={() => setEditingSecret(secret)}
-                                aria-label={`Edit secret ${secret.name}`}
-                                className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-semibold whitespace-nowrap"
+                            </td>
+                            <td className="px-3 py-3 whitespace-nowrap">
+                              <span
+                                className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${purposeBadgeClass(secret.purpose)}`}
                               >
-                                <Pencil className="h-3 w-3" aria-hidden="true" />
-                                Edit
-                              </OutlinedButton>
-                              <OutlinedButton
-                                disabled={!canManageKeys}
-                                disabledReason="Rotating keys requires the Admin role."
-                                onClick={() => openRotateModal(secret)}
-                                aria-label={`Rotate key ${secret.name}`}
-                                className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-semibold whitespace-nowrap"
-                              >
-                                <RefreshCw className="h-3 w-3" aria-hidden="true" />
-                                Rotate
-                              </OutlinedButton>
-                              <OutlinedButton
-                                disabled={!canManageKeys}
-                                disabledReason="Deleting keys and secrets requires the Admin role."
-                                onClick={() => openDeleteModal(secret)}
-                                aria-label={`Delete secret ${secret.name}`}
-                                className="inline-flex items-center gap-1 rounded-full border-rose-200! px-2 py-1 text-[11px] font-semibold text-rose-700! hover:bg-rose-50! whitespace-nowrap"
-                              >
-                                <Trash2 className="h-3 w-3" aria-hidden="true" />
-                                Delete
-                              </OutlinedButton>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </ScrollableRegion>
+                                {secret.purpose}
+                              </span>
+                            </td>
+                            <td className="px-3 py-3 font-mono text-slate-700 whitespace-nowrap">
+                              {secret.kek_id}
+                            </td>
+                            <td className="px-3 py-3 font-mono text-slate-600 whitespace-nowrap">
+                              {secret.algorithm}
+                            </td>
+                            <td className="px-3 py-3 font-mono font-semibold text-slate-800 whitespace-nowrap">
+                              v{secret.version}
+                            </td>
+                            <td className="px-3 py-3 text-slate-600 whitespace-nowrap">
+                              {formatTimestamp(secret.created_at)}
+                            </td>
+                            <td className="px-3 py-3 text-slate-600 whitespace-nowrap">
+                              {secret.rotated_at ? formatTimestamp(secret.rotated_at) : '—'}
+                            </td>
+                            <td className="px-3 py-3">
+                              {usedBy.length === 0 ? (
+                                <span className="text-slate-400">Unused</span>
+                              ) : (
+                                <div className="flex flex-wrap gap-1">
+                                  {usedBy.map((usage) => (
+                                    <UsageChip
+                                      key={`${usage.resource_kind}:${usage.resource_id}`}
+                                      usage={usage}
+                                      onNavigate={onNavigate}
+                                    />
+                                  ))}
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-3 py-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center justify-end gap-1">
+                                <OutlinedButton
+                                  disabled={!canManageKeys}
+                                  disabledReason="Editing keys and secrets requires the Admin role."
+                                  onClick={() => setEditingSecret(secret)}
+                                  aria-label={`Edit secret ${secret.name}`}
+                                  className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-semibold whitespace-nowrap"
+                                >
+                                  <Pencil className="h-3 w-3" aria-hidden="true" />
+                                  Edit
+                                </OutlinedButton>
+                                <OutlinedButton
+                                  disabled={!canManageKeys}
+                                  disabledReason="Rotating keys requires the Admin role."
+                                  onClick={() => openRotateModal(secret)}
+                                  aria-label={`Rotate key ${secret.name}`}
+                                  className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-semibold whitespace-nowrap"
+                                >
+                                  <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                                  Rotate
+                                </OutlinedButton>
+                                <OutlinedButton
+                                  disabled={!canManageKeys}
+                                  disabledReason="Deleting keys and secrets requires the Admin role."
+                                  onClick={() => openDeleteModal(secret)}
+                                  aria-label={`Delete secret ${secret.name}`}
+                                  className="inline-flex items-center gap-1 rounded-full border-rose-200! px-2 py-1 text-[11px] font-semibold text-rose-700! hover:bg-rose-50! whitespace-nowrap"
+                                >
+                                  <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                  Delete
+                                </OutlinedButton>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </ScrollableRegion>
+              )}
             </AsyncSection>
           </section>
 
@@ -534,12 +880,12 @@ export function KeysSecretsScreen() {
                         </p>
                         <div className="flex flex-wrap gap-1.5">
                           {(rotatingSecret.used_by ?? []).map((usage) => (
-                            <span
+                            <UsageChip
                               key={`${usage.resource_kind}:${usage.resource_id}`}
-                              className="inline-flex rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-[11px] font-medium text-slate-700"
-                            >
-                              {formatUsageChipLabel(usage)}
-                            </span>
+                              usage={usage}
+                              onNavigate={onNavigate}
+                              onBeforeNavigate={closeRotateModal}
+                            />
                           ))}
                         </div>
                       </div>
@@ -725,10 +1071,14 @@ export function KeysSecretsScreen() {
                           Detach or reassign this secret on the following dependent resources before
                           deleting it:
                         </p>
-                        <ul className="list-disc pl-4 space-y-1 font-medium">
+                        <ul className="flex flex-wrap gap-1.5 pt-0.5">
                           {(deletingSecret.used_by ?? []).map((usage) => (
                             <li key={`${usage.resource_kind}:${usage.resource_id}`}>
-                              {formatUsageChipLabel(usage)}
+                              <UsageChip
+                                usage={usage}
+                                onNavigate={onNavigate}
+                                onBeforeNavigate={closeDeleteModal}
+                              />
                             </li>
                           ))}
                         </ul>

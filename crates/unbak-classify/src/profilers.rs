@@ -200,25 +200,33 @@ impl StringStats {
     fn observe(&mut self, value: &str, config: &ProfilerConfig) {
         self.sample_size += 1;
         let bounded = truncate_utf8_prefix(value, MAX_CELL_PROFILE_BYTES);
-        let char_len = bounded.chars().count();
+        let char_len = if bounded.is_ascii() {
+            bounded.len()
+        } else {
+            bounded.chars().count()
+        };
         self.total_chars = self.total_chars.saturating_add(char_len);
         if char_len > self.max_chars {
             self.max_chars = char_len;
         }
 
-        if is_valid_ssn(bounded, config.detect_synthetic_ssns) {
+        let is_ssn = is_valid_ssn(bounded, config.detect_synthetic_ssns);
+        if is_ssn {
             self.ssn_matches += 1;
         }
-        if is_valid_luhn_card(bounded) {
+        let is_luhn_card = is_valid_luhn_card(bounded);
+        if is_luhn_card {
             self.luhn_card_matches += 1;
         }
         if is_valid_npi(bounded) {
             self.npi_matches += 1;
         }
-        if is_valid_email(bounded) {
+        let is_email = is_valid_email(bounded);
+        if is_email {
             self.email_matches += 1;
         }
-        if is_valid_us_phone(bounded) {
+        let is_phone = is_valid_us_phone(bounded);
+        if is_phone {
             self.phone_matches += 1;
         }
         if is_valid_us_zip(bounded) {
@@ -233,8 +241,17 @@ impl StringStats {
         if is_pem_material(bounded) {
             self.pem_matches += 1;
         }
-        if is_high_entropy_secret(bounded, config.min_secret_len, config.min_secret_entropy) {
-            self.high_entropy_matches += 1;
+        if !(is_email || is_phone || is_ssn || is_luhn_card) {
+            let trimmed = bounded.trim();
+            if trimmed.len() >= config.min_secret_len
+                && !trimmed.is_empty()
+                && (config.detect_synthetic_ssns
+                    || !matches!(trimmed.len(), 9 | 11)
+                    || !is_synthetic_ssn(trimmed))
+                && is_high_entropy_secret_body(trimmed, config.min_secret_entropy)
+            {
+                self.high_entropy_matches += 1;
+            }
         }
         if contains_free_text_phi_token(bounded, config.detect_synthetic_ssns) {
             self.free_text_phi_matches += 1;
@@ -667,12 +684,8 @@ fn profile_int64_column(
             visited_rows += 1;
             if !arr.is_null(row_idx) {
                 sample_size += 1;
-                let v = arr.value(row_idx);
-                if (1_000_000_000..=2_999_999_999).contains(&v) {
-                    let s = v.to_string();
-                    if is_valid_npi(&s) {
-                        npi_matches += 1;
-                    }
+                if is_valid_npi_i64(arr.value(row_idx)) {
+                    npi_matches += 1;
                 }
             }
         }
@@ -815,14 +828,16 @@ pub fn is_valid_luhn_card(raw: &str) -> bool {
         return false;
     }
 
-    let mut digits = Vec::with_capacity(19);
+    let mut digits = [0_u8; 19];
+    let mut digit_len = 0_usize;
     let mut prev_sep = true;
     for &b in bytes {
         if b.is_ascii_digit() {
-            if digits.len() >= 19 {
+            if digit_len >= digits.len() {
                 return false;
             }
-            digits.push(b);
+            digits[digit_len] = b;
+            digit_len += 1;
             prev_sep = false;
         } else if (b == b' ' || b == b'-') && !prev_sep {
             prev_sep = true;
@@ -831,17 +846,18 @@ pub fn is_valid_luhn_card(raw: &str) -> bool {
         }
     }
 
-    if prev_sep || !(13..=19).contains(&digits.len()) {
+    if prev_sep || !(13..=19).contains(&digit_len) {
         return false;
     }
 
+    let digits = &digits[..digit_len];
     // Reject degenerate all-identical sequences such as "0000000000000000".
     let first = digits[0];
     if digits.iter().all(|&d| d == first) {
         return false;
     }
 
-    luhn_check(&digits)
+    luhn_check(digits)
 }
 
 /// Validate a 10-digit CMS National Provider Identifier (NPI) using the Luhn algorithm with the
@@ -861,6 +877,21 @@ pub fn is_valid_npi(raw: &str) -> bool {
     let mut prefixed = [0_u8; 15];
     prefixed[..5].copy_from_slice(b"80840");
     prefixed[5..].copy_from_slice(bytes);
+    luhn_check(&prefixed)
+}
+
+fn is_valid_npi_i64(value: i64) -> bool {
+    if !(1_000_000_000..=2_999_999_999).contains(&value) {
+        return false;
+    }
+    let mut prefixed = [0_u8; 15];
+    prefixed[..5].copy_from_slice(b"80840");
+    let mut remaining = value;
+    for slot in prefixed[5..].iter_mut().rev() {
+        let digit = u8::try_from(remaining % 10).unwrap_or(0);
+        *slot = b'0' + digit;
+        remaining /= 10;
+    }
     luhn_check(&prefixed)
 }
 
@@ -1040,7 +1071,7 @@ pub fn shannon_entropy(s: &str) -> f64 {
 #[must_use]
 pub fn is_high_entropy_secret(raw: &str, min_len: usize, min_entropy: f64) -> bool {
     let trimmed = raw.trim();
-    if trimmed.len() < min_len || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+    if trimmed.len() < min_len || trimmed.is_empty() {
         return false;
     }
     if is_valid_email(trimmed)
@@ -1051,9 +1082,45 @@ pub fn is_high_entropy_secret(raw: &str, min_len: usize, min_entropy: f64) -> bo
         return false;
     }
 
-    let entropy = shannon_entropy(trimmed);
-    let is_long_hex = trimmed.len() >= 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
-    if is_long_hex && entropy >= 3.5 {
+    is_high_entropy_secret_body(trimmed, min_entropy)
+}
+
+fn is_high_entropy_secret_body(trimmed: &str, min_entropy: f64) -> bool {
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+
+    let mut counts = [0_u32; 256];
+    let mut all_hex = true;
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut has_digit = false;
+    let mut has_symbol = false;
+
+    for &b in bytes {
+        if b.is_ascii_whitespace() {
+            return false;
+        }
+        counts[usize::from(b)] = counts[usize::from(b)].saturating_add(1);
+        all_hex &= b.is_ascii_hexdigit();
+        has_upper |= b.is_ascii_uppercase();
+        has_lower |= b.is_ascii_lowercase();
+        has_digit |= b.is_ascii_digit();
+        has_symbol |= b.is_ascii_punctuation();
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    let total = bytes.len() as f64;
+    let mut entropy = 0.0_f64;
+    for &count in &counts {
+        if count > 0 {
+            let p = f64::from(count) / total;
+            entropy -= p * p.log2();
+        }
+    }
+
+    if bytes.len() >= 32 && all_hex && entropy >= 3.5 {
         return true;
     }
 
@@ -1061,12 +1128,6 @@ pub fn is_high_entropy_secret(raw: &str, min_len: usize, min_entropy: f64) -> bo
         return false;
     }
 
-    let has_upper = trimmed.bytes().any(|b| b.is_ascii_uppercase());
-    let has_lower = trimmed.bytes().any(|b| b.is_ascii_lowercase());
-    let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
-    let has_symbol = trimmed
-        .bytes()
-        .any(|b| b.is_ascii_punctuation() && !b.is_ascii_alphanumeric());
     let class_count =
         u8::from(has_upper) + u8::from(has_lower) + u8::from(has_digit) + u8::from(has_symbol);
 
@@ -1476,5 +1537,154 @@ mod tests {
         let profile = profile_column("col", &[batch], 25, &ProfilerConfig::default());
         assert_eq!(profile.sample_size, 0);
         assert_eq!(profile.hits, Vec::new());
+    }
+
+    #[test]
+    fn string_stats_counts_ascii_and_multibyte_utf8_chars_accurately() {
+        let config = ProfilerConfig::default();
+        let mut stats = StringStats::default();
+        stats.observe("hello world", &config);
+        stats.observe("café résumé", &config);
+        stats.observe("患者記録123", &config);
+        stats.observe("", &config);
+
+        assert_eq!(stats.sample_size, 4);
+        // "hello world" (11) + "café résumé" (11 chars, 14 bytes) + "患者記録123" (7 chars, 15 bytes) + "" (0)
+        assert_eq!(stats.total_chars, 29);
+        assert_eq!(stats.max_chars, 11);
+
+        // Verify multi-byte UTF-8 char length (not byte length) drives free-text thresholds.
+        let mut utf8_stats = StringStats::default();
+        let utf8_note = "患者 Alice Smith éééééééééé"; // 25 chars, 39 bytes
+        utf8_stats.observe(utf8_note, &config);
+        assert_eq!(utf8_stats.max_chars, utf8_note.chars().count());
+        assert!(utf8_note.len() > 30);
+        assert!(utf8_stats.max_chars < 30);
+        let tight_config = ProfilerConfig {
+            free_text_min_avg_len: 30.0,
+            free_text_min_max_len: 30,
+            ..ProfilerConfig::default()
+        };
+        let hits = build_string_hits(&utf8_stats, &tight_config);
+        assert!(
+            hits.iter()
+                .all(|h| h.profiler_id != "profiler.free_text_possible_phi"),
+            "byte length must not falsely trigger free_text_possible_phi when char count is below threshold"
+        );
+    }
+
+    #[test]
+    fn luhn_card_validator_handles_boundary_lengths_and_separators() {
+        // 13-digit minimum and 19-digit maximum (Luhn-valid synthetic test values)
+        assert!(is_valid_luhn_card("4000000000006"));
+        assert!(is_valid_luhn_card("4000000000000000006"));
+        // 19 digits + 6 hyphens = 25 bytes (maximum raw length)
+        assert!(is_valid_luhn_card("400-000-000-000-000-000-6"));
+        // 13 digits + 12 hyphens = 25 bytes
+        assert!(is_valid_luhn_card("4-0-0-0-0-0-0-0-0-0-0-0-6"));
+        // Leading/trailing whitespace is trimmed
+        assert!(is_valid_luhn_card("  4000000000006  "));
+
+        // Boundary rejections
+        assert!(!is_valid_luhn_card("400000000002")); // 12 digits
+        assert!(!is_valid_luhn_card("40000000000000000002")); // 20 digits
+        assert!(!is_valid_luhn_card("4-0-0-0-0-0-0-0-0-0-0-0-00")); // 26 bytes
+        assert!(!is_valid_luhn_card("-4000000000006")); // leading separator
+        assert!(!is_valid_luhn_card("4000000000006-")); // trailing separator
+        assert!(!is_valid_luhn_card("4000--000000006")); // consecutive separators
+        assert!(!is_valid_luhn_card("1111111111111")); // all identical (13 digits)
+    }
+
+    #[test]
+    fn profile_int64_column_npi_bounds_and_parity() {
+        use std::sync::Arc;
+
+        use arrow_schema::{Field, Schema};
+
+        let boundary_values = [
+            -1_234_567_893_i64,
+            0_i64,
+            999_999_999_i64,
+            1_000_000_000_i64,
+            1_234_567_893_i64, // valid NPI
+            1_245_319_599_i64, // valid NPI
+            2_000_000_002_i64, // valid NPI
+            2_999_999_999_i64,
+            3_000_000_000_i64,
+            i64::MAX,
+            i64::MIN,
+        ];
+        for v in boundary_values {
+            let expected =
+                (1_000_000_000..=2_999_999_999).contains(&v) && is_valid_npi(&v.to_string());
+            assert_eq!(is_valid_npi_i64(v), expected, "mismatch for i64 NPI {v}");
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("npi", DataType::Int64, true)]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from(vec![
+                Some(1_234_567_893),
+                Some(1_245_319_599),
+                Some(2_000_000_002),
+                Some(999_999_999),
+                Some(3_000_000_000),
+                None,
+            ]))],
+        )
+        .expect("batch");
+
+        let profile = profile_column("npi", &[batch], 100, &ProfilerConfig::default());
+        assert_eq!(profile.sample_size, 5);
+        assert_eq!(profile.hits.len(), 1);
+        assert_eq!(profile.hits[0].profiler_id, "profiler.npi");
+        assert_eq!(profile.hits[0].matched_count, 3);
+    }
+
+    #[test]
+    fn observe_preserves_synthetic_ssn_exclusion_and_whitespace_trimming_for_secrets() {
+        let config = ProfilerConfig {
+            detect_synthetic_ssns: false,
+            min_secret_len: 8,
+            min_secret_entropy: 2.0,
+            ..ProfilerConfig::default()
+        };
+
+        let samples = [
+            "900-12-3456",
+            "  900-12-3456  ",
+            "900123456",
+            "  900123456  ",
+            "  k9XmP2vL8qR4wN7zB3cF6hJ1  ",
+            "  9f86d081884c7d659a2feaa0c55ad015a3bf4f1b  ",
+            "  patient06@synthetic.invalid  ",
+            "  (212) 555-0199  ",
+            "  4111-1111-1111-1111  ",
+            "  123-45-6789  ",
+            "   ",
+            "token with internal space k9XmP2vL8qR4wN7zB3cF6hJ1",
+        ];
+
+        for value in samples {
+            let mut stats = StringStats::default();
+            stats.observe(value, &config);
+            let expected_secret = usize::from(is_high_entropy_secret(
+                value,
+                config.min_secret_len,
+                config.min_secret_entropy,
+            ));
+            assert_eq!(
+                stats.high_entropy_matches, expected_secret,
+                "secret parity mismatch for {value:?}"
+            );
+        }
+
+        // Synthetic SSNs are excluded from both profiler.ssn (detect_synthetic_ssns = false)
+        // and profiler.high_entropy_secret.
+        let mut ssn_stats = StringStats::default();
+        ssn_stats.observe("900-16-0006", &config);
+        ssn_stats.observe(" 900160006 ", &config);
+        assert_eq!(ssn_stats.ssn_matches, 0);
+        assert_eq!(ssn_stats.high_entropy_matches, 0);
     }
 }

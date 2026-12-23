@@ -8,35 +8,51 @@ use source_mssql_bak::columnstore::{ColumnstoreDictionary, ColumnstoreSegment};
 use source_mssql_bak::differential::DiffMapPage;
 use source_mssql_bak::page::{PAGE_SIZE, Page};
 use source_mssql_bak::page_compression::{
-    PageCompressionInfo, PageDictionary, parse_page_data_slot, resolve_page_cd_column,
+    PageCompressionInfoRef, PageDictionary, resolve_page_cd_column_ref,
 };
-use source_mssql_bak::record_cd::parse_cd_record_page;
+use source_mssql_bak::record_cd::{CdRecordScratch, parse_cd_record_page_into};
 use source_mssql_bak::zstd_codec::{MAX_ZSTD_CHUNK_OUTPUT, decompress_zstd};
 
 fuzz_target!(|data: &[u8]| {
     let mut scratch = Vec::new();
+    let mut anchor_scratch = CdRecordScratch::new();
+    let mut row_scratch = CdRecordScratch::new();
     let mut bit_mask = [false; 8];
+    let bounded_col = data.first().map(|&b| usize::from(b & 0x0f));
     if let Some(&mask_byte) = data.first() {
         for (i, slot) in bit_mask.iter_mut().enumerate() {
             *slot = ((mask_byte >> i) & 1) != 0;
         }
     }
 
-    // 1. Fuzz raw CI parser and PageDictionary parser directly.
+    // 1. Fuzz raw CI parser and PageDictionary parser directly (unbounded & projection-bounded).
     let _ = PageDictionary::parse(data, 1, 1);
-    if let Ok(ci) = PageCompressionInfo::parse_ci_bytes(data, &bit_mask, 1, 1) {
-        let _ = ci.page_mod_count();
-        for col in 0..8 {
-            let _ = ci.anchor_column_bytes(col);
-            let _ = ci.resolve_symbol(col, data.get(0..4).unwrap_or(data), &mut scratch);
+    for max_col_idx in [None, bounded_col] {
+        if let Ok(ci) = PageCompressionInfoRef::parse_ci_bytes_into(
+            data,
+            &bit_mask,
+            1,
+            1,
+            max_col_idx,
+            &mut anchor_scratch,
+        ) {
+            let _ = ci.page_mod_count();
+            for col in 0..8 {
+                let _ = ci.anchor_column_bytes(col);
+                let _ = ci.resolve_symbol(col, data.get(0..4).unwrap_or(data), &mut scratch);
+            }
         }
     }
 
-    // 2. Fuzz PAGE-compressed CD record parser directly.
-    if let Ok(rec) = parse_cd_record_page(data, &bit_mask, 1, 1, 1) {
-        let cols = usize::from(rec.num_columns()).min(32);
-        for col in 0..cols {
-            let _ = rec.column_value(col);
+    // 2. Fuzz PAGE-compressed CD record parser directly (unbounded & projection-bounded).
+    for max_col_idx in [None, bounded_col] {
+        if let Ok(rec) =
+            parse_cd_record_page_into(data, &bit_mask, 1, 1, 1, max_col_idx, &mut row_scratch)
+        {
+            let cols = usize::from(rec.num_columns()).min(32);
+            for col in 0..cols {
+                let _ = rec.column_value(col);
+            }
         }
     }
 
@@ -44,13 +60,31 @@ fuzz_target!(|data: &[u8]| {
     for page_bytes in data.as_chunks::<PAGE_SIZE>().0.iter().take(4) {
         if let Ok(page) = Page::parse(page_bytes) {
             let _ = DiffMapPage::parse(&page);
-            if let Ok(ci) = PageCompressionInfo::parse(&page, &bit_mask) {
-                let slots = page.header().slot_count.min(32);
-                for slot in 1..slots {
-                    if let Ok(Some(rec)) = parse_page_data_slot(&page, slot, &bit_mask) {
-                        let cols = usize::from(rec.num_columns()).min(16);
-                        for col in 0..cols {
-                            let _ = resolve_page_cd_column(&rec, &ci, col, &mut scratch);
+            let hdr = page.header();
+            for max_col_idx in [None, bounded_col] {
+                if let Ok(ci) = PageCompressionInfoRef::parse_into(
+                    &page,
+                    &bit_mask,
+                    max_col_idx,
+                    &mut anchor_scratch,
+                ) {
+                    let slots = hdr.slot_count.min(32);
+                    for slot in 1..slots {
+                        if let Ok(Some(slice)) = page.record_slice(slot)
+                            && let Ok(rec) = parse_cd_record_page_into(
+                                slice,
+                                &bit_mask,
+                                hdr.file_id,
+                                hdr.page_id,
+                                slot,
+                                max_col_idx,
+                                &mut row_scratch,
+                            )
+                        {
+                            let cols = usize::from(rec.num_columns()).min(16);
+                            for col in 0..cols {
+                                let _ = resolve_page_cd_column_ref(rec, ci, col, &mut scratch);
+                            }
                         }
                     }
                 }

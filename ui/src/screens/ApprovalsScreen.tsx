@@ -393,6 +393,11 @@ export function ApprovalsScreen({
   );
 }
 
+interface IndexedTableRule {
+  tableRule: PolicyTableRule;
+  columnsByName: Map<string, PolicyColumnRule>;
+}
+
 interface ApprovalCardProps {
   entry: ApprovalQueueEntry;
   currentUserId: string;
@@ -429,26 +434,25 @@ function ApprovalCard({
 }: ApprovalCardProps) {
   const { hasPermission } = useSession();
   const announce = useLiveAnnounce();
-  const decision = usePolicyDecision();
   const [activeTab, setActiveTab] = useState<'changes' | 'full'>('changes');
-  const [comment, setComment] = useState('');
-  const [commentError, setCommentError] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<string | null>(null);
   const [auditOpen, setAuditOpen] = useState(false);
-  const [confirmingDecision, setConfirmingDecision] = useState<'approve' | 'reject' | null>(null);
-  const [pendingDecision, setPendingDecision] = useState<'approve' | 'reject' | null>(null);
   const [baselineMode, setBaselineMode] = useState<'approved' | 'previous'>('approved');
   const changesTabRef = useRef<HTMLButtonElement | null>(null);
   const fullTabRef = useRef<HTMLButtonElement | null>(null);
-  const commentRef = useRef<HTMLTextAreaElement | null>(null);
 
   const { policy, current, previous } = entry;
   const version = current.version;
   const tables = version.definition.tables;
-  const tableByKey = useMemo(() => {
-    const map = new Map<string, PolicyTableRule>();
-    for (const t of tables) {
-      map.set(tableKey(t), t);
+  const tableIndexByKey = useMemo(() => {
+    const map = new Map<string, IndexedTableRule>();
+    for (const tableRule of tables) {
+      const columnsByName = new Map<string, PolicyColumnRule>();
+      for (const col of tableRule.columns) {
+        if (!columnsByName.has(col.column)) {
+          columnsByName.set(col.column, col);
+        }
+      }
+      map.set(tableKey(tableRule), { tableRule, columnsByName });
     }
     return map;
   }, [tables]);
@@ -498,7 +502,6 @@ function ApprovalCard({
   const fullTabId = `approval-tab-full-${version.id}`;
   const changesPanelId = `approval-panel-changes-${version.id}`;
   const fullPanelId = `approval-panel-full-${version.id}`;
-  const commentErrorId = `approval-comment-error-${version.id}`;
 
   const { copiedValue: copiedHash, copy: copyHash } = useCopyFeedback({
     resetMs: 2000,
@@ -556,9 +559,10 @@ function ApprovalCard({
         return null;
       }
       const columnName = entryItem.target.slice('column '.length);
-      const tableRule = tableByKey.get(entryItem.table);
-      const columnRule = tableRule?.columns.find((c) => c.column === columnName);
-      if (!tableRule || !columnRule) return null;
+      const indexedTable = tableIndexByKey.get(entryItem.table);
+      const columnRule = indexedTable?.columnsByName.get(columnName);
+      if (!indexedTable || !columnRule) return null;
+      const { tableRule } = indexedTable;
       const isSelected =
         activePreview !== null &&
         tableKey(activePreview.tableRule) === entryItem.table &&
@@ -581,38 +585,8 @@ function ApprovalCard({
         </OutlinedButton>
       );
     },
-    [tableByKey, activePreview, onPreviewColumn, policy.id, version.id],
+    [tableIndexByKey, activePreview, onPreviewColumn, policy.id, version.id],
   );
-
-  const submit = async (kind: 'approve' | 'reject') => {
-    const trimmedComment = comment.trim();
-    if (kind === 'reject' && !trimmedComment) {
-      setConfirmingDecision(null);
-      setCommentError('A rejection reason is required before rejecting a policy version.');
-      commentRef.current?.focus();
-      return;
-    }
-    setFeedback(null);
-    setCommentError(null);
-    setPendingDecision(kind);
-    onDecisionStart();
-    try {
-      await decision.mutateAsync({
-        policyId: policy.id,
-        version: version.version,
-        decision: kind,
-        body: trimmedComment ? { comment: trimmedComment } : {},
-      });
-      setComment('');
-      setConfirmingDecision(null);
-      onDecided(version.id, policy.name, version.version, kind);
-    } catch (err) {
-      setFeedback(errorMessage(err, 'Decision failed.'));
-      throw err;
-    } finally {
-      setPendingDecision(null);
-    }
-  };
 
   return (
     <article
@@ -1064,140 +1038,218 @@ function ApprovalCard({
           </div>
         )}
 
-        {feedback && (
-          <div role="alert" className="rounded-md bg-rose-50 px-3 py-2 text-sm text-rose-800">
-            {feedback}
-          </div>
-        )}
-
-        {inReview && (
-          <div className="space-y-2.5">
-            <label
-              htmlFor={`approval-comment-${version.id}`}
-              className="block text-xs font-semibold text-slate-700"
-            >
-              Review comment (required for rejection, kept in the audit record)
-            </label>
-            <TextArea
-              ref={commentRef}
-              id={`approval-comment-${version.id}`}
-              rows={2}
-              disabled={!canDecide}
-              aria-invalid={commentError ? true : undefined}
-              aria-describedby={commentError ? commentErrorId : undefined}
-              value={comment}
-              onChange={(e) => {
-                const next = e.target.value;
-                setComment(next);
-                if (commentError && next.trim()) {
-                  setCommentError(null);
-                }
-                if (confirmingDecision === 'reject' && !next.trim()) {
-                  setConfirmingDecision(null);
-                }
-              }}
-              className="w-full rounded-lg px-3 py-2 text-sm"
-            />
-            {commentError && (
-              <div
-                id={commentErrorId}
-                role="alert"
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700"
-              >
-                <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>{commentError}</span>
-              </div>
-            )}
-            <div className="flex flex-wrap items-center gap-2">
-              <InlineConfirmAction
-                confirming={confirmingDecision === 'approve'}
-                onConfirmingChange={(next) => {
-                  setFeedback(null);
-                  setCommentError(null);
-                  setConfirmingDecision(next ? 'approve' : null);
-                }}
-                triggerLabel={`Approve Policy v${version.version}`}
-                triggerIcon={<CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
-                triggerDisabled={
-                  !canDecide ||
-                  confirmingDecision === 'reject' ||
-                  (decision.isPending && pendingDecision !== 'approve')
-                }
-                confirmLabel={`Confirm Approve v${version.version}`}
-                confirmPendingLabel="Approving…"
-                confirmGroupLabel={`Confirm approving ${policy.name} v${version.version}`}
-                pending={decision.isPending && pendingDecision === 'approve'}
-                onConfirm={() => submit('approve')}
-                triggerClassName="inline-flex min-h-9 items-center gap-1.5 rounded-full bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-                confirmGroupClassName="order-last basis-full w-full rounded-xl border border-emerald-200 bg-emerald-50/90 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
-                confirmClassName="inline-flex min-h-9 items-center justify-center rounded-full bg-emerald-700 px-4 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-emerald-800 disabled:opacity-50 transition-colors"
-                cancelClassName="inline-flex min-h-9 items-center justify-center rounded-full border border-outline bg-white px-4 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 transition-colors"
-                confirmSummary={
-                  <div className="flex items-center gap-2.5 min-w-0 text-xs text-emerald-950">
-                    <CheckCircle2
-                      className="h-4 w-4 text-emerald-700 shrink-0"
-                      aria-hidden="true"
-                    />
-                    <p className="min-w-0">
-                      <strong className="font-semibold">Permanent audit decision</strong>{' '}
-                      <span className="text-emerald-900">
-                        Approving {policy.name} v{version.version} is recorded permanently in the
-                        signed audit log.
-                      </span>
-                    </p>
-                  </div>
-                }
-              />
-              <InlineConfirmAction
-                confirming={confirmingDecision === 'reject'}
-                onBeforeOpen={() => {
-                  if (!comment.trim()) {
-                    setCommentError(
-                      'A rejection reason is required before rejecting a policy version.',
-                    );
-                    commentRef.current?.focus();
-                    return false;
-                  }
-                  setCommentError(null);
-                  return true;
-                }}
-                onConfirmingChange={(next) => {
-                  setFeedback(null);
-                  setConfirmingDecision(next ? 'reject' : null);
-                }}
-                triggerLabel={`Reject Policy v${version.version}`}
-                triggerIcon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
-                triggerDisabled={
-                  !canDecide ||
-                  confirmingDecision === 'approve' ||
-                  (decision.isPending && pendingDecision !== 'reject')
-                }
-                confirmLabel={`Confirm Reject v${version.version}`}
-                confirmPendingLabel="Rejecting…"
-                confirmGroupLabel={`Confirm rejecting ${policy.name} v${version.version}`}
-                pending={decision.isPending && pendingDecision === 'reject'}
-                onConfirm={() => submit('reject')}
-                triggerClassName="inline-flex min-h-9 items-center gap-1.5 rounded-full bg-rose-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-                confirmGroupClassName="order-last basis-full w-full rounded-xl border border-rose-200 bg-rose-50/90 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
-                confirmClassName="inline-flex min-h-9 items-center justify-center rounded-full bg-rose-700 px-4 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-rose-800 disabled:opacity-50 transition-colors"
-                cancelClassName="inline-flex min-h-9 items-center justify-center rounded-full border border-outline bg-white px-4 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 transition-colors"
-                confirmSummary={
-                  <div className="flex items-center gap-2.5 min-w-0 text-xs text-rose-950">
-                    <AlertCircle className="h-4 w-4 text-rose-700 shrink-0" aria-hidden="true" />
-                    <p className="min-w-0">
-                      <strong className="font-semibold">Permanent audit decision</strong>{' '}
-                      <span className="text-rose-900">
-                        Rejecting {policy.name} v{version.version} is recorded permanently in the
-                        signed audit log.
-                      </span>
-                    </p>
-                  </div>
-                }
-              />
-            </div>
-          </div>
-        )}
+        <ApprovalDecisionForm
+          policyId={policy.id}
+          policyName={policy.name}
+          versionId={version.id}
+          versionNumber={version.version}
+          canDecide={canDecide}
+          inReview={inReview}
+          onDecisionStart={onDecisionStart}
+          onDecided={onDecided}
+        />
       </div>
     </article>
+  );
+}
+
+interface ApprovalDecisionFormProps {
+  policyId: string;
+  policyName: string;
+  versionId: string;
+  versionNumber: number;
+  canDecide: boolean;
+  inReview: boolean;
+  onDecisionStart: () => void;
+  onDecided: (
+    versionId: string,
+    policyName: string,
+    versionNumber: number,
+    kind: 'approve' | 'reject',
+  ) => void;
+}
+
+function ApprovalDecisionForm({
+  policyId,
+  policyName,
+  versionId,
+  versionNumber,
+  canDecide,
+  inReview,
+  onDecisionStart,
+  onDecided,
+}: ApprovalDecisionFormProps) {
+  const decision = usePolicyDecision();
+  const [comment, setComment] = useState('');
+  const [commentError, setCommentError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [confirmingDecision, setConfirmingDecision] = useState<'approve' | 'reject' | null>(null);
+  const [pendingDecision, setPendingDecision] = useState<'approve' | 'reject' | null>(null);
+  const commentRef = useRef<HTMLTextAreaElement | null>(null);
+  const commentErrorId = `approval-comment-error-${versionId}`;
+
+  const submit = async (kind: 'approve' | 'reject') => {
+    const trimmedComment = comment.trim();
+    if (kind === 'reject' && !trimmedComment) {
+      setConfirmingDecision(null);
+      setCommentError('A rejection reason is required before rejecting a policy version.');
+      commentRef.current?.focus();
+      return;
+    }
+    setFeedback(null);
+    setCommentError(null);
+    setPendingDecision(kind);
+    onDecisionStart();
+    try {
+      await decision.mutateAsync({
+        policyId,
+        version: versionNumber,
+        decision: kind,
+        body: trimmedComment ? { comment: trimmedComment } : {},
+      });
+      setComment('');
+      setConfirmingDecision(null);
+      onDecided(versionId, policyName, versionNumber, kind);
+    } catch (err) {
+      setFeedback(errorMessage(err, 'Decision failed.'));
+      throw err;
+    } finally {
+      setPendingDecision(null);
+    }
+  };
+
+  return (
+    <>
+      {feedback && (
+        <div role="alert" className="rounded-md bg-rose-50 px-3 py-2 text-sm text-rose-800">
+          {feedback}
+        </div>
+      )}
+
+      {inReview && (
+        <div className="space-y-2.5">
+          <label
+            htmlFor={`approval-comment-${versionId}`}
+            className="block text-xs font-semibold text-slate-700"
+          >
+            Review comment (required for rejection, kept in the audit record)
+          </label>
+          <TextArea
+            ref={commentRef}
+            id={`approval-comment-${versionId}`}
+            rows={2}
+            disabled={!canDecide}
+            aria-invalid={commentError ? true : undefined}
+            aria-describedby={commentError ? commentErrorId : undefined}
+            value={comment}
+            onChange={(e) => {
+              const next = e.target.value;
+              setComment(next);
+              if (commentError && next.trim()) {
+                setCommentError(null);
+              }
+              if (confirmingDecision === 'reject' && !next.trim()) {
+                setConfirmingDecision(null);
+              }
+            }}
+            className="w-full rounded-lg px-3 py-2 text-sm"
+          />
+          {commentError && (
+            <div
+              id={commentErrorId}
+              role="alert"
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700"
+            >
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{commentError}</span>
+            </div>
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <InlineConfirmAction
+              confirming={confirmingDecision === 'approve'}
+              onConfirmingChange={(next) => {
+                setFeedback(null);
+                setCommentError(null);
+                setConfirmingDecision(next ? 'approve' : null);
+              }}
+              triggerLabel={`Approve Policy v${versionNumber}`}
+              triggerIcon={<CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
+              triggerDisabled={
+                !canDecide ||
+                confirmingDecision === 'reject' ||
+                (decision.isPending && pendingDecision !== 'approve')
+              }
+              confirmLabel={`Confirm Approve v${versionNumber}`}
+              confirmPendingLabel="Approving…"
+              confirmGroupLabel={`Confirm approving ${policyName} v${versionNumber}`}
+              pending={decision.isPending && pendingDecision === 'approve'}
+              onConfirm={() => submit('approve')}
+              triggerClassName="inline-flex min-h-9 items-center gap-1.5 rounded-full bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+              confirmGroupClassName="order-last basis-full w-full rounded-xl border border-emerald-200 bg-emerald-50/90 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+              confirmClassName="inline-flex min-h-9 items-center justify-center rounded-full bg-emerald-700 px-4 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-emerald-800 disabled:opacity-50 transition-colors"
+              cancelClassName="inline-flex min-h-9 items-center justify-center rounded-full border border-outline bg-white px-4 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 transition-colors"
+              confirmSummary={
+                <div className="flex items-center gap-2.5 min-w-0 text-xs text-emerald-950">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-700 shrink-0" aria-hidden="true" />
+                  <p className="min-w-0">
+                    <strong className="font-semibold">Permanent audit decision</strong>{' '}
+                    <span className="text-emerald-900">
+                      Approving {policyName} v{versionNumber} is recorded permanently in the signed
+                      audit log.
+                    </span>
+                  </p>
+                </div>
+              }
+            />
+            <InlineConfirmAction
+              confirming={confirmingDecision === 'reject'}
+              onBeforeOpen={() => {
+                if (!comment.trim()) {
+                  setCommentError(
+                    'A rejection reason is required before rejecting a policy version.',
+                  );
+                  commentRef.current?.focus();
+                  return false;
+                }
+                setCommentError(null);
+                return true;
+              }}
+              onConfirmingChange={(next) => {
+                setFeedback(null);
+                setConfirmingDecision(next ? 'reject' : null);
+              }}
+              triggerLabel={`Reject Policy v${versionNumber}`}
+              triggerIcon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
+              triggerDisabled={
+                !canDecide ||
+                confirmingDecision === 'approve' ||
+                (decision.isPending && pendingDecision !== 'reject')
+              }
+              confirmLabel={`Confirm Reject v${versionNumber}`}
+              confirmPendingLabel="Rejecting…"
+              confirmGroupLabel={`Confirm rejecting ${policyName} v${versionNumber}`}
+              pending={decision.isPending && pendingDecision === 'reject'}
+              onConfirm={() => submit('reject')}
+              triggerClassName="inline-flex min-h-9 items-center gap-1.5 rounded-full bg-rose-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+              confirmGroupClassName="order-last basis-full w-full rounded-xl border border-rose-200 bg-rose-50/90 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+              confirmClassName="inline-flex min-h-9 items-center justify-center rounded-full bg-rose-700 px-4 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-rose-800 disabled:opacity-50 transition-colors"
+              cancelClassName="inline-flex min-h-9 items-center justify-center rounded-full border border-outline bg-white px-4 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 transition-colors"
+              confirmSummary={
+                <div className="flex items-center gap-2.5 min-w-0 text-xs text-rose-950">
+                  <AlertCircle className="h-4 w-4 text-rose-700 shrink-0" aria-hidden="true" />
+                  <p className="min-w-0">
+                    <strong className="font-semibold">Permanent audit decision</strong>{' '}
+                    <span className="text-rose-900">
+                      Rejecting {policyName} v{versionNumber} is recorded permanently in the signed
+                      audit log.
+                    </span>
+                  </p>
+                </div>
+              }
+            />
+          </div>
+        </div>
+      )}
+    </>
   );
 }
