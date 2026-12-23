@@ -233,17 +233,19 @@ RUST_LOG=unbak_worker=info cargo run -p unbak-worker -- --server-url http://127.
 
 Pass the same `--allowed-backup-dir` path to `unbak-server` if you register absolute `file:///` backup URIs (relative paths such as `sample.bak` are always resolved inside the worker's `--allowed-backup-dir`). In the Docker Compose dev stack (`deploy/docker-compose.yml`), `.dev-backups/` (overridable via `UNBAK_BACKUPS_DIR`) is mounted read-only at `/var/lib/unbak/backups` into `unbak-worker` only, and both `unbak-server` and `unbak-worker` are started with `--allowed-backup-dir /var/lib/unbak/backups`.
 
-It logs `starting lease loop` and polls until you press Ctrl-C. Worker flags: `--server-url`,
-`--worker-id`, authentication via either `--token-file` or paired `--username` + `--password-file`
-(exchanges credentials via `POST /api/auth/login` and re-authenticates automatically on HTTP 401;
-mutually exclusive with `--token-file`), `--memory-limit-bytes` (the worker's `ByteBudget`),
-`--poll-interval-ms` (default 500; how often an idle worker polls), `--allowed-backup-dir`
-(allowed root directory for local `mssql-bak` backup files; fails closed if omitted), `--kek-file`
-(KEK file path for unwrapping KEK-protected credentials during worker-side probes; falls back to
-`UNBAK_KEK_FILE` when unset), `--allow-private-probe-networks` (allows worker-side probes to
-reach RFC 1918, CGNAT, and IPv6 ULA private networks while keeping loopback, link-local, and cloud
-metadata addresses blocked), and `--allow-loopback-probes` (dev-only: allows worker-side probes to
-reach `127.0.0.0/8`, `::1`, and `localhost` when running natively against local services; pair with
+It logs `starting lease loop` and polls until you press Ctrl-C (`SIGINT`) or send Unix `SIGTERM`.
+Worker flags: `--server-url`, `--worker-id`, authentication via either `--token-file` or paired
+`--username` + `--password-file` (exchanges credentials via `POST /api/auth/login` and
+re-authenticates automatically on HTTP 401; mutually exclusive with `--token-file`),
+`--memory-limit-bytes` (the worker's `ByteBudget`), `--poll-interval-ms` (default 500; how often an
+idle worker polls), `--heartbeat-interval-ms` (optional partition lease heartbeat interval in
+milliseconds; must be > 0 and at most half the lease TTL), `--allowed-backup-dir` (allowed root
+directory for local `mssql-bak` backup files; fails closed if omitted), `--kek-file` (KEK file path
+for unwrapping KEK-protected credentials during worker-side probes; falls back to `UNBAK_KEK_FILE`
+when unset), `--allow-private-probe-networks` (allows worker-side probes to reach RFC 1918, CGNAT,
+and IPv6 ULA private networks while keeping loopback, link-local, and cloud metadata addresses
+blocked), and `--allow-loopback-probes` (dev-only: allows worker-side probes to reach `127.0.0.0/8`,
+`::1`, and `localhost` when running natively against local services; pair with
 `unbak-server --probe-allow-loopback` and never enable in production). `unbak-worker` defaults logging to `unbak_worker=info,warn`
 (overridable via `RUST_LOG`). Workers never open an inbound port. The
 standalone binary's partition handler is still a no-op (it acknowledges leased partitions without
@@ -458,21 +460,26 @@ Manual benchmarks live in `crates/<crate>/benches/` as zero-dependency `[[bench]
 
 ```bash
 cargo bench -p source-mssql-bak --bench decode_throughput
+cargo bench -p source-mssql-bak --bench metadata_scan
 cargo bench -p source-mssql-bak --bench selective_planning
+cargo bench -p source-mssql-bak --bench selective_windowed_backpressure
 cargo bench -p source-mssql-bak --bench multi_partition_range_read
 cargo bench -p source-postgres --bench spawn_blocking_decode
 cargo bench -p sink-clickhouse --bench coalescing_throughput
+cargo bench -p sink-iceberg --bench partition_writer_throughput
 cargo bench -p unbak-deid --bench deid_batch_throughput
 cargo bench -p unbak-deid --bench deid_throughput_50k
 cargo bench -p unbak-server --bench active_runs_latency
 cargo bench -p unbak-server --bench list_runs_latency
 cargo bench -p unbak-server --bench lease_partition_contention
 cargo bench -p unbak-server --bench openapi_latency
+cargo bench -p unbak-server --bench retry_failed_partitions_latency
 cargo bench -p unbak-server --bench run_logs_contention
 cargo bench -p unbak-server --bench complete_partition_contention
 cargo bench -p unbak-worker --bench deid_pipeline_overlap
 cargo bench -p unbak-worker --bench discovery_table_concurrency
 cargo bench -p unbak-worker --bench kept_key_store_spilled_reads
+cargo bench -p unbak-worker --bench probe_runtime_setup
 cargo bench -p unbak-worker --bench subset_hot_path
 cargo bench -p unbak-worker --bench wave_shared_pool
 cargo bench -p unbak-worker --bench work_claim_roundtrips

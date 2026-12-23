@@ -12,6 +12,10 @@ pub const MAX_PATH_EXPRESSION_BYTES: usize = 512;
 /// Maximum permitted number of steps/segments in a `JSONPath` or `XPath` expression.
 pub const MAX_PATH_SEGMENTS: usize = 64;
 
+/// Maximum permitted number of recursive descent segments (`..field`, `..*`, or `//...`) in a
+/// single `JSONPath` or `XPath` expression.
+pub const MAX_RECURSIVE_DESCENT_SEGMENTS: usize = 3;
+
 /// Maximum number of path rules allowed in a single `json_mask` or `xml_mask` column rule.
 pub const MAX_PATH_RULES: usize = 64;
 
@@ -68,6 +72,7 @@ impl JsonPath {
 
         let mut pos = 1_usize;
         let mut segments = Vec::new();
+        let mut recursive_descent_count = 0_usize;
 
         while pos < bytes.len() {
             if segments.len() >= MAX_PATH_SEGMENTS {
@@ -80,6 +85,20 @@ impl JsonPath {
                     if bytes.get(pos + 1) == Some(&b'.') {
                         pos += 2;
                         let seg = parse_json_recursive_segment(trimmed, &mut pos)?;
+                        recursive_descent_count += 1;
+                        if recursive_descent_count > MAX_RECURSIVE_DESCENT_SEGMENTS {
+                            return Err(format!(
+                                "JSONPath expression exceeds maximum of {MAX_RECURSIVE_DESCENT_SEGMENTS} recursive descent segments"
+                            ));
+                        }
+                        if matches!(seg, JsonPathSegment::RecursiveWildcard)
+                            && matches!(segments.last(), Some(JsonPathSegment::RecursiveWildcard))
+                        {
+                            return Err(
+                                "JSONPath expression must not contain consecutive recursive wildcard segments (`..*..*`)"
+                                    .to_owned(),
+                            );
+                        }
                         segments.push(seg);
                     } else {
                         pos += 1;
@@ -362,6 +381,7 @@ impl XPath {
 
         let mut pos = 0_usize;
         let mut steps = Vec::new();
+        let mut recursive_descent_count = 0_usize;
 
         while pos < bytes.len() {
             if steps.len() >= MAX_PATH_SEGMENTS {
@@ -371,6 +391,12 @@ impl XPath {
             }
             let axis = if bytes.get(pos) == Some(&b'/') && bytes.get(pos + 1) == Some(&b'/') {
                 pos += 2;
+                recursive_descent_count += 1;
+                if recursive_descent_count > MAX_RECURSIVE_DESCENT_SEGMENTS {
+                    return Err(format!(
+                        "XPath expression exceeds maximum of {MAX_RECURSIVE_DESCENT_SEGMENTS} recursive descent steps"
+                    ));
+                }
                 XPathAxis::Descendant
             } else if bytes.get(pos) == Some(&b'/') {
                 pos += 1;
@@ -411,11 +437,20 @@ impl XPath {
                 );
             }
 
-            steps.push(XPathStep {
+            let step = XPathStep {
                 axis,
                 test,
                 predicate,
-            });
+            };
+            if is_bare_recursive_wildcard_step(&step)
+                && steps.last().is_some_and(is_bare_recursive_wildcard_step)
+            {
+                return Err(
+                    "XPath expression must not contain consecutive recursive wildcard steps (`//*//*`)"
+                        .to_owned(),
+                );
+            }
+            steps.push(step);
         }
 
         if steps.is_empty() {
@@ -430,6 +465,12 @@ impl XPath {
     pub fn steps(&self) -> &[XPathStep] {
         &self.steps
     }
+}
+
+fn is_bare_recursive_wildcard_step(step: &XPathStep) -> bool {
+    step.axis == XPathAxis::Descendant
+        && step.test == XPathNodeTest::AnyElement
+        && step.predicate.is_none()
 }
 
 fn is_xml_name_start(b: u8) -> bool {
@@ -704,5 +745,63 @@ mod tests {
                 "expected error for invalid XPath `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn jsonpath_recursive_descent_limits_and_consecutive_wildcards() {
+        // Legitimate paths within MAX_RECURSIVE_DESCENT_SEGMENTS succeed.
+        assert!(JsonPath::parse("$..ssn").is_ok());
+        assert!(JsonPath::parse("$..patient..mrn").is_ok());
+        assert!(JsonPath::parse("$..a..b..c").is_ok());
+        assert!(JsonPath::parse("$..*.field..ssn").is_ok());
+
+        // Consecutive recursive wildcards are rejected.
+        let consec_err = JsonPath::parse("$..*..*").expect_err("consecutive ..*..* must fail");
+        assert!(
+            consec_err.contains("consecutive recursive wildcard"),
+            "unexpected error: {consec_err}"
+        );
+        assert!(JsonPath::parse("$.root..*..*.leaf").is_err());
+
+        // Exceeding MAX_RECURSIVE_DESCENT_SEGMENTS is rejected.
+        let too_many_fields =
+            JsonPath::parse("$..a..b..c..d").expect_err("4 recursive fields must fail");
+        assert!(
+            too_many_fields.contains("recursive descent"),
+            "unexpected error: {too_many_fields}"
+        );
+        let repeated_wildcards = format!("${}", "..*".repeat(14));
+        assert!(JsonPath::parse(&repeated_wildcards).is_err());
+        let alternating = "$..*..a..*..b";
+        assert!(JsonPath::parse(alternating).is_err());
+    }
+
+    #[test]
+    fn xpath_recursive_descent_limits_and_consecutive_wildcards() {
+        // Legitimate paths within MAX_RECURSIVE_DESCENT_SEGMENTS succeed.
+        assert!(XPath::parse("//patient//mrn").is_ok());
+        assert!(XPath::parse("//a//b//c").is_ok());
+        assert!(XPath::parse("//patient//contact//@mrn").is_ok());
+        assert!(XPath::parse("//*[1]//*[1]").is_ok());
+
+        // Consecutive bare recursive wildcards are rejected.
+        let consec_err = XPath::parse("//*//*").expect_err("consecutive //*//* must fail");
+        assert!(
+            consec_err.contains("consecutive recursive wildcard"),
+            "unexpected error: {consec_err}"
+        );
+        assert!(XPath::parse("/root//*//*").is_err());
+
+        // Exceeding MAX_RECURSIVE_DESCENT_SEGMENTS is rejected.
+        let too_many_elems =
+            XPath::parse("//a//b//c//d").expect_err("4 descendant steps must fail");
+        assert!(
+            too_many_elems.contains("recursive descent"),
+            "unexpected error: {too_many_elems}"
+        );
+        let repeated_wildcards = "//*".repeat(13);
+        assert!(XPath::parse(&repeated_wildcards).is_err());
+        let alternating = "//*//a//*//b";
+        assert!(XPath::parse(alternating).is_err());
     }
 }

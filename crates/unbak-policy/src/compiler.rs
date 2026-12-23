@@ -14,8 +14,12 @@ use crate::model::{
     ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RowRule, TableMode, TablePolicy,
     validate_link_group,
 };
-use crate::path::{JsonPath, MAX_PATH_RULES, XPath};
 use crate::predicate::RowPredicate;
+use crate::semi_structured::{
+    SemiStructuredFormat, SemiStructuredLeafAction, SemiStructuredValidationError,
+    validate_lower_env_semi_structured_rule, validate_semi_structured_path_entry,
+    validate_semi_structured_path_rules_bounds,
+};
 use crate::subset::{CompiledPolicyPlan, compile_policy_inner};
 
 /// Maximum number of trailing characters that [`ColumnRule::Redact`] may preserve on a
@@ -596,40 +600,59 @@ fn is_lower_env_semi_structured_forbidden(
     path_rules: &[PathMaskRule],
     on_parse_error: ParseErrorFallback,
 ) -> bool {
-    match label {
-        ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => {
-            if matches!(on_parse_error, ParseErrorFallback::Keep) {
-                return true;
+    validate_lower_env_semi_structured_rule(label, path_rules, on_parse_error).is_err()
+}
+
+fn map_semi_structured_error(
+    table_name: &str,
+    col_name: &str,
+    err: SemiStructuredValidationError,
+) -> PolicyError {
+    match err {
+        SemiStructuredValidationError::EmptyPathRules { format } => PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            reason: format!("`{}` requires at least one path rule", format.rule_label()),
+        },
+        SemiStructuredValidationError::TooManyPathRules { format, max, .. } => {
+            PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!(
+                    "`{}` exceeds maximum of {max} path rules",
+                    format.rule_label()
+                ),
             }
-            path_rules.iter().any(|pr| match pr.rule.as_ref() {
-                ColumnRule::Keep => true,
-                ColumnRule::Redact { keep_last, .. } => {
-                    *keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
-                }
-                _ => false,
-            })
         }
-        ClassificationLabel::Secret => {
-            if matches!(
-                on_parse_error,
-                ParseErrorFallback::Keep | ParseErrorFallback::Redact
-            ) {
-                return true;
+        SemiStructuredValidationError::InvalidPath {
+            format,
+            index,
+            reason,
+        } => PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            reason: format!(
+                "invalid {} at path_rules[{index}]: {reason}",
+                format.path_kind()
+            ),
+        },
+        SemiStructuredValidationError::NestedMaskForbidden { index, .. } => {
+            PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!(
+                    "nested `json_mask` or `xml_mask` is forbidden at path_rules[{index}]"
+                ),
             }
-            path_rules.iter().any(|pr| {
-                matches!(
-                    pr.rule.as_ref(),
-                    ColumnRule::Keep
-                        | ColumnRule::Cast(_)
-                        | ColumnRule::Redact { .. }
-                        | ColumnRule::Generalize { .. }
-                )
-            })
         }
-        ClassificationLabel::PhiQuasi
-        | ClassificationLabel::Pii
-        | ClassificationLabel::Confidential
-        | ClassificationLabel::Public => false,
+        SemiStructuredValidationError::LowerEnvParseErrorFallbackForbidden { label, .. }
+        | SemiStructuredValidationError::LowerEnvSubRuleForbidden { label, .. } => {
+            PolicyError::LowerEnvKeepForbidden {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                label,
+            }
+        }
     }
 }
 
@@ -960,8 +983,7 @@ fn validate_column_rule(
         } => validate_semi_structured_mask(
             table_name,
             col_meta,
-            "json_mask",
-            true,
+            SemiStructuredFormat::Json,
             path_rules,
             *on_parse_error,
             entity_override,
@@ -975,8 +997,7 @@ fn validate_column_rule(
         } => validate_semi_structured_mask(
             table_name,
             col_meta,
-            "xml_mask",
-            false,
+            SemiStructuredFormat::Xml,
             path_rules,
             *on_parse_error,
             entity_override,
@@ -1035,8 +1056,7 @@ fn validate_fake(
 fn validate_semi_structured_mask(
     table_name: &str,
     col_meta: &ColumnMeta,
-    rule_label: &'static str,
-    is_json: bool,
+    format: SemiStructuredFormat,
     path_rules: &[PathMaskRule],
     on_parse_error: ParseErrorFallback,
     entity_override: Option<&EntityType>,
@@ -1044,50 +1064,28 @@ fn validate_semi_structured_mask(
     entity_keys: &BTreeMap<EntityType, String>,
     required_key_refs: &mut BTreeSet<String>,
 ) -> Result<ValidatedColumnRule> {
-    require_utf8(table_name, col_meta, rule_label)?;
+    require_utf8(table_name, col_meta, format.rule_label())?;
 
-    if path_rules.is_empty() {
-        return Err(PolicyError::InvalidRule {
-            table: table_name.to_owned(),
-            column: col_meta.name.clone(),
-            reason: format!("`{rule_label}` requires at least one path rule"),
-        });
-    }
-    if path_rules.len() > MAX_PATH_RULES {
-        return Err(PolicyError::InvalidRule {
-            table: table_name.to_owned(),
-            column: col_meta.name.clone(),
-            reason: format!("`{rule_label}` exceeds maximum of {MAX_PATH_RULES} path rules"),
-        });
-    }
+    validate_semi_structured_path_rules_bounds(format, path_rules.len())
+        .map_err(|err| map_semi_structured_error(table_name, &col_meta.name, err))?;
 
     let mut resolved_entity: Option<EntityType> = None;
     let mut resolved_key_col: Option<String> = None;
 
     for (idx, path_rule) in path_rules.iter().enumerate() {
-        if is_json {
-            JsonPath::parse(&path_rule.path).map_err(|reason| PolicyError::InvalidRule {
-                table: table_name.to_owned(),
-                column: col_meta.name.clone(),
-                reason: format!("invalid JSONPath at path_rules[{idx}]: {reason}"),
-            })?;
-        } else {
-            XPath::parse(&path_rule.path).map_err(|reason| PolicyError::InvalidRule {
-                table: table_name.to_owned(),
-                column: col_meta.name.clone(),
-                reason: format!("invalid XPath at path_rules[{idx}]: {reason}"),
-            })?;
-        }
+        validate_semi_structured_path_entry(
+            format,
+            idx,
+            &path_rule.path,
+            SemiStructuredLeafAction::from(path_rule.rule.as_ref()),
+        )
+        .map_err(|err| map_semi_structured_error(table_name, &col_meta.name, err))?;
 
         match path_rule.rule.as_ref() {
             ColumnRule::JsonMask { .. } | ColumnRule::XmlMask { .. } => {
-                return Err(PolicyError::InvalidRule {
-                    table: table_name.to_owned(),
-                    column: col_meta.name.clone(),
-                    reason: format!(
-                        "nested `json_mask` or `xml_mask` is forbidden at path_rules[{idx}]"
-                    ),
-                });
+                unreachable!(
+                    "nested semi-structured masks are rejected by validate_semi_structured_path_entry"
+                )
             }
             ColumnRule::Keep | ColumnRule::Drop | ColumnRule::Null => {}
             ColumnRule::Redact { keep_last, .. } => {
@@ -1504,5 +1502,96 @@ mod semi_structured_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn enforces_lower_env_semi_structured_cast_and_generalize_guardrails() {
+        let forbidden_sub_rules = [
+            ColumnRule::Cast(LogicalType::Utf8),
+            ColumnRule::Generalize {
+                mode: GeneralizeMode::YearOnly,
+            },
+        ];
+        let protected_labels = [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+        ];
+        let allowed_lower_env_labels = [
+            ClassificationLabel::PhiQuasi,
+            ClassificationLabel::Pii,
+            ClassificationLabel::Confidential,
+            ClassificationLabel::Public,
+        ];
+
+        for sub_rule in &forbidden_sub_rules {
+            let cases = [
+                (
+                    "payload",
+                    "jsonb",
+                    ColumnRule::JsonMask {
+                        path_rules: vec![PathMaskRule {
+                            path: "$.patient.ssn".to_owned(),
+                            rule: Box::new(sub_rule.clone()),
+                        }],
+                        on_parse_error: ParseErrorFallback::Null,
+                    },
+                ),
+                (
+                    "doc",
+                    "xml",
+                    ColumnRule::XmlMask {
+                        path_rules: vec![PathMaskRule {
+                            path: "/record/patient/ssn".to_owned(),
+                            rule: Box::new(sub_rule.clone()),
+                        }],
+                        on_parse_error: ParseErrorFallback::Null,
+                    },
+                ),
+            ];
+
+            for (col_name, native_type, rule) in &cases {
+                for label in protected_labels {
+                    let err = compile_rule(
+                        EnvironmentTag::LowerEnv,
+                        label,
+                        col_name,
+                        native_type,
+                        rule.clone(),
+                    )
+                    .expect_err("lower-env must reject cast/generalize sub-rule on protected PHI");
+                    assert!(
+                        matches!(
+                            err,
+                            PolicyError::LowerEnvKeepForbidden {
+                                label: err_label,
+                                ..
+                            } if err_label == label
+                        ),
+                        "expected LowerEnvKeepForbidden for {label:?}, got {err:?}"
+                    );
+
+                    // prod-analytics continues to allow cast/generalize sub-rules.
+                    compile_rule(
+                        EnvironmentTag::ProdAnalytics,
+                        label,
+                        col_name,
+                        native_type,
+                        rule.clone(),
+                    )
+                    .expect("prod-analytics allows cast/generalize sub-rule");
+                }
+
+                for label in allowed_lower_env_labels {
+                    compile_rule(
+                        EnvironmentTag::LowerEnv,
+                        label,
+                        col_name,
+                        native_type,
+                        rule.clone(),
+                    )
+                    .expect("lower-env allows cast/generalize sub-rule on non-direct-PHI labels");
+                }
+            }
+        }
     }
 }

@@ -30,3 +30,7 @@ proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-util.workspace = true
 unbak-testkit.workspace = true
+
+[[bench]]
+name = "partition_writer_throughput"
+harness = false

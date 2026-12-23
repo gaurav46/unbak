@@ -32,7 +32,7 @@ const FEISTEL_ROUNDS: u8 = 8;
 /// All buffers holding plaintext-derived symbols, skeletons, or PRF masks are automatically
 /// zeroized on drop.
 #[derive(Default, Zeroize, ZeroizeOnDrop)]
-struct FpeScratch {
+pub(crate) struct FpeScratch {
     sym_vals: Vec<u8>,
     sym_radices: Vec<u8>,
     skeleton: String,
@@ -41,7 +41,7 @@ struct FpeScratch {
     right_vals: Vec<u8>,
     right_radices: Vec<u8>,
     prf_buf: Vec<u8>,
-    out: String,
+    pub(crate) out: String,
 }
 
 /// Deterministically tokenize an Arrow array using length-prefixed, domain-separated
@@ -247,7 +247,7 @@ pub fn tokenize_str(
     out
 }
 
-fn tokenize_str_into(value: &str, tok_prefix: &FramedHmacPrefix, out: &mut String) {
+pub(crate) fn tokenize_str_into(value: &str, tok_prefix: &FramedHmacPrefix, out: &mut String) {
     let digest = tok_prefix.finalize_with(&[value.as_bytes()]);
     out.clear();
     out.push_str("tok_");
@@ -263,7 +263,7 @@ fn tokenize_str_into(value: &str, tok_prefix: &FramedHmacPrefix, out: &mut Strin
 ///   are permuted jointly in one mixed-radix Feistel network, preventing shared-prefix leakage
 ///   across distinct values (e.g., `"NY-123456"` vs `"NY-987654"`).
 /// - ASCII punctuation/separators remain at their exact positions.
-fn fpe_tokenize_str_into(
+pub(crate) fn fpe_tokenize_str_into(
     value: &str,
     tok_prefix: &FramedHmacPrefix,
     fpe_prefix: &FramedHmacPrefix,
