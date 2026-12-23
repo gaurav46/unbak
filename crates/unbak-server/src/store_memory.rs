@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::btree_map::Entry as BTreeEntry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::ops::Bound;
 use std::path::PathBuf;
@@ -2384,6 +2384,7 @@ struct StoreInner {
     runs_by_pipeline: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
     active_runs_by_pipeline: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
     active_runs_by_policy_version: BTreeMap<Uuid, BTreeSet<Uuid>>,
+    committed_runs_by_policy_version: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
     partitions: BTreeMap<Uuid, RunPartition>,
     partitions_by_run: BTreeMap<Uuid, BTreeSet<(String, Uuid)>>,
     partition_counts_by_run: HashMap<Uuid, RunPartitionStatusCounts>,
@@ -2417,25 +2418,36 @@ fn latest_completed_run_calibration(
         return None;
     }
 
-    let policy_versions_by_id: HashMap<Uuid, &PolicyVersion> = guard
+    let mut streams = Vec::new();
+    let mut heap: BinaryHeap<((Timestamp, Uuid), usize)> = BinaryHeap::new();
+    for (_, pv) in guard
         .policy_versions
         .range((policy_id, 0)..=(policy_id, u32::MAX))
-        .map(|(_, pv)| (pv.id, pv))
-        .collect();
-    if policy_versions_by_id.is_empty() {
+    {
+        if let Some(runs_for_pv) = guard.committed_runs_by_policy_version.get(&pv.id) {
+            let mut iter = runs_for_pv.iter().rev();
+            if let Some(&key) = iter.next() {
+                let stream_idx = streams.len();
+                streams.push((iter, pv));
+                heap.push((key, stream_idx));
+            }
+        }
+    }
+    if heap.is_empty() {
         return None;
     }
 
-    for (_, run_id) in guard.runs_by_started_at.iter().rev() {
-        let Some(run) = guard.runs.get(run_id) else {
+    while let Some(((_, run_id), stream_idx)) = heap.pop() {
+        if let Some(&next_key) = streams[stream_idx].0.next() {
+            heap.push((next_key, stream_idx));
+        }
+        let pv = streams[stream_idx].1;
+        let Some(run) = guard.runs.get(&run_id) else {
             continue;
         };
-        if run.status != RunStatus::Committed && !run.data_committed {
+        if !is_calibration_eligible_run(run.status, run.data_committed) {
             continue;
         }
-        let Some(pv) = policy_versions_by_id.get(&run.policy_version_id) else {
-            continue;
-        };
         if let Some(sid) = run.snapshot_id
             && let Some(snap) = guard.snapshots.get(&sid)
             && snap.connection_id != connection_id
@@ -2570,6 +2582,10 @@ const fn is_blocking_active_status(status: RunStatus) -> bool {
     )
 }
 
+const fn is_calibration_eligible_run(status: RunStatus, data_committed: bool) -> bool {
+    matches!(status, RunStatus::Committed) || data_committed
+}
+
 impl StoreInner {
     fn new() -> Self {
         let now = Timestamp::now();
@@ -2662,6 +2678,7 @@ impl StoreInner {
             runs_by_pipeline: BTreeMap::new(),
             active_runs_by_pipeline: BTreeMap::new(),
             active_runs_by_policy_version: BTreeMap::new(),
+            committed_runs_by_policy_version: BTreeMap::new(),
             partitions: BTreeMap::new(),
             partitions_by_run: BTreeMap::new(),
             partition_counts_by_run: HashMap::new(),
@@ -3135,6 +3152,36 @@ impl StoreInner {
         }
     }
 
+    fn index_committed_run(&mut self, key: (Timestamp, Uuid), policy_version_id: Uuid) {
+        self.committed_runs_by_policy_version
+            .entry(policy_version_id)
+            .or_default()
+            .insert(key);
+    }
+
+    fn unindex_committed_run(&mut self, key: (Timestamp, Uuid), policy_version_id: Uuid) {
+        if let Some(by_pv) = self
+            .committed_runs_by_policy_version
+            .get_mut(&policy_version_id)
+        {
+            by_pv.remove(&key);
+            if by_pv.is_empty() {
+                self.committed_runs_by_policy_version
+                    .remove(&policy_version_id);
+            }
+        }
+    }
+
+    fn mark_run_data_committed(&mut self, run_id: Uuid) {
+        let Some(run) = self.runs.get_mut(&run_id) else {
+            return;
+        };
+        run.data_committed = true;
+        let key = (run.started_at, run.id);
+        let policy_version_id = run.policy_version_id;
+        self.index_committed_run(key, policy_version_id);
+    }
+
     fn set_run_status(&mut self, run_id: Uuid, status: RunStatus) {
         let Some(run) = self.runs.get_mut(&run_id) else {
             return;
@@ -3147,6 +3194,7 @@ impl StoreInner {
         let key = (run.started_at, run.id);
         let pipeline_id = run.pipeline_id;
         let policy_version_id = run.policy_version_id;
+        let data_committed = run.data_committed;
 
         let was_blocking = is_blocking_active_status(prev_status);
         let is_blocking = is_blocking_active_status(status);
@@ -3154,6 +3202,14 @@ impl StoreInner {
             self.unindex_blocking_active_run(key, pipeline_id, policy_version_id);
         } else if !was_blocking && is_blocking {
             self.index_blocking_active_run(key, pipeline_id, policy_version_id);
+        }
+
+        let was_eligible = is_calibration_eligible_run(prev_status, data_committed);
+        let is_eligible = is_calibration_eligible_run(status, data_committed);
+        if was_eligible && !is_eligible {
+            self.unindex_committed_run(key, policy_version_id);
+        } else if !was_eligible && is_eligible {
+            self.index_committed_run(key, policy_version_id);
         }
     }
 
@@ -3163,6 +3219,7 @@ impl StoreInner {
         let pipeline_id = run.pipeline_id;
         let policy_version_id = run.policy_version_id;
         let status = run.status;
+        let data_committed = run.data_committed;
         let run_id = run.id;
         if let Some(prev) = self.runs.insert(run_id, run) {
             let prev_key = (prev.started_at, prev.id);
@@ -3184,6 +3241,9 @@ impl StoreInner {
                     prev.policy_version_id,
                 );
             }
+            if is_calibration_eligible_run(prev.status, prev.data_committed) {
+                self.unindex_committed_run(prev_key, prev.policy_version_id);
+            }
         }
         self.runs_by_started_at.insert(key);
         if let Some(pid) = pipeline_id {
@@ -3191,6 +3251,9 @@ impl StoreInner {
         }
         if is_blocking_active_status(status) {
             self.index_blocking_active_run(key, pipeline_id, policy_version_id);
+        }
+        if is_calibration_eligible_run(status, data_committed) {
+            self.index_committed_run(key, policy_version_id);
         }
     }
 
@@ -5648,6 +5711,8 @@ pub struct InMemoryStore {
     audit_verify_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
     #[cfg(test)]
     run_logs_sanitize_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
+    #[cfg(test)]
+    dry_run_estimate_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
 }
 
 impl Default for InMemoryStore {
@@ -5775,6 +5840,8 @@ impl InMemoryStore {
             audit_verify_blocking_gate: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             run_logs_sanitize_blocking_gate: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            dry_run_estimate_blocking_gate: Arc::new(StdMutex::new(None)),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             store.spawn_audit_worker_on(&handle);
@@ -5938,6 +6005,20 @@ impl InMemoryStore {
         gate: Option<AuditVerifyBlockingGate>,
     ) {
         if let Ok(mut slot) = self.run_logs_sanitize_blocking_gate.lock() {
+            *slot = gate;
+        }
+    }
+
+    /// Test helper: install `(entered, release)` barriers executed inside the
+    /// `spawn_blocking` subset estimation closure of `dry_run_pipeline` to
+    /// deterministically verify that `StoreInner` read lock is not held during
+    /// subset estimation.
+    #[cfg(test)]
+    pub(crate) fn set_dry_run_estimate_blocking_gate_for_test(
+        &self,
+        gate: Option<AuditVerifyBlockingGate>,
+    ) {
+        if let Ok(mut slot) = self.dry_run_estimate_blocking_gate.lock() {
             *slot = gate;
         }
     }
@@ -12914,47 +12995,71 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn dry_run_pipeline(&self, pipeline_id: Uuid) -> Result<DryRunResponse> {
-        let guard = self.read()?;
-        let PipelineExecutionContext {
-            pipeline,
-            connection: conn,
-            policy_version: pv,
-        } = guard.resolve_pipeline_execution_context(pipeline_id)?;
-        let policy = guard
-            .policies
-            .get(&pipeline.policy_id)
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: pipeline.policy_id.to_string(),
-            })?;
-        let (mode, planned) = plan_deterministic_partitions(&conn.kind, pv, 4)?;
-        let partition_ids: Vec<String> = planned.into_iter().map(|p| p.partition_id).collect();
-        let partition_count = partition_ids.len();
+        let (mode, partition_ids, partition_count, warnings, estimate_ctx) = {
+            let guard = self.read()?;
+            let PipelineExecutionContext {
+                pipeline,
+                connection: conn,
+                policy_version: pv,
+            } = guard.resolve_pipeline_execution_context(pipeline_id)?;
+            let policy = guard
+                .policies
+                .get(&pipeline.policy_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: pipeline.policy_id.to_string(),
+                })?;
+            let (mode, planned) = plan_deterministic_partitions(&conn.kind, pv, 4)?;
+            let partition_ids: Vec<String> = planned.into_iter().map(|p| p.partition_id).collect();
+            let partition_count = partition_ids.len();
 
-        let snapshot_id = guard.latest_snapshot_id_for_connection(pipeline.connection_id);
-        let catalog_tables: Arc<Vec<CatalogTableDto>> = snapshot_id
-            .and_then(|sid| guard.catalog_tables.get(&sid))
-            .map(Arc::clone)
-            .unwrap_or_default();
-        let run_calibration =
-            latest_completed_run_calibration(&guard, pipeline.policy_id, pipeline.connection_id);
-        let estimate = crate::subset_estimate::compute_policy_subset_estimate(
-            &crate::subset_estimate::PolicySubsetEstimateInput {
+            let snapshot_id = guard.latest_snapshot_id_for_connection(pipeline.connection_id);
+            let catalog_tables: Arc<Vec<CatalogTableDto>> = snapshot_id
+                .and_then(|sid| guard.catalog_tables.get(&sid))
+                .map(Arc::clone)
+                .unwrap_or_default();
+            let run_calibration = latest_completed_run_calibration(
+                &guard,
+                pipeline.policy_id,
+                pipeline.connection_id,
+            );
+            let warnings = guard.dry_run_drift_warnings(pipeline, pv);
+            let estimate_ctx = crate::subset_estimate::PolicySubsetEstimateContext {
                 policy_id: pipeline.policy_id,
                 policy_version: pv.version,
                 snapshot_id,
                 environment: policy.environment,
-                definition: &pv.definition,
-                catalog_tables: catalog_tables.as_slice(),
-                run_calibration: run_calibration.as_ref(),
-            },
-        )?;
+                definition: pv.definition.clone(),
+                catalog_tables,
+                run_calibration,
+            };
+            (mode, partition_ids, partition_count, warnings, estimate_ctx)
+        };
+
+        #[cfg(test)]
+        let estimate_gate = self
+            .dry_run_estimate_blocking_gate
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+
+        let estimate = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some((entered, release)) = estimate_gate {
+                entered.wait();
+                release.wait();
+            }
+            crate::subset_estimate::compute_policy_subset_estimate(&estimate_ctx.as_input())
+        })
+        .await
+        .map_err(|err| {
+            ServerError::Internal(format!("dry run subset estimate task failed: {err}"))
+        })??;
+
         let estimated_rows = estimate.total_estimated_output_rows.unwrap_or(0);
         let estimated_bytes = estimate.total_estimated_output_bytes.unwrap_or(0);
         let provenance = estimate.provenance;
         let caveats = estimate.caveats;
-
-        let warnings = guard.dry_run_drift_warnings(pipeline, pv);
 
         Ok(DryRunResponse {
             pipeline_id,
@@ -13415,7 +13520,6 @@ impl MetadataStore for InMemoryStore {
                         r.status == PostJobScriptStatus::Failed
                             && r.on_failure == PostJobFailurePolicy::FailRun
                     });
-                    run.data_committed = true;
                     let final_status = if post_job_failed {
                         RunStatus::Failed
                     } else {
@@ -13433,6 +13537,7 @@ impl MetadataStore for InMemoryStore {
                         final_status,
                     )
                 };
+                guard.mark_run_data_committed(run_id);
                 guard.set_run_status(run_id, final_status);
 
                 if let Some(pid) = pipeline_id
@@ -13629,13 +13734,14 @@ impl MetadataStore for InMemoryStore {
                         run.status
                     )));
                 }
-                run.data_committed = true;
                 run.commit_id = Some(req.commit_id.clone());
                 let mut cloned = run.clone();
                 cloned.partitions = parts;
                 (run.pipeline_id, cloned)
             };
+            guard.mark_run_data_committed(run_id);
             guard.set_run_status(run_id, RunStatus::PostJob);
+            final_run.data_committed = true;
             final_run.status = RunStatus::PostJob;
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -13679,12 +13785,7 @@ impl MetadataStore for InMemoryStore {
                         run.status
                     )));
                 }
-                let entered_post_job = if run.status != RunStatus::PostJob {
-                    run.data_committed = true;
-                    true
-                } else {
-                    false
-                };
+                let entered_post_job = run.status != RunStatus::PostJob;
                 let execution = build_post_job_execution(&req, Timestamp::now());
                 upsert_post_job_execution(&mut run.post_job_results, execution.clone());
                 let mut cloned = run.clone();
@@ -13692,7 +13793,9 @@ impl MetadataStore for InMemoryStore {
                 (run.pipeline_id, execution, cloned, entered_post_job)
             };
             if entered_post_job {
+                guard.mark_run_data_committed(run_id);
                 guard.set_run_status(run_id, RunStatus::PostJob);
+                final_run.data_committed = true;
                 final_run.status = RunStatus::PostJob;
             }
             let audit_event =
@@ -36266,5 +36369,1193 @@ mod tests {
             .await
             .expect_err("retry_failed_partitions must fail when policy version removed");
         assert!(matches!(retry_err, ServerError::Conflict(_)));
+    }
+
+    /// Reference implementation mirroring the pre-index full scan over `runs_by_started_at`.
+    fn legacy_latest_completed_run_calibration(
+        guard: &StoreInner,
+        policy_id: Uuid,
+        connection_id: Uuid,
+    ) -> Option<crate::subset_estimate::RunCalibrationData> {
+        let policy = guard.policies.get(&policy_id)?;
+        if policy.connection_id != connection_id {
+            return None;
+        }
+        let policy_versions_by_id: HashMap<Uuid, &PolicyVersion> = guard
+            .policy_versions
+            .range((policy_id, 0)..=(policy_id, u32::MAX))
+            .map(|(_, pv)| (pv.id, pv))
+            .collect();
+        if policy_versions_by_id.is_empty() {
+            return None;
+        }
+        for (_, run_id) in guard.runs_by_started_at.iter().rev() {
+            let Some(run) = guard.runs.get(run_id) else {
+                continue;
+            };
+            if run.status != RunStatus::Committed && !run.data_committed {
+                continue;
+            }
+            let Some(pv) = policy_versions_by_id.get(&run.policy_version_id) else {
+                continue;
+            };
+            if let Some(sid) = run.snapshot_id
+                && let Some(snap) = guard.snapshots.get(&sid)
+                && snap.connection_id != connection_id
+            {
+                continue;
+            }
+            let mut per_table: BTreeMap<(String, String), crate::subset_estimate::TableRunStats> =
+                BTreeMap::new();
+            if let Some(part_keys) = guard.partitions_by_run.get(&run.id) {
+                for (_, part_id) in part_keys {
+                    let Some(part) = guard.partitions.get(part_id) else {
+                        continue;
+                    };
+                    if part.status != PartitionStatus::Completed {
+                        continue;
+                    }
+                    let Some(ref manifest) = part.write_manifest else {
+                        continue;
+                    };
+                    let entry = per_table
+                        .entry((part.table_schema.clone(), part.table_name.clone()))
+                        .or_insert(crate::subset_estimate::TableRunStats {
+                            rows_in: 0,
+                            rows_out: 0,
+                            bytes_written: 0,
+                        });
+                    entry.rows_in = entry.rows_in.saturating_add(manifest.rows_in);
+                    entry.rows_out = entry.rows_out.saturating_add(manifest.rows_out);
+                    entry.bytes_written =
+                        entry.bytes_written.saturating_add(manifest.bytes_written);
+                }
+            } else {
+                for part in &run.partitions {
+                    if part.status != PartitionStatus::Completed {
+                        continue;
+                    }
+                    let Some(ref manifest) = part.write_manifest else {
+                        continue;
+                    };
+                    let entry = per_table
+                        .entry((part.table_schema.clone(), part.table_name.clone()))
+                        .or_insert(crate::subset_estimate::TableRunStats {
+                            rows_in: 0,
+                            rows_out: 0,
+                            bytes_written: 0,
+                        });
+                    entry.rows_in = entry.rows_in.saturating_add(manifest.rows_in);
+                    entry.rows_out = entry.rows_out.saturating_add(manifest.rows_out);
+                    entry.bytes_written =
+                        entry.bytes_written.saturating_add(manifest.bytes_written);
+                }
+            }
+            if per_table.values().any(|s| s.rows_in > 0) {
+                return Some(crate::subset_estimate::RunCalibrationData {
+                    run_id: run.id,
+                    sample_percent: pv
+                        .definition
+                        .subsetting
+                        .as_ref()
+                        .and_then(|s| (s.targets.len() == 1).then(|| s.targets[0].sample_percent)),
+                    root_predicate: pv.definition.subsetting.as_ref().and_then(|s| {
+                        (s.targets.len() == 1)
+                            .then(|| s.targets[0].root_predicate.clone())
+                            .flatten()
+                    }),
+                    per_table,
+                });
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn committed_run_index_handles_insert_status_and_data_committed_transitions() {
+        let mut inner = StoreInner::new();
+        let run_id = Uuid::new_v4();
+        let pv_a = Uuid::new_v4();
+        let pv_b = Uuid::new_v4();
+        let actor_id = Uuid::new_v4();
+        let t1 = Timestamp::now();
+        let t2 = t1 + SignedDuration::from_secs(10);
+
+        let mk = |policy_version_id, status, data_committed, started_at| Run {
+            id: run_id,
+            pipeline_id: None,
+            pipeline_name: Some("pipe-calib".to_owned()),
+            snapshot_id: None,
+            policy_version_id,
+            status,
+            read_mode: PlannedReadMode::Streaming,
+            stage_id: Some("stage_calib".to_owned()),
+            commit_id: None,
+            key_versions: BTreeMap::new(),
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            triggered_by: actor_id,
+            started_at,
+            finished_at: None,
+            partitions_total: 0,
+            partitions_completed: 0,
+            data_committed,
+            post_job_results: Vec::new(),
+            partitions: Vec::new(),
+        };
+
+        // Non-eligible run is not indexed.
+        inner.insert_run(mk(pv_a, RunStatus::Running, false, t1));
+        assert!(inner.committed_runs_by_policy_version.is_empty());
+
+        // Transitioning status to Committed indexes it.
+        inner.set_run_status(run_id, RunStatus::Committed);
+        assert_eq!(
+            inner.committed_runs_by_policy_version.get(&pv_a),
+            Some(&BTreeSet::from([(t1, run_id)]))
+        );
+
+        // Transitioning status away from Committed while data_committed == false unindexes and prunes bucket.
+        inner.set_run_status(run_id, RunStatus::Failed);
+        assert!(!inner.committed_runs_by_policy_version.contains_key(&pv_a));
+
+        // Marking data_committed indexes the run and keeps it indexed across PostJob -> Failed.
+        inner.mark_run_data_committed(run_id);
+        assert_eq!(
+            inner.committed_runs_by_policy_version.get(&pv_a),
+            Some(&BTreeSet::from([(t1, run_id)]))
+        );
+        inner.set_run_status(run_id, RunStatus::PostJob);
+        assert_eq!(
+            inner.committed_runs_by_policy_version.get(&pv_a),
+            Some(&BTreeSet::from([(t1, run_id)]))
+        );
+        inner.set_run_status(run_id, RunStatus::Failed);
+        assert_eq!(
+            inner.committed_runs_by_policy_version.get(&pv_a),
+            Some(&BTreeSet::from([(t1, run_id)]))
+        );
+
+        // Replacing via insert_run moves the index entry to the new policy_version_id and timestamp.
+        inner.insert_run(mk(pv_b, RunStatus::PostJob, true, t2));
+        assert!(!inner.committed_runs_by_policy_version.contains_key(&pv_a));
+        assert_eq!(
+            inner.committed_runs_by_policy_version.get(&pv_b),
+            Some(&BTreeSet::from([(t2, run_id)]))
+        );
+
+        // Replacing with an ineligible run removes the entry and prunes the empty bucket.
+        inner.insert_run(mk(pv_b, RunStatus::Aborted, false, t2));
+        assert!(inner.committed_runs_by_policy_version.is_empty());
+    }
+
+    #[tokio::test]
+    async fn latest_completed_run_calibration_indexed_matches_legacy_full_scan_across_edge_cases() {
+        use crate::models::{LookupTableMode, PartitionWriteManifest, PolicySubsetTarget, PolicySubsettingConfig};
+
+        let store = InMemoryStore::new();
+        let author = mk_fast_user(&store, "calib-author", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "calib-approver", vec![Role::Approver]).await;
+        let operator = mk_fast_user(&store, "calib-operator", vec![Role::Operator]).await;
+
+        let conn_a = store
+            .create_connection(
+                &operator,
+                CreateConnectionRequest {
+                    name: "calib-conn-a".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"path": "synthetic-calib-a.bak"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create conn_a");
+        let conn_b = store
+            .create_connection(
+                &operator,
+                CreateConnectionRequest {
+                    name: "calib-conn-b".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"path": "synthetic-calib-b.bak"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create conn_b");
+        let sink = store
+            .create_sink(
+                &operator,
+                CreateSinkRequest {
+                    name: "calib-sink".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        let mut orders_table = mk_catalog_table(
+            "dbo",
+            "orders",
+            vec![(Uuid::new_v4(), "order_id", Some("public"))],
+        );
+        orders_table.estimated_rows = Some(1_000);
+        let snap_a = store
+            .register_snapshot(
+                conn_a.id,
+                "synthetic-a.bak".to_owned(),
+                Some("SyntheticA".to_owned()),
+                Some("100:1:1".to_owned()),
+                vec![orders_table],
+            )
+            .await
+            .expect("register snap_a");
+        let snap_b = store
+            .register_snapshot(
+                conn_b.id,
+                "synthetic-b.bak".to_owned(),
+                Some("SyntheticB".to_owned()),
+                Some("100:2:1".to_owned()),
+                Vec::new(),
+            )
+            .await
+            .expect("register snap_b");
+
+        let policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "calib-policy".to_owned(),
+                    description: "Calibration parity policy".to_owned(),
+                    connection_id: conn_a.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("create policy");
+
+        let mk_def = |sample_percent: u8| {
+            let mut def = mk_single_col_policy_def(
+                "dbo",
+                "orders",
+                "order_id",
+                Some(ClassificationLabel::Public),
+                ColumnAction::Keep,
+            );
+            def.subsetting = Some(PolicySubsettingConfig {
+                targets: vec![PolicySubsetTarget {
+                    target_schema: "dbo".to_owned(),
+                    target_table: "orders".to_owned(),
+                    sample_percent,
+                    root_predicate: None,
+                }],
+                seed_ref: "seed-calib".to_owned(),
+                lookup_mode: LookupTableMode::Full,
+                cycle_break_edges: Vec::new(),
+                virtual_foreign_keys: Vec::new(),
+            });
+            def
+        };
+
+        let pv1 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_def(10),
+                },
+            )
+            .await
+            .expect("pv1");
+        let pv2 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_def(25),
+                },
+            )
+            .await
+            .expect("pv2");
+        let pv3 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_def(50),
+                },
+            )
+            .await
+            .expect("pv3");
+        for ver in [pv1.version, pv2.version, pv3.version] {
+            store
+                .submit_policy_version(&author, policy.id, ver)
+                .await
+                .expect("submit");
+            store
+                .approve_policy_version(
+                    &approver,
+                    policy.id,
+                    ver,
+                    ApprovalDecisionRequest {
+                        comment: "approved".to_owned(),
+                    },
+                )
+                .await
+                .expect("approve");
+        }
+
+        let assert_parity = |store: &InMemoryStore, expected_run_id: Option<Uuid>| {
+            let guard = store.read().expect("read");
+            let indexed = latest_completed_run_calibration(&guard, policy.id, conn_a.id);
+            let legacy = legacy_latest_completed_run_calibration(&guard, policy.id, conn_a.id);
+            assert_eq!(indexed.as_ref().map(|c| c.run_id), expected_run_id);
+            assert_eq!(
+                indexed.as_ref().map(|c| c.run_id),
+                legacy.as_ref().map(|c| c.run_id)
+            );
+            assert_eq!(
+                indexed.as_ref().map(|c| c.sample_percent),
+                legacy.as_ref().map(|c| c.sample_percent)
+            );
+            assert_eq!(
+                indexed.as_ref().map(|c| c.per_table.len()),
+                legacy.as_ref().map(|c| c.per_table.len())
+            );
+            if let (Some(i), Some(l)) = (indexed.as_ref(), legacy.as_ref()) {
+                for (k, iv) in &i.per_table {
+                    let lv = l.per_table.get(k).expect("matching table stats");
+                    assert_eq!(iv.rows_in, lv.rows_in);
+                    assert_eq!(iv.rows_out, lv.rows_out);
+                    assert_eq!(iv.bytes_written, lv.bytes_written);
+                }
+            }
+        };
+
+        // 0. No runs yet -> None.
+        assert_parity(&store, None);
+
+        // 1. Seed runs across multiple policy versions including tied timestamps,
+        //    zero rows_in, mismatched snapshot connection_id, and ineligible statuses.
+        let base_ts = Timestamp::now();
+        let seed_run = |guard: &mut StoreInner,
+                        run_id: Uuid,
+                        pv_id: Uuid,
+                        snapshot_id: Option<Uuid>,
+                        status: RunStatus,
+                        data_committed: bool,
+                        started_at: Timestamp,
+                        rows_in: u64| {
+            let part_id = Uuid::new_v4();
+            let partition_key = "dbo.orders#0".to_owned();
+            guard.insert_run(Run {
+                id: run_id,
+                pipeline_id: None,
+                pipeline_name: Some("seeded".to_owned()),
+                snapshot_id,
+                policy_version_id: pv_id,
+                status,
+                read_mode: PlannedReadMode::Selective,
+                stage_id: Some("stage-seed".to_owned()),
+                commit_id: Some("commit-seed".to_owned()),
+                key_versions: BTreeMap::new(),
+                rows_in,
+                rows_out: rows_in / 2,
+                bytes_written: rows_in.saturating_mul(64),
+                triggered_by: operator.id(),
+                started_at,
+                finished_at: Some(started_at),
+                partitions_total: 1,
+                partitions_completed: 1,
+                data_committed,
+                post_job_results: Vec::new(),
+                partitions: Vec::new(),
+            });
+            guard.partitions.insert(
+                part_id,
+                RunPartition {
+                    id: part_id,
+                    run_id,
+                    partition_id: partition_key.clone(),
+                    table_schema: "dbo".to_owned(),
+                    table_name: "orders".to_owned(),
+                    spec: json!({}),
+                    status: PartitionStatus::Completed,
+                    lease_owner: Some("w-1".to_owned()),
+                    lease_expires_at: None,
+                    next_attempt_at: None,
+                    attempts: 1,
+                    max_attempts: DEFAULT_MAX_ATTEMPTS,
+                    checkpoint: None,
+                    write_manifest: Some(PartitionWriteManifest {
+                        partition_id: partition_key.clone(),
+                        rows_in,
+                        rows_out: rows_in / 2,
+                        bytes_written: rows_in.saturating_mul(64),
+                        artifact_ids: vec!["a-0".to_owned()],
+                    }),
+                    error_kind: None,
+                    error_detail: None,
+                    started_at: Some(started_at),
+                    finished_at: Some(started_at),
+                },
+            );
+            guard
+                .partitions_by_run
+                .entry(run_id)
+                .or_default()
+                .insert((partition_key, part_id));
+        };
+
+        let id_lo = Uuid::from_u128(10);
+        let id_hi = Uuid::from_u128(20);
+        let id_zero_rows = Uuid::from_u128(30);
+        let id_wrong_conn = Uuid::from_u128(40);
+        let id_failed_uncommitted = Uuid::from_u128(50);
+
+        {
+            let mut guard = store.write().expect("write");
+            // Tied timestamp across pv1 and pv2: larger UUID (`id_hi`) must win.
+            seed_run(
+                &mut guard,
+                id_lo,
+                pv1.id,
+                Some(snap_a.id),
+                RunStatus::Committed,
+                true,
+                base_ts,
+                100,
+            );
+            seed_run(
+                &mut guard,
+                id_hi,
+                pv2.id,
+                Some(snap_a.id),
+                RunStatus::Committed,
+                true,
+                base_ts,
+                200,
+            );
+            // Newer committed run on pv3 with zero rows_in -> must be skipped.
+            seed_run(
+                &mut guard,
+                id_zero_rows,
+                pv3.id,
+                Some(snap_a.id),
+                RunStatus::Committed,
+                true,
+                base_ts + SignedDuration::from_secs(5),
+                0,
+            );
+            // Even newer committed run referencing conn_b snapshot -> must be skipped.
+            seed_run(
+                &mut guard,
+                id_wrong_conn,
+                pv1.id,
+                Some(snap_b.id),
+                RunStatus::Committed,
+                true,
+                base_ts + SignedDuration::from_secs(10),
+                500,
+            );
+            // Even newer Failed run with data_committed = false -> must be skipped.
+            seed_run(
+                &mut guard,
+                id_failed_uncommitted,
+                pv2.id,
+                Some(snap_a.id),
+                RunStatus::Failed,
+                false,
+                base_ts + SignedDuration::from_secs(15),
+                900,
+            );
+        }
+        assert_parity(&store, Some(id_hi));
+
+        // 2. Real lifecycle via pipeline: start_run_post_job -> PostJob with data_committed=true,
+        //    then failing FailRun post-job + commit_run -> Failed with data_committed=true,
+        //    then delete_pipeline -> run remains eligible for calibration.
+        let pipeline = store
+            .create_pipeline(
+                &operator,
+                CreatePipelineRequest {
+                    name: "calib-pipe".to_owned(),
+                    connection_id: conn_a.id,
+                    sink_id: sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv3.version,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    post_job_scripts: vec![PostJobScriptInput {
+                        id: None,
+                        name: "Post-job check".to_owned(),
+                        sql: "SYSTEM RELOAD DICTIONARIES;".to_owned(),
+                        enabled: true,
+                        timeout_secs: 30,
+                        on_failure: PostJobFailurePolicy::FailRun,
+                    }],
+                },
+            )
+            .await
+            .expect("create pipeline");
+        let script_id = pipeline.post_job_scripts[0].id;
+
+        let run_a = store
+            .start_run(
+                &operator,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: Some(snap_a.id),
+                    partition_count: Some(1),
+                },
+            )
+            .await
+            .expect("start run_a");
+        // Ensure run_a has a strictly newer timestamp than seeded runs.
+        {
+            let mut guard = store.write().expect("write");
+            let mut updated = guard.runs.get(&run_a.id).expect("run_a").clone();
+            updated.started_at = base_ts + SignedDuration::from_secs(20);
+            guard.insert_run(updated);
+        }
+        let leased_a = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-calib".to_owned(),
+                    run_id: Some(run_a.id),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease")
+            .expect("partition");
+        store
+            .complete_partition(
+                leased_a.id,
+                CompletePartitionRequest {
+                    worker_id: "w-calib".to_owned(),
+                    write_manifest: PartitionWriteManifest {
+                        partition_id: leased_a.partition_id.clone(),
+                        rows_in: 300,
+                        rows_out: 150,
+                        bytes_written: 4096,
+                        artifact_ids: vec!["p-a".to_owned()],
+                    },
+                    lineage_edges: Vec::new(),
+                    log_entries: Vec::new(),
+                },
+            )
+            .await
+            .expect("complete");
+
+        // Before entering post-job, run_a is still Running (ineligible).
+        assert_parity(&store, Some(id_hi));
+
+        // start_run_post_job sets data_committed = true and status = PostJob -> eligible!
+        let pj = store
+            .start_run_post_job(
+                &operator,
+                run_a.id,
+                StartPostJobRequest {
+                    commit_id: "c-pj-a".to_owned(),
+                },
+            )
+            .await
+            .expect("start_run_post_job");
+        assert!(pj.data_committed);
+        assert_eq!(pj.status, RunStatus::PostJob);
+        assert_parity(&store, Some(run_a.id));
+
+        // Failing FailRun post-job + commit_run transitions to Failed while keeping data_committed=true.
+        store
+            .record_run_post_job_result(
+                &operator,
+                run_a.id,
+                RecordPostJobResultRequest {
+                    script_id,
+                    script_name: "Post-job check".to_owned(),
+                    destination_kind: "clickhouse".to_owned(),
+                    status: PostJobScriptStatus::Failed,
+                    on_failure: PostJobFailurePolicy::FailRun,
+                    duration_ms: 12,
+                    output_summary: None,
+                    error_summary: Some("synthetic failure".to_owned()),
+                },
+            )
+            .await
+            .expect("record failure");
+        let failed_committed = store
+            .commit_run(
+                &operator,
+                run_a.id,
+                CommitRunRequest {
+                    commit_id: "c-pj-a".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
+                },
+            )
+            .await
+            .expect("commit_run");
+        assert_eq!(failed_committed.status, RunStatus::Failed);
+        assert!(failed_committed.data_committed);
+        assert_parity(&store, Some(run_a.id));
+
+        // 3. Direct transition via record_run_post_job_result without prior start_run_post_job.
+        let run_b = store
+            .start_run(
+                &operator,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: Some(snap_a.id),
+                    partition_count: Some(1),
+                },
+            )
+            .await
+            .expect("start run_b");
+        {
+            let mut guard = store.write().expect("write");
+            let mut updated = guard.runs.get(&run_b.id).expect("run_b").clone();
+            updated.started_at = base_ts + SignedDuration::from_secs(30);
+            guard.insert_run(updated);
+        }
+        let leased_b = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-calib".to_owned(),
+                    run_id: Some(run_b.id),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease")
+            .expect("partition");
+        store
+            .complete_partition(
+                leased_b.id,
+                CompletePartitionRequest {
+                    worker_id: "w-calib".to_owned(),
+                    write_manifest: PartitionWriteManifest {
+                        partition_id: leased_b.partition_id.clone(),
+                        rows_in: 450,
+                        rows_out: 225,
+                        bytes_written: 8192,
+                        artifact_ids: vec!["p-b".to_owned()],
+                    },
+                    lineage_edges: Vec::new(),
+                    log_entries: Vec::new(),
+                },
+            )
+            .await
+            .expect("complete");
+        let recorded_b = store
+            .record_run_post_job_result(
+                &operator,
+                run_b.id,
+                RecordPostJobResultRequest {
+                    script_id,
+                    script_name: "Post-job check".to_owned(),
+                    destination_kind: "clickhouse".to_owned(),
+                    status: PostJobScriptStatus::Succeeded,
+                    on_failure: PostJobFailurePolicy::FailRun,
+                    duration_ms: 5,
+                    output_summary: Some("ok".to_owned()),
+                    error_summary: None,
+                },
+            )
+            .await
+            .expect("record_run_post_job_result");
+        assert!(recorded_b.data_committed);
+        assert_eq!(recorded_b.status, RunStatus::PostJob);
+        assert_parity(&store, Some(run_b.id));
+
+        let committed_b = store
+            .commit_run(
+                &operator,
+                run_b.id,
+                CommitRunRequest {
+                    commit_id: "c-pj-b".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
+                },
+            )
+            .await
+            .expect("commit run_b");
+        assert_eq!(committed_b.status, RunStatus::Committed);
+        assert_parity(&store, Some(run_b.id));
+
+        // 4. Deleting the pipeline clears run.pipeline_id but preserves run.policy_version_id,
+        //    so historical calibration remains valid.
+        store
+            .delete_pipeline(&operator, pipeline.id)
+            .await
+            .expect("delete pipeline");
+        let fetched_b = store.get_run(run_b.id).await.expect("get run_b");
+        assert!(fetched_b.pipeline_id.is_none());
+        assert_parity(&store, Some(run_b.id));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dry_run_pipeline_releases_store_read_lock_during_subset_estimation() {
+        use crate::models::{LookupTableMode, PolicySubsetTarget, PolicySubsettingConfig};
+
+        let store = Arc::new(InMemoryStore::new());
+        let author = mk_fast_user(&store, "dry-author", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "dry-approver", vec![Role::Approver]).await;
+        let operator = mk_fast_user(&store, "dry-operator", vec![Role::Operator]).await;
+
+        let conn = store
+            .create_connection(
+                &operator,
+                CreateConnectionRequest {
+                    name: "dry-conn".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"path": "synthetic-dry.bak"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &operator,
+                CreateSinkRequest {
+                    name: "dry-sink".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let mut orders_table = mk_catalog_table(
+            "dbo",
+            "orders",
+            vec![(Uuid::new_v4(), "order_id", Some("public"))],
+        );
+        orders_table.estimated_rows = Some(1_000);
+        store
+            .register_snapshot(
+                conn.id,
+                "synthetic-dry.bak".to_owned(),
+                Some("SyntheticDry".to_owned()),
+                Some("200:1:1".to_owned()),
+                vec![orders_table],
+            )
+            .await
+            .expect("register snapshot");
+
+        let policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "dry-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("create policy");
+        let mut def = mk_single_col_policy_def(
+            "dbo",
+            "orders",
+            "order_id",
+            Some(ClassificationLabel::Public),
+            ColumnAction::Keep,
+        );
+        def.subsetting = Some(PolicySubsettingConfig {
+            targets: vec![PolicySubsetTarget {
+                target_schema: "dbo".to_owned(),
+                target_table: "orders".to_owned(),
+                sample_percent: 25,
+                root_predicate: None,
+            }],
+            seed_ref: "seed-dry".to_owned(),
+            lookup_mode: LookupTableMode::Full,
+            cycle_break_edges: Vec::new(),
+            virtual_foreign_keys: Vec::new(),
+        });
+        let pv = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest { definition: def },
+            )
+            .await
+            .expect("create pv");
+        store
+            .submit_policy_version(&author, policy.id, pv.version)
+            .await
+            .expect("submit");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "ok".to_owned(),
+                },
+            )
+            .await
+            .expect("approve");
+        let pipeline = store
+            .create_pipeline(
+                &operator,
+                CreatePipelineRequest {
+                    name: "dry-pipe".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    post_job_scripts: Vec::new(),
+                },
+            )
+            .await
+            .expect("create pipeline");
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        store.set_dry_run_estimate_blocking_gate_for_test(Some((
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        )));
+
+        let store_for_task = Arc::clone(&store);
+        let pipeline_id = pipeline.id;
+        let dry_run_handle =
+            tokio::spawn(async move { store_for_task.dry_run_pipeline(pipeline_id).await });
+
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("wait for dry-run estimation entry");
+
+        // While compute_policy_subset_estimate is executing inside spawn_blocking,
+        // StoreInner read lock must already be released so exclusive writers do not block.
+        assert!(
+            store.inner.try_write().is_ok(),
+            "StoreInner read lock must not be held while dry_run_pipeline runs subset estimation"
+        );
+        let concurrent_conn = store
+            .create_connection(
+                &operator,
+                CreateConnectionRequest {
+                    name: "dry-concurrent-writer".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"path": "synthetic-concurrent.bak"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("concurrent write must succeed while dry_run_pipeline is estimating");
+        assert_eq!(concurrent_conn.name, "dry-concurrent-writer");
+
+        store.set_dry_run_estimate_blocking_gate_for_test(None);
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release dry-run estimation gate");
+
+        let resp = dry_run_handle
+            .await
+            .expect("join dry_run_pipeline")
+            .expect("dry_run_pipeline succeeded");
+        assert_eq!(resp.pipeline_id, pipeline.id);
+        assert_eq!(resp.partition_count, 4);
+        assert_eq!(resp.estimated_rows, 250);
+    }
+
+    #[tokio::test]
+    async fn committed_run_calibration_index_benchmark() {
+        use crate::models::PartitionWriteManifest;
+
+        let store = InMemoryStore::new();
+        let author = mk_fast_user(&store, "bench-cal-author", vec![Role::DataSteward]).await;
+        let operator = mk_fast_user(&store, "bench-cal-op", vec![Role::Operator]).await;
+
+        let conn = store
+            .create_connection(
+                &operator,
+                CreateConnectionRequest {
+                    name: "bench-cal-conn".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"path": "synthetic-bench-cal.bak"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create conn");
+        let sink = store
+            .create_sink(
+                &operator,
+                CreateSinkRequest {
+                    name: "bench-cal-sink".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let snap = store
+            .register_snapshot(
+                conn.id,
+                "synthetic-bench-cal.bak".to_owned(),
+                Some("SyntheticBench".to_owned()),
+                Some("300:1:1".to_owned()),
+                Vec::new(),
+            )
+            .await
+            .expect("register snap");
+
+        let mk_policy = |name: &str| {
+            let store = &store;
+            let author = &author;
+            let conn_id = conn.id;
+            let sink_id = sink.id;
+            let name = name.to_owned();
+            async move {
+                let policy = store
+                    .create_policy(
+                        author,
+                        CreatePolicyRequest {
+                            name,
+                            description: String::new(),
+                            connection_id: conn_id,
+                            sink_id,
+                            environment: PolicyEnvironment::LowerEnv,
+                            target_mode: TargetMode::Raw,
+                        },
+                    )
+                    .await
+                    .expect("create policy");
+                let pv = store
+                    .create_policy_version(
+                        author,
+                        policy.id,
+                        CreatePolicyVersionRequest {
+                            definition: mk_single_col_policy_def(
+                                "dbo",
+                                "orders",
+                                "order_id",
+                                Some(ClassificationLabel::Public),
+                                ColumnAction::Keep,
+                            ),
+                        },
+                    )
+                    .await
+                    .expect("create pv");
+                (policy, pv)
+            }
+        };
+
+        let (target_policy, target_pv1) = mk_policy("bench-target-policy").await;
+        let target_pv2 = store
+            .create_policy_version(
+                &author,
+                target_policy.id,
+                CreatePolicyVersionRequest {
+                    definition: target_pv1.definition.clone(),
+                },
+            )
+            .await
+            .expect("target pv2");
+        let (empty_policy, _empty_pv) = mk_policy("bench-empty-policy").await;
+        let (_other_policy, other_pv) = mk_policy("bench-other-policy").await;
+
+        const UNRELATED_RUNS: usize = 5_000;
+        let base_ts = Timestamp::now();
+        let target_run_id = Uuid::new_v4();
+
+        {
+            let mut guard = store.write().expect("write");
+            // Put target policy's committed run at the oldest timestamp so legacy scan traverses all 5,000 unrelated runs.
+            let target_part_id = Uuid::new_v4();
+            let partition_key = "dbo.orders#0".to_owned();
+            guard.insert_run(Run {
+                id: target_run_id,
+                pipeline_id: None,
+                pipeline_name: Some("target-pipe".to_owned()),
+                snapshot_id: Some(snap.id),
+                policy_version_id: target_pv2.id,
+                status: RunStatus::Committed,
+                read_mode: PlannedReadMode::Selective,
+                stage_id: Some("stage-target".to_owned()),
+                commit_id: Some("commit-target".to_owned()),
+                key_versions: BTreeMap::new(),
+                rows_in: 1_000,
+                rows_out: 250,
+                bytes_written: 16_384,
+                triggered_by: operator.id(),
+                started_at: base_ts,
+                finished_at: Some(base_ts),
+                partitions_total: 1,
+                partitions_completed: 1,
+                data_committed: true,
+                post_job_results: Vec::new(),
+                partitions: Vec::new(),
+            });
+            guard.partitions.insert(
+                target_part_id,
+                RunPartition {
+                    id: target_part_id,
+                    run_id: target_run_id,
+                    partition_id: partition_key.clone(),
+                    table_schema: "dbo".to_owned(),
+                    table_name: "orders".to_owned(),
+                    spec: json!({}),
+                    status: PartitionStatus::Completed,
+                    lease_owner: Some("w-bench".to_owned()),
+                    lease_expires_at: None,
+                    next_attempt_at: None,
+                    attempts: 1,
+                    max_attempts: DEFAULT_MAX_ATTEMPTS,
+                    checkpoint: None,
+                    write_manifest: Some(PartitionWriteManifest {
+                        partition_id: partition_key.clone(),
+                        rows_in: 1_000,
+                        rows_out: 250,
+                        bytes_written: 16_384,
+                        artifact_ids: vec!["target-0".to_owned()],
+                    }),
+                    error_kind: None,
+                    error_detail: None,
+                    started_at: Some(base_ts),
+                    finished_at: Some(base_ts),
+                },
+            );
+            guard
+                .partitions_by_run
+                .entry(target_run_id)
+                .or_default()
+                .insert((partition_key, target_part_id));
+
+            for i in 1..=UNRELATED_RUNS {
+                let ts = base_ts + SignedDuration::from_secs(i as i64);
+                let run_id = Uuid::new_v4();
+                guard.insert_run(Run {
+                    id: run_id,
+                    pipeline_id: None,
+                    pipeline_name: Some("other-pipe".to_owned()),
+                    snapshot_id: Some(snap.id),
+                    policy_version_id: other_pv.id,
+                    status: RunStatus::Committed,
+                    read_mode: PlannedReadMode::Selective,
+                    stage_id: Some(format!("stage-other-{i}")),
+                    commit_id: Some(format!("commit-other-{i}")),
+                    key_versions: BTreeMap::new(),
+                    rows_in: 100,
+                    rows_out: 50,
+                    bytes_written: 1024,
+                    triggered_by: operator.id(),
+                    started_at: ts,
+                    finished_at: Some(ts),
+                    partitions_total: 0,
+                    partitions_completed: 0,
+                    data_committed: true,
+                    post_job_results: Vec::new(),
+                    partitions: Vec::new(),
+                });
+            }
+        }
+
+        const ITERS: usize = 25;
+        let mut legacy_hit_samples = Vec::with_capacity(ITERS);
+        let mut indexed_hit_samples = Vec::with_capacity(ITERS);
+        let mut legacy_miss_samples = Vec::with_capacity(ITERS);
+        let mut indexed_miss_samples = Vec::with_capacity(ITERS);
+
+        {
+            let guard = store.read().expect("read");
+            for _ in 0..ITERS {
+                let t0 = std::time::Instant::now();
+                let leg_hit =
+                    legacy_latest_completed_run_calibration(&guard, target_policy.id, conn.id);
+                legacy_hit_samples.push(t0.elapsed());
+                assert_eq!(leg_hit.as_ref().map(|c| c.run_id), Some(target_run_id));
+
+                let t1 = std::time::Instant::now();
+                let idx_hit = latest_completed_run_calibration(&guard, target_policy.id, conn.id);
+                indexed_hit_samples.push(t1.elapsed());
+                assert_eq!(idx_hit.as_ref().map(|c| c.run_id), Some(target_run_id));
+
+                let t2 = std::time::Instant::now();
+                let leg_miss =
+                    legacy_latest_completed_run_calibration(&guard, empty_policy.id, conn.id);
+                legacy_miss_samples.push(t2.elapsed());
+                assert!(leg_miss.is_none());
+
+                let t3 = std::time::Instant::now();
+                let idx_miss = latest_completed_run_calibration(&guard, empty_policy.id, conn.id);
+                indexed_miss_samples.push(t3.elapsed());
+                assert!(idx_miss.is_none());
+            }
+        }
+
+        legacy_hit_samples.sort();
+        indexed_hit_samples.sort();
+        legacy_miss_samples.sort();
+        indexed_miss_samples.sort();
+
+        let p95_idx = (ITERS * 95) / 100;
+        let legacy_hit_p95 = legacy_hit_samples[p95_idx];
+        let indexed_hit_p95 = indexed_hit_samples[p95_idx];
+        let legacy_miss_p95 = legacy_miss_samples[p95_idx];
+        let indexed_miss_p95 = indexed_miss_samples[p95_idx];
+
+        eprintln!(
+            "[committed_run_calibration_index_benchmark] {UNRELATED_RUNS}_unrelated_runs: hit_p95 legacy={legacy_hit_p95:?} indexed={indexed_hit_p95:?}; miss_p95 legacy={legacy_miss_p95:?} indexed={indexed_miss_p95:?}"
+        );
+        assert!(
+            indexed_hit_p95 < legacy_hit_p95,
+            "expected indexed hit p95 ({indexed_hit_p95:?}) to beat legacy full scan ({legacy_hit_p95:?})"
+        );
+        assert!(
+            indexed_miss_p95 < legacy_miss_p95,
+            "expected indexed miss p95 ({indexed_miss_p95:?}) to beat legacy full scan ({legacy_miss_p95:?})"
+        );
     }
 }
