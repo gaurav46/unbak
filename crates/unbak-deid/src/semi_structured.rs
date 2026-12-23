@@ -1667,8 +1667,7 @@ fn mutate_xml_attributes<'a>(
     for (k, v) in &mut elem.attrs {
         if target_attr.is_none_or(|t| t == k) {
             match apply_leaf_rule(v, rule, ctx)? {
-                LeafActionResult::Keep => {}
-                LeafActionResult::Remove | LeafActionResult::Null => {}
+                LeafActionResult::Keep | LeafActionResult::Remove | LeafActionResult::Null => {}
                 LeafActionResult::ReplaceOutBuf => {
                     v.clear();
                     v.push_str(&ctx.scratch.out_buf);
@@ -2519,7 +2518,9 @@ mod tests {
         let rendered = mask_xml_single(xml, &non_matching_rules, ParseErrorFallback::Null)
             .expect("non-matching root drop preserves xml");
         assert_eq!(rendered, xml);
+    }
 
+    #[test]
     fn compiled_plan_is_send_sync_and_redacts_debug() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<CompiledSemiStructuredPlan>();
