@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 
-use crate::container::{BakContainer, ChunkKind};
+use crate::container::{
+    BakContainer, ChunkKind, DEFAULT_COALESCED_CHUNK_SPAN_BYTES, coalesced_chunk_scratch_bytes,
+};
 use crate::error::{BakError, BakResult};
 use crate::page::{PAGE_SIZE, Page, PageType, is_zeroed_page};
 use crate::reader::{BakReadAt, SliceReader};
@@ -895,7 +897,7 @@ pub(crate) struct SelectedChunksPlan {
     pub(crate) runs: Vec<(usize, usize)>,
     pub(crate) unique_count: usize,
     pub(crate) total_uncomp: usize,
-    pub(crate) max_payload_len: usize,
+    pub(crate) comp_scratch_bytes: usize,
     pub(crate) max_chunk_uncomp: usize,
     pub(crate) scratch_bytes: usize,
     pub(crate) total_compressed_bytes: u64,
@@ -918,6 +920,7 @@ pub(crate) fn plan_selected_chunks(
     container: &BakContainer,
     chunk_indices: &[usize],
     max_output_bytes: usize,
+    budget_capacity: Option<usize>,
 ) -> BakResult<SelectedChunksPlan> {
     let total_compressed_bytes: u64 = container
         .chunks
@@ -935,7 +938,7 @@ pub(crate) fn plan_selected_chunks(
             runs: Vec::new(),
             unique_count: 0,
             total_uncomp: 0,
-            max_payload_len: 0,
+            comp_scratch_bytes: 0,
             max_chunk_uncomp: 0,
             scratch_bytes: 0,
             total_compressed_bytes,
@@ -944,7 +947,6 @@ pub(crate) fn plan_selected_chunks(
 
     let runs = merge_contiguous_chunk_runs(&unique)?;
     let mut total_uncomp = 0usize;
-    let mut max_payload_len = 0usize;
     let mut max_chunk_uncomp = 0usize;
 
     for &(start, end) in &runs {
@@ -969,15 +971,34 @@ pub(crate) fn plan_selected_chunks(
                     limit: max_output_bytes,
                 });
             }
-            max_payload_len = max_payload_len.max(c.payload_len);
             if c.kind == ChunkKind::Compressed {
                 max_chunk_uncomp = max_chunk_uncomp.max(c.uncompressed_len);
             }
         }
     }
 
+    let min_peak = total_uncomp.saturating_add(max_chunk_uncomp);
+    let span_cap = match budget_capacity {
+        Some(cap) => cap
+            .saturating_sub(min_peak)
+            .min(DEFAULT_COALESCED_CHUNK_SPAN_BYTES),
+        None => DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
+    };
+    let mut comp_scratch_bytes = 0usize;
+    for &(start, end) in &runs {
+        let slice = container
+            .chunks
+            .get(start..end)
+            .ok_or(BakError::InvalidContainer {
+                offset: 0,
+                detail: "selective chunk run out of bounds",
+            })?;
+        let run_comp_scratch = coalesced_chunk_scratch_bytes(slice, span_cap)?;
+        comp_scratch_bytes = comp_scratch_bytes.max(run_comp_scratch);
+    }
+
     let scratch_bytes =
-        max_payload_len
+        comp_scratch_bytes
             .checked_add(max_chunk_uncomp)
             .ok_or(BakError::Overflow {
                 context: "selective_scratch_bytes",
@@ -987,7 +1008,7 @@ pub(crate) fn plan_selected_chunks(
         runs,
         unique_count: unique.len(),
         total_uncomp,
-        max_payload_len,
+        comp_scratch_bytes,
         max_chunk_uncomp,
         scratch_bytes,
         total_compressed_bytes,
@@ -1015,7 +1036,7 @@ pub(crate) fn decompress_selected_chunks_with_permit<R: BakReadAt + ?Sized>(
         ));
     }
 
-    let mut comp_scratch = Vec::with_capacity(plan.max_payload_len);
+    let mut comp_scratch = Vec::with_capacity(plan.comp_scratch_bytes);
     let mut uncomp_scratch = Vec::with_capacity(plan.max_chunk_uncomp);
     let mut xpress_decoder = XpressHuffmanDecoder::new();
     let mut zstd_decoder = None;
@@ -1055,11 +1076,12 @@ pub(crate) fn decompress_selected_chunks_with_permit<R: BakReadAt + ?Sized>(
         };
 
         let mut buf = Vec::with_capacity(run_uncomp);
-        container.decompress_chunk_range_from_reader(
+        container.decompress_chunk_range_from_reader_with_cap(
             reader,
             start,
             end,
             run_uncomp,
+            plan.comp_scratch_bytes,
             &mut xpress_decoder,
             &mut zstd_decoder,
             &mut comp_scratch,
@@ -1111,7 +1133,12 @@ pub fn decompress_selected_chunks_from_reader<R: BakReadAt + ?Sized>(
     cancel: Option<&CancellationToken>,
     rt_handle: Option<&tokio::runtime::Handle>,
 ) -> BakResult<(Vec<DecompressedChunkRun>, SelectiveReadStats)> {
-    let plan = plan_selected_chunks(container, chunk_indices, max_output_bytes)?;
+    let plan = plan_selected_chunks(
+        container,
+        chunk_indices,
+        max_output_bytes,
+        budget.map(ByteBudget::capacity),
+    )?;
     if plan.runs.is_empty() {
         return Ok((
             Vec::new(),
