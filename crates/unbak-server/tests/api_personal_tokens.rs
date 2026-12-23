@@ -89,21 +89,31 @@ async fn login(app: &Router, username: &str, password: &str) -> String {
         .to_owned()
 }
 
+fn test_password() -> String {
+    format!("Pw!{}", Uuid::new_v4())
+}
+
 struct TestFixture {
     app: Router,
     events: EventHub,
     admin_id: Uuid,
     operator_id: Uuid,
     viewer_id: Uuid,
+    admin_password: String,
+    operator_password: String,
+    viewer_password: String,
 }
 
 async fn setup_fixture() -> TestFixture {
     let store = Arc::new(InMemoryStore::new());
+    let admin_password = test_password();
+    let operator_password = test_password();
+    let viewer_password = test_password();
     let admin = store
         .create_user(NewUser {
             username: "admin.tokens".to_owned(),
             display_name: "Admin".to_owned(),
-            password_hash: hash_password(&secret_string("AdminPass!1234")).expect("hash"),
+            password_hash: hash_password(&secret_string(&admin_password)).expect("hash"),
             roles: vec![Role::Admin],
         })
         .await
@@ -112,7 +122,7 @@ async fn setup_fixture() -> TestFixture {
         .create_user(NewUser {
             username: "riley.operator".to_owned(),
             display_name: "Riley Operator".to_owned(),
-            password_hash: hash_password(&secret_string("OperatorPass!1234")).expect("hash"),
+            password_hash: hash_password(&secret_string(&operator_password)).expect("hash"),
             roles: vec![Role::Operator],
         })
         .await
@@ -121,7 +131,7 @@ async fn setup_fixture() -> TestFixture {
         .create_user(NewUser {
             username: "morgan.viewer".to_owned(),
             display_name: "Morgan Viewer".to_owned(),
-            password_hash: hash_password(&secret_string("ViewerPass!1234")).expect("hash"),
+            password_hash: hash_password(&secret_string(&viewer_password)).expect("hash"),
             roles: vec![Role::Viewer],
         })
         .await
@@ -137,15 +147,18 @@ async fn setup_fixture() -> TestFixture {
         admin_id: admin.id,
         operator_id: operator.id,
         viewer_id: viewer.id,
+        admin_password,
+        operator_password,
+        viewer_password,
     }
 }
 
 #[tokio::test]
 async fn non_admin_create_list_worker_lease_and_isolated_revoke() {
     let fx = setup_fixture().await;
-    let operator_session = login(&fx.app, "riley.operator", "OperatorPass!1234").await;
-    let viewer_session = login(&fx.app, "morgan.viewer", "ViewerPass!1234").await;
-    let admin_session = login(&fx.app, "admin.tokens", "AdminPass!1234").await;
+    let operator_session = login(&fx.app, "riley.operator", &fx.operator_password).await;
+    let viewer_session = login(&fx.app, "morgan.viewer", &fx.viewer_password).await;
+    let admin_session = login(&fx.app, "admin.tokens", &fx.admin_password).await;
 
     // Non-admin viewer can create and list personal tokens.
     let (status, viewer_created_val) = send_json(
@@ -337,7 +350,7 @@ async fn non_admin_create_list_worker_lease_and_isolated_revoke() {
 #[tokio::test]
 async fn validation_and_25_active_token_cap_enforced() {
     let fx = setup_fixture().await;
-    let viewer_session = login(&fx.app, "morgan.viewer", "ViewerPass!1234").await;
+    let viewer_session = login(&fx.app, "morgan.viewer", &fx.viewer_password).await;
 
     // Empty name -> 422
     let (st, _) = send_json(
@@ -429,10 +442,10 @@ async fn validation_and_25_active_token_cap_enforced() {
 #[tokio::test]
 async fn admin_revoke_sessions_deactivation_and_permission_reduction_revoke_personal_tokens() {
     let fx = setup_fixture().await;
-    let admin_session = login(&fx.app, "admin.tokens", "AdminPass!1234").await;
+    let admin_session = login(&fx.app, "admin.tokens", &fx.admin_password).await;
 
     // 1. Admin revoke-sessions revokes personal tokens.
-    let op_session = login(&fx.app, "riley.operator", "OperatorPass!1234").await;
+    let op_session = login(&fx.app, "riley.operator", &fx.operator_password).await;
     let (_, created_val) = send_json(
         &fx.app,
         Method::POST,
@@ -464,7 +477,7 @@ async fn admin_revoke_sessions_deactivation_and_permission_reduction_revoke_pers
     assert_eq!(denied, StatusCode::UNAUTHORIZED);
 
     // 2. Permission reduction (deny override) revokes active personal tokens immediately.
-    let op_session2 = login(&fx.app, "riley.operator", "OperatorPass!1234").await;
+    let op_session2 = login(&fx.app, "riley.operator", &fx.operator_password).await;
     let (_, created_val2) = send_json(
         &fx.app,
         Method::POST,
@@ -504,7 +517,7 @@ async fn admin_revoke_sessions_deactivation_and_permission_reduction_revoke_pers
     assert_eq!(denied2, StatusCode::UNAUTHORIZED);
 
     // 3. User deactivation revokes active personal tokens immediately.
-    let viewer_session = login(&fx.app, "morgan.viewer", "ViewerPass!1234").await;
+    let viewer_session = login(&fx.app, "morgan.viewer", &fx.viewer_password).await;
     let (_, viewer_tok_val) = send_json(
         &fx.app,
         Method::POST,
@@ -552,7 +565,7 @@ async fn revoking_personal_token_closes_its_websocket_with_4401_and_keeps_browse
             .await;
     });
 
-    let op_session = login(&fx.app, "riley.operator", "OperatorPass!1234").await;
+    let op_session = login(&fx.app, "riley.operator", &fx.operator_password).await;
     let (st, created_val) = send_json(
         &fx.app,
         Method::POST,
@@ -653,7 +666,7 @@ async fn personal_token_enforces_privilege_subset_four_eyes_and_logout_sync() {
 
     // Create a dual-role user holding DataSteward + Approver to verify personal tokens cannot
     // bypass four-eyes (author_id != approver_id) nor escalate beyond assigned permissions.
-    let dual_session = login(&fx.app, "admin.tokens", "AdminPass!1234").await;
+    let dual_session = login(&fx.app, "admin.tokens", &fx.admin_password).await;
     let (st_dual, dual_user) = send_json(
         &fx.app,
         Method::POST,
@@ -799,8 +812,8 @@ async fn personal_token_enforces_privilege_subset_four_eyes_and_logout_sync() {
 #[tokio::test]
 async fn scoped_token_enforces_subset_records_audit_and_rejects_invalid_scopes() {
     let fx = setup_fixture().await;
-    let admin_session = login(&fx.app, "admin.tokens", "AdminPass!1234").await;
-    let viewer_session = login(&fx.app, "morgan.viewer", "ViewerPass!1234").await;
+    let admin_session = login(&fx.app, "admin.tokens", &fx.admin_password).await;
+    let viewer_session = login(&fx.app, "morgan.viewer", &fx.viewer_password).await;
 
     // 1. Empty scope list is rejected with 422.
     let (st_empty, empty_body) = send_json(
@@ -993,8 +1006,8 @@ async fn scoped_token_enforces_subset_records_audit_and_rejects_invalid_scopes()
 #[tokio::test]
 async fn role_revocation_immediately_shrinks_active_scoped_token_permissions() {
     let fx = setup_fixture().await;
-    let admin_session = login(&fx.app, "admin.tokens", "AdminPass!1234").await;
-    let operator_session = login(&fx.app, "riley.operator", "OperatorPass!1234").await;
+    let admin_session = login(&fx.app, "admin.tokens", &fx.admin_password).await;
+    let operator_session = login(&fx.app, "riley.operator", &fx.operator_password).await;
 
     // Operator mints a token scoped to runs:execute + catalog:read.
     let (st_create, create_val) = send_json(
@@ -1057,18 +1070,19 @@ async fn role_revocation_immediately_shrinks_active_scoped_token_permissions() {
 #[tokio::test]
 async fn last_used_at_updates_are_throttled_within_five_minute_window() {
     let store = Arc::new(InMemoryStore::new());
+    let throttle_password = test_password();
     let admin = store
         .create_user(NewUser {
             username: "throttle.admin".to_owned(),
             display_name: "Throttle Admin".to_owned(),
-            password_hash: hash_password(&secret_string("ThrottlePass!1234")).expect("hash"),
+            password_hash: hash_password(&secret_string(&throttle_password)).expect("hash"),
             roles: vec![Role::Admin],
         })
         .await
         .expect("create admin");
     let store_dyn: Arc<dyn MetadataStore> = Arc::clone(&store) as Arc<dyn MetadataStore>;
     let app = build_router(AppState::new(store_dyn));
-    let session = login(&app, "throttle.admin", "ThrottlePass!1234").await;
+    let session = login(&app, "throttle.admin", &throttle_password).await;
 
     // Create a legacy/unscoped token (omitting scopes).
     let (st, val) = send_json(

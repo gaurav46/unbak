@@ -51,7 +51,7 @@ const MS_PER_HOUR = 60 * MS_PER_MINUTE;
 const MS_PER_DAY = 24 * MS_PER_HOUR;
 const EXPIRING_SOON_DAYS = 14;
 
-const PERMISSION_DOMAIN_GROUPS: ReadonlyArray<{
+export const PERMISSION_DOMAIN_GROUPS: ReadonlyArray<{
   readonly label: string;
   readonly permissions: readonly Permission[];
 }> = [

@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import { PERMISSION_CATALOG } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 import {
@@ -12,6 +13,7 @@ import {
   formatLastUsed,
   getExpiryInfo,
   isViteDevProxyUrl,
+  PERMISSION_DOMAIN_GROUPS,
   resolveDefaultServerUrl,
   validateServerUrl,
   validateWorkerPath,
@@ -1122,5 +1124,92 @@ describe('AccountScreen', () => {
     expect(within(dialog).getByLabelText('catalog:read')).toBeChecked();
     expect(within(dialog).queryByLabelText('runs:execute')).not.toBeInTheDocument();
     expect(within(dialog).queryByLabelText('users:manage')).not.toBeInTheDocument();
+  });
+
+  it('covers every Permission variant in PERMISSION_DOMAIN_GROUPS without duplicates or omissions', () => {
+    const grouped = PERMISSION_DOMAIN_GROUPS.flatMap((group) => group.permissions);
+    const catalog = PERMISSION_CATALOG.map((entry) => entry.permission);
+
+    expect(new Set(grouped).size).toBe(grouped.length);
+    expect([...grouped].sort()).toEqual([...catalog].sort());
+  });
+
+  it('blocks scoped mock tokens from minting unscoped or broader tokens via POST /auth/tokens', async () => {
+    const loginResp = await fetch(`${API_BASE}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'casey.admin', password: 'demo-password' }),
+    });
+    expect(loginResp.status).toBe(200);
+    const { access_token: sessionToken } = (await loginResp.json()) as { access_token: string };
+
+    // Mint a scoped token holding only runs:execute.
+    const createScopedResp = await fetch(`${API_BASE}/auth/tokens`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sessionToken}`,
+      },
+      body: JSON.stringify({
+        name: 'msw-scoped-worker',
+        expires_in_days: 30,
+        scopes: ['runs:execute'],
+      }),
+    });
+    expect(createScopedResp.status).toBe(201);
+    const { access_token: scopedToken } = (await createScopedResp.json()) as {
+      access_token: string;
+    };
+
+    // Attempting to mint an unscoped token (scopes omitted or null) with the scoped token fails with 422.
+    const escalateOmitted = await fetch(`${API_BASE}/auth/tokens`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${scopedToken}`,
+      },
+      body: JSON.stringify({ name: 'escalate-omitted', expires_in_days: 7 }),
+    });
+    expect(escalateOmitted.status).toBe(422);
+
+    const escalateNull = await fetch(`${API_BASE}/auth/tokens`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${scopedToken}`,
+      },
+      body: JSON.stringify({ name: 'escalate-null', expires_in_days: 7, scopes: null }),
+    });
+    expect(escalateNull.status).toBe(422);
+
+    // Attempting to mint a broader-scoped token also fails with 422.
+    const escalateBroader = await fetch(`${API_BASE}/auth/tokens`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${scopedToken}`,
+      },
+      body: JSON.stringify({
+        name: 'escalate-broader',
+        expires_in_days: 7,
+        scopes: ['users:manage'],
+      }),
+    });
+    expect(escalateBroader.status).toBe(422);
+
+    // Minting a token within the scoped token's own permissions succeeds.
+    const narrowOk = await fetch(`${API_BASE}/auth/tokens`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${scopedToken}`,
+      },
+      body: JSON.stringify({
+        name: 'narrow-child',
+        expires_in_days: 7,
+        scopes: ['runs:execute'],
+      }),
+    });
+    expect(narrowOk.status).toBe(201);
   });
 });

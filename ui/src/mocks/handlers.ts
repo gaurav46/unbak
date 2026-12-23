@@ -2140,21 +2140,30 @@ export const handlers: HttpHandler[] = [
       if (!ALLOWED_API_TOKEN_TTL_DAYS.has(body.expires_in_days)) {
         throw validation('expires_in_days must be one of 7, 30, 90, 180, or 365 days');
       }
+      const liveUser = state.users.find((u) => u.id === caller.id);
+      if (!liveUser || !liveUser.active) {
+        throw unauthorized('authenticated user no longer exists or is inactive');
+      }
+      const livePermissions = toProfile(liveUser, state).permissions;
+      const callerSet = new Set(caller.permissions);
+      const effectiveAllowed = livePermissions.filter((p) => callerSet.has(p));
+      const requestedScopes = body.scopes ?? null;
+      if (requestedScopes === null && effectiveAllowed.length < livePermissions.length) {
+        throw validation('scoped tokens must specify explicit scopes within their own permissions');
+      }
       let normalizedScopes: Permission[] | null = null;
-      if (body.scopes !== undefined && body.scopes !== null) {
-        if (!Array.isArray(body.scopes) || body.scopes.length === 0) {
+      if (requestedScopes !== null) {
+        if (!Array.isArray(requestedScopes) || requestedScopes.length === 0) {
           throw validation('scopes must contain at least one permission when provided');
         }
-        const callerSet = new Set(caller.permissions);
+        const allowedSet = new Set(effectiveAllowed);
         const missing: string[] = [];
-        const deduped: Permission[] = [];
         const seen = new Set<Permission>();
-        for (const perm of body.scopes) {
-          if (!callerSet.has(perm)) {
+        for (const perm of requestedScopes) {
+          if (!allowedSet.has(perm)) {
             if (!missing.includes(perm)) missing.push(perm);
-          } else if (!seen.has(perm)) {
+          } else {
             seen.add(perm);
-            deduped.push(perm);
           }
         }
         if (missing.length > 0) {
@@ -2162,7 +2171,7 @@ export const handlers: HttpHandler[] = [
             `cannot grant scopes outside your effective permissions: ${missing.join(', ')}`,
           );
         }
-        normalizedScopes = deduped;
+        normalizedScopes = PERMISSION_CATALOG.map((p) => p.permission).filter((p) => seen.has(p));
       }
       const nowMs = Date.now();
       const activeCount = state.personalTokens.filter(
