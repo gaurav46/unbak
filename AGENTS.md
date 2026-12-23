@@ -73,7 +73,7 @@ cargo deny --all-features --locked check
 cargo deny --manifest-path fuzz/Cargo.toml --all-features --config deny.toml check
 ```
 
-### UI (`ui` job)
+### UI (`ui-checks`, `ui-e2e`, and `ui` jobs)
 
 ```bash
 cd ui
@@ -121,6 +121,7 @@ python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 ```bash
 docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet
 docker compose -f deploy/docker-compose.yml up -d --wait --wait-timeout 120
+python3 .github/scripts/verify_migrations_roundtrip.py
 docker compose -f deploy/docker-compose.yml down -v
 ```
 

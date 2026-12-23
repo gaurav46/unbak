@@ -4,9 +4,9 @@ React + TypeScript + Vite single-page console for `unbak` governance, de-identif
 
 ## Screens
 
-Before sign-in, `App.tsx` renders **`LoginScreen`** (`src/screens/LoginScreen.tsx`). Once authenticated, `AppShell` (`src/components/AppShell.tsx`) provides **10 authenticated screens**:
+Before sign-in, `App.tsx` renders **`LoginScreen`** (`src/screens/LoginScreen.tsx`). Once authenticated, `AppShell` (`src/components/AppShell.tsx`) queries `GET /api/system/status` via `useSystemStatus` (`src/api/hooks.ts`) to surface ephemeral-storage notices—a dismissible top banner (`ephemeral-storage-banner`) and a navigation-rail indicator (`rail-storage-mode-indicator`)—and provides **10 authenticated screens**:
 
-1. **Connections & Snapshots**: register, test, inline-edit, and delete source connections (`mssql-bak`, `postgres`) and ClickHouse/Iceberg sinks, and list the snapshots discovered for each source; inline connection and sink edit saves are decoupled from test probe results and succeed independently of probe outcomes (including saving without live verification).
+1. **Connections & Snapshots**: register, test, inline-edit, and delete source connections (`mssql-bak`, `postgres`) and ClickHouse/Iceberg sinks, and list the snapshots discovered for each source; inline connection and sink edit saves are decoupled from test probe results and succeed independently of probe outcomes (including saving without live verification). When `isEphemeralStorage` is true, the Getting Started checklist also renders an ephemeral-storage notice (`getting-started-ephemeral-note`) noting whether `DATABASE_URL` is configured and ignored.
 2. **Catalog Explorer**: connection → snapshot picker, schema/table tree and a virtualized column grid (`@tanstack/react-table` + `@tanstack/react-virtual`) for tables with 1,000+ columns.
 3. **Classification Queue**: detector evidence and score, accept / reject / override (one at a time or for a selection), server-masked samples, `samples:unmask`-gated audited unmask, and custom classification rule packs (`classifications:rules_manage`).
 4. **Policy Editor**: deny-by-default table/column allow-list built from the source's latest catalog, **All Columns** cross-table view, **Privacy Hub** protection coverage summary strip, per-column action and classification, reusable transform presets (`src/components/TransformPresetDrawer.tsx`), FK subsetting with table modes (`src/components/SubsettingPanel.tsx`), entity binding, row rules, JSON import/export, stateless transform previews, version history drawer with approved-baseline diff and restore, inline metadata edit, policy cloning, and soft-archive/restore. Saving creates a new draft version (versions are immutable); the server validates it.
@@ -18,8 +18,6 @@ Before sign-in, `App.tsx` renders **`LoginScreen`** (`src/screens/LoginScreen.ts
    - **Roles & Permissions** (`roles:manage`): create, customize, and delete custom roles across the grouped 18-permission matrix with high-risk and session-revocation warnings.
 9. **Security & Audit** (`src/screens/SecurityAuditScreen.tsx`, `audit:read` / `keys:manage` / `notifications:manage`): inspect active & retired FIPS 203 `ML-KEM-768` and FIPS 204 `ML-DSA-65` keys, rotate PQC keys (`keys:manage`), filter (including actor/resource filters) and sort (`asc` oldest first or `desc` newest first) the audit log with an expandable event detail drawer and export (`audit:read`), configure outbound **Alert Channels & Webhooks** with scoped webhook routing, inspect deliveries, and trigger manual delivery retry (`notifications:manage`), and run **independent client-side ML-DSA-65 verification** directly in the browser (`@noble/post-quantum`, offloaded by `src/lib/pqcVerifyClient.ts` to the `src/lib/pqcVerify.worker.ts` Web Worker with a chunked fallback when Web Workers are unavailable) alongside server-side chain verification (`GET /api/audit/verify`).
 10. **Account** (`src/screens/AccountScreen.tsx`, labeled **Account Settings**): inspect personal profile and effective permissions, and mint, reveal once, or revoke up to 25 active personal `ML-DSA-65` API tokens (`GET/POST /api/auth/tokens`, `DELETE /api/auth/tokens/{id}`, preset lifetimes `7–365` days) for workers and automation; the header account menu also provides self-service `ML-KEM-768` password change (`POST /api/auth/change-password`) and server-side logout (`POST /api/auth/logout`).
-
-When `GET /api/system/status` (queried via `useSystemStatus` in `src/api/hooks.ts`) reports ephemeral in-memory storage (`ephemeral: true`), the console surfaces three storage-mode notices: `AppShell` (`src/components/AppShell.tsx`) renders a dismissible top banner (`ephemeral-storage-banner`) and a navigation-rail indicator (`rail-storage-mode-indicator`), and `ConnectionsSnapshotsScreen` (`src/screens/ConnectionsSnapshotsScreen.tsx`) renders a Getting Started notice (`getting-started-ephemeral-note`). When `ignored_database_url` is `true`, these notices also indicate that `DATABASE_URL` is configured and ignored in the active build.
 
 ## Real-Time Updates (`SharedWorker` WebSocket & Live Notifications)
 
@@ -46,10 +44,10 @@ The console uses a Material 3 colour scheme seeded from teal, with Light (the de
 - `unbak.realtime.persistToasts` (`src/context/RealtimeContext.tsx`): Live Activity **Keep toasts open** preference for toast notifications.
 - `unbak.onboardingDismissed.v1:<userId>` (`src/lib/onboarding.ts`): per-user dismissal flag for the Getting Started checklist.
 
-`sessionStorage` stores only per-tab non-sensitive UI state and unsaved policy rule drafts (never credentials, bearer tokens, or unmasked sample values):
+`sessionStorage` stores only per-user unsaved policy rule drafts and per-tab UI dismissal state (never credentials, bearer tokens, or unmasked sample values):
 
 - `unbak.policyDraft.v1:<userId>:<policyId>` (`src/lib/policyDraftStorage.ts`): unsaved Policy Editor draft definitions, cleared on sign-out or user switch (`src/App.tsx`).
-- `unbak.ui.ephemeralStorageBannerDismissed` (`src/components/AppShell.tsx`): per-tab dismissal flag for the ephemeral-storage banner (`ephemeral-storage-banner`), stored in `sessionStorage` rather than `localStorage` so the warning reappears in new tabs and browser sessions.
+- `unbak.ui.ephemeralStorageBannerDismissed` (`src/components/AppShell.tsx`): per-tab dismissal flag (`"true"`) for `ephemeral-storage-banner`, stored in `sessionStorage` rather than `localStorage` so new browser tabs still show the ephemeral-storage notice.
 
 Bearer tokens (`src/api/client.ts`) remain in memory only and are never written to `localStorage` or `sessionStorage`.
 

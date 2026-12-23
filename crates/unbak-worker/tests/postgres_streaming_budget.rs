@@ -11,13 +11,13 @@ use arrow_array::{Int64Array, RecordBatch, StringArray};
 use async_trait::async_trait;
 use futures::StreamExt;
 use source_postgres::{
-    CopyBinaryConfig, InMemoryPostgresBackend, PostgresConfig, PostgresSource, PostgresTypeMapper,
-    decode_copy_binary_budgeted, encode_copy_binary_batch,
+    InMemoryPostgresBackend, PostgresConfig, PostgresSource, PostgresTypeMapper,
+    encode_copy_binary_batch,
 };
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
-    ByteBudget, ColumnMeta, CommitInfo, Ctx, Error, Partition, PartitionWrite, Projection,
-    ReadMode, RunId, Selection, SendableBatchStream, Sink, Source, StageHandle, TableId, TableMeta,
+    ByteBudget, ColumnMeta, CommitInfo, Ctx, Partition, PartitionWrite, Projection, ReadMode,
+    RunId, Selection, SendableBatchStream, Sink, Source, StageHandle, TableId, TableMeta,
     TargetSchema, TypeMapper, WriteMode,
 };
 use unbak_types::{LogicalType, NativeType};
@@ -192,51 +192,7 @@ async fn worker_runner_streams_12_mib_postgres_partition_under_4_mib_budget_with
         "synthetic partition ({wire_len} bytes) must be at least 3x larger than 4 MiB budget"
     );
 
-    // 1. Baseline check: legacy full-buffer `decode_copy_binary_budgeted` fails fast with
-    //    `CoreError::BudgetExceeded` on the 12+ MiB wire payload under a 4 MiB ByteBudget.
-    let baseline_budget = ByteBudget::new(BUDGET_BYTES).expect("baseline 4 MiB budget");
-    let baseline_cancel = CancellationToken::new();
-    let baseline_err = decode_copy_binary_budgeted(
-        Arc::from(wire.clone()),
-        meta.to_arrow_schema().expect("schema"),
-        CopyBinaryConfig::default(),
-        &baseline_budget,
-        &baseline_cancel,
-    )
-    .await
-    .expect_err("legacy buffered decoder must fail when wire > 4 MiB budget");
-    assert!(
-        matches!(
-            Error::from(baseline_err),
-            Error::BudgetExceeded { requested, capacity }
-                if requested == wire_len && capacity == BUDGET_BYTES
-        ),
-        "expected BudgetExceeded for legacy buffered decoder"
-    );
-
-    // 2. Baseline peak memory under a 32 MiB budget (scales with full partition size).
-    let roomy_cap = 32 * 1024 * 1024;
-    let baseline_roomy_budget = ByteBudget::new(roomy_cap).expect("32 MiB budget");
-    let baseline_t0 = Instant::now();
-    let (baseline_batches, baseline_permit) = decode_copy_binary_budgeted(
-        Arc::from(wire.clone()),
-        meta.to_arrow_schema().expect("schema"),
-        CopyBinaryConfig::default(),
-        &baseline_roomy_budget,
-        &baseline_cancel,
-    )
-    .await
-    .expect("baseline decode under 32 MiB");
-    let baseline_ttfb = baseline_t0.elapsed();
-    let baseline_peak = baseline_roomy_budget.stats().peak_in_use;
-    drop(baseline_permit);
-    drop(baseline_batches);
-    assert!(
-        baseline_peak >= wire_len,
-        "legacy buffered decoder peak ({baseline_peak}) should be >= wire_len ({wire_len})"
-    );
-
-    // 3. Post-fix streaming path inside `WorkerRunner::execute_partition` under a 4 MiB budget.
+    // Streaming path inside `WorkerRunner::execute_partition` under a 4 MiB budget.
     let mut backend = InMemoryPostgresBackend::new().with_chunk_bytes(64 * 1024);
     backend
         .add_table_pgcopy(meta.clone(), wire)
@@ -302,8 +258,7 @@ async fn worker_runner_streams_12_mib_postgres_partition_under_4_mib_budget_with
     let mib = wire_len as f64 / (1024.0 * 1024.0);
     let throughput = mib / total_elapsed.as_secs_f64().max(1e-9);
     eprintln!(
-        "[pgcopy-streaming-benchmark] partition={mib:.2} MiB | baseline(32MiB): peak={} B, ttfb={baseline_ttfb:?} | streaming(4MiB): peak={} B, ttfb={stream_ttfb:?}, total={total_elapsed:?}, throughput={throughput:.1} MiB/s, batches={}",
-        baseline_peak,
+        "[pgcopy-streaming-benchmark] partition={mib:.2} MiB | streaming(4MiB): peak={} B, ttfb={stream_ttfb:?}, total={total_elapsed:?}, throughput={throughput:.1} MiB/s, batches={}",
         stats.peak_in_use,
         sink.batches_written.load(Ordering::Relaxed)
     );

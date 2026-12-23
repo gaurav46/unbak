@@ -4,9 +4,9 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
    kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "unbak.fullname" . }}-server
    kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "unbak.fullname" . }}-server {{ .Values.server.service.port }}:{{ .Values.server.service.port }}
    curl -fsS http://127.0.0.1:{{ .Values.server.service.port }}/healthz
-   # /healthz is unauthenticated and returns status, version, and storage_mode ("in_memory") without
-   # environment flags; authenticated clients (any role including viewer) can query GET /api/system/status
-   # for storage_mode, ephemeral, and ignored_database_url.
+   (Returns status, version, and storage_mode ("in_memory") without authentication and omits
+   environment flags. Any authenticated user, including viewer, can query GET /api/system/status
+   for storage_mode, ephemeral, and ignored_database_url; unauthenticated requests return HTTP 401.)
 
 2. Worker pool summary:
    - Deployment: {{ include "unbak.fullname" . }}-worker (zero inbound ports / no Service)
@@ -51,10 +51,9 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      your registry, and override `server.image` and `worker.image` (or `global.imageRegistry`).
    - Control plane (unbak-server): Initializes InMemoryStore (state and ML-DSA-65 sessions are ephemeral
      and not shared across replicas or pod restarts; keep server.replicaCount=1 until Postgres persistence
-     ships) and serves /healthz (returning status, version, and storage_mode without environment flags),
-     authenticated GET /api/system/status (returning storage_mode, ephemeral, and ignored_database_url),
-     /api/events/ws, and /api/* only. Emits startup WARN logs for ephemeral InMemoryStore and for any
-     non-empty DATABASE_URL or UNBAK_DB_MAX_CONNECTIONS environment variables.
+     ships) and serves /healthz (reporting storage_mode="in_memory" unauthenticated without environment
+     flags), authenticated GET /api/system/status (reporting storage_mode, ephemeral, and
+     ignored_database_url), /api/events/ws, and /api/* only.
      Supported CLI flags (11): --bind (set to 0.0.0.0:{{ printf "%d" (int64 .Values.server.listenPort) }}),
      optional repeatable --cors-origin (passed from `server.corsOrigins`), --bootstrap-admin-user,
      --bootstrap-admin-password-file, --bootstrap-approver-user, --bootstrap-approver-password-file,
@@ -77,12 +76,13 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      unbak_server=info,warn when unset) and UNBAK_KEK_FILE (loaded via
      InMemoryStore::try_from_env() / FileKekProvider::from_env(); falls back to EphemeralKekProvider
      only when unset, and fails closed at startup if configured and unreadable or invalid).
+     On startup, unbak-server logs WARN messages for ephemeral InMemoryStore and whenever
+     DATABASE_URL or UNBAK_DB_MAX_CONNECTIONS is set and ignored.
      unbak-worker reads RUST_LOG (defaults to unbak_worker=info,warn when unset) and UNBAK_KEK_FILE
      (fallback when --kek-file is omitted, used to unwrap KEK-protected credentials during worker-side
      probes). Every other injected variable
      (DATABASE_URL, other UNBAK_*, and OTEL_EXPORTER_OTLP_ENDPOINT; UNBAK_WORKER_ID is only substituted
-     by Kubernetes into --worker-id) is ignored; unbak-server logs a startup WARN listing ignored
-     DATABASE_URL and/or UNBAK_DB_MAX_CONNECTIONS whenever either is non-empty.
+     by Kubernetes into --worker-id) is ignored.
    - Shutdown signals: Neither binary handles SIGTERM (both listen only for SIGINT via ctrl_c()).
      Kubernetes pod termination sends SIGTERM and will wait until terminationGracePeriodSeconds before SIGKILL.
    - Planned (not yet implemented): /metrics endpoint and ServiceMonitor scraping, OTLP tracing export,
