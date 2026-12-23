@@ -338,7 +338,9 @@ class CiWorkflowRoutingTest(unittest.TestCase):
             "needs.detect.outputs.use_self_hosted != 'true'",
         )
 
-        smoke_steps = jobs["integration-smoke"]["steps"]
+        smoke_job = jobs["integration-smoke"]
+        self.assertEqual(smoke_job["needs"], "detect")
+        smoke_steps = smoke_job["steps"]
         rust_cache_steps = [
             step for step in smoke_steps if str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
         ]

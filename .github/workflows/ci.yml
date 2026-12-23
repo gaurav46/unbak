@@ -103,7 +103,7 @@ jobs:
 
   integration-smoke:
     name: Integration smoke (Docker)
-    needs: [detect, rust]
+    needs: detect
     if: needs.detect.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -128,7 +128,7 @@ jobs:
           key: ${{ runner.os }}-unbak-testdata-p0-${{ hashFiles('testdata/factory/**') }}
       # Docker-backed tests are #[ignore]; the PR smoke set is the ones named smoke_*.
       # The full set runs nightly.
-      - run: cargo test --workspace --all-features --locked -- --ignored smoke_
+      - run: cargo test -p sink-clickhouse -p unbak-testkit -p unbak-worker --all-features --locked -- --ignored smoke_
 
   deny:
     name: cargo-deny · licences, advisories, bans, sources

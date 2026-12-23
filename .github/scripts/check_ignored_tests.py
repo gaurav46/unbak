@@ -10,11 +10,15 @@ Manual benchmarks and timing harnesses belong in `crates/<crate>/benches/` as
 from __future__ import annotations
 
 import re
+import shlex
 import sys
+import tomllib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CRATES_DIR = REPO_ROOT / "crates"
+DEFAULT_CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+SMOKE_TEST_PREFIX = "smoke_"
 
 IGNORE_ATTR_START_RE = re.compile(r"^\s*#\[\s*ignore\b")
 IGNORE_REASON_RE = re.compile(r'#\[\s*ignore\s*=\s*"((?:\\.|[^"\\])*)"\s*\]', re.DOTALL)
@@ -32,6 +36,8 @@ BENCH_REASON_RE = re.compile(
     r"|\bthroughput\b|\bperf(?:ormance)?\s+(?:bench|harness|test)\b",
     re.IGNORECASE,
 )
+RUN_STEP_RE = re.compile(r"^(\s*)(?:-\s+)?run\s*:\s*(.*)$")
+SHELL_SEPARATORS = {"&&", "||", ";"}
 
 
 def collect_rust_files(paths: list[Path]) -> tuple[list[Path], list[str]]:
@@ -62,19 +68,20 @@ def _format_rel_path(path: Path) -> str:
         return path.as_posix()
 
 
-def check_rust_file(path: Path) -> tuple[int, list[str]]:
-    """Inspect a single Rust source file for #[ignore] benchmark/timing tests.
+def _inspect_rust_file(path: Path) -> tuple[int, set[str], list[str]]:
+    """Inspect a single Rust source file for #[ignore] benchmark/timing tests and smoke_ tests.
 
-    Returns (ignored_test_count, errors).
+    Returns (ignored_test_count, smoke_test_names, errors).
     """
     try:
         raw = path.read_text(encoding="utf-8")
     except OSError as exc:
-        return 0, [f"{path}: failed to read file: {exc}"]
+        return 0, set(), [f"{path}: failed to read file: {exc}"]
 
     lines = raw.splitlines()
     rel_path = _format_rel_path(path)
     errors: list[str] = []
+    smoke_tests: set[str] = set()
     ignored_count = 0
 
     idx = 0
@@ -132,6 +139,9 @@ def check_rust_file(path: Path) -> tuple[int, list[str]]:
                 break
 
             ignored_count += 1
+            if fn_name is not None and fn_name.startswith(SMOKE_TEST_PREFIX):
+                smoke_tests.add(fn_name)
+
             bad_name = fn_name is not None and bool(BENCH_NAME_RE.search(fn_name))
             bad_reason = bool(reason) and bool(BENCH_REASON_RE.search(reason))
             if bad_name or bad_reason:
@@ -150,7 +160,306 @@ def check_rust_file(path: Path) -> tuple[int, list[str]]:
 
         idx += 1
 
+    return ignored_count, smoke_tests, errors
+
+
+def check_rust_file(path: Path) -> tuple[int, list[str]]:
+    """Inspect a single Rust source file for #[ignore] benchmark/timing tests.
+
+    Returns (ignored_test_count, errors).
+    """
+    ignored_count, _, errors = _inspect_rust_file(path)
     return ignored_count, errors
+
+
+def resolve_crate_name(rs_file: Path, crates_dir: Path) -> tuple[str | None, str | None]:
+    """Resolve the Cargo package name for a Rust file under crates/<dir>/."""
+    resolved_crates = crates_dir.resolve()
+    resolved_file = rs_file.resolve()
+    try:
+        rel = resolved_file.relative_to(resolved_crates)
+    except ValueError:
+        return None, f"{rs_file}: file is not under crates directory {crates_dir}"
+
+    if len(rel.parts) < 2:
+        return None, f"{_format_rel_path(rs_file)}: expected file inside crates/<crate>/..."
+
+    crate_dir = resolved_crates / rel.parts[0]
+    manifest_path = crate_dir / "Cargo.toml"
+    if not manifest_path.is_file():
+        return None, f"{_format_rel_path(manifest_path)}: missing Cargo.toml for crate '{rel.parts[0]}'"
+
+    try:
+        with manifest_path.open("rb") as handle:
+            manifest = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        return None, f"{_format_rel_path(manifest_path)}: failed to parse Cargo.toml: {exc}"
+
+    package = manifest.get("package")
+    pkg_name = package.get("name") if isinstance(package, dict) else None
+    if not isinstance(pkg_name, str) or not pkg_name.strip():
+        return None, f"{_format_rel_path(manifest_path)}: missing [package].name"
+
+    return pkg_name.strip(), None
+
+
+def discover_smoke_crates(crates_dir: Path) -> tuple[set[str], list[str]]:
+    """Discover every crate package name under crates_dir defining an #[ignore] smoke_* test."""
+    files, errors = collect_rust_files([crates_dir])
+    smoke_crates: set[str] = set()
+    crate_cache: dict[str, str | None] = {}
+    resolved_crates = crates_dir.resolve()
+
+    for rs_file in files:
+        _, smoke_tests, file_errors = _inspect_rust_file(rs_file)
+        errors.extend(file_errors)
+        if not smoke_tests:
+            continue
+
+        try:
+            crate_key = rs_file.resolve().relative_to(resolved_crates).parts[0]
+        except (ValueError, IndexError):
+            crate_key = str(rs_file)
+
+        if crate_key in crate_cache:
+            pkg_name = crate_cache[crate_key]
+        else:
+            pkg_name, err = resolve_crate_name(rs_file, crates_dir)
+            crate_cache[crate_key] = pkg_name
+            if err:
+                errors.append(err)
+                continue
+
+        if pkg_name:
+            smoke_crates.add(pkg_name)
+
+    return smoke_crates, errors
+
+
+def _extract_job_block(workflow_text: str, job_name: str) -> list[str] | None:
+    """Extract the indented lines belonging to a job under `jobs:` without PyYAML."""
+    lines = workflow_text.splitlines()
+    in_jobs = False
+    job_indent: int | None = None
+    job_pattern = re.compile(rf"^(\s+){re.escape(job_name)}\s*:\s*(?:#.*)?$")
+    job_lines: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if not in_jobs:
+            if re.match(r"^jobs\s*:\s*(?:#.*)?$", line):
+                in_jobs = True
+            continue
+
+        if job_indent is None:
+            if stripped and not stripped.startswith("#") and not line[0].isspace():
+                return None
+            match = job_pattern.match(line)
+            if match:
+                job_indent = len(match.group(1))
+            continue
+
+        if not stripped or stripped.startswith("#"):
+            job_lines.append(line)
+            continue
+
+        indent = len(line) - len(line.lstrip(" "))
+        if indent <= job_indent:
+            break
+        job_lines.append(line)
+
+    return job_lines if job_indent is not None else None
+
+
+def _extract_run_commands(job_lines: list[str]) -> list[str]:
+    """Extract shell commands from `run:` steps within a YAML job block."""
+    commands: list[str] = []
+    idx = 0
+    num_lines = len(job_lines)
+
+    while idx < num_lines:
+        line = job_lines[idx]
+        match = RUN_STEP_RE.match(line)
+        if not match:
+            idx += 1
+            continue
+
+        key_indent = len(match.group(1))
+        if line.lstrip().startswith("- "):
+            key_indent += 2
+        rhs = match.group(2).strip()
+
+        if rhs and rhs[0] in ("|", ">") and re.match(r"^[|>][+-]?\d*(?:\s+#.*)?$", rhs):
+            is_folded = rhs[0] == ">"
+            block_lines: list[str] = []
+            idx += 1
+            while idx < num_lines:
+                next_line = job_lines[idx]
+                if not next_line.strip():
+                    block_lines.append("")
+                    idx += 1
+                    continue
+                next_indent = len(next_line) - len(next_line.lstrip(" "))
+                if next_indent <= key_indent:
+                    break
+                block_lines.append(next_line.strip())
+                idx += 1
+            joiner = " " if is_folded else "\n"
+            commands.append(joiner.join(block_lines).strip())
+            continue
+
+        if len(rhs) >= 2 and rhs[0] == rhs[-1] and rhs[0] in ("'", '"'):
+            rhs = rhs[1:-1]
+        if rhs:
+            commands.append(rhs)
+        idx += 1
+
+    return commands
+
+
+def _parse_cargo_test_packages(cmd: str) -> tuple[set[str], bool, bool]:
+    """Parse `-p`/`--package` arguments from any `cargo test` invocation in a shell command.
+
+    Returns (packages, found_cargo_test, uses_workspace).
+    """
+    normalized = re.sub(r"\\\r?\n", " ", cmd)
+    packages: set[str] = set()
+    found_cargo_test = False
+    uses_workspace = False
+
+    for raw_line in normalized.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            tokens = shlex.split(line, comments=True)
+        except ValueError:
+            continue
+
+        segments: list[list[str]] = []
+        current: list[str] = []
+        for token in tokens:
+            if token in SHELL_SEPARATORS:
+                if current:
+                    segments.append(current)
+                    current = []
+            else:
+                current.append(token)
+        if current:
+            segments.append(current)
+
+        for seg in segments:
+            if len(seg) < 2 or seg[0] != "cargo":
+                continue
+            sub_idx = 1
+            if sub_idx < len(seg) and seg[sub_idx].startswith("+"):
+                sub_idx += 1
+            if sub_idx >= len(seg) or seg[sub_idx] != "test":
+                continue
+
+            found_cargo_test = True
+            arg_idx = sub_idx + 1
+            while arg_idx < len(seg):
+                arg = seg[arg_idx]
+                if arg == "--":
+                    break
+                if arg in ("--workspace", "--all"):
+                    uses_workspace = True
+                elif arg in ("-p", "--package"):
+                    if arg_idx + 1 < len(seg) and seg[arg_idx + 1] != "--":
+                        packages.add(seg[arg_idx + 1])
+                        arg_idx += 1
+                elif arg.startswith("--package="):
+                    pkg = arg.split("=", 1)[1]
+                    if pkg:
+                        packages.add(pkg)
+                elif arg.startswith("-p="):
+                    pkg = arg.split("=", 1)[1]
+                    if pkg:
+                        packages.add(pkg)
+                arg_idx += 1
+
+    return packages, found_cargo_test, uses_workspace
+
+
+def extract_integration_smoke_packages(ci_workflow: Path) -> tuple[set[str], list[str]]:
+    """Extract the configured `-p`/`--package` crate names from `integration-smoke` in ci.yml."""
+    rel_path = _format_rel_path(ci_workflow)
+    try:
+        workflow_text = ci_workflow.read_text(encoding="utf-8")
+    except OSError as exc:
+        return set(), [f"{rel_path}: failed to read workflow: {exc}"]
+
+    job_lines = _extract_job_block(workflow_text, "integration-smoke")
+    if job_lines is None:
+        return set(), [f"{rel_path}: could not find 'integration-smoke' job under 'jobs:'"]
+
+    commands = _extract_run_commands(job_lines)
+    configured: set[str] = set()
+    found_cargo_test = False
+    uses_workspace = False
+
+    for cmd in commands:
+        pkgs, is_cargo_test, is_workspace = _parse_cargo_test_packages(cmd)
+        if is_cargo_test:
+            found_cargo_test = True
+            configured.update(pkgs)
+            if is_workspace:
+                uses_workspace = True
+
+    errors: list[str] = []
+    if not found_cargo_test:
+        errors.append(
+            f"{rel_path}: could not find a `cargo test` command in the 'integration-smoke' job"
+        )
+    elif uses_workspace:
+        errors.append(
+            f"{rel_path}: 'integration-smoke' uses `--workspace`/`--all` instead of explicit `-p <crate>` flags"
+        )
+    elif not configured:
+        errors.append(
+            f"{rel_path}: 'integration-smoke' `cargo test` command specifies no `-p`/`--package` crate flags"
+        )
+
+    return configured, errors
+
+
+def check_smoke_crate_parity(
+    crates_dir: Path = DEFAULT_CRATES_DIR,
+    ci_workflow: Path = DEFAULT_CI_WORKFLOW,
+    discovered_crates: set[str] | None = None,
+) -> tuple[set[str], set[str], list[str]]:
+    """Verify `integration-smoke` `-p`/`--package` crates match all crates defining `#[ignore] smoke_*` tests."""
+    errors: list[str] = []
+    if discovered_crates is None:
+        discovered, discover_errors = discover_smoke_crates(crates_dir)
+        errors.extend(discover_errors)
+    else:
+        discovered = set(discovered_crates)
+
+    configured, workflow_errors = extract_integration_smoke_packages(ci_workflow)
+    errors.extend(workflow_errors)
+    if workflow_errors:
+        return discovered, configured, errors
+
+    rel_workflow = _format_rel_path(ci_workflow)
+    missing = sorted(discovered - configured)
+    extra = sorted(configured - discovered)
+
+    if missing:
+        flags = " ".join(f"-p {crate}" for crate in missing)
+        errors.append(
+            f"{rel_workflow}: 'integration-smoke' is missing smoke_ crate(s): {', '.join(missing)} "
+            f"(add `{flags}` to the `integration-smoke` `cargo test` command)"
+        )
+    if extra:
+        flags = " ".join(f"-p {crate}" for crate in extra)
+        errors.append(
+            f"{rel_workflow}: 'integration-smoke' includes stale crate(s) with no #[ignore] smoke_ tests: "
+            f"{', '.join(extra)} (remove `{flags}` from the `integration-smoke` `cargo test` command)"
+        )
+
+    return discovered, configured, errors
 
 
 def check_paths(paths: list[Path]) -> tuple[int, int, list[str]]:
@@ -166,15 +475,56 @@ def check_paths(paths: list[Path]) -> tuple[int, int, list[str]]:
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
+    check_parity = not args
     targets = [Path(arg) for arg in args] if args else [DEFAULT_CRATES_DIR]
-    file_count, ignored_count, errors = check_paths(targets)
+
+    files, errors = collect_rust_files(targets)
+    total_ignored = 0
+    smoke_crates: set[str] = set()
+    crate_cache: dict[str, str | None] = {}
+    resolved_crates = DEFAULT_CRATES_DIR.resolve()
+
+    for rs_file in files:
+        ignored_count, smoke_tests, file_errors = _inspect_rust_file(rs_file)
+        total_ignored += ignored_count
+        errors.extend(file_errors)
+        if check_parity and smoke_tests:
+            try:
+                crate_key = rs_file.resolve().relative_to(resolved_crates).parts[0]
+            except (ValueError, IndexError):
+                crate_key = str(rs_file)
+            if crate_key in crate_cache:
+                pkg_name = crate_cache[crate_key]
+            else:
+                pkg_name, err = resolve_crate_name(rs_file, DEFAULT_CRATES_DIR)
+                crate_cache[crate_key] = pkg_name
+                if err:
+                    errors.append(err)
+                    continue
+            if pkg_name:
+                smoke_crates.add(pkg_name)
+
+    if check_parity:
+        _, _, parity_errors = check_smoke_crate_parity(
+            crates_dir=DEFAULT_CRATES_DIR,
+            ci_workflow=DEFAULT_CI_WORKFLOW,
+            discovered_crates=smoke_crates,
+        )
+        errors.extend(parity_errors)
+
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
+
+    suffix = (
+        f", {len(smoke_crates)} integration-smoke crate(s) in sync"
+        if check_parity
+        else ""
+    )
     print(
-        f"Ignored test policy check passed: {file_count} Rust file(s) scanned, "
-        f"{ignored_count} #[ignore] test(s) verified."
+        f"Ignored test policy check passed: {len(files)} Rust file(s) scanned, "
+        f"{total_ignored} #[ignore] test(s) verified{suffix}."
     )
     return 0
 
