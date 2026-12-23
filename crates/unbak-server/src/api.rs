@@ -44,28 +44,31 @@ use crate::models::{
     CreateSinkRequest, CreateTransformPresetRequest, CreateUserRequest,
     DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
-    DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
-    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
-    FailProbeJobRequest, GovernanceReadiness, HealthResponse, HeartbeatDiscoveryJobRequest,
-    HeartbeatRequest, KeyMetadataResponse, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse,
-    LeasePartitionRequest, LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse,
-    LeaseWorkRequest, LeasedWork, LineageEdge, LoginRequest, LoginResponse, LogoutResponse,
-    NotificationChannel, NotificationDelivery, PartitionStatus, Permission, PermissionInfo,
-    Pipeline, PipelineFailureAlert, PipelineScheduleStatus, Policy, PolicyDecisionResponse,
-    PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
+    DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
+    DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
+    FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest, GovernanceReadiness,
+    HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, KeyMetadataResponse,
+    LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
+    LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LeaseWorkRequest,
+    LeasedWork, LineageEdge, LoginRequest, LoginResponse, LogoutResponse, NotificationChannel,
+    NotificationDelivery, PartitionStatus, Permission, PermissionInfo, Pipeline,
+    PipelineFailureAlert, PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyExport,
+    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
     PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
-    ProbeJobTargetSpec, ProbeStepStatus, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    RecordPostJobResultRequest, ReportProbeProgressRequest, ResetPasswordRequest,
-    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
-    RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SystemStatusResponse,
-    TestConnectionRequest, TestSinkRequest, TransformPresetRecord, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogsRequest,
+    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
+    ResetPasswordRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel,
+    RunLogsResponse, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
+    SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot,
+    StartPostJobRequest, StartRunRequest, SystemStatusResponse, TestConnectionRequest,
+    TestSinkRequest, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
+    WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, publish_delivery_recorded_event, replay_notification_delivery,
@@ -73,13 +76,17 @@ use crate::notifications::{
 };
 use crate::openapi::openapi_json_bytes;
 use crate::probes::{
-    ProbePolicy, finalize_response_with_meta, partial_leased_timeout_response,
-    partial_timeout_response, preflight_connection_probe_for_user, preflight_sink_probe_for_user,
+    ProbePolicy, finalize_response_with_meta, partial_leased_timeout_response_for_target,
+    partial_timeout_response_for_target, preflight_connection_probe_for_user,
+    preflight_sink_probe_for_user,
 };
+use crate::sample_dataset::{SAMPLE_CONNECTION_ID, SAMPLE_SINK_ID};
+use crate::scheduler::publish_worker_fleet_transition;
 use crate::store::{
     AuditListParams, AuditSortOrder, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
     MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore, PipelineListParams, RunListParams, RunLogListParams,
-    SchemaChangeListParams, extract_secret_target_binding, validate_password_strength,
+    SchemaChangeListParams, extract_secret_target_binding, parse_ssh_tunnel_config,
+    validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -502,6 +509,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/api/openapi.json", get(get_openapi))
         .route("/api/system/status", get(get_system_status))
+        .route("/api/system/workers", get(list_system_workers))
         .route("/api/crypto/pqc-keys", get(get_pqc_keys))
         .route("/api/crypto/pqc-keys/rotate", post(rotate_pqc_keys))
         .route("/api/auth/me", get(get_me))
@@ -522,6 +530,10 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/connections/overview", get(list_connections_overview))
         .route("/api/governance/readiness", get(get_governance_readiness))
+        .route(
+            "/api/onboarding/sample-dataset",
+            post(seed_sample_dataset).delete(delete_sample_dataset),
+        )
         .route(
             "/api/connections/credential-keys",
             get(list_connection_credential_keys),
@@ -685,6 +697,12 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/audit/export", get(export_audit))
         .route("/api/audit/verify", get(verify_audit))
         .route(
+            "/api/notifications/smtp",
+            get(get_workspace_smtp_settings)
+                .put(update_workspace_smtp_settings)
+                .delete(clear_workspace_smtp_settings),
+        )
+        .route(
             "/api/notifications/channels",
             get(list_notification_channels).post(create_notification_channel),
         )
@@ -766,8 +784,34 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
 async fn get_system_status(
     _user: AuthUser,
     State(state): State<AppState>,
-) -> Json<SystemStatusResponse> {
-    Json(state.storage_status.clone())
+) -> Result<Json<SystemStatusResponse>> {
+    let fleet = state.store.worker_fleet_summary(Timestamp::now()).await?;
+    Ok(Json(state.storage_status.with_worker_fleet(fleet)))
+}
+
+async fn list_system_workers(
+    _user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<WorkerStatus>>> {
+    let workers = state.store.list_workers(Timestamp::now()).await?;
+    Ok(Json(workers))
+}
+
+async fn record_worker_heartbeat_and_publish(
+    state: &AppState,
+    worker_id: &str,
+    activity_kind: WorkerActivityKind,
+    active_job_id: Option<String>,
+    now: Timestamp,
+) -> Result<()> {
+    if let Some(transition) = state
+        .store
+        .record_worker_activity(worker_id, activity_kind, active_job_id, now)
+        .await?
+    {
+        publish_worker_fleet_transition(&state.events, &transition);
+    }
+    Ok(())
 }
 
 async fn get_openapi() -> Result<impl IntoResponse> {
@@ -1473,6 +1517,10 @@ async fn dispatch_and_wait_probe(
         }
     }
 
+    let has_ssh_tunnel = parse_ssh_tunnel_config(&target.config)
+        .ok()
+        .flatten()
+        .is_some();
     let current_job = state.store.get_probe_job(job_id).await.ok().or(latest_job);
     if let Some(current) = current_job {
         if matches!(
@@ -1483,18 +1531,20 @@ async fn dispatch_and_wait_probe(
             return Ok(result);
         }
         if current.status == ProbeJobStatus::Leased {
-            return Ok(partial_leased_timeout_response(
+            return Ok(partial_leased_timeout_response_for_target(
                 current,
                 preflight.steps,
                 target.target_kind,
+                has_ssh_tunnel,
                 started,
             ));
         }
     }
 
-    Ok(partial_timeout_response(
+    Ok(partial_timeout_response_for_target(
         preflight.steps,
         target.target_kind,
+        has_ssh_tunnel,
         job_id,
         started,
     ))
@@ -1508,6 +1558,7 @@ enum ProbeTargetInput {
         object_store_url: Option<String>,
         config: serde_json::Value,
         secret_id: Option<Uuid>,
+        ssh_tunnel_secret_id: Option<Uuid>,
     },
     Saved {
         target_kind: ProbeJobTargetKind,
@@ -1515,18 +1566,20 @@ enum ProbeTargetInput {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn authorize_draft_probe_secret_binding(
     user: &AuthUser,
     state: &AppState,
     target_kind: ProbeJobTargetKind,
     secret_id: Option<Uuid>,
+    ssh_tunnel_secret_id: Option<Uuid>,
     kind: &str,
     object_store_url: Option<&str>,
     config: &serde_json::Value,
 ) -> Result<()> {
-    let Some(secret_id) = secret_id else {
+    if secret_id.is_none() && ssh_tunnel_secret_id.is_none() {
         return Ok(());
-    };
+    }
     if user.has_permission(Permission::KeysManage) {
         return Ok(());
     }
@@ -1535,33 +1588,65 @@ async fn authorize_draft_probe_secret_binding(
         ProbeJobTargetKind::Connection => {
             let connections = state.store.list_connections().await?;
             draft_binding.as_ref().is_some_and(|expected| {
-                connections.iter().any(|conn| {
-                    conn.secret_id == Some(secret_id)
-                        && extract_secret_target_binding(
-                            ProbeJobTargetKind::Connection,
-                            &conn.kind,
-                            None,
-                            &conn.config,
-                        )
-                        .as_ref()
-                            == Some(expected)
-                })
+                let primary_ok = secret_id.is_none_or(|sid| {
+                    connections.iter().any(|conn| {
+                        conn.secret_id == Some(sid)
+                            && extract_secret_target_binding(
+                                ProbeJobTargetKind::Connection,
+                                &conn.kind,
+                                None,
+                                &conn.config,
+                            )
+                            .as_ref()
+                                == Some(expected)
+                    })
+                });
+                let tunnel_ok = ssh_tunnel_secret_id.is_none_or(|sid| {
+                    connections.iter().any(|conn| {
+                        conn.ssh_tunnel_secret_id == Some(sid)
+                            && extract_secret_target_binding(
+                                ProbeJobTargetKind::Connection,
+                                &conn.kind,
+                                None,
+                                &conn.config,
+                            )
+                            .as_ref()
+                                == Some(expected)
+                    })
+                });
+                primary_ok && tunnel_ok
             })
         }
         ProbeJobTargetKind::Sink => {
             let sinks = state.store.list_sinks().await?;
             draft_binding.as_ref().is_some_and(|expected| {
-                sinks.iter().any(|sink| {
-                    sink.secret_id == Some(secret_id)
-                        && extract_secret_target_binding(
-                            ProbeJobTargetKind::Sink,
-                            &sink.kind,
-                            sink.object_store_url.as_deref(),
-                            &sink.config,
-                        )
-                        .as_ref()
-                            == Some(expected)
-                })
+                let primary_ok = secret_id.is_none_or(|sid| {
+                    sinks.iter().any(|sink| {
+                        sink.secret_id == Some(sid)
+                            && extract_secret_target_binding(
+                                ProbeJobTargetKind::Sink,
+                                &sink.kind,
+                                sink.object_store_url.as_deref(),
+                                &sink.config,
+                            )
+                            .as_ref()
+                                == Some(expected)
+                    })
+                });
+                let tunnel_ok = ssh_tunnel_secret_id.is_none_or(|sid| {
+                    sinks.iter().any(|sink| {
+                        sink.ssh_tunnel_secret_id == Some(sid)
+                            && extract_secret_target_binding(
+                                ProbeJobTargetKind::Sink,
+                                &sink.kind,
+                                sink.object_store_url.as_deref(),
+                                &sink.config,
+                            )
+                            .as_ref()
+                                == Some(expected)
+                    })
+                });
+                primary_ok && tunnel_ok
             })
         }
     };
@@ -1571,7 +1656,7 @@ async fn authorize_draft_probe_secret_binding(
             ProbeJobTargetKind::Sink => "sink",
         };
         return Err(ServerError::Forbidden(format!(
-            "attaching a secret to a draft {resource} probe requires `keys:manage` permission unless the secret is already bound to a saved {resource} with the same kind, scheme, host, port, and TLS mode"
+            "attaching a secret to a draft {resource} probe requires `keys:manage` permission unless the secret is already bound to a saved {resource} with the same kind, scheme, host, port, TLS mode, and SSH tunnel bastion"
         )));
     }
     Ok(())
@@ -1586,6 +1671,7 @@ async fn execute_probe(
     if let ProbeTargetInput::Draft {
         target_kind,
         secret_id,
+        ssh_tunnel_secret_id,
         kind,
         object_store_url,
         config,
@@ -1597,6 +1683,7 @@ async fn execute_probe(
             state,
             *target_kind,
             *secret_id,
+            *ssh_tunnel_secret_id,
             kind,
             object_store_url.as_deref(),
             config,
@@ -1615,7 +1702,16 @@ async fn execute_probe(
         })?;
     let started = Instant::now();
 
-    let (target_kind, target_id, name, kind, object_store_url, config, secret_id) = match input {
+    let (
+        target_kind,
+        target_id,
+        name,
+        kind,
+        object_store_url,
+        config,
+        secret_id,
+        ssh_tunnel_secret_id,
+    ) = match input {
         ProbeTargetInput::Draft {
             target_kind,
             name,
@@ -1623,6 +1719,7 @@ async fn execute_probe(
             object_store_url,
             config,
             secret_id,
+            ssh_tunnel_secret_id,
         } => (
             target_kind,
             None,
@@ -1631,12 +1728,30 @@ async fn execute_probe(
             object_store_url,
             config,
             secret_id,
+            ssh_tunnel_secret_id,
         ),
         ProbeTargetInput::Saved {
             target_kind: ProbeJobTargetKind::Connection,
             target_id,
         } => {
             let conn = state.store.get_connection(target_id).await?;
+            if conn.is_sample {
+                return Ok(ConnectionTestResponse {
+                    ok: true,
+                    status: ProbeStepStatus::Pass,
+                    total_latency_ms: 0,
+                    steps: vec![ProbeStepResult {
+                        name: "Synthetic Sample Dataset".to_owned(),
+                        status: ProbeStepStatus::Pass,
+                        message: "Built-in synthetic sample source is ready for local catalog, classification, and policy preview without external network probes."
+                            .to_owned(),
+                        hint: None,
+                        latency_ms: Some(0),
+                    }],
+                    job_id: None,
+                    worker_id: None,
+                });
+            }
             (
                 ProbeJobTargetKind::Connection,
                 Some(target_id),
@@ -1645,6 +1760,7 @@ async fn execute_probe(
                 None,
                 conn.config,
                 conn.secret_id,
+                conn.ssh_tunnel_secret_id,
             )
         }
         ProbeTargetInput::Saved {
@@ -1652,6 +1768,23 @@ async fn execute_probe(
             target_id,
         } => {
             let sink = state.store.get_sink(target_id).await?;
+            if sink.is_sample {
+                return Ok(ConnectionTestResponse {
+                    ok: true,
+                    status: ProbeStepStatus::Pass,
+                    total_latency_ms: 0,
+                    steps: vec![ProbeStepResult {
+                        name: "Synthetic Sample Dataset".to_owned(),
+                        status: ProbeStepStatus::Pass,
+                        message: "Built-in synthetic sample target sink is ready for local governance preview without external network probes."
+                            .to_owned(),
+                        hint: None,
+                        latency_ms: Some(0),
+                    }],
+                    job_id: None,
+                    worker_id: None,
+                });
+            }
             (
                 ProbeJobTargetKind::Sink,
                 Some(target_id),
@@ -1660,6 +1793,7 @@ async fn execute_probe(
                 sink.object_store_url,
                 sink.config,
                 sink.secret_id,
+                sink.ssh_tunnel_secret_id,
             )
         }
     };
@@ -1672,6 +1806,7 @@ async fn execute_probe(
                 kind,
                 config,
                 secret_id,
+                ssh_tunnel_secret_id,
             };
             let preflight = preflight_connection_probe_for_user(
                 state.store.as_ref(),
@@ -1687,6 +1822,7 @@ async fn execute_probe(
                 config: req.config,
                 object_store_url: None,
                 secret_id: req.secret_id,
+                ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
             };
             (preflight, target)
         }
@@ -1697,6 +1833,7 @@ async fn execute_probe(
                 object_store_url,
                 config,
                 secret_id,
+                ssh_tunnel_secret_id,
             };
             let preflight = preflight_sink_probe_for_user(
                 state.store.as_ref(),
@@ -1712,6 +1849,7 @@ async fn execute_probe(
                 config: req.config,
                 object_store_url: req.object_store_url,
                 secret_id: req.secret_id,
+                ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
             };
             (preflight, target)
         }
@@ -1736,6 +1874,7 @@ async fn test_connection_draft(
                 object_store_url: None,
                 config: req.config,
                 secret_id: req.secret_id,
+                ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
             },
         )
         .await?,
@@ -1838,6 +1977,99 @@ async fn delete_sink(
     Ok(Json(deleted))
 }
 
+async fn seed_sample_dataset(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<SeedSampleDatasetResponse>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let seeded = state.store.seed_sample_dataset(Some(&user)).await?;
+    if seeded.created {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::ConnectionCreated,
+            "connection",
+            seeded.connection.id.to_string(),
+            None,
+            format!(
+                "{} loaded sample source \"{}\"",
+                user.profile.username, seeded.connection.name
+            ),
+            None,
+            EventSeverity::Success,
+        );
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::SinkCreated,
+            "sink",
+            seeded.sink.id.to_string(),
+            None,
+            format!(
+                "{} loaded sample sink \"{}\"",
+                user.profile.username, seeded.sink.name
+            ),
+            None,
+            EventSeverity::Success,
+        );
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::SnapshotDiscovered,
+            "snapshot",
+            seeded.snapshot.id.to_string(),
+            Some(seeded.connection.id.to_string()),
+            format!(
+                "{} seeded sample snapshot \"{}\" ({} tables, {} classification suggestions)",
+                user.profile.username,
+                seeded.snapshot.snapshot_key,
+                seeded.tables_count,
+                seeded.suggestions_count,
+            ),
+            None,
+            EventSeverity::Success,
+        );
+    }
+    Ok(Json(seeded))
+}
+
+async fn delete_sample_dataset(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<DeleteSampleDatasetResponse>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let deleted = state.store.delete_sample_dataset(&user).await?;
+    if deleted.deleted {
+        if deleted.connections_deleted > 0 {
+            emit_event(
+                &state,
+                &user,
+                RealtimeEventKind::ConnectionDeleted,
+                "connection",
+                SAMPLE_CONNECTION_ID.to_string(),
+                None,
+                format!("{} removed the sample dataset", user.profile.username),
+                None,
+                EventSeverity::Info,
+            );
+        }
+        if deleted.sinks_deleted > 0 {
+            emit_event(
+                &state,
+                &user,
+                RealtimeEventKind::SinkDeleted,
+                "sink",
+                SAMPLE_SINK_ID.to_string(),
+                None,
+                format!("{} removed the sample target sink", user.profile.username),
+                None,
+                EventSeverity::Info,
+            );
+        }
+    }
+    Ok(Json(deleted))
+}
+
 async fn test_sink_draft(
     user: AuthUser,
     State(state): State<AppState>,
@@ -1854,6 +2086,7 @@ async fn test_sink_draft(
                 object_store_url: req.object_store_url,
                 config: req.config,
                 secret_id: req.secret_id,
+                ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
             },
         )
         .await?,
@@ -3392,7 +3625,23 @@ async fn lease_work(
     ApiJson(req): ApiJson<LeaseWorkRequest>,
 ) -> Result<Json<LeasedWork>> {
     user.require_permission(Permission::RunsExecute)?;
-    let work = state.store.lease_next_work(req, Timestamp::now()).await?;
+    let now = Timestamp::now();
+    let worker_id = req.worker_id.clone();
+    let work = state.store.lease_next_work(req, now).await?;
+    let (activity_kind, active_job_id) = match &work {
+        LeasedWork::Probe { lease } => (WorkerActivityKind::Probe, Some(lease.job.id.to_string())),
+        LeasedWork::Discovery { lease } => (
+            WorkerActivityKind::Discovery,
+            Some(lease.job.id.to_string()),
+        ),
+        LeasedWork::Partition { partition } => (
+            WorkerActivityKind::Partition,
+            Some(partition.id.to_string()),
+        ),
+        LeasedWork::None => (WorkerActivityKind::Idle, None),
+    };
+    record_worker_heartbeat_and_publish(&state, &worker_id, activity_kind, active_job_id, now)
+        .await?;
     match &work {
         LeasedWork::Probe { lease } => {
             emit_event(
@@ -3456,9 +3705,14 @@ async fn lease_partition(
     ApiJson(req): ApiJson<LeasePartitionRequest>,
 ) -> Result<Json<LeasePartitionResponse>> {
     user.require_permission(Permission::RunsExecute)?;
-    let partition = state
-        .store
-        .lease_next_partition(req, Timestamp::now())
+    let now = Timestamp::now();
+    let worker_id = req.worker_id.clone();
+    let partition = state.store.lease_next_partition(req, now).await?;
+    let (activity_kind, active_job_id) = match &partition {
+        Some(leased) => (WorkerActivityKind::Partition, Some(leased.id.to_string())),
+        None => (WorkerActivityKind::Idle, None),
+    };
+    record_worker_heartbeat_and_publish(&state, &worker_id, activity_kind, active_job_id, now)
         .await?;
     if let Some(ref leased) = partition {
         emit_event(
@@ -3487,12 +3741,21 @@ async fn heartbeat_partition(
     ApiJson(req): ApiJson<HeartbeatRequest>,
 ) -> Result<Json<RunPartition>> {
     user.require_permission(Permission::RunsExecute)?;
-    Ok(Json(
-        state
-            .store
-            .heartbeat_partition(partition_row_id, req, Timestamp::now())
-            .await?,
-    ))
+    let now = Timestamp::now();
+    let worker_id = req.worker_id.clone();
+    let partition = state
+        .store
+        .heartbeat_partition(partition_row_id, req, now)
+        .await?;
+    record_worker_heartbeat_and_publish(
+        &state,
+        &worker_id,
+        WorkerActivityKind::Partition,
+        Some(partition.id.to_string()),
+        now,
+    )
+    .await?;
+    Ok(Json(partition))
 }
 
 async fn complete_partition(
@@ -3644,12 +3907,21 @@ async fn heartbeat_discovery_job(
     ApiJson(req): ApiJson<HeartbeatDiscoveryJobRequest>,
 ) -> Result<Json<DiscoveryJob>> {
     user.require_permission(Permission::RunsExecute)?;
-    Ok(Json(
-        state
-            .store
-            .heartbeat_discovery_job(job_id, req, Timestamp::now())
-            .await?,
-    ))
+    let now = Timestamp::now();
+    let worker_id = req.worker_id.clone();
+    let job = state
+        .store
+        .heartbeat_discovery_job(job_id, req, now)
+        .await?;
+    record_worker_heartbeat_and_publish(
+        &state,
+        &worker_id,
+        WorkerActivityKind::Discovery,
+        Some(job.id.to_string()),
+        now,
+    )
+    .await?;
+    Ok(Json(job))
 }
 
 async fn complete_discovery_job(
@@ -3783,10 +4055,17 @@ async fn report_probe_progress(
     ApiJson(req): ApiJson<ReportProbeProgressRequest>,
 ) -> Result<Json<ProbeJob>> {
     user.require_permission(Permission::RunsExecute)?;
-    let job = state
-        .store
-        .report_probe_progress(job_id, req, Timestamp::now())
-        .await?;
+    let now = Timestamp::now();
+    let worker_id = req.worker_id.clone();
+    let job = state.store.report_probe_progress(job_id, req, now).await?;
+    record_worker_heartbeat_and_publish(
+        &state,
+        &worker_id,
+        WorkerActivityKind::Probe,
+        Some(job.id.to_string()),
+        now,
+    )
+    .await?;
     emit_event(
         &state,
         &user,
@@ -4384,6 +4663,33 @@ async fn verify_audit(
 struct NotificationDeliveriesQuery {
     channel_id: Option<Uuid>,
     limit: Option<usize>,
+}
+
+async fn get_workspace_smtp_settings(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<WorkspaceSmtpSettings>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    Ok(Json(state.store.get_smtp_settings().await?))
+}
+
+async fn update_workspace_smtp_settings(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<UpdateWorkspaceSmtpSettingsRequest>,
+) -> Result<Json<WorkspaceSmtpSettings>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let updated = state.store.update_smtp_settings(&user, req).await?;
+    Ok(Json(updated))
+}
+
+async fn clear_workspace_smtp_settings(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<WorkspaceSmtpSettings>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let cleared = state.store.clear_smtp_settings(&user).await?;
+    Ok(Json(cleared))
 }
 
 async fn list_notification_channels(

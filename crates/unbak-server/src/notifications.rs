@@ -28,6 +28,10 @@ use std::time::Duration;
 
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use jiff::Timestamp;
+use lettre::message::{Mailbox, MultiPart};
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Tls, TlsParameters};
+use lettre::{AsyncSmtpTransport, AsyncTransport as _, Message, Tokio1Executor};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -35,6 +39,7 @@ use tokio::net::lookup_host;
 use tokio::sync::{OnceCell, Semaphore, mpsc};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+use unbak_core::Zeroizing;
 use uuid::Uuid;
 
 use crate::error::{Result, ServerError};
@@ -43,7 +48,7 @@ use crate::events::{
 };
 use crate::models::{
     NotificationChannel, NotificationChannelKind, NotificationDelivery, NotificationDeliveryStatus,
-    PolicyEnvironment,
+    PolicyEnvironment, SmtpTlsMode,
 };
 use crate::probes::{ProbePolicy, validate_probe_hostname, validate_probe_ip};
 use crate::store::{
@@ -158,6 +163,10 @@ pub struct NotificationDispatcherConfig {
     /// Test-only escape hatch allowing `http://` URLs against ephemeral localhost mock servers.
     /// Always `false` in production.
     pub allow_http_for_tests: bool,
+    /// Test-only escape hatch allowing self-signed/untrusted TLS certificates on ephemeral
+    /// localhost mock SMTP servers (still enforces TLS/STARTTLS handshake). Always `false` in
+    /// production.
+    pub allow_insecure_smtp_tls_for_tests: bool,
 }
 
 impl Default for NotificationDispatcherConfig {
@@ -178,6 +187,7 @@ impl NotificationDispatcherConfig {
             max_concurrency: DEFAULT_NOTIFICATION_MAX_CONCURRENCY,
             request_timeout: NOTIFICATION_HTTP_TIMEOUT,
             allow_http_for_tests: false,
+            allow_insecure_smtp_tls_for_tests: false,
         }
     }
 }
@@ -319,6 +329,148 @@ pub fn build_slack_webhook_payload(event: &RealtimeEvent, is_test: bool) -> Valu
                 ]
             }
         ]
+    })
+}
+
+/// Metadata-only email alert content (subject, plain-text body, and HTML body).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmailAlertContent {
+    /// Single-line sanitized email subject.
+    pub subject: String,
+    /// Plain-text metadata-only email body.
+    pub text_body: String,
+    /// HTML metadata-only email body with all dynamic fields escaped.
+    pub html_body: String,
+}
+
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn sanitize_header_single_line(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Build metadata-only plain-text and HTML email content for an `email` notification channel.
+///
+/// Never includes raw sample values, PHI, passwords, or key material.
+#[must_use]
+pub fn build_email_alert_content(
+    event: &RealtimeEvent,
+    delivery_id: Uuid,
+    is_test: bool,
+) -> EmailAlertContent {
+    let severity_label = match event.severity {
+        EventSeverity::Info => "Info",
+        EventSeverity::Success => "Success",
+        EventSeverity::Warning => "Warning",
+    };
+    let kind_label = serde_json::to_value(event.kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{:?}", event.kind));
+    let prefix = if is_test { "Test Alert" } else { "Alert" };
+    let subject = sanitize_header_single_line(&format!(
+        "[unbak] [{severity_label}] {prefix}: {kind_label}"
+    ));
+    let console_path = console_path_for_event(event);
+    let summary = event.summary.trim();
+    let resource = format!("{}:{}", event.resource_kind, event.resource_id);
+    let actor = format!("{} ({})", event.actor_username, event.actor_role);
+    let occurred_at = event.occurred_at.to_string();
+
+    let text_body = format!(
+        "unbak {prefix}\n\
+         ========================================\n\
+         Summary: {summary}\n\
+         Event: {kind_label}\n\
+         Severity: {severity_label}\n\
+         Resource: {resource}\n\
+         Actor: {actor}\n\
+         Governance Console path: {console_path}\n\
+         Occurred at (UTC): {occurred_at}\n\
+         Delivery ID: {delivery_id}\n\
+         \n\
+         This is a metadata-only governance alert from unbak. No raw sample values, PHI, passwords, or key material are included.\n"
+    );
+
+    let esc_prefix = escape_html(prefix);
+    let esc_summary = escape_html(summary);
+    let esc_kind = escape_html(&kind_label);
+    let esc_severity = escape_html(severity_label);
+    let esc_resource = escape_html(&resource);
+    let esc_actor = escape_html(&actor);
+    let esc_path = escape_html(&console_path);
+    let esc_occurred = escape_html(&occurred_at);
+    let esc_delivery = escape_html(&delivery_id.to_string());
+
+    let html_body = format!(
+        "<!doctype html>\
+         <html lang=\"en\">\
+         <body style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#1e293b;background:#f8fafc;margin:0;padding:24px;\">\
+         <div style=\"max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;padding:24px;\">\
+         <h2 style=\"margin:0 0 12px 0;font-size:18px;color:#0f172a;\">unbak {esc_prefix}: <code>{esc_kind}</code></h2>\
+         <p style=\"margin:0 0 16px 0;font-size:14px;line-height:1.5;\">{esc_summary}</p>\
+         <table style=\"width:100%;border-collapse:collapse;font-size:13px;\">\
+         <tr><td style=\"padding:6px 8px;color:#475569;border-top:1px solid #e2e8f0;\"><strong>Severity</strong></td><td style=\"padding:6px 8px;border-top:1px solid #e2e8f0;\">{esc_severity}</td></tr>\
+         <tr><td style=\"padding:6px 8px;color:#475569;border-top:1px solid #e2e8f0;\"><strong>Resource</strong></td><td style=\"padding:6px 8px;border-top:1px solid #e2e8f0;\"><code>{esc_resource}</code></td></tr>\
+         <tr><td style=\"padding:6px 8px;color:#475569;border-top:1px solid #e2e8f0;\"><strong>Actor</strong></td><td style=\"padding:6px 8px;border-top:1px solid #e2e8f0;\">{esc_actor}</td></tr>\
+         <tr><td style=\"padding:6px 8px;color:#475569;border-top:1px solid #e2e8f0;\"><strong>Governance Console</strong></td><td style=\"padding:6px 8px;border-top:1px solid #e2e8f0;\"><code>{esc_path}</code></td></tr>\
+         <tr><td style=\"padding:6px 8px;color:#475569;border-top:1px solid #e2e8f0;\"><strong>Occurred (UTC)</strong></td><td style=\"padding:6px 8px;border-top:1px solid #e2e8f0;\"><code>{esc_occurred}</code></td></tr>\
+         <tr><td style=\"padding:6px 8px;color:#475569;border-top:1px solid #e2e8f0;\"><strong>Delivery ID</strong></td><td style=\"padding:6px 8px;border-top:1px solid #e2e8f0;\"><code>{esc_delivery}</code></td></tr>\
+         </table>\
+         <p style=\"margin:16px 0 0 0;font-size:11px;color:#64748b;\">Metadata-only governance alert from unbak. Raw sample values, PHI, passwords, and key material are never included.</p>\
+         </div>\
+         </body>\
+         </html>"
+    );
+
+    EmailAlertContent {
+        subject,
+        text_body,
+        html_body,
+    }
+}
+
+/// Build the metadata-only JSON preview payload for an `email` notification channel.
+#[must_use]
+pub fn build_email_preview_payload(
+    event: &RealtimeEvent,
+    delivery_id: Uuid,
+    is_test: bool,
+) -> Value {
+    let content = build_email_alert_content(event, delivery_id, is_test);
+    json!({
+        "delivery_id": delivery_id,
+        "event_id": event.id,
+        "event_kind": event.kind,
+        "severity": event.severity,
+        "occurred_at": event.occurred_at,
+        "console_path": console_path_for_event(event),
+        "actor_username": event.actor_username,
+        "actor_role": event.actor_role,
+        "resource_kind": event.resource_kind,
+        "resource_id": event.resource_id,
+        "subject": content.subject,
+        "summary": event.summary,
+        "text_body": content.text_body,
+        "is_test": is_test,
     })
 }
 
@@ -536,6 +688,7 @@ fn build_payload_and_preview(
             build_generic_webhook_payload(event, delivery_id, is_test)
         }
         NotificationChannelKind::SlackWebhook => build_slack_webhook_payload(event, is_test),
+        NotificationChannelKind::Email => build_email_preview_payload(event, delivery_id, is_test),
     };
     let preview = serde_json::to_string(&payload)
         .ok()
@@ -575,15 +728,292 @@ async fn read_bounded_response_snippet(
     }
 }
 
+async fn resolve_and_validate_smtp_ip(
+    raw_host: &str,
+    policy: ProbePolicy,
+) -> std::result::Result<std::net::IpAddr, SsrfDnsError> {
+    if let Err(reason) = validate_probe_hostname(raw_host, policy) {
+        return Err(SsrfDnsError::Blocked(format!(
+            "SMTP relay blocked by SSRF policy ({reason})"
+        )));
+    }
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    let resolved = lookup_host_bounded(host).await?;
+    if resolved.is_empty() {
+        return Err(SsrfDnsError::Transient(
+            "SMTP relay DNS resolution returned no addresses".to_owned(),
+        ));
+    }
+    for addr in &resolved {
+        if let Err(reason) = validate_probe_ip(addr.ip(), policy) {
+            return Err(SsrfDnsError::Blocked(format!(
+                "SMTP relay resolved address blocked by SSRF policy ({reason})"
+            )));
+        }
+    }
+    Ok(resolved[0].ip())
+}
+
+async fn send_email_attempt(
+    store: &dyn MetadataStore,
+    channel: &NotificationChannel,
+    event: &RealtimeEvent,
+    delivery_id: Uuid,
+    is_test: bool,
+    config: NotificationDispatcherConfig,
+) -> AttemptOutcome {
+    let smtp = match store.get_smtp_settings().await {
+        Ok(settings) => settings,
+        Err(_) => {
+            return AttemptOutcome::FailedPermanent {
+                http_status: None,
+                detail: "failed to load workspace SMTP relay settings".to_owned(),
+                response_snippet: None,
+            };
+        }
+    };
+    if !smtp.configured {
+        return AttemptOutcome::FailedPermanent {
+            http_status: None,
+            detail: "workspace SMTP relay is not configured".to_owned(),
+            response_snippet: None,
+        };
+    }
+    let (Some(host), Some(port), Some(tls_mode), Some(from_address)) = (
+        smtp.host.as_deref(),
+        smtp.port,
+        smtp.tls_mode,
+        smtp.from_address.as_deref(),
+    ) else {
+        return AttemptOutcome::FailedPermanent {
+            http_status: None,
+            detail: "workspace SMTP relay configuration is incomplete".to_owned(),
+            response_snippet: None,
+        };
+    };
+
+    if channel.recipients.is_empty() {
+        return AttemptOutcome::FailedPermanent {
+            http_status: None,
+            detail: "email channel has no configured recipients".to_owned(),
+            response_snippet: None,
+        };
+    }
+
+    let target_ip = match resolve_and_validate_smtp_ip(host, config.probe_policy).await {
+        Ok(ip) => ip,
+        Err(SsrfDnsError::Blocked(detail)) => {
+            return AttemptOutcome::Blocked {
+                http_status: None,
+                detail,
+                response_snippet: None,
+            };
+        }
+        Err(SsrfDnsError::Transient(detail)) => {
+            return AttemptOutcome::Retryable {
+                http_status: None,
+                detail,
+                response_snippet: None,
+            };
+        }
+    };
+
+    let from_mailbox: Mailbox = match from_address.parse() {
+        Ok(mb) => mb,
+        Err(_) => {
+            return AttemptOutcome::FailedPermanent {
+                http_status: None,
+                detail: "workspace SMTP sender address is invalid".to_owned(),
+                response_snippet: None,
+            };
+        }
+    };
+
+    let email_content = build_email_alert_content(event, delivery_id, is_test);
+    let mut message_builder = Message::builder()
+        .from(from_mailbox)
+        .subject(&email_content.subject);
+    for recipient in &channel.recipients {
+        let to_mailbox: Mailbox = match recipient.parse() {
+            Ok(mb) => mb,
+            Err(_) => {
+                return AttemptOutcome::FailedPermanent {
+                    http_status: None,
+                    detail: "email channel contains an invalid recipient address".to_owned(),
+                    response_snippet: None,
+                };
+            }
+        };
+        message_builder = message_builder.to(to_mailbox);
+    }
+
+    let message = match message_builder.multipart(MultiPart::alternative_plain_html(
+        email_content.text_body,
+        email_content.html_body,
+    )) {
+        Ok(msg) => msg,
+        Err(_) => {
+            return AttemptOutcome::FailedPermanent {
+                http_status: None,
+                detail: "failed to construct outbound email message".to_owned(),
+                response_snippet: None,
+            };
+        }
+    };
+
+    let credentials = match (smtp.username.as_deref(), smtp.secret_id) {
+        (username, Some(secret_id)) => {
+            let secret_bytes = match store.unwrap_smtp_credential_secret(secret_id).await {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return AttemptOutcome::FailedPermanent {
+                        http_status: None,
+                        detail: "SMTP credential secret unavailable or could not be unwrapped"
+                            .to_owned(),
+                        response_snippet: None,
+                    };
+                }
+            };
+            let password = match std::str::from_utf8(secret_bytes.expose_secret()) {
+                Ok(s) => Zeroizing::new(s.to_owned()),
+                Err(_) => {
+                    return AttemptOutcome::FailedPermanent {
+                        http_status: None,
+                        detail: "SMTP credential secret is not valid UTF-8".to_owned(),
+                        response_snippet: None,
+                    };
+                }
+            };
+            Some(Credentials::new(
+                username.unwrap_or_default().to_owned(),
+                (*password).clone(),
+            ))
+        }
+        (Some(username), None) => Some(Credentials::new(username.to_owned(), String::new())),
+        (None, None) => None,
+    };
+
+    let tls_builder = TlsParameters::builder(host.to_owned());
+    let tls_builder = if config.allow_insecure_smtp_tls_for_tests {
+        tls_builder.dangerous_accept_invalid_certs(true)
+    } else {
+        tls_builder
+    };
+    let tls_params = match tls_builder.build() {
+        Ok(params) => params,
+        Err(_) => {
+            return AttemptOutcome::FailedPermanent {
+                http_status: None,
+                detail: "failed to initialize SMTP TLS parameters".to_owned(),
+                response_snippet: None,
+            };
+        }
+    };
+
+    #[cfg(test)]
+    let tls_config = if config.allow_insecure_smtp_tls_for_tests {
+        Tls::None
+    } else {
+        match tls_mode {
+            SmtpTlsMode::StartTls => Tls::Required(tls_params),
+            SmtpTlsMode::Tls => Tls::Wrapper(tls_params),
+        }
+    };
+    #[cfg(not(test))]
+    let tls_config = match tls_mode {
+        SmtpTlsMode::StartTls => Tls::Required(tls_params),
+        SmtpTlsMode::Tls => Tls::Wrapper(tls_params),
+    };
+
+    let per_attempt_timeout = config.request_timeout.min(NOTIFICATION_HTTP_TIMEOUT);
+    let mut transport_builder =
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(target_ip.to_string())
+            .port(port)
+            .tls(tls_config)
+            .timeout(Some(per_attempt_timeout));
+    if let Some(creds) = credentials {
+        transport_builder = transport_builder.credentials(creds);
+    }
+    let transport = transport_builder.build();
+
+    match timeout(per_attempt_timeout, transport.send(message)).await {
+        Ok(Ok(response)) => {
+            let code_str = response.code().to_string();
+            let smtp_code = code_str.parse::<u16>().unwrap_or(250);
+            let msg_text = response.message().collect::<Vec<_>>().join(" ");
+            let raw_snippet = if msg_text.trim().is_empty() {
+                code_str
+            } else {
+                format!("{code_str} {}", msg_text.trim())
+            };
+            let snippet =
+                sanitize_text_bounded_bytes(&raw_snippet, MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES);
+            AttemptOutcome::Delivered {
+                http_status: smtp_code,
+                response_snippet: if snippet.is_empty() {
+                    None
+                } else {
+                    Some(snippet)
+                },
+            }
+        }
+        Ok(Err(err)) => {
+            let smtp_code = err
+                .status()
+                .and_then(|code| code.to_string().parse::<u16>().ok());
+            let detail = if err.is_timeout() {
+                format!(
+                    "SMTP request timed out after {} s",
+                    per_attempt_timeout.as_secs()
+                )
+            } else if let Some(code) = smtp_code {
+                format!("SMTP relay returned status {code}")
+            } else {
+                "outbound SMTP transport error".to_owned()
+            };
+            if err.is_permanent() {
+                AttemptOutcome::FailedPermanent {
+                    http_status: smtp_code,
+                    detail,
+                    response_snippet: None,
+                }
+            } else {
+                AttemptOutcome::Retryable {
+                    http_status: smtp_code,
+                    detail,
+                    response_snippet: None,
+                }
+            }
+        }
+        Err(_) => AttemptOutcome::Retryable {
+            http_status: None,
+            detail: format!(
+                "SMTP delivery timed out after {} s",
+                per_attempt_timeout.as_secs()
+            ),
+            response_snippet: None,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn send_single_attempt(
     store: &dyn MetadataStore,
     channel: &NotificationChannel,
     event: &RealtimeEvent,
     payload: &Value,
     delivery_id: Uuid,
+    is_test: bool,
     config: NotificationDispatcherConfig,
     client_override: Option<&reqwest::Client>,
 ) -> AttemptOutcome {
+    if channel.kind == NotificationChannelKind::Email {
+        return send_email_attempt(store, channel, event, delivery_id, is_test, config).await;
+    }
+
     let target_url = match validate_target_url(&channel.url, config) {
         Ok(url) => url,
         Err(detail) => {
@@ -812,6 +1242,7 @@ async fn deliver_to_channel_inner(
             event,
             &payload,
             delivery_id,
+            is_test,
             config,
             client_override,
         )
@@ -1163,6 +1594,7 @@ mod tests {
             name: "test-channel".to_owned(),
             kind,
             url,
+            recipients: Vec::new(),
             events,
             pipeline_ids: Vec::new(),
             environments: Vec::new(),
@@ -1201,6 +1633,7 @@ mod tests {
             max_concurrency: 4,
             request_timeout: Duration::from_secs(2),
             allow_http_for_tests: true,
+            allow_insecure_smtp_tls_for_tests: false,
         }
     }
 
@@ -1778,6 +2211,7 @@ mod tests {
                     name: "Prod PagerDuty".to_owned(),
                     kind: NotificationChannelKind::GenericWebhook,
                     url: "https://127.0.0.1/prod".to_owned(),
+                    recipients: Vec::new(),
                     events: vec![RealtimeEventKind::RunFailed],
                     pipeline_ids: Vec::new(),
                     environments: vec![PolicyEnvironment::ProdAnalytics],
@@ -1794,6 +2228,7 @@ mod tests {
                     name: "Lower Env Slack".to_owned(),
                     kind: NotificationChannelKind::GenericWebhook,
                     url: "https://127.0.0.1/lower".to_owned(),
+                    recipients: Vec::new(),
                     events: vec![RealtimeEventKind::RunFailed],
                     pipeline_ids: Vec::new(),
                     environments: vec![PolicyEnvironment::LowerEnv],
@@ -1810,6 +2245,7 @@ mod tests {
                     name: "Global Audit Hook".to_owned(),
                     kind: NotificationChannelKind::GenericWebhook,
                     url: "https://127.0.0.1/global".to_owned(),
+                    recipients: Vec::new(),
                     events: vec![RealtimeEventKind::RunFailed],
                     pipeline_ids: Vec::new(),
                     environments: Vec::new(),
@@ -1919,6 +2355,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -1932,6 +2369,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     object_store_url: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -2245,6 +2683,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -2257,6 +2696,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -2270,6 +2710,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     object_store_url: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -3029,6 +3470,7 @@ mod tests {
             &event,
             &payload,
             delivery_id,
+            false,
             strict_cfg,
             Some(&transient_client),
         )
@@ -3175,5 +3617,584 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         server_handle.abort();
+    }
+
+    #[derive(Debug, Clone)]
+    struct CapturedSmtpMessage {
+        auth_plain: Option<String>,
+        mail_from: String,
+        rcpt_to: Vec<String>,
+        data: String,
+    }
+
+    /// Spawn a minimal async in-process mock SMTP server on `127.0.0.1:0`.
+    /// Each entry in `data_responses` controls the response code/message returned after `DATA`
+    /// for successive connections (falls back to `"250 2.0.0 OK queued"` once exhausted).
+    async fn spawn_mock_smtp_server(
+        data_responses: Vec<String>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<tokio::sync::Mutex<Vec<CapturedSmtpMessage>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind smtp");
+        let addr = listener.local_addr().expect("smtp local addr");
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        let responses = Arc::new(tokio::sync::Mutex::new(std::collections::VecDeque::from(
+            data_responses,
+        )));
+
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let captured = Arc::clone(&captured_clone);
+                let responses = Arc::clone(&responses);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    let _ = writer
+                        .write_all(b"220 mock-smtp.local ESMTP Ready\r\n")
+                        .await;
+
+                    let mut auth_plain: Option<String> = None;
+                    let mut mail_from = String::new();
+                    let mut rcpt_to = Vec::new();
+                    let mut data_buf = String::new();
+
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let upper = line.to_ascii_uppercase();
+                        if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                            let _ = writer
+                                .write_all(b"250-mock-smtp.local\r\n250 AUTH PLAIN LOGIN\r\n")
+                                .await;
+                        } else if upper.starts_with("AUTH PLAIN") {
+                            let parts: Vec<&str> = line.split_whitespace().collect();
+                            if parts.len() >= 3 {
+                                auth_plain = Some(parts[2].to_owned());
+                                let _ = writer
+                                    .write_all(b"235 2.7.0 Authentication successful\r\n")
+                                    .await;
+                            } else {
+                                let _ = writer.write_all(b"334 \r\n").await;
+                                if let Ok(Some(cred_line)) = lines.next_line().await {
+                                    auth_plain = Some(cred_line.trim().to_owned());
+                                    let _ = writer
+                                        .write_all(b"235 2.7.0 Authentication successful\r\n")
+                                        .await;
+                                }
+                            }
+                        } else if upper.starts_with("MAIL FROM:") {
+                            mail_from = line[10..].trim().to_owned();
+                            let _ = writer.write_all(b"250 2.1.0 OK\r\n").await;
+                        } else if upper.starts_with("RCPT TO:") {
+                            rcpt_to.push(line[8..].trim().to_owned());
+                            let _ = writer.write_all(b"250 2.1.5 OK\r\n").await;
+                        } else if upper == "DATA" {
+                            let _ = writer
+                                .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                                .await;
+                            data_buf.clear();
+                            while let Ok(Some(dline)) = lines.next_line().await {
+                                if dline == "." {
+                                    break;
+                                }
+                                data_buf.push_str(&dline);
+                                data_buf.push('\n');
+                            }
+                            let resp = responses
+                                .lock()
+                                .await
+                                .pop_front()
+                                .unwrap_or_else(|| "250 2.0.0 OK queued".to_owned());
+                            if resp.starts_with("250") {
+                                captured.lock().await.push(CapturedSmtpMessage {
+                                    auth_plain: auth_plain.clone(),
+                                    mail_from: mail_from.clone(),
+                                    rcpt_to: rcpt_to.clone(),
+                                    data: data_buf.clone(),
+                                });
+                            }
+                            let _ = writer.write_all(format!("{resp}\r\n").as_bytes()).await;
+                        } else if upper == "QUIT" {
+                            let _ = writer.write_all(b"221 2.0.0 Bye\r\n").await;
+                            break;
+                        } else {
+                            let _ = writer.write_all(b"250 OK\r\n").await;
+                        }
+                    }
+                });
+            }
+        });
+
+        (addr, captured, handle)
+    }
+
+    fn fast_loopback_smtp_config() -> NotificationDispatcherConfig {
+        let mut cfg = fast_loopback_config();
+        cfg.allow_insecure_smtp_tls_for_tests = true;
+        cfg
+    }
+
+    #[test]
+    fn email_alert_content_is_metadata_only_and_html_escaped() {
+        let mut event = test_event(RealtimeEventKind::RunFailed);
+        event.summary = "Run <script>alert(1)</script> & failed".to_owned();
+        event.actor_username = "alice<ops>".to_owned();
+
+        let delivery_id = Uuid::new_v4();
+        let content = build_email_alert_content(&event, delivery_id, false);
+        assert!(content.subject.contains("[unbak]"));
+        assert!(content.subject.contains("run_failed"));
+        assert!(
+            content
+                .text_body
+                .contains("Run <script>alert(1)</script> & failed")
+        );
+        assert!(content.text_body.contains(&delivery_id.to_string()));
+        // HTML must escape untrusted characters
+        assert!(!content.html_body.contains("<script>"));
+        assert!(
+            content
+                .html_body
+                .contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp; failed")
+        );
+        assert!(content.html_body.contains("alice&lt;ops&gt;"));
+    }
+
+    #[tokio::test]
+    async fn email_channel_validation_enforces_rfc5322_dedup_and_20_recipient_cap() {
+        use crate::models::{CreateNotificationChannelRequest, UpdateNotificationChannelRequest};
+
+        let store = InMemoryStore::new();
+        let (admin, webhook_secret_id, _) = create_admin_and_secret(&store).await;
+
+        // Reject empty recipients
+        let err = store
+            .create_notification_channel(
+                &admin,
+                CreateNotificationChannelRequest {
+                    name: "Empty Email".to_owned(),
+                    kind: NotificationChannelKind::Email,
+                    url: String::new(),
+                    recipients: Vec::new(),
+                    events: vec![RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("at least one recipient"));
+
+        // Reject invalid RFC 5322 email
+        let err = store
+            .create_notification_channel(
+                &admin,
+                CreateNotificationChannelRequest {
+                    name: "Bad Email".to_owned(),
+                    kind: NotificationChannelKind::Email,
+                    url: String::new(),
+                    recipients: vec!["not-an-email".to_owned()],
+                    events: vec![RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("valid RFC 5322"));
+
+        // Reject 21 distinct recipients
+        let too_many: Vec<String> = (1..=21).map(|i| format!("oncall{i}@example.com")).collect();
+        let err = store
+            .create_notification_channel(
+                &admin,
+                CreateNotificationChannelRequest {
+                    name: "Too Many".to_owned(),
+                    kind: NotificationChannelKind::Email,
+                    url: String::new(),
+                    recipients: too_many,
+                    events: vec![RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("20"));
+
+        // Reject url or secret_id on email channel
+        assert!(
+            store
+                .create_notification_channel(
+                    &admin,
+                    CreateNotificationChannelRequest {
+                        name: "With URL".to_owned(),
+                        kind: NotificationChannelKind::Email,
+                        url: "https://hooks.example.com/nope".to_owned(),
+                        recipients: vec!["ops@example.com".to_owned()],
+                        events: vec![RealtimeEventKind::RunFailed],
+                        pipeline_ids: Vec::new(),
+                        environments: Vec::new(),
+                        enabled: true,
+                        secret_id: None,
+                    },
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .create_notification_channel(
+                    &admin,
+                    CreateNotificationChannelRequest {
+                        name: "With Secret".to_owned(),
+                        kind: NotificationChannelKind::Email,
+                        url: String::new(),
+                        recipients: vec!["ops@example.com".to_owned()],
+                        events: vec![RealtimeEventKind::RunFailed],
+                        pipeline_ids: Vec::new(),
+                        environments: Vec::new(),
+                        enabled: true,
+                        secret_id: Some(webhook_secret_id),
+                    },
+                )
+                .await
+                .is_err()
+        );
+
+        // Reject recipients on webhook channel
+        assert!(
+            store
+                .create_notification_channel(
+                    &admin,
+                    CreateNotificationChannelRequest {
+                        name: "Webhook With Recipients".to_owned(),
+                        kind: NotificationChannelKind::GenericWebhook,
+                        url: "https://hooks.example.com/ok".to_owned(),
+                        recipients: vec!["ops@example.com".to_owned()],
+                        events: vec![RealtimeEventKind::RunFailed],
+                        pipeline_ids: Vec::new(),
+                        environments: Vec::new(),
+                        enabled: true,
+                        secret_id: None,
+                    },
+                )
+                .await
+                .is_err()
+        );
+
+        // Valid 20 recipients with case-insensitive deduplication
+        let mut twenty: Vec<String> = (1..=20).map(|i| format!("Team{i}@Example.com")).collect();
+        twenty.push("team1@example.com".to_owned());
+        let created = store
+            .create_notification_channel(
+                &admin,
+                CreateNotificationChannelRequest {
+                    name: "Governance Email Alerts".to_owned(),
+                    kind: NotificationChannelKind::Email,
+                    url: String::new(),
+                    recipients: twenty,
+                    events: vec![RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("20 unique recipients after dedup must succeed");
+        assert_eq!(created.kind, NotificationChannelKind::Email);
+        assert_eq!(created.url, "");
+        assert_eq!(created.recipients.len(), 20);
+
+        // Updating recipients works and re-validates
+        let updated = store
+            .update_notification_channel(
+                &admin,
+                created.id,
+                UpdateNotificationChannelRequest {
+                    recipients: Some(vec![
+                        "secops@example.com".to_owned(),
+                        "SECOPS@EXAMPLE.COM".to_owned(),
+                        "data-eng@example.com".to_owned(),
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("update recipients");
+        assert_eq!(
+            updated.recipients,
+            vec!["secops@example.com", "data-eng@example.com"]
+        );
+    }
+
+    #[tokio::test]
+    async fn smtp_settings_enforce_purpose_allowlist_used_by_and_keys_manage_rbac() {
+        use crate::models::{CreateSecretRequest, Role, UpdateWorkspaceSmtpSettingsRequest};
+
+        let store = InMemoryStore::new();
+        let (admin, webhook_secret_id, _) = create_admin_and_secret(&store).await;
+
+        let smtp_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "prod-smtp-pass".to_owned(),
+                    purpose: "smtp_credential".to_owned(),
+                    kek_id: Some("default-kek".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create smtp_credential secret");
+
+        // Non-smtp_credential secret must be rejected
+        let err = store
+            .update_smtp_settings(
+                &admin,
+                UpdateWorkspaceSmtpSettingsRequest {
+                    host: "smtp.example.com".to_owned(),
+                    port: 587,
+                    tls_mode: crate::models::SmtpTlsMode::StartTls,
+                    from_address: "alerts@example.com".to_owned(),
+                    username: Some("alerts".to_owned()),
+                    secret_id: Some(webhook_secret_id),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("smtp_credential"));
+
+        // Operator (has notifications:manage, lacks keys:manage) cannot attach a secret
+        let operator_profile = store
+            .create_user(NewUser {
+                username: "ops_only".to_owned(),
+                display_name: "Operator".to_owned(),
+                password_hash: "$argon2id$v=19$m=19456,t=2,p=1$dummy$dummy".to_owned(),
+                roles: vec![Role::Operator],
+            })
+            .await
+            .expect("operator");
+        let operator = AuthUser {
+            profile: operator_profile,
+        };
+        assert!(
+            store
+                .update_smtp_settings(
+                    &operator,
+                    UpdateWorkspaceSmtpSettingsRequest {
+                        host: "smtp.example.com".to_owned(),
+                        port: 587,
+                        tls_mode: crate::models::SmtpTlsMode::StartTls,
+                        from_address: "alerts@example.com".to_owned(),
+                        username: Some("alerts".to_owned()),
+                        secret_id: Some(smtp_secret.id),
+                    },
+                )
+                .await
+                .is_err()
+        );
+
+        // Admin attaches smtp_credential secret
+        let saved = store
+            .update_smtp_settings(
+                &admin,
+                UpdateWorkspaceSmtpSettingsRequest {
+                    host: "smtp.example.com".to_owned(),
+                    port: 587,
+                    tls_mode: crate::models::SmtpTlsMode::StartTls,
+                    from_address: "alerts@example.com".to_owned(),
+                    username: Some("alerts".to_owned()),
+                    secret_id: Some(smtp_secret.id),
+                },
+            )
+            .await
+            .expect("admin saves smtp settings");
+        assert!(saved.configured);
+        assert_eq!(saved.secret_id, Some(smtp_secret.id));
+
+        // Operator cannot redirect host while secret is bound
+        assert!(
+            store
+                .update_smtp_settings(
+                    &operator,
+                    UpdateWorkspaceSmtpSettingsRequest {
+                        host: "evil.example.com".to_owned(),
+                        port: 587,
+                        tls_mode: crate::models::SmtpTlsMode::StartTls,
+                        from_address: "alerts@example.com".to_owned(),
+                        username: Some("alerts".to_owned()),
+                        secret_id: Some(smtp_secret.id),
+                    },
+                )
+                .await
+                .is_err()
+        );
+
+        // Deleting referenced smtp_credential secret must fail with Conflict
+        let del_err = store
+            .delete_secret(&admin, smtp_secret.id)
+            .await
+            .unwrap_err();
+        assert!(del_err.to_string().contains("smtp_settings"));
+
+        // Clearing SMTP settings releases the secret for deletion
+        let cleared = store.clear_smtp_settings(&admin).await.expect("clear smtp");
+        assert!(!cleared.configured);
+        store
+            .delete_secret(&admin, smtp_secret.id)
+            .await
+            .expect("secret deletable after smtp cleared");
+    }
+
+    #[tokio::test]
+    async fn smtp_delivery_enforces_ssrf_authenticates_retries_and_replays() {
+        use crate::models::{CreateNotificationChannelRequest, SmtpTlsMode};
+        use base64::Engine as _;
+        use unbak_core::SecretBytes;
+
+        let store = Arc::new(InMemoryStore::new());
+        let (admin, _, _) = create_admin_and_secret(&store).await;
+
+        let channel = store
+            .create_notification_channel(
+                &admin,
+                CreateNotificationChannelRequest {
+                    name: "Governance Email".to_owned(),
+                    kind: NotificationChannelKind::Email,
+                    url: String::new(),
+                    recipients: vec![
+                        "secops@example.com".to_owned(),
+                        "data-eng@example.com".to_owned(),
+                    ],
+                    events: vec![RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create email channel");
+
+        // 1. Unconfigured SMTP relay fails cleanly in 1 attempt
+        let unconfigured = send_test_notification(
+            store.as_ref(),
+            &channel,
+            Some(admin.id()),
+            admin.profile.username.clone(),
+            admin.primary_role_label(),
+            fast_loopback_smtp_config(),
+        )
+        .await;
+        assert_eq!(unconfigured.status, NotificationDeliveryStatus::Failed);
+        assert_eq!(unconfigured.attempts, 1);
+        assert!(
+            unconfigured
+                .error_detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("not configured")
+        );
+
+        // 2. Spawn mock SMTP server: first DATA returns 451 (transient retry), second returns 250 OK, third returns 250 OK (replay)
+        let (addr, captured, smtp_handle) = spawn_mock_smtp_server(vec![
+            "451 4.3.0 Temporary local problem".to_owned(),
+            "250 2.0.0 OK queued".to_owned(),
+            "250 2.0.0 OK replayed".to_owned(),
+        ])
+        .await;
+
+        store
+            .configure_startup_smtp_relay(
+                "127.0.0.1",
+                addr.port(),
+                SmtpTlsMode::StartTls,
+                "alerts@unbak.local",
+                Some("unbak-relay"),
+                Some(SecretBytes::new(b"s3cr3t-smtp-pw".to_vec())),
+            )
+            .await
+            .expect("configure smtp");
+
+        // 3. Strict ProbePolicy must block 127.0.0.1 BEFORE opening a socket
+        let mut strict_cfg = fast_loopback_smtp_config();
+        strict_cfg.probe_policy = ProbePolicy::strict();
+        let blocked = send_test_notification(
+            store.as_ref(),
+            &channel,
+            Some(admin.id()),
+            admin.profile.username.clone(),
+            admin.primary_role_label(),
+            strict_cfg,
+        )
+        .await;
+        assert_eq!(blocked.status, NotificationDeliveryStatus::Blocked);
+        assert_eq!(blocked.attempts, 1);
+        assert!(captured.lock().await.is_empty());
+
+        // 4. Live event delivery retries transient 451 and succeeds on attempt 2 with 250 OK
+        let shutdown = CancellationToken::new();
+        let event = test_event(RealtimeEventKind::RunFailed);
+        let delivered = deliver_to_channel(
+            store.as_ref(),
+            &channel,
+            &event,
+            false,
+            fast_loopback_smtp_config(),
+            &shutdown,
+        )
+        .await;
+        assert_eq!(delivered.status, NotificationDeliveryStatus::Delivered);
+        assert_eq!(delivered.http_status, Some(250));
+        assert_eq!(delivered.attempts, 2);
+        assert!(
+            delivered
+                .response_body_snippet
+                .as_deref()
+                .unwrap_or("")
+                .contains("250")
+        );
+
+        let msgs = captured.lock().await.clone();
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].mail_from.contains("alerts@unbak.local"));
+        assert_eq!(msgs[0].rcpt_to.len(), 2);
+        assert!(msgs[0].rcpt_to[0].contains("secops@example.com"));
+        assert!(msgs[0].rcpt_to[1].contains("data-eng@example.com"));
+        // Verify unwrapped SMTP AUTH PLAIN credential matches \0unbak-relay\0s3cr3t-smtp-pw
+        let expected_auth =
+            base64::engine::general_purpose::STANDARD.encode(b"\0unbak-relay\0s3cr3t-smtp-pw");
+        assert_eq!(msgs[0].auth_plain.as_deref(), Some(expected_auth.as_str()));
+        assert!(msgs[0].data.contains("text/plain"));
+        assert!(msgs[0].data.contains("text/html"));
+
+        // 5. Manual replay delivers again and links replayed_from_delivery_id
+        let replayed = replay_notification_delivery(
+            store.as_ref(),
+            &channel,
+            &delivered,
+            fast_loopback_smtp_config(),
+        )
+        .await
+        .expect("replay email delivery");
+        assert_eq!(replayed.status, NotificationDeliveryStatus::Delivered);
+        assert_eq!(replayed.http_status, Some(250));
+        assert_eq!(replayed.replayed_from_delivery_id, Some(delivered.id));
+        assert_eq!(captured.lock().await.len(), 2);
+
+        smtp_handle.abort();
     }
 }

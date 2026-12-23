@@ -21,8 +21,9 @@ use crate::models::{
     TestConnectionRequest, TestSinkRequest,
 };
 use crate::store::{
-    MetadataStore, allowed_credential_secret_purposes_for_target,
-    is_allowed_credential_secret_purpose_for_target, reject_credential_keys_in_config,
+    MetadataStore, allowed_credential_secret_purposes_for_target, connector_supports_ssh_tunnel,
+    is_allowed_credential_secret_purpose_for_target, is_allowed_ssh_tunnel_secret_purpose,
+    parse_ssh_tunnel_config, reject_credential_keys_in_config,
     validate_connection_config as validate_store_connection_config, validate_object_store_url,
 };
 
@@ -69,6 +70,21 @@ impl ProbePolicy {
             allow_loopback: true,
         }
     }
+
+    /// Network policy for a database or warehouse target reached strictly over an authenticated
+    /// SSH bastion tunnel.
+    ///
+    /// Permits private RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT
+    /// (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`) targets behind the bastion while keeping
+    /// link-local, cloud metadata (`169.254.0.0/16`, `fd00:ec2::254`), unspecified, multicast,
+    /// broadcast, reserved, and (unless enabled) loopback addresses strictly blocked.
+    #[must_use]
+    pub const fn for_tunneled_target(self) -> Self {
+        Self {
+            allow_private_networks: true,
+            allow_loopback: self.allow_loopback,
+        }
+    }
 }
 
 /// Result of control-plane-only pre-flight checks before dispatching a probe job to a worker.
@@ -84,7 +100,9 @@ pub struct PreflightOutcome {
 struct PreflightInput<'a> {
     target_kind: ProbeJobTargetKind,
     kind: &'a str,
+    config: &'a serde_json::Value,
     secret_id: Option<Uuid>,
+    ssh_tunnel_secret_id: Option<Uuid>,
     policy: ProbePolicy,
     can_read_keys: bool,
     config_step: ProbeStepResult,
@@ -99,7 +117,9 @@ async fn run_preflight_probe(
     let PreflightInput {
         target_kind,
         kind,
+        config,
         secret_id,
+        ssh_tunnel_secret_id,
         policy,
         can_read_keys,
         mut config_step,
@@ -107,10 +127,68 @@ async fn run_preflight_probe(
         target,
     } = input;
 
-    let mut steps = Vec::with_capacity(3 + usize::from(discovery_step.is_some()));
+    let mut steps = Vec::with_capacity(4 + usize::from(discovery_step.is_some()));
     config_step.name = "Configuration".to_owned();
-    let config_fatal = config_step.status == ProbeStepStatus::Fatal;
+    let mut config_fatal = config_step.status == ProbeStepStatus::Fatal;
     steps.push(config_step);
+
+    let ssh_tunnel = if config_fatal {
+        None
+    } else {
+        match parse_ssh_tunnel_config(config) {
+            Ok(Some(cfg)) => {
+                if !connector_supports_ssh_tunnel(target_kind, kind) {
+                    config_fatal = true;
+                    steps[0] = ProbeStepResult {
+                        name: "Configuration".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: format!(
+                            "SSH tunneling is only supported for `postgres` sources and `clickhouse` sinks (not `{kind}`)"
+                        ),
+                        hint: Some(
+                            "Set SSH Tunnel Method to No Tunnel for this connector kind."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(0),
+                    };
+                    None
+                } else {
+                    Some(cfg)
+                }
+            }
+            Ok(None) => {
+                if ssh_tunnel_secret_id.is_some() {
+                    config_fatal = true;
+                    steps[0] = ProbeStepResult {
+                        name: "Configuration".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: "`ssh_tunnel_secret_id` cannot be set when SSH tunneling is disabled (`ssh_tunnel_method` is `none`)"
+                            .to_owned(),
+                        hint: Some(
+                            "Select an SSH Tunnel Method or clear the SSH Tunnel Secret."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(0),
+                    };
+                }
+                None
+            }
+            Err(err) => {
+                config_fatal = true;
+                steps[0] = ProbeStepResult {
+                    name: "Configuration".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: err.to_string(),
+                    hint: Some(
+                        "Verify Tunnel Host, Tunnel Port, Tunnel User, and SHA256:<base64> Host Key Fingerprint."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(0),
+                };
+                None
+            }
+        }
+    };
 
     let secret_step =
         check_secret_reference(store, secret_id, target_kind, kind, can_read_keys).await;
@@ -121,27 +199,71 @@ async fn run_preflight_probe(
         steps.push(step);
     }
 
-    let mut ssrf_fatal = false;
+    let mut ssh_secret_fatal = false;
     if !config_fatal
-        && let Some(ProbeTarget { host, label }) = target
-        && let Err(rejection) = validate_probe_hostname_classified(&host, policy)
+        && ssh_tunnel.is_some()
+        && let Some(err_step) =
+            check_ssh_tunnel_secret_reference(store, ssh_tunnel_secret_id, can_read_keys).await
     {
-        ssrf_fatal = true;
-        steps.push(ProbeStepResult {
-            name: "TLS & Credentials".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: format!(
-                "Target `{label}` is blocked by SSRF policy ({})",
-                rejection.reason
-            ),
-            hint: Some(ssrf_rejection_hint(rejection.kind)),
-            latency_ms: Some(0),
-        });
+        ssh_secret_fatal = true;
+        steps.push(err_step);
+    }
+
+    let mut ssrf_fatal = false;
+    if !config_fatal {
+        if let Some(ref tunnel) = ssh_tunnel {
+            if !ssh_secret_fatal
+                && let Err(rejection) = validate_probe_hostname_classified(&tunnel.host, policy)
+            {
+                ssrf_fatal = true;
+                steps.push(ProbeStepResult {
+                    name: "SSH Tunnel".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!(
+                        "SSH bastion `{}:{}` is blocked by SSRF policy ({})",
+                        tunnel.host, tunnel.port, rejection.reason
+                    ),
+                    hint: Some(ssrf_rejection_hint(rejection.kind)),
+                    latency_ms: Some(0),
+                });
+            }
+            if !ssrf_fatal
+                && let Some(ProbeTarget { host, label }) = target
+                && let Err(rejection) =
+                    validate_probe_hostname_classified(&host, policy.for_tunneled_target())
+            {
+                ssrf_fatal = true;
+                steps.push(ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!(
+                        "Tunneled target `{label}` is blocked by SSRF policy ({})",
+                        rejection.reason
+                    ),
+                    hint: Some(ssrf_rejection_hint(rejection.kind)),
+                    latency_ms: Some(0),
+                });
+            }
+        } else if let Some(ProbeTarget { host, label }) = target
+            && let Err(rejection) = validate_probe_hostname_classified(&host, policy)
+        {
+            ssrf_fatal = true;
+            steps.push(ProbeStepResult {
+                name: "TLS & Credentials".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: format!(
+                    "Target `{label}` is blocked by SSRF policy ({})",
+                    rejection.reason
+                ),
+                hint: Some(ssrf_rejection_hint(rejection.kind)),
+                latency_ms: Some(0),
+            });
+        }
     }
 
     PreflightOutcome {
         steps,
-        has_fatal: config_fatal || secret_fatal || ssrf_fatal,
+        has_fatal: config_fatal || secret_fatal || ssh_secret_fatal || ssrf_fatal,
     }
 }
 
@@ -165,7 +287,9 @@ pub async fn preflight_connection_probe_for_user(
         PreflightInput {
             target_kind: ProbeJobTargetKind::Connection,
             kind: req.kind.as_str(),
+            config: &req.config,
             secret_id: req.secret_id,
+            ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
             policy,
             can_read_keys,
             config_step,
@@ -196,7 +320,9 @@ pub async fn preflight_sink_probe_for_user(
         PreflightInput {
             target_kind: ProbeJobTargetKind::Sink,
             kind: req.kind.as_str(),
+            config: &req.config,
             secret_id: req.secret_id,
+            ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
             policy,
             can_read_keys,
             config_step,
@@ -211,8 +337,22 @@ pub async fn preflight_sink_probe_for_user(
 /// leased and completed the probe job within the long-poll window.
 #[must_use]
 pub fn partial_timeout_response(
+    preflight_steps: Vec<ProbeStepResult>,
+    target_kind: ProbeJobTargetKind,
+    job_id: Uuid,
+    started: Instant,
+) -> ConnectionTestResponse {
+    partial_timeout_response_for_target(preflight_steps, target_kind, false, job_id, started)
+}
+
+/// Build a `Partial check` response when control-plane pre-flight passed but no active worker
+/// leased and completed the probe job within the long-poll window, optionally including a
+/// skipped `SSH Tunnel` step before `TLS & Credentials`.
+#[must_use]
+pub fn partial_timeout_response_for_target(
     mut preflight_steps: Vec<ProbeStepResult>,
     target_kind: ProbeJobTargetKind,
+    has_ssh_tunnel: bool,
     job_id: Uuid,
     started: Instant,
 ) -> ConnectionTestResponse {
@@ -227,6 +367,15 @@ pub fn partial_timeout_response(
         ),
         latency_ms: Some(elapsed_ms(started)),
     });
+    if has_ssh_tunnel {
+        preflight_steps.push(ProbeStepResult {
+            name: "SSH Tunnel".to_owned(),
+            status: ProbeStepStatus::Skipped,
+            message: "Skipped until an active worker leases this probe".to_owned(),
+            hint: None,
+            latency_ms: None,
+        });
+    }
     preflight_steps.push(ProbeStepResult {
         name: "TLS & Credentials".to_owned(),
         status: ProbeStepStatus::Skipped,
@@ -266,6 +415,19 @@ pub fn partial_leased_timeout_response(
     target_kind: ProbeJobTargetKind,
     started: Instant,
 ) -> ConnectionTestResponse {
+    partial_leased_timeout_response_for_target(job, preflight_steps, target_kind, false, started)
+}
+
+/// Build a lease-aware `Partial check` response when the long-poll window expired while an
+/// active worker holds the lease on `job`, optionally including a pending `SSH Tunnel` step.
+#[must_use]
+pub fn partial_leased_timeout_response_for_target(
+    job: ProbeJob,
+    preflight_steps: Vec<ProbeStepResult>,
+    target_kind: ProbeJobTargetKind,
+    has_ssh_tunnel: bool,
+    started: Instant,
+) -> ConnectionTestResponse {
     let elapsed = elapsed_ms(started);
     let mut steps = if job.steps.is_empty() {
         preflight_steps
@@ -290,6 +452,20 @@ pub fn partial_leased_timeout_response(
         ),
         latency_ms: Some(elapsed),
     });
+
+    if has_ssh_tunnel && !steps.iter().any(|s| s.name == "SSH Tunnel") {
+        let ssh_message = match owner_label {
+            Some(owner) => format!("Worker `{owner}` is establishing SSH bastion tunnel..."),
+            None => "Worker is establishing SSH bastion tunnel...".to_owned(),
+        };
+        steps.push(ProbeStepResult {
+            name: "SSH Tunnel".to_owned(),
+            status: ProbeStepStatus::Skipped,
+            message: ssh_message,
+            hint: None,
+            latency_ms: None,
+        });
+    }
 
     let has_tls = steps.iter().any(|s| s.name == "TLS & Credentials");
     if !has_tls {
@@ -948,6 +1124,74 @@ async fn check_secret_reference(
     }
 }
 
+async fn check_ssh_tunnel_secret_reference(
+    store: &dyn MetadataStore,
+    ssh_tunnel_secret_id: Option<Uuid>,
+    can_read_keys: bool,
+) -> Option<ProbeStepResult> {
+    let step_start = Instant::now();
+    let Some(id) = ssh_tunnel_secret_id else {
+        return Some(ProbeStepResult {
+            name: "SSH Tunnel".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "SSH tunneling requires an envelope-encrypted SSH Tunnel Secret (`ssh_tunnel_credential`)"
+                .to_owned(),
+            hint: Some(
+                "Select or create an `ssh_tunnel_credential` secret containing the bastion private key or password."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(step_start)),
+        });
+    };
+    match store.get_secret_metadata(id).await {
+        Ok(Some(found)) => {
+            if !is_allowed_ssh_tunnel_secret_purpose(&found.purpose) {
+                let message = if can_read_keys {
+                    format!(
+                        "SSH tunnel secret `{}` (v{}) has purpose `{}` which is not permitted; expected `ssh_tunnel_credential`",
+                        found.name, found.version, found.purpose
+                    )
+                } else {
+                    "Referenced SSH tunnel secret is not permitted; expected purpose `ssh_tunnel_credential`"
+                        .to_owned()
+                };
+                return Some(ProbeStepResult {
+                    name: "SSH Tunnel".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message,
+                    hint: Some(
+                        "Attach an envelope-encrypted secret with purpose `ssh_tunnel_credential`."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(step_start)),
+                });
+            }
+            None
+        }
+        Ok(None) => Some(ProbeStepResult {
+            name: "SSH Tunnel".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "SSH tunnel secret reference was not found in Keys".to_owned(),
+            hint: Some(
+                "Select an existing `ssh_tunnel_credential` secret or create one before testing."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(step_start)),
+        }),
+        Err(_) => Some(ProbeStepResult {
+            name: "SSH Tunnel".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "Unable to query metadata key store to verify SSH tunnel secret reference"
+                .to_owned(),
+            hint: Some(
+                "Retry the test or inspect control-plane server logs for metadata store errors."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(step_start)),
+        }),
+    }
+}
+
 /// Classification of an SSRF policy denial for generating targeted remediation hints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SsrfBlockKind {
@@ -1411,6 +1655,7 @@ mod tests {
                 "database": "claims"
             }),
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         };
         let pg_pre =
             preflight_connection_probe_for_user(&store, &pg_req, ProbePolicy::strict(), false)
@@ -1430,6 +1675,7 @@ mod tests {
             kind: "mssql-bak".to_owned(),
             config: json!({ "uri": "s3://synthetic-backups/sample.bak" }),
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         };
         let cloud_pre =
             preflight_connection_probe_for_user(&store, &cloud_req, ProbePolicy::strict(), false)
@@ -1449,6 +1695,7 @@ mod tests {
             kind: "mssql-bak".to_owned(),
             config: json!({ "uri": "sample.bak" }),
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         };
         let local_pre =
             preflight_connection_probe_for_user(&store, &local_req, ProbePolicy::strict(), false)
@@ -1693,6 +1940,7 @@ mod tests {
                 "catalog_url": "http://127.0.0.1:8181"
             }),
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         };
 
         let outcome =
@@ -1727,6 +1975,7 @@ mod tests {
                 "database": ""
             }),
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         };
         let sink_outcome =
             preflight_sink_probe_for_user(&store, &sink_req, ProbePolicy::strict(), false).await;
@@ -1750,6 +1999,7 @@ mod tests {
                 "endpoint": "http://127.0.0.1:9000"
             }),
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         };
         let conn_outcome =
             preflight_connection_probe_for_user(&store, &conn_req, ProbePolicy::strict(), false)
@@ -1780,6 +2030,7 @@ mod tests {
                 "endpoint_url": "https://s3.synthetic.example:9000"
             }),
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         };
         let res = preflight_connection_probe_for_user(
             &store,
@@ -1805,6 +2056,7 @@ mod tests {
                 "endpoint_url": "http://127.0.0.1:9000"
             }),
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         };
         let res = preflight_connection_probe_for_user(
             &store,
@@ -1824,6 +2076,7 @@ mod tests {
                 "endpoint_url": "http://127.0.0.1:9001"
             }),
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         };
         let res =
             preflight_connection_probe_for_user(&store, &conn_alias, ProbePolicy::strict(), false)
@@ -1846,6 +2099,7 @@ mod tests {
                 "endpoint": "not-a-valid-url"
             }),
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         };
         let res = preflight_sink_probe_for_user(
             &store,
@@ -1869,6 +2123,7 @@ mod tests {
                 "endpoint_url": "http://127.0.0.1:9002"
             }),
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         };
         let res = preflight_sink_probe_for_user(
             &store,
@@ -1899,6 +2154,7 @@ mod tests {
                 "endpoint_url": "ftp://invalid.example:21"
             }),
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         };
         let mssql_res =
             preflight_connection_probe_for_user(&store, &mssql_req, ProbePolicy::strict(), false)
@@ -1927,6 +2183,7 @@ mod tests {
                 "catalog_uri": "invalid-catalog"
             }),
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         };
         let iceberg_cat_res =
             preflight_sink_probe_for_user(&store, &iceberg_cat_req, ProbePolicy::strict(), false)
@@ -1955,6 +2212,7 @@ mod tests {
                 "endpoint": "ftp://invalid.example:9000"
             }),
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         };
         let iceberg_ep_res =
             preflight_sink_probe_for_user(&store, &iceberg_ep_req, ProbePolicy::strict(), false)
@@ -1971,6 +2229,241 @@ mod tests {
             Some(
                 "Specify an endpoint like https://s3.example.com:9000 or leave blank for default cloud endpoints."
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn ssh_tunnel_preflight_enforces_bastion_ssrf_and_permits_private_db_targets() {
+        use crate::auth::AuthUser;
+        use crate::models::{CreateSecretRequest, Role};
+        use crate::store::NewUser;
+
+        let store = InMemoryStore::new();
+        let profile = store
+            .create_user(NewUser {
+                username: "test-admin".to_owned(),
+                display_name: "Test Admin".to_owned(),
+                password_hash: "not-used".to_owned(),
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create admin");
+        let admin = AuthUser { profile };
+        let ssh_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "prod-bastion-ssh".to_owned(),
+                    purpose: "ssh_tunnel_credential".to_owned(),
+                    kek_id: None,
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create ssh tunnel secret");
+        let wrong_purpose_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "pg-cred-only".to_owned(),
+                    purpose: "connection_credential".to_owned(),
+                    kek_id: None,
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create pg secret");
+
+        let valid_fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        // 1. Public bastion + private RFC 1918 PostgreSQL host passes preflight under strict policy.
+        let ok_req = TestConnectionRequest {
+            name: Some("prod-pg".to_owned()),
+            kind: "postgres".to_owned(),
+            config: json!({
+                "host": "10.42.9.15",
+                "port": 5432,
+                "database": "claims_prod",
+                "ssh_tunnel_method": "ssh_key",
+                "ssh_tunnel_host": "bastion.prod.example.com",
+                "ssh_tunnel_port": 22,
+                "ssh_tunnel_user": "unbak-tunnel",
+                "ssh_tunnel_host_key_fingerprint": valid_fp
+            }),
+            secret_id: Some(wrong_purpose_secret.id),
+            ssh_tunnel_secret_id: Some(ssh_secret.id),
+        };
+        let ok_res =
+            preflight_connection_probe_for_user(&store, &ok_req, ProbePolicy::strict(), true).await;
+        assert!(
+            !ok_res.has_fatal,
+            "expected tunneled RFC 1918 target to pass preflight, got {:?}",
+            ok_res.steps
+        );
+
+        // 2. Private bastion host is strictly blocked under ProbePolicy::strict() with Fatal SSH Tunnel step.
+        let blocked_bastion_req = TestConnectionRequest {
+            name: Some("bad-bastion".to_owned()),
+            kind: "postgres".to_owned(),
+            config: json!({
+                "host": "10.42.9.15",
+                "port": 5432,
+                "database": "claims_prod",
+                "ssh_tunnel_method": "ssh_key",
+                "ssh_tunnel_host": "10.0.0.5",
+                "ssh_tunnel_port": 22,
+                "ssh_tunnel_user": "unbak-tunnel",
+                "ssh_tunnel_host_key_fingerprint": valid_fp
+            }),
+            secret_id: Some(wrong_purpose_secret.id),
+            ssh_tunnel_secret_id: Some(ssh_secret.id),
+        };
+        let blocked_bastion_res = preflight_connection_probe_for_user(
+            &store,
+            &blocked_bastion_req,
+            ProbePolicy::strict(),
+            true,
+        )
+        .await;
+        assert!(blocked_bastion_res.has_fatal);
+        assert!(
+            blocked_bastion_res
+                .steps
+                .iter()
+                .any(|s| s.name == "SSH Tunnel" && s.status == ProbeStepStatus::Fatal),
+            "expected fatal SSH Tunnel SSRF step, got {:?}",
+            blocked_bastion_res.steps
+        );
+
+        // 3. Cloud metadata target (169.254.169.254) stays blocked even over an authenticated SSH tunnel.
+        let metadata_req = TestSinkRequest {
+            name: Some("bad-meta-ch".to_owned()),
+            kind: "clickhouse".to_owned(),
+            object_store_url: None,
+            config: json!({
+                "endpoint": "http://169.254.169.254:8123",
+                "database": "analytics",
+                "ssh_tunnel_method": "password",
+                "ssh_tunnel_host": "bastion.prod.example.com",
+                "ssh_tunnel_port": 22,
+                "ssh_tunnel_user": "unbak-tunnel",
+                "ssh_tunnel_host_key_fingerprint": valid_fp
+            }),
+            secret_id: None,
+            ssh_tunnel_secret_id: Some(ssh_secret.id),
+        };
+        let metadata_res =
+            preflight_sink_probe_for_user(&store, &metadata_req, ProbePolicy::strict(), true).await;
+        assert!(metadata_res.has_fatal);
+        assert!(
+            metadata_res
+                .steps
+                .iter()
+                .any(|s| s.name == "TLS & Credentials" && s.status == ProbeStepStatus::Fatal),
+            "expected metadata target to remain blocked, got {:?}",
+            metadata_res.steps
+        );
+
+        // 4. Plaintext passphrase / ssh_key in config JSON is rejected by ADR 0008.
+        let plaintext_req = TestConnectionRequest {
+            name: Some("plaintext-key".to_owned()),
+            kind: "postgres".to_owned(),
+            config: json!({
+                "host": "10.42.9.15",
+                "port": 5432,
+                "database": "claims_prod",
+                "ssh_tunnel_method": "ssh_key",
+                "ssh_tunnel_host": "bastion.prod.example.com",
+                "ssh_tunnel_port": 22,
+                "ssh_tunnel_user": "unbak-tunnel",
+                "ssh_tunnel_host_key_fingerprint": valid_fp,
+                "passphrase": "leaked"
+            }),
+            secret_id: None,
+            ssh_tunnel_secret_id: Some(ssh_secret.id),
+        };
+        let plaintext_res = preflight_connection_probe_for_user(
+            &store,
+            &plaintext_req,
+            ProbePolicy::strict(),
+            true,
+        )
+        .await;
+        assert!(plaintext_res.has_fatal);
+        assert_eq!(plaintext_res.steps[0].name, "Configuration");
+        assert_eq!(plaintext_res.steps[0].status, ProbeStepStatus::Fatal);
+
+        // 5. Wrong-purpose SSH tunnel secret is rejected.
+        let bad_purpose_req = TestConnectionRequest {
+            ssh_tunnel_secret_id: Some(wrong_purpose_secret.id),
+            ..ok_req.clone()
+        };
+        let bad_purpose_res = preflight_connection_probe_for_user(
+            &store,
+            &bad_purpose_req,
+            ProbePolicy::strict(),
+            true,
+        )
+        .await;
+        assert!(bad_purpose_res.has_fatal);
+        assert!(
+            bad_purpose_res
+                .steps
+                .iter()
+                .any(|s| s.name == "SSH Tunnel" && s.status == ProbeStepStatus::Fatal)
+        );
+
+        // 6. SecretTargetBinding & target_endpoint_changed detect bastion host, port, or fingerprint changes.
+        let cfg_a = ok_req.config.clone();
+        let mut cfg_b = cfg_a.clone();
+        cfg_b["ssh_tunnel_host_key_fingerprint"] =
+            json!("SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
+        assert!(crate::store::target_endpoint_changed(
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            None,
+            &cfg_a,
+            "postgres",
+            None,
+            &cfg_b,
+        ));
+        let mut cfg_c = cfg_a.clone();
+        cfg_c["ssh_tunnel_port"] = json!(2222);
+        assert!(crate::store::target_endpoint_changed(
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            None,
+            &cfg_a,
+            "postgres",
+            None,
+            &cfg_c,
+        ));
+
+        // 7. partial_timeout_response_for_target emits SSH Tunnel before TLS & Credentials.
+        let timeout_resp = partial_timeout_response_for_target(
+            ok_res.steps,
+            ProbeJobTargetKind::Connection,
+            true,
+            Uuid::new_v4(),
+            Instant::now(),
+        );
+        let ssh_idx = timeout_resp
+            .steps
+            .iter()
+            .position(|s| s.name == "SSH Tunnel")
+            .expect("SSH Tunnel step");
+        let tls_idx = timeout_resp
+            .steps
+            .iter()
+            .position(|s| s.name == "TLS & Credentials")
+            .expect("TLS & Credentials step");
+        assert!(
+            ssh_idx < tls_idx,
+            "SSH Tunnel must precede TLS & Credentials"
         );
     }
 }

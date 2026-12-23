@@ -258,6 +258,11 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       ];
     case 'notification_delivery_recorded':
       return [opTarget(['notifications', 'deliveries']), auditTarget()];
+    case 'worker_fleet_updated':
+      return [
+        opTarget(['system', 'status'], { exact: true, immediate: true }),
+        opTarget(['system', 'workers'], { exact: true, immediate: true }),
+      ];
   }
 }
 
