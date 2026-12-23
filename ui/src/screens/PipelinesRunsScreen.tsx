@@ -437,9 +437,15 @@ export function PipelinesRunsScreen({
   const [endDate, setEndDate] = useState('');
   const [lookupId, setLookupId] = useState('');
   const [submittedLookupId, setSubmittedLookupId] = useState<string | null>(null);
+  const [pendingLookupSubmit, setPendingLookupSubmit] = useState(false);
   const [lookupFeedback, setLookupFeedback] = useState<string | null>(null);
   const [localSelectedRunId, setLocalSelectedRunId] = useState<string | null>(null);
   const [pinnedRunId, setPinnedRunId] = useState<string | null>(null);
+  const [pendingAutoSelect, setPendingAutoSelect] = useState<{
+    id: number;
+    runId: string;
+  } | null>(null);
+  const lastAutoSelectedIdRef = useRef(0);
 
   const trimmedLookupId = lookupId.trim();
   const debouncedRunSearch = useDebouncedValue(trimmedLookupId, {
@@ -474,6 +480,56 @@ export function PipelinesRunsScreen({
   const runsRangeEnd = Math.min(effectiveRunsOffset + allFetchedRuns.length, totalRuns);
   const visibleRuns = allFetchedRuns;
 
+  const isLookupSearching =
+    Boolean(trimmedLookupId) &&
+    (trimmedLookupId !== debouncedRunSearch || runsQuery.isFetching || runsQuery.isPlaceholderData);
+  const isLookupQuerySettled =
+    canReadCatalog &&
+    !dateRangeInvalid &&
+    Boolean(submittedLookupId) &&
+    trimmedLookupId === submittedLookupId &&
+    debouncedRunSearch === submittedLookupId &&
+    !runsQuery.isFetching &&
+    !runsQuery.isPlaceholderData &&
+    (runsQuery.isSuccess || runsQuery.isError);
+
+  if (pendingLookupSubmit && isLookupQuerySettled && submittedLookupId) {
+    setPendingLookupSubmit(false);
+    if (runsQuery.isError) {
+      setLookupFeedback(null);
+    } else {
+      const onlyMatch = visibleRuns[0];
+      if (totalRuns === 1 && onlyMatch) {
+        setLookupFeedback(null);
+        setPinnedRunId(onlyMatch.id);
+        if (!onSelectRun) {
+          setLocalSelectedRunId(onlyMatch.id);
+        } else {
+          setPendingAutoSelect((prev) => ({
+            id: (prev?.id ?? 0) + 1,
+            runId: onlyMatch.id,
+          }));
+        }
+      } else if (totalRuns > 1) {
+        setLookupFeedback(
+          `Multiple runs (${totalRuns}) match "${submittedLookupId}". Select a row from the table below or enter a full run UUID.`,
+        );
+      } else {
+        setLookupFeedback(
+          `No runs match "${submittedLookupId}". Adjust your search or enter a full run UUID.`,
+        );
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (!pendingAutoSelect || pendingAutoSelect.id === lastAutoSelectedIdRef.current) {
+      return;
+    }
+    lastAutoSelectedIdRef.current = pendingAutoSelect.id;
+    onSelectRun?.(pendingAutoSelect.runId);
+  }, [pendingAutoSelect, onSelectRun]);
+
   const hasActiveFilters = Boolean(
     pipelineFilter || statusFilter || startDate || endDate || trimmedLookupId,
   );
@@ -481,6 +537,7 @@ export function PipelinesRunsScreen({
     setPinnedRunId(null);
     setLookupFeedback(null);
     setSubmittedLookupId(null);
+    setPendingLookupSubmit(false);
     updatePipelineFilter('');
     setStatusFilter('');
     setStartDate('');
@@ -544,12 +601,14 @@ export function PipelinesRunsScreen({
   const selectRunFromTable = (runId: string) => {
     setPinnedRunId(null);
     setLookupFeedback(null);
+    setPendingLookupSubmit(false);
     selectRun(runId);
   };
 
   const selectNewRun = (runId: string) => {
     setPinnedRunId(runId);
     setLookupFeedback(null);
+    setPendingLookupSubmit(false);
     selectRun(runId);
   };
 
@@ -558,20 +617,36 @@ export function PipelinesRunsScreen({
     const trimmed = lookupId.trim();
     if (!trimmed) {
       setLookupFeedback(null);
+      setPendingLookupSubmit(false);
       return;
     }
     const candidateUuid = trimmed.replace(/^run-/i, '');
     if (UUID_PATTERN.test(candidateUuid)) {
       setLookupFeedback(null);
+      setPendingLookupSubmit(false);
       selectNewRun(candidateUuid.toLowerCase());
       return;
     }
-    if (trimmed !== debouncedRunSearch || runsQuery.isFetching) {
+    if (dateRangeInvalid) {
+      setLookupFeedback(null);
+      setPendingLookupSubmit(false);
+      return;
+    }
+    if (
+      trimmed !== debouncedRunSearch ||
+      runsQuery.isFetching ||
+      runsQuery.isPlaceholderData ||
+      runsQuery.isPending
+    ) {
       setSubmittedLookupId(trimmed);
+      setPendingLookupSubmit(true);
       setRunsOffset(0);
-      setLookupFeedback(
-        `Searching full run history for "${trimmed}"… Select a matching row below once results load, or enter a full run UUID.`,
-      );
+      setLookupFeedback(null);
+      return;
+    }
+    setPendingLookupSubmit(false);
+    if (runsQuery.isError) {
+      setLookupFeedback(null);
       return;
     }
     const onlyMatch = visibleRuns[0];
@@ -1520,6 +1595,7 @@ export function PipelinesRunsScreen({
               value={startDate}
               onChange={(e) => {
                 setPinnedRunId(null);
+                setPendingLookupSubmit(false);
                 setStartDate(e.target.value);
                 setRunsOffset(0);
               }}
@@ -1535,6 +1611,7 @@ export function PipelinesRunsScreen({
               value={endDate}
               onChange={(e) => {
                 setPinnedRunId(null);
+                setPendingLookupSubmit(false);
                 setEndDate(e.target.value);
                 setRunsOffset(0);
               }}
@@ -1545,6 +1622,7 @@ export function PipelinesRunsScreen({
               value={pipelineFilter}
               onChange={(e) => {
                 setPinnedRunId(null);
+                setPendingLookupSubmit(false);
                 updatePipelineFilter(e.target.value);
               }}
               className="h-8 rounded-lg px-2.5 text-xs min-w-[150px]"
@@ -1561,6 +1639,7 @@ export function PipelinesRunsScreen({
               value={statusFilter}
               onChange={(e) => {
                 setPinnedRunId(null);
+                setPendingLookupSubmit(false);
                 setStatusFilter(e.target.value as RunStatus | '');
                 setRunsOffset(0);
               }}
@@ -1592,6 +1671,7 @@ export function PipelinesRunsScreen({
                     setPinnedRunId(null);
                     setLookupFeedback(null);
                     setSubmittedLookupId(null);
+                    setPendingLookupSubmit(false);
                     setLookupId(e.target.value);
                     setRunsOffset(0);
                   }}
@@ -1606,6 +1686,7 @@ export function PipelinesRunsScreen({
                       setPinnedRunId(null);
                       setLookupFeedback(null);
                       setSubmittedLookupId(null);
+                      setPendingLookupSubmit(false);
                       setLookupId('');
                       setRunsOffset(0);
                     }}
@@ -1633,26 +1714,46 @@ export function PipelinesRunsScreen({
           </div>
         </div>
 
-        {!dateRangeInvalid && (trimmedLookupId || lookupFeedback) && (
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
-            {lookupFeedback && (
-              <div
-                role="status"
-                aria-live="polite"
-                className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-amber-900 flex items-center gap-1.5"
-              >
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
-                <span>{lookupFeedback}</span>
-              </div>
-            )}
-            {trimmedLookupId && (
-              <p role="status" aria-live="polite" className="ml-auto text-slate-600">
-                Searching full run history for{' '}
-                <span className="font-mono text-slate-900">{trimmedLookupId}</span>
-              </p>
-            )}
-          </div>
-        )}
+        {!dateRangeInvalid &&
+          ((Boolean(trimmedLookupId) && (isLookupSearching || runsQuery.isSuccess)) ||
+            (Boolean(lookupFeedback) && !runsQuery.isError)) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
+              {lookupFeedback && !runsQuery.isError && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-amber-900 flex items-center gap-1.5"
+                >
+                  <AlertTriangle
+                    className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                    aria-hidden="true"
+                  />
+                  <span>{lookupFeedback}</span>
+                </div>
+              )}
+              {trimmedLookupId && (isLookupSearching || runsQuery.isSuccess) && (
+                <p role="status" aria-live="polite" className="ml-auto text-slate-600">
+                  {isLookupSearching ? (
+                    <>
+                      Searching full run history for{' '}
+                      <span className="font-mono text-slate-900">{trimmedLookupId}</span>…
+                    </>
+                  ) : totalRuns === 0 ? (
+                    <>
+                      No matching runs for{' '}
+                      <span className="font-mono text-slate-900">{trimmedLookupId}</span>
+                    </>
+                  ) : (
+                    <>
+                      Showing {totalRuns.toLocaleString()} matching{' '}
+                      {totalRuns === 1 ? 'run' : 'runs'} for{' '}
+                      <span className="font-mono text-slate-900">{trimmedLookupId}</span>
+                    </>
+                  )}
+                </p>
+              )}
+            </div>
+          )}
 
         {dateRangeInvalid && (
           <div
