@@ -23,9 +23,9 @@ use unbak_server::{
 };
 use unbak_types::{LogicalType, NativeType};
 use unbak_worker::{
-    DiscoveryLeaseClient, HttpLeaseClient, UNIFORM_LOCAL_SOURCE_ERROR, WorkerConfig, WorkerRunner,
-    discover_and_classify_source, discover_and_classify_source_with_concurrency,
-    poll_discovery_once,
+    DEFAULT_DISCOVERY_TABLE_CONCURRENCY, DiscoveryLeaseClient, DiscoveryOptions, HttpLeaseClient,
+    UNIFORM_LOCAL_SOURCE_ERROR, WorkerConfig, WorkerRunner,
+    discover_and_classify_source_with_concurrency, poll_discovery_once_with_options,
 };
 
 #[tokio::test]
@@ -109,7 +109,7 @@ async fn worker_leases_and_completes_discovery_and_sanitizes_failures_against_li
         .expect("expected leased job");
     assert_eq!(leased.job.id, pg_job.id);
 
-    // Run real `discover_and_classify_source` against a populated `PostgresSource` with synthetic
+    // Run real `discover_and_classify_source_with_concurrency` against a populated `PostgresSource` with synthetic
     // PHI columns so `unbak-classify` + `SampleMasker` run under `ByteBudget`.
     let mut backend = InMemoryPostgresBackend::new();
     let table_meta = TableMeta {
@@ -175,12 +175,13 @@ async fn worker_leases_and_completes_discovery_and_sanitizes_failures_against_li
         Arc::clone(&budget),
         CancellationToken::new(),
     );
-    let complete_req = discover_and_classify_source(
+    let complete_req = discover_and_classify_source_with_concurrency(
         &ctx,
         "worker-local-1",
         &leased.connection,
         &pg_source,
         &leased.custom_rule_packs,
+        DEFAULT_DISCOVERY_TABLE_CONCURRENCY,
     )
     .await
     .expect("discover and classify");
@@ -250,7 +251,7 @@ async fn worker_leases_and_completes_discovery_and_sanitizes_failures_against_li
     assert!(!suggestions_json.contains("alex.synthetic@example.invalid"));
 
     // 5. Register a `first-run-bak` connection with a missing relative path inside a configured
-    // backup root and verify `poll_discovery_once` marks the job failed with the uniform sanitized
+    // backup root and verify `poll_discovery_once_with_options` marks the job failed with the uniform sanitized
     // error message.
     let backup_root =
         std::env::temp_dir().join(format!("unbak-discovery-e2e-{}", uuid::Uuid::new_v4()));
@@ -283,16 +284,19 @@ async fn worker_leases_and_completes_discovery_and_sanitizes_failures_against_li
         .expect("enqueue bak");
     assert_eq!(bad_resp.status(), reqwest::StatusCode::ACCEPTED);
 
-    let handled = poll_discovery_once(
+    let handled = poll_discovery_once_with_options(
         &lease_client,
         "worker-local-1",
         60,
         Arc::clone(&budget),
         CancellationToken::new(),
-        Some(&backup_root),
+        DiscoveryOptions {
+            allowed_backup_dir: Some(&backup_root),
+            table_concurrency: None,
+        },
     )
     .await
-    .expect("poll_discovery_once");
+    .expect("poll_discovery_once_with_options");
     assert!(handled);
 
     let bak_jobs: Vec<DiscoveryJob> = http
@@ -396,12 +400,13 @@ async fn worker_leases_and_completes_discovery_and_sanitizes_failures_against_li
         tiny_budget,
         CancellationToken::new(),
     );
-    let budget_err = discover_and_classify_source(
+    let budget_err = discover_and_classify_source_with_concurrency(
         &tiny_ctx,
         "worker-local-1",
         &leased.connection,
         &pg_source,
         &[],
+        DEFAULT_DISCOVERY_TABLE_CONCURRENCY,
     )
     .await;
     assert!(
@@ -557,16 +562,19 @@ async fn local_backup_confinement_blocks_traversal_symlink_fifo_and_oracle_end_t
             .expect("enqueue");
         assert_eq!(enq.status(), reqwest::StatusCode::ACCEPTED);
 
-        let handled = poll_discovery_once(
+        let handled = poll_discovery_once_with_options(
             &lease_client,
             "worker-confine-1",
             60,
             Arc::clone(&budget),
             CancellationToken::new(),
-            Some(&backups_dir),
+            DiscoveryOptions {
+                allowed_backup_dir: Some(&backups_dir),
+                table_concurrency: None,
+            },
         )
         .await
-        .expect("poll_discovery_once");
+        .expect("poll_discovery_once_with_options");
         assert!(handled);
 
         let jobs: Vec<DiscoveryJob> = http
@@ -623,16 +631,19 @@ async fn local_backup_confinement_blocks_traversal_symlink_fifo_and_oracle_end_t
         .await
         .expect("enqueue");
     assert_eq!(enq.status(), reqwest::StatusCode::ACCEPTED);
-    let handled = poll_discovery_once(
+    let handled = poll_discovery_once_with_options(
         &lease_client,
         "worker-no-root-1",
         60,
         Arc::clone(&budget),
         CancellationToken::new(),
-        None,
+        DiscoveryOptions {
+            allowed_backup_dir: None,
+            table_concurrency: None,
+        },
     )
     .await
-    .expect("poll_discovery_once without root");
+    .expect("poll_discovery_once_with_options without root");
     assert!(handled);
     let no_root_jobs: Vec<DiscoveryJob> = http
         .get(format!(
@@ -681,16 +692,19 @@ async fn local_backup_confinement_blocks_traversal_symlink_fifo_and_oracle_end_t
         .await
         .expect("enqueue s3");
     assert_eq!(enq_s3.status(), reqwest::StatusCode::ACCEPTED);
-    let handled_s3 = poll_discovery_once(
+    let handled_s3 = poll_discovery_once_with_options(
         &lease_client,
         "worker-s3-1",
         60,
         Arc::clone(&budget),
         CancellationToken::new(),
-        Some(&backups_dir),
+        DiscoveryOptions {
+            allowed_backup_dir: Some(&backups_dir),
+            table_concurrency: None,
+        },
     )
     .await
-    .expect("poll_discovery_once for s3");
+    .expect("poll_discovery_once_with_options for s3");
     assert!(handled_s3);
     let s3_jobs: Vec<DiscoveryJob> = http
         .get(format!(
@@ -907,12 +921,13 @@ async fn discovery_dispatches_enabled_custom_rule_packs_alongside_builtins() {
         budget,
         CancellationToken::new(),
     );
-    let complete_req = discover_and_classify_source(
+    let complete_req = discover_and_classify_source_with_concurrency(
         &ctx,
         "worker-custom-rules-1",
         &leased.connection,
         &pg_source,
         &leased.custom_rule_packs,
+        DEFAULT_DISCOVERY_TABLE_CONCURRENCY,
     )
     .await
     .expect("discover and classify");
@@ -1193,12 +1208,13 @@ async fn process_leased_discovery_sends_heartbeats_during_wide_table_classificat
         CancellationToken::new(),
         move |wid, conn, custom_packs, b, c| async move {
             let ctx = Ctx::new(RunId::new("wide-heartbeat-test"), b, c);
-            let res = discover_and_classify_source(
+            let res = discover_and_classify_source_with_concurrency(
                 &ctx,
                 &wid,
                 &conn,
                 source_for_exec.as_ref(),
                 &custom_packs,
+                DEFAULT_DISCOVERY_TABLE_CONCURRENCY,
             )
             .await;
             during_for_exec.store(
@@ -1356,15 +1372,22 @@ async fn discover_and_classify_source_aborts_on_cancellation_during_wide_classif
     let cancel_trigger = cancel.clone();
     let canceller = tokio::spawn(async move {
         sampling_done.notified().await;
-        // Yield so discover_and_classify_source enters spawn_blocking before cancelling.
+        // Yield so discover_and_classify_source_with_concurrency enters spawn_blocking before cancelling.
         tokio::task::yield_now().await;
         tokio::task::yield_now().await;
         cancel_trigger.cancel();
     });
 
-    let err = discover_and_classify_source(&ctx, "worker-cancel-wide", &conn, &source, &[])
-        .await
-        .expect_err("cancellation during wide classification must abort discovery");
+    let err = discover_and_classify_source_with_concurrency(
+        &ctx,
+        "worker-cancel-wide",
+        &conn,
+        &source,
+        &[],
+        DEFAULT_DISCOVERY_TABLE_CONCURRENCY,
+    )
+    .await
+    .expect_err("cancellation during wide classification must abort discovery");
 
     canceller.await.expect("canceller task");
     assert!(
@@ -1408,9 +1431,16 @@ async fn discover_and_classify_source_releases_byte_budget_sequentially_per_tabl
         Arc::clone(&probe_budget),
         CancellationToken::new(),
     );
-    discover_and_classify_source(&probe_ctx, "worker-seq-probe", &conn, &probe_source, &[])
-        .await
-        .expect("single-table probe discovery");
+    discover_and_classify_source_with_concurrency(
+        &probe_ctx,
+        "worker-seq-probe",
+        &conn,
+        &probe_source,
+        &[],
+        DEFAULT_DISCOVERY_TABLE_CONCURRENCY,
+    )
+    .await
+    .expect("single-table probe discovery");
     let single_table_peak = probe_budget.stats().peak_in_use;
     assert!(single_table_peak > 0);
     assert_eq!(probe_budget.stats().in_use, 0);
@@ -1433,10 +1463,16 @@ async fn discover_and_classify_source_releases_byte_budget_sequentially_per_tabl
         CancellationToken::new(),
     );
 
-    let completed =
-        discover_and_classify_source(&multi_ctx, "worker-seq-budget", &conn, &multi_source, &[])
-            .await
-            .expect("sequential per-table ByteBudget release must succeed under single-table cap");
+    let completed = discover_and_classify_source_with_concurrency(
+        &multi_ctx,
+        "worker-seq-budget",
+        &conn,
+        &multi_source,
+        &[],
+        DEFAULT_DISCOVERY_TABLE_CONCURRENCY,
+    )
+    .await
+    .expect("sequential per-table ByteBudget release must succeed under single-table cap");
     assert_eq!(completed.tables.len(), 4);
     assert!(
         tight_budget.stats().peak_in_use <= single_table_peak,

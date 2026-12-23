@@ -6,15 +6,17 @@
 //! zeroizing [`unbak_core::SecretBytes`] buffers, runs the bounded probe, and drops
 //! all plaintext material immediately on completion.
 
+use std::error::Error as StdError;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use hmac::{Hmac, KeyInit, Mac};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use sha2::{Digest, Sha256};
@@ -70,6 +72,105 @@ const UNIFORM_LOCAL_PROBE_ERROR: &str =
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Process-wide parsed WebPKI root store shared across all worker probes.
+static WEBPKI_ROOT_STORE: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+
+fn shared_webpki_root_store() -> Arc<RootCertStore> {
+    Arc::clone(WEBPKI_ROOT_STORE.get_or_init(|| {
+        let mut roots = RootCertStore::empty();
+        let _ = roots
+            .add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+        Arc::new(roots)
+    }))
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ProbeSsrfDnsError {
+    #[error("{0}")]
+    Blocked(String),
+    #[error("{0}")]
+    Transient(String),
+}
+
+struct ProbeSsrfResolver {
+    policy: ProbePolicy,
+}
+
+impl ProbeSsrfResolver {
+    const fn new(policy: ProbePolicy) -> Self {
+        Self { policy }
+    }
+}
+
+impl Resolve for ProbeSsrfResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let raw_host = name.as_str().to_owned();
+        let policy = self.policy;
+
+        Box::pin(async move {
+            if let Err(rej) = validate_probe_hostname_classified(&raw_host, policy) {
+                return Err(Box::new(ProbeSsrfDnsError::Blocked(format!(
+                    "target blocked by SSRF policy ({})",
+                    rej.reason
+                ))) as Box<dyn StdError + Send + Sync>);
+            }
+
+            let host = raw_host
+                .trim()
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or_else(|| raw_host.trim());
+
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                if let Err(rej) = validate_probe_ip_classified(ip, policy) {
+                    return Err(Box::new(ProbeSsrfDnsError::Blocked(format!(
+                        "resolved address blocked by SSRF policy ({})",
+                        rej.reason
+                    ))) as Box<dyn StdError + Send + Sync>);
+                }
+                let addrs: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                return Ok(addrs);
+            }
+
+            let resolved: Vec<SocketAddr> =
+                match timeout(Duration::from_secs(10), lookup_host((host, 0))).await {
+                    Ok(Ok(addrs)) => addrs.collect(),
+                    Ok(Err(err)) => {
+                        return Err(Box::new(ProbeSsrfDnsError::Transient(format!(
+                            "DNS resolution failed ({})",
+                            err.kind()
+                        )))
+                            as Box<dyn StdError + Send + Sync>);
+                    }
+                    Err(_) => {
+                        return Err(Box::new(ProbeSsrfDnsError::Transient(
+                            "DNS resolution timed out".to_owned(),
+                        ))
+                            as Box<dyn StdError + Send + Sync>);
+                    }
+                };
+
+            if resolved.is_empty() {
+                return Err(Box::new(ProbeSsrfDnsError::Transient(
+                    "DNS resolution returned no addresses".to_owned(),
+                )) as Box<dyn StdError + Send + Sync>);
+            }
+
+            for addr in &resolved {
+                if let Err(rej) = validate_probe_ip_classified(addr.ip(), policy) {
+                    return Err(Box::new(ProbeSsrfDnsError::Blocked(format!(
+                        "resolved address blocked by SSRF policy ({})",
+                        rej.reason
+                    ))) as Box<dyn StdError + Send + Sync>);
+                }
+            }
+
+            let addrs: Addrs = Box::new(resolved.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 /// Runtime dependencies and security policy for worker-side authenticated probes.
 #[derive(Clone)]
 pub struct WorkerProbeRuntime {
@@ -83,6 +184,10 @@ pub struct WorkerProbeRuntime {
     semaphore: Arc<Semaphore>,
     /// Optional additional trusted TLS root certificates (primarily for integration tests).
     custom_root_certs: Vec<CertificateDer<'static>>,
+    /// Lazily initialized shared TLS client configuration reused across probes.
+    cached_tls_config: Arc<OnceLock<std::result::Result<Arc<ClientConfig>, String>>>,
+    /// Lazily initialized shared SSRF-validating HTTP client reused across probes.
+    cached_http_client: Arc<OnceLock<std::result::Result<reqwest::Client, String>>>,
 }
 
 impl fmt::Debug for WorkerProbeRuntime {
@@ -112,6 +217,8 @@ impl WorkerProbeRuntime {
             allowed_backup_dir,
             semaphore: Arc::new(Semaphore::new(max_concurrent_probes.max(1))),
             custom_root_certs: Vec::new(),
+            cached_tls_config: Arc::new(OnceLock::new()),
+            cached_http_client: Arc::new(OnceLock::new()),
         }
     }
 
@@ -119,57 +226,62 @@ impl WorkerProbeRuntime {
     #[must_use]
     pub fn with_custom_root_certs(mut self, certs: Vec<CertificateDer<'static>>) -> Self {
         self.custom_root_certs = certs;
+        self.cached_tls_config = Arc::new(OnceLock::new());
+        self.cached_http_client = Arc::new(OnceLock::new());
         self
     }
 
     fn build_tls_config(&self) -> std::result::Result<Arc<ClientConfig>, String> {
-        let mut roots = RootCertStore::empty();
-        let _ = roots
-            .add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-        for cert in &self.custom_root_certs {
-            roots
-                .add(cert.clone())
-                .map_err(|err| format!("invalid custom root certificate: {err}"))?;
-        }
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let cfg = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|err| format!("failed to configure TLS protocol versions: {err}"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        Ok(Arc::new(cfg))
+        self.cached_tls_config
+            .get_or_init(|| {
+                let roots = if self.custom_root_certs.is_empty() {
+                    shared_webpki_root_store()
+                } else {
+                    let mut roots = (*shared_webpki_root_store()).clone();
+                    for cert in &self.custom_root_certs {
+                        roots
+                            .add(cert.clone())
+                            .map_err(|err| format!("invalid custom root certificate: {err}"))?;
+                    }
+                    Arc::new(roots)
+                };
+                let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+                let cfg = ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .map_err(|err| format!("failed to configure TLS protocol versions: {err}"))?
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                Ok(Arc::new(cfg))
+            })
+            .clone()
     }
 
-    fn build_http_client(
-        &self,
-        host: &str,
-        addr: SocketAddr,
-    ) -> std::result::Result<reqwest::Client, String> {
-        let clean_host = host
-            .trim()
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or_else(|| host.trim());
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .resolve(clean_host, addr);
-        for cert in &self.custom_root_certs {
-            let req_cert = reqwest::Certificate::from_der(cert.as_ref()).map_err(|err| {
-                format!(
-                    "invalid custom root certificate: {}",
-                    sanitize_reqwest_error(err)
-                )
-            })?;
-            builder = builder.add_root_certificate(req_cert);
-        }
-        builder.build().map_err(|err| {
-            format!(
-                "failed to initialize HTTP client: {}",
-                sanitize_reqwest_error(err)
-            )
-        })
+    fn build_http_client(&self) -> std::result::Result<reqwest::Client, String> {
+        self.cached_http_client
+            .get_or_init(|| {
+                let mut builder = reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .dns_resolver(Arc::new(ProbeSsrfResolver::new(self.probe_policy)));
+                for cert in &self.custom_root_certs {
+                    let req_cert =
+                        reqwest::Certificate::from_der(cert.as_ref()).map_err(|err| {
+                            format!(
+                                "invalid custom root certificate: {}",
+                                sanitize_reqwest_error(err)
+                            )
+                        })?;
+                    builder = builder.add_root_certificate(req_cert);
+                }
+                builder.build().map_err(|err| {
+                    format!(
+                        "failed to initialize HTTP client: {}",
+                        sanitize_reqwest_error(err)
+                    )
+                })
+            })
+            .clone()
     }
 
     async fn bootstrap_http_client(
@@ -182,18 +294,18 @@ impl WorkerProbeRuntime {
             message: invalid_url_message.to_owned(),
             hint: invalid_url_hint.map(str::to_owned),
         })?;
-        let addr = resolve_and_validate(&host, port, self.probe_policy)
+        let _addr = resolve_and_validate(&host, port, self.probe_policy)
             .await
             .map_err(|err| HttpClientBootstrapError {
                 message: err.message,
                 hint: Some(err.hint),
             })?;
-        let client =
-            self.build_http_client(&host, addr)
-                .map_err(|message| HttpClientBootstrapError {
-                    message,
-                    hint: None,
-                })?;
+        let client = self
+            .build_http_client()
+            .map_err(|message| HttpClientBootstrapError {
+                message,
+                hint: None,
+            })?;
         Ok(PinnedHttpClient { client, host, port })
     }
 }
@@ -3194,6 +3306,158 @@ mod tests {
 
         assert_eq!(pinned.host, "127.0.0.1");
         assert_eq!(pinned.port, 8443);
+    }
+
+    #[test]
+    fn build_tls_config_caches_client_config_and_shares_across_clones() {
+        let runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2);
+        let cloned = runtime.clone();
+
+        let first = runtime
+            .build_tls_config()
+            .expect("initial TLS config build should succeed");
+        let second = runtime
+            .build_tls_config()
+            .expect("cached TLS config build should succeed");
+        let from_clone = cloned
+            .build_tls_config()
+            .expect("cloned runtime should share cached TLS config");
+
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "repeated build_tls_config calls must return the same Arc<ClientConfig>"
+        );
+        assert!(
+            Arc::ptr_eq(&first, &from_clone),
+            "cloned WorkerProbeRuntime must share the initialized ClientConfig cache"
+        );
+    }
+
+    #[test]
+    fn build_tls_config_caches_invalid_custom_root_certificate_error() {
+        let runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2)
+            .with_custom_root_certs(vec![CertificateDer::from(vec![0xde, 0xad, 0xbe, 0xef])]);
+
+        let first_err = runtime
+            .build_tls_config()
+            .expect_err("malformed DER root cert must fail TLS config build");
+        let second_err = runtime
+            .build_tls_config()
+            .expect_err("repeated call must return the same cached error");
+
+        assert!(
+            first_err.contains("invalid custom root certificate"),
+            "unexpected error: {first_err}"
+        );
+        assert_eq!(first_err, second_err);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_http_client_reuses_cached_client_and_shares_across_clones() {
+        let runtime =
+            WorkerProbeRuntime::new(None, ProbePolicy::allow_loopback_for_tests(), None, 2);
+        let cloned = runtime.clone();
+
+        assert!(
+            runtime.cached_http_client.get().is_none(),
+            "HTTP client cache should initialize lazily"
+        );
+
+        let _first = runtime
+            .bootstrap_http_client("https://127.0.0.1:8443/v1/config", "Invalid URL", None)
+            .await
+            .expect("first bootstrap should initialize cached HTTP client");
+        assert!(
+            runtime.cached_http_client.get().is_some(),
+            "HTTP client cache should be populated after first bootstrap"
+        );
+        assert!(
+            Arc::ptr_eq(&runtime.cached_http_client, &cloned.cached_http_client),
+            "cloned runtime must share cached_http_client cell"
+        );
+
+        let _second = cloned
+            .bootstrap_http_client("https://127.0.0.1:9443/v1/config", "Invalid URL", None)
+            .await
+            .expect("cloned runtime should reuse cached HTTP client");
+    }
+
+    #[tokio::test]
+    async fn with_custom_root_certs_isolates_tls_and_http_caches() {
+        let base = WorkerProbeRuntime::new(None, ProbePolicy::allow_loopback_for_tests(), None, 2);
+
+        let base_tls = base
+            .build_tls_config()
+            .expect("base TLS config should initialize");
+        let _base_http = base
+            .bootstrap_http_client("https://127.0.0.1:8443/v1/config", "Invalid URL", None)
+            .await
+            .expect("base HTTP client should initialize");
+
+        let custom_empty = base.clone().with_custom_root_certs(Vec::new());
+        assert!(
+            !Arc::ptr_eq(&base.cached_tls_config, &custom_empty.cached_tls_config),
+            "with_custom_root_certs must allocate a fresh TLS OnceLock"
+        );
+        assert!(
+            !Arc::ptr_eq(&base.cached_http_client, &custom_empty.cached_http_client),
+            "with_custom_root_certs must allocate a fresh HTTP OnceLock"
+        );
+        let custom_tls = custom_empty
+            .build_tls_config()
+            .expect("custom runtime TLS config should initialize independently");
+        assert!(
+            !Arc::ptr_eq(&base_tls, &custom_tls),
+            "with_custom_root_certs must not reuse the base runtime's ClientConfig"
+        );
+
+        let custom_invalid = base
+            .clone()
+            .with_custom_root_certs(vec![CertificateDer::from(vec![0xde, 0xad, 0xbe, 0xef])]);
+        let tls_err = custom_invalid
+            .build_tls_config()
+            .expect_err("invalid custom DER must not reuse base TLS cache");
+        assert!(tls_err.contains("invalid custom root certificate"));
+
+        let http_err = custom_invalid
+            .bootstrap_http_client("https://127.0.0.1:8443/v1/config", "Invalid URL", None)
+            .await
+            .expect_err("invalid custom DER must not reuse base HTTP client cache");
+        assert!(
+            http_err.message.contains("invalid custom root certificate")
+                || http_err
+                    .message
+                    .contains("failed to initialize HTTP client"),
+            "unexpected HTTP error: {}",
+            http_err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_ssrf_resolver_blocks_disallowed_hosts_and_ips_under_strict_policy() {
+        let resolver = ProbeSsrfResolver::new(ProbePolicy::strict());
+
+        let localhost_name: Name = "localhost".parse().expect("valid DNS name");
+        let localhost_err = resolver
+            .resolve(localhost_name)
+            .await
+            .err()
+            .expect("localhost must be rejected under strict SSRF policy");
+        assert!(
+            localhost_err.to_string().contains("SSRF"),
+            "expected SSRF rejection for localhost, got: {localhost_err}"
+        );
+
+        let loopback_name: Name = "127.0.0.1".parse().expect("valid IP name");
+        let loopback_err = resolver
+            .resolve(loopback_name)
+            .await
+            .err()
+            .expect("loopback IP must be rejected under strict SSRF policy");
+        assert!(
+            loopback_err.to_string().contains("SSRF"),
+            "expected SSRF rejection for 127.0.0.1, got: {loopback_err}"
+        );
     }
 
     struct MockProbeLeaseClient {

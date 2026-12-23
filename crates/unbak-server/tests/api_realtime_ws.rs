@@ -832,7 +832,6 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
     inner
         .store_token(
             viewer.id,
-            "seeded-tampered",
             tampered_hash,
             Timestamp::now() + SignedDuration::from_hours(1),
         )

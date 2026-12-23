@@ -11,6 +11,7 @@ use arrow_array::{
     TimestampSecondArray,
 };
 use arrow_schema::{DataType, TimeUnit};
+use unbak_core::calendar::civil_from_unix_days;
 
 use crate::error::{ClassifyError, Result};
 use crate::types::SensitivityLabel;
@@ -1300,7 +1301,8 @@ fn is_title_case_name_word(word: &str) -> bool {
 /// Howard Hinnant's overflow-safe civil-from-days algorithm.
 #[must_use]
 pub fn date32_year(days_since_epoch: i32) -> i32 {
-    civil_year_from_days(i64::from(days_since_epoch))
+    let (year, _, _) = civil_from_unix_days(i64::from(days_since_epoch));
+    i32::try_from(year).unwrap_or(i32::MIN)
 }
 
 /// Convert an Arrow `Timestamp` scalar and [`TimeUnit`] into `(calendar_year, is_midnight)`.
@@ -1314,20 +1316,8 @@ pub fn timestamp_year_and_is_midnight(value: i64, unit: TimeUnit) -> (i32, bool)
     };
     let days = value.div_euclid(units_per_day);
     let rem = value.rem_euclid(units_per_day);
-    (civil_year_from_days(days), rem == 0)
-}
-
-fn civil_year_from_days(days_since_unix_epoch: i64) -> i32 {
-    let z = days_since_unix_epoch.saturating_add(719_468);
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    i32::try_from(year).unwrap_or(i32::MIN)
+    let (year, _, _) = civil_from_unix_days(days);
+    (i32::try_from(year).unwrap_or(i32::MIN), rem == 0)
 }
 
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]

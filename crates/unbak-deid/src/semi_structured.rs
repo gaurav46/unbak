@@ -8,7 +8,10 @@
 //! Malformed rows never panic or leak raw cell bytes in error messages; they are handled strictly
 //! according to [`ParseErrorFallback`].
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -18,24 +21,65 @@ use arrow_schema::DataType;
 use serde_json::Value;
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::{
-    ColumnRule, EntityType, GeneralizeMode, JsonPath, JsonPathSegment, ParseErrorFallback,
-    PathMaskRule, XPath, XPathAxis, XPathNodeTest, XPathPredicate, XPathStep,
+    ColumnRule, EntityType, FakeKind, GeneralizeMode, JsonPath, JsonPathSegment,
+    ParseErrorFallback, PathMaskRule, XPath, XPathAxis, XPathNodeTest, XPathPredicate, XPathStep,
 };
 use unbak_types::LogicalType;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+#[cfg(test)]
+use crate::date_shift::DateShiftLookupStats;
 use crate::date_shift::{
-    civil_from_days, compute_entity_day_offset_opt, days_from_civil, is_age_over_89,
-    safe_harbor_over_89_bucket_day,
+    DateOffsetCacheKey, DateShiftPrefixes, DateShiftRef, civil_from_days, days_from_civil,
+    is_age_over_89_with_ref,
 };
 use crate::downcast;
-use crate::entity::{EntityKeyColumn, EntityLinkMap};
+use crate::entity::{
+    DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG,
+    ENTITY_KEY_PRESENT_TAG, EntityKeyColumn, EntityLinkMap, FramedHmacPrefix,
+};
 use crate::error::{DeidError, Result};
-use crate::fake::generate_fake_opt;
+use crate::fake::format_fake_into;
 use crate::redact::{generalize_zip3_safe_harbor, redact_str};
-use crate::tokenize::tokenize_str;
+use crate::tokenize::{FpeScratch, fpe_tokenize_str_into, tokenize_str_into};
 
 /// Maximum XML element nesting depth permitted by the clean-room DOM parser.
 const MAX_XML_NESTING_DEPTH: usize = 128;
+
+/// Maximum number of recursive path-traversal steps permitted per JSON or XML document across all
+/// configured path rules before aborting with [`DeidError::TraversalBudgetExceeded`].
+pub const MAX_PATH_TRAVERSAL_STEPS: usize = 100_000;
+
+struct TraversalBudget {
+    remaining: usize,
+    max_steps: usize,
+    format: SemiStructuredFormat,
+    row_index: usize,
+}
+
+impl TraversalBudget {
+    const fn new(max_steps: usize, format: SemiStructuredFormat, row_index: usize) -> Self {
+        Self {
+            remaining: max_steps,
+            max_steps,
+            format,
+            row_index,
+        }
+    }
+
+    fn consume_step(&mut self, column: &str) -> Result<()> {
+        if self.remaining == 0 {
+            return Err(DeidError::TraversalBudgetExceeded {
+                column: column.to_owned(),
+                format: self.format.as_str(),
+                row_index: self.row_index,
+                max_steps: self.max_steps,
+            });
+        }
+        self.remaining -= 1;
+        Ok(())
+    }
+}
 
 /// Semi-structured document format targeted by [`mask_semi_structured_array`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +101,233 @@ impl SemiStructuredFormat {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SEMI_STRUCTURED_COMPILE_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_compile_count_for_test() {
+    SEMI_STRUCTURED_COMPILE_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn compile_count_for_test() -> usize {
+    SEMI_STRUCTURED_COMPILE_COUNT.with(Cell::get)
+}
+
+/// Immutable, `Send + Sync` compiled semi-structured masking plan storing parsed `JsonPath` or
+/// `XPath` ASTs paired with pre-resolved, pre-keyed [`CompiledLeafRule`] state.
+pub(crate) struct CompiledSemiStructuredPlan {
+    rules: CompiledPathRules,
+}
+
+enum CompiledPathRules {
+    Json(Vec<(JsonPath, CompiledLeafRule)>),
+    Xml(Vec<(XPath, CompiledLeafRule)>),
+}
+
+impl fmt::Debug for CompiledSemiStructuredPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (format, rule_count) = match &self.rules {
+            CompiledPathRules::Json(rules) => (SemiStructuredFormat::Json, rules.len()),
+            CompiledPathRules::Xml(rules) => (SemiStructuredFormat::Xml, rules.len()),
+        };
+        f.debug_struct("CompiledSemiStructuredPlan")
+            .field("format", &format)
+            .field("rule_count", &rule_count)
+            .finish_non_exhaustive()
+    }
+}
+
+enum CompiledLeafRule {
+    Keep,
+    Drop,
+    Null,
+    Redact {
+        mask_char: char,
+        keep_last: usize,
+    },
+    Tokenize {
+        tok_prefix: FramedHmacPrefix,
+        fpe_prefix: Option<FramedHmacPrefix>,
+    },
+    Fake {
+        kind: FakeKind,
+        present_prefix: FramedHmacPrefix,
+        absent_val: String,
+        scope_bytes: Vec<u8>,
+        linked: bool,
+    },
+    DateShift {
+        prefixes: DateShiftPrefixes,
+        entity_type: EntityType,
+        key_ref: String,
+        max_days: u16,
+        generalize_over_89: bool,
+    },
+    Generalize {
+        mode: GeneralizeMode,
+    },
+    Cast(LogicalType),
+}
+
+impl CompiledLeafRule {
+    fn compile(
+        column: &str,
+        rule: &ColumnRule,
+        column_entity_type: &EntityType,
+        keys: &BTreeMap<String, SecretBytes>,
+    ) -> Result<Self> {
+        match rule {
+            ColumnRule::Keep => Ok(Self::Keep),
+            ColumnRule::Drop => Ok(Self::Drop),
+            ColumnRule::Null => Ok(Self::Null),
+            ColumnRule::Redact {
+                mask_char,
+                keep_last,
+            } => Ok(Self::Redact {
+                mask_char: *mask_char,
+                keep_last: *keep_last,
+            }),
+            ColumnRule::Tokenize {
+                key_ref,
+                format_preserving,
+            } => {
+                let key = lookup_key(keys, key_ref)?;
+                let entity_tag = column_entity_type.domain_tag().as_bytes();
+                let tok_prefix = FramedHmacPrefix::new(key, DOMAIN_TOKENIZE).with_part(entity_tag);
+                let fpe_prefix = format_preserving
+                    .then(|| FramedHmacPrefix::new(key, DOMAIN_FPE).with_part(entity_tag));
+                Ok(Self::Tokenize {
+                    tok_prefix,
+                    fpe_prefix,
+                })
+            }
+            ColumnRule::Fake {
+                key_ref,
+                kind,
+                link_group,
+            } => {
+                let key = lookup_key(keys, key_ref)?;
+                let entity_tag = column_entity_type.domain_tag().as_bytes();
+                let (domain, scope_bytes, linked) = match link_group.as_deref() {
+                    Some(group) => (DOMAIN_FAKE_LINKED, group.trim().as_bytes().to_vec(), true),
+                    None => (DOMAIN_FAKE, column.as_bytes().to_vec(), false),
+                };
+                let fake_prefix = FramedHmacPrefix::new(key, domain).with_part(entity_tag);
+                let present_prefix = fake_prefix.with_part(ENTITY_KEY_PRESENT_TAG);
+                let absent_seed = fake_prefix.finalize_with(&[ENTITY_KEY_ABSENT_TAG, &scope_bytes]);
+                let mut absent_buf = String::new();
+                let absent_val = format_fake_into(*kind, &absent_seed, linked, &mut absent_buf)
+                    .map_or(absent_buf, str::to_owned);
+                Ok(Self::Fake {
+                    kind: *kind,
+                    present_prefix,
+                    absent_val,
+                    scope_bytes,
+                    linked,
+                })
+            }
+            ColumnRule::DateShift {
+                key_ref,
+                max_days,
+                entity_type,
+                generalize_over_89,
+            } => {
+                let key = lookup_key(keys, key_ref)?;
+                let eff_entity = entity_type.as_ref().unwrap_or(column_entity_type).clone();
+                let prefixes = DateShiftPrefixes::new(key, &eff_entity, *max_days);
+                Ok(Self::DateShift {
+                    prefixes,
+                    entity_type: eff_entity,
+                    key_ref: key_ref.clone(),
+                    max_days: *max_days,
+                    generalize_over_89: *generalize_over_89,
+                })
+            }
+            ColumnRule::Generalize { mode } => Ok(Self::Generalize { mode: *mode }),
+            ColumnRule::Cast(target) => Ok(Self::Cast(target.clone())),
+            ColumnRule::JsonMask { .. } | ColumnRule::XmlMask { .. } => {
+                Err(DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
+                    table: "<runtime>".to_owned(),
+                    column: column.to_owned(),
+                    reason: "nested json_mask/xml_mask is forbidden".to_owned(),
+                }))
+            }
+        }
+    }
+}
+
+impl CompiledSemiStructuredPlan {
+    /// Parse all `JsonPath`/`XPath` rules and precompute all leaf key/HMAC state once.
+    pub(crate) fn compile(
+        column: &str,
+        format: SemiStructuredFormat,
+        path_rules: &[PathMaskRule],
+        entity_type: &EntityType,
+        keys: &BTreeMap<String, SecretBytes>,
+    ) -> Result<Self> {
+        #[cfg(test)]
+        SEMI_STRUCTURED_COMPILE_COUNT.with(|c| c.set(c.get() + 1));
+
+        match format {
+            SemiStructuredFormat::Json => {
+                let mut compiled = Vec::with_capacity(path_rules.len());
+                for pr in path_rules {
+                    let parsed = JsonPath::parse(&pr.path).map_err(|reason| {
+                        unbak_policy::PolicyError::InvalidRule {
+                            table: "<runtime>".to_owned(),
+                            column: column.to_owned(),
+                            reason,
+                        }
+                    })?;
+                    let leaf =
+                        CompiledLeafRule::compile(column, pr.rule.as_ref(), entity_type, keys)?;
+                    compiled.push((parsed, leaf));
+                }
+                Ok(Self {
+                    rules: CompiledPathRules::Json(compiled),
+                })
+            }
+            SemiStructuredFormat::Xml => {
+                let mut compiled = Vec::with_capacity(path_rules.len());
+                for pr in path_rules {
+                    let parsed = XPath::parse(&pr.path).map_err(|reason| {
+                        unbak_policy::PolicyError::InvalidRule {
+                            table: "<runtime>".to_owned(),
+                            column: column.to_owned(),
+                            reason,
+                        }
+                    })?;
+                    let leaf =
+                        CompiledLeafRule::compile(column, pr.rule.as_ref(), entity_type, keys)?;
+                    compiled.push((parsed, leaf));
+                }
+                Ok(Self {
+                    rules: CompiledPathRules::Xml(compiled),
+                })
+            }
+        }
+    }
+
+    const fn format(&self) -> SemiStructuredFormat {
+        match self.rules {
+            CompiledPathRules::Json(_) => SemiStructuredFormat::Json,
+            CompiledPathRules::Xml(_) => SemiStructuredFormat::Xml,
+        }
+    }
+}
+
+/// Ephemeral per-batch scratch buffers reused across all rows and leaves of a semi-structured
+/// column transformation. Automatically zeroized on drop.
+#[derive(Default, Zeroize, ZeroizeOnDrop)]
+pub(crate) struct SemiStructuredScratch {
+    fpe: FpeScratch,
+    out_buf: String,
+    serialize_buf: String,
+}
+
 /// Apply path-targeted JSON or XML masking to an Arrow `Utf8` or `LargeUtf8` array.
 ///
 /// # Errors
@@ -76,35 +347,58 @@ pub fn mask_semi_structured_array(
     date_ref: i32,
     entity_links: Option<&EntityLinkMap>,
 ) -> Result<ArrayRef> {
+    let n = array.len();
     let key_col = entity_keys.map(EntityKeyColumn::from_slice);
-    mask_semi_structured_array_with_keys(
+    if let Some(ref ek) = key_col
+        && ek.len() != n
+    {
+        return Err(DeidError::LengthMismatch {
+            column: column.to_owned(),
+            expected: n,
+            actual: ek.len(),
+        });
+    }
+
+    let compiled =
+        CompiledSemiStructuredPlan::compile(column, format, path_rules, entity_type, keys)?;
+    let date_shift_ref = DateShiftRef::from_reference_date_days(date_ref);
+    let mut local_date_offsets = BTreeMap::new();
+    let (ek_col_name, date_offsets_opt) = if key_col.is_some() {
+        (Some(""), Some(&mut local_date_offsets))
+    } else {
+        (None, None)
+    };
+    mask_semi_structured_array_compiled(
         column,
         array,
-        format,
-        path_rules,
+        &compiled,
         on_parse_error,
-        entity_type,
+        ek_col_name,
         key_col.as_ref(),
         None,
-        keys,
-        date_ref,
+        n,
+        date_shift_ref,
         entity_links,
+        date_offsets_opt,
+        #[cfg(test)]
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn mask_semi_structured_array_with_keys(
+pub(crate) fn mask_semi_structured_array_compiled<'a>(
     column: &str,
     array: &dyn Array,
-    format: SemiStructuredFormat,
-    path_rules: &[PathMaskRule],
+    compiled: &'a CompiledSemiStructuredPlan,
     on_parse_error: ParseErrorFallback,
-    entity_type: &EntityType,
+    entity_key_column: Option<&'a str>,
     entity_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
-    keys: &BTreeMap<String, SecretBytes>,
-    date_ref: i32,
+    batch_rows: usize,
+    date_ref: DateShiftRef,
     entity_links: Option<&EntityLinkMap>,
+    date_offsets: Option<&mut BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>>,
+    #[cfg(test)] date_shift_stats: Option<&mut DateShiftLookupStats>,
 ) -> Result<ArrayRef> {
     let n = array.len();
     if let Some(ek) = entity_keys {
@@ -118,34 +412,37 @@ pub(crate) fn mask_semi_structured_array_with_keys(
         }
     }
 
-    let compiled_rules = compile_path_rules(column, format, path_rules)?;
-
+    let format = compiled.format();
     match array.data_type() {
         DataType::Utf8 => mask_string_array::<i32>(
             column,
             array,
-            format,
-            &compiled_rules,
+            compiled,
             on_parse_error,
-            entity_type,
+            entity_key_column,
             entity_keys,
             row_indices,
-            keys,
+            batch_rows,
             date_ref,
             entity_links,
+            date_offsets,
+            #[cfg(test)]
+            date_shift_stats,
         ),
         DataType::LargeUtf8 => mask_string_array::<i64>(
             column,
             array,
-            format,
-            &compiled_rules,
+            compiled,
             on_parse_error,
-            entity_type,
+            entity_key_column,
             entity_keys,
             row_indices,
-            keys,
+            batch_rows,
             date_ref,
             entity_links,
+            date_offsets,
+            #[cfg(test)]
+            date_shift_stats,
         ),
         other => Err(DeidError::UnsupportedType {
             column: column.to_owned(),
@@ -158,67 +455,42 @@ pub(crate) fn mask_semi_structured_array_with_keys(
     }
 }
 
-enum CompiledPath<'a> {
-    Json(JsonPath, &'a ColumnRule),
-    Xml(XPath, &'a ColumnRule),
+struct RowTransformCtx<'a, 'b> {
+    column: &'b str,
+    entity_key_column: Option<&'a str>,
+    key_row: usize,
+    batch_rows: usize,
+    entity_key: Option<&'b str>,
+    date_ref: DateShiftRef,
+    entity_links: Option<&'b EntityLinkMap>,
+    date_offsets: Option<&'b mut BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>>,
+    scratch: &'b mut SemiStructuredScratch,
+    #[cfg(test)]
+    date_shift_stats: Option<&'b mut DateShiftLookupStats>,
 }
 
-fn compile_path_rules<'a>(
-    column: &str,
-    format: SemiStructuredFormat,
-    path_rules: &'a [PathMaskRule],
-) -> Result<Vec<CompiledPath<'a>>> {
-    let mut out = Vec::with_capacity(path_rules.len());
-    for pr in path_rules {
-        match format {
-            SemiStructuredFormat::Json => {
-                let parsed = JsonPath::parse(&pr.path).map_err(|reason| {
-                    unbak_policy::PolicyError::InvalidRule {
-                        table: "<runtime>".to_owned(),
-                        column: column.to_owned(),
-                        reason,
-                    }
-                })?;
-                out.push(CompiledPath::Json(parsed, pr.rule.as_ref()));
-            }
-            SemiStructuredFormat::Xml => {
-                let parsed = XPath::parse(&pr.path).map_err(|reason| {
-                    unbak_policy::PolicyError::InvalidRule {
-                        table: "<runtime>".to_owned(),
-                        column: column.to_owned(),
-                        reason,
-                    }
-                })?;
-                out.push(CompiledPath::Xml(parsed, pr.rule.as_ref()));
-            }
-        }
-    }
-    Ok(out)
-}
-
-struct RowTransformCtx<'a> {
-    column: &'a str,
-    entity_type: &'a EntityType,
-    entity_key: Option<&'a str>,
-    keys: &'a BTreeMap<String, SecretBytes>,
-    date_ref: i32,
-    entity_links: Option<&'a EntityLinkMap>,
+enum DocumentMaskOutcome {
+    Masked,
+    Dropped,
+    ParseError,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mask_string_array<O: OffsetSizeTrait>(
+fn mask_string_array<'a, O: OffsetSizeTrait>(
     column: &str,
     array: &dyn Array,
-    format: SemiStructuredFormat,
-    compiled_rules: &[CompiledPath<'_>],
+    compiled: &'a CompiledSemiStructuredPlan,
     on_parse_error: ParseErrorFallback,
-    entity_type: &EntityType,
+    entity_key_column: Option<&'a str>,
     entity_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
-    keys: &BTreeMap<String, SecretBytes>,
-    date_ref: i32,
+    batch_rows: usize,
+    date_ref: DateShiftRef,
     entity_links: Option<&EntityLinkMap>,
+    mut date_offsets: Option<&mut BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>>,
+    #[cfg(test)] mut date_shift_stats: Option<&mut DateShiftLookupStats>,
 ) -> Result<ArrayRef> {
+    let format = compiled.format();
     let op = match format {
         SemiStructuredFormat::Json => "json_mask",
         SemiStructuredFormat::Xml => "xml_mask",
@@ -226,6 +498,7 @@ fn mask_string_array<O: OffsetSizeTrait>(
     let typed = downcast::<GenericStringArray<O>>(array, column, op)?;
     let n = typed.len();
     let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(64));
+    let mut scratch = SemiStructuredScratch::default();
 
     for i in 0..n {
         if typed.is_null(i) {
@@ -237,23 +510,34 @@ fn mask_string_array<O: OffsetSizeTrait>(
             .and_then(|rows| rows.get(i).copied())
             .unwrap_or(i);
         let entity_key = entity_keys.and_then(|ek| ek.get(key_row));
-        let row_ctx = RowTransformCtx {
+        let mut row_ctx = RowTransformCtx {
             column,
-            entity_type,
+            entity_key_column,
+            key_row,
+            batch_rows,
             entity_key,
-            keys,
             date_ref,
             entity_links,
+            date_offsets: date_offsets.as_deref_mut(),
+            scratch: &mut scratch,
+            #[cfg(test)]
+            date_shift_stats: date_shift_stats.as_deref_mut(),
         };
 
-        let masked = match format {
-            SemiStructuredFormat::Json => mask_json_document(raw, compiled_rules, &row_ctx),
-            SemiStructuredFormat::Xml => mask_xml_document(raw, compiled_rules, &row_ctx),
+        let mut budget = TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, format, i);
+        let masked = match &compiled.rules {
+            CompiledPathRules::Json(rules) => {
+                mask_json_document(raw, rules, &mut row_ctx, &mut budget)
+            }
+            CompiledPathRules::Xml(rules) => {
+                mask_xml_document(raw, rules, &mut row_ctx, &mut budget)
+            }
         };
 
         match masked {
-            Ok(Ok(serialized)) => builder.append_value(&serialized),
-            Ok(Err(())) => match on_parse_error {
+            Ok(DocumentMaskOutcome::Masked) => builder.append_value(&scratch.serialize_buf),
+            Ok(DocumentMaskOutcome::Dropped) => builder.append_null(),
+            Ok(DocumentMaskOutcome::ParseError) => match on_parse_error {
                 ParseErrorFallback::Null => builder.append_null(),
                 ParseErrorFallback::Redact => builder.append_value(redact_str(raw, '*', 0)),
                 ParseErrorFallback::FailRun => {
@@ -276,88 +560,84 @@ fn mask_string_array<O: OffsetSizeTrait>(
 // Leaf scalar delegation
 // ---------------------------------------------------------------------------
 
-enum LeafActionResult {
+enum LeafActionResult<'a> {
     Keep,
     Remove,
     Null,
-    Replace(String),
+    ReplaceOutBuf,
+    ReplaceFpeBuf,
+    ReplaceStr(&'a str),
+    ReplaceOwned(String),
 }
 
-fn apply_leaf_rule(
+fn apply_leaf_rule<'a>(
     raw_value: &str,
-    rule: &ColumnRule,
-    ctx: &RowTransformCtx<'_>,
-) -> Result<LeafActionResult> {
+    rule: &'a CompiledLeafRule,
+    ctx: &mut RowTransformCtx<'a, '_>,
+) -> Result<LeafActionResult<'a>> {
     match rule {
-        ColumnRule::Keep => Ok(LeafActionResult::Keep),
-        ColumnRule::Drop => Ok(LeafActionResult::Remove),
-        ColumnRule::Null => Ok(LeafActionResult::Null),
-        ColumnRule::Redact {
+        CompiledLeafRule::Keep => Ok(LeafActionResult::Keep),
+        CompiledLeafRule::Drop => Ok(LeafActionResult::Remove),
+        CompiledLeafRule::Null => Ok(LeafActionResult::Null),
+        CompiledLeafRule::Redact {
             mask_char,
             keep_last,
-        } => Ok(LeafActionResult::Replace(redact_str(
+        } => Ok(LeafActionResult::ReplaceOwned(redact_str(
             raw_value, *mask_char, *keep_last,
         ))),
-        ColumnRule::Tokenize {
-            key_ref,
-            format_preserving,
+        CompiledLeafRule::Tokenize {
+            tok_prefix,
+            fpe_prefix,
         } => {
-            let key = lookup_key(ctx.keys, key_ref)?;
-            Ok(LeafActionResult::Replace(tokenize_str(
-                raw_value,
-                ctx.entity_type,
-                key,
-                *format_preserving,
-            )))
+            if let Some(fpe) = fpe_prefix {
+                fpe_tokenize_str_into(raw_value, tok_prefix, fpe, &mut ctx.scratch.fpe);
+                Ok(LeafActionResult::ReplaceFpeBuf)
+            } else {
+                tokenize_str_into(raw_value, tok_prefix, &mut ctx.scratch.out_buf);
+                Ok(LeafActionResult::ReplaceOutBuf)
+            }
         }
-        ColumnRule::Fake {
-            key_ref,
+        CompiledLeafRule::Fake {
             kind,
-            link_group,
+            present_prefix,
+            absent_val,
+            scope_bytes,
+            linked,
         } => {
-            let key = lookup_key(ctx.keys, key_ref)?;
-            let generated = generate_fake_opt(
-                *kind,
-                ctx.entity_type,
-                ctx.entity_key,
-                ctx.column,
-                link_group.as_deref(),
-                key,
-            );
-            Ok(LeafActionResult::Replace(generated))
+            if let Some(ekey) = ctx.entity_key {
+                let seed = present_prefix.finalize_with(&[ekey.as_bytes(), scope_bytes]);
+                if let Some(static_val) =
+                    format_fake_into(*kind, &seed, *linked, &mut ctx.scratch.out_buf)
+                {
+                    Ok(LeafActionResult::ReplaceStr(static_val))
+                } else {
+                    Ok(LeafActionResult::ReplaceOutBuf)
+                }
+            } else {
+                Ok(LeafActionResult::ReplaceStr(absent_val.as_str()))
+            }
         }
-        ColumnRule::DateShift {
+        CompiledLeafRule::DateShift {
+            prefixes,
+            entity_type,
             key_ref,
             max_days,
-            entity_type,
             generalize_over_89,
-        } => {
-            let key = lookup_key(ctx.keys, key_ref)?;
-            let ent = entity_type.as_ref().unwrap_or(ctx.entity_type);
-            let shifted = shift_iso_date_str(
-                raw_value,
-                ctx.column,
-                ent,
-                ctx.entity_key,
-                key,
-                *max_days,
-                *generalize_over_89,
-                ctx.date_ref,
-                ctx.entity_links,
-            )?;
-            Ok(LeafActionResult::Replace(shifted))
-        }
-        ColumnRule::Generalize { mode } => Ok(LeafActionResult::Replace(generalize_leaf_str(
-            raw_value, *mode,
+        } => shift_iso_date_into(
+            raw_value,
+            prefixes,
+            entity_type,
+            key_ref.as_str(),
+            *max_days,
+            *generalize_over_89,
+            ctx,
+        ),
+        CompiledLeafRule::Generalize { mode } => Ok(LeafActionResult::ReplaceOwned(
+            generalize_leaf_str(raw_value, *mode),
+        )),
+        CompiledLeafRule::Cast(target) => Ok(LeafActionResult::ReplaceOwned(cast_leaf_str(
+            raw_value, target,
         ))),
-        ColumnRule::Cast(target) => Ok(LeafActionResult::Replace(cast_leaf_str(raw_value, target))),
-        ColumnRule::JsonMask { .. } | ColumnRule::XmlMask { .. } => {
-            Err(DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
-                table: "<runtime>".to_owned(),
-                column: ctx.column.to_owned(),
-                reason: "nested json_mask/xml_mask is forbidden".to_owned(),
-            }))
-        }
     }
 }
 
@@ -370,40 +650,82 @@ fn lookup_key<'a>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn shift_iso_date_str(
+fn shift_iso_date_into<'a>(
     raw: &str,
-    column: &str,
-    entity_type: &EntityType,
-    entity_key: Option<&str>,
-    key: &SecretBytes,
+    prefixes: &DateShiftPrefixes,
+    entity_type: &'a EntityType,
+    key_ref: &'a str,
     max_days: u16,
     generalize_over_89: bool,
-    date_ref: i32,
-    entity_links: Option<&EntityLinkMap>,
-) -> Result<String> {
+    ctx: &mut RowTransformCtx<'a, '_>,
+) -> Result<LeafActionResult<'a>> {
     let trimmed = raw.trim();
     let Some((date_part, suffix)) = split_iso_date_prefix(trimmed) else {
-        return Ok(redact_str(raw, '*', 0));
+        return Ok(LeafActionResult::ReplaceOwned(redact_str(raw, '*', 0)));
     };
     let Some((year, month, day)) = parse_yyyy_mm_dd(date_part) else {
-        return Ok(redact_str(raw, '*', 0));
+        return Ok(LeafActionResult::ReplaceOwned(redact_str(raw, '*', 0)));
     };
     let days = days_from_civil(year, month, day);
-    let shifted_days = if generalize_over_89 && is_age_over_89(days, date_ref) {
-        safe_harbor_over_89_bucket_day(date_ref)
-    } else {
-        let offset =
-            compute_entity_day_offset_opt(entity_type, entity_key, key, max_days, entity_links);
-        days.checked_add(offset)
-            .ok_or_else(|| DeidError::DateOverflow {
-                column: column.to_owned(),
-            })?
-    };
+    let shifted_days =
+        if generalize_over_89 && is_age_over_89_with_ref(days, ctx.date_ref.ref_civil) {
+            ctx.date_ref.top_code_days
+        } else {
+            let offset = resolve_cached_date_offset(prefixes, entity_type, key_ref, max_days, ctx);
+            days.checked_add(offset)
+                .ok_or_else(|| DeidError::DateOverflow {
+                    column: ctx.column.to_owned(),
+                })?
+        };
     let (sy, sm, sd) = civil_from_days(shifted_days);
-    let mut out = String::with_capacity(10 + suffix.len());
-    let _ = write!(out, "{sy:04}-{sm:02}-{sd:02}{suffix}");
-    Ok(out)
+    ctx.scratch.out_buf.clear();
+    ctx.scratch.out_buf.reserve(10 + suffix.len());
+    let _ = write!(ctx.scratch.out_buf, "{sy:04}-{sm:02}-{sd:02}{suffix}");
+    Ok(LeafActionResult::ReplaceOutBuf)
+}
+
+fn resolve_cached_date_offset<'a>(
+    prefixes: &DateShiftPrefixes,
+    entity_type: &'a EntityType,
+    key_ref: &'a str,
+    max_days: u16,
+    ctx: &mut RowTransformCtx<'a, '_>,
+) -> i32 {
+    if let (Some(key_col), Some(cache_map)) =
+        (ctx.entity_key_column, ctx.date_offsets.as_deref_mut())
+    {
+        let cache_key = DateOffsetCacheKey {
+            entity_key_column: key_col,
+            entity_type,
+            key_ref,
+            max_days,
+        };
+        let batch_rows = ctx.batch_rows;
+        let cached = cache_map
+            .entry(cache_key)
+            .or_insert_with(|| Zeroizing::new(vec![0_i32; batch_rows]));
+        if let Some(slot) = cached.get_mut(ctx.key_row) {
+            if *slot != 0 {
+                #[cfg(test)]
+                if let Some(stats) = ctx.date_shift_stats.as_deref_mut() {
+                    stats.cache_hits += 1;
+                }
+                return *slot;
+            }
+            let offset = prefixes.offset_for(entity_type, ctx.entity_key, ctx.entity_links);
+            *slot = offset;
+            #[cfg(test)]
+            if let Some(stats) = ctx.date_shift_stats.as_deref_mut() {
+                stats.computations += 1;
+            }
+            return offset;
+        }
+    }
+    #[cfg(test)]
+    if let Some(stats) = ctx.date_shift_stats.as_deref_mut() {
+        stats.computations += 1;
+    }
+    prefixes.offset_for(entity_type, ctx.entity_key, ctx.entity_links)
 }
 
 fn split_iso_date_prefix(s: &str) -> Option<(&str, &str)> {
@@ -489,41 +811,47 @@ fn cast_leaf_str(raw: &str, target: &LogicalType) -> String {
 // JSON masking
 // ---------------------------------------------------------------------------
 
-/// Mask a JSON document string. Outer `Err` is a fatal de-id error (e.g. missing key);
-/// inner `Err(())` indicates malformed JSON triggering `on_parse_error`.
-fn mask_json_document(
+/// Mask a JSON document string, writing the serialized JSON into `ctx.scratch.serialize_buf`.
+/// `Err` is a fatal de-id error (e.g. missing key or traversal budget exceeded);
+/// `Ok(DocumentMaskOutcome::ParseError)` indicates malformed JSON triggering `on_parse_error`.
+fn mask_json_document<'a>(
     raw: &str,
-    compiled_rules: &[CompiledPath<'_>],
-    ctx: &RowTransformCtx<'_>,
-) -> Result<std::result::Result<String, ()>> {
+    compiled_rules: &'a [(JsonPath, CompiledLeafRule)],
+    ctx: &mut RowTransformCtx<'a, '_>,
+    budget: &mut TraversalBudget,
+) -> Result<DocumentMaskOutcome> {
     let Ok(mut doc) = serde_json::from_str::<Value>(raw) else {
-        return Ok(Err(()));
+        return Ok(DocumentMaskOutcome::ParseError);
     };
 
-    for compiled in compiled_rules {
-        if let CompiledPath::Json(path, rule) = compiled {
-            apply_json_segments(&mut doc, path.segments(), rule, ctx)?;
-        }
+    for (path, rule) in compiled_rules {
+        apply_json_segments(&mut doc, path.segments(), rule, ctx, budget)?;
     }
 
     match serde_json::to_string(&doc) {
-        Ok(serialized) => Ok(Ok(serialized)),
-        Err(_) => Ok(Err(())),
+        Ok(serialized) => {
+            ctx.scratch.serialize_buf = serialized;
+            Ok(DocumentMaskOutcome::Masked)
+        }
+        Err(_) => Ok(DocumentMaskOutcome::ParseError),
     }
 }
 
-fn apply_json_segments(
+fn apply_json_segments<'a>(
     node: &mut Value,
     segments: &[JsonPathSegment],
-    rule: &ColumnRule,
-    ctx: &RowTransformCtx<'_>,
+    rule: &'a CompiledLeafRule,
+    ctx: &mut RowTransformCtx<'a, '_>,
+    budget: &mut TraversalBudget,
 ) -> Result<()> {
+    budget.consume_step(ctx.column)?;
+
     let Some((first, rest)) = segments.split_first() else {
         return Ok(());
     };
 
     if rest.is_empty() {
-        return apply_json_terminal(node, first, rule, ctx);
+        return apply_json_terminal(node, first, rule, ctx, budget);
     }
 
     match first {
@@ -531,25 +859,25 @@ fn apply_json_segments(
             if let Value::Object(map) = node
                 && let Some(child) = map.get_mut(name)
             {
-                apply_json_segments(child, rest, rule, ctx)?;
+                apply_json_segments(child, rest, rule, ctx, budget)?;
             }
         }
         JsonPathSegment::Index(idx) => {
             if let Value::Array(arr) = node
                 && let Some(child) = arr.get_mut(*idx)
             {
-                apply_json_segments(child, rest, rule, ctx)?;
+                apply_json_segments(child, rest, rule, ctx, budget)?;
             }
         }
         JsonPathSegment::Wildcard => match node {
             Value::Object(map) => {
                 for child in map.values_mut() {
-                    apply_json_segments(child, rest, rule, ctx)?;
+                    apply_json_segments(child, rest, rule, ctx, budget)?;
                 }
             }
             Value::Array(arr) => {
                 for child in arr.iter_mut() {
-                    apply_json_segments(child, rest, rule, ctx)?;
+                    apply_json_segments(child, rest, rule, ctx, budget)?;
                 }
             }
             _ => {}
@@ -558,14 +886,14 @@ fn apply_json_segments(
             Value::Object(map) => {
                 for (k, child) in map.iter_mut() {
                     if k == name {
-                        apply_json_segments(child, rest, rule, ctx)?;
+                        apply_json_segments(child, rest, rule, ctx, budget)?;
                     }
-                    apply_json_segments(child, segments, rule, ctx)?;
+                    apply_json_segments(child, segments, rule, ctx, budget)?;
                 }
             }
             Value::Array(arr) => {
                 for child in arr.iter_mut() {
-                    apply_json_segments(child, segments, rule, ctx)?;
+                    apply_json_segments(child, segments, rule, ctx, budget)?;
                 }
             }
             _ => {}
@@ -573,14 +901,14 @@ fn apply_json_segments(
         JsonPathSegment::RecursiveWildcard => match node {
             Value::Object(map) => {
                 for child in map.values_mut() {
-                    apply_json_segments(child, rest, rule, ctx)?;
-                    apply_json_segments(child, segments, rule, ctx)?;
+                    apply_json_segments(child, rest, rule, ctx, budget)?;
+                    apply_json_segments(child, segments, rule, ctx, budget)?;
                 }
             }
             Value::Array(arr) => {
                 for child in arr.iter_mut() {
-                    apply_json_segments(child, rest, rule, ctx)?;
-                    apply_json_segments(child, segments, rule, ctx)?;
+                    apply_json_segments(child, rest, rule, ctx, budget)?;
+                    apply_json_segments(child, segments, rule, ctx, budget)?;
                 }
             }
             _ => {}
@@ -589,12 +917,15 @@ fn apply_json_segments(
     Ok(())
 }
 
-fn apply_json_terminal(
+fn apply_json_terminal<'a>(
     node: &mut Value,
     segment: &JsonPathSegment,
-    rule: &ColumnRule,
-    ctx: &RowTransformCtx<'_>,
+    rule: &'a CompiledLeafRule,
+    ctx: &mut RowTransformCtx<'a, '_>,
+    budget: &mut TraversalBudget,
 ) -> Result<()> {
+    budget.consume_step(ctx.column)?;
+
     match segment {
         JsonPathSegment::Field(name) => {
             if let Value::Object(map) = node
@@ -643,7 +974,7 @@ fn apply_json_terminal(
                         to_remove.push(k.clone());
                         continue;
                     }
-                    apply_json_terminal(v, segment, rule, ctx)?;
+                    apply_json_terminal(v, segment, rule, ctx, budget)?;
                 }
                 for k in to_remove {
                     map.remove(&k);
@@ -651,7 +982,7 @@ fn apply_json_terminal(
             }
             Value::Array(arr) => {
                 for item in arr.iter_mut() {
-                    apply_json_terminal(item, segment, rule, ctx)?;
+                    apply_json_terminal(item, segment, rule, ctx, budget)?;
                 }
             }
             _ => {}
@@ -661,7 +992,7 @@ fn apply_json_terminal(
                 let mut to_remove = Vec::new();
                 for (k, v) in map.iter_mut() {
                     if matches!(v, Value::Object(_) | Value::Array(_)) {
-                        apply_json_terminal(v, segment, rule, ctx)?;
+                        apply_json_terminal(v, segment, rule, ctx, budget)?;
                     } else if mutate_json_leaf(v, rule, ctx)? {
                         to_remove.push(k.clone());
                     }
@@ -674,7 +1005,7 @@ fn apply_json_terminal(
                 let mut keep = Vec::with_capacity(arr.len());
                 for mut item in arr.drain(..) {
                     if matches!(item, Value::Object(_) | Value::Array(_)) {
-                        apply_json_terminal(&mut item, segment, rule, ctx)?;
+                        apply_json_terminal(&mut item, segment, rule, ctx, budget)?;
                         keep.push(item);
                     } else if !mutate_json_leaf(&mut item, rule, ctx)? {
                         keep.push(item);
@@ -689,42 +1020,64 @@ fn apply_json_terminal(
 }
 
 /// Mutate a JSON leaf value in place. Returns `true` if the entry should be removed (`Drop`).
-fn mutate_json_leaf(val: &mut Value, rule: &ColumnRule, ctx: &RowTransformCtx<'_>) -> Result<bool> {
-    if matches!(rule, ColumnRule::Drop) {
+fn mutate_json_leaf<'a>(
+    val: &mut Value,
+    rule: &'a CompiledLeafRule,
+    ctx: &mut RowTransformCtx<'a, '_>,
+) -> Result<bool> {
+    if matches!(rule, CompiledLeafRule::Drop) {
         return Ok(true);
     }
-    if matches!(rule, ColumnRule::Null) {
+    if matches!(rule, CompiledLeafRule::Null) {
         *val = Value::Null;
         return Ok(false);
     }
-    let raw_str = match val {
-        Value::String(s) => s.clone(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
+
+    let action = match val {
+        Value::String(s) => apply_leaf_rule(s.as_str(), rule, ctx)?,
+        Value::Bool(b) => {
+            let raw_str = if *b { "true" } else { "false" };
+            apply_leaf_rule(raw_str, rule, ctx)?
+        }
+        Value::Number(n) => {
+            let raw_str = n.to_string();
+            apply_leaf_rule(&raw_str, rule, ctx)?
+        }
         Value::Null | Value::Array(_) | Value::Object(_) => return Ok(false),
     };
 
-    match apply_leaf_rule(&raw_str, rule, ctx)? {
-        LeafActionResult::Keep => Ok(false),
-        LeafActionResult::Remove => Ok(true),
+    let replacement = match &action {
+        LeafActionResult::Keep => return Ok(false),
+        LeafActionResult::Remove => return Ok(true),
         LeafActionResult::Null => {
             *val = Value::Null;
-            Ok(false)
+            return Ok(false);
         }
-        LeafActionResult::Replace(replaced) => {
-            if let ColumnRule::Generalize {
-                mode: GeneralizeMode::Bucket(_),
-            } = rule
-                && matches!(val, Value::Number(_))
-                && let Ok(n) = replaced.parse::<i64>()
-            {
-                *val = Value::Number(n.into());
-                return Ok(false);
-            }
-            *val = Value::String(replaced);
-            Ok(false)
-        }
+        LeafActionResult::ReplaceOutBuf => ctx.scratch.out_buf.as_str(),
+        LeafActionResult::ReplaceFpeBuf => ctx.scratch.fpe.out.as_str(),
+        LeafActionResult::ReplaceStr(s) => *s,
+        LeafActionResult::ReplaceOwned(s) => s.as_str(),
+    };
+
+    if let CompiledLeafRule::Generalize {
+        mode: GeneralizeMode::Bucket(_),
+    } = rule
+        && matches!(val, Value::Number(_))
+        && let Ok(n) = replacement.parse::<i64>()
+    {
+        *val = Value::Number(n.into());
+        return Ok(false);
     }
+
+    if let Value::String(existing) = val {
+        existing.clear();
+        existing.push_str(replacement);
+    } else if let LeafActionResult::ReplaceOwned(owned) = action {
+        *val = Value::String(owned);
+    } else {
+        *val = Value::String(replacement.to_owned());
+    }
+    Ok(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -759,22 +1112,24 @@ enum XmlNode {
     Comment(String),
 }
 
-fn mask_xml_document(
+fn mask_xml_document<'a>(
     raw: &str,
-    compiled_rules: &[CompiledPath<'_>],
-    ctx: &RowTransformCtx<'_>,
-) -> Result<std::result::Result<String, ()>> {
+    compiled_rules: &'a [(XPath, CompiledLeafRule)],
+    ctx: &mut RowTransformCtx<'a, '_>,
+    budget: &mut TraversalBudget,
+) -> Result<DocumentMaskOutcome> {
     let Ok(mut doc) = parse_xml_document(raw) else {
-        return Ok(Err(()));
+        return Ok(DocumentMaskOutcome::ParseError);
     };
 
-    for compiled in compiled_rules {
-        if let CompiledPath::Xml(xpath, rule) = compiled {
-            apply_xpath_to_root(&mut doc.root, xpath.steps(), rule, ctx)?;
+    for (xpath, rule) in compiled_rules {
+        if apply_xpath_to_root(&mut doc.root, xpath.steps(), rule, ctx, budget)? {
+            return Ok(DocumentMaskOutcome::Dropped);
         }
     }
 
-    Ok(Ok(serialize_xml_document(&doc)))
+    serialize_xml_document_into(&doc, &mut ctx.scratch.serialize_buf, raw.len());
+    Ok(DocumentMaskOutcome::Masked)
 }
 
 struct XmlParser<'a> {
@@ -814,7 +1169,7 @@ impl<'a> XmlParser<'a> {
         }
     }
 
-    fn parse_name(&mut self) -> std::result::Result<String, ()> {
+    fn parse_name_str(&mut self) -> std::result::Result<&'a str, ()> {
         let bytes = self.input.as_bytes();
         let first = bytes.get(self.pos).copied().ok_or(())?;
         if !(first.is_ascii_alphabetic() || first == b'_') {
@@ -829,7 +1184,11 @@ impl<'a> XmlParser<'a> {
                 break;
             }
         }
-        self.input.get(start..self.pos).map(str::to_owned).ok_or(())
+        self.input.get(start..self.pos).ok_or(())
+    }
+
+    fn parse_name(&mut self) -> std::result::Result<String, ()> {
+        self.parse_name_str().map(str::to_owned)
     }
 
     fn parse_until(&mut self, delim: &str) -> std::result::Result<String, ()> {
@@ -898,9 +1257,9 @@ impl<'a> XmlParser<'a> {
                 return Err(());
             }
             if self.consume_literal("</") {
-                let close_name = self.parse_name()?;
+                let close_name = self.parse_name_str()?;
                 self.skip_ws();
-                if close_name != name || !self.consume_literal(">") {
+                if close_name != name.as_str() || !self.consume_literal(">") {
                     return Err(());
                 }
                 return Ok(XmlElement {
@@ -1023,8 +1382,9 @@ fn escape_xml_attr(raw: &str, out: &mut String) {
     }
 }
 
-fn serialize_xml_document(doc: &XmlDocument) -> String {
-    let mut out = String::new();
+fn serialize_xml_document_into(doc: &XmlDocument, out: &mut String, capacity_hint: usize) {
+    out.clear();
+    out.reserve(capacity_hint);
     for item in &doc.prolog {
         match item {
             XmlPrologItem::ProcessingInstruction(pi) => {
@@ -1039,8 +1399,7 @@ fn serialize_xml_document(doc: &XmlDocument) -> String {
             }
         }
     }
-    serialize_xml_element(&doc.root, &mut out);
-    out
+    serialize_xml_element(&doc.root, out);
 }
 
 fn serialize_xml_element(elem: &XmlElement, out: &mut String) {
@@ -1101,14 +1460,19 @@ fn element_matches_predicate(
     }
 }
 
-fn apply_xpath_to_root(
+/// Apply an `XPath` rule starting at the XML document root. Returns `true` if the root element
+/// itself should be dropped (emitting SQL `NULL` for the document).
+fn apply_xpath_to_root<'a>(
     root: &mut XmlElement,
     steps: &[XPathStep],
-    rule: &ColumnRule,
-    ctx: &RowTransformCtx<'_>,
-) -> Result<()> {
+    rule: &'a CompiledLeafRule,
+    ctx: &mut RowTransformCtx<'a, '_>,
+    budget: &mut TraversalBudget,
+) -> Result<bool> {
+    budget.consume_step(ctx.column)?;
+
     let Some((first, rest)) = steps.split_first() else {
-        return Ok(());
+        return Ok(false);
     };
 
     match first.axis {
@@ -1117,10 +1481,9 @@ fn apply_xpath_to_root(
                 && element_matches_predicate(root, first.predicate.as_ref(), 1)
             {
                 if rest.is_empty() {
-                    let _ = mutate_xml_element_leaf(root, rule, ctx)?;
-                } else {
-                    apply_xpath_children(root, rest, rule, ctx)?;
+                    return mutate_xml_element_leaf(root, rule, ctx);
                 }
+                apply_xpath_children(root, rest, rule, ctx, budget)?;
             }
         }
         XPathAxis::Descendant => {
@@ -1128,23 +1491,28 @@ fn apply_xpath_to_root(
                 && element_matches_predicate(root, first.predicate.as_ref(), 1)
             {
                 if rest.is_empty() {
-                    let _ = mutate_xml_element_leaf(root, rule, ctx)?;
+                    if mutate_xml_element_leaf(root, rule, ctx)? {
+                        return Ok(true);
+                    }
                 } else {
-                    apply_xpath_children(root, rest, rule, ctx)?;
+                    apply_xpath_children(root, rest, rule, ctx, budget)?;
                 }
             }
-            apply_xpath_descendants(root, steps, rule, ctx)?;
+            apply_xpath_descendants(root, steps, rule, ctx, budget)?;
         }
     }
-    Ok(())
+    Ok(false)
 }
 
-fn apply_xpath_children(
+fn apply_xpath_children<'a>(
     parent: &mut XmlElement,
     steps: &[XPathStep],
-    rule: &ColumnRule,
-    ctx: &RowTransformCtx<'_>,
+    rule: &'a CompiledLeafRule,
+    ctx: &mut RowTransformCtx<'a, '_>,
+    budget: &mut TraversalBudget,
 ) -> Result<()> {
+    budget.consume_step(ctx.column)?;
+
     let Some((first, rest)) = steps.split_first() else {
         return Ok(());
     };
@@ -1155,7 +1523,7 @@ fn apply_xpath_children(
             if first.axis == XPathAxis::Descendant {
                 for child in &mut parent.children {
                     if let XmlNode::Element(elem) = child {
-                        apply_xpath_children(elem, steps, rule, ctx)?;
+                        apply_xpath_children(elem, steps, rule, ctx, budget)?;
                     }
                 }
             }
@@ -1166,18 +1534,22 @@ fn apply_xpath_children(
             if first.axis == XPathAxis::Descendant {
                 for child in &mut parent.children {
                     if let XmlNode::Element(elem) = child {
-                        apply_xpath_children(elem, steps, rule, ctx)?;
+                        apply_xpath_children(elem, steps, rule, ctx, budget)?;
                     }
                 }
             }
             return Ok(());
         }
         XPathNodeTest::Text => {
-            let _ = mutate_xml_element_leaf(parent, rule, ctx)?;
+            if mutate_xml_element_leaf(parent, rule, ctx)? {
+                parent
+                    .children
+                    .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
+            }
             if first.axis == XPathAxis::Descendant {
                 for child in &mut parent.children {
                     if let XmlNode::Element(elem) = child {
-                        apply_xpath_children(elem, steps, rule, ctx)?;
+                        apply_xpath_children(elem, steps, rule, ctx, budget)?;
                     }
                 }
             }
@@ -1189,136 +1561,217 @@ fn apply_xpath_children(
     match first.axis {
         XPathAxis::Child => {
             let mut ordinal = 0_usize;
-            let mut kept = Vec::with_capacity(parent.children.len());
-            for mut child in parent.children.drain(..) {
-                let mut drop_child = false;
-                if let XmlNode::Element(ref mut elem) = child
-                    && element_matches_test(elem, &first.test)
-                {
-                    ordinal += 1;
-                    if element_matches_predicate(elem, first.predicate.as_ref(), ordinal) {
-                        if rest.is_empty() {
-                            drop_child = mutate_xml_element_leaf(elem, rule, ctx)?;
-                        } else {
-                            apply_xpath_children(elem, rest, rule, ctx)?;
+            if rest.is_empty() && matches!(rule, CompiledLeafRule::Drop) {
+                parent.children.retain_mut(|child| {
+                    if let XmlNode::Element(elem) = child
+                        && element_matches_test(elem, &first.test)
+                    {
+                        ordinal += 1;
+                        if element_matches_predicate(elem, first.predicate.as_ref(), ordinal) {
+                            return false;
+                        }
+                    }
+                    true
+                });
+            } else {
+                for child in &mut parent.children {
+                    if let XmlNode::Element(elem) = child
+                        && element_matches_test(elem, &first.test)
+                    {
+                        ordinal += 1;
+                        if element_matches_predicate(elem, first.predicate.as_ref(), ordinal) {
+                            if rest.is_empty() {
+                                let _ = mutate_xml_element_leaf(elem, rule, ctx)?;
+                            } else {
+                                apply_xpath_children(elem, rest, rule, ctx, budget)?;
+                            }
                         }
                     }
                 }
-                if !drop_child {
-                    kept.push(child);
-                }
             }
-            parent.children = kept;
         }
         XPathAxis::Descendant => {
-            apply_xpath_descendants(parent, steps, rule, ctx)?;
+            apply_xpath_descendants(parent, steps, rule, ctx, budget)?;
         }
     }
     Ok(())
 }
 
-fn apply_xpath_descendants(
+fn apply_xpath_descendants<'a>(
     parent: &mut XmlElement,
     steps: &[XPathStep],
-    rule: &ColumnRule,
-    ctx: &RowTransformCtx<'_>,
+    rule: &'a CompiledLeafRule,
+    ctx: &mut RowTransformCtx<'a, '_>,
+    budget: &mut TraversalBudget,
 ) -> Result<()> {
+    budget.consume_step(ctx.column)?;
+
     let Some((first, rest)) = steps.split_first() else {
         return Ok(());
     };
 
     let mut ordinal = 0_usize;
-    let mut kept = Vec::with_capacity(parent.children.len());
-    for mut child in parent.children.drain(..) {
-        let mut drop_child = false;
-        if let XmlNode::Element(ref mut elem) = child {
-            if element_matches_test(elem, &first.test) {
-                ordinal += 1;
-                if element_matches_predicate(elem, first.predicate.as_ref(), ordinal) {
-                    if rest.is_empty() {
-                        drop_child = mutate_xml_element_leaf(elem, rule, ctx)?;
-                    } else {
-                        apply_xpath_children(elem, rest, rule, ctx)?;
+    if rest.is_empty() && matches!(rule, CompiledLeafRule::Drop) {
+        let mut first_err: Option<DeidError> = None;
+        parent.children.retain_mut(|child| {
+            if first_err.is_some() {
+                return true;
+            }
+            if let XmlNode::Element(elem) = child {
+                if element_matches_test(elem, &first.test) {
+                    ordinal += 1;
+                    if element_matches_predicate(elem, first.predicate.as_ref(), ordinal) {
+                        return false;
                     }
                 }
+                if let Err(err) = apply_xpath_descendants(elem, steps, rule, ctx, budget) {
+                    first_err = Some(err);
+                }
             }
-            if !drop_child {
-                apply_xpath_descendants(elem, steps, rule, ctx)?;
-            }
+            true
+        });
+        if let Some(err) = first_err {
+            return Err(err);
         }
-        if !drop_child {
-            kept.push(child);
+    } else {
+        for child in &mut parent.children {
+            if let XmlNode::Element(elem) = child {
+                if element_matches_test(elem, &first.test) {
+                    ordinal += 1;
+                    if element_matches_predicate(elem, first.predicate.as_ref(), ordinal) {
+                        if rest.is_empty() {
+                            let _ = mutate_xml_element_leaf(elem, rule, ctx)?;
+                        } else {
+                            apply_xpath_children(elem, rest, rule, ctx, budget)?;
+                        }
+                    }
+                }
+                apply_xpath_descendants(elem, steps, rule, ctx, budget)?;
+            }
         }
     }
-    parent.children = kept;
     Ok(())
 }
 
-fn mutate_xml_attributes(
+fn mutate_xml_attributes<'a>(
     elem: &mut XmlElement,
     target_attr: Option<&str>,
-    rule: &ColumnRule,
-    ctx: &RowTransformCtx<'_>,
+    rule: &'a CompiledLeafRule,
+    ctx: &mut RowTransformCtx<'a, '_>,
 ) -> Result<()> {
-    let mut kept = Vec::with_capacity(elem.attrs.len());
-    for (k, v) in elem.attrs.drain(..) {
-        let matches = target_attr.is_none_or(|t| t == k);
-        if !matches {
-            kept.push((k, v));
-            continue;
-        }
-        match apply_leaf_rule(&v, rule, ctx)? {
-            LeafActionResult::Keep => kept.push((k, v)),
-            LeafActionResult::Remove | LeafActionResult::Null => {}
-            LeafActionResult::Replace(replaced) => kept.push((k, replaced)),
+    if matches!(rule, CompiledLeafRule::Drop | CompiledLeafRule::Null) {
+        elem.attrs
+            .retain(|(k, _)| target_attr.is_some_and(|t| t != k));
+        return Ok(());
+    }
+    for (k, v) in &mut elem.attrs {
+        if target_attr.is_none_or(|t| t == k) {
+            match apply_leaf_rule(v, rule, ctx)? {
+                LeafActionResult::Keep | LeafActionResult::Remove | LeafActionResult::Null => {}
+                LeafActionResult::ReplaceOutBuf => {
+                    v.clear();
+                    v.push_str(&ctx.scratch.out_buf);
+                }
+                LeafActionResult::ReplaceFpeBuf => {
+                    v.clear();
+                    v.push_str(&ctx.scratch.fpe.out);
+                }
+                LeafActionResult::ReplaceStr(s) => {
+                    v.clear();
+                    v.push_str(s);
+                }
+                LeafActionResult::ReplaceOwned(replaced) => {
+                    *v = replaced;
+                }
+            }
         }
     }
-    elem.attrs = kept;
     Ok(())
 }
 
 /// Mutate an XML element's leaf text content. Returns `true` if the element should be dropped.
-fn mutate_xml_element_leaf(
+fn mutate_xml_element_leaf<'a>(
     elem: &mut XmlElement,
-    rule: &ColumnRule,
-    ctx: &RowTransformCtx<'_>,
+    rule: &'a CompiledLeafRule,
+    ctx: &mut RowTransformCtx<'a, '_>,
 ) -> Result<bool> {
-    if matches!(rule, ColumnRule::Drop) {
+    if matches!(rule, CompiledLeafRule::Drop) {
         return Ok(true);
     }
-    if matches!(rule, ColumnRule::Null) {
+    if matches!(rule, CompiledLeafRule::Null) {
         elem.children
             .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
         return Ok(false);
     }
 
-    let mut text = String::new();
-    for child in &elem.children {
-        match child {
-            XmlNode::Text(t) | XmlNode::CData(t) => text.push_str(t),
-            _ => {}
+    let mut text_count = 0_usize;
+    let mut single_text_idx = 0_usize;
+    for (idx, child) in elem.children.iter().enumerate() {
+        if matches!(child, XmlNode::Text(_) | XmlNode::CData(_)) {
+            text_count += 1;
+            single_text_idx = idx;
         }
     }
-    if text.is_empty() {
+    if text_count == 0 {
         return Ok(false);
     }
 
-    match apply_leaf_rule(&text, rule, ctx)? {
-        LeafActionResult::Keep => Ok(false),
-        LeafActionResult::Remove => Ok(true),
+    let action = if text_count == 1 {
+        let raw_text = match elem.children.get(single_text_idx) {
+            Some(XmlNode::Text(t) | XmlNode::CData(t)) => t.as_str(),
+            _ => "",
+        };
+        if raw_text.is_empty() {
+            return Ok(false);
+        }
+        apply_leaf_rule(raw_text, rule, ctx)?
+    } else {
+        let mut text = String::new();
+        for child in &elem.children {
+            match child {
+                XmlNode::Text(t) | XmlNode::CData(t) => text.push_str(t),
+                _ => {}
+            }
+        }
+        if text.is_empty() {
+            return Ok(false);
+        }
+        apply_leaf_rule(&text, rule, ctx)?
+    };
+
+    let replacement = match &action {
+        LeafActionResult::Keep => return Ok(false),
+        LeafActionResult::Remove => return Ok(true),
         LeafActionResult::Null => {
             elem.children
                 .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
-            Ok(false)
+            return Ok(false);
         }
-        LeafActionResult::Replace(replaced) => {
-            elem.children
-                .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
-            elem.children.push(XmlNode::Text(replaced));
-            elem.self_closing = false;
-            Ok(false)
-        }
+        LeafActionResult::ReplaceOutBuf => ctx.scratch.out_buf.as_str(),
+        LeafActionResult::ReplaceFpeBuf => ctx.scratch.fpe.out.as_str(),
+        LeafActionResult::ReplaceStr(s) => *s,
+        LeafActionResult::ReplaceOwned(s) => s.as_str(),
+    };
+
+    if text_count == 1
+        && elem.children.len() == 1
+        && let Some(XmlNode::Text(existing)) = elem.children.get_mut(single_text_idx)
+    {
+        existing.clear();
+        existing.push_str(replacement);
+        elem.self_closing = false;
+        return Ok(false);
     }
+
+    let owned = match action {
+        LeafActionResult::ReplaceOwned(s) => s,
+        _ => replacement.to_owned(),
+    };
+    elem.children
+        .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
+    elem.children.push(XmlNode::Text(owned));
+    elem.self_closing = false;
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -1525,5 +1978,848 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("clinical_xml"));
         assert!(!msg.contains("84920194"));
+    }
+
+    #[test]
+    fn xml_mask_drop_on_child_and_descendant_axes_and_positional_predicates() {
+        let xml = concat!(
+            "<encounter>",
+            "<items>",
+            "<!-- keep comment -->",
+            "<item>first</item>",
+            "<item>second</item>",
+            "<item>third-secret</item>",
+            "</items>",
+            "<section>",
+            "<note>drop-me-1</note>",
+            "<nested><note>drop-me-2</note><tag>t1</tag><tag>t2</tag><tag>t3</tag></nested>",
+            "<keep>safe</keep>",
+            "</section>",
+            "</encounter>"
+        );
+        let arr = StringArray::from(vec![Some(xml)]);
+        let rules = vec![
+            // Positional predicate with in-place mutation before dropping earlier sibling.
+            PathMaskRule {
+                path: "/encounter/items/item[3]".to_owned(),
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 0,
+                }),
+            },
+            // Child-axis positional drop.
+            PathMaskRule {
+                path: "/encounter/items/item[2]".to_owned(),
+                rule: Box::new(ColumnRule::Drop),
+            },
+            // Descendant-axis drop across multiple depths.
+            PathMaskRule {
+                path: "//note".to_owned(),
+                rule: Box::new(ColumnRule::Drop),
+            },
+            // Descendant-axis positional drop.
+            PathMaskRule {
+                path: "//tag[2]".to_owned(),
+                rule: Box::new(ColumnRule::Drop),
+            },
+        ];
+
+        let out = mask_semi_structured_array(
+            "clinical_xml",
+            &arr,
+            SemiStructuredFormat::Xml,
+            &rules,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("xml drop and positional mask succeeds");
+
+        let rendered = out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8")
+            .value(0);
+        assert_eq!(
+            rendered,
+            concat!(
+                "<encounter>",
+                "<items>",
+                "<!-- keep comment -->",
+                "<item>first</item>",
+                "<item>*****-******</item>",
+                "</items>",
+                "<section>",
+                "<nested><tag>t1</tag><tag>t3</tag></nested>",
+                "<keep>safe</keep>",
+                "</section>",
+                "</encounter>"
+            )
+        );
+    }
+
+    #[test]
+    fn xml_mask_attribute_null_drop_and_in_place_updates() {
+        let xml = concat!(
+            "<encounter>",
+            r#"<patient id="1" mrn="84920194" ssn="123-45-6789" phone="555-0199" region="west">"#,
+            r#"<secret a="x" b="y">ok</secret>"#,
+            "</patient>",
+            "</encounter>"
+        );
+        let arr = StringArray::from(vec![Some(xml)]);
+        let rules = vec![
+            PathMaskRule {
+                path: "//patient/@mrn".to_owned(),
+                rule: Box::new(ColumnRule::Drop),
+            },
+            PathMaskRule {
+                path: "//patient/@ssn".to_owned(),
+                rule: Box::new(ColumnRule::Null),
+            },
+            PathMaskRule {
+                path: "//patient/@phone".to_owned(),
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 4,
+                }),
+            },
+            PathMaskRule {
+                path: "//patient/@region".to_owned(),
+                rule: Box::new(ColumnRule::Keep),
+            },
+            PathMaskRule {
+                path: "//secret/@*".to_owned(),
+                rule: Box::new(ColumnRule::Drop),
+            },
+        ];
+
+        let out = mask_semi_structured_array(
+            "clinical_xml",
+            &arr,
+            SemiStructuredFormat::Xml,
+            &rules,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("xml attribute mask succeeds");
+
+        let rendered = out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8")
+            .value(0);
+        assert_eq!(
+            rendered,
+            concat!(
+                "<encounter>",
+                r#"<patient id="1" phone="***-0199" region="west">"#,
+                "<secret>ok</secret>",
+                "</patient>",
+                "</encounter>"
+            )
+        );
+    }
+
+    #[test]
+    fn xml_parser_validates_closing_tags_without_allocating() {
+        assert!(parse_xml_document("<patient><mrn>123</mrn ></patient>").is_ok());
+        assert!(parse_xml_document("<patient><mrn>123</wrong></patient>").is_err());
+        assert!(parse_xml_document("<patient><mrn>123</></patient>").is_err());
+        assert!(parse_xml_document("<patient><mrn>123</mrn></patient").is_err());
+    }
+
+    #[test]
+    fn xml_mask_propagates_missing_key_error_on_elements_and_attributes() {
+        let xml =
+            r#"<encounter><patient mrn="84920194"><ssn>123-45-6789</ssn></patient></encounter>"#;
+        let arr = StringArray::from(vec![Some(xml)]);
+
+        for path in ["/encounter/patient/ssn", "//ssn", "//patient/@mrn"] {
+            let rules = vec![PathMaskRule {
+                path: path.to_owned(),
+                rule: Box::new(ColumnRule::Tokenize {
+                    key_ref: "missing-key".to_owned(),
+                    format_preserving: true,
+                }),
+            }];
+            let err = mask_semi_structured_array(
+                "clinical_xml",
+                &arr,
+                SemiStructuredFormat::Xml,
+                &rules,
+                ParseErrorFallback::Null,
+                &EntityType::Patient,
+                None,
+                &test_keys(),
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            )
+            .expect_err("missing key must propagate immediately");
+            assert!(
+                matches!(err, DeidError::MissingKey { ref key_ref } if key_ref == "missing-key"),
+                "expected MissingKey for path {path}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legitimate_recursive_descent_masks_json_and_xml() {
+        let json_payload = r#"{"outer":{"inner":{"ssn":"123-45-6789"}},"other":"keep"}"#;
+        let arr_j = StringArray::from(vec![Some(json_payload)]);
+        let rules_j = vec![PathMaskRule {
+            path: "$..ssn".to_owned(),
+            rule: Box::new(ColumnRule::Redact {
+                mask_char: '*',
+                keep_last: 4,
+            }),
+        }];
+        let out_j = mask_semi_structured_array(
+            "payload_json",
+            &arr_j,
+            SemiStructuredFormat::Json,
+            &rules_j,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("legitimate $..ssn must succeed");
+        let rendered_j = out_j
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8")
+            .value(0);
+        assert!(rendered_j.contains("***-**-6789"));
+        assert!(!rendered_j.contains("123-45-6789"));
+
+        let xml_payload = "<root><patient><nested><mrn>84920194</mrn></nested></patient></root>";
+        let arr_x = StringArray::from(vec![Some(xml_payload)]);
+        let rules_x = vec![PathMaskRule {
+            path: "//patient//mrn".to_owned(),
+            rule: Box::new(ColumnRule::Redact {
+                mask_char: '*',
+                keep_last: 4,
+            }),
+        }];
+        let out_x = mask_semi_structured_array(
+            "clinical_xml",
+            &arr_x,
+            SemiStructuredFormat::Xml,
+            &rules_x,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("legitimate //patient//mrn must succeed");
+        let rendered_x = out_x
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8")
+            .value(0);
+        assert!(rendered_x.contains("<mrn>****0194</mrn>"));
+        assert!(!rendered_x.contains("84920194"));
+    }
+
+    #[test]
+    fn repeated_recursive_paths_rejected_before_evaluation() {
+        let nested_json = format!(r#"{}"SECRET_MARKER"{}"#, "[".repeat(26), "]".repeat(26));
+        let arr_j = StringArray::from(vec![Some(nested_json.as_str())]);
+        for bad_path in [format!("${}", "..*".repeat(14)), "$..a..b..c..d".to_owned()] {
+            let rules = vec![PathMaskRule {
+                path: bad_path,
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 0,
+                }),
+            }];
+            let err = mask_semi_structured_array(
+                "payload_json",
+                &arr_j,
+                SemiStructuredFormat::Json,
+                &rules,
+                ParseErrorFallback::Null,
+                &EntityType::Patient,
+                None,
+                &test_keys(),
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            )
+            .expect_err("pathological JSONPath must be rejected");
+            let msg = err.to_string();
+            assert!(!msg.contains("SECRET_MARKER"));
+        }
+
+        let nested_xml = format!("{}SECRET_MARKER{}", "<a>".repeat(24), "</a>".repeat(24));
+        let arr_x = StringArray::from(vec![Some(nested_xml.as_str())]);
+        for bad_path in ["//*".repeat(13), "//a//b//c//d".to_owned()] {
+            let rules = vec![PathMaskRule {
+                path: bad_path,
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 0,
+                }),
+            }];
+            let err = mask_semi_structured_array(
+                "clinical_xml",
+                &arr_x,
+                SemiStructuredFormat::Xml,
+                &rules,
+                ParseErrorFallback::Null,
+                &EntityType::Patient,
+                None,
+                &test_keys(),
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            )
+            .expect_err("pathological XPath must be rejected");
+            let msg = err.to_string();
+            assert!(!msg.contains("SECRET_MARKER"));
+        }
+    }
+
+    #[test]
+    fn traversal_budget_exhaustion_returns_value_free_error_for_json_and_xml() {
+        // Depth-90 nested JSON with 3 recursive descent segments (valid at parse time,
+        // C(90, 3) = 117,480 > MAX_PATH_TRAVERSAL_STEPS = 100,000).
+        let depth = 90;
+        let nested_json = format!(
+            r#"{}"SECRET_JSON_VALUE"{}"#,
+            r#"{"a":"#.repeat(depth),
+            "}".repeat(depth)
+        );
+        let arr_j = StringArray::from(vec![Some(nested_json.as_str())]);
+        let rules_j = vec![PathMaskRule {
+            path: "$..a..a..a".to_owned(),
+            rule: Box::new(ColumnRule::Redact {
+                mask_char: '*',
+                keep_last: 0,
+            }),
+        }];
+        let err_j = mask_semi_structured_array(
+            "payload_json",
+            &arr_j,
+            SemiStructuredFormat::Json,
+            &rules_j,
+            ParseErrorFallback::Null,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect_err("deep JSON traversal must hit step budget");
+        assert!(
+            matches!(
+                err_j,
+                DeidError::TraversalBudgetExceeded {
+                    format: "json",
+                    row_index: 0,
+                    max_steps: MAX_PATH_TRAVERSAL_STEPS,
+                    ..
+                }
+            ),
+            "expected TraversalBudgetExceeded, got {err_j:?}"
+        );
+        let msg_j = err_j.to_string();
+        assert!(msg_j.contains("payload_json"));
+        assert!(!msg_j.contains("SECRET_JSON_VALUE"));
+
+        // Depth-90 nested XML with 3 descendant steps (valid at parse time,
+        // exceeds MAX_PATH_TRAVERSAL_STEPS = 100,000).
+        let nested_xml = format!(
+            "{}SECRET_XML_VALUE{}",
+            "<a>".repeat(depth),
+            "</a>".repeat(depth)
+        );
+        let arr_x = StringArray::from(vec![Some(nested_xml.as_str())]);
+        let rules_x = vec![PathMaskRule {
+            path: "//a//a//a".to_owned(),
+            rule: Box::new(ColumnRule::Redact {
+                mask_char: '*',
+                keep_last: 0,
+            }),
+        }];
+        let err_x = mask_semi_structured_array(
+            "clinical_xml",
+            &arr_x,
+            SemiStructuredFormat::Xml,
+            &rules_x,
+            ParseErrorFallback::Null,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect_err("deep XML traversal must hit step budget");
+        assert!(
+            matches!(
+                err_x,
+                DeidError::TraversalBudgetExceeded {
+                    format: "xml",
+                    row_index: 0,
+                    max_steps: MAX_PATH_TRAVERSAL_STEPS,
+                    ..
+                }
+            ),
+            "expected TraversalBudgetExceeded, got {err_x:?}"
+        );
+        let msg_x = err_x.to_string();
+        assert!(msg_x.contains("clinical_xml"));
+        assert!(!msg_x.contains("SECRET_XML_VALUE"));
+    }
+
+    fn mask_xml_single(
+        xml: &str,
+        rules: &[PathMaskRule],
+        fallback: ParseErrorFallback,
+    ) -> Option<String> {
+        let arr = StringArray::from(vec![Some(xml)]);
+        let out = mask_semi_structured_array(
+            "clinical_xml",
+            &arr,
+            SemiStructuredFormat::Xml,
+            rules,
+            fallback,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("xml_mask succeeds");
+        let out_str = out.as_any().downcast_ref::<StringArray>().expect("utf8");
+        (!out_str.is_null(0)).then(|| out_str.value(0).to_owned())
+    }
+
+    #[test]
+    fn xml_mask_drop_text_paths_removes_text_and_cdata_preserving_siblings() {
+        let xml = r#"<record><patient id="42"><ssn type="us">123-45-6789</ssn><note kind="mixed">secret-prefix<tag>keep</tag>secret-suffix</note></patient><diagnosis>J06.9</diagnosis></record>"#;
+
+        // Direct child text() path
+        let direct_rules = vec![PathMaskRule {
+            path: "/record/patient/ssn/text()".to_owned(),
+            rule: Box::new(ColumnRule::Drop),
+        }];
+        let rendered_direct = mask_xml_single(xml, &direct_rules, ParseErrorFallback::Null)
+            .expect("direct text() drop produces xml");
+        assert!(!rendered_direct.contains("123-45-6789"));
+        assert!(rendered_direct.contains(r#"<ssn type="us"></ssn>"#));
+        assert!(rendered_direct.contains("<diagnosis>J06.9</diagnosis>"));
+        assert!(parse_xml_document(&rendered_direct).is_ok());
+
+        // Descendant //ssn/text() path
+        let desc_rules = vec![PathMaskRule {
+            path: "//ssn/text()".to_owned(),
+            rule: Box::new(ColumnRule::Drop),
+        }];
+        let rendered_desc = mask_xml_single(xml, &desc_rules, ParseErrorFallback::Null)
+            .expect("descendant text() drop produces xml");
+        assert!(!rendered_desc.contains("123-45-6789"));
+        assert!(rendered_desc.contains(r#"<ssn type="us"></ssn>"#));
+        assert!(parse_xml_document(&rendered_desc).is_ok());
+
+        // Mixed-content element: drop text() removes leaf text while preserving attributes and child elements
+        let mixed_rules = vec![PathMaskRule {
+            path: "/record/patient/note/text()".to_owned(),
+            rule: Box::new(ColumnRule::Drop),
+        }];
+        let rendered_mixed = mask_xml_single(xml, &mixed_rules, ParseErrorFallback::Null)
+            .expect("mixed content text() drop produces xml");
+        assert!(!rendered_mixed.contains("secret-prefix"));
+        assert!(!rendered_mixed.contains("secret-suffix"));
+        assert!(rendered_mixed.contains(r#"<note kind="mixed"><tag>keep</tag></note>"#));
+        assert!(parse_xml_document(&rendered_mixed).is_ok());
+
+        // CDATA-wrapped text must also be dropped by text() drop rules
+        let cdata_xml = "<record><patient><ssn><![CDATA[123-45-6789]]></ssn></patient></record>";
+        let rendered_cdata = mask_xml_single(cdata_xml, &direct_rules, ParseErrorFallback::Null)
+            .expect("CDATA text() drop produces xml");
+        assert!(!rendered_cdata.contains("123-45-6789"));
+        assert!(!rendered_cdata.contains("CDATA"));
+        assert!(rendered_cdata.contains("<ssn></ssn>"));
+        assert!(parse_xml_document(&rendered_cdata).is_ok());
+    }
+
+    #[test]
+    fn xml_mask_drop_root_path_emits_null_and_short_circuits() {
+        let xml = "<record><patient><ssn>123-45-6789</ssn></patient></record>";
+
+        // Direct child root drop: /record short-circuits subsequent valid rules.
+        let root_rules = vec![
+            PathMaskRule {
+                path: "/record".to_owned(),
+                rule: Box::new(ColumnRule::Drop),
+            },
+            PathMaskRule {
+                path: "/record/patient/ssn".to_owned(),
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 0,
+                }),
+            },
+        ];
+        assert!(mask_xml_single(xml, &root_rules, ParseErrorFallback::FailRun).is_none());
+
+        // Eager plan compilation (#574) still fails fast on missing leaf keys even after a root drop.
+        let missing_key_rules = vec![
+            PathMaskRule {
+                path: "/record".to_owned(),
+                rule: Box::new(ColumnRule::Drop),
+            },
+            PathMaskRule {
+                path: "/record/patient/ssn".to_owned(),
+                rule: Box::new(ColumnRule::Tokenize {
+                    key_ref: "missing-key".to_owned(),
+                    format_preserving: false,
+                }),
+            },
+        ];
+        let err = mask_semi_structured_array(
+            "clinical_xml",
+            &StringArray::from(vec![Some(xml)]),
+            SemiStructuredFormat::Xml,
+            &missing_key_rules,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect_err("missing key must fail fast during plan compilation");
+        assert!(matches!(err, DeidError::MissingKey { ref key_ref } if key_ref == "missing-key"));
+
+        // Descendant root drop: //record
+        let desc_root_rules = vec![PathMaskRule {
+            path: "//record".to_owned(),
+            rule: Box::new(ColumnRule::Drop),
+        }];
+        assert!(mask_xml_single(xml, &desc_root_rules, ParseErrorFallback::Null).is_none());
+
+        // Non-matching root drop leaves document intact
+        let non_matching_rules = vec![PathMaskRule {
+            path: "/other".to_owned(),
+            rule: Box::new(ColumnRule::Drop),
+        }];
+        let rendered = mask_xml_single(xml, &non_matching_rules, ParseErrorFallback::Null)
+            .expect("non-matching root drop preserves xml");
+        assert_eq!(rendered, xml);
+    }
+
+    #[test]
+    fn compiled_plan_is_send_sync_and_redacts_debug() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<CompiledSemiStructuredPlan>();
+
+        let rules = vec![
+            PathMaskRule {
+                path: "$.mrn".to_owned(),
+                rule: Box::new(ColumnRule::Tokenize {
+                    key_ref: "k-tok".to_owned(),
+                    format_preserving: true,
+                }),
+            },
+            PathMaskRule {
+                path: "$.dob".to_owned(),
+                rule: Box::new(ColumnRule::DateShift {
+                    key_ref: "k-shift".to_owned(),
+                    max_days: 180,
+                    entity_type: Some(EntityType::Member),
+                    generalize_over_89: true,
+                }),
+            },
+        ];
+        let plan = CompiledSemiStructuredPlan::compile(
+            "payload_json",
+            SemiStructuredFormat::Json,
+            &rules,
+            &EntityType::Patient,
+            &test_keys(),
+        )
+        .expect("compile plan");
+        let dbg = format!("{plan:?}");
+        assert!(dbg.contains("CompiledSemiStructuredPlan"));
+        assert!(dbg.contains("rule_count: 2"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cached_semi_structured_matches_scalar_helpers_bit_for_bit() {
+        use crate::date_shift::{compute_entity_day_offset_opt, safe_harbor_over_89_bucket_day};
+        use crate::fake::generate_fake_opt;
+        use crate::tokenize::tokenize_str;
+
+        let keys = test_keys();
+        let tok_key = &keys["k-tok"];
+        let fake_key = &keys["k-fake"];
+        let shift_key = &keys["k-shift"];
+
+        // Row 0: normal ASCII + present entity key + non-over-89 DOB + timestamp suffix.
+        // Row 1: non-ASCII FPE fallback + absent (None) entity key + over-89 DOB.
+        let json_rows = vec![
+            Some(
+                r#"{"mrn":"MRN-123456","acct":"ACC-9999","name":"Elena","first":"Elena","last":"Rostova","dob":"1984-03-19","visit":"2024-06-15T10:30:00Z"}"#,
+            ),
+            Some(
+                r#"{"mrn":"MÜN-123456","acct":"ACC-8888","name":"José","first":"José","last":"García","dob":"1930-01-15","visit":"2024-07-01"}"#,
+            ),
+        ];
+        let xml_rows = vec![
+            Some(
+                r#"<rec mrn="MRN-123456" acct="ACC-9999"><name>Elena</name><first>Elena</first><last>Rostova</last><dob>1984-03-19</dob><visit>2024-06-15T10:30:00Z</visit></rec>"#,
+            ),
+            Some(
+                r#"<rec mrn="MÜN-123456" acct="ACC-8888"><name>José</name><first>José</first><last>García</last><dob>1930-01-15</dob><visit>2024-07-01</visit></rec>"#,
+            ),
+        ];
+        let entity_keys = vec![Some(Sensitive::new("P-42".to_owned())), None];
+
+        let json_rules = vec![
+            PathMaskRule {
+                path: "$.mrn".to_owned(),
+                rule: Box::new(ColumnRule::Tokenize {
+                    key_ref: "k-tok".to_owned(),
+                    format_preserving: true,
+                }),
+            },
+            PathMaskRule {
+                path: "$.acct".to_owned(),
+                rule: Box::new(ColumnRule::Tokenize {
+                    key_ref: "k-tok".to_owned(),
+                    format_preserving: false,
+                }),
+            },
+            PathMaskRule {
+                path: "$.name".to_owned(),
+                rule: Box::new(ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::FullName,
+                    link_group: None,
+                }),
+            },
+            PathMaskRule {
+                path: "$.first".to_owned(),
+                rule: Box::new(ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::FirstName,
+                    link_group: Some("person".to_owned()),
+                }),
+            },
+            PathMaskRule {
+                path: "$.last".to_owned(),
+                rule: Box::new(ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::LastName,
+                    link_group: Some("person".to_owned()),
+                }),
+            },
+            PathMaskRule {
+                path: "$.dob".to_owned(),
+                rule: Box::new(ColumnRule::DateShift {
+                    key_ref: "k-shift".to_owned(),
+                    max_days: 180,
+                    entity_type: None,
+                    generalize_over_89: true,
+                }),
+            },
+            PathMaskRule {
+                path: "$.visit".to_owned(),
+                rule: Box::new(ColumnRule::DateShift {
+                    key_ref: "k-shift".to_owned(),
+                    max_days: 180,
+                    entity_type: None,
+                    generalize_over_89: false,
+                }),
+            },
+        ];
+
+        let xml_rules = vec![
+            PathMaskRule {
+                path: "/rec/@mrn".to_owned(),
+                rule: json_rules[0].rule.clone(),
+            },
+            PathMaskRule {
+                path: "/rec/@acct".to_owned(),
+                rule: json_rules[1].rule.clone(),
+            },
+            PathMaskRule {
+                path: "/rec/name".to_owned(),
+                rule: json_rules[2].rule.clone(),
+            },
+            PathMaskRule {
+                path: "/rec/first".to_owned(),
+                rule: json_rules[3].rule.clone(),
+            },
+            PathMaskRule {
+                path: "/rec/last".to_owned(),
+                rule: json_rules[4].rule.clone(),
+            },
+            PathMaskRule {
+                path: "/rec/dob".to_owned(),
+                rule: json_rules[5].rule.clone(),
+            },
+            PathMaskRule {
+                path: "/rec/visit".to_owned(),
+                rule: json_rules[6].rule.clone(),
+            },
+        ];
+
+        let json_out = mask_semi_structured_array(
+            "doc_col",
+            &StringArray::from(json_rows),
+            SemiStructuredFormat::Json,
+            &json_rules,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            Some(&entity_keys),
+            &keys,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("json mask");
+        let xml_out = mask_semi_structured_array(
+            "doc_col",
+            &StringArray::from(xml_rows),
+            SemiStructuredFormat::Xml,
+            &xml_rules,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            Some(&entity_keys),
+            &keys,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("xml mask");
+
+        let json_arr = json_out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("json utf8");
+        let xml_arr = xml_out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("xml utf8");
+
+        let fmt_days = |days: i32| -> String {
+            let (y, m, d) = civil_from_days(days);
+            format!("{y:04}-{m:02}-{d:02}")
+        };
+
+        // Row 0 expected values from scalar helpers.
+        let exp_mrn_0 = tokenize_str("MRN-123456", &EntityType::Patient, tok_key, true);
+        let exp_acct_0 = tokenize_str("ACC-9999", &EntityType::Patient, tok_key, false);
+        let exp_name_0 = generate_fake_opt(
+            FakeKind::FullName,
+            &EntityType::Patient,
+            Some("P-42"),
+            "doc_col",
+            None,
+            fake_key,
+        );
+        let exp_first_0 = generate_fake_opt(
+            FakeKind::FirstName,
+            &EntityType::Patient,
+            Some("P-42"),
+            "doc_col",
+            Some("person"),
+            fake_key,
+        );
+        let exp_last_0 = generate_fake_opt(
+            FakeKind::LastName,
+            &EntityType::Patient,
+            Some("P-42"),
+            "doc_col",
+            Some("person"),
+            fake_key,
+        );
+        let off_0 =
+            compute_entity_day_offset_opt(&EntityType::Patient, Some("P-42"), shift_key, 180, None);
+        let exp_dob_0 = fmt_days(days_from_civil(1984, 3, 19) + off_0);
+        let exp_visit_0 = format!(
+            "{}T10:30:00Z",
+            fmt_days(days_from_civil(2024, 6, 15) + off_0)
+        );
+
+        let j0: Value = serde_json::from_str(json_arr.value(0)).expect("j0");
+        assert_eq!(j0["mrn"], exp_mrn_0);
+        assert_eq!(j0["acct"], exp_acct_0);
+        assert_eq!(j0["name"], exp_name_0);
+        assert_eq!(j0["first"], exp_first_0);
+        assert_eq!(j0["last"], exp_last_0);
+        assert_eq!(j0["dob"], exp_dob_0);
+        assert_eq!(j0["visit"], exp_visit_0);
+
+        let x0 = xml_arr.value(0);
+        assert!(x0.contains(&format!(r#"mrn="{exp_mrn_0}""#)));
+        assert!(x0.contains(&format!(r#"acct="{exp_acct_0}""#)));
+        assert!(x0.contains(&format!("<name>{exp_name_0}</name>")));
+        assert!(x0.contains(&format!("<first>{exp_first_0}</first>")));
+        assert!(x0.contains(&format!("<last>{exp_last_0}</last>")));
+        assert!(x0.contains(&format!("<dob>{exp_dob_0}</dob>")));
+        assert!(x0.contains(&format!("<visit>{exp_visit_0}</visit>")));
+
+        // Row 1 expected values: non-ASCII FPE fallback, absent entity key, over-89 DOB bucket.
+        let exp_mrn_1 = tokenize_str("MÜN-123456", &EntityType::Patient, tok_key, true);
+        assert!(exp_mrn_1.starts_with("tok_"));
+        let exp_acct_1 = tokenize_str("ACC-8888", &EntityType::Patient, tok_key, false);
+        let exp_name_1 = generate_fake_opt(
+            FakeKind::FullName,
+            &EntityType::Patient,
+            None,
+            "doc_col",
+            None,
+            fake_key,
+        );
+        let exp_first_1 = generate_fake_opt(
+            FakeKind::FirstName,
+            &EntityType::Patient,
+            None,
+            "doc_col",
+            Some("person"),
+            fake_key,
+        );
+        let exp_last_1 = generate_fake_opt(
+            FakeKind::LastName,
+            &EntityType::Patient,
+            None,
+            "doc_col",
+            Some("person"),
+            fake_key,
+        );
+        let off_1 = compute_entity_day_offset_opt(&EntityType::Patient, None, shift_key, 180, None);
+        let exp_dob_1 = fmt_days(safe_harbor_over_89_bucket_day(DEFAULT_REFERENCE_DATE_DAYS));
+        let exp_visit_1 = fmt_days(days_from_civil(2024, 7, 1) + off_1);
+
+        let j1: Value = serde_json::from_str(json_arr.value(1)).expect("j1");
+        assert_eq!(j1["mrn"], exp_mrn_1);
+        assert_eq!(j1["acct"], exp_acct_1);
+        assert_eq!(j1["name"], exp_name_1);
+        assert_eq!(j1["first"], exp_first_1);
+        assert_eq!(j1["last"], exp_last_1);
+        assert_eq!(j1["dob"], exp_dob_1);
+        assert_eq!(j1["visit"], exp_visit_1);
+
+        let x1 = xml_arr.value(1);
+        assert!(x1.contains(&format!(r#"mrn="{exp_mrn_1}""#)));
+        assert!(x1.contains(&format!(r#"acct="{exp_acct_1}""#)));
+        assert!(x1.contains(&format!("<name>{exp_name_1}</name>")));
+        assert!(x1.contains(&format!("<first>{exp_first_1}</first>")));
+        assert!(x1.contains(&format!("<last>{exp_last_1}</last>")));
+        assert!(x1.contains(&format!("<dob>{exp_dob_1}</dob>")));
+        assert!(x1.contains(&format!("<visit>{exp_visit_1}</visit>")));
     }
 }

@@ -10,7 +10,8 @@ Streams governed, projected, filtered snapshots from PostgreSQL using `COPY (SEL
 
 - **Native-to-logical type mapper** (`type_mapper`): `PostgresTypeMapper` implementing
   `unbak_types::TypeMapper` (`kind() == "postgres"`), mapping PostgreSQL native types (`bool`,
-  `int2`, `int4`, `int8`, `float4`, `float8`, `numeric(p, s)`, `text`/`varchar`/`bpchar`/`char`,
+  `int2`, `int4`, `int8`, `float4`, `float8`, `numeric(p, s)`,
+  `text`/`varchar`/`bpchar`/`char`/`json`/`jsonb`/`xml` as `LogicalType::Utf8`,
   `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`) into `unbak_types::LogicalType`.
 - **Clean-room `PGCOPY` binary wire codec** (`copy_binary`): parses and encodes PostgreSQL's
   `PGCOPY\n\xff\r\n\0` binary wire format, including PostgreSQL's base-10000 `numeric` wire layout,

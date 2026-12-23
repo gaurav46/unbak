@@ -1106,15 +1106,7 @@ pub(crate) fn days_from_civil(
         return Err("date day out of range for month");
     }
 
-    let y = i64::from(year) - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = i64::from(month);
-    let d = i64::from(day);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    i32::try_from(days).map_err(|_| "date days overflow i32")
+    Ok(unbak_core::calendar::days_from_civil(year, month, day))
 }
 
 fn is_leap_year(year: i32) -> bool {

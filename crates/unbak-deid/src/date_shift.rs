@@ -1,12 +1,14 @@
 //! Per-entity deterministic date/timestamp shifting, HIPAA Safe Harbor DOB > 89 bucketing,
 //! and optional `patient ↔ member` link inheritance (plan §3.4).
 
+use std::fmt;
 use std::sync::Arc;
 
 use arrow_array::builder::{Date32Builder, PrimitiveBuilder};
 use arrow_array::types::{ArrowTimestampType, TimestampMicrosecondType, TimestampNanosecondType};
 use arrow_array::{Array, ArrayRef, Date32Array, PrimitiveArray};
 use arrow_schema::{DataType, TimeUnit};
+pub use unbak_core::calendar::{civil_from_days, days_from_civil};
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::EntityType;
 
@@ -95,26 +97,40 @@ fn digest_to_day_offset(digest: &[u8; 32], max_days: u16) -> i32 {
     }
 }
 
-struct DateShiftPrefixes {
+/// Cache key for per-batch date-shift offset vectors shared across columnar and semi-structured
+/// date rules.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DateOffsetCacheKey<'a> {
+    pub(crate) entity_key_column: &'a str,
+    pub(crate) entity_type: &'a EntityType,
+    pub(crate) key_ref: &'a str,
+    pub(crate) max_days: u16,
+}
+
+pub(crate) struct DateShiftPrefixes {
     primary_present: FramedHmacPrefix,
     patient_present: Option<FramedHmacPrefix>,
     absent_offset: i32,
     max_days: u16,
 }
 
+impl fmt::Debug for DateShiftPrefixes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DateShiftPrefixes")
+            .field("has_patient_present", &self.patient_present.is_some())
+            .field("max_days", &self.max_days)
+            .finish_non_exhaustive()
+    }
+}
+
 impl DateShiftPrefixes {
-    fn new(
-        key: &SecretBytes,
-        entity_type: &EntityType,
-        max_days: u16,
-        links: Option<&EntityLinkMap>,
-    ) -> Self {
+    pub(crate) fn new(key: &SecretBytes, entity_type: &EntityType, max_days: u16) -> Self {
         let domain_prefix = FramedHmacPrefix::new(key, DOMAIN_DATE_SHIFT);
         let primary_entity = domain_prefix.with_part(entity_type.domain_tag().as_bytes());
         let primary_present = primary_entity.with_part(ENTITY_KEY_PRESENT_TAG);
         let absent_digest = primary_entity.finalize_with(&[ENTITY_KEY_ABSENT_TAG]);
         let absent_offset = digest_to_day_offset(&absent_digest, max_days);
-        let patient_present = if links.is_some() && *entity_type == EntityType::Member {
+        let patient_present = if *entity_type == EntityType::Member {
             Some(
                 domain_prefix
                     .with_part(EntityType::Patient.domain_tag().as_bytes())
@@ -131,7 +147,7 @@ impl DateShiftPrefixes {
         }
     }
 
-    fn offset_for(
+    pub(crate) fn offset_for(
         &self,
         entity_type: &EntityType,
         entity_opt: Option<&str>,
@@ -208,7 +224,7 @@ impl OffsetLookup<'_> {
                 return *slot;
             }
             let prefixes = self.prefixes.get_or_insert_with(|| {
-                DateShiftPrefixes::new(self.key, self.entity_type, self.max_days, self.links)
+                DateShiftPrefixes::new(self.key, self.entity_type, self.max_days)
             });
             let offset =
                 prefixes.offset_for(self.entity_type, self.entity_keys.get(orig_row), self.links);
@@ -220,7 +236,7 @@ impl OffsetLookup<'_> {
             return offset;
         }
         let prefixes = self.prefixes.get_or_insert_with(|| {
-            DateShiftPrefixes::new(self.key, self.entity_type, self.max_days, self.links)
+            DateShiftPrefixes::new(self.key, self.entity_type, self.max_days)
         });
         #[cfg(test)]
         if let Some(stats) = self.stats.as_deref_mut() {
@@ -474,44 +490,6 @@ pub fn is_age_over_89(dob_days: i32, reference_date_days: i32) -> bool {
 pub fn safe_harbor_over_89_bucket_day(reference_date_days: i32) -> i32 {
     let (ref_y, _, _) = civil_from_days(reference_date_days);
     days_from_civil(ref_y - 90, 1, 1)
-}
-
-/// Convert a proleptic Gregorian `(year, month, day)` date to signed days since `1970-01-01`
-/// (Howard Hinnant's algorithm).
-#[must_use]
-pub fn days_from_civil(year: i32, month: u32, day: u32) -> i32 {
-    let y = i64::from(year) - i64::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let m = i64::from(month);
-    let d = i64::from(day);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    #[allow(clippy::cast_possible_truncation)]
-    {
-        days as i32
-    }
-}
-
-/// Convert signed days since `1970-01-01` to proleptic Gregorian `(year, month, day)`
-/// (Howard Hinnant's algorithm).
-#[must_use]
-pub fn civil_from_days(days: i32) -> (i32, u32, u32) {
-    let z = i64::from(days) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let year = y + i64::from(m <= 2);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    {
-        (year as i32, m as u32, d as u32)
-    }
 }
 
 #[cfg(test)]
