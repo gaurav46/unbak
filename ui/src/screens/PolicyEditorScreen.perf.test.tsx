@@ -383,7 +383,7 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
 
     // 6. Changing subsetting settings MUST recompute.
     previewSpy.mockClear();
-    const sampleInput = screen.getByRole('spinbutton', { name: 'Sample percentage (1–100%)' });
+    const sampleInput = screen.getByRole('spinbutton', { name: 'Sample %' });
     fireEvent.change(sampleInput, { target: { value: '25' } });
     expect(previewSpy).toHaveBeenCalledTimes(1);
 

@@ -282,9 +282,7 @@ test.describe('Accessibility: skip link, document titles, landmarks, and live an
     if (!(await enableSubsetting.isChecked())) {
       await enableSubsetting.check();
     }
-    await expect(
-      subsettingPanel.getByRole('spinbutton', { name: 'Sample percentage (1–100%)' }),
-    ).toBeVisible();
+    await expect(subsettingPanel.getByRole('spinbutton', { name: 'Sample %' })).toBeVisible();
     await expect(
       subsettingPanel.getByRole('textbox', { name: 'Deterministic seed ref' }),
     ).toBeVisible();
@@ -293,7 +291,7 @@ test.describe('Accessibility: skip link, document titles, landmarks, and live an
     ).toBeVisible();
     await expect(
       subsettingPanel.getByRole('textbox', {
-        name: 'Optional root filter predicate (applied before sampling)',
+        name: 'Optional WHERE predicate',
       }),
     ).toBeVisible();
     await expectZeroLabelNameMismatch('Policy Editor with SubsettingPanel expanded');
