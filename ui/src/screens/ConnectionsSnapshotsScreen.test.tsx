@@ -679,6 +679,10 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(statusContainer).not.toBeNull();
     expect(statusContainer).toHaveAttribute('aria-live', 'polite');
     expect(statusContainer).toHaveAttribute('aria-atomic', 'true');
+    expect(
+      within(statusContainer as HTMLElement).queryByRole('button', { name: /cancel scan/i }),
+    ).toBeNull();
+    expect(statusContainer?.textContent).not.toMatch(/just now|\d+[smhd] ago/i);
 
     // Server emits snapshot_discovered over WebSocket when the worker completes the job.
     act(() => {
@@ -710,6 +714,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       },
       { timeout: 6000 },
     );
+    expect(statusContainer?.textContent).not.toMatch(/just now|\d+[smhd] ago/i);
   });
 
   it('ticks pending elapsed time every second, shows Queued (no worker) after 15s, cancels scan, and allows Scan Again', async () => {
@@ -828,6 +833,16 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(queuedPill).toBeDisabled();
     expect(queuedPill).toHaveTextContent('Queued (no worker)');
 
+    // Polite status region excludes elapsed timestamp and buttons, and stays constant across 1s ticks.
+    const timeoutMessage = await screen.findByText(/has picked up this scan yet/i);
+    const statusContainer = timeoutMessage.closest('[role="status"]');
+    expect(statusContainer).not.toBeNull();
+    const initialStatusText = statusContainer?.textContent ?? '';
+    expect(initialStatusText).not.toMatch(/queued 4\ds ago/i);
+    expect(
+      within(statusContainer as HTMLElement).queryByRole('button', { name: /cancel scan/i }),
+    ).toBeNull();
+
     // Elapsed timestamp ticks live past its initial value while pending.
     const initialElapsed = await screen.findByText(/queued 4\ds ago/i);
     const initialText = initialElapsed.textContent ?? '';
@@ -837,6 +852,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       },
       { timeout: 3000 },
     );
+    expect(statusContainer?.textContent).toBe(initialStatusText);
 
     // Click Cancel Scan -> calls cancel endpoint, shows neutral cancelled banner & unlocks Scan for Snapshots.
     const cancelBtn = screen.getByRole('button', { name: /cancel scan/i });
@@ -844,6 +860,11 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(cancelCalls).toBe(1);
 
     await screen.findByText(/discovery scan cancelled\./i);
+    expect(statusContainer).toHaveTextContent('Discovery scan cancelled.');
+    expect(
+      within(statusContainer as HTMLElement).queryByRole('button', { name: /scan again/i }),
+    ).toBeNull();
+
     const unlockedScanBtn = await screen.findByRole('button', {
       name: /scan for snapshots on prod-postgres/i,
     });
@@ -851,8 +872,486 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     // Clicking Scan Again triggers a new discovery scan.
     const scanAgainBtn = screen.getByRole('button', { name: /scan again/i });
+    await waitFor(() => {
+      expect(scanAgainBtn).toHaveFocus();
+    });
     await user.click(scanAgainBtn);
     expect(rescanCalls).toBe(1);
+  });
+
+  it('restores keyboard focus from Cancel Scan to Scan for Snapshots on completion', async () => {
+    const connId = '00000000-0000-4000-8002-000000000401';
+    const jobId = '00000000-0000-4000-8013-000000000401';
+    const startedAt = new Date().toISOString();
+    let jobStatus: 'leased' | 'completed' = 'leased';
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'focus-restore-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/focus.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: startedAt,
+            },
+            snapshots: [],
+            discovery_jobs: [
+              {
+                id: jobId,
+                connection_id: connId,
+                status: jobStatus,
+                requested_by: '00000000-0000-4000-8001-000000000001',
+                lease_owner: 'worker-focus-1',
+                lease_expires_at: null,
+                snapshot_id: jobStatus === 'completed' ? 'snap-401' : null,
+                tables_discovered: jobStatus === 'completed' ? 4 : 0,
+                suggestions_registered: jobStatus === 'completed' ? 2 : 0,
+                error_detail: null,
+                created_at: startedAt,
+                started_at: startedAt,
+                finished_at: jobStatus === 'completed' ? new Date().toISOString() : null,
+              },
+            ],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) =>
+        HttpResponse.json([
+          {
+            id: jobId,
+            connection_id: String(params.id),
+            status: jobStatus,
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: 'worker-focus-1',
+            lease_expires_at: null,
+            snapshot_id: jobStatus === 'completed' ? 'snap-401' : null,
+            tables_discovered: jobStatus === 'completed' ? 4 : 0,
+            suggestions_registered: jobStatus === 'completed' ? 2 : 0,
+            error_detail: null,
+            created_at: startedAt,
+            started_at: startedAt,
+            finished_at: jobStatus === 'completed' ? new Date().toISOString() : null,
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    const cancelBtn = await screen.findByRole('button', { name: /cancel scan/i });
+    const heading = screen.getByRole('heading', { level: 3, name: 'focus-restore-source' });
+    expect(heading).toHaveAttribute('tabindex', '-1');
+
+    act(() => {
+      cancelBtn.focus();
+    });
+    expect(cancelBtn).toHaveFocus();
+
+    jobStatus = 'completed';
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000401',
+          seq: 9401,
+          occurred_at: new Date().toISOString(),
+          kind: 'snapshot_discovered',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000001',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'snapshot',
+          resource_id: 'snap-401',
+          parent_id: connId,
+          summary: 'worker-focus-1 discovered snapshot',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    await screen.findByText(/last scan completed by/i);
+    const scanTrigger = screen.getByRole('button', {
+      name: /scan for snapshots on focus-restore-source/i,
+    });
+    await waitFor(() => {
+      expect(scanTrigger).toHaveFocus();
+    });
+  });
+
+  it('restores keyboard focus to Retry Scan on failure and leaves polite role="status" empty', async () => {
+    const connId = '00000000-0000-4000-8002-000000000402';
+    const jobId = '00000000-0000-4000-8013-000000000402';
+    const startedAt = new Date().toISOString();
+    let jobStatus: 'leased' | 'failed' = 'leased';
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'failing-focus-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/fail.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: startedAt,
+            },
+            snapshots: [],
+            discovery_jobs: [
+              {
+                id: jobId,
+                connection_id: connId,
+                status: jobStatus,
+                requested_by: '00000000-0000-4000-8001-000000000001',
+                lease_owner: 'worker-fail-1',
+                lease_expires_at: null,
+                snapshot_id: null,
+                tables_discovered: 0,
+                suggestions_registered: 0,
+                error_detail: jobStatus === 'failed' ? 'Connection refused by source' : null,
+                created_at: startedAt,
+                started_at: startedAt,
+                finished_at: jobStatus === 'failed' ? new Date().toISOString() : null,
+              },
+            ],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) =>
+        HttpResponse.json([
+          {
+            id: jobId,
+            connection_id: String(params.id),
+            status: jobStatus,
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: 'worker-fail-1',
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: jobStatus === 'failed' ? 'Connection refused by source' : null,
+            created_at: startedAt,
+            started_at: startedAt,
+            finished_at: jobStatus === 'failed' ? new Date().toISOString() : null,
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    const leasedText = await screen.findByText(/scanning source via/i);
+    const statusContainer = leasedText.closest('[role="status"]');
+    expect(statusContainer).not.toBeNull();
+
+    const cancelBtn = screen.getByRole('button', { name: /cancel scan/i });
+    act(() => {
+      cancelBtn.focus();
+    });
+    expect(cancelBtn).toHaveFocus();
+
+    jobStatus = 'failed';
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000402',
+          seq: 9402,
+          occurred_at: new Date().toISOString(),
+          kind: 'snapshot_discovered',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000001',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'snapshot',
+          resource_id: jobId,
+          parent_id: connId,
+          summary: 'worker-fail-1 failed discovery',
+          affected_user_ids: null,
+          severity: 'warning',
+        },
+      });
+    });
+
+    const retryBtn = await screen.findByRole('button', { name: /retry scan/i });
+    await waitFor(() => {
+      expect(retryBtn).toHaveFocus();
+    });
+    expect(statusContainer).toHaveTextContent('');
+    const alertNode = screen.getByText(/connection refused by source/i).closest('[role="alert"]');
+    expect(alertNode).not.toBeNull();
+    expect(
+      within(alertNode as HTMLElement).queryByRole('button', { name: /retry scan/i }),
+    ).toBeNull();
+  });
+
+  it('restores keyboard focus to Cancel Scan when Scan Again restarts discovery to pending', async () => {
+    const user = userEvent.setup();
+    const connId = '00000000-0000-4000-8002-000000000403';
+    const createdAt = new Date().toISOString();
+    let activeJob = {
+      id: '00000000-0000-4000-8013-000000000403',
+      connection_id: connId,
+      status: 'cancelled' as 'cancelled' | 'pending',
+      requested_by: '00000000-0000-4000-8001-000000000001',
+      lease_owner: null,
+      lease_expires_at: null,
+      snapshot_id: null,
+      tables_discovered: 0,
+      suggestions_registered: 0,
+      error_detail: null,
+      created_at: createdAt,
+      started_at: null,
+      finished_at: createdAt as string | null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'restart-focus-source',
+              kind: 'postgres',
+              config: { host: 'db.example.com', port: 5432, database: 'restart' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: createdAt,
+            },
+            snapshots: [],
+            discovery_jobs: [activeJob],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, () => HttpResponse.json([activeJob])),
+      http.post(`${API_BASE}/connections/:id/discover`, () => {
+        activeJob = {
+          ...activeJob,
+          id: '00000000-0000-4000-8013-000000000404',
+          status: 'pending',
+          created_at: new Date().toISOString(),
+          finished_at: null,
+        };
+        return HttpResponse.json(activeJob, { status: 202 });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    const scanAgainBtn = await screen.findByRole('button', { name: /scan again/i });
+    await user.click(scanAgainBtn);
+
+    const cancelBtn = await screen.findByRole('button', { name: /cancel scan/i });
+    await waitFor(() => {
+      expect(cancelBtn).toHaveFocus();
+    });
+  });
+
+  it('does not steal focus on completion when the user tabbed away from Cancel Scan', async () => {
+    const connId = '00000000-0000-4000-8002-000000000405';
+    const jobId = '00000000-0000-4000-8013-000000000405';
+    const startedAt = new Date().toISOString();
+    let jobStatus: 'leased' | 'completed' = 'leased';
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'no-steal-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/nosteal.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: startedAt,
+            },
+            snapshots: [],
+            discovery_jobs: [
+              {
+                id: jobId,
+                connection_id: connId,
+                status: jobStatus,
+                requested_by: '00000000-0000-4000-8001-000000000001',
+                lease_owner: 'worker-nosteal-1',
+                lease_expires_at: null,
+                snapshot_id: jobStatus === 'completed' ? 'snap-405' : null,
+                tables_discovered: jobStatus === 'completed' ? 3 : 0,
+                suggestions_registered: jobStatus === 'completed' ? 1 : 0,
+                error_detail: null,
+                created_at: startedAt,
+                started_at: startedAt,
+                finished_at: jobStatus === 'completed' ? new Date().toISOString() : null,
+              },
+            ],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) =>
+        HttpResponse.json([
+          {
+            id: jobId,
+            connection_id: String(params.id),
+            status: jobStatus,
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: 'worker-nosteal-1',
+            lease_expires_at: null,
+            snapshot_id: jobStatus === 'completed' ? 'snap-405' : null,
+            tables_discovered: jobStatus === 'completed' ? 3 : 0,
+            suggestions_registered: jobStatus === 'completed' ? 1 : 0,
+            error_detail: null,
+            created_at: startedAt,
+            started_at: startedAt,
+            finished_at: jobStatus === 'completed' ? new Date().toISOString() : null,
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    const cancelBtn = await screen.findByRole('button', { name: /cancel scan/i });
+    const otherControl = screen.getByRole('button', { name: /add source/i });
+
+    act(() => {
+      cancelBtn.focus();
+    });
+    expect(cancelBtn).toHaveFocus();
+
+    // User tabs away to another control outside the status strip before completion.
+    act(() => {
+      otherControl.focus();
+    });
+    expect(otherControl).toHaveFocus();
+
+    jobStatus = 'completed';
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000405',
+          seq: 9405,
+          occurred_at: new Date().toISOString(),
+          kind: 'snapshot_discovered',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000001',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'snapshot',
+          resource_id: 'snap-405',
+          parent_id: connId,
+          summary: 'worker-nosteal-1 discovered snapshot',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    await screen.findByText(/last scan completed by/i);
+    expect(otherControl).toHaveFocus();
+  });
+
+  it('falls back to the connection heading when Cancel Scan unmounts and Scan for Snapshots is disabled', async () => {
+    const connId = '00000000-0000-4000-8002-000000000406';
+    const jobId = '00000000-0000-4000-8013-000000000406';
+    const startedAt = new Date().toISOString();
+    let jobStatus: 'leased' | 'completed' = 'leased';
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'heading-fallback-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/fallback.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: startedAt,
+            },
+            snapshots: [],
+            discovery_jobs: [
+              {
+                id: jobId,
+                connection_id: connId,
+                status: jobStatus,
+                requested_by: '00000000-0000-4000-8001-000000000001',
+                lease_owner: 'worker-fallback-1',
+                lease_expires_at: null,
+                snapshot_id: jobStatus === 'completed' ? 'snap-406' : null,
+                tables_discovered: jobStatus === 'completed' ? 2 : 0,
+                suggestions_registered: jobStatus === 'completed' ? 1 : 0,
+                error_detail: null,
+                created_at: startedAt,
+                started_at: startedAt,
+                finished_at: jobStatus === 'completed' ? new Date().toISOString() : null,
+              },
+            ],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) =>
+        HttpResponse.json([
+          {
+            id: jobId,
+            connection_id: String(params.id),
+            status: jobStatus,
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: 'worker-fallback-1',
+            lease_expires_at: null,
+            snapshot_id: jobStatus === 'completed' ? 'snap-406' : null,
+            tables_discovered: jobStatus === 'completed' ? 2 : 0,
+            suggestions_registered: jobStatus === 'completed' ? 1 : 0,
+            error_detail: null,
+            created_at: startedAt,
+            started_at: startedAt,
+            finished_at: jobStatus === 'completed' ? new Date().toISOString() : null,
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    const cancelBtn = await screen.findByRole('button', { name: /cancel scan/i });
+    const heading = screen.getByRole('heading', { level: 3, name: 'heading-fallback-source' });
+    const scanTrigger = screen.getByRole('button', {
+      name: /scan for snapshots on heading-fallback-source/i,
+    });
+
+    act(() => {
+      cancelBtn.focus();
+    });
+    expect(cancelBtn).toHaveFocus();
+
+    // Simulate trigger button being unavailable/disabled at completion time.
+    Object.defineProperty(scanTrigger, 'disabled', { configurable: true, value: true });
+
+    jobStatus = 'completed';
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000406',
+          seq: 9406,
+          occurred_at: new Date().toISOString(),
+          kind: 'snapshot_discovered',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000001',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'snapshot',
+          resource_id: 'snap-406',
+          parent_id: connId,
+          summary: 'worker-fallback-1 discovered snapshot',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    await screen.findByText(/last scan completed by/i);
+    await waitFor(() => {
+      expect(heading).toHaveFocus();
+    });
   });
 
   it('exposes LoadingStatus with role="status" while connections, sinks, and snapshots load', async () => {
