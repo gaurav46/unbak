@@ -93,6 +93,11 @@ export type TablePrivacySummary = Schemas['TablePrivacySummary'];
 export type RecommendedColumnRule = Schemas['RecommendedColumnRule'];
 export type SensitivityRecommendationGroup = Schemas['SensitivityRecommendationGroup'];
 export type PolicyPrivacySummaryResponse = Schemas['PolicyPrivacySummaryResponse'];
+export type SubsetEstimateProvenance = Schemas['SubsetEstimateProvenance'];
+export type SubsetEstimateRole = Schemas['SubsetEstimateRole'];
+export type PolicySubsetEstimateRequest = Schemas['PolicySubsetEstimateRequest'];
+export type TableSubsetEstimate = Schemas['TableSubsetEstimate'];
+export type PolicySubsetEstimateResponse = Schemas['PolicySubsetEstimateResponse'];
 export type ApprovalRecord = Schemas['ApprovalRecord'];
 export type ApprovalDecisionRequest = Schemas['ApprovalDecisionRequest'];
 

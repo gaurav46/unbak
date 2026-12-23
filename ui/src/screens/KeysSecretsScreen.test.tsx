@@ -656,6 +656,10 @@ describe('KeysSecretsScreen', () => {
     expect(await screen.findByText('prod-pii-token-key')).toBeInTheDocument();
     expect(screen.getByTestId('keys-filter-count')).toHaveTextContent('Showing 3 of 3 secrets');
     expect(screen.queryByRole('button', { name: /clear filters/i })).not.toBeInTheDocument();
+    const announcer = screen.getByTestId('live-announcer');
+    // Stays silent on initial mount and initial /keys load.
+    await new Promise((r) => setTimeout(r, 350));
+    expect(announcer).toHaveTextContent('');
     const initialFetches = fetchCount;
 
     // 1. Search by secret name
@@ -665,6 +669,12 @@ describe('KeysSecretsScreen', () => {
     expect(screen.getByText('staging-date-shift')).toBeInTheDocument();
     expect(screen.queryByText('prod-pii-token-key')).not.toBeInTheDocument();
     expect(screen.getByTestId('keys-filter-count')).toHaveTextContent('Showing 1 of 3 secrets');
+    await waitFor(
+      () => {
+        expect(announcer).toHaveTextContent('Showing 1 of 3 secrets');
+      },
+      { timeout: 1300 },
+    );
 
     // 2. Search by secret ID fragment
     await user.clear(searchInput);
@@ -683,6 +693,12 @@ describe('KeysSecretsScreen', () => {
     // 4. Clear filters restores full table
     await user.click(screen.getByRole('button', { name: /clear filters/i }));
     expect(screen.getByTestId('keys-filter-count')).toHaveTextContent('Showing 3 of 3 secrets');
+    await waitFor(
+      () => {
+        expect(announcer).toHaveTextContent('Showing 3 of 3 secrets');
+      },
+      { timeout: 1300 },
+    );
 
     // 5. Filter by purpose dropdown (covers all 6 user-creatable purposes)
     const purposeSelect = screen.getByLabelText(/filter by purpose/i);
@@ -700,6 +716,12 @@ describe('KeysSecretsScreen', () => {
     expect(screen.getByText('webhook-alert-secret')).toBeInTheDocument();
     expect(screen.queryByText('prod-pii-token-key')).not.toBeInTheDocument();
     expect(window.location.search).toContain('purpose=webhook_signing');
+    await waitFor(
+      () => {
+        expect(announcer).toHaveTextContent('Showing 1 of 3 secrets');
+      },
+      { timeout: 1300 },
+    );
 
     // 6. Combine with Unused only -> shows filtered empty state with Clear filters action
     const unusedToggle = screen.getByRole('button', { name: /unused only/i });
@@ -710,6 +732,12 @@ describe('KeysSecretsScreen', () => {
     expect(
       screen.getByRole('heading', { name: /no keys or secrets match the current filters/i }),
     ).toBeInTheDocument();
+    await waitFor(
+      () => {
+        expect(announcer).toHaveTextContent('Showing 0 of 3 secrets');
+      },
+      { timeout: 1300 },
+    );
 
     // Clear filters from the filtered empty state
     const clearButtons = screen.getAllByRole('button', { name: /clear filters/i });
@@ -722,6 +750,12 @@ describe('KeysSecretsScreen', () => {
     expect(screen.getByText('staging-date-shift')).toBeInTheDocument();
     expect(screen.queryByText('prod-pii-token-key')).not.toBeInTheDocument();
     expect(screen.getByTestId('keys-filter-count')).toHaveTextContent('Showing 1 of 3 secrets');
+    await waitFor(
+      () => {
+        expect(announcer).toHaveTextContent('Showing 1 of 3 secrets');
+      },
+      { timeout: 1300 },
+    );
 
     // Zero extra /keys requests were triggered by filtering
     expect(fetchCount).toBe(initialFetches);
@@ -868,5 +902,53 @@ describe('KeysSecretsScreen', () => {
     expect(row).toHaveAttribute('data-selected', 'true');
 
     window.history.replaceState(null, '', '/');
+  });
+
+  it('restores focus to search input on Clear filters, Show secret, and EmptyState reset, and to keysHeadingRef after deleting a secret', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', '/keys?secretId=00000000-0000-4000-8014-000000000001');
+    try {
+      renderAppAs('casey.admin', 'keys');
+      expect(await screen.findByText('patient-token-key')).toBeInTheDocument();
+
+      const searchInput = screen.getByRole('searchbox', { name: /search keys and secrets/i });
+
+      // 1. Toolbar Clear filters restores focus to search input.
+      await user.type(searchInput, 'patient');
+      const toolbarClearBtn = screen.getByRole('button', { name: /^clear filters$/i });
+      toolbarClearBtn.focus();
+      await user.keyboard('{Enter}');
+      expect(searchInput).toHaveFocus();
+
+      // 2. Deep-linked Show secret banner button restores focus to search input.
+      await user.type(searchInput, 'unmatched-query-xyz');
+      const showSecretBtn = screen.getByRole('button', { name: /^show secret$/i });
+      showSecretBtn.focus();
+      await user.keyboard('{Enter}');
+      expect(searchInput).toHaveFocus();
+
+      // 3. EmptyState Clear filters button restores focus to search input.
+      await user.type(searchInput, 'definitely-not-a-secret');
+      const emptyClearBtns = screen.getAllByRole('button', { name: /^clear filters$/i });
+      const emptyStateClearBtn = emptyClearBtns[emptyClearBtns.length - 1]!;
+      emptyStateClearBtn.focus();
+      await user.keyboard('{Enter}');
+      expect(searchInput).toHaveFocus();
+
+      // 4. Confirming Delete Secret on an unused secret restores focus to keysHeadingRef.
+      await user.click(screen.getByRole('button', { name: /unused only/i }));
+      const unusedDeleteBtn = screen.getAllByRole('button', { name: /delete secret/i })[0]!;
+      await user.click(unusedDeleteBtn);
+      const deleteDialog = await screen.findByRole('dialog');
+      await user.click(within(deleteDialog).getByRole('button', { name: /delete secret/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(
+        screen.getByRole('heading', { name: /envelope-encrypted keys & secrets/i }),
+      ).toHaveFocus();
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
   });
 });

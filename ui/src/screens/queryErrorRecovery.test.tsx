@@ -178,7 +178,7 @@ describe('Inline query error recovery and automatic retries', () => {
       const alert = await screen.findByRole('alert');
       expect(alert).toHaveTextContent(c.expectedTitle);
       expect(alert).toHaveTextContent(`${c.screenId} failed`);
-      expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
+      expect(within(alert).getByRole('button', { name: 'Retry' })).toBeEnabled();
       unmount();
       server.resetHandlers();
       window.history.replaceState(null, '', '/');
@@ -204,6 +204,9 @@ describe('Secondary query error recovery and retry controls', () => {
     expect(banner).toHaveAttribute('role', 'alert');
     expect(banner).toHaveTextContent('Unable to load post-quantum keys.');
     expect(banner).toHaveTextContent('PQC key store temporarily unavailable');
+    expect(
+      screen.queryByRole('region', { name: 'Post-quantum security posture' }),
+    ).not.toBeInTheDocument();
 
     // Audit log remains readable while client-side verify is disabled with an accessible reason.
     const auditHeading = await screen.findByText(
@@ -230,7 +233,7 @@ describe('Secondary query error recovery and retry controls', () => {
     server.resetHandlers();
     await user.click(within(banner).getByRole('button', { name: 'Retry' }));
 
-    const posture = screen.getByRole('region', { name: 'Post-quantum security posture' });
+    const posture = await screen.findByRole('region', { name: 'Post-quantum security posture' });
     expect(await within(posture).findByText(/KEM:/)).toBeInTheDocument();
     expect(screen.queryByTestId('pqc-keys-error-banner')).not.toBeInTheDocument();
     expect(

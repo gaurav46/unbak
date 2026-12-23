@@ -2237,6 +2237,12 @@
       },
       "DryRunResponse": {
         "properties": {
+          "caveats": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "estimated_bytes": {
             "minimum": 0,
             "type": "integer"
@@ -2259,6 +2265,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "provenance": {
+            "$ref": "#/components/schemas/SubsetEstimateProvenance"
+          },
           "read_mode": {
             "$ref": "#/components/schemas/PlannedReadMode"
           },
@@ -2276,7 +2285,9 @@
           "estimated_bytes",
           "estimated_rows",
           "partition_ids",
-          "warnings"
+          "warnings",
+          "provenance",
+          "caveats"
         ],
         "type": "object"
       },
@@ -3920,6 +3931,156 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "PolicySubsetEstimateRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "definition": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyDefinition"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "snapshot_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subsetting": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicySubsettingConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PolicySubsetEstimateResponse": {
+        "properties": {
+          "byte_reduction_pct": {
+            "maximum": 100,
+            "minimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "calibrated_run_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "caveats": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/SubsetEstimateProvenance"
+          },
+          "row_reduction_pct": {
+            "maximum": 100,
+            "minimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "snapshot_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subsetting_enabled": {
+            "type": "boolean"
+          },
+          "tables": {
+            "items": {
+              "$ref": "#/components/schemas/TableSubsetEstimate"
+            },
+            "type": "array"
+          },
+          "tables_with_missing_stats": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_estimated_output_bytes": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "total_estimated_output_rows": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "total_source_bytes": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "total_source_rows": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "wave_count": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "policy_id",
+          "snapshot_id",
+          "provenance",
+          "calibrated_run_id",
+          "subsetting_enabled",
+          "total_source_rows",
+          "total_estimated_output_rows",
+          "total_source_bytes",
+          "total_estimated_output_bytes",
+          "row_reduction_pct",
+          "byte_reduction_pct",
+          "tables_with_missing_stats",
+          "wave_count",
+          "tables",
+          "caveats"
+        ],
         "type": "object"
       },
       "PolicySubsettingConfig": {
@@ -6228,6 +6389,23 @@
         },
         "type": "object"
       },
+      "SubsetEstimateProvenance": {
+        "enum": [
+          "catalog_heuristic",
+          "run_calibrated"
+        ],
+        "type": "string"
+      },
+      "SubsetEstimateRole": {
+        "enum": [
+          "root",
+          "downstream",
+          "upstream_lookup",
+          "full",
+          "truncate"
+        ],
+        "type": "string"
+      },
       "SuggestionStatus": {
         "enum": [
           "pending",
@@ -6310,6 +6488,80 @@
           "protected_columns",
           "not_sensitive_columns",
           "at_risk_column_names"
+        ],
+        "type": "object"
+      },
+      "TableSubsetEstimate": {
+        "properties": {
+          "calibrated": {
+            "type": "boolean"
+          },
+          "estimated_output_bytes": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "estimated_output_rows": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mode": {
+            "$ref": "#/components/schemas/TableMode"
+          },
+          "role": {
+            "$ref": "#/components/schemas/SubsetEstimateRole"
+          },
+          "row_retention_pct": {
+            "maximum": 100,
+            "minimum": 0,
+            "type": "number"
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "source_bytes": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "source_rows": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "table_name": {
+            "type": "string"
+          },
+          "table_ref": {
+            "type": "string"
+          },
+          "wave_index": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table_name",
+          "table_ref",
+          "wave_index",
+          "mode",
+          "role",
+          "source_rows",
+          "source_bytes",
+          "estimated_output_rows",
+          "estimated_output_bytes",
+          "row_retention_pct",
+          "calibrated"
         ],
         "type": "object"
       },
@@ -13983,6 +14235,109 @@
           }
         ],
         "summary": "Restore a soft-archived policy (policies:author)",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/policies/{id}/subset-estimate": {
+      "post": {
+        "operationId": "estimatePolicySubset",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PolicySubsetEstimateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicySubsetEstimateResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "413": {
+            "description": "Payload Too Large (subset estimate request body exceeds 1 MiB limit; empty body)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Compute stateless server-side subset row and byte volume estimates for a policy draft or version (catalog:read)",
         "tags": [
           "policies"
         ]

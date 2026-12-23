@@ -11,13 +11,25 @@ import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
-  it('blocks non-admin Viewer without audit:read or keys:manage while displaying posture banner and own permissions', async () => {
+  it('blocks non-admin Viewer without audit:read or keys:manage, skips pqc-keys fetch, hides posture banner, and shows own permissions', async () => {
+    let pqcKeysCalled = false;
+    server.use(
+      http.get(`${API_BASE}/crypto/pqc-keys`, () => {
+        pqcKeysCalled = true;
+        return HttpResponse.json({}, { status: 500 });
+      }),
+    );
+
     renderAppAs('pat.viewer', 'security');
 
+    expect(await screen.findByText(/security & audit permissions required/i)).toBeInTheDocument();
     expect(
-      await screen.findByText(/end-to-end nist post-quantum cryptography active/i),
-    ).toBeInTheDocument();
-    expect(screen.getByText(/security & audit permissions required/i)).toBeInTheDocument();
+      screen.queryByRole('region', { name: /post-quantum security posture/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/end-to-end nist post-quantum cryptography active/i),
+    ).not.toBeInTheDocument();
+    expect(pqcKeysCalled).toBe(false);
     const myPerms = screen.getByRole('list', { name: /your effective permissions/i });
     expect(within(myPerms).getByText('catalog:read')).toBeInTheDocument();
     expect(
@@ -1764,6 +1776,354 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     } finally {
       offsetTopSpy.mockRestore();
       globalThis.ResizeObserver = originalResizeObserver;
+    }
+  });
+
+  it('hides the PQC posture banner while loading and on key load error, then displays it on Retry recovery', async () => {
+    const user = userEvent.setup();
+    let releasePqcKeys: (() => void) | null = null;
+    const pqcKeysPending = new Promise<void>((resolve) => {
+      releasePqcKeys = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/crypto/pqc-keys`, async () => {
+        await pqcKeysPending;
+        return HttpResponse.json(
+          { error: { code: 'unavailable', message: 'PQC key store offline' } },
+          { status: 503 },
+        );
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+
+    expect(await screen.findByText(/loading post-quantum keys…/i)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('region', { name: /post-quantum security posture/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/end-to-end nist post-quantum cryptography active/i),
+    ).not.toBeInTheDocument();
+
+    releasePqcKeys!();
+    const errorBanner = await screen.findByTestId('pqc-keys-error-banner');
+    expect(errorBanner).toHaveTextContent('Unable to load post-quantum keys.');
+    expect(
+      screen.queryByRole('region', { name: /post-quantum security posture/i }),
+    ).not.toBeInTheDocument();
+
+    server.resetHandlers();
+    await user.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+
+    const posture = await screen.findByRole('region', { name: /post-quantum security posture/i });
+    expect(posture).toHaveTextContent(/end-to-end nist post-quantum cryptography active/i);
+    expect(within(posture).getByText(/KEM:/)).toBeInTheDocument();
+    expect(within(posture).getByText(/DSA:/)).toBeInTheDocument();
+  });
+
+  it('shows explicit Server chain status for loading, query errors, integrity failure, and invalid filters', async () => {
+    const user = userEvent.setup();
+    let releaseAudit: (() => void) | null = null;
+    const auditPending = new Promise<void>((resolve) => {
+      releaseAudit = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/audit`, async () => {
+        await auditPending;
+        return HttpResponse.json(
+          { error: { code: 'unavailable', message: 'Audit service unavailable' } },
+          { status: 503 },
+        );
+      }),
+    );
+
+    const adminRender = renderAppAs('casey.admin', 'security');
+    const auditSection = await screen.findByRole('region', {
+      name: /post-quantum signed audit log/i,
+    });
+
+    expect(within(auditSection).getByText('Checking…')).toBeInTheDocument();
+
+    releaseAudit!();
+    expect(
+      await within(auditSection).findByText('Unavailable (failed to load)'),
+    ).toBeInTheDocument();
+    expect(within(auditSection).queryByText('Checking…')).not.toBeInTheDocument();
+
+    // Valid response with failed chain integrity still displays "Integrity check failed".
+    server.use(
+      http.get(`${API_BASE}/audit`, () =>
+        HttpResponse.json({
+          chain_valid: false,
+          pqc_verified: true,
+          entries: [],
+          total: 0,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+        }),
+      ),
+    );
+    await user.click(within(auditSection).getByRole('button', { name: /^retry$/i }));
+    expect(await within(auditSection).findByText('Integrity check failed')).toBeInTheDocument();
+
+    // Invalid date range pauses audit queries and shows "Paused (invalid filters)".
+    await user.type(within(auditSection).getByLabelText(/start date/i), '2026-12-20');
+    await user.type(within(auditSection).getByLabelText(/end date/i), '2026-12-01');
+    expect(within(auditSection).getByText('Paused (invalid filters)')).toBeInTheDocument();
+    expect(within(auditSection).queryByText('Checking…')).not.toBeInTheDocument();
+    adminRender.unmount();
+
+    // Invalid actor UUID for a user without users:manage also shows "Paused (invalid filters)".
+    server.resetHandlers();
+    renderAppAs('morgan.approver', 'security');
+    const approverAuditSection = await screen.findByRole('region', {
+      name: /post-quantum signed audit log/i,
+    });
+    await within(approverAuditSection).findByText('Intact & PQC-signed');
+
+    await user.type(within(approverAuditSection).getByLabelText(/^actor$/i), 'not-a-uuid');
+    expect(within(approverAuditSection).getByText('Paused (invalid filters)')).toBeInTheDocument();
+    expect(within(approverAuditSection).queryByText('Checking…')).not.toBeInTheDocument();
+  });
+
+  it('surfaces inline user directory error with Retry while preserving fallback options and unknown selected actor', async () => {
+    const user = userEvent.setup();
+    const unknownActorUuid = '00000000-0000-4000-8000-000000009999';
+
+    server.use(
+      http.get(`${API_BASE}/users`, () =>
+        HttpResponse.json(
+          { error: { code: 'unavailable', message: 'User directory unavailable' } },
+          { status: 503 },
+        ),
+      ),
+      http.get(`${API_BASE}/audit`, () =>
+        HttpResponse.json({
+          chain_valid: true,
+          pqc_verified: true,
+          entries: [
+            {
+              id: 'evt-unknown-actor',
+              seq: 1,
+              actor_id: unknownActorUuid,
+              actor_role: 'approver',
+              action: 'policy.version.approve',
+              resource_kind: 'policy',
+              resource_id: 'pol-1',
+              metadata: {},
+              prev_hash: '0'.repeat(64),
+              entry_hash: '1'.repeat(64),
+              pqc_key_id: 'pqc-audit-v1',
+              pqc_algorithm: 'ML-DSA-65',
+              pqc_signature_b64: null,
+              occurred_at: '2026-12-07T09:00:00Z',
+            },
+          ],
+          total: 1,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+        }),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    const auditSection = await screen.findByRole('region', {
+      name: /post-quantum signed audit log/i,
+    });
+    const filterBar = within(auditSection).getByRole('search', { name: /filter audit log/i });
+
+    const dirAlert = await within(filterBar).findByTestId('audit-directory-filter-error');
+    expect(dirAlert).toHaveAttribute('role', 'alert');
+    expect(dirAlert).toHaveTextContent('Unable to load user directory for actor filters.');
+
+    const actorSelect = within(filterBar).getByLabelText(/^actor$/i);
+    expect(within(actorSelect).getByRole('option', { name: 'All actors' })).toBeInTheDocument();
+
+    // Filtering by an actor UUID from the detail drawer preserves hasUnknownSelectedActor while usersQuery is failed.
+    await user.click(
+      await within(auditSection).findByRole('button', { name: /policy\.version\.approve/i }),
+    );
+    const drawer = await within(auditSection).findByTestId('audit-event-detail-drawer');
+    await user.click(within(drawer).getByRole('button', { name: /filter by actor/i }));
+    expect(actorSelect).toHaveValue(unknownActorUuid);
+    expect(within(actorSelect).getByRole('option', { name: unknownActorUuid })).toBeInTheDocument();
+
+    // Retry recovers user directory options and clears the inline alert.
+    server.resetHandlers();
+    await user.click(within(dirAlert).getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => {
+      expect(
+        within(filterBar).queryByTestId('audit-directory-filter-error'),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      await within(actorSelect).findByRole('option', { name: /morgan\.approver/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('surfaces inline roles and combined directory filter errors with Retry while preserving default role options', async () => {
+    const user = userEvent.setup();
+
+    server.use(
+      http.get(`${API_BASE}/roles`, () =>
+        HttpResponse.json(
+          { error: { code: 'unavailable', message: 'Roles catalog unavailable' } },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    const rolesOnlyRender = renderAppAs('casey.admin', 'security');
+    const filterBar = await screen.findByRole('search', { name: /filter audit log/i });
+
+    const rolesAlert = await within(filterBar).findByTestId('audit-directory-filter-error');
+    expect(rolesAlert).toHaveAttribute('role', 'alert');
+    expect(rolesAlert).toHaveTextContent('Unable to load custom roles for actor role filters.');
+
+    // Fallback default roles remain selectable.
+    const actorRoleSelect = within(filterBar).getByLabelText(/^actor role$/i);
+    expect(within(actorRoleSelect).getByRole('option', { name: 'All roles' })).toBeInTheDocument();
+    expect(within(actorRoleSelect).getByRole('option', { name: 'Admin' })).toBeInTheDocument();
+
+    server.use(
+      http.get(`${API_BASE}/roles`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8002-000000000099',
+            name: 'compliance_auditor',
+            display_name: 'Compliance Auditor',
+            description: 'Custom read-only compliance auditor role',
+            is_builtin: false,
+            permissions: ['audit:read'],
+            user_count: 1,
+            created_at: '2026-12-06T00:00:00Z',
+            updated_at: '2026-12-06T00:00:00Z',
+          },
+        ]),
+      ),
+    );
+    await user.click(within(rolesAlert).getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => {
+      expect(
+        within(filterBar).queryByTestId('audit-directory-filter-error'),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      await within(actorRoleSelect).findByRole('option', { name: /compliance auditor/i }),
+    ).toBeInTheDocument();
+    rolesOnlyRender.unmount();
+
+    // When both users and roles queries fail, a single combined alert retries both.
+    server.use(
+      http.get(`${API_BASE}/users`, () =>
+        HttpResponse.json(
+          { error: { code: 'unavailable', message: 'Users down' } },
+          { status: 503 },
+        ),
+      ),
+      http.get(`${API_BASE}/roles`, () =>
+        HttpResponse.json(
+          { error: { code: 'unavailable', message: 'Roles down' } },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    const combinedFilterBar = await screen.findByRole('search', { name: /filter audit log/i });
+    const combinedAlert = await within(combinedFilterBar).findByTestId(
+      'audit-directory-filter-error',
+    );
+    await waitFor(() => {
+      expect(combinedAlert).toHaveTextContent(
+        'Unable to load user directory and custom roles for actor filters.',
+      );
+    });
+
+    server.resetHandlers();
+    await user.click(within(combinedAlert).getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => {
+      expect(
+        within(combinedFilterBar).queryByTestId('audit-directory-filter-error'),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      await within(within(combinedFilterBar).getByLabelText(/^actor$/i)).findByRole('option', {
+        name: /morgan\.approver/i,
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it('restores focus to filter controls on quick-filter actions and to the audit heading when closing a drawer whose row trigger detached', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    const auditSection = await screen.findByRole('region', {
+      name: /post-quantum signed audit log/i,
+    });
+    const firstRow = await within(auditSection).findByRole('button', {
+      name: /policy\.version\.approve/i,
+    });
+
+    // 1. Filter by actor closes drawer and focuses the Actor filter control.
+    await user.click(firstRow);
+    const drawer1 = await within(auditSection).findByTestId('audit-event-detail-drawer');
+    const filterByActorBtn = within(drawer1).getByRole('button', { name: /filter by actor/i });
+    filterByActorBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(within(auditSection).queryByTestId('audit-event-detail-drawer')).not.toBeInTheDocument();
+    expect(within(auditSection).getByLabelText(/^actor$/i)).toHaveFocus();
+
+    // Reset filters and open the drawer again.
+    await user.click(within(auditSection).getByRole('button', { name: /reset filters/i }));
+    const rowAfterReset = await within(auditSection).findByRole('button', {
+      name: /policy\.version\.approve/i,
+    });
+
+    // 2. Filter by resource closes drawer and focuses the Resource filter control.
+    await user.click(rowAfterReset);
+    const drawer2 = await within(auditSection).findByTestId('audit-event-detail-drawer');
+    const filterByResourceBtn = within(drawer2).getByRole('button', {
+      name: /filter by resource/i,
+    });
+    filterByResourceBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(within(auditSection).queryByTestId('audit-event-detail-drawer')).not.toBeInTheDocument();
+    expect(within(auditSection).getByLabelText(/^resource$/i)).toHaveFocus();
+
+    // 3. Closing the detail drawer after its virtualized row trigger detaches restores focus to the audit heading.
+    await user.click(within(auditSection).getByRole('button', { name: /reset filters/i }));
+    const rowToDetach = await within(auditSection).findByRole('button', {
+      name: /policy\.version\.approve/i,
+    });
+    await user.click(rowToDetach);
+    const drawer3 = await within(auditSection).findByTestId('audit-event-detail-drawer');
+
+    // Simulate the virtualizer unmounting the original trigger row during scroll.
+    const origIsConnected = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected');
+    Object.defineProperty(rowToDetach, 'isConnected', { configurable: true, value: false });
+    try {
+      const closeBtn = within(drawer3).getByRole('button', { name: /close audit event details/i });
+      closeBtn.focus();
+      await user.keyboard('{Enter}');
+      expect(
+        within(auditSection).queryByTestId('audit-event-detail-drawer'),
+      ).not.toBeInTheDocument();
+      const auditHeading = within(auditSection).getByRole('heading', {
+        name: /tamper-evident audit log/i,
+      });
+      expect(auditHeading).toHaveFocus();
+      expect(document.activeElement).not.toBe(document.body);
+    } finally {
+      if (origIsConnected) {
+        Object.defineProperty(rowToDetach, 'isConnected', origIsConnected);
+      } else {
+        delete (rowToDetach as unknown as Record<string, unknown>).isConnected;
+      }
     }
   });
 });

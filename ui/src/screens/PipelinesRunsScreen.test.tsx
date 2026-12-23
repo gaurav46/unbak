@@ -3878,8 +3878,8 @@ describe('PipelinesRunsScreen', () => {
     await waitFor(() => {
       expect(paginationNav).toHaveTextContent(/Page 1 of 1 · Showing 1–3 of 3 runs/i);
     });
-    expect(screen.getByText(/searching full run history for/i)).toHaveTextContent(
-      /searching full run history for run-7f3a/i,
+    expect(screen.getByText(/showing 3 matching runs for/i)).toHaveTextContent(
+      /showing 3 matching runs for run-7f3a/i,
     );
     expect(seenRequests.at(-1)).toEqual({ q: 'run-7f3a', offset: '0' });
 
@@ -5997,5 +5997,193 @@ describe('PipelinesRunsScreen', () => {
 
     await waitFor(() => expect(screen.queryByText(/retrying · in \d+s/i)).not.toBeInTheDocument());
     expect(retryPayloads).toEqual([{ partition_ids: ['dbo.Claims#1'] }]);
+  });
+
+  it('reconciles partial run ID submit before debounce/fetch across single match, multiple matches, zero matches, query failure, and edit cancellation', async () => {
+    const user = userEvent.setup();
+    const makeRun = (id: string, pipelineId: string, pipelineName: string): Run => ({
+      id,
+      pipeline_id: pipelineId,
+      pipeline_name: pipelineName,
+      policy_version_id: '00000000-0000-4000-8004-000000000001',
+      snapshot_id: null,
+      status: 'committed',
+      read_mode: 'selective',
+      partitions_total: 2,
+      partitions_completed: 2,
+      data_committed: true,
+      post_job_results: [],
+      rows_in: 1000,
+      rows_out: 1000,
+      bytes_written: 64_000,
+      key_versions: {},
+      stage_id: null,
+      commit_id: 'commit-1',
+      triggered_by: '00000000-0000-4000-8001-000000000002',
+      started_at: '2026-12-23T15:42:00Z',
+      finished_at: '2026-12-23T15:45:00Z',
+      partitions: [],
+    });
+
+    const runA = makeRun(
+      '8f3a91c2-0000-4000-800c-000000000001',
+      PIPELINE_CLINICAL,
+      'clinical-lowerenv-to-clickhouse',
+    );
+    const runB = makeRun(
+      '8f3a44b0-0000-4000-800c-000000000002',
+      PIPELINE_CLAIMS,
+      'claims-to-iceberg-lake',
+    );
+    const runSingle = makeRun(
+      '9c1b77a1-0000-4000-800c-000000000003',
+      PIPELINE_CLINICAL,
+      'clinical-lowerenv-to-clickhouse',
+    );
+    const runCancelOnly = makeRun(
+      'ca4ce100-0000-4000-800c-000000000004',
+      PIPELINE_CLAIMS,
+      'claims-to-iceberg-lake',
+    );
+
+    const seenRunDetails: string[] = [];
+    const pendingResolvers = new Map<string, () => void>();
+    const gatedQueries = new Set<string>();
+    const releaseQuery = async (q: string) => {
+      await waitFor(() => expect(pendingResolvers.has(q)).toBe(true));
+      const resolve = pendingResolvers.get(q);
+      pendingResolvers.delete(q);
+      resolve?.();
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, async ({ request }) => {
+        const url = new URL(request.url);
+        const q = url.searchParams.get('q') ?? '';
+        if (!q) {
+          return HttpResponse.json(runListPage([runA, runB]));
+        }
+        if (!gatedQueries.has(q)) {
+          gatedQueries.add(q);
+          await new Promise<void>((resolve) => {
+            pendingResolvers.set(q, resolve);
+          });
+        }
+        if (q === 'run-8f3a') {
+          return HttpResponse.json(runListPage([runA, runB]));
+        }
+        if (q === 'run-9c1b') {
+          return HttpResponse.json(runListPage([runSingle]));
+        }
+        if (q === 'run-zero') {
+          return HttpResponse.json(runListPage([]));
+        }
+        if (q === 'run-fail') {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'run search backend unavailable' } },
+            { status: 500 },
+          );
+        }
+        if (q === 'run-cancel') {
+          return HttpResponse.json(runListPage([runCancelOnly]));
+        }
+        return HttpResponse.json(runListPage([]));
+      }),
+      http.get(`${API_BASE}/runs/:id`, ({ params }) => {
+        const id = String(params.id);
+        seenRunDetails.push(id);
+        const found = [runA, runB, runSingle, runCancelOnly].find((r) => r.id === id);
+        if (!found) {
+          return HttpResponse.json(
+            { error: { code: 'not_found', message: 'run not found' } },
+            { status: 404 },
+          );
+        }
+        return HttpResponse.json(found);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('table', { name: /run history/i });
+
+    const searchInput = screen.getByLabelText(/open run by id/i);
+    const openBtn = screen.getByRole('button', { name: /^open$/i });
+
+    // 1. Multiple matches: submit before debounce finishes, verify searching status while in flight,
+    // then verify amber multi-match guidance and settled count once the fetch resolves.
+    fireEvent.change(searchInput, { target: { value: 'run-8f3a' } });
+    await user.click(openBtn);
+    expect(await screen.findByText(/searching full run history for/i)).toHaveTextContent(
+      /searching full run history for run-8f3a/i,
+    );
+    expect(screen.queryByText(/multiple runs/i)).not.toBeInTheDocument();
+
+    await releaseQuery('run-8f3a');
+    expect(await screen.findByText(/multiple runs \(2\) match "run-8f3a"/i)).toBeInTheDocument();
+    expect(screen.getByText(/showing 2 matching runs for/i)).toHaveTextContent(
+      /showing 2 matching runs for run-8f3a/i,
+    );
+    expect(screen.queryByText(/searching full run history for/i)).not.toBeInTheDocument();
+
+    // 2. Single match: submit before debounce finishes, verify auto-open of visibleRuns[0],
+    // cleared feedback banner, and settled singular count.
+    fireEvent.change(searchInput, { target: { value: 'run-9c1b' } });
+    await user.click(openBtn);
+    expect(await screen.findByText(/searching full run history for/i)).toHaveTextContent(
+      /searching full run history for run-9c1b/i,
+    );
+
+    await releaseQuery('run-9c1b');
+    await waitFor(() => expect(seenRunDetails).toContain(runSingle.id));
+    expect(await screen.findByText(/showing 1 matching run for/i)).toHaveTextContent(
+      /showing 1 matching run for run-9c1b/i,
+    );
+    expect(screen.queryByText(/multiple runs/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/no runs match/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/searching full run history for/i)).not.toBeInTheDocument();
+
+    // 3. Zero matches: submit before debounce finishes, verify amber no-match banner and settled status.
+    fireEvent.change(searchInput, { target: { value: 'run-zero' } });
+    await user.click(openBtn);
+    expect(await screen.findByText(/searching full run history for/i)).toHaveTextContent(
+      /searching full run history for run-zero/i,
+    );
+
+    await releaseQuery('run-zero');
+    expect(await screen.findByText(/no runs match "run-zero"/i)).toBeInTheDocument();
+    expect(screen.getByText(/no matching runs for/i)).toHaveTextContent(
+      /no matching runs for run-zero/i,
+    );
+    expect(screen.queryByText(/searching full run history for/i)).not.toBeInTheDocument();
+
+    // 4. Query failure: submit before debounce finishes, verify searching text and banner clear
+    // so AsyncSection remains the single error surface.
+    fireEvent.change(searchInput, { target: { value: 'run-fail' } });
+    await user.click(openBtn);
+    expect(await screen.findByText(/searching full run history for/i)).toHaveTextContent(
+      /searching full run history for run-fail/i,
+    );
+
+    await releaseQuery('run-fail');
+    expect(await screen.findByRole('alert')).toHaveTextContent(/run search backend unavailable/i);
+    expect(screen.queryByText(/searching full run history for/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/no matching runs for/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/no runs match "run-fail"/i)).not.toBeInTheDocument();
+
+    // 5. Cancellation: editing/clearing lookupId before fetch finishes cancels pending submit
+    // reconciliation so stale results do not auto-select a run or show stale feedback.
+    seenRunDetails.length = 0;
+    fireEvent.change(searchInput, { target: { value: 'run-cancel' } });
+    await user.click(openBtn);
+    expect(await screen.findByText(/searching full run history for/i)).toHaveTextContent(
+      /searching full run history for run-cancel/i,
+    );
+
+    await user.click(screen.getByRole('button', { name: /clear run id search/i }));
+    await releaseQuery('run-cancel');
+    await waitFor(() => expect(searchInput).toHaveValue(''));
+    expect(seenRunDetails).not.toContain(runCancelOnly.id);
+    expect(screen.queryByText(/searching full run history for/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/multiple runs|no runs match/i)).not.toBeInTheDocument();
   });
 });

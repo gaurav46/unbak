@@ -125,8 +125,9 @@ function emptyStateContent(state: RealtimeConnectionState): {
       };
     case 'disconnected':
       return {
-        title: 'Live updates are offline.',
-        description: 'Check that the unbak server is running and reload if needed.',
+        title: 'Live updates are offline',
+        description:
+          'Your active session stays signed in. Check that the unbak server is running and retry live sync.',
         iconWrapperClass: 'border-slate-200 bg-slate-100 text-slate-500',
         Icon: WifiOff,
       };
@@ -222,6 +223,7 @@ export function RealtimeHeaderControls({
 
   const isLive = connectionState === 'connected';
   const isBlocked = connectionState === 'blocked';
+  const isDisconnected = connectionState === 'disconnected';
   const isReconnecting = connectionState === 'reconnecting' || connectionState === 'connecting';
   const statusLabel = connectionStatusLabel(connectionState);
   const headerBadgeLabel = isLive ? 'Live Sync' : isBlocked ? 'Sync blocked' : statusLabel;
@@ -421,22 +423,19 @@ export function RealtimeHeaderControls({
                   {emptyState.description}
                 </p>
                 {isBlocked && (
-                  <>
-                    <p className="mt-3 inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
-                      <span
-                        className="h-1.5 w-1.5 rounded-full bg-emerald-500"
-                        aria-hidden="true"
-                      />
-                      <span>REST API reachable</span>
-                    </p>
-                    <button
-                      type="button"
-                      onClick={retryConnection}
-                      className="mt-4 inline-flex items-center justify-center rounded-lg bg-primary px-4 py-2 text-xs font-semibold text-on-primary hover:bg-indigo-700 transition-colors"
-                    >
-                      Retry connection
-                    </button>
-                  </>
+                  <p className="mt-3 inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
+                    <span>REST API reachable</span>
+                  </p>
+                )}
+                {(isBlocked || isDisconnected) && (
+                  <button
+                    type="button"
+                    onClick={retryConnection}
+                    className="mt-4 inline-flex items-center justify-center rounded-lg bg-primary px-4 py-2 text-xs font-semibold text-on-primary hover:bg-indigo-700 transition-colors"
+                  >
+                    Retry connection
+                  </button>
                 )}
               </div>
             ) : (
@@ -472,6 +471,30 @@ export function RealtimeHeaderControls({
                     >
                       Retry connection
                     </button>
+                  </div>
+                )}
+                {isDisconnected && (
+                  <div className="bg-slate-50/90 px-4 py-3 text-xs">
+                    <div className="flex items-start gap-2.5">
+                      <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-200/70 text-slate-600">
+                        <WifiOff className="h-4 w-4" aria-hidden="true" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="font-semibold text-slate-900">{emptyState.title}</p>
+                        <p className="mt-0.5 text-slate-600 leading-relaxed">
+                          {emptyState.description}
+                        </p>
+                        <div className="mt-2.5 flex justify-end">
+                          <button
+                            type="button"
+                            onClick={retryConnection}
+                            className="rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-on-primary hover:bg-indigo-700 transition-colors"
+                          >
+                            Retry connection
+                          </button>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 )}
                 {feed.map(({ event, read }) => {
@@ -565,7 +588,7 @@ interface RealtimeToastStackProps {
  * reliably announce the very first notification.
  */
 export function RealtimeToastStack({ onNavigate }: RealtimeToastStackProps) {
-  const { toasts, dismissToast, pauseToast, resumeToast } = useRealtimeToasts();
+  const { toasts, markRead, dismissToast, pauseToast, resumeToast } = useRealtimeToasts();
   const toastRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const hoveredToastIdsRef = useRef<Set<string>>(new Set());
 
@@ -646,6 +669,7 @@ export function RealtimeToastStack({ onNavigate }: RealtimeToastStackProps) {
                       if (completed) return;
                       completed = true;
                       hoveredToastIdsRef.current.delete(event.id);
+                      markRead(event.id);
                       dismissToast(event.id);
                       focusMainContent();
                     };

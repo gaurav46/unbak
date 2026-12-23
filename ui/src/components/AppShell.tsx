@@ -220,6 +220,28 @@ export function AppShell({
     const nav = navRef.current;
     if (!nav) return;
 
+    const activeLink = nav.querySelector<HTMLElement>('a[aria-current="page"]');
+    if (activeLink && typeof activeLink.scrollIntoView === 'function') {
+      const prefersReducedMotion =
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      activeLink.scrollIntoView({
+        block: 'nearest',
+        inline: 'nearest',
+        behavior: prefersReducedMotion ? 'auto' : 'smooth',
+      });
+    }
+
+    const rafId = window.requestAnimationFrame(updateNavScrollCue);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [activeScreen, updateNavScrollCue]);
+
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav) return;
+
     const rafId = window.requestAnimationFrame(updateNavScrollCue);
     nav.addEventListener('scroll', updateNavScrollCue, { passive: true });
     window.addEventListener('resize', updateNavScrollCue);
@@ -584,14 +606,6 @@ export function AppShell({
                       </li>
                     ))}
                   </ul>
-                  <button
-                    type="button"
-                    onClick={handleSignOut}
-                    className="inline-flex h-10 sm:h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold text-primary hover:bg-indigo-50 whitespace-nowrap"
-                  >
-                    <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                    Sign out
-                  </button>
                 </div>
 
                 <button
@@ -650,7 +664,7 @@ export function AppShell({
                             : 'text-on-surface hover:bg-surface-container-low'
                         }`}
                       >
-                        <KeyRound className="h-4 w-4 text-primary" aria-hidden="true" />
+                        <UserCog className="h-4 w-4 text-primary" aria-hidden="true" />
                         Account &amp; API Tokens
                       </a>
                     </div>

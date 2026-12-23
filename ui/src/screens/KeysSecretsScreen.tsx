@@ -33,6 +33,7 @@ import { LiveStatusRegion } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { ScrollableRegion } from '../components/ScrollableRegion';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
 import {
@@ -42,6 +43,9 @@ import {
   type KeysUnusedParam,
 } from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+
+const KEYS_FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
 
 const KNOWN_SECRET_PURPOSES: readonly SecretPurposeValue[] = [
   'tokenization',
@@ -172,6 +176,7 @@ export function KeysSecretsScreen({
   onNavigate,
 }: KeysSecretsScreenProps = {}) {
   const { hasPermission } = useSession();
+  const announce = useLiveAnnounce();
   const canReadKeys = hasPermission('keys:read');
   const canManageKeys = hasPermission('keys:manage');
 
@@ -214,7 +219,17 @@ export function KeysSecretsScreen({
     }
   }, [onUpdateFilterParams, purposeFilter, selectedSecretId, unusedOnly]);
 
+  const normalizedSearch = searchQuery.trim().toLowerCase();
+  const hasActiveFilters = normalizedSearch.length > 0 || purposeFilter !== 'all' || unusedOnly;
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const armFilterClearFocus = useDismissFocusRestore({
+    isVisible: hasActiveFilters,
+    returnFocusRef: searchInputRef,
+  });
+
   const handleClearFilters = useCallback(() => {
+    armFilterClearFocus();
     setSearchQuery('');
     if (onUpdateFilterParams) {
       onUpdateFilterParams({
@@ -224,7 +239,7 @@ export function KeysSecretsScreen({
       setLocalPurposeFilter('all');
       setLocalUnusedOnly(false);
     }
-  }, [onUpdateFilterParams, selectedSecretId]);
+  }, [armFilterClearFocus, onUpdateFilterParams, selectedSecretId]);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createDefaultPurpose, setCreateDefaultPurpose] =
@@ -260,6 +275,7 @@ export function KeysSecretsScreen({
   const keysHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const rotateKekInputRef = useRef<HTMLInputElement | null>(null);
   const deleteCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const deleteRestoreTriggerFocusRef = useRef(true);
   const { copiedValue: copiedSecretId, copy: copySecretValue } = useCopyFeedback();
 
   const handleCopySecretId = useCallback(
@@ -290,9 +306,11 @@ export function KeysSecretsScreen({
     setDeleteError(null);
     deleteKey.mutate(deletingSecret.id, {
       onSuccess: () => {
+        deleteRestoreTriggerFocusRef.current = false;
         setCreatedSecretBanner(null);
         setStatusMessage(`Deleted "${deletingSecret.name}".`);
         setDeletingSecret(null);
+        keysHeadingRef.current?.focus();
       },
       onError: (err) => setDeleteError(errorMessage(err)),
     });
@@ -374,9 +392,6 @@ export function KeysSecretsScreen({
     return [...KNOWN_SECRET_PURPOSES, ...extras];
   }, [secrets, purposeFilter]);
 
-  const normalizedSearch = searchQuery.trim().toLowerCase();
-  const hasActiveFilters = normalizedSearch.length > 0 || purposeFilter !== 'all' || unusedOnly;
-
   const filteredSecrets = useMemo(
     () =>
       secrets.filter((secret) => {
@@ -397,6 +412,28 @@ export function KeysSecretsScreen({
       }),
     [secrets, purposeFilter, unusedOnly, normalizedSearch],
   );
+
+  const hasFilteredRef = useRef(false);
+  const prevFiltersRef = useRef({ searchQuery, purposeFilter, unusedOnly });
+
+  useEffect(() => {
+    const prev = prevFiltersRef.current;
+    if (
+      prev.searchQuery !== searchQuery ||
+      prev.purposeFilter !== purposeFilter ||
+      prev.unusedOnly !== unusedOnly
+    ) {
+      hasFilteredRef.current = true;
+      prevFiltersRef.current = { searchQuery, purposeFilter, unusedOnly };
+    }
+    if (!hasFilteredRef.current) return;
+    const timer = window.setTimeout(() => {
+      announce(
+        `Showing ${filteredSecrets.length} of ${secrets.length} ${secrets.length === 1 ? 'secret' : 'secrets'}`,
+      );
+    }, KEYS_FILTER_ANNOUNCE_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [announce, filteredSecrets.length, secrets.length, searchQuery, purposeFilter, unusedOnly]);
 
   const selectedSecret = useMemo(
     () => (selectedSecretId ? (secrets.find((s) => s.id === selectedSecretId) ?? null) : null),
@@ -551,6 +588,7 @@ export function KeysSecretsScreen({
                       aria-hidden="true"
                     />
                     <TextInput
+                      ref={searchInputRef}
                       type="search"
                       aria-label="Search keys and secrets"
                       placeholder="Search by name, secret ID, or KEK…"
@@ -711,7 +749,7 @@ export function KeysSecretsScreen({
                                       ? `Copied ID for secret ${secret.name}`
                                       : `Copy ID for secret ${secret.name}`
                                   }
-                                  className="inline-flex items-center gap-1 rounded-md border border-outline bg-white px-1.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-teal-700"
+                                  className="inline-flex items-center gap-1 rounded-md border border-outline bg-white px-1.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
                                 >
                                   {copiedSecretId === secret.id ? (
                                     <Check
@@ -1043,6 +1081,8 @@ export function KeysSecretsScreen({
             onClose={closeDeleteModal}
             labelledBy="delete-secret-dialog-title"
             initialFocusRef={deleteCancelBtnRef}
+            returnFocusRef={keysHeadingRef}
+            restoreFocusRef={deleteRestoreTriggerFocusRef}
             preventClose={deleteKey.isPending}
           >
             {deletingSecret && (
