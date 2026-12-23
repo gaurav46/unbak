@@ -16,10 +16,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
-    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray,
-    LargeStringArray, RecordBatch, StringArray, Time64NanosecondArray, TimestampMicrosecondArray,
-    TimestampNanosecondArray, UInt8Array,
+    Array, ArrowPrimitiveType, BinaryArray, BooleanArray, Date32Array, Decimal128Array,
+    FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
+    Int64Array, LargeBinaryArray, LargeStringArray, PrimitiveArray, RecordBatch, StringArray,
+    Time64NanosecondArray, TimestampMicrosecondArray, TimestampNanosecondArray, UInt8Array,
 };
 use arrow_schema::{Field, SchemaRef};
 use tokio_util::sync::CancellationToken;
@@ -677,6 +677,148 @@ fn compute_column_payload_len(col: &ColumnPlan<'_>, num_rows: usize) -> Result<u
     }
 }
 
+#[cfg_attr(target_endian = "little", allow(dead_code))]
+trait NativeLeBytes: Copy {
+    const ZERO: Self;
+    fn write_le_bytes(self, out: &mut Vec<u8>);
+}
+
+macro_rules! impl_native_le_bytes {
+    ($($ty:ty => $zero:expr),+ $(,)?) => {
+        $(
+            impl NativeLeBytes for $ty {
+                const ZERO: Self = $zero;
+
+                #[inline]
+                fn write_le_bytes(self, out: &mut Vec<u8>) {
+                    out.extend_from_slice(&self.to_le_bytes());
+                }
+            }
+        )+
+    };
+}
+
+impl_native_le_bytes!(
+    i8 => 0i8,
+    i16 => 0i16,
+    i32 => 0i32,
+    i64 => 0i64,
+    u8 => 0u8,
+    f32 => 0.0f32,
+    f64 => 0.0f64,
+    i128 => 0i128,
+);
+
+#[inline]
+fn write_fixed_width_bytes<A: Array>(
+    arr: &A,
+    src: &[u8],
+    num_rows: usize,
+    elem_width: usize,
+    col_name: &str,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let byte_len = checked_mul_bytes(num_rows, elem_width)?;
+    if byte_len == 0 {
+        return Ok(());
+    }
+
+    let payload_src = src.get(..byte_len).ok_or_else(|| {
+        Error::data(
+            "encode_record_batch",
+            format!(
+                "column `{col_name}` value buffer too short: expected at least {byte_len} bytes, got {}",
+                src.len()
+            ),
+        )
+    })?;
+
+    let null_count = arr.null_count();
+    if null_count == num_rows {
+        let new_len = checked_add_bytes(out.len(), byte_len)?;
+        out.resize(new_len, 0u8);
+        return Ok(());
+    }
+
+    let start = out.len();
+    out.extend_from_slice(payload_src);
+
+    if null_count > 0
+        && let Some(nulls) = arr.nulls()
+    {
+        let end = checked_add_bytes(start, byte_len)?;
+        let dst = out.get_mut(start..end).ok_or_else(|| {
+            Error::bug("Native encoder output buffer shorter than written column payload")
+        })?;
+        for (i, slot) in dst.chunks_exact_mut(elem_width).enumerate() {
+            if nulls.is_null(i) {
+                slot.fill(0u8);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(any(not(target_endian = "little"), test))]
+fn write_primitive_column_scalar<T>(
+    arr: &PrimitiveArray<T>,
+    col_name: &str,
+    num_rows: usize,
+    out: &mut Vec<u8>,
+) -> Result<()>
+where
+    T: ArrowPrimitiveType,
+    T::Native: NativeLeBytes,
+{
+    if num_rows > arr.len() {
+        return Err(Error::data(
+            "encode_record_batch",
+            format!(
+                "column `{col_name}` has fewer rows ({}) than expected ({num_rows})",
+                arr.len()
+            ),
+        ));
+    }
+    for i in 0..num_rows {
+        let v = if arr.is_null(i) {
+            T::Native::ZERO
+        } else {
+            arr.value(i)
+        };
+        v.write_le_bytes(out);
+    }
+    Ok(())
+}
+
+fn write_primitive_column<T>(
+    arr: &PrimitiveArray<T>,
+    col_name: &str,
+    num_rows: usize,
+    out: &mut Vec<u8>,
+) -> Result<()>
+where
+    T: ArrowPrimitiveType,
+    T::Native: NativeLeBytes,
+{
+    #[cfg(target_endian = "little")]
+    {
+        write_fixed_width_bytes(
+            arr,
+            arr.values().inner().as_slice(),
+            num_rows,
+            std::mem::size_of::<T::Native>(),
+            col_name,
+            out,
+        )
+    }
+
+    #[cfg(not(target_endian = "little"))]
+    {
+        write_primitive_column_scalar(arr, col_name, num_rows, out)
+    }
+}
+
 fn write_column_payload(col: &ColumnPlan<'_>, num_rows: usize, out: &mut Vec<u8>) -> Result<()> {
     match col.logical {
         LogicalType::Boolean => {
@@ -692,52 +834,31 @@ fn write_column_payload(col: &ColumnPlan<'_>, num_rows: usize, out: &mut Vec<u8>
         }
         LogicalType::Int8 => {
             let arr = downcast_array::<Int8Array>(col, "Int8Array")?;
-            for i in 0..num_rows {
-                let v = if arr.is_null(i) { 0i8 } else { arr.value(i) };
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+            write_primitive_column(arr, col.name, num_rows, out)?;
         }
         LogicalType::Int16 => {
             let arr = downcast_array::<Int16Array>(col, "Int16Array")?;
-            for i in 0..num_rows {
-                let v = if arr.is_null(i) { 0i16 } else { arr.value(i) };
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+            write_primitive_column(arr, col.name, num_rows, out)?;
         }
         LogicalType::Int32 => {
             let arr = downcast_array::<Int32Array>(col, "Int32Array")?;
-            for i in 0..num_rows {
-                let v = if arr.is_null(i) { 0i32 } else { arr.value(i) };
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+            write_primitive_column(arr, col.name, num_rows, out)?;
         }
         LogicalType::Int64 => {
             let arr = downcast_array::<Int64Array>(col, "Int64Array")?;
-            for i in 0..num_rows {
-                let v = if arr.is_null(i) { 0i64 } else { arr.value(i) };
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+            write_primitive_column(arr, col.name, num_rows, out)?;
         }
         LogicalType::UInt8 => {
             let arr = downcast_array::<UInt8Array>(col, "UInt8Array")?;
-            for i in 0..num_rows {
-                let v = if arr.is_null(i) { 0u8 } else { arr.value(i) };
-                out.push(v);
-            }
+            write_primitive_column(arr, col.name, num_rows, out)?;
         }
         LogicalType::Float32 => {
             let arr = downcast_array::<Float32Array>(col, "Float32Array")?;
-            for i in 0..num_rows {
-                let v = if arr.is_null(i) { 0.0f32 } else { arr.value(i) };
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+            write_primitive_column(arr, col.name, num_rows, out)?;
         }
         LogicalType::Float64 => {
             let arr = downcast_array::<Float64Array>(col, "Float64Array")?;
-            for i in 0..num_rows {
-                let v = if arr.is_null(i) { 0.0f64 } else { arr.value(i) };
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+            write_primitive_column(arr, col.name, num_rows, out)?;
         }
         LogicalType::Decimal { precision, .. } => {
             let arr = downcast_array::<Decimal128Array>(col, "Decimal128Array")?;
@@ -780,10 +901,7 @@ fn write_column_payload(col: &ColumnPlan<'_>, num_rows: usize, out: &mut Vec<u8>
                     }
                 }
                 DecimalWireWidth::Int128 => {
-                    for i in 0..num_rows {
-                        let v = if arr.is_null(i) { 0i128 } else { arr.value(i) };
-                        out.extend_from_slice(&v.to_le_bytes());
-                    }
+                    write_primitive_column(arr, col.name, num_rows, out)?;
                 }
             }
         }
@@ -842,52 +960,40 @@ fn write_column_payload(col: &ColumnPlan<'_>, num_rows: usize, out: &mut Vec<u8>
                 )
             })?;
             let arr = downcast_array::<FixedSizeBinaryArray>(col, "FixedSizeBinaryArray")?;
-            for i in 0..num_rows {
-                if arr.is_null(i) {
-                    out.resize(out.len() + width, 0u8);
-                } else {
-                    let bytes = arr.value(i);
-                    if bytes.len() != width {
-                        return Err(Error::data(
-                            "encode_record_batch",
-                            format!(
-                                "column `{}` FixedSizeBinary length mismatch at row {i}",
-                                col.name
-                            ),
-                        ));
-                    }
-                    out.extend_from_slice(bytes);
-                }
+            if arr.value_length() != expected_len {
+                return Err(Error::data(
+                    "encode_record_batch",
+                    format!("column `{}` FixedSizeBinary width mismatch", col.name),
+                ));
             }
+            let byte_offset = checked_mul_bytes(arr.offset(), width)?;
+            let src = arr.value_data().get(byte_offset..).ok_or_else(|| {
+                Error::data(
+                    "encode_record_batch",
+                    format!(
+                        "column `{}` FixedSizeBinary offset exceeds value buffer length",
+                        col.name
+                    ),
+                )
+            })?;
+            write_fixed_width_bytes(arr, src, num_rows, width, col.name, out)?;
         }
         LogicalType::Date32 => {
             let arr = downcast_array::<Date32Array>(col, "Date32Array")?;
-            for i in 0..num_rows {
-                let v = if arr.is_null(i) { 0i32 } else { arr.value(i) };
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+            write_primitive_column(arr, col.name, num_rows, out)?;
         }
         LogicalType::Time64Nanosecond => {
             let arr = downcast_array::<Time64NanosecondArray>(col, "Time64NanosecondArray")?;
-            for i in 0..num_rows {
-                let v = if arr.is_null(i) { 0i64 } else { arr.value(i) };
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+            write_primitive_column(arr, col.name, num_rows, out)?;
         }
         LogicalType::TimestampMicrosecond => {
             let arr =
                 downcast_array::<TimestampMicrosecondArray>(col, "TimestampMicrosecondArray")?;
-            for i in 0..num_rows {
-                let v = if arr.is_null(i) { 0i64 } else { arr.value(i) };
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+            write_primitive_column(arr, col.name, num_rows, out)?;
         }
         LogicalType::TimestampNanosecond => {
             let arr = downcast_array::<TimestampNanosecondArray>(col, "TimestampNanosecondArray")?;
-            for i in 0..num_rows {
-                let v = if arr.is_null(i) { 0i64 } else { arr.value(i) };
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+            write_primitive_column(arr, col.name, num_rows, out)?;
         }
         LogicalType::Uuid => {
             let arr = downcast_array::<FixedSizeBinaryArray>(col, "FixedSizeBinaryArray(16)")?;
@@ -1605,5 +1711,490 @@ mod tests {
                 Err(err) => err,
             };
         assert_eq!(cached_ident_err.to_string(), direct_ident_err.to_string());
+    }
+
+    fn build_thirteen_fixed_width_batch(nullable: bool, all_null: bool) -> RecordBatch {
+        let rows = 9usize;
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Int8.to_arrow_field("c_i8", nullable).unwrap(),
+            LogicalType::Int16
+                .to_arrow_field("c_i16", nullable)
+                .unwrap(),
+            LogicalType::Int32
+                .to_arrow_field("c_i32", nullable)
+                .unwrap(),
+            LogicalType::Int64
+                .to_arrow_field("c_i64", nullable)
+                .unwrap(),
+            LogicalType::UInt8.to_arrow_field("c_u8", nullable).unwrap(),
+            LogicalType::Float32
+                .to_arrow_field("c_f32", nullable)
+                .unwrap(),
+            LogicalType::Float64
+                .to_arrow_field("c_f64", nullable)
+                .unwrap(),
+            LogicalType::decimal(38, 6)
+                .unwrap()
+                .to_arrow_field("c_dec128", nullable)
+                .unwrap(),
+            LogicalType::fixed_size_binary(5)
+                .unwrap()
+                .to_arrow_field("c_fsb5", nullable)
+                .unwrap(),
+            LogicalType::Date32
+                .to_arrow_field("c_date", nullable)
+                .unwrap(),
+            LogicalType::Time64Nanosecond
+                .to_arrow_field("c_time", nullable)
+                .unwrap(),
+            LogicalType::TimestampMicrosecond
+                .to_arrow_field("c_ts_us", nullable)
+                .unwrap(),
+            LogicalType::TimestampNanosecond
+                .to_arrow_field("c_ts_ns", nullable)
+                .unwrap(),
+        ]));
+
+        let mask = if all_null {
+            let m: Int8Array = vec![None; rows].into_iter().collect();
+            m.nulls().cloned()
+        } else if nullable {
+            let m: Int8Array = [
+                Some(1i8),
+                None,
+                Some(1),
+                None,
+                None,
+                Some(1),
+                Some(1),
+                None,
+                Some(1),
+            ]
+            .into_iter()
+            .collect();
+            m.nulls().cloned()
+        } else {
+            None
+        };
+
+        // Every slot (including null slots) has non-zero backing bytes to verify null zeroing.
+        let c_i8 = Int8Array::new(
+            Int8Array::from(vec![-128, -42, -1, 1, 7, 42, 99, 120, 127])
+                .values()
+                .clone(),
+            mask.clone(),
+        );
+        let c_i16 = Int16Array::new(
+            Int16Array::from(vec![
+                i16::MIN,
+                -1024,
+                -1,
+                1,
+                256,
+                1024,
+                4096,
+                16_384,
+                i16::MAX,
+            ])
+            .values()
+            .clone(),
+            mask.clone(),
+        );
+        let c_i32 = Int32Array::new(
+            Int32Array::from(vec![
+                i32::MIN,
+                -100_000,
+                -7,
+                1,
+                42,
+                100_000,
+                999_999,
+                12_345_678,
+                i32::MAX,
+            ])
+            .values()
+            .clone(),
+            mask.clone(),
+        );
+        let c_i64 = Int64Array::new(
+            Int64Array::from(vec![
+                i64::MIN,
+                -9_000_000_000,
+                -1,
+                1,
+                42,
+                9_000_000_000,
+                123_456_789_012,
+                987_654_321_098,
+                i64::MAX,
+            ])
+            .values()
+            .clone(),
+            mask.clone(),
+        );
+        let c_u8 = UInt8Array::new(
+            UInt8Array::from(vec![1, 0xAA, 2, 0xBB, 0xCC, 127, 128, 0xFE, 255])
+                .values()
+                .clone(),
+            mask.clone(),
+        );
+        // Include -0.0 and NaN in null slots (indices 1, 3, 4, 7) to ensure they become +0.0 bytes.
+        let c_f32 = Float32Array::new(
+            Float32Array::from(vec![
+                -3.5f32,
+                -0.0f32,
+                1.25f32,
+                f32::NAN,
+                f32::INFINITY,
+                -0.0f32,
+                42.5f32,
+                -999.25f32,
+                f32::NEG_INFINITY,
+            ])
+            .values()
+            .clone(),
+            mask.clone(),
+        );
+        let c_f64 = Float64Array::new(
+            Float64Array::from(vec![
+                -123.456f64,
+                -0.0f64,
+                0.5f64,
+                f64::NAN,
+                f64::NEG_INFINITY,
+                -0.0f64,
+                1.0e100f64,
+                -42.125f64,
+                f64::INFINITY,
+            ])
+            .values()
+            .clone(),
+            mask.clone(),
+        );
+        let c_dec128 = Decimal128Array::new(
+            Decimal128Array::from(vec![
+                -99_999_999_999_999_999_999_i128,
+                123_456_789_012_345_678_901_i128,
+                -1,
+                999_999_999_999_999_999_999_i128,
+                -888_888_888_888_888_888_888_i128,
+                1,
+                42_000_000,
+                -77_777_777_777_777_777_777_i128,
+                99_999_999_999_999_999_999_i128,
+            ])
+            .values()
+            .clone(),
+            mask.clone(),
+        )
+        .with_precision_and_scale(38, 6)
+        .unwrap();
+        let fsb_full = FixedSizeBinaryArray::try_from_iter(
+            [
+                b"A0001".as_slice(),
+                b"DIRTY",
+                b"B0002",
+                b"STALE",
+                b"LEAK!",
+                b"C0003",
+                b"D0004",
+                b"NOISE",
+                b"E0005",
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        let c_fsb5 = FixedSizeBinaryArray::new(5, fsb_full.values().clone(), mask.clone());
+        let c_date = Date32Array::new(
+            Date32Array::from(vec![
+                -365, 19_001, 0, 19_003, 19_004, 20_000, 20_001, 20_002, 20_003,
+            ])
+            .values()
+            .clone(),
+            mask.clone(),
+        );
+        let c_time = Time64NanosecondArray::new(
+            Time64NanosecondArray::from(vec![
+                1, 11_111_111, 22_222_222, 33_333_333, 44_444_444, 55_555_555, 66_666_666,
+                77_777_777, 88_888_888,
+            ])
+            .values()
+            .clone(),
+            mask.clone(),
+        );
+        let c_ts_us = TimestampMicrosecondArray::new(
+            TimestampMicrosecondArray::from(vec![
+                1_700_000_000_000_001,
+                1_700_000_000_000_002,
+                1_700_000_000_000_003,
+                1_700_000_000_000_004,
+                1_700_000_000_000_005,
+                1_700_000_000_000_006,
+                1_700_000_000_000_007,
+                1_700_000_000_000_008,
+                1_700_000_000_000_009,
+            ])
+            .values()
+            .clone(),
+            mask.clone(),
+        );
+        let c_ts_ns = TimestampNanosecondArray::new(
+            TimestampNanosecondArray::from(vec![
+                1_700_000_000_000_000_001,
+                1_700_000_000_000_000_002,
+                1_700_000_000_000_000_003,
+                1_700_000_000_000_000_004,
+                1_700_000_000_000_000_005,
+                1_700_000_000_000_000_006,
+                1_700_000_000_000_000_007,
+                1_700_000_000_000_000_008,
+                1_700_000_000_000_000_009,
+            ])
+            .values()
+            .clone(),
+            mask,
+        );
+
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(c_i8),
+                Arc::new(c_i16),
+                Arc::new(c_i32),
+                Arc::new(c_i64),
+                Arc::new(c_u8),
+                Arc::new(c_f32),
+                Arc::new(c_f64),
+                Arc::new(c_dec128),
+                Arc::new(c_fsb5),
+                Arc::new(c_date),
+                Arc::new(c_time),
+                Arc::new(c_ts_us),
+                Arc::new(c_ts_ns),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn encode_block_scalar_reference(batch: &RecordBatch) -> Vec<u8> {
+        let schema = batch.schema_ref();
+        let fields = schema.fields();
+        let num_rows = batch.num_rows();
+        let mapper = ClickHouseTypeMapper;
+        let mut out = Vec::new();
+
+        write_leb128_u64(u64::try_from(fields.len()).unwrap(), &mut out);
+        write_leb128_u64(u64::try_from(num_rows).unwrap(), &mut out);
+
+        for (idx, field) in fields.iter().enumerate() {
+            let logical = LogicalType::from_arrow_field(field).unwrap();
+            let nullable = field.is_nullable();
+            let ch_type = mapper.to_sink_ddl(&logical, nullable).unwrap();
+            write_str_binary(field.name(), &mut out).unwrap();
+            write_str_binary(&ch_type, &mut out).unwrap();
+            if num_rows == 0 {
+                continue;
+            }
+            let array = batch.column(idx).as_ref();
+            if nullable {
+                for i in 0..num_rows {
+                    out.push(u8::from(array.is_null(i)));
+                }
+            }
+            match logical {
+                LogicalType::Int8 => write_primitive_column_scalar(
+                    array.as_any().downcast_ref::<Int8Array>().unwrap(),
+                    field.name(),
+                    num_rows,
+                    &mut out,
+                )
+                .unwrap(),
+                LogicalType::Int16 => write_primitive_column_scalar(
+                    array.as_any().downcast_ref::<Int16Array>().unwrap(),
+                    field.name(),
+                    num_rows,
+                    &mut out,
+                )
+                .unwrap(),
+                LogicalType::Int32 => write_primitive_column_scalar(
+                    array.as_any().downcast_ref::<Int32Array>().unwrap(),
+                    field.name(),
+                    num_rows,
+                    &mut out,
+                )
+                .unwrap(),
+                LogicalType::Int64 => write_primitive_column_scalar(
+                    array.as_any().downcast_ref::<Int64Array>().unwrap(),
+                    field.name(),
+                    num_rows,
+                    &mut out,
+                )
+                .unwrap(),
+                LogicalType::UInt8 => write_primitive_column_scalar(
+                    array.as_any().downcast_ref::<UInt8Array>().unwrap(),
+                    field.name(),
+                    num_rows,
+                    &mut out,
+                )
+                .unwrap(),
+                LogicalType::Float32 => write_primitive_column_scalar(
+                    array.as_any().downcast_ref::<Float32Array>().unwrap(),
+                    field.name(),
+                    num_rows,
+                    &mut out,
+                )
+                .unwrap(),
+                LogicalType::Float64 => write_primitive_column_scalar(
+                    array.as_any().downcast_ref::<Float64Array>().unwrap(),
+                    field.name(),
+                    num_rows,
+                    &mut out,
+                )
+                .unwrap(),
+                LogicalType::Decimal { .. } => write_primitive_column_scalar(
+                    array.as_any().downcast_ref::<Decimal128Array>().unwrap(),
+                    field.name(),
+                    num_rows,
+                    &mut out,
+                )
+                .unwrap(),
+                LogicalType::FixedSizeBinary(expected_len) => {
+                    let width = usize::try_from(expected_len).unwrap();
+                    let arr = array
+                        .as_any()
+                        .downcast_ref::<FixedSizeBinaryArray>()
+                        .unwrap();
+                    for i in 0..num_rows {
+                        if arr.is_null(i) {
+                            out.resize(out.len() + width, 0u8);
+                        } else {
+                            out.extend_from_slice(arr.value(i));
+                        }
+                    }
+                }
+                LogicalType::Date32 => write_primitive_column_scalar(
+                    array.as_any().downcast_ref::<Date32Array>().unwrap(),
+                    field.name(),
+                    num_rows,
+                    &mut out,
+                )
+                .unwrap(),
+                LogicalType::Time64Nanosecond => write_primitive_column_scalar(
+                    array
+                        .as_any()
+                        .downcast_ref::<Time64NanosecondArray>()
+                        .unwrap(),
+                    field.name(),
+                    num_rows,
+                    &mut out,
+                )
+                .unwrap(),
+                LogicalType::TimestampMicrosecond => write_primitive_column_scalar(
+                    array
+                        .as_any()
+                        .downcast_ref::<TimestampMicrosecondArray>()
+                        .unwrap(),
+                    field.name(),
+                    num_rows,
+                    &mut out,
+                )
+                .unwrap(),
+                LogicalType::TimestampNanosecond => write_primitive_column_scalar(
+                    array
+                        .as_any()
+                        .downcast_ref::<TimestampNanosecondArray>()
+                        .unwrap(),
+                    field.name(),
+                    num_rows,
+                    &mut out,
+                )
+                .unwrap(),
+                other => panic!("unexpected logical type in reference encoder: {other:?}"),
+            }
+        }
+
+        out
+    }
+
+    #[test]
+    fn fixed_width_bulk_copy_matches_scalar_reference_for_non_null_nullable_all_null_and_sliced() {
+        let cases = [
+            (
+                "non-null full",
+                build_thirteen_fixed_width_batch(false, false),
+            ),
+            (
+                "non-null sliced(2, 5)",
+                build_thirteen_fixed_width_batch(false, false).slice(2, 5),
+            ),
+            (
+                "non-null sliced(6, 3)",
+                build_thirteen_fixed_width_batch(false, false).slice(6, 3),
+            ),
+            (
+                "nullable dirty full",
+                build_thirteen_fixed_width_batch(true, false),
+            ),
+            (
+                "nullable dirty sliced(1, 6)",
+                build_thirteen_fixed_width_batch(true, false).slice(1, 6),
+            ),
+            (
+                "nullable dirty sliced(3, 4)",
+                build_thirteen_fixed_width_batch(true, false).slice(3, 4),
+            ),
+            (
+                "all-null dirty full",
+                build_thirteen_fixed_width_batch(true, true),
+            ),
+            (
+                "all-null dirty sliced(2, 4)",
+                build_thirteen_fixed_width_batch(true, true).slice(2, 4),
+            ),
+        ];
+
+        for (label, batch) in cases {
+            let prepared = PreparedNativeBlock::prepare(&batch, WriteMode::Raw, &[]).unwrap();
+            let mut actual = Vec::new();
+            let written = prepared.append_to(&mut actual).unwrap();
+            assert_eq!(written, prepared.encoded_bytes(), "case `{label}`");
+
+            let expected = encode_block_scalar_reference(&batch);
+            assert_eq!(
+                actual, expected,
+                "wire bytes diverged from scalar reference for case `{label}`"
+            );
+        }
+
+        // Verify dirty bytes in FixedSizeBinary null slots never leak into wire bytes.
+        let dirty_nullable = build_thirteen_fixed_width_batch(true, false);
+        let prepared = PreparedNativeBlock::prepare(&dirty_nullable, WriteMode::Raw, &[]).unwrap();
+        let mut wire = Vec::new();
+        prepared.append_to(&mut wire).unwrap();
+        for forbidden in [b"DIRTY", b"STALE", b"LEAK!", b"NOISE"] {
+            assert!(
+                !wire.windows(forbidden.len()).any(|w| w == forbidden),
+                "stale FixedSizeBinary null slot bytes {:?} leaked into encoded output",
+                std::str::from_utf8(forbidden)
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_width_helpers_reject_short_buffers_and_handle_empty_rows() {
+        let arr = Int32Array::from(vec![10, 20]);
+        let mut out = Vec::new();
+        // Zero rows is a no-op.
+        write_primitive_column(&arr, "c_i32", 0, &mut out).unwrap();
+        assert!(out.is_empty());
+
+        // Requesting more rows than present in the underlying buffer returns InvalidInput.
+        let err = write_primitive_column(&arr, "c_i32", 3, &mut out).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(out.is_empty());
+
+        let scalar_err = write_primitive_column_scalar(&arr, "c_i32", 3, &mut out).unwrap_err();
+        assert!(matches!(scalar_err, Error::InvalidInput { .. }));
+        assert!(out.is_empty());
     }
 }
