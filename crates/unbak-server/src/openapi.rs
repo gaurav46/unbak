@@ -3821,7 +3821,7 @@ fn build_schemas() -> Value {
                 "drift_policy": ref_schema("DriftPolicy"),
                 "schedule_cron": { "type": ["string", "null"] },
                 "schedule_timezone": { "type": ["string", "null"] },
-                "post_job_scripts": { "type": "array", "items": ref_schema("PostJobScriptInput") }
+                "post_job_scripts": { "type": "array", "items": ref_schema("PostJobScriptInput") },
                 "retry_max_attempts": { "type": "integer", "minimum": 1, "maximum": 20 },
                 "retry_initial_delay_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
                 "retry_max_delay_secs": { "type": "integer", "minimum": 1, "maximum": 86400 },
@@ -3843,7 +3843,7 @@ fn build_schemas() -> Value {
                 "drift_policy": ref_schema("DriftPolicy"),
                 "schedule_cron": { "type": ["string", "null"] },
                 "schedule_timezone": { "type": ["string", "null"] },
-                "post_job_scripts": { "type": "array", "items": ref_schema("PostJobScriptInput") }
+                "post_job_scripts": { "type": "array", "items": ref_schema("PostJobScriptInput") },
                 "retry_max_attempts": { "type": "integer", "minimum": 1, "maximum": 20 },
                 "retry_initial_delay_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
                 "retry_max_delay_secs": { "type": "integer", "minimum": 1, "maximum": 86400 },

@@ -3081,6 +3081,7 @@ pub struct PostJobScriptExecution {
     /// Optional execution completion timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<Timestamp>,
+}
 
 const fn default_retry_max_attempts() -> u32 {
     DEFAULT_RETRY_MAX_ATTEMPTS

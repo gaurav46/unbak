@@ -1132,7 +1132,9 @@ mod tests {
         assert!(MIGRATION_0018_UP.contains("ADD COLUMN scopes TEXT[]"));
         assert!(MIGRATION_0018_UP.contains("ADD COLUMN last_used_at TIMESTAMPTZ"));
         assert!(MIGRATION_0018_UP.contains("api_tokens_scopes_non_empty"));
-        assert!(MIGRATION_0018_DOWN.contains("DROP CONSTRAINT IF EXISTS api_tokens_scopes_non_empty"));
+        assert!(
+            MIGRATION_0018_DOWN.contains("DROP CONSTRAINT IF EXISTS api_tokens_scopes_non_empty")
+        );
         assert!(MIGRATION_0018_DOWN.contains("DROP COLUMN IF EXISTS last_used_at"));
         assert!(MIGRATION_0018_DOWN.contains("DROP COLUMN IF EXISTS scopes;"));
 

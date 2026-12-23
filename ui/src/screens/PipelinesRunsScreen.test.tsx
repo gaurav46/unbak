@@ -601,6 +601,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 2,
       partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000301',
@@ -718,6 +720,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 2,
       partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000311',
@@ -826,6 +830,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 3,
       partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000321',
@@ -962,6 +968,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 1,
       partitions_completed: 0,
+      data_committed: false,
+      post_job_results: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000331',
@@ -1039,6 +1047,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 2,
       partitions_completed: 0,
+      data_committed: false,
+      post_job_results: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000341',
@@ -2364,6 +2374,11 @@ describe('PipelinesRunsScreen', () => {
         failure_auto_disable_count: 30,
         failure_auto_disable_window_hours: 168,
         created_by: '00000000-0000-4000-8001-000000000002',
+        post_job_scripts: [],
+        retry_max_attempts: 5,
+        retry_initial_delay_secs: 10,
+        retry_max_delay_secs: 300,
+        retry_backoff_multiplier: 2,
         created_at: '2026-11-19T09:00:00Z',
       },
       {
@@ -2389,6 +2404,11 @@ describe('PipelinesRunsScreen', () => {
         failure_auto_disable_count: 30,
         failure_auto_disable_window_hours: 168,
         created_by: '00000000-0000-4000-8001-000000000002',
+        post_job_scripts: [],
+        retry_max_attempts: 5,
+        retry_initial_delay_secs: 10,
+        retry_max_delay_secs: 300,
+        retry_backoff_multiplier: 2,
         created_at: '2026-11-14T09:00:00Z',
       },
     ];
@@ -2505,6 +2525,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 4,
       partitions_completed: 3,
+      data_committed: false,
+      post_job_results: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000401',
@@ -3025,6 +3047,8 @@ describe('PipelinesRunsScreen', () => {
       stage_id: 'stage-1',
       key_versions: {},
       partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
       partitions_total: 2,
       triggered_by: 'riley.operator',
       started_at: '2026-12-15T03:36:30Z',
@@ -3551,6 +3575,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 4,
       partitions_completed: 4,
+      data_committed: false,
+      post_job_results: [],
       partitions: [],
       rows_in: 1000,
       rows_out: 1000,
@@ -3667,6 +3693,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 4,
       partitions_completed: 4,
+      data_committed: false,
+      post_job_results: [],
       partitions: [],
       rows_in: 100,
       rows_out: 100,
@@ -4069,6 +4097,8 @@ describe('PipelinesRunsScreen', () => {
       rows_out: 100,
       bytes_written: 4096,
       partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -4222,6 +4252,8 @@ describe('PipelinesRunsScreen', () => {
       rows_out: 120,
       bytes_written: 8192,
       partitions_completed: 0,
+      data_committed: false,
+      post_job_results: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -4388,6 +4420,8 @@ describe('PipelinesRunsScreen', () => {
       rows_out: 120,
       bytes_written: 8192,
       partitions_completed: 0,
+      data_committed: false,
+      post_job_results: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -4550,6 +4584,8 @@ describe('PipelinesRunsScreen', () => {
       rows_out: 500,
       bytes_written: 16384,
       partitions_completed: 0,
+      data_committed: false,
+      post_job_results: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -4671,6 +4707,8 @@ describe('PipelinesRunsScreen', () => {
       rows_out: 100,
       bytes_written: 4096,
       partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -4971,6 +5009,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'streaming',
       partitions,
       partitions_completed: 288,
+      data_committed: false,
+      post_job_results: [],
       partitions_total: 500,
       rows_in: 144_000,
       rows_out: 144_000,
@@ -5036,6 +5076,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'streaming',
       partitions: [],
       partitions_completed: 0,
+      data_committed: false,
+      post_job_results: [],
       partitions_total: 0,
       rows_in: 50_000,
       rows_out: 50_000,
@@ -5196,6 +5238,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'streaming',
       partitions,
       partitions_completed: 4,
+      data_committed: false,
+      post_job_results: [],
       partitions_total: 12,
       rows_in: 4000,
       rows_out: 4000,
@@ -5220,7 +5264,7 @@ describe('PipelinesRunsScreen', () => {
       renderAppAs('riley.operator', 'pipelines');
 
       const detail = await screen.findByRole('article', { name: `Run ${runId}` });
-      expect(within(detail).getByText('Partitions 4 / 12')).toBeInTheDocument();
+      expect(within(detail).getByText(/Partitions 4 \/ 12/)).toBeInTheDocument();
 
       summarizeSpy.mockClear();
       actionButtonSpy.mockClear();
@@ -5256,6 +5300,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'streaming',
       partitions: [],
       partitions_completed: 0,
+      data_committed: false,
+      post_job_results: [],
       partitions_total: 0,
       rows_in: 50_000,
       rows_out: 50_000,
@@ -5396,7 +5442,6 @@ describe('PipelinesRunsScreen', () => {
       await screen.findByRole('heading', { level: 1, name: /users & access/i }),
     ).toBeInTheDocument();
   });
-}
 
   it('renders collapsible per-table rollups sorted failed-first with partition durations, tooltips, table retry, and throughput', async () => {
     const runId = '9f4a21c8-0000-4000-800c-0000000007a1';
@@ -5413,6 +5458,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 3,
       partitions_completed: 2,
+      data_committed: false,
+      post_job_results: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000701',
@@ -5560,6 +5607,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 1,
       partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000711',
@@ -5618,7 +5667,6 @@ describe('PipelinesRunsScreen', () => {
     // Missing started_at/finished_at renders plain dash without errors.
     expect(within(partsTable).getAllByText('—').length).toBeGreaterThanOrEqual(1);
   });
-}
 
   it('allows operators to add, reorder, disable, and save post-job SQL scripts in EditPipelineForm', async () => {
     const user = userEvent.setup();
@@ -5774,8 +5822,6 @@ describe('PipelinesRunsScreen', () => {
       within(runArticle).getByText('ClickHouse HTTP 403 (exception code 497)'),
     ).toBeInTheDocument();
   });
-}
-}
 
   it('edits and validates per-pipeline Retry Policy in InlineScheduleEditor with live backoff preview', async () => {
     const user = userEvent.setup();
@@ -5864,6 +5910,8 @@ describe('PipelinesRunsScreen', () => {
       read_mode: 'selective',
       partitions_total: 2,
       partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
       rows_in: 12_500,
       rows_out: 12_500,
       bytes_written: 1_200_000,
@@ -5950,5 +5998,4 @@ describe('PipelinesRunsScreen', () => {
     await waitFor(() => expect(screen.queryByText(/retrying · in \d+s/i)).not.toBeInTheDocument());
     expect(retryPayloads).toEqual([{ partition_ids: ['dbo.Claims#1'] }]);
   });
-}
 });

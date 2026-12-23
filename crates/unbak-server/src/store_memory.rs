@@ -67,76 +67,23 @@ use crate::models::{
     FailProbeJobRequest, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
     LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
     LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse,
-    MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
-    MAX_POST_JOB_SCRIPT_SQL_BYTES,
-    MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
-    MAX_RETRY_BACKOFF_MULTIPLIER,
-    MAX_RETRY_INITIAL_DELAY_SECS,
-    MAX_RETRY_MAX_ATTEMPTS,
-    MAX_RETRY_MAX_DELAY_SECS,
-    MIN_RETRY_BACKOFF_MULTIPLIER,
-    MIN_RETRY_INITIAL_DELAY_SECS,
-    MIN_RETRY_MAX_ATTEMPTS,
-    NotificationChannel,
-    NotificationChannelKind,
-    NotificationDelivery,
-    PartitionStatus,
-    Permission,
-    PermissionEffect,
-    PermissionOverride,
-    Pipeline,
-    PipelineFailureAlert,
-    PipelineScheduleStatus,
-    PlannedReadMode,
-    Policy,
-    PolicyDecisionResponse,
-    PolicyEnvironment,
-    PolicyExport,
-    PolicyVersion,
-    PolicyVersionState,
-    PolicyVersionSummary,
-    PostJobFailurePolicy,
-    PostJobScript,
-    PostJobScriptExecution,
-    PostJobScriptInput,
-    PostJobScriptStatus,
-    PqcChallengeResponse,
-    PqcEncryptedEnvelope,
-    PqcKeyPurpose,
-    PqcKeySummary,
-    PqcPublicKeysResponse,
-    ProbeJob,
-    ProbeJobStatus,
-    ProbeJobTargetKind,
-    ProbeJobTargetSpec,
-    ProbeStepResult,
-    ProbeStepStatus,
-    PushPartitionLogItem,
-    PushPartitionLogsRequest,
-    PushPartitionLogsResponse,
-    RecordPostJobResultRequest,
-    ReportProbeProgressRequest,
-    ReportedLineageEdge,
-    ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest,
-    ReviewClassificationRequest,
-    ReviewDecision,
-    RevokeApiTokenResponse,
-    RevokeSessionsResponse,
-    Role,
-    RoleRecord,
-    RotatePqcKeysRequest,
-    RotateSecretRequest,
-    RulePack,
-    Run,
-    RunListResponse,
-    RunLogEntry,
-    RunLogsResponse,
-    RunPartition,
-    RunStatus,
-    ScheduledTickOutcome,
-    SchemaChange,
-    SchemaChangeKind,
+    MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
+    MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS,
+    MAX_RETRY_MAX_ATTEMPTS, MAX_RETRY_MAX_DELAY_SECS, MIN_RETRY_BACKOFF_MULTIPLIER,
+    MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS, NotificationChannel,
+    NotificationChannelKind, NotificationDelivery, PartitionStatus, Permission, PermissionEffect,
+    PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode,
+    Policy, PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion,
+    PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy, PostJobScript,
+    PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob,
+    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
+    RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
     SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef, SinkRecord,
     SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TargetMode,
     TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
@@ -9628,7 +9575,8 @@ impl MetadataStore for InMemoryStore {
                     }
                 });
 
-                let retry_max_attempts = req.retry_max_attempts.unwrap_or(DEFAULT_RETRY_MAX_ATTEMPTS);
+                let retry_max_attempts =
+                    req.retry_max_attempts.unwrap_or(DEFAULT_RETRY_MAX_ATTEMPTS);
                 let retry_initial_delay_secs = req
                     .retry_initial_delay_secs
                     .unwrap_or(DEFAULT_RETRY_INITIAL_DELAY_SECS);
@@ -11245,7 +11193,15 @@ impl MetadataStore for InMemoryStore {
                 Err(audit_rx)
             } else {
                 let mut post_job_audit_events = Vec::new();
-                let (pipeline_id, policy_version_id, snapshot_id, key_versions, rows_in, rows_out, final_status) = {
+                let (
+                    pipeline_id,
+                    policy_version_id,
+                    snapshot_id,
+                    key_versions,
+                    rows_in,
+                    rows_out,
+                    final_status,
+                ) = {
                     let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
                         resource: "run",
                         id: run_id.to_string(),
@@ -12087,7 +12043,7 @@ impl MetadataStore for InMemoryStore {
             part.error_detail = Some(crate::store::sanitize_error_detail(&req.error_detail));
             if !can_retry {
                 part.next_attempt_at = None;
-            part.finished_at.get_or_insert(now);
+                part.finished_at.get_or_insert(now);
             }
             (
                 part.run_id,
@@ -20062,6 +20018,8 @@ mod tests {
             finished_at: None,
             partitions_total: 0,
             partitions_completed: 0,
+            data_committed: false,
+            post_job_results: Vec::new(),
             partitions: Vec::new(),
         };
 
@@ -20698,6 +20656,8 @@ mod tests {
                     finished_at: Some(ts),
                     partitions_total: 0,
                     partitions_completed: 0,
+                    data_committed: false,
+                    post_job_results: Vec::new(),
                     partitions: Vec::new(),
                 });
                 expected_all_newest_first.push(run_id);
@@ -20834,6 +20794,8 @@ mod tests {
                     finished_at: Some(ts),
                     partitions_total: 0,
                     partitions_completed: 0,
+                    data_committed: false,
+                    post_job_results: Vec::new(),
                     partitions: Vec::new(),
                 });
             }
@@ -28164,6 +28126,8 @@ mod tests {
             finished_at: None,
             partitions_total: 0,
             partitions_completed: 0,
+            data_committed: false,
+            post_job_results: Vec::new(),
             partitions: Vec::new(),
         };
 
@@ -28310,6 +28274,7 @@ mod tests {
                     commit_id: "commit-idx-1".to_owned(),
                     leak_scan_passed: true,
                     fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
                 },
             )
             .await
@@ -28643,6 +28608,8 @@ mod tests {
             finished_at: (status == RunStatus::Committed).then_some(t0),
             partitions_total: 0,
             partitions_completed: 0,
+            data_committed: false,
+            post_job_results: Vec::new(),
             partitions: Vec::new(),
         };
 
@@ -28876,7 +28843,7 @@ mod tests {
         let t_replay_0: Timestamp = "2026-12-23T10:01:00Z".parse().expect("ts");
         let t_lease_1: Timestamp = "2026-12-23T10:00:05Z".parse().expect("ts");
         let t_retryable_fail_1: Timestamp = "2026-12-23T10:00:15Z".parse().expect("ts");
-        let t_re_lease_1: Timestamp = "2026-12-23T10:00:20Z".parse().expect("ts");
+        let t_re_lease_1: Timestamp = "2026-12-23T10:00:30Z".parse().expect("ts");
         let t_terminal_fail_1: Timestamp = "2026-12-23T10:00:40Z".parse().expect("ts");
         let t_retry_lease_1: Timestamp = "2026-12-23T10:01:10Z".parse().expect("ts");
         let t_retry_complete_1: Timestamp = "2026-12-23T10:01:35Z".parse().expect("ts");
@@ -29164,6 +29131,10 @@ mod tests {
                     drift_policy: Some(DriftPolicy::Warn),
                     schedule_cron: None,
                     schedule_timezone: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
                     post_job_scripts: vec![
                         PostJobScriptInput {
                             id: None,
@@ -29204,6 +29175,10 @@ mod tests {
                     drift_policy: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
                     post_job_scripts: Some(vec![PostJobScriptInput {
                         id: Some(first_script_id),
                         name: "Refresh materialized views".to_owned(),
@@ -29291,6 +29266,10 @@ mod tests {
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
                 },
             )
             .await;

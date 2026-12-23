@@ -50,12 +50,15 @@ fn mk_run_partition(partition_id: &str) -> RunPartition {
         status: PartitionStatus::Leased,
         lease_owner: Some("worker-test".to_owned()),
         lease_expires_at: None,
+        next_attempt_at: None,
         attempts: 1,
         max_attempts: 3,
         checkpoint: None,
         write_manifest: None,
         error_kind: None,
         error_detail: None,
+        started_at: None,
+        finished_at: None,
     }
 }
 
@@ -1036,6 +1039,11 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
                 schedule_cron: None,
                 schedule_timezone: None,
                 drift_policy: None,
+                post_job_scripts: Vec::new(),
+                retry_max_attempts: None,
+                retry_initial_delay_secs: None,
+                retry_max_delay_secs: None,
+                retry_backoff_multiplier: None,
             },
         )
         .await

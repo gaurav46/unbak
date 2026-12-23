@@ -1793,7 +1793,6 @@ mod tests {
         use arrow_array::{Int64Array, RecordBatch};
         use arrow_schema::Schema;
         use futures::stream;
-        use std::hash::BuildHasher;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
         use tokio_util::sync::CancellationToken;
@@ -2608,8 +2607,10 @@ SYSTEM REFRESH VIEW mv_two;
                 "unbak_committer",
                 format!(
                     "ch-test-{}",
-                    std::collections::hash_map::RandomState::new()
-                        .hash_one(std::time::SystemTime::now())
+                    std::hash::BuildHasher::hash_one(
+                        &std::collections::hash_map::RandomState::new(),
+                        std::time::SystemTime::now()
+                    )
                 ),
             ));
         let sink = ClickHouseSink::new(cfg).expect("sink");

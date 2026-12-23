@@ -248,6 +248,8 @@ async fn run_high_history_benchmark() {
                 finished_at: Some(run_ts),
                 partitions_total: 1,
                 partitions_completed: 1,
+                data_committed: false,
+                post_job_results: Vec::new(),
                 partitions: Vec::new(),
             })
             .expect("seed high-history run");

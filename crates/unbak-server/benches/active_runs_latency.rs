@@ -77,6 +77,8 @@ fn make_run(
         finished_at,
         partitions_total: 0,
         partitions_completed: 0,
+        data_committed: false,
+        post_job_results: Vec::new(),
         partitions: Vec::new(),
     }
 }
@@ -122,6 +124,11 @@ async fn run_benchmark() {
                 drift_policy: None,
                 schedule_cron: None,
                 schedule_timezone: None,
+                post_job_scripts: Vec::new(),
+                retry_max_attempts: None,
+                retry_initial_delay_secs: None,
+                retry_max_delay_secs: None,
+                retry_backoff_multiplier: None,
             },
         )
         .await
@@ -298,6 +305,11 @@ async fn run_benchmark() {
                         drift_policy: Some(drift_policy),
                         schedule_cron: None,
                         schedule_timezone: None,
+                        post_job_scripts: None,
+                        retry_max_attempts: None,
+                        retry_initial_delay_secs: None,
+                        retry_max_delay_secs: None,
+                        retry_backoff_multiplier: None,
                     },
                 )
                 .await
