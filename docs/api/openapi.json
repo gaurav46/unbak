@@ -3796,6 +3796,12 @@
           },
           "target_table": {
             "type": "string"
+          },
+          "virtual_foreign_keys": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyVirtualForeignKey"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -3995,6 +4001,47 @@
           "author_id",
           "definition_hash",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "PolicyVirtualForeignKey": {
+        "properties": {
+          "child_columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "child_schema": {
+            "type": "string"
+          },
+          "child_table": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "parent_columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "parent_schema": {
+            "type": "string"
+          },
+          "parent_table": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "child_schema",
+          "child_table",
+          "child_columns",
+          "parent_schema",
+          "parent_table",
+          "parent_columns"
         ],
         "type": "object"
       },

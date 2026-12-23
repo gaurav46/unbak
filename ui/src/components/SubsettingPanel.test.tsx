@@ -519,4 +519,226 @@ describe('SubsettingPanel', () => {
       screen.queryByText('Selected table is no longer eligible. Choose another table.'),
     ).not.toBeInTheDocument();
   });
+
+  it('adds, edits, and removes single and composite virtual foreign keys and updates the cascade preview with Virtual badges', async () => {
+    const user = userEvent.setup();
+    const bakCatalog: CatalogTable[] = [
+      {
+        id: 'c1',
+        schema_name: 'dbo',
+        table_name: 'customers',
+        description: null,
+        estimated_rows: 1000,
+        estimated_bytes: 10000,
+        primary_key: ['id'],
+        foreign_keys: [],
+        columns: [
+          {
+            id: 'col-c1-id',
+            name: 'id',
+            ordinal: 0,
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            is_primary_key: true,
+          },
+          {
+            id: 'col-c1-tenant',
+            name: 'tenant_id',
+            ordinal: 1,
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            is_primary_key: false,
+          },
+        ],
+      },
+      {
+        id: 'c2',
+        schema_name: 'dbo',
+        table_name: 'orders',
+        description: null,
+        estimated_rows: 3000,
+        estimated_bytes: 30000,
+        primary_key: ['id'],
+        foreign_keys: [],
+        columns: [
+          {
+            id: 'col-c2-id',
+            name: 'id',
+            ordinal: 0,
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            is_primary_key: true,
+          },
+          {
+            id: 'col-c2-cust',
+            name: 'customer_id',
+            ordinal: 1,
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            is_primary_key: false,
+          },
+          {
+            id: 'col-c2-tenant',
+            name: 'tenant_id',
+            ordinal: 2,
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            is_primary_key: false,
+          },
+        ],
+      },
+      {
+        id: 'c3',
+        schema_name: 'dbo',
+        table_name: 'order_items',
+        description: null,
+        estimated_rows: 9000,
+        estimated_bytes: 90000,
+        primary_key: ['id'],
+        foreign_keys: [],
+        columns: [
+          {
+            id: 'col-c3-id',
+            name: 'id',
+            ordinal: 0,
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            is_primary_key: true,
+          },
+          {
+            id: 'col-c3-ord',
+            name: 'order_id',
+            ordinal: 1,
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            is_primary_key: false,
+          },
+        ],
+      },
+    ];
+    const bakTables: PolicyTableRule[] = [
+      {
+        schema_name: 'dbo',
+        table_name: 'customers',
+        mode: 'de_identify',
+        columns: [{ column: 'id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+      {
+        schema_name: 'dbo',
+        table_name: 'orders',
+        mode: 'de_identify',
+        columns: [{ column: 'id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+      {
+        schema_name: 'dbo',
+        table_name: 'order_items',
+        mode: 'de_identify',
+        columns: [{ column: 'id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+    ];
+
+    function VirtualFkHarness({ editable }: { editable: boolean }) {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+        target_schema: 'dbo',
+        target_table: 'customers',
+        sample_percent: 10,
+        root_predicate: null,
+        seed_ref: 'lower-env-seed-v1',
+        lookup_mode: 'referenced_only',
+        cycle_break_edges: [],
+        virtual_foreign_keys: [],
+      });
+      return (
+        <SubsettingPanel
+          tables={bakTables}
+          catalogTables={bakCatalog}
+          subsetting={subsetting}
+          editable={editable}
+          onChange={setSubsetting}
+        />
+      );
+    }
+
+    const { rerender } = render(<VirtualFkHarness editable={true} />);
+
+    // Initially zero FKs -> all 3 tables in Wave 1.
+    const preview = screen.getByTestId('fk-cascade-preview');
+    expect(preview).toHaveTextContent('1 execution wave');
+
+    // Add a composite virtual FK: dbo.orders (tenant_id, customer_id) -> dbo.customers (tenant_id, id).
+    await user.click(screen.getByRole('button', { name: /add virtual fk/i }));
+    const editor = screen.getByTestId('virtual-fk-editor');
+    await user.selectOptions(
+      within(editor).getByRole('combobox', { name: 'Child table' }),
+      'dbo.orders',
+    );
+    await user.selectOptions(
+      within(editor).getByRole('combobox', { name: 'Parent table' }),
+      'dbo.customers',
+    );
+    await user.type(within(editor).getByRole('combobox', { name: 'Child column' }), 'tenant_id');
+    await user.type(within(editor).getByRole('combobox', { name: 'Parent column' }), 'tenant_id');
+    await user.click(within(editor).getByRole('button', { name: /column pair/i }));
+    await user.type(
+      within(editor).getByRole('combobox', { name: 'Child column 2' }),
+      'customer_id',
+    );
+    await user.type(within(editor).getByRole('combobox', { name: 'Parent column 2' }), 'id');
+    await user.click(within(editor).getByRole('button', { name: 'Save' }));
+
+    expect(screen.getByTestId('virtual-fk-row-vfk_orders_customers')).toBeInTheDocument();
+    expect(preview).toHaveTextContent('2 execution waves');
+    expect(preview).toHaveTextContent('Downstream FK');
+    expect(preview).toHaveTextContent('Virtual');
+
+    // Add a second virtual FK creating a cycle (dbo.customers -> dbo.orders), then remove it from the cycle banner.
+    await user.click(screen.getByRole('button', { name: /add virtual fk/i }));
+    const cycleEditor = screen.getByTestId('virtual-fk-editor');
+    await user.selectOptions(
+      within(cycleEditor).getByRole('combobox', { name: 'Child table' }),
+      'dbo.customers',
+    );
+    await user.selectOptions(
+      within(cycleEditor).getByRole('combobox', { name: 'Parent table' }),
+      'dbo.orders',
+    );
+    await user.type(within(cycleEditor).getByRole('combobox', { name: 'Child column' }), 'id');
+    await user.type(within(cycleEditor).getByRole('combobox', { name: 'Parent column' }), 'id');
+    await user.click(within(cycleEditor).getByRole('button', { name: 'Save' }));
+
+    const removeCycleVfkBtn = screen.getByRole('button', {
+      name: /remove virtual fk: dbo\.customers \(vfk_customers_orders\)/i,
+    });
+    await user.click(removeCycleVfkBtn);
+    expect(preview).toHaveTextContent('2 execution waves');
+
+    // Edit the remaining virtual FK name.
+    await user.click(screen.getByRole('button', { name: 'Edit virtual FK vfk_orders_customers' }));
+    const editForm = screen.getByTestId('virtual-fk-editor');
+    const nameInput = within(editForm).getByRole('textbox', { name: 'Edge name' });
+    await user.clear(nameInput);
+    await user.type(nameInput, 'vfk_orders_to_customers');
+    await user.click(within(editForm).getByRole('button', { name: 'Save' }));
+    expect(screen.getByTestId('virtual-fk-row-vfk_orders_to_customers')).toBeInTheDocument();
+
+    // When editable is false (non-draft state), all virtual FK controls are disabled.
+    rerender(<VirtualFkHarness editable={false} />);
+    expect(screen.getByRole('button', { name: /add virtual fk/i })).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: 'Edit virtual FK vfk_orders_to_customers' }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: 'Remove virtual FK vfk_orders_to_customers' }),
+    ).toBeDisabled();
+  });
 });

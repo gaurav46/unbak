@@ -32,6 +32,17 @@ function describeSubsetting(s: PolicySubsettingConfig | null | undefined): strin
   if ((s.cycle_break_edges ?? []).length > 0) {
     parts.push(`breaks=${(s.cycle_break_edges ?? []).length}`);
   }
+  const vfks = s.virtual_foreign_keys ?? [];
+  if (vfks.length > 0) {
+    const summary = vfks
+      .map(
+        (v) =>
+          `${v.name}:${v.child_schema}.${v.child_table}(${v.child_columns.join(',')})->${v.parent_schema}.${v.parent_table}(${v.parent_columns.join(',')})`,
+      )
+      .sort()
+      .join('; ');
+    parts.push(`virtual_fks=[${summary}]`);
+  }
   return parts.join(' · ');
 }
 

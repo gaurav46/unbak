@@ -3050,6 +3050,30 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "PolicyVirtualForeignKey",
+        json!({
+            "type": "object",
+            "required": [
+                "name",
+                "child_schema",
+                "child_table",
+                "child_columns",
+                "parent_schema",
+                "parent_table",
+                "parent_columns"
+            ],
+            "properties": {
+                "name": { "type": "string" },
+                "child_schema": { "type": "string" },
+                "child_table": { "type": "string" },
+                "child_columns": { "type": "array", "items": { "type": "string" } },
+                "parent_schema": { "type": "string" },
+                "parent_table": { "type": "string" },
+                "parent_columns": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
         "PolicySubsettingConfig",
         json!({
             "type": "object",
@@ -3061,7 +3085,8 @@ fn build_schemas() -> Value {
                 "root_predicate": { "type": ["string", "null"] },
                 "seed_ref": { "type": "string" },
                 "lookup_mode": ref_schema("LookupTableMode"),
-                "cycle_break_edges": { "type": "array", "items": ref_schema("PolicyCycleBreakEdge") }
+                "cycle_break_edges": { "type": "array", "items": ref_schema("PolicyCycleBreakEdge") },
+                "virtual_foreign_keys": { "type": "array", "items": ref_schema("PolicyVirtualForeignKey") }
             }
         }),
     );
