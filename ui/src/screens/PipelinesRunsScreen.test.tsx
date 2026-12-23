@@ -5993,7 +5993,9 @@ describe('PipelinesRunsScreen', () => {
     expect(screen.getByText(/retrying · in \d+s \(transient\)/i)).toBeInTheDocument();
     expect(screen.getByText('S3 503 SlowDown on chunk upload')).toBeInTheDocument();
 
-    const retryNowBtn = screen.getByRole('button', { name: /retry partition dbo\.Claims#1 now/i });
+    const retryNowBtn = screen.getByRole('button', {
+      name: /retry now for partition dbo\.Claims#1/i,
+    });
     expect(retryNowBtn).toHaveTextContent('Retry Now');
     await user.click(retryNowBtn);
 
@@ -6372,7 +6374,7 @@ describe('PipelinesRunsScreen', () => {
     expect(leasedBadge).toHaveClass('bg-indigo-100', 'text-indigo-900');
 
     const retryNowBtn = within(flatTable).getByRole('button', {
-      name: /retry partition dbo\.Patients#0 now/i,
+      name: /retry now for partition dbo\.Patients#0/i,
     });
     expect(retryNowBtn).toHaveTextContent('Retry Now');
     expect(
