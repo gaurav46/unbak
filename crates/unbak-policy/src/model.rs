@@ -142,6 +142,36 @@ impl fmt::Display for PolicyState {
     }
 }
 
+/// Maximum length in bytes/characters for a [`ColumnRule::Fake`] `link_group` identifier.
+pub const MAX_LINK_GROUP_LEN: usize = 64;
+
+/// Validate and normalize a [`ColumnRule::Fake`] `link_group` name.
+///
+/// Link group names must contain only trimmed ASCII alphanumeric, underscore (`_`), or hyphen
+/// (`-`) characters, with length between 1 and [`MAX_LINK_GROUP_LEN`] characters.
+///
+/// # Errors
+/// Returns a static error reason string when the trimmed group name is empty, exceeds
+/// [`MAX_LINK_GROUP_LEN`], or contains disallowed characters.
+pub fn validate_link_group(raw: &str) -> std::result::Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`fake` link_group must be non-empty");
+    }
+    if trimmed.len() > MAX_LINK_GROUP_LEN {
+        return Err("`fake` link_group must be at most 64 characters");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(
+            "`fake` link_group must contain only ASCII alphanumeric, underscore, or hyphen characters",
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Synthetic data category produced by [`ColumnRule::Fake`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -210,6 +240,9 @@ pub enum ColumnRule {
         key_ref: String,
         /// Synthetic generator kind.
         kind: FakeKind,
+        /// Optional intra-table column link group name so correlated columns share an entity seed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link_group: Option<String>,
     },
     /// Per-entity deterministic date/timestamp shift preserving exact intervals (`b - a`).
     DateShift {

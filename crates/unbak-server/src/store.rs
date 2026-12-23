@@ -2200,6 +2200,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
         let mut seen_cols = BTreeSet::new();
         let mut col_info: BTreeMap<&str, (Option<ClassificationLabel>, ColumnAction)> =
             BTreeMap::new();
+        let mut link_groups: BTreeMap<String, (String, Option<String>, String)> = BTreeMap::new();
         for col in &table.columns {
             if col.column.trim().is_empty() {
                 return Err(ServerError::Validation(format!(
@@ -2256,6 +2257,48 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     effective_label,
                     &format!("column `{table_key}.{}`", col.column),
                 )?;
+                if col.action == ColumnAction::Fake
+                    && let Some(raw_group) = params.link_group.as_deref()
+                {
+                    let group = unbak_policy::validate_link_group(raw_group).map_err(|reason| {
+                        ServerError::Validation(format!(
+                            "column `{table_key}.{}` {reason}",
+                            col.column
+                        ))
+                    })?;
+                    let eff_key = col
+                        .key_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let eff_entity = col
+                        .entity_type
+                        .as_deref()
+                        .or(table.entity_type.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("patient")
+                        .to_owned();
+                    if let Some((first_col, expected_key, expected_entity)) =
+                        link_groups.get(&group)
+                    {
+                        if eff_key != *expected_key {
+                            return Err(ServerError::Validation(format!(
+                                "link_group `{group}` on `{table_key}` requires matching `key_name`: `{}` uses {:?}, but `{first_col}` uses {expected_key:?}",
+                                col.column, eff_key
+                            )));
+                        }
+                        if eff_entity != *expected_entity {
+                            return Err(ServerError::Validation(format!(
+                                "link_group `{group}` on `{table_key}` requires matching `entity_type`: `{}` uses `{eff_entity}`, but `{first_col}` uses `{expected_entity}`",
+                                col.column
+                            )));
+                        }
+                    } else {
+                        link_groups.insert(group, (col.column.clone(), eff_key, eff_entity));
+                    }
+                }
             }
 
             col_info.insert(col.column.as_str(), (effective_label, col.action));
@@ -2362,7 +2405,12 @@ pub fn validate_transform_params(
 ) -> Result<()> {
     let has_redact = params.mask_char.is_some() || params.keep_last.is_some();
     let has_tokenize = params.format_preserving.is_some();
-    let has_fake = params.kind.is_some();
+    let fake_field = match (params.kind.is_some(), params.link_group.is_some()) {
+        (true, true) => Some("kind/link_group"),
+        (true, false) => Some("kind"),
+        (false, true) => Some("link_group"),
+        (false, false) => None,
+    };
     let has_date_shift = params.max_days.is_some() || params.generalize_over_89.is_some();
     let has_generalize = params.mode.is_some();
     let has_cast = params.target_type.is_some();
@@ -2378,8 +2426,8 @@ pub fn validate_transform_params(
         ColumnAction::Redact => {
             if has_tokenize {
                 Some("format_preserving")
-            } else if has_fake {
-                Some("kind")
+            } else if fake_field.is_some() {
+                fake_field
             } else if has_date_shift {
                 Some("max_days/generalize_over_89")
             } else if has_generalize {
@@ -2393,8 +2441,8 @@ pub fn validate_transform_params(
         ColumnAction::Tokenize => {
             if has_redact {
                 Some("mask_char/keep_last")
-            } else if has_fake {
-                Some("kind")
+            } else if fake_field.is_some() {
+                fake_field
             } else if has_date_shift {
                 Some("max_days/generalize_over_89")
             } else if has_generalize {
@@ -2425,8 +2473,8 @@ pub fn validate_transform_params(
                 Some("mask_char/keep_last")
             } else if has_tokenize {
                 Some("format_preserving")
-            } else if has_fake {
-                Some("kind")
+            } else if fake_field.is_some() {
+                fake_field
             } else if has_generalize {
                 Some("mode")
             } else if has_cast {
@@ -2440,8 +2488,8 @@ pub fn validate_transform_params(
                 Some("mask_char/keep_last")
             } else if has_tokenize {
                 Some("format_preserving")
-            } else if has_fake {
-                Some("kind")
+            } else if fake_field.is_some() {
+                fake_field
             } else if has_date_shift {
                 Some("max_days/generalize_over_89")
             } else if has_cast {
@@ -2455,8 +2503,8 @@ pub fn validate_transform_params(
                 Some("mask_char/keep_last")
             } else if has_tokenize {
                 Some("format_preserving")
-            } else if has_fake {
-                Some("kind")
+            } else if fake_field.is_some() {
+                fake_field
             } else if has_date_shift {
                 Some("max_days/generalize_over_89")
             } else if has_generalize {
@@ -2521,6 +2569,12 @@ pub fn validate_transform_params(
         return Err(ServerError::Validation(format!(
             "{target_desc} `generalize(bucket)` width must be at least 2 (got {width})"
         )));
+    }
+
+    if let Some(raw_group) = params.link_group.as_deref()
+        && let Err(reason) = unbak_policy::validate_link_group(raw_group)
+    {
+        return Err(ServerError::Validation(format!("{target_desc} {reason}")));
     }
 
     if let Some(target_type) = params.target_type.as_ref()

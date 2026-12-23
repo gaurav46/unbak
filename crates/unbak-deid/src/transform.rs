@@ -392,7 +392,11 @@ impl DeidTransform {
                     *format_preserving,
                 )
             }
-            ColumnRule::Fake { key_ref, kind } => {
+            ColumnRule::Fake {
+                key_ref,
+                kind,
+                link_group,
+            } => {
                 let (key, ent, _key_col, keys) = self.resolve_entity_key_context(
                     &col_plan.name,
                     key_ref,
@@ -408,6 +412,7 @@ impl DeidTransform {
                     ent,
                     keys,
                     row_indices,
+                    link_group.as_deref(),
                     key,
                 )
             }
@@ -739,6 +744,7 @@ mod tests {
                         ColumnRule::Fake {
                             key_ref: "k-fake".to_owned(),
                             kind: FakeKind::FirstName,
+                            link_group: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -766,6 +772,7 @@ mod tests {
                         rule: ColumnRule::Fake {
                             key_ref: "k-fake".to_owned(),
                             kind: FakeKind::FullName,
+                            link_group: None,
                         },
                     },
                     // Sparse override (3/30 rows, with NULLs in `tag`) on `name` using Fake.
@@ -775,6 +782,7 @@ mod tests {
                         rule: ColumnRule::Fake {
                             key_ref: "k-fake".to_owned(),
                             kind: FakeKind::LastName,
+                            link_group: None,
                         },
                     },
                     // Full-match single override on `ssn` (matches all 30 rows via != 'NOPE' on non-null col?

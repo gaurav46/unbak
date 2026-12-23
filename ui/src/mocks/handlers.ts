@@ -6900,6 +6900,66 @@ function mockTransformSamples(
         return { input, output: shiftIsoDate(input, offsetDays) };
       }
       case 'fake': {
+        const linkGroup = params?.link_group?.trim() || null;
+        if (linkGroup) {
+          const hex = deterministicHex(
+            `${policyId}|${keyName}|${entityType}|link_group:${linkGroup}|preview-entity-${idx}`,
+            12,
+          );
+          const firstIdx = Number.parseInt(hex.slice(0, 4), 16) % fakeFirst.length;
+          const lastIdx = Number.parseInt(hex.slice(4, 8), 16) % fakeLast.length;
+          const num = Number.parseInt(hex.slice(0, 8), 16);
+          const first = fakeFirst[firstIdx] ?? 'Avery';
+          const last = fakeLast[lastIdx] ?? 'Chen';
+          const inferredKind =
+            params?.kind ??
+            (col.includes('email')
+              ? 'email'
+              : col.includes('first') && col.includes('name')
+                ? 'first_name'
+                : col.includes('last') && col.includes('name')
+                  ? 'last_name'
+                  : col.includes('name')
+                    ? 'full_name'
+                    : undefined);
+          if (inferredKind === 'first_name') {
+            return { input, output: first };
+          }
+          if (inferredKind === 'last_name') {
+            return { input, output: last };
+          }
+          if (inferredKind === 'full_name') {
+            return { input, output: `${first} ${last}` };
+          }
+          if (inferredKind === 'email') {
+            return {
+              input,
+              output: `${first.toLowerCase()}.${last.toLowerCase()}.${hex.slice(8, 12)}@synthetic.invalid`,
+            };
+          }
+          if (inferredKind === 'phone') {
+            return { input, output: `555-01${String(num % 100).padStart(2, '0')}` };
+          }
+          if (inferredKind === 'address') {
+            return { input, output: `${100 + (num % 899)} Oak St` };
+          }
+          if (inferredKind === 'city') {
+            return { input, output: fakeCities[num % fakeCities.length] ?? 'Springfield' };
+          }
+          if (inferredKind === 'company') {
+            return {
+              input,
+              output: fakeCompanies[num % fakeCompanies.length] ?? 'Northwind Health',
+            };
+          }
+          if (inferredKind === 'mrn') {
+            return { input, output: `MRN-${String(100000 + (num % 899999))}` };
+          }
+          if (lt.includes('int') || lt.includes('uint')) {
+            return { input, output: String(100000 + (num % 899999)) };
+          }
+          return { input, output: `SYN-${hex.slice(0, 8).toUpperCase()}` };
+        }
         const hex = deterministicHex(`${policyId}|${keyName}|${entityType}|${column}|${input}`, 8);
         const num = Number.parseInt(hex, 16);
         const kind = params?.kind;

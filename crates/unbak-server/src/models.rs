@@ -2036,7 +2036,7 @@ impl LogicalTypeParam {
 /// Only the fields matching the column's [`ColumnAction`] may be populated:
 /// - `redact`: `mask_char`, `keep_last`
 /// - `tokenize`: `format_preserving`
-/// - `fake`: `kind`
+/// - `fake`: `kind`, `link_group`
 /// - `date_shift`: `max_days`, `generalize_over_89`
 /// - `generalize`: `mode`
 /// - `cast`: `target_type`
@@ -2056,6 +2056,9 @@ pub struct TransformParams {
     /// Synthetic value generator category for `fake`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<FakeKind>,
+    /// Optional intra-table column link group name for `fake` so correlated columns share an entity seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_group: Option<String>,
     /// Maximum absolute shift in days for `date_shift` (`>= 1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_days: Option<u16>,
@@ -2078,6 +2081,7 @@ impl TransformParams {
             && self.keep_last.is_none()
             && self.format_preserving.is_none()
             && self.kind.is_none()
+            && self.link_group.is_none()
             && self.max_days.is_none()
             && self.generalize_over_89.is_none()
             && self.mode.is_none()

@@ -639,6 +639,7 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
                     ColumnRule::Fake {
                         key_ref: "fake-lowerenv-2026".to_owned(),
                         kind: FakeKind::FirstName,
+                        link_group: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -646,6 +647,7 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
                     ColumnRule::Fake {
                         key_ref: "fake-lowerenv-2026".to_owned(),
                         kind: FakeKind::LastName,
+                        link_group: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -676,6 +678,7 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
                     ColumnRule::Fake {
                         key_ref: "fake-lowerenv-2026".to_owned(),
                         kind: FakeKind::Email,
+                        link_group: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -1010,12 +1013,13 @@ fn cross_technique_hmac_domain_separation_and_null_presence_tagging() {
     );
     assert_ne!(null_digest, literal_digest);
 
-    let fake_null = generate_fake_opt(FakeKind::Email, &entity, None, "email", &key);
+    let fake_null = generate_fake_opt(FakeKind::Email, &entity, None, "email", None, &key);
     let fake_literal = generate_fake_opt(
         FakeKind::Email,
         &entity,
         Some("__null_entity__"),
         "email",
+        None,
         &key,
     );
     assert_ne!(fake_null, fake_literal);

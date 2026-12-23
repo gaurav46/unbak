@@ -441,6 +441,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                         ColumnRule::Fake {
                             key_ref: "fake-pg-lowerenv-2026".to_owned(),
                             kind: FakeKind::FirstName,
+                            link_group: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -448,6 +449,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                         ColumnRule::Fake {
                             key_ref: "fake-pg-lowerenv-2026".to_owned(),
                             kind: FakeKind::LastName,
+                            link_group: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -471,6 +473,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                         ColumnRule::Fake {
                             key_ref: "fake-pg-lowerenv-2026".to_owned(),
                             kind: FakeKind::Mrn,
+                            link_group: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -478,6 +481,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                         ColumnRule::Fake {
                             key_ref: "fake-pg-lowerenv-2026".to_owned(),
                             kind: FakeKind::Email,
+                            link_group: None,
                         },
                     ),
                     ColumnPolicy::new(

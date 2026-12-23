@@ -11,8 +11,8 @@ use unbak_policy::{EntityType, FakeKind};
 
 use crate::downcast;
 use crate::entity::{
-    DOMAIN_FAKE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityKeyColumn, FramedHmacPrefix,
-    hmac_sha256_framed,
+    DOMAIN_FAKE, DOMAIN_FAKE_LINKED, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG,
+    EntityKeyColumn, FramedHmacPrefix, hmac_sha256_framed,
 };
 use crate::error::{DeidError, Result};
 
@@ -194,40 +194,40 @@ pub fn generate_fake(
     column_name: &str,
     key: &SecretBytes,
 ) -> String {
-    generate_fake_opt(kind, entity_type, Some(entity_key), column_name, key)
+    generate_fake_opt(kind, entity_type, Some(entity_key), column_name, None, key)
 }
 
 /// Generate a deterministic synthetic fake string for an optional entity key, tagging `None`
 /// with [`ENTITY_KEY_ABSENT_TAG`] (`0x00`) and `Some` with [`ENTITY_KEY_PRESENT_TAG`] (`0x01`)
 /// so null entities never collide with any literal string key.
+///
+/// When `link_group` is `Some(group)`, derives the HMAC-SHA256 seed using [`DOMAIN_FAKE_LINKED`]
+/// and the trimmed group name instead of `column_name`, and aligns `FakeKind::LastName` with
+/// `FakeKind::FullName` / `FakeKind::Email` so linked columns describe the same synthetic person.
 #[must_use]
 pub fn generate_fake_opt(
     kind: FakeKind,
     entity_type: &EntityType,
     entity_key: Option<&str>,
     column_name: &str,
+    link_group: Option<&str>,
     key: &SecretBytes,
 ) -> String {
     let entity_tag = entity_type.domain_tag().as_bytes();
+    let (domain, scope, linked) = match link_group {
+        Some(group) => (DOMAIN_FAKE_LINKED, group.trim().as_bytes(), true),
+        None => (DOMAIN_FAKE, column_name.as_bytes(), false),
+    };
     let seed = match entity_key {
         Some(ekey) => hmac_sha256_framed(
             key,
-            DOMAIN_FAKE,
-            &[
-                entity_tag,
-                ENTITY_KEY_PRESENT_TAG,
-                ekey.as_bytes(),
-                column_name.as_bytes(),
-            ],
+            domain,
+            &[entity_tag, ENTITY_KEY_PRESENT_TAG, ekey.as_bytes(), scope],
         ),
-        None => hmac_sha256_framed(
-            key,
-            DOMAIN_FAKE,
-            &[entity_tag, ENTITY_KEY_ABSENT_TAG, column_name.as_bytes()],
-        ),
+        None => hmac_sha256_framed(key, domain, &[entity_tag, ENTITY_KEY_ABSENT_TAG, scope]),
     };
     let mut buf = String::new();
-    match format_fake_into(kind, &seed, &mut buf) {
+    match format_fake_into(kind, &seed, linked, &mut buf) {
         Some(static_val) => static_val.to_owned(),
         None => buf,
     }
@@ -237,7 +237,15 @@ pub fn generate_fake_opt(
 ///
 /// Returns `Some(static_str)` directly for static lookup kinds without touching `buf`,
 /// or writes the formatted output into `buf` and returns `None`.
-fn format_fake_into(kind: FakeKind, seed: &[u8; 32], buf: &mut String) -> Option<&'static str> {
+///
+/// When `linked` is `true`, [`FakeKind::LastName`] reads word `b` to match [`FakeKind::FullName`]
+/// and [`FakeKind::Email`]; when `linked` is `false`, existing unlinked indexing is preserved.
+fn format_fake_into(
+    kind: FakeKind,
+    seed: &[u8; 32],
+    linked: bool,
+    buf: &mut String,
+) -> Option<&'static str> {
     let a = u64::from_be_bytes([
         seed[0], seed[1], seed[2], seed[3], seed[4], seed[5], seed[6], seed[7],
     ]);
@@ -250,7 +258,7 @@ fn format_fake_into(kind: FakeKind, seed: &[u8; 32], buf: &mut String) -> Option
 
     match kind {
         FakeKind::FirstName => Some(pick(&FIRST_NAMES, a)),
-        FakeKind::LastName => Some(pick(&LAST_NAMES, a)),
+        FakeKind::LastName => Some(pick(&LAST_NAMES, if linked { b } else { a })),
         FakeKind::FullName => {
             buf.clear();
             buf.push_str(pick(&FIRST_NAMES, a));
@@ -313,12 +321,44 @@ pub fn fake_array(
     entity_keys: &[Option<Sensitive<String>>],
     key: &SecretBytes,
 ) -> Result<ArrayRef> {
+    fake_array_with_link_group(column, array, kind, entity_type, entity_keys, None, key)
+}
+
+/// Apply entity-consistent fake generation with an optional `link_group` to an Arrow `Utf8` or
+/// `LargeUtf8` array.
+///
+/// When `link_group` is `Some(group)`, columns in the same group share a linked entity seed so
+/// `FirstName`, `LastName`, `FullName`, and `Email` emit coherent values on every row.
+/// Preserves `NULL` cells.
+///
+/// # Errors
+/// Returns [`DeidError::LengthMismatch`] if `entity_keys.len() != array.len()`, or
+/// [`DeidError::UnsupportedType`] for non-UTF-8 columns.
+pub fn fake_array_with_link_group(
+    column: &str,
+    array: &dyn Array,
+    kind: FakeKind,
+    entity_type: &EntityType,
+    entity_keys: &[Option<Sensitive<String>>],
+    link_group: Option<&str>,
+    key: &SecretBytes,
+) -> Result<ArrayRef> {
     let keys = EntityKeyColumn::from_slice(entity_keys);
-    fake_array_with_keys(column, array, kind, entity_type, &keys, None, key)
+    fake_array_with_keys(
+        column,
+        array,
+        kind,
+        entity_type,
+        &keys,
+        None,
+        link_group,
+        key,
+    )
 }
 
 /// Apply entity-consistent fake generation using a borrowed [`EntityKeyColumn`] view and optional
 /// sparse `row_indices` mapping each element of `array` to its original row in `entity_keys`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fake_array_with_keys(
     column: &str,
     array: &dyn Array,
@@ -326,6 +366,7 @@ pub(crate) fn fake_array_with_keys(
     entity_type: &EntityType,
     entity_keys: &EntityKeyColumn<'_>,
     row_indices: Option<&[usize]>,
+    link_group: Option<&str>,
     key: &SecretBytes,
 ) -> Result<ArrayRef> {
     let n = array.len();
@@ -346,17 +387,22 @@ pub(crate) fn fake_array_with_keys(
     }
 
     let entity_tag = entity_type.domain_tag().as_bytes();
-    let col_bytes = column.as_bytes();
-    let fake_prefix = FramedHmacPrefix::new(key, DOMAIN_FAKE).with_part(entity_tag);
+    let (domain, scope_bytes, linked) = match link_group {
+        Some(group) => (DOMAIN_FAKE_LINKED, group.trim().as_bytes(), true),
+        None => (DOMAIN_FAKE, column.as_bytes(), false),
+    };
+    let fake_prefix = FramedHmacPrefix::new(key, domain).with_part(entity_tag);
     let present_prefix = fake_prefix.with_part(ENTITY_KEY_PRESENT_TAG);
-    let absent_seed = fake_prefix.finalize_with(&[ENTITY_KEY_ABSENT_TAG, col_bytes]);
+    let absent_seed = fake_prefix.finalize_with(&[ENTITY_KEY_ABSENT_TAG, scope_bytes]);
     let mut absent_buf = String::new();
-    let absent_static = format_fake_into(kind, &absent_seed, &mut absent_buf);
+    let absent_static = format_fake_into(kind, &absent_seed, linked, &mut absent_buf);
     let absent_val = absent_static.unwrap_or(absent_buf.as_str());
 
     match array.data_type() {
         DataType::Utf8 => fake_utf8_array::<i32>(
             column,
+            scope_bytes,
+            linked,
             array,
             kind,
             entity_keys,
@@ -366,6 +412,8 @@ pub(crate) fn fake_array_with_keys(
         ),
         DataType::LargeUtf8 => fake_utf8_array::<i64>(
             column,
+            scope_bytes,
+            linked,
             array,
             kind,
             entity_keys,
@@ -381,8 +429,11 @@ pub(crate) fn fake_array_with_keys(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fake_utf8_array<O: OffsetSizeTrait>(
     column: &str,
+    scope_bytes: &[u8],
+    linked: bool,
     array: &dyn Array,
     kind: FakeKind,
     entity_keys: &EntityKeyColumn<'_>,
@@ -391,7 +442,6 @@ fn fake_utf8_array<O: OffsetSizeTrait>(
     absent_val: &str,
 ) -> Result<ArrayRef> {
     let n = array.len();
-    let col_bytes = column.as_bytes();
     let typed = downcast::<GenericStringArray<O>>(array, column, "fake")?;
     let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(24));
     let mut row_buf = String::with_capacity(48);
@@ -403,8 +453,9 @@ fn fake_utf8_array<O: OffsetSizeTrait>(
                 .and_then(|rows| rows.get(i).copied())
                 .unwrap_or(i);
             if let Some(ekey) = entity_keys.get(key_row) {
-                let seed = present_prefix.finalize_with(&[ekey.as_bytes(), col_bytes]);
-                let val = format_fake_into(kind, &seed, &mut row_buf).unwrap_or(row_buf.as_str());
+                let seed = present_prefix.finalize_with(&[ekey.as_bytes(), scope_bytes]);
+                let val =
+                    format_fake_into(kind, &seed, linked, &mut row_buf).unwrap_or(row_buf.as_str());
                 builder.append_value(val);
             } else {
                 builder.append_value(absent_val);

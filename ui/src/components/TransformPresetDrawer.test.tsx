@@ -386,4 +386,102 @@ describe('TransformPresetDrawer', () => {
     expect(screen.getByRole('spinbutton', { name: 'Precision' })).not.toHaveAttribute('aria-label');
     expect(screen.getByRole('spinbutton', { name: 'Scale' })).not.toHaveAttribute('aria-label');
   });
+
+  it('supports configuring fake link_group, shows sibling chips and coherent linked preview, validates input, and preserves link_group across kind changes', async () => {
+    const user = userEvent.setup();
+    const firstNameRule: PolicyColumnRule = {
+      column: 'first_name',
+      action: 'fake',
+      classification: 'phi.direct',
+      key_name: 'patient-token-key',
+      entity_type: 'patient',
+      transform_params: { kind: 'first_name', link_group: 'patient_identity' },
+    };
+    const lastNameRule: PolicyColumnRule = {
+      column: 'last_name',
+      action: 'fake',
+      classification: 'phi.direct',
+      key_name: 'patient-token-key',
+      entity_type: 'patient',
+      transform_params: { kind: 'last_name', link_group: 'patient_identity' },
+    };
+    const initialEmailRule: PolicyColumnRule = {
+      column: 'email',
+      action: 'fake',
+      classification: 'phi.direct',
+      key_name: 'patient-token-key',
+      entity_type: 'patient',
+      transform_params: { kind: 'email', link_group: 'patient_identity' },
+    };
+
+    function LinkedFakeHarness() {
+      const [emailRule, setEmailRule] = useState<PolicyColumnRule>(initialEmailRule);
+      const tableRule: PolicyTableRule = {
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        entity_type: 'patient',
+        entity_key_column: 'patient_id',
+        columns: [firstNameRule, lastNameRule, emailRule],
+        rows: [],
+      };
+      return (
+        <TransformPresetDrawer
+          policyId={POLICY_CLINICAL}
+          snapshotId={SNAP_CLINICAL_FULL}
+          environment="lower-env"
+          tableRule={tableRule}
+          columnRule={emailRule}
+          presets={SAMPLE_PRESETS}
+          editable
+          canAuthor
+          canPreview
+          onUpdateColumn={(patch) => setEmailRule((prev) => ({ ...prev, ...patch }))}
+          onClose={vi.fn()}
+        />
+      );
+    }
+
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <LinkedFakeHarness />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    const linkGroupInput = within(dialog).getByLabelText('Link group');
+    expect(linkGroupInput).toHaveValue('patient_identity');
+
+    // Sibling chips list the other columns in the same link group.
+    const siblings = within(dialog).getByTestId('link-group-siblings');
+    expect(siblings).toHaveTextContent(/shares entity seed with 2 other columns in dbo\.patients/i);
+    expect(within(siblings).getByText('first_name')).toBeInTheDocument();
+    expect(within(siblings).getByText('last_name')).toBeInTheDocument();
+
+    // Linked preview strip renders coherent row-aligned outputs across linked columns.
+    const linkedPreview = await within(dialog).findByTestId('transform-preset-linked-preview');
+    expect(linkedPreview).toHaveTextContent('Linked preview (patient_identity)');
+    expect(linkedPreview).toHaveTextContent('@synthetic.invalid');
+
+    // Changing Synthetic kind preserves link_group.
+    const kindSelect = within(dialog).getByRole('combobox', { name: 'Synthetic kind' });
+    await user.selectOptions(kindSelect, 'full_name');
+    expect(linkGroupInput).toHaveValue('patient_identity');
+    expect(within(dialog).getByTestId('link-group-siblings')).toBeInTheDocument();
+
+    // Invalid link_group shows inline validation error without clearing the draft text.
+    await user.clear(linkGroupInput);
+    await user.type(linkGroupInput, 'bad group!');
+    expect(
+      within(dialog).getByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).toBeInTheDocument();
+
+    // Clear button removes link_group and hides sibling chips.
+    await user.click(within(dialog).getByRole('button', { name: /clear link group/i }));
+    expect(linkGroupInput).toHaveValue('');
+    expect(within(dialog).queryByTestId('link-group-siblings')).not.toBeInTheDocument();
+  });
 });

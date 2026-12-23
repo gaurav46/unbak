@@ -8,6 +8,28 @@ import type {
   TransformPresetRecord,
 } from '../api/types';
 
+export const MAX_LINK_GROUP_LEN = 64;
+
+const LINK_GROUP_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * Validate a `fake` transform `link_group` name.
+ * Returns `null` when valid, or an actionable error message when invalid.
+ */
+export function validateLinkGroupName(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return 'Link group must be non-empty.';
+  }
+  if (trimmed.length > MAX_LINK_GROUP_LEN) {
+    return `Link group must be at most ${MAX_LINK_GROUP_LEN} characters.`;
+  }
+  if (!LINK_GROUP_PATTERN.test(trimmed)) {
+    return 'Link group may only contain ASCII letters, numbers, underscores, and hyphens.';
+  }
+  return null;
+}
+
 export const FAKE_KINDS: readonly FakeKind[] = [
   'first_name',
   'last_name',
@@ -108,6 +130,12 @@ export function sanitizeTransformParamsForAction(
       if (params.kind !== undefined && params.kind !== null) {
         clean.kind = params.kind;
       }
+      if (params.link_group !== undefined && params.link_group !== null) {
+        const trimmedGroup = params.link_group.trim();
+        if (trimmedGroup.length > 0) {
+          clean.link_group = trimmedGroup;
+        }
+      }
       break;
     case 'date_shift':
       if (params.max_days !== undefined && params.max_days !== null) {
@@ -192,7 +220,16 @@ export function summarizeColumnParams(
     }
     case 'fake': {
       const kindLabel = params?.kind ? formatFakeKind(params.kind) : 'Auto';
-      return col.key_name ? `${col.key_name} · ${kindLabel}` : kindLabel;
+      const linkGroup = params?.link_group?.trim() || null;
+      const parts: string[] = [];
+      if (col.key_name) {
+        parts.push(col.key_name);
+      }
+      parts.push(kindLabel);
+      if (linkGroup) {
+        parts.push(linkGroup);
+      }
+      return parts.join(' · ');
     }
     case 'date_shift': {
       const parts: string[] = [];
@@ -245,6 +282,9 @@ export function formatTransformParamsForDiff(params: TransformParams | null | un
   }
   if (params.kind !== undefined && params.kind !== null) {
     parts.push(`kind=${params.kind}`);
+  }
+  if (params.link_group !== undefined && params.link_group !== null && params.link_group.trim()) {
+    parts.push(`link_group=${params.link_group.trim()}`);
   }
   if (params.max_days !== undefined && params.max_days !== null) {
     parts.push(`max_days=${params.max_days}`);

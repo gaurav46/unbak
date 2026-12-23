@@ -777,6 +777,7 @@ async fn deid_transform_covers_null_cast_empty_batch_conditional_entity_and_erro
                     rule: ColumnRule::Fake {
                         key_ref: "k-fake".to_owned(),
                         kind: FakeKind::City,
+                        link_group: None,
                     },
                 },
             ],
@@ -856,6 +857,7 @@ async fn deid_transform_covers_null_cast_empty_batch_conditional_entity_and_erro
         rule: ColumnRule::Fake {
             key_ref: "nonexistent-key".to_owned(),
             kind: FakeKind::City,
+            link_group: None,
         },
     };
     let bad_plan = PolicyCompiler::compile(&bad_key_policy, &table, &cls).unwrap();
@@ -1141,6 +1143,7 @@ fn prefix_hoisted_arrays_match_hmac_sha256_framed_bit_for_bit() {
                     &ent,
                     ek.as_ref().map(|s| s.expose_secret().as_str()),
                     "col",
+                    None,
                     &key,
                 );
                 assert_eq!(out_u_t.value(i), expected);
@@ -1229,4 +1232,257 @@ fn prefix_hoisted_arrays_match_hmac_sha256_framed_bit_for_bit() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn linked_fake_columns_emit_coherent_identities_and_separate_groups() {
+    let tid = TableId::new("dbo", "Patients");
+    let tbl = TableMeta {
+        id: tid.clone(),
+        columns: vec![
+            ColumnMeta {
+                name: "patient_id".to_owned(),
+                logical_type: LogicalType::Int64,
+                native_type: NativeType::new("bigint"),
+                nullable: true,
+                is_primary_key: true,
+                ordinal: 0,
+            },
+            ColumnMeta {
+                name: "first_name".to_owned(),
+                logical_type: LogicalType::Utf8,
+                native_type: NativeType::new("nvarchar"),
+                nullable: true,
+                is_primary_key: false,
+                ordinal: 1,
+            },
+            ColumnMeta {
+                name: "last_name".to_owned(),
+                logical_type: LogicalType::Utf8,
+                native_type: NativeType::new("nvarchar"),
+                nullable: true,
+                is_primary_key: false,
+                ordinal: 2,
+            },
+            ColumnMeta {
+                name: "full_name".to_owned(),
+                logical_type: LogicalType::Utf8,
+                native_type: NativeType::new("nvarchar"),
+                nullable: true,
+                is_primary_key: false,
+                ordinal: 3,
+            },
+            ColumnMeta {
+                name: "email".to_owned(),
+                logical_type: LogicalType::Utf8,
+                native_type: NativeType::new("nvarchar"),
+                nullable: true,
+                is_primary_key: false,
+                ordinal: 4,
+            },
+            ColumnMeta {
+                name: "emergency_full_name".to_owned(),
+                logical_type: LogicalType::Utf8,
+                native_type: NativeType::new("nvarchar"),
+                nullable: true,
+                is_primary_key: false,
+                ordinal: 5,
+            },
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: None,
+        estimated_bytes: None,
+    };
+
+    let cls: BTreeMap<String, ClassificationLabel> = [
+        ("patient_id", ClassificationLabel::Public),
+        ("first_name", ClassificationLabel::PhiDirect),
+        ("last_name", ClassificationLabel::PhiDirect),
+        ("full_name", ClassificationLabel::PhiDirect),
+        ("email", ClassificationLabel::PhiDirect),
+        ("emergency_full_name", ClassificationLabel::PhiDirect),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect();
+
+    let policy = PolicySpec {
+        subsetting: None,
+        id: "pol-linked-batch".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: tid.clone(),
+            columns: vec![
+                ColumnPolicy::new("patient_id", ColumnRule::Keep),
+                ColumnPolicy::new(
+                    "first_name",
+                    ColumnRule::Fake {
+                        key_ref: "k-fake".to_owned(),
+                        kind: FakeKind::FirstName,
+                        link_group: Some("patient_identity".to_owned()),
+                    },
+                ),
+                ColumnPolicy::new(
+                    "last_name",
+                    ColumnRule::Fake {
+                        key_ref: "k-fake".to_owned(),
+                        kind: FakeKind::LastName,
+                        link_group: Some("patient_identity".to_owned()),
+                    },
+                ),
+                ColumnPolicy::new(
+                    "full_name",
+                    ColumnRule::Fake {
+                        key_ref: "k-fake".to_owned(),
+                        kind: FakeKind::FullName,
+                        link_group: Some("patient_identity".to_owned()),
+                    },
+                ),
+                ColumnPolicy::new(
+                    "email",
+                    ColumnRule::Fake {
+                        key_ref: "k-fake".to_owned(),
+                        kind: FakeKind::Email,
+                        link_group: Some("patient_identity".to_owned()),
+                    },
+                ),
+                ColumnPolicy::new(
+                    "emergency_full_name",
+                    ColumnRule::Fake {
+                        key_ref: "k-fake".to_owned(),
+                        kind: FakeKind::FullName,
+                        link_group: Some("emergency_contact".to_owned()),
+                    },
+                ),
+            ],
+            row_rules: vec![],
+            entity_binding: Some(EntityBinding {
+                table: tid,
+                primary_entity: EntityType::Patient,
+                key_column: "patient_id".to_owned(),
+                link_entity: None,
+            }),
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let plan = PolicyCompiler::compile(&policy, &tbl, &cls).expect("compile linked policy");
+    let keys = test_provider().await;
+    let transform = DeidTransform::from_plan(plan, keys.as_ref())
+        .await
+        .expect("init transform");
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("patient_id", DataType::Int64, true),
+        Field::new("first_name", DataType::Utf8, true),
+        Field::new("last_name", DataType::Utf8, true),
+        Field::new("full_name", DataType::Utf8, true),
+        Field::new("email", DataType::Utf8, true),
+        Field::new("emergency_full_name", DataType::Utf8, true),
+    ]));
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![
+                Some(101),
+                Some(102),
+                Some(103),
+                Some(104),
+                None,
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("Alice"),
+                Some("Bob"),
+                None,
+                Some("Dana"),
+                Some("NullEntity"),
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("Smith"),
+                Some("Jones"),
+                Some("Lee"),
+                Some("Kim"),
+                Some("NullEntity"),
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("Alice Smith"),
+                Some("Bob Jones"),
+                Some("C Lee"),
+                Some("Dana Kim"),
+                Some("NullEntity"),
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("alice@example.com"),
+                Some("bob@example.com"),
+                Some("c@example.com"),
+                Some("dana@example.com"),
+                Some("null@example.com"),
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("Contact A"),
+                Some("Contact B"),
+                Some("Contact C"),
+                Some("Contact D"),
+                Some("Contact E"),
+            ])),
+        ],
+    )
+    .expect("batch");
+
+    let out = transform.apply(batch).expect("apply");
+
+    let first = out
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let last = out
+        .column(2)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let full = out
+        .column(3)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let email = out
+        .column(4)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let emergency = out
+        .column(5)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+
+    // Row 2 has NULL first_name, must stay NULL.
+    assert!(first.is_null(2));
+
+    let mut distinct_emergency_count = 0usize;
+    for row in [0usize, 1, 3, 4] {
+        let f = first.value(row);
+        let l = last.value(row);
+        let fl = full.value(row);
+        let em = email.value(row);
+        assert_eq!(fl, format!("{f} {l}"), "row {row} full_name must match");
+        let expected_prefix = format!("{}.{}.", f.to_ascii_lowercase(), l.to_ascii_lowercase());
+        assert!(
+            em.starts_with(&expected_prefix) && em.ends_with("@synthetic.invalid"),
+            "row {row} email `{em}` must start with `{expected_prefix}`"
+        );
+        if emergency.value(row) != fl {
+            distinct_emergency_count += 1;
+        }
+    }
+    assert!(
+        distinct_emergency_count >= 3,
+        "distinct link groups must emit distinct identities"
+    );
 }

@@ -2926,6 +2926,7 @@ fn build_schemas() -> Value {
                 "keep_last": { "type": ["integer", "null"], "minimum": 0, "maximum": 8 },
                 "format_preserving": { "type": ["boolean", "null"] },
                 "kind": { "oneOf": [ref_schema("FakeKind"), { "type": "null" }] },
+                "link_group": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 },
                 "max_days": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
                 "generalize_over_89": { "type": ["boolean", "null"] },
                 "mode": { "oneOf": [ref_schema("GeneralizeMode"), { "type": "null" }] },

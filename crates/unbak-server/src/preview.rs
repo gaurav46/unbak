@@ -16,7 +16,8 @@ use sha2::{Digest, Sha256};
 use unbak_core::{ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta, Zeroizing};
 use unbak_deid::{
     DEFAULT_REFERENCE_DATE_DAYS, MICROS_PER_DAY, cast_array, civil_from_days, date_shift_array,
-    days_from_civil, fake_array, generalize_array, null_array, redact_array, tokenize_array,
+    days_from_civil, fake_array_with_link_group, generalize_array, null_array, redact_array,
+    tokenize_array,
 };
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
@@ -347,6 +348,43 @@ fn preview_single_column(
         &mut warnings,
     );
 
+    if let ColumnRule::Fake {
+        link_group: Some(ref group),
+        ..
+    } = compiler_rule
+    {
+        for sibling in &table_rule.columns {
+            if sibling.column == col_rule.column || sibling.action != ColumnAction::Fake {
+                continue;
+            }
+            let sibling_group = sibling
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.link_group.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if sibling_group != Some(group.as_str()) {
+                continue;
+            }
+            let (sibling_key, _) = effective_key_name_for_action(sibling);
+            if sibling_key != effective_key_name {
+                warnings.push(format!(
+                    "Link group `{group}` has mismatched `key_name` with sibling column `{}`",
+                    sibling.column
+                ));
+                break;
+            }
+            let sibling_entity = resolve_entity_type(sibling, table_rule);
+            if sibling_entity != entity_type {
+                warnings.push(format!(
+                    "Link group `{group}` has mismatched `entity_type` with sibling column `{}`",
+                    sibling.column
+                ));
+                break;
+            }
+        }
+    }
+
     let (sample_source, raw_inputs) = match ctx.column_samples.get(&col_rule.column) {
         Some(cached) if !cached.values.expose_secret().is_empty() => (
             cached.source,
@@ -528,6 +566,11 @@ fn to_policy_column_rule(
             kind: params
                 .and_then(|p| p.kind)
                 .unwrap_or_else(|| infer_fake_kind(&col_rule.column)),
+            link_group: params
+                .and_then(|p| p.link_group.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         },
         ColumnAction::DateShift => ColumnRule::DateShift {
             key_ref,
@@ -753,15 +796,31 @@ fn apply_preview_transform(
             })?;
             Ok(pair_inputs_and_outputs(inputs, out.as_ref()))
         }
-        ColumnRule::Fake { kind, .. } => {
+        ColumnRule::Fake {
+            kind, link_group, ..
+        } => {
             let key_name = effective_key_name.unwrap_or(DEFAULT_PREVIEW_KEY_NAME);
-            let key = derive_ephemeral_preview_key(policy_id, table_ref, column, key_name)?;
+            let key_scope = link_group.as_deref().map(|g| format!("link_group:{g}"));
+            let key = derive_ephemeral_preview_key(
+                policy_id,
+                table_ref,
+                key_scope.as_deref().unwrap_or(column),
+                key_name,
+            )?;
             let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
             let entity_keys = preview_entity_keys(inputs);
-            let out = fake_array(column, arr.as_ref(), *kind, entity_type, &entity_keys, &key)
-                .map_err(|e| {
-                    ServerError::Internal(format!("preview fake failed for `{column}`: {e}"))
-                })?;
+            let out = fake_array_with_link_group(
+                column,
+                arr.as_ref(),
+                *kind,
+                entity_type,
+                &entity_keys,
+                link_group.as_deref(),
+                &key,
+            )
+            .map_err(|e| {
+                ServerError::Internal(format!("preview fake failed for `{column}`: {e}"))
+            })?;
             Ok(pair_inputs_and_outputs(inputs, out.as_ref()))
         }
         ColumnRule::DateShift {
@@ -1882,5 +1941,83 @@ mod tests {
             reason: Some("a".repeat(MAX_PREVIEW_REASON_BYTES + 1)),
         };
         assert!(validate_preview_request(&long_reason).is_err());
+    }
+
+    #[test]
+    fn linked_fake_preview_emits_coherent_identities_and_separates_groups() {
+        let policy_id = Uuid::new_v4();
+        let ctx = PolicyPreviewContext {
+            policy_id,
+            environment: PolicyEnvironment::LowerEnv,
+            snapshot_id: None,
+            catalog_columns: BTreeMap::new(),
+            catalog_classifications: BTreeMap::new(),
+            column_samples: BTreeMap::new(),
+            audit_entry_id: None,
+        };
+
+        let make_fake_col = |name: &str, kind: FakeKind, group: &str| PolicyColumnRule {
+            column: name.to_owned(),
+            classification: Some(ClassificationLabel::PhiDirect),
+            action: ColumnAction::Fake,
+            entity_type: None,
+            key_name: Some("patient-token-key".to_owned()),
+            transform_params: Some(crate::models::TransformParams {
+                kind: Some(kind),
+                link_group: Some(group.to_owned()),
+                ..crate::models::TransformParams::default()
+            }),
+            preset_id: None,
+        };
+
+        let req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![
+                    make_fake_col("first_name", FakeKind::FirstName, "patient_identity"),
+                    make_fake_col("last_name", FakeKind::LastName, "patient_identity"),
+                    make_fake_col("full_name", FakeKind::FullName, "patient_identity"),
+                    make_fake_col("email", FakeKind::Email, "patient_identity"),
+                    make_fake_col("emergency_name", FakeKind::FullName, "emergency_contact"),
+                ],
+                rows: Vec::new(),
+            },
+            column: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("linked preview succeeds");
+        assert_eq!(resp.columns.len(), 5);
+        let first = &resp.columns[0].samples;
+        let last = &resp.columns[1].samples;
+        let full = &resp.columns[2].samples;
+        let email = &resp.columns[3].samples;
+        let emergency = &resp.columns[4].samples;
+        assert!(!first.is_empty());
+
+        let mut distinct_emergency = 0usize;
+        for i in 0..first.len() {
+            let f = first[i].output.as_deref().expect("first");
+            let l = last[i].output.as_deref().expect("last");
+            let fl = full[i].output.as_deref().expect("full");
+            let em = email[i].output.as_deref().expect("email");
+            let ec = emergency[i].output.as_deref().expect("emergency");
+            assert_eq!(fl, format!("{f} {l}"), "preview row {i} full_name mismatch");
+            let expected_prefix = format!("{}.{}.", f.to_ascii_lowercase(), l.to_ascii_lowercase());
+            assert!(
+                em.starts_with(&expected_prefix) && em.ends_with("@synthetic.invalid"),
+                "preview row {i} email `{em}` must start with `{expected_prefix}`"
+            );
+            if ec != fl {
+                distinct_emergency += 1;
+            }
+        }
+        assert!(distinct_emergency > 0);
     }
 }

@@ -3237,6 +3237,7 @@ export interface components {
             generalize_over_89?: boolean | null;
             keep_last?: number | null;
             kind?: components["schemas"]["FakeKind"] | null;
+            link_group?: string | null;
             mask_char?: string | null;
             max_days?: number | null;
             mode?: components["schemas"]["GeneralizeMode"] | null;

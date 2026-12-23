@@ -32,6 +32,9 @@ pub const DOMAIN_FPE: &[u8] = b"unbak:fpe:v1";
 /// Domain-separation tag for deterministic entity-consistent fake generation.
 pub const DOMAIN_FAKE: &[u8] = b"unbak:fake:v1";
 
+/// Domain-separation tag for linked-column deterministic entity-consistent fake generation.
+pub const DOMAIN_FAKE_LINKED: &[u8] = b"unbak:fake-linked:v1";
+
 /// Domain-separation tag for per-entity date shifting.
 pub const DOMAIN_DATE_SHIFT: &[u8] = b"unbak:date-shift:v1";
 

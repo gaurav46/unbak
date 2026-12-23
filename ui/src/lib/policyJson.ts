@@ -11,7 +11,7 @@ import type {
   PolicyTableRule,
   TransformParams,
 } from '../api/types';
-import { FAKE_KINDS, SIMPLE_CAST_TYPES } from './transformParams';
+import { FAKE_KINDS, SIMPLE_CAST_TYPES, validateLinkGroupName } from './transformParams';
 
 export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'keep',
@@ -57,6 +57,7 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'keep_last',
   'format_preserving',
   'kind',
+  'link_group',
   'max_days',
   'generalize_over_89',
   'mode',
@@ -178,6 +179,22 @@ function validateTransformParams(
       };
     }
     params.kind = raw.kind as FakeKind;
+  }
+  if (raw.link_group !== undefined && raw.link_group !== null) {
+    if (typeof raw.link_group !== 'string') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.link_group for ${context}: expected a string.`,
+      };
+    }
+    const groupErr = validateLinkGroupName(raw.link_group);
+    if (groupErr) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.link_group for ${context}: ${groupErr}`,
+      };
+    }
+    params.link_group = raw.link_group.trim();
   }
   if (raw.max_days !== undefined && raw.max_days !== null) {
     if (typeof raw.max_days !== 'number' || !Number.isInteger(raw.max_days) || raw.max_days < 0) {
