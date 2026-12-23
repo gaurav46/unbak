@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use source_mssql_bak::{BakReader, MssqlBakSource};
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
@@ -30,6 +31,15 @@ use crate::local_path::{LocalPathError, LocalPathTarget, confine_local_path};
 /// Default maximum rows sampled per table during worker-driven discovery.
 pub const DEFAULT_DISCOVERY_SAMPLE_ROWS: usize = 256;
 
+/// Default maximum number of tables sampled and classified concurrently during discovery.
+///
+/// At runtime this default is further capped by host parallelism and [`ByteBudget`] headroom.
+pub const DEFAULT_DISCOVERY_TABLE_CONCURRENCY: usize = 4;
+
+/// Hard upper bound on concurrent table sampling tasks during a single discovery job to avoid
+/// exhausting OS file descriptors or database connection pools.
+pub const MAX_DISCOVERY_TABLE_CONCURRENCY: usize = 16;
+
 /// Maximum masked sample previews attached to each reported classification suggestion.
 const MAX_MASKED_SAMPLES_PER_COLUMN: usize = 3;
 
@@ -43,6 +53,13 @@ pub const UNIFORM_LOCAL_SOURCE_ERROR: &str = "failed to read or decode source ba
 
 /// Lazily initialized shared [`Classifier`] for the built-in `hipaa-18` and `secrets` rule packs.
 static BUILTIN_CLASSIFIER: OnceCell<Arc<Classifier>> = OnceCell::const_new();
+
+/// Internal options for executing worker-driven snapshot discovery jobs.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DiscoveryOptions<'a> {
+    pub allowed_backup_dir: Option<&'a Path>,
+    pub table_concurrency: Option<usize>,
+}
 
 /// Execute a leased discovery job against the registered source under `budget` and `cancel`,
 /// returning a [`CompleteDiscoveryJobRequest`] populated with catalog metadata and masked-only
@@ -63,17 +80,48 @@ pub async fn execute_discovery_job(
     cancel: CancellationToken,
     allowed_backup_dir: Option<&Path>,
 ) -> Result<CompleteDiscoveryJobRequest> {
+    execute_discovery_job_with_options(
+        worker_id,
+        connection,
+        custom_rule_packs,
+        budget,
+        cancel,
+        DiscoveryOptions {
+            allowed_backup_dir,
+            table_concurrency: None,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn execute_discovery_job_with_options(
+    worker_id: &str,
+    connection: &Connection,
+    custom_rule_packs: &[RulePack],
+    budget: Arc<ByteBudget>,
+    cancel: CancellationToken,
+    options: DiscoveryOptions<'_>,
+) -> Result<CompleteDiscoveryJobRequest> {
     let ctx = Ctx::new(
         RunId::new(format!("discovery-{}", connection.id)),
         budget,
         cancel,
     );
+    let concurrency = resolve_discovery_table_concurrency(options.table_concurrency);
     match connection.kind.as_str() {
         "mssql-bak" => {
-            let reader = open_confined_local_bak(&connection.config, allowed_backup_dir).await?;
+            let reader =
+                open_confined_local_bak(&connection.config, options.allowed_backup_dir).await?;
             let source = MssqlBakSource::from_reader(Arc::new(reader));
-            discover_and_classify_source(&ctx, worker_id, connection, &source, custom_rule_packs)
-                .await
+            discover_and_classify_source_with_concurrency(
+                &ctx,
+                worker_id,
+                connection,
+                &source,
+                custom_rule_packs,
+                concurrency,
+            )
+            .await
         }
         "postgres" => Err(WorkerError::InvalidConfig(
             "unbak-worker currently discovers local .bak files only; live PostgreSQL discovery is not yet enabled"
@@ -91,6 +139,10 @@ pub async fn execute_discovery_job(
 /// Built-in packs (`hipaa-18`, `secrets`) are always loaded alongside any enabled
 /// `custom_rule_packs` dispatched by `unbak-server`.
 ///
+/// Table sampling and classification run concurrently up to [`DEFAULT_DISCOVERY_TABLE_CONCURRENCY`]
+/// (capped by host parallelism and [`ByteBudget`] headroom), preserving deterministic
+/// `catalog.tables` suggestion ordering.
+///
 /// Raw sample values are budgeted via [`ByteBudget`] permits while retained for classification and
 /// masking, dropped immediately after masking each table, and never included in the returned
 /// request.
@@ -105,6 +157,35 @@ pub async fn discover_and_classify_source(
     source: &dyn Source,
     custom_rule_packs: &[RulePack],
 ) -> Result<CompleteDiscoveryJobRequest> {
+    discover_and_classify_source_with_concurrency(
+        ctx,
+        worker_id,
+        connection,
+        source,
+        custom_rule_packs,
+        default_discovery_table_concurrency(),
+    )
+    .await
+}
+
+/// Discover catalog metadata and run bounded concurrent [`Classifier`] + [`SampleMasker`]
+/// profiling over any [`Source`] implementation with an explicit `max_table_concurrency` cap.
+///
+/// `max_table_concurrency` is clamped to `1..=MAX_DISCOVERY_TABLE_CONCURRENCY` and automatically
+/// reduced (down to `1`) when [`ByteBudget`] headroom cannot safely hold multiple sampled tables
+/// concurrently, preventing FIFO semaphore hold-and-wait deadlocks.
+///
+/// # Errors
+/// Returns [`WorkerError`] on source discovery, sampling, budget exhaustion, cancellation, or
+/// classifier initialization failures.
+pub async fn discover_and_classify_source_with_concurrency(
+    ctx: &Ctx,
+    worker_id: &str,
+    connection: &Connection,
+    source: &dyn Source,
+    custom_rule_packs: &[RulePack],
+    max_table_concurrency: usize,
+) -> Result<CompleteDiscoveryJobRequest> {
     let catalog = source.discover(ctx).await?;
     if ctx.is_cancelled() {
         return Err(WorkerError::Core(unbak_core::Error::Cancelled));
@@ -112,26 +193,16 @@ pub async fn discover_and_classify_source(
     let classifier = resolve_classifier(custom_rule_packs).await?;
     let masker = SampleMasker::new();
 
-    let mut suggestions = Vec::new();
-    for table in &catalog.tables {
-        if ctx.is_cancelled() {
-            return Err(WorkerError::Core(unbak_core::Error::Cancelled));
-        }
-
-        let (batches, permits) =
-            sample_table_batches(ctx, source, table, DEFAULT_DISCOVERY_SAMPLE_ROWS).await?;
-        let table_result = classify_and_mask_table_blocking(
-            Arc::clone(&classifier),
-            masker.clone(),
-            table.clone(),
-            batches,
-            permits,
-            ctx.cancel().clone(),
-        )
-        .await;
-
-        suggestions.extend(table_result?);
-    }
+    let requested_concurrency = max_table_concurrency.clamp(1, MAX_DISCOVERY_TABLE_CONCURRENCY);
+    let suggestions = sample_and_classify_tables(
+        ctx,
+        source,
+        &catalog.tables,
+        &classifier,
+        &masker,
+        requested_concurrency,
+    )
+    .await?;
 
     let (snapshot_key, backup_lsn) = derive_snapshot_identity(connection, &catalog);
     let tables = catalog_to_dtos(&catalog);
@@ -144,6 +215,225 @@ pub async fn discover_and_classify_source(
         tables,
         suggestions,
     })
+}
+
+fn default_discovery_table_concurrency() -> usize {
+    let parallelism = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    DEFAULT_DISCOVERY_TABLE_CONCURRENCY.min(parallelism).max(1)
+}
+
+fn resolve_discovery_table_concurrency(configured: Option<usize>) -> usize {
+    configured.map_or_else(default_discovery_table_concurrency, |limit| {
+        limit.clamp(1, MAX_DISCOVERY_TABLE_CONCURRENCY)
+    })
+}
+
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+async fn sample_and_classify_single_table(
+    ctx: &Ctx,
+    source: &dyn Source,
+    table: &TableMeta,
+    classifier: &Arc<Classifier>,
+    masker: &SampleMasker,
+) -> Result<(Vec<ReportedClassificationSuggestion>, usize)> {
+    if ctx.is_cancelled() {
+        return Err(WorkerError::Core(unbak_core::Error::Cancelled));
+    }
+
+    let (batches, permits) =
+        sample_table_batches(ctx, source, table, DEFAULT_DISCOVERY_SAMPLE_ROWS).await?;
+    let permit_bytes: usize = permits
+        .iter()
+        .fold(0usize, |acc, p| acc.saturating_add(p.bytes()));
+    let suggestions = classify_and_mask_table_blocking(
+        Arc::clone(classifier),
+        masker.clone(),
+        table.clone(),
+        batches,
+        permits,
+        ctx.cancel().clone(),
+    )
+    .await?;
+    Ok((suggestions, permit_bytes))
+}
+
+fn compute_budget_gated_concurrency(
+    budget: &ByteBudget,
+    observed_table_peak: usize,
+    probed_cols: usize,
+    remaining_tables: &[TableMeta],
+    requested_concurrency: usize,
+) -> usize {
+    if requested_concurrency <= 1 || remaining_tables.len() <= 1 || observed_table_peak == 0 {
+        return 1;
+    }
+
+    let max_remaining_cols = remaining_tables
+        .iter()
+        .map(|t| t.columns.len())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let base_cols = probed_cols.max(1);
+    let estimated_table_peak = if max_remaining_cols > base_cols {
+        observed_table_peak
+            .saturating_mul(max_remaining_cols)
+            .div_ceil(base_cols)
+    } else {
+        observed_table_peak
+    };
+
+    let headroom = budget.capacity().min(budget.available());
+    let budget_limit = headroom.checked_div(estimated_table_peak).unwrap_or(1);
+    if budget_limit < 2 {
+        return 1;
+    }
+
+    requested_concurrency
+        .min(budget_limit)
+        .min(remaining_tables.len())
+        .max(1)
+}
+
+async fn sample_and_classify_tables(
+    ctx: &Ctx,
+    source: &dyn Source,
+    tables: &[TableMeta],
+    classifier: &Arc<Classifier>,
+    masker: &SampleMasker,
+    requested_concurrency: usize,
+) -> Result<Vec<ReportedClassificationSuggestion>> {
+    if tables.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut suggestions = Vec::new();
+    let mut next_idx = 0usize;
+    let mut run_concurrency = 1usize;
+
+    // When concurrency > 1 is requested across multiple tables, probe tables serially until the
+    // first non-empty table establishes a real ByteBudget footprint, then gate concurrent
+    // execution on budget headroom so multi-batch tables cannot deadlock on FIFO permits.
+    if requested_concurrency > 1 && tables.len() > 1 {
+        while next_idx < tables.len() {
+            let table = &tables[next_idx];
+            let peak_before = ctx.budget().stats().peak_in_use;
+            let (table_suggestions, permit_bytes) =
+                sample_and_classify_single_table(ctx, source, table, classifier, masker).await?;
+            suggestions.extend(table_suggestions);
+            next_idx += 1;
+
+            let peak_after = ctx.budget().stats().peak_in_use;
+            let observed_peak = if peak_before == 0 {
+                permit_bytes.max(peak_after)
+            } else {
+                permit_bytes
+            };
+
+            if observed_peak > 0 {
+                run_concurrency = compute_budget_gated_concurrency(
+                    ctx.budget(),
+                    observed_peak,
+                    table.columns.len(),
+                    &tables[next_idx..],
+                    requested_concurrency,
+                );
+                break;
+            }
+        }
+    }
+
+    if next_idx >= tables.len() {
+        return Ok(suggestions);
+    }
+
+    if run_concurrency <= 1 {
+        for table in &tables[next_idx..] {
+            let (table_suggestions, _) =
+                sample_and_classify_single_table(ctx, source, table, classifier, masker).await?;
+            suggestions.extend(table_suggestions);
+        }
+        return Ok(suggestions);
+    }
+
+    let remaining = &tables[next_idx..];
+    let child_ctx = ctx.child();
+    let _cancel_guard = CancelOnDrop(child_ctx.cancel().clone());
+
+    let mut ordered_results: Vec<Option<Vec<ReportedClassificationSuggestion>>> =
+        vec![None; remaining.len()];
+    let mut in_flight = FuturesUnordered::new();
+    let mut cursor = 0usize;
+    let mut first_err: Option<WorkerError> = None;
+
+    loop {
+        while first_err.is_none()
+            && !child_ctx.is_cancelled()
+            && cursor < remaining.len()
+            && in_flight.len() < run_concurrency
+        {
+            let rel_idx = cursor;
+            let table = &remaining[rel_idx];
+            let task_ctx = &child_ctx;
+            cursor += 1;
+            in_flight.push(async move {
+                let res =
+                    sample_and_classify_single_table(task_ctx, source, table, classifier, masker)
+                        .await
+                        .map(|(s, _)| s);
+                (rel_idx, res)
+            });
+        }
+
+        let Some((rel_idx, res)) = in_flight.next().await else {
+            break;
+        };
+
+        match res {
+            Ok(table_suggestions) => {
+                if first_err.is_none() {
+                    ordered_results[rel_idx] = Some(table_suggestions);
+                }
+            }
+            Err(err) => {
+                child_ctx.cancel().cancel();
+                match &first_err {
+                    None => first_err = Some(err),
+                    Some(WorkerError::Core(unbak_core::Error::Cancelled))
+                        if !ctx.is_cancelled()
+                            && !matches!(err, WorkerError::Core(unbak_core::Error::Cancelled)) =>
+                    {
+                        first_err = Some(err);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    if let Some(err) = first_err {
+        if ctx.is_cancelled() {
+            return Err(WorkerError::Core(unbak_core::Error::Cancelled));
+        }
+        return Err(err);
+    }
+
+    if ctx.is_cancelled() {
+        return Err(WorkerError::Core(unbak_core::Error::Cancelled));
+    }
+
+    for table_suggestions in ordered_results.into_iter().flatten() {
+        suggestions.extend(table_suggestions);
+    }
+
+    Ok(suggestions)
 }
 
 async fn resolve_classifier(custom_rule_packs: &[RulePack]) -> Result<Arc<Classifier>> {
@@ -306,7 +596,30 @@ pub async fn poll_discovery_once<C: DiscoveryLeaseClient>(
     cancel: CancellationToken,
     allowed_backup_dir: Option<&Path>,
 ) -> Result<bool> {
-    let allowed_dir = allowed_backup_dir.map(Path::to_path_buf);
+    poll_discovery_once_with_options(
+        client,
+        worker_id,
+        lease_ttl_secs,
+        budget,
+        cancel,
+        DiscoveryOptions {
+            allowed_backup_dir,
+            table_concurrency: None,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn poll_discovery_once_with_options<C: DiscoveryLeaseClient>(
+    client: &C,
+    worker_id: &str,
+    lease_ttl_secs: i64,
+    budget: Arc<ByteBudget>,
+    cancel: CancellationToken,
+    options: DiscoveryOptions<'_>,
+) -> Result<bool> {
+    let allowed_dir = options.allowed_backup_dir.map(Path::to_path_buf);
+    let table_concurrency = options.table_concurrency;
     poll_discovery_once_with(
         client,
         worker_id,
@@ -314,7 +627,18 @@ pub async fn poll_discovery_once<C: DiscoveryLeaseClient>(
         budget,
         cancel,
         move |wid, conn, custom_packs, b, c| async move {
-            execute_discovery_job(&wid, &conn, &custom_packs, b, c, allowed_dir.as_deref()).await
+            execute_discovery_job_with_options(
+                &wid,
+                &conn,
+                &custom_packs,
+                b,
+                c,
+                DiscoveryOptions {
+                    allowed_backup_dir: allowed_dir.as_deref(),
+                    table_concurrency,
+                },
+            )
+            .await
         },
     )
     .await
@@ -369,9 +693,10 @@ pub(crate) async fn execute_leased_discovery<C: DiscoveryLeaseClient>(
     leased: LeasedDiscoveryJob,
     budget: Arc<ByteBudget>,
     cancel: CancellationToken,
-    allowed_backup_dir: Option<&Path>,
+    options: DiscoveryOptions<'_>,
 ) -> Result<()> {
-    let allowed_dir = allowed_backup_dir.map(Path::to_path_buf);
+    let allowed_dir = options.allowed_backup_dir.map(Path::to_path_buf);
+    let table_concurrency = options.table_concurrency;
     process_leased_discovery(
         client,
         worker_id,
@@ -380,7 +705,18 @@ pub(crate) async fn execute_leased_discovery<C: DiscoveryLeaseClient>(
         budget,
         cancel,
         move |wid, conn, custom_packs, b, c| async move {
-            execute_discovery_job(&wid, &conn, &custom_packs, b, c, allowed_dir.as_deref()).await
+            execute_discovery_job_with_options(
+                &wid,
+                &conn,
+                &custom_packs,
+                b,
+                c,
+                DiscoveryOptions {
+                    allowed_backup_dir: allowed_dir.as_deref(),
+                    table_concurrency,
+                },
+            )
+            .await
         },
     )
     .await
@@ -648,12 +984,28 @@ async fn sample_table_batches(
         projection,
         max_rows,
     };
-    let mut stream = source.sample(ctx, req).await?;
+    let mut stream = tokio::select! {
+        biased;
+        () = ctx.cancel().cancelled() => {
+            return Err(WorkerError::Core(unbak_core::Error::Cancelled));
+        }
+        res = source.sample(ctx, req) => res?,
+    };
 
     let mut batches = Vec::new();
     let mut permits = Vec::new();
     let mut rows_collected = 0usize;
-    while let Some(item) = stream.next().await {
+    loop {
+        let next_item = tokio::select! {
+            biased;
+            () = ctx.cancel().cancelled() => {
+                return Err(WorkerError::Core(unbak_core::Error::Cancelled));
+            }
+            item = stream.next() => item,
+        };
+        let Some(item) = next_item else {
+            break;
+        };
         if ctx.is_cancelled() {
             return Err(WorkerError::Core(unbak_core::Error::Cancelled));
         }

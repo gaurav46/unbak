@@ -28,7 +28,9 @@ use unbak_server::store::{
 };
 
 use crate::client::{DiscoveryLeaseClient, PartitionLeaseClient, ProbeLeaseClient};
-use crate::discovery::{execute_leased_discovery, poll_discovery_once};
+use crate::discovery::{
+    DiscoveryOptions, execute_leased_discovery, poll_discovery_once_with_options,
+};
 use crate::error::{Result, WorkerError};
 use crate::lineage::{PartitionExecutionReport, PartitionStats};
 use crate::probes::{
@@ -64,6 +66,11 @@ pub struct WorkerConfig {
     pub probe_policy: ProbePolicy,
     /// Per-worker concurrency cap for active probe executions.
     pub max_concurrent_probes: usize,
+    /// Optional concurrency limit for table sampling and classification during snapshot
+    /// discovery. When `None`, defaults to
+    /// [`crate::discovery::DEFAULT_DISCOVERY_TABLE_CONCURRENCY`] capped by available host
+    /// parallelism.
+    pub discovery_table_concurrency: Option<usize>,
 }
 
 impl fmt::Debug for WorkerConfig {
@@ -78,6 +85,10 @@ impl fmt::Debug for WorkerConfig {
             .field("has_kek_provider", &self.kek_provider.is_some())
             .field("probe_policy", &self.probe_policy)
             .field("max_concurrent_probes", &self.max_concurrent_probes)
+            .field(
+                "discovery_table_concurrency",
+                &self.discovery_table_concurrency,
+            )
             .finish()
     }
 }
@@ -95,6 +106,7 @@ impl WorkerConfig {
             kek_provider: None,
             probe_policy: ProbePolicy::strict(),
             max_concurrent_probes: DEFAULT_MAX_CONCURRENT_PROBES,
+            discovery_table_concurrency: None,
         }
     }
 }
@@ -170,6 +182,11 @@ impl WorkerRunner {
         if config.channel_capacity == 0 {
             return Err(WorkerError::InvalidConfig(
                 "channel_capacity must be positive".to_owned(),
+            ));
+        }
+        if config.discovery_table_concurrency == Some(0) {
+            return Err(WorkerError::InvalidConfig(
+                "discovery_table_concurrency must be positive".to_owned(),
             ));
         }
         Ok(Self { config })
@@ -978,7 +995,10 @@ impl WorkerRunner {
                         *lease,
                         Arc::clone(&budget),
                         cancel.child_token(),
-                        self.config.allowed_backup_dir.as_deref(),
+                        DiscoveryOptions {
+                            allowed_backup_dir: self.config.allowed_backup_dir.as_deref(),
+                            table_concurrency: self.config.discovery_table_concurrency,
+                        },
                     )
                     .await
                     {
@@ -1088,13 +1108,16 @@ impl WorkerRunner {
                 }
             }
 
-            match poll_discovery_once(
+            match poll_discovery_once_with_options(
                 client,
                 &self.config.worker_id,
                 self.config.lease_ttl_secs,
                 Arc::clone(&budget),
                 cancel.child_token(),
-                self.config.allowed_backup_dir.as_deref(),
+                DiscoveryOptions {
+                    allowed_backup_dir: self.config.allowed_backup_dir.as_deref(),
+                    table_concurrency: self.config.discovery_table_concurrency,
+                },
             )
             .await
             {
