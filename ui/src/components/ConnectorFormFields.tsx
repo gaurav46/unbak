@@ -76,7 +76,31 @@ function hasParentDirTraversal(input: string): boolean {
   }
 }
 
-export interface ConnectionFormState {
+type SshTunnelFieldKey =
+  | 'sshTunnelHost'
+  | 'sshTunnelPort'
+  | 'sshTunnelUser'
+  | 'sshTunnelHostKeyFingerprint'
+  | 'sshTunnelSecretId';
+
+interface SshTunnelFormFields {
+  sshTunnelMethod: SshTunnelMethod;
+  sshTunnelHost: string;
+  sshTunnelPort: string;
+  sshTunnelUser: string;
+  sshTunnelHostKeyFingerprint: string;
+  sshTunnelSecretId: string;
+}
+
+const SSH_TUNNEL_FIELD_ID_SUFFIX: Record<SshTunnelFieldKey, string> = {
+  sshTunnelHost: 'ssh-tunnel-host',
+  sshTunnelPort: 'ssh-tunnel-port',
+  sshTunnelUser: 'ssh-tunnel-user',
+  sshTunnelHostKeyFingerprint: 'ssh-tunnel-fingerprint',
+  sshTunnelSecretId: 'ssh-tunnel-secret',
+};
+
+export interface ConnectionFormState extends SshTunnelFormFields {
   name: string;
   kind: string;
   uri: string;
@@ -90,16 +114,10 @@ export interface ConnectionFormState {
   caCertificate: string;
   tlsClientSecretId: string;
   secretId: string;
-  sshTunnelMethod: SshTunnelMethod;
-  sshTunnelHost: string;
-  sshTunnelPort: string;
-  sshTunnelUser: string;
-  sshTunnelHostKeyFingerprint: string;
-  sshTunnelSecretId: string;
   advancedJson: string;
 }
 
-export interface SinkFormState {
+export interface SinkFormState extends SshTunnelFormFields {
   name: string;
   kind: string;
   endpoint: string;
@@ -108,12 +126,6 @@ export interface SinkFormState {
   namespace: string;
   catalogUri: string;
   secretId: string;
-  sshTunnelMethod: SshTunnelMethod;
-  sshTunnelHost: string;
-  sshTunnelPort: string;
-  sshTunnelUser: string;
-  sshTunnelHostKeyFingerprint: string;
-  sshTunnelSecretId: string;
   advancedJson: string;
 }
 
@@ -174,6 +186,40 @@ function asString(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
 
+const emptySshTunnelFields = (): SshTunnelFormFields => ({
+  sshTunnelMethod: 'none',
+  sshTunnelHost: '',
+  sshTunnelPort: '22',
+  sshTunnelUser: '',
+  sshTunnelHostKeyFingerprint: '',
+  sshTunnelSecretId: '',
+});
+
+function extractAdvancedJson(cfg: Record<string, unknown>, knownKeys: ReadonlySet<string>): string {
+  const customConfig: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(cfg)) {
+    if (!knownKeys.has(k)) customConfig[k] = v;
+  }
+  return Object.keys(customConfig).length > 0 ? JSON.stringify(customConfig, null, 2) : '';
+}
+
+function hydrateSshTunnelFields(
+  cfg: Record<string, unknown>,
+  sshTunnelSecretId: string | null | undefined,
+): SshTunnelFormFields {
+  return {
+    sshTunnelMethod: parseSshTunnelMethod(cfg.ssh_tunnel_method),
+    sshTunnelHost: asString(cfg.ssh_tunnel_host),
+    sshTunnelPort:
+      typeof cfg.ssh_tunnel_port === 'number' || typeof cfg.ssh_tunnel_port === 'string'
+        ? String(cfg.ssh_tunnel_port)
+        : '22',
+    sshTunnelUser: asString(cfg.ssh_tunnel_user),
+    sshTunnelHostKeyFingerprint: asString(cfg.ssh_tunnel_host_key_fingerprint),
+    sshTunnelSecretId: sshTunnelSecretId ?? '',
+  };
+}
+
 export function emptyConnectionForm(kind: string = SOURCE_KINDS[0].value): ConnectionFormState {
   return {
     name: '',
@@ -189,22 +235,13 @@ export function emptyConnectionForm(kind: string = SOURCE_KINDS[0].value): Conne
     caCertificate: '',
     tlsClientSecretId: '',
     secretId: '',
-    sshTunnelMethod: 'none',
-    sshTunnelHost: '',
-    sshTunnelPort: '22',
-    sshTunnelUser: '',
-    sshTunnelHostKeyFingerprint: '',
-    sshTunnelSecretId: '',
+    ...emptySshTunnelFields(),
     advancedJson: '',
   };
 }
 
 export function connectionToForm(conn: Connection): ConnectionFormState {
   const cfg = asRecord(conn.config);
-  const customConfig: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(cfg)) {
-    if (!KNOWN_CONN_KEYS.has(k)) customConfig[k] = v;
-  }
   return {
     name: conn.name,
     kind: conn.kind,
@@ -219,33 +256,9 @@ export function connectionToForm(conn: Connection): ConnectionFormState {
     caCertificate: asString(cfg.ca_certificate),
     tlsClientSecretId: asString(cfg.tls_client_secret_id),
     secretId: conn.secret_id ?? '',
-    sshTunnelMethod: parseSshTunnelMethod(cfg.ssh_tunnel_method),
-    sshTunnelHost: asString(cfg.ssh_tunnel_host),
-    sshTunnelPort:
-      typeof cfg.ssh_tunnel_port === 'number' || typeof cfg.ssh_tunnel_port === 'string'
-        ? String(cfg.ssh_tunnel_port)
-        : '22',
-    sshTunnelUser: asString(cfg.ssh_tunnel_user),
-    sshTunnelHostKeyFingerprint: asString(cfg.ssh_tunnel_host_key_fingerprint),
-    sshTunnelSecretId: conn.ssh_tunnel_secret_id ?? '',
-    advancedJson: Object.keys(customConfig).length > 0 ? JSON.stringify(customConfig, null, 2) : '',
+    ...hydrateSshTunnelFields(cfg, conn.ssh_tunnel_secret_id),
+    advancedJson: extractAdvancedJson(cfg, KNOWN_CONN_KEYS),
   };
-}
-
-type SshTunnelFieldKey =
-  | 'sshTunnelHost'
-  | 'sshTunnelPort'
-  | 'sshTunnelUser'
-  | 'sshTunnelHostKeyFingerprint'
-  | 'sshTunnelSecretId';
-
-interface SshTunnelFormFields {
-  sshTunnelMethod: SshTunnelMethod;
-  sshTunnelHost: string;
-  sshTunnelPort: string;
-  sshTunnelUser: string;
-  sshTunnelHostKeyFingerprint: string;
-  sshTunnelSecretId: string;
 }
 
 function validateAndApplySshTunnelConfig(
@@ -331,39 +344,15 @@ export type ConnectionFieldKey =
 
 export type ConnectionFieldErrors = Partial<Record<ConnectionFieldKey, string>>;
 
-export const CONNECTION_FIELD_ID_SUFFIX: Record<ConnectionFieldKey, string> = {
-  name: 'name',
-  uri: 'uri',
-  host: 'host',
-  port: 'port',
-  database: 'database',
-  caCertificate: 'ca-certificate',
-  tlsClientSecretId: 'tls-client-secret',
-  advancedJson: 'advanced-json',
-  secretId: 'secret',
-  sshTunnelHost: 'ssh-tunnel-host',
-  sshTunnelPort: 'ssh-tunnel-port',
-  sshTunnelUser: 'ssh-tunnel-user',
-  sshTunnelHostKeyFingerprint: 'ssh-tunnel-fingerprint',
-  sshTunnelSecretId: 'ssh-tunnel-secret',
-};
+type CommonConnectorFieldKey = 'name' | 'secretId' | 'advancedJson';
 
-export function validateAndBuildConnectionPayload(
-  form: ConnectionFormState,
-  opts: { requireName: boolean; validateUuid: boolean },
-): {
-  error?: string;
-  fieldErrors?: ConnectionFieldErrors;
-  firstInvalidField?: ConnectionFieldKey;
-  name: string;
-  kind: string;
-  config: Record<string, unknown>;
-  secret_id: string | null;
-  ssh_tunnel_secret_id: string | null;
-} {
-  const fieldErrors: ConnectionFieldErrors = {};
-  let firstInvalidField: ConnectionFieldKey | undefined;
-  const recordError = (field: ConnectionFieldKey, message: string) => {
+function validateCommonConnectorFields<K extends string>(
+  form: { name: string; secretId: string; advancedJson: string },
+  opts: { requireName: boolean; validateUuid: boolean; nameLabel: string },
+) {
+  const fieldErrors: Partial<Record<K | CommonConnectorFieldKey, string>> = {};
+  let firstInvalidField: (K | CommonConnectorFieldKey) | undefined;
+  const recordError = (field: K | CommonConnectorFieldKey, message: string) => {
     if (!fieldErrors[field]) {
       fieldErrors[field] = message;
       if (!firstInvalidField) firstInvalidField = field;
@@ -372,7 +361,7 @@ export function validateAndBuildConnectionPayload(
 
   const name = form.name.trim();
   if (opts.requireName && !name) {
-    recordError('name', 'Connection Name is required.');
+    recordError('name', `${opts.nameLabel} is required.`);
   }
 
   const secretId = form.secretId.trim() || null;
@@ -388,7 +377,47 @@ export function validateAndBuildConnectionPayload(
     recordError('advancedJson', advanced.error);
   }
 
-  const config: Record<string, unknown> = { ...(advanced.value ?? {}) };
+  return {
+    fieldErrors,
+    getFirstInvalidField: () => firstInvalidField,
+    recordError,
+    name,
+    secretId,
+    config: { ...(advanced.value ?? {}) },
+  };
+}
+
+export const CONNECTION_FIELD_ID_SUFFIX: Record<ConnectionFieldKey, string> = {
+  name: 'name',
+  uri: 'uri',
+  host: 'host',
+  port: 'port',
+  database: 'database',
+  caCertificate: 'ca-certificate',
+  tlsClientSecretId: 'tls-client-secret',
+  advancedJson: 'advanced-json',
+  secretId: 'secret',
+  ...SSH_TUNNEL_FIELD_ID_SUFFIX,
+};
+
+export function validateAndBuildConnectionPayload(
+  form: ConnectionFormState,
+  opts: { requireName: boolean; validateUuid: boolean },
+): {
+  error?: string;
+  fieldErrors?: ConnectionFieldErrors;
+  firstInvalidField?: ConnectionFieldKey;
+  name: string;
+  kind: string;
+  config: Record<string, unknown>;
+  secret_id: string | null;
+  ssh_tunnel_secret_id: string | null;
+} {
+  const { fieldErrors, getFirstInvalidField, recordError, name, secretId, config } =
+    validateCommonConnectorFields<ConnectionFieldKey>(form, {
+      ...opts,
+      nameLabel: 'Connection Name',
+    });
   if (form.kind === 'mssql-bak') {
     const uri = form.uri.trim();
     if (!uri) {
@@ -478,6 +507,7 @@ export function validateAndBuildConnectionPayload(
     sshTunnelSecretId = validateAndApplySshTunnelConfig(form, config, opts, recordError);
   }
 
+  const firstInvalidField = getFirstInvalidField();
   if (firstInvalidField) {
     return {
       error: fieldErrors[firstInvalidField],
@@ -510,22 +540,13 @@ export function emptySinkForm(kind: string = SINK_KINDS[0].value): SinkFormState
     namespace: '',
     catalogUri: '',
     secretId: '',
-    sshTunnelMethod: 'none',
-    sshTunnelHost: '',
-    sshTunnelPort: '22',
-    sshTunnelUser: '',
-    sshTunnelHostKeyFingerprint: '',
-    sshTunnelSecretId: '',
+    ...emptySshTunnelFields(),
     advancedJson: '',
   };
 }
 
 export function sinkToForm(sink: SinkRecord): SinkFormState {
   const cfg = asRecord(sink.config);
-  const customConfig: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(cfg)) {
-    if (!KNOWN_SINK_KEYS.has(k)) customConfig[k] = v;
-  }
   return {
     name: sink.name,
     kind: sink.kind,
@@ -535,16 +556,8 @@ export function sinkToForm(sink: SinkRecord): SinkFormState {
     namespace: asString(cfg.namespace),
     catalogUri: asString(cfg.catalog_uri),
     secretId: sink.secret_id ?? '',
-    sshTunnelMethod: parseSshTunnelMethod(cfg.ssh_tunnel_method),
-    sshTunnelHost: asString(cfg.ssh_tunnel_host),
-    sshTunnelPort:
-      typeof cfg.ssh_tunnel_port === 'number' || typeof cfg.ssh_tunnel_port === 'string'
-        ? String(cfg.ssh_tunnel_port)
-        : '22',
-    sshTunnelUser: asString(cfg.ssh_tunnel_user),
-    sshTunnelHostKeyFingerprint: asString(cfg.ssh_tunnel_host_key_fingerprint),
-    sshTunnelSecretId: sink.ssh_tunnel_secret_id ?? '',
-    advancedJson: Object.keys(customConfig).length > 0 ? JSON.stringify(customConfig, null, 2) : '',
+    ...hydrateSshTunnelFields(cfg, sink.ssh_tunnel_secret_id),
+    advancedJson: extractAdvancedJson(cfg, KNOWN_SINK_KEYS),
   };
 }
 
@@ -568,11 +581,7 @@ export const SINK_FIELD_ID_SUFFIX: Record<SinkFieldKey, string> = {
   namespace: 'namespace',
   advancedJson: 'advanced-json',
   secretId: 'secret',
-  sshTunnelHost: 'ssh-tunnel-host',
-  sshTunnelPort: 'ssh-tunnel-port',
-  sshTunnelUser: 'ssh-tunnel-user',
-  sshTunnelHostKeyFingerprint: 'ssh-tunnel-fingerprint',
-  sshTunnelSecretId: 'ssh-tunnel-secret',
+  ...SSH_TUNNEL_FIELD_ID_SUFFIX,
 };
 
 export function validateAndBuildSinkPayload(
@@ -589,34 +598,11 @@ export function validateAndBuildSinkPayload(
   secret_id: string | null;
   ssh_tunnel_secret_id: string | null;
 } {
-  const fieldErrors: SinkFieldErrors = {};
-  let firstInvalidField: SinkFieldKey | undefined;
-  const recordError = (field: SinkFieldKey, message: string) => {
-    if (!fieldErrors[field]) {
-      fieldErrors[field] = message;
-      if (!firstInvalidField) firstInvalidField = field;
-    }
-  };
-
-  const name = form.name.trim();
-  if (opts.requireName && !name) {
-    recordError('name', 'Sink Name is required.');
-  }
-
-  const secretId = form.secretId.trim() || null;
-  if (secretId && opts.validateUuid && !UUID_RE.test(secretId)) {
-    recordError(
-      'secretId',
-      'Secret ID must be a valid UUID (e.g. xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).',
-    );
-  }
-
-  const advanced = parseAdvancedJson(form.advancedJson);
-  if (advanced.error) {
-    recordError('advancedJson', advanced.error);
-  }
-
-  const config: Record<string, unknown> = { ...(advanced.value ?? {}) };
+  const { fieldErrors, getFirstInvalidField, recordError, name, secretId, config } =
+    validateCommonConnectorFields<SinkFieldKey>(form, {
+      ...opts,
+      nameLabel: 'Sink Name',
+    });
   let objectStoreUrl: string | null = null;
 
   if (form.kind === 'clickhouse') {
@@ -660,6 +646,7 @@ export function validateAndBuildSinkPayload(
     sshTunnelSecretId = validateAndApplySshTunnelConfig(form, config, opts, recordError);
   }
 
+  const firstInvalidField = getFirstInvalidField();
   if (firstInvalidField) {
     return {
       error: fieldErrors[firstInvalidField],
@@ -1235,17 +1222,73 @@ function PostgresTlsPanel({
   );
 }
 
+function ConnectorTailFields(props: {
+  idPrefix: string;
+  targetKind: 'connection' | 'sink';
+  showSshTunnel: boolean;
+  advancedJsonPlaceholder: string;
+  value: SshTunnelFormFields & { kind: string; advancedJson: string; secretId: string };
+  onPatch: (
+    patch: Partial<SshTunnelFormFields & { advancedJson: string; secretId: string }>,
+  ) => void;
+  fieldErrors: Partial<Record<'advancedJson' | 'secretId' | SshTunnelFieldKey, string>>;
+  canReadKeys: boolean;
+  canManageKeys: boolean;
+  keys: readonly SecretRef[];
+  onCreateSecret?: () => void;
+  onCreateSshTunnelSecret?: () => void;
+}) {
+  const {
+    idPrefix,
+    targetKind,
+    showSshTunnel,
+    advancedJsonPlaceholder,
+    value,
+    onPatch,
+    fieldErrors,
+    onCreateSecret,
+    onCreateSshTunnelSecret,
+    ...keyAccess
+  } = props;
+  return (
+    <>
+      {showSshTunnel && (
+        <SshTunnelSection
+          {...keyAccess}
+          idPrefix={idPrefix}
+          value={value}
+          onChange={onPatch}
+          fieldErrors={fieldErrors}
+          onCreateSshTunnelSecret={onCreateSshTunnelSecret}
+        />
+      )}
+      <AdvancedJsonDisclosure
+        id={`${idPrefix}-advanced-json`}
+        value={value.advancedJson}
+        onChange={(advancedJson) => onPatch({ advancedJson })}
+        error={fieldErrors.advancedJson}
+        placeholder={advancedJsonPlaceholder}
+      />
+      <SecretKeyField
+        {...keyAccess}
+        id={`${idPrefix}-secret`}
+        value={value.secretId}
+        onChange={(secretId) => onPatch({ secretId })}
+        error={fieldErrors.secretId}
+        allowedPurposes={allowedConnectorSecretPurposes(targetKind, value.kind)}
+        onCreateSecret={onCreateSecret}
+      />
+    </>
+  );
+}
+
 export function ConnectionStructuredFields({
   idPrefix,
   value,
   onChange,
   fieldErrors = {},
-  canReadKeys,
-  canManageKeys,
-  keys,
-  onCreateSecret,
-  onCreateSshTunnelSecret,
   onCreateTlsSecret,
+  ...tailKeyProps
 }: {
   idPrefix: string;
   value: ConnectionFormState;
@@ -1419,9 +1462,9 @@ export function ConnectionStructuredFields({
               tlsClientSecretId={value.tlsClientSecretId}
               caCertificateError={fieldErrors.caCertificate}
               tlsClientSecretIdError={fieldErrors.tlsClientSecretId}
-              canReadKeys={canReadKeys}
-              canManageKeys={canManageKeys}
-              keys={keys}
+              canReadKeys={tailKeyProps.canReadKeys}
+              canManageKeys={tailKeyProps.canManageKeys}
+              keys={tailKeyProps.keys}
               onChangeCaCertificate={(caCertificate) => onChange({ ...value, caCertificate })}
               onChangeTlsClientSecretId={(tlsClientSecretId) =>
                 onChange({ ...value, tlsClientSecretId })
@@ -1437,37 +1480,15 @@ export function ConnectionStructuredFields({
         </div>
       )}
 
-      {value.kind === 'postgres' && (
-        <SshTunnelSection
-          idPrefix={idPrefix}
-          value={value}
-          onChange={(patch) => onChange({ ...value, ...patch })}
-          fieldErrors={fieldErrors}
-          canReadKeys={canReadKeys}
-          canManageKeys={canManageKeys}
-          keys={keys}
-          onCreateSshTunnelSecret={onCreateSshTunnelSecret}
-        />
-      )}
-
-      <AdvancedJsonDisclosure
-        id={`${idPrefix}-advanced-json`}
-        value={value.advancedJson}
-        onChange={(advancedJson) => onChange({ ...value, advancedJson })}
-        error={fieldErrors.advancedJson}
-        placeholder='{"connect_timeout_secs": 15}'
-      />
-
-      <SecretKeyField
-        id={`${idPrefix}-secret`}
-        value={value.secretId}
-        onChange={(secretId) => onChange({ ...value, secretId })}
-        error={fieldErrors.secretId}
-        canReadKeys={canReadKeys}
-        canManageKeys={canManageKeys}
-        keys={keys}
-        allowedPurposes={allowedConnectorSecretPurposes('connection', value.kind)}
-        onCreateSecret={onCreateSecret}
+      <ConnectorTailFields
+        {...tailKeyProps}
+        idPrefix={idPrefix}
+        targetKind="connection"
+        showSshTunnel={value.kind === 'postgres'}
+        advancedJsonPlaceholder='{"connect_timeout_secs": 15}'
+        value={value}
+        onPatch={(patch) => onChange({ ...value, ...patch })}
+        fieldErrors={fieldErrors}
       />
     </div>
   );
@@ -1478,11 +1499,7 @@ export function SinkStructuredFields({
   value,
   onChange,
   fieldErrors = {},
-  canReadKeys,
-  canManageKeys,
-  keys,
-  onCreateSecret,
-  onCreateSshTunnelSecret,
+  ...tailKeyProps
 }: {
   idPrefix: string;
   value: SinkFormState;
@@ -1605,37 +1622,15 @@ export function SinkStructuredFields({
         </div>
       )}
 
-      {value.kind === 'clickhouse' && (
-        <SshTunnelSection
-          idPrefix={idPrefix}
-          value={value}
-          onChange={(patch) => onChange({ ...value, ...patch })}
-          fieldErrors={fieldErrors}
-          canReadKeys={canReadKeys}
-          canManageKeys={canManageKeys}
-          keys={keys}
-          onCreateSshTunnelSecret={onCreateSshTunnelSecret}
-        />
-      )}
-
-      <AdvancedJsonDisclosure
-        id={`${idPrefix}-advanced-json`}
-        value={value.advancedJson}
-        onChange={(advancedJson) => onChange({ ...value, advancedJson })}
-        error={fieldErrors.advancedJson}
-        placeholder='{"retries": 3}'
-      />
-
-      <SecretKeyField
-        id={`${idPrefix}-secret`}
-        value={value.secretId}
-        onChange={(secretId) => onChange({ ...value, secretId })}
-        error={fieldErrors.secretId}
-        canReadKeys={canReadKeys}
-        canManageKeys={canManageKeys}
-        keys={keys}
-        allowedPurposes={allowedConnectorSecretPurposes('sink', value.kind)}
-        onCreateSecret={onCreateSecret}
+      <ConnectorTailFields
+        {...tailKeyProps}
+        idPrefix={idPrefix}
+        targetKind="sink"
+        showSshTunnel={value.kind === 'clickhouse'}
+        advancedJsonPlaceholder='{"retries": 3}'
+        value={value}
+        onPatch={(patch) => onChange({ ...value, ...patch })}
+        fieldErrors={fieldErrors}
       />
     </div>
   );
