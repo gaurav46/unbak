@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { AlertTriangle, FolderTree, Search, Table2 } from 'lucide-react';
 import type { CatalogTable } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
@@ -5,8 +6,11 @@ import { EmptyState } from '../components/EmptyState';
 import { OutlinedButton, TextInput } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import type { CatalogEmptyContext } from '../components/SchemaChangesPanel';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatBytes, formatNumber } from '../lib/format';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
+
+const DEFAULT_TABLE_FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
 
 export function computeUnsupportedCountByTableId(
   tables: readonly CatalogTable[],
@@ -43,6 +47,7 @@ export interface CatalogSchemaSidebarProps {
   emptyContext?: CatalogEmptyContext;
   canManageConnections?: boolean;
   onGoToConnections?: () => void;
+  announceDebounceMs?: number;
 }
 
 export function CatalogSchemaSidebar({
@@ -64,7 +69,26 @@ export function CatalogSchemaSidebar({
   emptyContext = { kind: 'select-snapshot' },
   canManageConnections = false,
   onGoToConnections,
+  announceDebounceMs = DEFAULT_TABLE_FILTER_ANNOUNCE_DEBOUNCE_MS,
 }: CatalogSchemaSidebarProps) {
+  const announce = useLiveAnnounce();
+  const hasFilteredRef = useRef(false);
+  const prevTableFilterRef = useRef(tableFilter);
+
+  useEffect(() => {
+    if (prevTableFilterRef.current !== tableFilter) {
+      hasFilteredRef.current = true;
+      prevTableFilterRef.current = tableFilter;
+    }
+    if (!hasFilteredRef.current) return;
+    const timer = window.setTimeout(() => {
+      announce(
+        `Showing ${formatNumber(filteredTables.length)} of ${formatNumber(tables.length)} tables`,
+      );
+    }, announceDebounceMs);
+    return () => window.clearTimeout(timer);
+  }, [announce, announceDebounceMs, filteredTables.length, tables.length, tableFilter]);
+
   return (
     <aside
       aria-label="Schema and table tree"

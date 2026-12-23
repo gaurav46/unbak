@@ -541,6 +541,11 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
 
     expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
     const treeAside = screen.getByRole('complementary', { name: /schema and table tree/i });
+    const announcer = screen.getByTestId('live-announcer');
+
+    // Stays silent on initial mount and initial catalog load.
+    await new Promise((resolve) => setTimeout(resolve, FILTER_ANNOUNCE_DEBOUNCE_MS + 50));
+    expect(announcer).toHaveTextContent('');
 
     // 1. Search by schema name ("registry") case-insensitively.
     const treeSearch = within(treeAside).getByLabelText(/filter schemas and tables/i);
@@ -548,15 +553,27 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     expect(within(treeAside).getByTestId('catalog-table-match-count')).toHaveTextContent(
       /showing 1 of/i,
     );
+    await waitFor(
+      () => {
+        expect(announcer).toHaveTextContent(/showing 1 of \d+ tables/i);
+      },
+      { timeout: FILTER_ANNOUNCE_DEBOUNCE_MS + 1000 },
+    );
     expect(
       within(treeAside).getByRole('button', { name: /WideClinicalRegistry/i }),
     ).toBeInTheDocument();
     expect(within(treeAside).queryByRole('button', { name: /Patients/i })).not.toBeInTheDocument();
 
-    // Search matching nothing shows empty filter state.
+    // Search matching nothing shows empty filter state and announces 0 matches.
     await user.clear(treeSearch);
     await user.type(treeSearch, 'no-such-table');
     expect(within(treeAside).getByText(/no tables match/i)).toBeInTheDocument();
+    await waitFor(
+      () => {
+        expect(announcer).toHaveTextContent(/showing 0 of \d+ tables/i);
+      },
+      { timeout: FILTER_ANNOUNCE_DEBOUNCE_MS + 1000 },
+    );
     await user.clear(treeSearch);
 
     // 2. Toggle All Tables mode and search a column that exists across multiple tables ("patient_id").

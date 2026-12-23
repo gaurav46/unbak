@@ -6,6 +6,7 @@ import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import type { PolicyColumnRule, PolicyTableRule, TransformPresetRecord } from '../api/types';
+import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { SessionProvider } from '../context/SessionContext';
 import { POLICY_CLINICAL, SNAP_CLINICAL_FULL } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
@@ -93,9 +94,11 @@ function renderHarness(props?: { initialColumnRule?: PolicyColumnRule; canPrevie
   const session = issueMockSession('alex.steward');
   return render(
     <QueryClientProvider client={queryClient}>
-      <SessionProvider initialSession={session}>
-        <DrawerHostHarness {...props} />
-      </SessionProvider>
+      <LiveAnnouncerProvider>
+        <SessionProvider initialSession={session}>
+          <DrawerHostHarness {...props} />
+        </SessionProvider>
+      </LiveAnnouncerProvider>
     </QueryClientProvider>,
   );
 }
@@ -171,7 +174,7 @@ describe('TransformPresetDrawer', () => {
     expect(trigger).toHaveFocus();
   });
 
-  it('announces live preview loading and completion via a persistent polite role="status" region', async () => {
+  it('announces live preview loading and completion through LiveAnnouncerProvider without duplicate polite live attributes', async () => {
     const user = userEvent.setup();
     renderHarness({ canPreview: true });
 
@@ -179,36 +182,41 @@ describe('TransformPresetDrawer', () => {
 
     const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
     const previewCard = within(dialog).getByTestId('transform-preset-live-preview');
+    const announcer = screen.getByTestId('live-announcer');
 
-    // Persistent role="status" container is mounted immediately with polite live attributes.
-    const statusRegion = within(previewCard).getByTestId('transform-preset-preview-status');
-    expect(statusRegion).toHaveAttribute('role', 'status');
-    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
-    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
-    expect(statusRegion).toHaveTextContent(/updating live preview/i);
+    // Local preview status text node has no duplicate polite live-region attributes.
+    const statusNode = within(previewCard).getByTestId('transform-preset-preview-status');
+    expect(statusNode).not.toHaveAttribute('role');
+    expect(statusNode).not.toHaveAttribute('aria-live');
+    expect(statusNode).not.toHaveAttribute('aria-atomic');
+    expect(statusNode).toHaveTextContent(/updating live preview/i);
+    expect(announcer).toHaveTextContent(/updating live preview/i);
 
     // Initial loading fallback uses LoadingStatus (role="status").
     const initialLoading = within(previewCard).getByText(/loading sample preview/i);
     expect(initialLoading).toHaveAttribute('role', 'status');
 
-    // Once debounced preview resolves, the persistent status region announces completion.
+    // Once debounced preview resolves, the shared live announcer speaks completion once.
     await waitFor(() => {
-      expect(statusRegion).toHaveTextContent(/live preview updated: \d+ samples? shown\./i);
+      expect(announcer).toHaveTextContent(/live preview updated: \d+ samples? shown\./i);
     });
+    expect(statusNode).toHaveTextContent(/live preview updated: \d+ samples? shown\./i);
     expect(within(previewCard).queryByText(/loading sample preview/i)).not.toBeInTheDocument();
 
-    // Updating a parameter triggers loading and completion announcements again on the same region.
+    // Updating a parameter triggers loading and completion announcements again via live-announcer.
     const keyInput = within(dialog).getByLabelText(/^key name$/i);
     await user.clear(keyInput);
     await user.type(keyInput, 'alternate-mrn-key');
 
-    expect(statusRegion).toHaveTextContent(/updating live preview/i);
     await waitFor(() => {
-      expect(statusRegion).toHaveTextContent(/live preview updated: \d+ samples? shown\./i);
+      expect(announcer).toHaveTextContent(/updating live preview/i);
+    });
+    await waitFor(() => {
+      expect(announcer).toHaveTextContent(/live preview updated: \d+ samples? shown\./i);
     });
   });
 
-  it('announces live preview errors with role="alert" and clears the polite status region', async () => {
+  it('announces live preview errors with role="alert" without duplicating into live-announcer', async () => {
     const user = userEvent.setup();
     server.use(
       http.post(`${API_BASE}/policies/:id/preview`, () =>
@@ -224,32 +232,36 @@ describe('TransformPresetDrawer', () => {
     const session = issueMockSession('alex.steward');
     render(
       <QueryClientProvider client={queryClient}>
-        <SessionProvider initialSession={session}>
-          <TransformPresetDrawer
-            policyId={POLICY_CLINICAL}
-            snapshotId={SNAP_CLINICAL_FULL}
-            environment="lower-env"
-            tableRule={SAMPLE_TABLE_RULE}
-            columnRule={SAMPLE_COLUMN_RULE}
-            presets={SAMPLE_PRESETS}
-            editable
-            canAuthor
-            canPreview
-            onUpdateColumn={vi.fn()}
-            onClose={onClose}
-          />
-        </SessionProvider>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={SAMPLE_TABLE_RULE}
+              columnRule={SAMPLE_COLUMN_RULE}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview
+              onUpdateColumn={vi.fn()}
+              onClose={onClose}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
       </QueryClientProvider>,
     );
 
     const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
     const previewCard = within(dialog).getByTestId('transform-preset-live-preview');
-    const statusRegion = within(previewCard).getByTestId('transform-preset-preview-status');
+    const statusNode = within(previewCard).getByTestId('transform-preset-preview-status');
+    const announcer = screen.getByTestId('live-announcer');
 
     expect(await within(previewCard).findByRole('alert')).toHaveTextContent(
       /preview engine unavailable/i,
     );
-    expect(statusRegion).toHaveTextContent('');
+    expect(statusNode).toHaveTextContent('');
+    expect(announcer).not.toHaveTextContent(/preview engine unavailable/i);
 
     await user.keyboard('{Escape}');
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -452,9 +464,11 @@ describe('TransformPresetDrawer', () => {
       onUpdateSpy,
       ...render(
         <QueryClientProvider client={queryClient}>
-          <SessionProvider initialSession={session}>
-            <StatefulHarness />
-          </SessionProvider>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <StatefulHarness />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
         </QueryClientProvider>,
       ),
     };
@@ -821,6 +835,15 @@ describe('TransformPresetDrawer', () => {
     expect(items).toHaveLength(2);
     expect(items[0]).toHaveTextContent(warnings[0]);
     expect(items[1]).toHaveTextContent(warnings[1]);
+
+    // Shared live announcer speaks both sample count and policy validation warning summary.
+    const announcer = screen.getByTestId('live-announcer');
+    await waitFor(() => {
+      expect(announcer).toHaveTextContent(/live preview updated: 2 samples shown\./i);
+      expect(announcer).toHaveTextContent(/2 policy validation warnings:/i);
+      expect(announcer).toHaveTextContent(warnings[0]);
+      expect(announcer).toHaveTextContent(warnings[1]);
+    });
   });
 
   it('supports configuring fake link_group, shows sibling chips and coherent linked preview, validates input, and preserves link_group across kind changes', async () => {
