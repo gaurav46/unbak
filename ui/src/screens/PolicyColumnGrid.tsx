@@ -1,5 +1,5 @@
-import type { ReactNode, RefObject } from 'react';
-import type { VirtualItem } from '@tanstack/react-virtual';
+import { useRef, type ReactNode } from 'react';
+import { useVirtualizer, type Rect } from '@tanstack/react-virtual';
 import { KeyRound, Search } from 'lucide-react';
 import type {
   ClassificationLabel,
@@ -29,6 +29,7 @@ import {
   applyRuleActionChange,
   summarizeColumnParams,
 } from '../lib/transformParams';
+import { observeElementRectWithFallback } from '../lib/virtualizer';
 
 export function defaultColumnAction(
   label: ClassificationLabel | null,
@@ -149,14 +150,14 @@ export interface PolicyColumnGridRow {
 }
 
 interface PolicyColumnGridProps {
-  scrollContainerRef: RefObject<HTMLDivElement | null>;
   scrollContainerTestId: string;
   scrollContainerAriaLabel: string;
   scrollContainerClassName: string;
   tableAriaLabelledBy: string;
   rowCount: number;
-  virtualRows: readonly VirtualItem[];
-  totalHeight: number;
+  estimateRowHeight: number;
+  initialRect: Rect;
+  overscan?: number;
   getRow: (index: number) => PolicyColumnGridRow | undefined;
   allVisibleSelected: boolean;
   someVisibleSelected: boolean;
@@ -199,14 +200,14 @@ const GRID_LAYOUTS = {
 } as const;
 
 export function PolicyColumnGrid({
-  scrollContainerRef,
   scrollContainerTestId,
   scrollContainerAriaLabel,
   scrollContainerClassName,
   tableAriaLabelledBy,
   rowCount,
-  virtualRows,
-  totalHeight,
+  estimateRowHeight,
+  initialRect,
+  overscan = 8,
   getRow,
   allVisibleSelected,
   someVisibleSelected,
@@ -224,6 +225,20 @@ export function PolicyColumnGrid({
   onConfigureColumn,
   onPreviewColumn,
 }: PolicyColumnGridProps) {
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
+  const rowVirtualizer = useVirtualizer({
+    count: rowCount,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => estimateRowHeight,
+    overscan,
+    initialRect,
+    observeElementRect: observeElementRectWithFallback,
+  });
+
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const totalHeight = rowVirtualizer.getTotalSize();
+
   const hasTableColumn = Boolean(tableColumn);
   const hasKeyNameColumn = Boolean(keyNameColumn);
   const layoutGroup =
