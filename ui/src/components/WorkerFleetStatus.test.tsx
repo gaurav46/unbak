@@ -546,4 +546,75 @@ describe('WorkerFleetStatus and System Status', () => {
     });
     expect(row!.cells[3]?.textContent).toBe(frozenHeartbeatText);
   });
+
+  it('lets Data Steward open System Status from WorkerOfflineBanner and WorkerFleetHeaderControl without permission errors', async () => {
+    const user = userEvent.setup();
+    setMockWorkers([]);
+
+    const { unmount } = renderAppAs('alex.steward', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const banner = await screen.findByTestId('worker-offline-preflight-banner');
+    const openStatusBtn = within(banner).getByRole('button', { name: /open system status/i });
+    expect(openStatusBtn).toHaveClass('transition-colors');
+    expect(openStatusBtn).not.toHaveClass('transition-colors:bg-amber-900');
+
+    await user.click(openStatusBtn);
+
+    expect(
+      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
+    ).toBeVisible();
+    expect(window.location.pathname + window.location.search).toBe('/security?tab=system');
+    expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
+    expect(await screen.findByTestId('worker-offline-remediation')).toBeInTheDocument();
+    expect(screen.getByTestId('security-tabs-permission-note')).toHaveTextContent(
+      /audit log, pqc keys, and alert channels require security permissions/i,
+    );
+    expect(screen.queryByRole('tab', { name: /audit log/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /pqc key management/i })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('tab', { name: /alert channels & webhooks/i }),
+    ).not.toBeInTheDocument();
+
+    unmount();
+    window.history.replaceState(null, '', '/');
+
+    renderAppAs('alex.steward', 'pipelines');
+    await screen.findByRole('heading', { name: /pipelines/i, level: 2 });
+
+    const pill = await screen.findByTestId('worker-fleet-header-pill');
+    await user.click(pill);
+    const popover = await screen.findByTestId('system-status-popover');
+    await user.click(within(popover).getByRole('button', { name: /open system status tab/i }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
+    ).toBeVisible();
+    expect(window.location.pathname + window.location.search).toBe('/security?tab=system');
+    expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
+  });
+
+  it('syncs ?tab=system in the URL when selecting System Status and preserves it across reloads', async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderAppAs('casey.admin', 'security');
+
+    const systemTab = await screen.findByRole('tab', { name: /system status/i });
+    await user.click(systemTab);
+
+    expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
+    expect(window.location.pathname + window.location.search).toBe('/security?tab=system');
+
+    // Simulate reload at /security?tab=system.
+    unmount();
+    renderAppAs('casey.admin');
+
+    expect(
+      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
+    ).toBeVisible();
+    expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /system status/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+  });
 });

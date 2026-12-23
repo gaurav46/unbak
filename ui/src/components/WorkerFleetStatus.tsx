@@ -386,7 +386,7 @@ export function WorkerOfflineBanner({
         <button
           type="button"
           onClick={onOpenSystemStatus}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-amber-400 bg-white px-3 py-1 text-xs font-semibold text-amber-950 hover:bg-amber-100 transition-colors:bg-amber-900"
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-amber-400 bg-white px-3 py-1 text-xs font-semibold text-amber-950 hover:bg-amber-100 transition-colors"
         >
           <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
           Open System Status

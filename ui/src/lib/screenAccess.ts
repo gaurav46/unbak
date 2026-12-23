@@ -7,6 +7,12 @@ export interface ScreenAccessRule {
    * An empty array means any authenticated user can access the screen.
    */
   readonly requiredAnyPermissions: readonly Permission[];
+  /**
+   * Optional permissions required before this screen is selected as the default landing screen
+   * when `requiredAnyPermissions` is empty (for example, Security & Audit exposes System Status
+   * to all signed-in users while zero-permission users still land on Account Settings).
+   */
+  readonly defaultLandingAnyPermissions?: readonly Permission[];
 }
 
 /**
@@ -40,7 +46,10 @@ export const SCREEN_ACCESS_REGISTRY: Record<ScreenId, ScreenAccessRule> = {
   pipelines: { requiredAnyPermissions: ['catalog:read'] },
   keys: { requiredAnyPermissions: ['keys:read'] },
   users: { requiredAnyPermissions: ['users:manage', 'roles:manage'] },
-  security: { requiredAnyPermissions: ['audit:read', 'keys:manage', 'notifications:manage'] },
+  security: {
+    requiredAnyPermissions: [],
+    defaultLandingAnyPermissions: ['audit:read', 'keys:manage', 'notifications:manage'],
+  },
   account: { requiredAnyPermissions: [] },
 };
 
@@ -71,7 +80,12 @@ export function resolveDefaultScreen(
   permissions: readonly Permission[] | ReadonlySet<Permission>,
 ): ScreenId {
   for (const screen of SCREEN_LANDING_PRIORITY) {
-    if (canAccessScreen(screen, permissions)) {
+    const rule = SCREEN_ACCESS_REGISTRY[screen];
+    const landingPermissions = rule.defaultLandingAnyPermissions ?? rule.requiredAnyPermissions;
+    const eligible =
+      landingPermissions.length === 0 ||
+      landingPermissions.some((perm) => hasPermissionIn(permissions, perm));
+    if (eligible) {
       return screen;
     }
   }
