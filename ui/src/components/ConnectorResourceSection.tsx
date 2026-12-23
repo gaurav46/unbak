@@ -15,6 +15,7 @@ export interface ConnectorResourceItem {
   kind: string;
   config: unknown;
   secret_id?: string | null;
+  ssh_tunnel_secret_id?: string | null;
 }
 
 interface ConnectorFieldRenderProps<TForm> {
@@ -23,6 +24,7 @@ interface ConnectorFieldRenderProps<TForm> {
   onChange: (next: TForm) => void;
   fieldErrors: ConnectorFieldErrors;
   onCreateSecret: () => void;
+  onCreateSshTunnelSecret?: () => void;
 }
 
 interface ConnectorEmptyStateConfig {
@@ -68,15 +70,34 @@ export interface ConnectorResourceSectionProps<
   renderRowExtra?: (item: TItem) => ReactNode;
   onRequestDelete: (item: TItem) => void;
   onCreateSecret: (mode: 'add' | 'edit') => void;
+  onCreateSshTunnelSecret?: (mode: 'add' | 'edit') => void;
 }
+
+const SSH_TUNNEL_SUMMARY_KEYS = new Set([
+  'ssh_tunnel_method',
+  'ssh_tunnel_host',
+  'ssh_tunnel_port',
+  'ssh_tunnel_user',
+  'ssh_tunnel_host_key_fingerprint',
+]);
 
 function configSummary(config: unknown): string {
   if (config === null || typeof config !== 'object') return '—';
-  const entries = Object.entries(config as Record<string, unknown>);
-  if (entries.length === 0) return '—';
-  return entries
-    .map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`)
-    .join(' · ');
+  const record = config as Record<string, unknown>;
+  const entries = Object.entries(record).filter(([k]) => !SSH_TUNNEL_SUMMARY_KEYS.has(k));
+  const parts = entries.map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`);
+  const method =
+    typeof record.ssh_tunnel_method === 'string' ? record.ssh_tunnel_method.trim() : '';
+  const host = typeof record.ssh_tunnel_host === 'string' ? record.ssh_tunnel_host.trim() : '';
+  if ((method === 'ssh_key' || method === 'password') && host) {
+    const port =
+      typeof record.ssh_tunnel_port === 'number' || typeof record.ssh_tunnel_port === 'string'
+        ? String(record.ssh_tunnel_port)
+        : '22';
+    parts.push(`via SSH ${host}:${port}`);
+  }
+  if (parts.length === 0) return '—';
+  return parts.join(' · ');
 }
 
 function formatSecretLabel(secretId: string, keysById: Map<string, SecretRef>): string {
@@ -105,6 +126,7 @@ function ConnectorResourceRow<
   renderRowExtra,
   onRequestDelete,
   onCreateSecret,
+  onCreateSshTunnelSecret,
 }: {
   item: TItem;
   isSelected: boolean;
@@ -123,6 +145,7 @@ function ConnectorResourceRow<
   renderRowExtra?: (item: TItem) => ReactNode;
   onRequestDelete: (item: TItem) => void;
   onCreateSecret: (mode: 'add' | 'edit') => void;
+  onCreateSshTunnelSecret?: (mode: 'add' | 'edit') => void;
 }) {
   const rowTestButtonRef = useRef<HTMLButtonElement | null>(null);
   const editTestButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -175,6 +198,14 @@ function ConnectorResourceRow<
                 <div className="mt-1 text-xs text-slate-500">
                   Secret:{' '}
                   <span className="font-mono">{formatSecretLabel(item.secret_id, keysById)}</span>
+                </div>
+              )}
+              {item.ssh_tunnel_secret_id && (
+                <div className="mt-0.5 text-xs text-slate-500">
+                  SSH Tunnel Secret:{' '}
+                  <span className="font-mono">
+                    {formatSecretLabel(item.ssh_tunnel_secret_id, keysById)}
+                  </span>
                 </div>
               )}
             </div>
@@ -251,6 +282,9 @@ function ConnectorResourceRow<
                   onChange: crud.handleEditFormChange,
                   fieldErrors: crud.editFieldErrors,
                   onCreateSecret: () => onCreateSecret('edit'),
+                  onCreateSshTunnelSecret: onCreateSshTunnelSecret
+                    ? () => onCreateSshTunnelSecret('edit')
+                    : undefined,
                 })}
                 <FormErrorSummary error={crud.editError} />
                 {crud.editProbe && (
@@ -339,6 +373,7 @@ export function ConnectorResourceSection<
   renderRowExtra,
   onRequestDelete,
   onCreateSecret,
+  onCreateSshTunnelSecret,
 }: ConnectorResourceSectionProps<TItem, TForm>) {
   const addTestButtonRef = useRef<HTMLButtonElement | null>(null);
 
@@ -391,6 +426,9 @@ export function ConnectorResourceSection<
                     onChange: crud.handleAddFormChange,
                     fieldErrors: crud.addFieldErrors,
                     onCreateSecret: () => onCreateSecret('add'),
+                    onCreateSshTunnelSecret: onCreateSshTunnelSecret
+                      ? () => onCreateSshTunnelSecret('add')
+                      : undefined,
                   })}
                   <FormErrorSummary error={crud.addError} />
                   {crud.addProbe && (
@@ -495,6 +533,7 @@ export function ConnectorResourceSection<
               renderRowExtra={renderRowExtra}
               onRequestDelete={onRequestDelete}
               onCreateSecret={onCreateSecret}
+              onCreateSshTunnelSecret={onCreateSshTunnelSecret}
             />
           ))}
         </AsyncSection>

@@ -1388,6 +1388,13 @@
               "string",
               "null"
             ]
+          },
+          "ssh_tunnel_secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1562,6 +1569,13 @@
             "type": "string"
           },
           "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ssh_tunnel_secret_id": {
             "format": "uuid",
             "type": [
               "string",
@@ -1832,6 +1846,13 @@
             ]
           },
           "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ssh_tunnel_secret_id": {
             "format": "uuid",
             "type": [
               "string",
@@ -2673,6 +2694,13 @@
             "$ref": "#/components/schemas/ProbeJobTargetSpec"
           },
           "wrapped_secret": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "wrapped_ssh_tunnel_secret": {
             "additionalProperties": true,
             "type": [
               "object",
@@ -4617,6 +4645,13 @@
               "null"
             ]
           },
+          "ssh_tunnel_secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "target_id": {
             "format": "uuid",
             "type": [
@@ -6115,6 +6150,13 @@
               "string",
               "null"
             ]
+          },
+          "ssh_tunnel_secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -6312,6 +6354,13 @@
               "string",
               "null"
             ]
+          },
+          "ssh_tunnel_secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -6338,6 +6387,13 @@
             ]
           },
           "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ssh_tunnel_secret_id": {
             "format": "uuid",
             "type": [
               "string",
@@ -6619,6 +6675,13 @@
             ]
           },
           "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ssh_tunnel_secret_id": {
             "format": "uuid",
             "type": [
               "string",
@@ -6959,6 +7022,13 @@
             ]
           },
           "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ssh_tunnel_secret_id": {
             "format": "uuid",
             "type": [
               "string",

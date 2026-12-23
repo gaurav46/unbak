@@ -2255,6 +2255,7 @@ fn build_schemas() -> Value {
                 "kind": { "type": "string" },
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
                 "latest_snapshot_id": { "type": ["string", "null"], "format": "uuid" }
@@ -2294,7 +2295,8 @@ fn build_schemas() -> Value {
                 "name": { "type": "string" },
                 "kind": { "type": "string" },
                 "config": {},
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2306,7 +2308,8 @@ fn build_schemas() -> Value {
                 "name": { "type": ["string", "null"] },
                 "kind": { "type": ["string", "null"] },
                 "config": {},
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2333,6 +2336,7 @@ fn build_schemas() -> Value {
                 "object_store_url": { "type": ["string", "null"] },
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" }
             }
@@ -2348,7 +2352,8 @@ fn build_schemas() -> Value {
                 "kind": { "type": "string" },
                 "object_store_url": { "type": ["string", "null"] },
                 "config": {},
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2361,7 +2366,8 @@ fn build_schemas() -> Value {
                 "kind": { "type": ["string", "null"] },
                 "object_store_url": { "type": ["string", "null"] },
                 "config": {},
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2385,7 +2391,8 @@ fn build_schemas() -> Value {
                 "name": { "type": ["string", "null"] },
                 "kind": { "type": "string" },
                 "config": {},
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2399,7 +2406,8 @@ fn build_schemas() -> Value {
                 "kind": { "type": "string" },
                 "object_store_url": { "type": ["string", "null"] },
                 "config": {},
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2464,7 +2472,8 @@ fn build_schemas() -> Value {
                 "connector_kind": { "type": "string" },
                 "config": { "type": "object", "additionalProperties": true },
                 "object_store_url": { "type": ["string", "null"] },
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2510,7 +2519,8 @@ fn build_schemas() -> Value {
             "properties": {
                 "job": ref_schema("ProbeJob"),
                 "target": ref_schema("ProbeJobTargetSpec"),
-                "wrapped_secret": { "type": ["object", "null"], "additionalProperties": true }
+                "wrapped_secret": { "type": ["object", "null"], "additionalProperties": true },
+                "wrapped_ssh_tunnel_secret": { "type": ["object", "null"], "additionalProperties": true }
             }
         }),
     );

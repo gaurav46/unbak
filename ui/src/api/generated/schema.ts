@@ -2157,6 +2157,8 @@ export interface components {
             name: string;
             /** Format: uuid */
             secret_id?: string | null;
+            /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
         };
         ConnectionOverview: {
             connection: components["schemas"]["Connection"];
@@ -2197,6 +2199,8 @@ export interface components {
             name: string;
             /** Format: uuid */
             secret_id?: string | null;
+            /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
         };
         CreateNotificationChannelRequest: {
             /** @default true */
@@ -2266,6 +2270,8 @@ export interface components {
             object_store_url?: string | null;
             /** Format: uuid */
             secret_id?: string | null;
+            /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
         };
         CreateTransformPresetRequest: {
             action: components["schemas"]["ColumnAction"];
@@ -2472,6 +2478,9 @@ export interface components {
             job: components["schemas"]["ProbeJob"];
             target: components["schemas"]["ProbeJobTargetSpec"];
             wrapped_secret?: {
+                [key: string]: unknown;
+            } | null;
+            wrapped_ssh_tunnel_secret?: {
                 [key: string]: unknown;
             } | null;
         };
@@ -2945,6 +2954,8 @@ export interface components {
             /** Format: uuid */
             secret_id?: string | null;
             /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
+            /** Format: uuid */
             target_id?: string | null;
             target_kind: components["schemas"]["ProbeJobTargetKind"];
         };
@@ -3301,6 +3312,8 @@ export interface components {
             object_store_url?: string | null;
             /** Format: uuid */
             secret_id?: string | null;
+            /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
         };
         SourceSnapshot: {
             backup_lsn?: string | null;
@@ -3350,6 +3363,8 @@ export interface components {
             name?: string | null;
             /** Format: uuid */
             secret_id?: string | null;
+            /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
         };
         TestSinkRequest: {
             config?: unknown;
@@ -3358,6 +3373,8 @@ export interface components {
             object_store_url?: string | null;
             /** Format: uuid */
             secret_id?: string | null;
+            /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
         };
         TransformParams: {
             format_preserving?: boolean | null;
@@ -3415,6 +3432,8 @@ export interface components {
             name?: string | null;
             /** Format: uuid */
             secret_id?: string | null;
+            /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
         };
         UpdateNotificationChannelRequest: {
             enabled?: boolean | null;
@@ -3488,6 +3507,8 @@ export interface components {
             object_store_url?: string | null;
             /** Format: uuid */
             secret_id?: string | null;
+            /** Format: uuid */
+            ssh_tunnel_secret_id?: string | null;
         };
         UpdateTransformPresetRequest: {
             action?: components["schemas"]["ColumnAction"] | null;

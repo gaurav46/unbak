@@ -436,7 +436,7 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
     expect(within(screen.getByRole('dialog')).getByLabelText(/secret name/i)).toHaveValue('');
     unmount();
 
-    // Omitting allowedPurposes (e.g. KeysSecretsScreen) preserves all six purposes.
+    // Omitting allowedPurposes (e.g. KeysSecretsScreen) preserves all seven purposes.
     render(<CreateSecretHarness defaultPurpose="tokenization" />);
     await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
     const allValues = within(within(screen.getByRole('dialog')).getByLabelText(/^purpose$/i))
@@ -449,6 +449,7 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
       'connection_credential',
       'backup_cert',
       'webhook_signing',
+      'ssh_tunnel_credential',
     ]);
   });
 

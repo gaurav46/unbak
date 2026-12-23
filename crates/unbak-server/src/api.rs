@@ -73,13 +73,15 @@ use crate::notifications::{
 };
 use crate::openapi::openapi_json_bytes;
 use crate::probes::{
-    ProbePolicy, finalize_response_with_meta, partial_leased_timeout_response,
-    partial_timeout_response, preflight_connection_probe_for_user, preflight_sink_probe_for_user,
+    ProbePolicy, finalize_response_with_meta, partial_leased_timeout_response_for_target,
+    partial_timeout_response_for_target, preflight_connection_probe_for_user,
+    preflight_sink_probe_for_user,
 };
 use crate::store::{
     AuditListParams, AuditSortOrder, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
     MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore, PipelineListParams, RunListParams, RunLogListParams,
-    SchemaChangeListParams, extract_secret_target_binding, validate_password_strength,
+    SchemaChangeListParams, extract_secret_target_binding, parse_ssh_tunnel_config,
+    validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -1457,6 +1459,10 @@ async fn dispatch_and_wait_probe(
         }
     }
 
+    let has_ssh_tunnel = parse_ssh_tunnel_config(&target.config)
+        .ok()
+        .flatten()
+        .is_some();
     let current_job = state.store.get_probe_job(job_id).await.ok().or(latest_job);
     if let Some(current) = current_job {
         if matches!(
@@ -1467,18 +1473,20 @@ async fn dispatch_and_wait_probe(
             return Ok(result);
         }
         if current.status == ProbeJobStatus::Leased {
-            return Ok(partial_leased_timeout_response(
+            return Ok(partial_leased_timeout_response_for_target(
                 current,
                 preflight.steps,
                 target.target_kind,
+                has_ssh_tunnel,
                 started,
             ));
         }
     }
 
-    Ok(partial_timeout_response(
+    Ok(partial_timeout_response_for_target(
         preflight.steps,
         target.target_kind,
+        has_ssh_tunnel,
         job_id,
         started,
     ))
@@ -1492,6 +1500,7 @@ enum ProbeTargetInput {
         object_store_url: Option<String>,
         config: serde_json::Value,
         secret_id: Option<Uuid>,
+        ssh_tunnel_secret_id: Option<Uuid>,
     },
     Saved {
         target_kind: ProbeJobTargetKind,
@@ -1499,18 +1508,20 @@ enum ProbeTargetInput {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn authorize_draft_probe_secret_binding(
     user: &AuthUser,
     state: &AppState,
     target_kind: ProbeJobTargetKind,
     secret_id: Option<Uuid>,
+    ssh_tunnel_secret_id: Option<Uuid>,
     kind: &str,
     object_store_url: Option<&str>,
     config: &serde_json::Value,
 ) -> Result<()> {
-    let Some(secret_id) = secret_id else {
+    if secret_id.is_none() && ssh_tunnel_secret_id.is_none() {
         return Ok(());
-    };
+    }
     if user.has_permission(Permission::KeysManage) {
         return Ok(());
     }
@@ -1519,33 +1530,65 @@ async fn authorize_draft_probe_secret_binding(
         ProbeJobTargetKind::Connection => {
             let connections = state.store.list_connections().await?;
             draft_binding.as_ref().is_some_and(|expected| {
-                connections.iter().any(|conn| {
-                    conn.secret_id == Some(secret_id)
-                        && extract_secret_target_binding(
-                            ProbeJobTargetKind::Connection,
-                            &conn.kind,
-                            None,
-                            &conn.config,
-                        )
-                        .as_ref()
-                            == Some(expected)
-                })
+                let primary_ok = secret_id.is_none_or(|sid| {
+                    connections.iter().any(|conn| {
+                        conn.secret_id == Some(sid)
+                            && extract_secret_target_binding(
+                                ProbeJobTargetKind::Connection,
+                                &conn.kind,
+                                None,
+                                &conn.config,
+                            )
+                            .as_ref()
+                                == Some(expected)
+                    })
+                });
+                let tunnel_ok = ssh_tunnel_secret_id.is_none_or(|sid| {
+                    connections.iter().any(|conn| {
+                        conn.ssh_tunnel_secret_id == Some(sid)
+                            && extract_secret_target_binding(
+                                ProbeJobTargetKind::Connection,
+                                &conn.kind,
+                                None,
+                                &conn.config,
+                            )
+                            .as_ref()
+                                == Some(expected)
+                    })
+                });
+                primary_ok && tunnel_ok
             })
         }
         ProbeJobTargetKind::Sink => {
             let sinks = state.store.list_sinks().await?;
             draft_binding.as_ref().is_some_and(|expected| {
-                sinks.iter().any(|sink| {
-                    sink.secret_id == Some(secret_id)
-                        && extract_secret_target_binding(
-                            ProbeJobTargetKind::Sink,
-                            &sink.kind,
-                            sink.object_store_url.as_deref(),
-                            &sink.config,
-                        )
-                        .as_ref()
-                            == Some(expected)
-                })
+                let primary_ok = secret_id.is_none_or(|sid| {
+                    sinks.iter().any(|sink| {
+                        sink.secret_id == Some(sid)
+                            && extract_secret_target_binding(
+                                ProbeJobTargetKind::Sink,
+                                &sink.kind,
+                                sink.object_store_url.as_deref(),
+                                &sink.config,
+                            )
+                            .as_ref()
+                                == Some(expected)
+                    })
+                });
+                let tunnel_ok = ssh_tunnel_secret_id.is_none_or(|sid| {
+                    sinks.iter().any(|sink| {
+                        sink.ssh_tunnel_secret_id == Some(sid)
+                            && extract_secret_target_binding(
+                                ProbeJobTargetKind::Sink,
+                                &sink.kind,
+                                sink.object_store_url.as_deref(),
+                                &sink.config,
+                            )
+                            .as_ref()
+                                == Some(expected)
+                    })
+                });
+                primary_ok && tunnel_ok
             })
         }
     };
@@ -1555,7 +1598,7 @@ async fn authorize_draft_probe_secret_binding(
             ProbeJobTargetKind::Sink => "sink",
         };
         return Err(ServerError::Forbidden(format!(
-            "attaching a secret to a draft {resource} probe requires `keys:manage` permission unless the secret is already bound to a saved {resource} with the same kind, scheme, host, port, and TLS mode"
+            "attaching a secret to a draft {resource} probe requires `keys:manage` permission unless the secret is already bound to a saved {resource} with the same kind, scheme, host, port, TLS mode, and SSH tunnel bastion"
         )));
     }
     Ok(())
@@ -1570,6 +1613,7 @@ async fn execute_probe(
     if let ProbeTargetInput::Draft {
         target_kind,
         secret_id,
+        ssh_tunnel_secret_id,
         kind,
         object_store_url,
         config,
@@ -1581,6 +1625,7 @@ async fn execute_probe(
             state,
             *target_kind,
             *secret_id,
+            *ssh_tunnel_secret_id,
             kind,
             object_store_url.as_deref(),
             config,
@@ -1599,7 +1644,16 @@ async fn execute_probe(
         })?;
     let started = Instant::now();
 
-    let (target_kind, target_id, name, kind, object_store_url, config, secret_id) = match input {
+    let (
+        target_kind,
+        target_id,
+        name,
+        kind,
+        object_store_url,
+        config,
+        secret_id,
+        ssh_tunnel_secret_id,
+    ) = match input {
         ProbeTargetInput::Draft {
             target_kind,
             name,
@@ -1607,6 +1661,7 @@ async fn execute_probe(
             object_store_url,
             config,
             secret_id,
+            ssh_tunnel_secret_id,
         } => (
             target_kind,
             None,
@@ -1615,6 +1670,7 @@ async fn execute_probe(
             object_store_url,
             config,
             secret_id,
+            ssh_tunnel_secret_id,
         ),
         ProbeTargetInput::Saved {
             target_kind: ProbeJobTargetKind::Connection,
@@ -1629,6 +1685,7 @@ async fn execute_probe(
                 None,
                 conn.config,
                 conn.secret_id,
+                conn.ssh_tunnel_secret_id,
             )
         }
         ProbeTargetInput::Saved {
@@ -1644,6 +1701,7 @@ async fn execute_probe(
                 sink.object_store_url,
                 sink.config,
                 sink.secret_id,
+                sink.ssh_tunnel_secret_id,
             )
         }
     };
@@ -1656,6 +1714,7 @@ async fn execute_probe(
                 kind,
                 config,
                 secret_id,
+                ssh_tunnel_secret_id,
             };
             let preflight = preflight_connection_probe_for_user(
                 state.store.as_ref(),
@@ -1671,6 +1730,7 @@ async fn execute_probe(
                 config: req.config,
                 object_store_url: None,
                 secret_id: req.secret_id,
+                ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
             };
             (preflight, target)
         }
@@ -1681,6 +1741,7 @@ async fn execute_probe(
                 object_store_url,
                 config,
                 secret_id,
+                ssh_tunnel_secret_id,
             };
             let preflight = preflight_sink_probe_for_user(
                 state.store.as_ref(),
@@ -1696,6 +1757,7 @@ async fn execute_probe(
                 config: req.config,
                 object_store_url: req.object_store_url,
                 secret_id: req.secret_id,
+                ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
             };
             (preflight, target)
         }
@@ -1720,6 +1782,7 @@ async fn test_connection_draft(
                 object_store_url: None,
                 config: req.config,
                 secret_id: req.secret_id,
+                ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
             },
         )
         .await?,
@@ -1838,6 +1901,7 @@ async fn test_sink_draft(
                 object_store_url: req.object_store_url,
                 config: req.config,
                 secret_id: req.secret_id,
+                ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
             },
         )
         .await?,

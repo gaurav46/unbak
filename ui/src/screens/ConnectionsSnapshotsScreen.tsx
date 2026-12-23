@@ -312,6 +312,7 @@ export function ConnectionsSnapshotsScreen({
         kind: built.kind,
         config: built.config,
         secret_id: built.secret_id,
+        ssh_tunnel_secret_id: built.ssh_tunnel_secret_id,
       };
       return {
         create: payload,
@@ -320,6 +321,7 @@ export function ConnectionsSnapshotsScreen({
           kind: built.kind,
           config: built.config,
           secret_id: built.secret_id,
+          ssh_tunnel_secret_id: built.ssh_tunnel_secret_id,
         },
       };
     },
@@ -352,6 +354,7 @@ export function ConnectionsSnapshotsScreen({
         config: built.config,
         object_store_url: built.object_store_url,
         secret_id: built.secret_id,
+        ssh_tunnel_secret_id: built.ssh_tunnel_secret_id,
       };
       return {
         create: payload,
@@ -361,6 +364,7 @@ export function ConnectionsSnapshotsScreen({
           config: built.config,
           object_store_url: built.object_store_url,
           secret_id: built.secret_id,
+          ssh_tunnel_secret_id: built.ssh_tunnel_secret_id,
         },
       };
     },
@@ -449,8 +453,22 @@ export function ConnectionsSnapshotsScreen({
 
   // Shared inline "+ New Secret" dialog target
   const [secretDialogTarget, setSecretDialogTarget] = useState<
-    'add-connection' | 'edit-connection' | 'add-sink' | 'edit-sink' | null
+    | 'add-connection'
+    | 'edit-connection'
+    | 'add-connection-ssh'
+    | 'edit-connection-ssh'
+    | 'add-sink'
+    | 'edit-sink'
+    | 'add-sink-ssh'
+    | 'edit-sink-ssh'
+    | null
   >(null);
+
+  const isSshSecretDialog =
+    secretDialogTarget === 'add-connection-ssh' ||
+    secretDialogTarget === 'edit-connection-ssh' ||
+    secretDialogTarget === 'add-sink-ssh' ||
+    secretDialogTarget === 'edit-sink-ssh';
 
   const secretDialogAllowedPurposes = (() => {
     switch (secretDialogTarget) {
@@ -462,6 +480,11 @@ export function ConnectionsSnapshotsScreen({
         return creatableConnectorSecretPurposes('sink', sinkCrud.addForm.kind);
       case 'edit-sink':
         return creatableConnectorSecretPurposes('sink', sinkCrud.editForm.kind);
+      case 'add-connection-ssh':
+      case 'edit-connection-ssh':
+      case 'add-sink-ssh':
+      case 'edit-sink-ssh':
+        return ['ssh_tunnel_credential'] as const;
       case null:
         return creatableConnectorSecretPurposes('connection', '');
     }
@@ -768,7 +791,14 @@ export function ConnectionsSnapshotsScreen({
           keysById={keysById}
           crud={connCrud}
           selectedItemId={selectedConnectionId}
-          renderFields={({ idPrefix, value, onChange, fieldErrors, onCreateSecret }) => (
+          renderFields={({
+            idPrefix,
+            value,
+            onChange,
+            fieldErrors,
+            onCreateSecret,
+            onCreateSshTunnelSecret,
+          }) => (
             <ConnectionStructuredFields
               idPrefix={idPrefix}
               value={value}
@@ -778,6 +808,7 @@ export function ConnectionsSnapshotsScreen({
               canManageKeys={canManageKeys}
               keys={connectorKeys}
               onCreateSecret={onCreateSecret}
+              onCreateSshTunnelSecret={onCreateSshTunnelSecret}
             />
           )}
           onRequestDelete={(conn) => {
@@ -786,6 +817,9 @@ export function ConnectionsSnapshotsScreen({
           }}
           onCreateSecret={(mode) =>
             setSecretDialogTarget(mode === 'add' ? 'add-connection' : 'edit-connection')
+          }
+          onCreateSshTunnelSecret={(mode) =>
+            setSecretDialogTarget(mode === 'add' ? 'add-connection-ssh' : 'edit-connection-ssh')
           }
         />
 
@@ -822,7 +856,14 @@ export function ConnectionsSnapshotsScreen({
           canRegister={canRegister}
           keysById={keysById}
           crud={sinkCrud}
-          renderFields={({ idPrefix, value, onChange, fieldErrors, onCreateSecret }) => (
+          renderFields={({
+            idPrefix,
+            value,
+            onChange,
+            fieldErrors,
+            onCreateSecret,
+            onCreateSshTunnelSecret,
+          }) => (
             <SinkStructuredFields
               idPrefix={idPrefix}
               value={value}
@@ -832,6 +873,7 @@ export function ConnectionsSnapshotsScreen({
               canManageKeys={canManageKeys}
               keys={connectorKeys}
               onCreateSecret={onCreateSecret}
+              onCreateSshTunnelSecret={onCreateSshTunnelSecret}
             />
           )}
           renderRowExtra={(sink) =>
@@ -847,6 +889,9 @@ export function ConnectionsSnapshotsScreen({
           }}
           onCreateSecret={(mode) =>
             setSecretDialogTarget(mode === 'add' ? 'add-sink' : 'edit-sink')
+          }
+          onCreateSshTunnelSecret={(mode) =>
+            setSecretDialogTarget(mode === 'add' ? 'add-sink-ssh' : 'edit-sink-ssh')
           }
         />
       </div>
@@ -934,19 +979,27 @@ export function ConnectionsSnapshotsScreen({
 
       <CreateSecretDialog
         open={secretDialogTarget !== null}
-        defaultPurpose="connection_credential"
+        defaultPurpose={isSshSecretDialog ? 'ssh_tunnel_credential' : 'connection_credential'}
         allowedPurposes={secretDialogAllowedPurposes}
-        title="New Credential Secret"
+        title={isSshSecretDialog ? 'New SSH Tunnel Secret' : 'New Credential Secret'}
         onClose={() => setSecretDialogTarget(null)}
         onCreated={(created) => {
           if (secretDialogTarget === 'add-connection') {
             connCrud.setAddSecretId(created.id);
           } else if (secretDialogTarget === 'edit-connection') {
             connCrud.setEditSecretId(created.id);
+          } else if (secretDialogTarget === 'add-connection-ssh') {
+            connCrud.setAddSshTunnelSecretId(created.id);
+          } else if (secretDialogTarget === 'edit-connection-ssh') {
+            connCrud.setEditSshTunnelSecretId(created.id);
           } else if (secretDialogTarget === 'add-sink') {
             sinkCrud.setAddSecretId(created.id);
           } else if (secretDialogTarget === 'edit-sink') {
             sinkCrud.setEditSecretId(created.id);
+          } else if (secretDialogTarget === 'add-sink-ssh') {
+            sinkCrud.setAddSshTunnelSecretId(created.id);
+          } else if (secretDialogTarget === 'edit-sink-ssh') {
+            sinkCrud.setEditSshTunnelSecretId(created.id);
           }
           setSecretDialogTarget(null);
         }}

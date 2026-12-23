@@ -369,14 +369,14 @@ function computeMockSecretUsedBy(secretId: string): SecretUsageRef[] {
   const secret = state.secrets.find((s) => s.id === secretId);
   const refs: SecretUsageRef[] = [
     ...state.connections
-      .filter((conn) => conn.secret_id === secretId)
+      .filter((conn) => conn.secret_id === secretId || conn.ssh_tunnel_secret_id === secretId)
       .map((conn) => ({
         resource_kind: 'connection',
         resource_id: conn.id,
         resource_name: conn.name,
       })),
     ...state.sinks
-      .filter((sink) => sink.secret_id === secretId)
+      .filter((sink) => sink.secret_id === secretId || sink.ssh_tunnel_secret_id === secretId)
       .map((sink) => ({
         resource_kind: 'sink',
         resource_id: sink.id,
@@ -1064,6 +1064,7 @@ const ALLOWED_CREDENTIAL_SECRET_PURPOSES = new Set([
   'sink_credential',
   'backup_cert',
   'connection_auth',
+  'ssh_tunnel_credential',
 ]);
 
 function allowedCredentialPurposesForTarget(
@@ -1101,6 +1102,91 @@ function assertAllowedConnectorSecret(
         : `secret_id references a secret whose purpose is not permitted for \`${connectorKind}\` credentials; expected one of ${expected}`,
     );
   }
+}
+
+function assertAllowedSshTunnelSecret(secretId: string, canReadKeys: boolean): void {
+  if (!UUID_RE.test(secretId)) {
+    throw validation('ssh_tunnel_secret_id must be a valid UUID');
+  }
+  const found = state.secrets.find((s) => s.id === secretId);
+  if (!found) {
+    throw validation(`ssh_tunnel_secret_id \`${secretId}\` does not reference an existing key`);
+  }
+  if (found.purpose !== 'ssh_tunnel_credential') {
+    throw validation(
+      canReadKeys
+        ? `ssh_tunnel_secret_id references a secret with purpose \`${found.purpose}\`; expected \`ssh_tunnel_credential\``
+        : 'ssh_tunnel_secret_id references a secret whose purpose is not `ssh_tunnel_credential`',
+    );
+  }
+}
+
+function buildMockSshTunnelStep(
+  cfg: Record<string, unknown>,
+  sshTunnelSecretId: string | null,
+  canReadKeys: boolean,
+): ProbeStepResult | null {
+  const method =
+    typeof cfg.ssh_tunnel_method === 'string' ? cfg.ssh_tunnel_method.trim().toLowerCase() : 'none';
+  if (method !== 'ssh_key' && method !== 'password') {
+    return null;
+  }
+  const host = typeof cfg.ssh_tunnel_host === 'string' ? cfg.ssh_tunnel_host.trim() : '';
+  const port =
+    cfg.ssh_tunnel_port === undefined || cfg.ssh_tunnel_port === null
+      ? 22
+      : Number(cfg.ssh_tunnel_port);
+  const fingerprint =
+    typeof cfg.ssh_tunnel_host_key_fingerprint === 'string'
+      ? cfg.ssh_tunnel_host_key_fingerprint.trim()
+      : '';
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535 || !fingerprint) {
+    return {
+      name: 'SSH Tunnel',
+      status: 'fatal',
+      message: 'SSH tunnel configuration is incomplete',
+      hint: 'Provide Tunnel Host, Tunnel Port, Tunnel User, and a pinned SHA256 host key fingerprint.',
+      latency_ms: 1,
+    };
+  }
+  if (!sshTunnelSecretId) {
+    return {
+      name: 'SSH Tunnel',
+      status: 'fatal',
+      message: 'SSH tunnel requires an `ssh_tunnel_secret_id`',
+      hint: 'Attach an envelope-encrypted SSH tunnel credential secret.',
+      latency_ms: 1,
+    };
+  }
+  const found = state.secrets.find((s) => s.id === sshTunnelSecretId);
+  if (!found || found.purpose !== 'ssh_tunnel_credential') {
+    return {
+      name: 'SSH Tunnel',
+      status: 'fatal',
+      message:
+        canReadKeys && found
+          ? `Secret \`${found.name}\` has purpose \`${found.purpose}\`; expected \`ssh_tunnel_credential\``
+          : 'Referenced SSH tunnel secret was not found or has an invalid purpose',
+      hint: 'Attach an SSH tunnel credential secret (private key or password).',
+      latency_ms: 1,
+    };
+  }
+  if (host.includes('unreachable')) {
+    return {
+      name: 'SSH Tunnel',
+      status: 'fatal',
+      message: `SSH handshake to ${host}:${port} timed out after 3000 ms`,
+      hint: 'Verify bastion reachability, firewall rules, and pinned host key fingerprint.',
+      latency_ms: 3000,
+    };
+  }
+  return {
+    name: 'SSH Tunnel',
+    status: 'pass',
+    message: `Connected to ${host}:${port}`,
+    hint: null,
+    latency_ms: 42,
+  };
 }
 
 function probeSecretStep(
@@ -1184,6 +1270,7 @@ function runMockConnectionProbe(
   config: unknown,
   secretId: string | null,
   canReadKeys = true,
+  sshTunnelSecretId: string | null = null,
 ): ConnectionTestResponse {
   const steps: ProbeStepResult[] = [];
   const cfg =
@@ -1307,7 +1394,26 @@ function runMockConnectionProbe(
       });
       const host = typeof cfg.host === 'string' ? cfg.host.trim() : '';
       const port = cfg.port === undefined || cfg.port === null ? 5432 : Number(cfg.port);
-      if (host.includes('unreachable')) {
+      const sshStep = buildMockSshTunnelStep(cfg, sshTunnelSecretId, canReadKeys);
+      if (sshStep) {
+        steps.push(sshStep);
+      }
+      if (sshStep?.status === 'fatal') {
+        steps.push({
+          name: 'TLS & Credentials',
+          status: 'skipped',
+          message: 'Skipped until SSH tunnel succeeds',
+          hint: null,
+          latency_ms: 0,
+        });
+        steps.push({
+          name: 'Read Access',
+          status: 'skipped',
+          message: 'Skipped until authentication succeeds',
+          hint: null,
+          latency_ms: 0,
+        });
+      } else if (host.includes('unreachable')) {
         steps.push({
           name: 'TLS & Credentials',
           status: 'fatal',
@@ -1387,6 +1493,7 @@ function runMockSinkProbe(
   objectStoreUrl: string | null,
   secretId: string | null,
   canReadKeys = true,
+  sshTunnelSecretId: string | null = null,
 ): ConnectionTestResponse {
   const steps: ProbeStepResult[] = [];
   const cfg =
@@ -1477,7 +1584,26 @@ function runMockSinkProbe(
     if (kind === 'clickhouse') {
       const endpoint = typeof cfg.endpoint === 'string' ? cfg.endpoint.trim() : '';
       const database = typeof cfg.database === 'string' ? cfg.database.trim() : 'default';
-      if (endpoint.includes('unreachable')) {
+      const sshStep = buildMockSshTunnelStep(cfg, sshTunnelSecretId, canReadKeys);
+      if (sshStep) {
+        steps.push(sshStep);
+      }
+      if (sshStep?.status === 'fatal') {
+        steps.push({
+          name: 'TLS & Credentials',
+          status: 'skipped',
+          message: 'Skipped until SSH tunnel succeeds',
+          hint: null,
+          latency_ms: 0,
+        });
+        steps.push({
+          name: 'Target Database',
+          status: 'skipped',
+          message: 'Skipped until authentication succeeds',
+          hint: null,
+          latency_ms: 0,
+        });
+      } else if (endpoint.includes('unreachable')) {
         steps.push({
           name: 'TLS & Credentials',
           status: 'fatal',
@@ -3111,12 +3237,19 @@ export const handlers: HttpHandler[] = [
           caller.permissions.includes('keys:read'),
         );
       }
+      if (body.ssh_tunnel_secret_id) {
+        assertAllowedSshTunnelSecret(
+          body.ssh_tunnel_secret_id,
+          caller.permissions.includes('keys:read'),
+        );
+      }
       const created = {
         id: nextMockId(MOCK_ID_KIND.connection),
         name: body.name.trim(),
         kind: body.kind.trim(),
         config: body.config ?? {},
         secret_id: body.secret_id ?? null,
+        ssh_tunnel_secret_id: body.ssh_tunnel_secret_id ?? null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -3166,6 +3299,17 @@ export const handlers: HttpHandler[] = [
         existing.secret_id = body.secret_id;
       } else {
         existing.secret_id = null;
+      }
+    }
+    if ('ssh_tunnel_secret_id' in body) {
+      if (body.ssh_tunnel_secret_id) {
+        assertAllowedSshTunnelSecret(
+          body.ssh_tunnel_secret_id,
+          caller.permissions.includes('keys:read'),
+        );
+        existing.ssh_tunnel_secret_id = body.ssh_tunnel_secret_id;
+      } else {
+        existing.ssh_tunnel_secret_id = null;
       }
     }
     await appendMockAuditEntry(state, {
@@ -3244,6 +3388,7 @@ export const handlers: HttpHandler[] = [
       body.config,
       body.secret_id ?? null,
       caller.permissions.includes('keys:read'),
+      body.ssh_tunnel_secret_id ?? null,
     );
   }),
   route('post', '/connections/{id}/test', ({ params, caller }) => {
@@ -3256,6 +3401,7 @@ export const handlers: HttpHandler[] = [
       conn.config,
       conn.secret_id ?? null,
       caller.permissions.includes('keys:read'),
+      conn.ssh_tunnel_secret_id ?? null,
     );
   }),
   route('get', '/sinks', ({ caller }) => {
@@ -3286,6 +3432,12 @@ export const handlers: HttpHandler[] = [
           caller.permissions.includes('keys:read'),
         );
       }
+      if (body.ssh_tunnel_secret_id) {
+        assertAllowedSshTunnelSecret(
+          body.ssh_tunnel_secret_id,
+          caller.permissions.includes('keys:read'),
+        );
+      }
       const created = {
         id: nextMockId(MOCK_ID_KIND.sink),
         name: body.name.trim(),
@@ -3293,6 +3445,7 @@ export const handlers: HttpHandler[] = [
         config: body.config ?? {},
         object_store_url: body.object_store_url ?? null,
         secret_id: body.secret_id ?? null,
+        ssh_tunnel_secret_id: body.ssh_tunnel_secret_id ?? null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -3352,6 +3505,17 @@ export const handlers: HttpHandler[] = [
         existing.secret_id = body.secret_id;
       } else {
         existing.secret_id = null;
+      }
+    }
+    if ('ssh_tunnel_secret_id' in body) {
+      if (body.ssh_tunnel_secret_id) {
+        assertAllowedSshTunnelSecret(
+          body.ssh_tunnel_secret_id,
+          caller.permissions.includes('keys:read'),
+        );
+        existing.ssh_tunnel_secret_id = body.ssh_tunnel_secret_id;
+      } else {
+        existing.ssh_tunnel_secret_id = null;
       }
     }
     await appendMockAuditEntry(state, {
@@ -3416,6 +3580,7 @@ export const handlers: HttpHandler[] = [
       body.object_store_url ?? null,
       body.secret_id ?? null,
       caller.permissions.includes('keys:read'),
+      body.ssh_tunnel_secret_id ?? null,
     );
   }),
   route('post', '/sinks/{id}/test', ({ params, caller }) => {
@@ -3429,6 +3594,7 @@ export const handlers: HttpHandler[] = [
       sink.object_store_url ?? null,
       sink.secret_id ?? null,
       caller.permissions.includes('keys:read'),
+      sink.ssh_tunnel_secret_id ?? null,
     );
   }),
   route('get', '/probe-jobs/{job_id}', ({ params, caller }) => {

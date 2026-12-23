@@ -17,6 +17,7 @@ pub(crate) mod local_path;
 pub mod post_job;
 pub mod probes;
 pub mod runner;
+pub mod ssh;
 pub mod subset;
 
 pub use client::{
@@ -42,6 +43,7 @@ pub use runner::{
     DEFAULT_BYTE_BUDGET, DEFAULT_CANCEL_GRACE_PERIOD, DEFAULT_CHANNEL_CAPACITY, WorkerConfig,
     WorkerRunner,
 };
+pub use ssh::{SshLoopbackForwarder, SshTunnelCredentials, SshTunnelError, SshTunnelSession};
 pub use subset::{
     DEFAULT_KEPT_KEY_MEMORY_BUDGET, FilterCombineMode, ForeignKeyFilterTransform, KeptKeyStore,
     MultiTableExecutionReport, RootSampleTransform, TableExecutionReport,

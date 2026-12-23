@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD as B64, STANDARD_NO_PAD as B64_NO_PAD};
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use unbak_core::{SecretBytes, Sensitive, Zeroizing};
@@ -70,9 +72,11 @@ const ALLOWED_WAREHOUSE_SCHEMES: &[&str] = &[
 const FORBIDDEN_CONFIG_CREDENTIAL_TOKENS: &[&str] = &[
     "password",
     "passwd",
+    "passphrase",
     "secret",
     "token",
     "private_key",
+    "ssh_key",
     "sas_token",
     "access_key",
     "api_key",
@@ -90,6 +94,7 @@ pub const ALLOWED_CREDENTIAL_SECRET_PURPOSES: &[&str] = &[
     "sink_credential",
     "backup_cert",
     "connection_auth",
+    "ssh_tunnel_credential",
 ];
 
 /// Returns `true` if `purpose` is in [`ALLOWED_CREDENTIAL_SECRET_PURPOSES`].
@@ -97,6 +102,17 @@ pub const ALLOWED_CREDENTIAL_SECRET_PURPOSES: &[&str] = &[
 pub fn is_allowed_credential_secret_purpose(purpose: &str) -> bool {
     let trimmed = purpose.trim();
     ALLOWED_CREDENTIAL_SECRET_PURPOSES.contains(&trimmed)
+}
+
+/// Explicit allow-list of secret `purpose` tags permitted for SSH bastion tunnel credentials
+/// (`ssh_tunnel_secret_id`, ADR 0008).
+pub const ALLOWED_SSH_TUNNEL_SECRET_PURPOSES: &[&str] = &["ssh_tunnel_credential"];
+
+/// Returns `true` if `purpose` is in [`ALLOWED_SSH_TUNNEL_SECRET_PURPOSES`].
+#[must_use]
+pub fn is_allowed_ssh_tunnel_secret_purpose(purpose: &str) -> bool {
+    let trimmed = purpose.trim();
+    ALLOWED_SSH_TUNNEL_SECRET_PURPOSES.contains(&trimmed)
 }
 
 /// Explicit allow-list of secret `purpose` tags permitted for outbound notification webhook
@@ -133,15 +149,32 @@ pub fn allowed_credential_secret_purposes_for_target(
         ProbeJobTargetKind::Connection => {
             if connector_kind.trim().eq_ignore_ascii_case("mssql-bak") {
                 &["connection_credential", "backup_cert", "connection_auth"]
+            } else if connector_kind.trim().eq_ignore_ascii_case("postgres") {
+                &[
+                    "connection_credential",
+                    "connection_auth",
+                    "ssh_tunnel_credential",
+                ]
             } else {
                 &["connection_credential", "connection_auth"]
             }
         }
-        ProbeJobTargetKind::Sink => &[
-            "connection_credential",
-            "sink_credential",
-            "connection_auth",
-        ],
+        ProbeJobTargetKind::Sink => {
+            if connector_kind.trim().eq_ignore_ascii_case("clickhouse") {
+                &[
+                    "connection_credential",
+                    "sink_credential",
+                    "connection_auth",
+                    "ssh_tunnel_credential",
+                ]
+            } else {
+                &[
+                    "connection_credential",
+                    "sink_credential",
+                    "connection_auth",
+                ]
+            }
+        }
     }
 }
 
@@ -175,6 +208,185 @@ pub fn is_server_generated_secret_purpose(purpose: &str) -> bool {
     SERVER_GENERATED_SECRET_PURPOSES.contains(&trimmed)
 }
 
+/// Authentication method for an optional per-connector SSH bastion tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshTunnelMethod {
+    /// Authenticate to the bastion using an envelope-encrypted SSH private key (PEM / OpenSSH).
+    SshKey,
+    /// Authenticate to the bastion using an envelope-encrypted SSH password.
+    Password,
+}
+
+impl SshTunnelMethod {
+    /// Canonical config string identifier (`"ssh_key"` or `"password"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SshKey => "ssh_key",
+            Self::Password => "password",
+        }
+    }
+}
+
+/// Validated non-secret SSH bastion tunnel configuration parsed from a connector `config` JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSshTunnelConfig {
+    /// Bastion authentication method (`ssh_key` or `password`).
+    pub method: SshTunnelMethod,
+    /// Bastion hostname or IP address.
+    pub host: String,
+    /// Bastion SSH TCP port (1..=65535, default 22).
+    pub port: u16,
+    /// Bastion SSH username.
+    pub user: String,
+    /// Canonical pinned OpenSSH SHA-256 host key fingerprint (`SHA256:<unpadded-base64>`).
+    pub host_key_fingerprint: String,
+    /// Raw 32-byte SHA-256 digest of the pinned bastion host public key.
+    pub host_key_fingerprint_bytes: [u8; 32],
+}
+
+/// Returns `true` if the connector target kind and engine support built-in SSH tunneling.
+#[must_use]
+pub fn connector_supports_ssh_tunnel(
+    target_kind: ProbeJobTargetKind,
+    connector_kind: &str,
+) -> bool {
+    matches!(
+        (
+            target_kind,
+            connector_kind.trim().to_ascii_lowercase().as_str()
+        ),
+        (ProbeJobTargetKind::Connection, "postgres") | (ProbeJobTargetKind::Sink, "clickhouse")
+    )
+}
+
+/// Parse and validate an OpenSSH SHA-256 host key fingerprint (`SHA256:<base64>`).
+///
+/// Accepts optional trailing `=` padding and normalizes to canonical unpadded `SHA256:<base64>`
+/// alongside the decoded 32-byte SHA-256 digest.
+pub fn parse_ssh_host_key_fingerprint(
+    raw: &str,
+) -> std::result::Result<(String, [u8; 32]), String> {
+    let trimmed = raw.trim();
+    let Some((prefix, b64_part)) = trimmed.split_once(':') else {
+        return Err(
+            "SSH `ssh_tunnel_host_key_fingerprint` must start with `SHA256:` followed by a base64 SHA-256 digest"
+                .to_owned(),
+        );
+    };
+    if !prefix.eq_ignore_ascii_case("sha256") || b64_part.is_empty() {
+        return Err(
+            "SSH `ssh_tunnel_host_key_fingerprint` must use `SHA256:<base64>` format".to_owned(),
+        );
+    }
+    let decoded = B64_NO_PAD
+        .decode(b64_part)
+        .or_else(|_| B64.decode(b64_part))
+        .map_err(|_| {
+            "SSH `ssh_tunnel_host_key_fingerprint` contains invalid base64 after `SHA256:`"
+                .to_owned()
+        })?;
+    let bytes: [u8; 32] = decoded.try_into().map_err(|_| {
+        "SSH `ssh_tunnel_host_key_fingerprint` must decode to a 32-byte SHA-256 digest".to_owned()
+    })?;
+    Ok((format!("SHA256:{}", B64_NO_PAD.encode(bytes)), bytes))
+}
+
+fn parse_ssh_tunnel_port(config: &serde_json::Value) -> std::result::Result<u16, String> {
+    match config.get("ssh_tunnel_port") {
+        None | Some(serde_json::Value::Null) => Ok(22),
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|&p| p >= 1)
+            .ok_or_else(|| {
+                "SSH `ssh_tunnel_port` must be an integer between 1 and 65535".to_owned()
+            }),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(22)
+            } else {
+                trimmed
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p >= 1)
+                    .ok_or_else(|| {
+                        "SSH `ssh_tunnel_port` must be an integer between 1 and 65535".to_owned()
+                    })
+            }
+        }
+        Some(_) => Err("SSH `ssh_tunnel_port` must be an integer between 1 and 65535".to_owned()),
+    }
+}
+
+/// Parse and validate optional SSH tunnel settings from a connector `config` JSON object.
+///
+/// Returns `Ok(None)` when `ssh_tunnel_method` is absent, null, empty, or `"none"`.
+/// Returns `Ok(Some(ParsedSshTunnelConfig))` when `ssh_tunnel_method` is `"ssh_key"` or
+/// `"password"` and all required bastion fields (`ssh_tunnel_host`, `ssh_tunnel_port`,
+/// `ssh_tunnel_user`, `ssh_tunnel_host_key_fingerprint`) are valid.
+pub fn parse_ssh_tunnel_config(
+    config: &serde_json::Value,
+) -> std::result::Result<Option<ParsedSshTunnelConfig>, String> {
+    let Some(obj) = config.as_object() else {
+        return Ok(None);
+    };
+    let raw_method = match obj.get("ssh_tunnel_method") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::String(s)) => s.trim().to_ascii_lowercase(),
+        Some(_) => {
+            return Err(
+                "SSH `ssh_tunnel_method` must be one of `none`, `ssh_key`, or `password`"
+                    .to_owned(),
+            );
+        }
+    };
+    let method = match raw_method.as_str() {
+        "" | "none" => return Ok(None),
+        "ssh_key" => SshTunnelMethod::SshKey,
+        "password" => SshTunnelMethod::Password,
+        _ => {
+            return Err(
+                "SSH `ssh_tunnel_method` must be one of `none`, `ssh_key`, or `password`"
+                    .to_owned(),
+            );
+        }
+    };
+    let host = config_trimmed_str(config, "ssh_tunnel_host").unwrap_or("");
+    if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(
+            "SSH tunnel requires a non-empty `ssh_tunnel_host` without whitespace or control characters"
+                .to_owned(),
+        );
+    }
+    let port = parse_ssh_tunnel_port(config)?;
+    let user = config_trimmed_str(config, "ssh_tunnel_user").unwrap_or("");
+    if user.is_empty() || user.chars().any(char::is_control) {
+        return Err(
+            "SSH tunnel requires a non-empty `ssh_tunnel_user` without control characters"
+                .to_owned(),
+        );
+    }
+    let raw_fp = config_trimmed_str(config, "ssh_tunnel_host_key_fingerprint").unwrap_or("");
+    if raw_fp.is_empty() {
+        return Err(
+            "SSH tunnel requires a pinned `ssh_tunnel_host_key_fingerprint` (`SHA256:<base64>`)"
+                .to_owned(),
+        );
+    }
+    let (host_key_fingerprint, host_key_fingerprint_bytes) =
+        parse_ssh_host_key_fingerprint(raw_fp)?;
+    Ok(Some(ParsedSshTunnelConfig {
+        method,
+        host: host.to_owned(),
+        port,
+        user: user.to_owned(),
+        host_key_fingerprint,
+        host_key_fingerprint_bytes,
+    }))
+}
+
 /// Canonical endpoint identity binding a credential secret to an authorized connector target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretTargetBinding {
@@ -193,6 +405,9 @@ pub struct SecretTargetBinding {
     /// Optional custom object-store endpoint origin (`endpoint`/`endpoint_url`) for storage-backed
     /// targets such as `mssql-bak` and `iceberg`.
     pub storage_endpoint: Option<String>,
+    /// Optional canonical SSH bastion binding (`bastion_host:bastion_port|fp=SHA256:...`) when
+    /// SSH tunneling is enabled on the connector.
+    pub ssh_tunnel: Option<String>,
 }
 
 fn normalize_binding_host(host: &str) -> String {
@@ -417,12 +632,31 @@ fn qualify_object_store_target(base_target: String, config: &serde_json::Value) 
     }
 }
 
+fn extract_ssh_tunnel_binding(config: &serde_json::Value) -> Option<Option<String>> {
+    match parse_ssh_tunnel_config(config) {
+        Ok(None) => Some(None),
+        Ok(Some(tunnel)) => {
+            let norm_host = normalize_binding_host(&tunnel.host);
+            if norm_host.is_empty() {
+                return None;
+            }
+            Some(Some(format!(
+                "{}|fp={}",
+                format_host_port(&norm_host, tunnel.port),
+                tunnel.host_key_fingerprint
+            )))
+        }
+        Err(_) => None,
+    }
+}
+
 /// Extract the canonical [`SecretTargetBinding`] for a connection or sink configuration.
 ///
 /// Matches the exact target-key precedence used by `unbak-worker` probes (`host`/`port`/`sslmode`,
 /// `url`/`endpoint`, `catalog_url`/`catalog_uri`, `uri`/`backup_uri`/`backup_path`/`path`,
-/// `endpoint`/`endpoint_url`, `account_name`, `region`) and fails closed (`None`) whenever
-/// required target fields are missing, malformed, or disagree across alias keys.
+/// `endpoint`/`endpoint_url`, `account_name`, `region`, and optional SSH bastion host/port/host
+/// key fingerprint) and fails closed (`None`) whenever required target fields are missing,
+/// malformed, or disagree across alias keys.
 #[must_use]
 pub fn extract_secret_target_binding(
     target_kind: ProbeJobTargetKind,
@@ -439,12 +673,14 @@ pub fn extract_secret_target_binding(
             }
             let port = normalize_postgres_port(config)?;
             let sslmode = normalize_postgres_sslmode(config)?;
+            let ssh_tunnel = extract_ssh_tunnel_binding(config)?;
             Some(SecretTargetBinding {
                 target_kind,
                 connector_kind: kind,
                 primary_target: format!("{}|sslmode={sslmode}", format_host_port(&host, port)),
                 secondary_target: None,
                 storage_endpoint: None,
+                ssh_tunnel,
             })
         }
         (ProbeJobTargetKind::Connection, "mssql-bak") => {
@@ -461,16 +697,19 @@ pub fn extract_secret_target_binding(
                 primary_target,
                 secondary_target: custom_endpoint.clone(),
                 storage_endpoint: custom_endpoint,
+                ssh_tunnel: None,
             })
         }
         (ProbeJobTargetKind::Sink, "clickhouse") => {
             let primary_target = resolve_consistent_http_origin(config, &["url", "endpoint"])??;
+            let ssh_tunnel = extract_ssh_tunnel_binding(config)?;
             Some(SecretTargetBinding {
                 target_kind,
                 connector_kind: kind,
                 primary_target,
                 secondary_target: None,
                 storage_endpoint: None,
+                ssh_tunnel,
             })
         }
         (ProbeJobTargetKind::Sink, "iceberg") => {
@@ -487,6 +726,7 @@ pub fn extract_secret_target_binding(
                 primary_target,
                 secondary_target,
                 storage_endpoint,
+                ssh_tunnel: None,
             })
         }
         _ => None,
@@ -526,10 +766,24 @@ pub fn target_endpoint_changed(
         "path",
         "account_name",
         "region",
+        "ssh_tunnel_method",
+        "ssh_tunnel_host",
+        "ssh_tunnel_user",
+        "ssh_tunnel_host_key_fingerprint",
     ] {
         if config_trimmed_str(existing_config, key) != config_trimmed_str(next_config, key) {
             return true;
         }
+    }
+    let ssh_port_changed = match (
+        parse_ssh_tunnel_port(existing_config),
+        parse_ssh_tunnel_port(next_config),
+    ) {
+        (Ok(a), Ok(b)) => a != b,
+        _ => true,
+    };
+    if ssh_port_changed {
+        return true;
     }
     let is_postgres = target_kind == ProbeJobTargetKind::Connection
         && existing_kind.trim().eq_ignore_ascii_case("postgres");

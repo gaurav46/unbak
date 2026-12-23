@@ -1,5 +1,5 @@
-import { useId, useState, type RefObject } from 'react';
-import { AlertTriangle, ChevronDown, ChevronRight, Loader2, X } from 'lucide-react';
+import { useId, useState, type ReactNode, type RefObject } from 'react';
+import { AlertTriangle, ChevronDown, ChevronRight, Loader2, ShieldCheck, X } from 'lucide-react';
 import { ApiClientError } from '../api/client';
 import type {
   Connection,
@@ -35,9 +35,26 @@ const SINK_KINDS = [
 
 const PG_SSL_MODES = ['require', 'verify-full', 'verify-ca', 'prefer', 'disable'] as const;
 
+export type SshTunnelMethod = 'none' | 'ssh_key' | 'password';
+
+const SSH_TUNNEL_METHODS: readonly { value: SshTunnelMethod; label: string }[] = [
+  { value: 'none', label: 'No Tunnel' },
+  { value: 'ssh_key', label: 'SSH Key Authentication' },
+  { value: 'password', label: 'Password Authentication' },
+];
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STORAGE_SCHEME_RE = /^(s3|s3a|gs|gcs|az|abfs|abfss|file):\/\//i;
 const HTTP_SCHEME_RE = /^https?:\/\//;
+const SSH_FINGERPRINT_RE = /^SHA256:[A-Za-z0-9+/=]{43,44}$/;
+
+function parseSshTunnelMethod(value: unknown): SshTunnelMethod {
+  if (typeof value !== 'string') return 'none';
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'ssh_key') return 'ssh_key';
+  if (normalized === 'password') return 'password';
+  return 'none';
+}
 
 function hasParentDirTraversal(input: string): boolean {
   if (input.includes('\\')) return true;
@@ -62,6 +79,12 @@ export interface ConnectionFormState {
   database: string;
   sslMode: string;
   secretId: string;
+  sshTunnelMethod: SshTunnelMethod;
+  sshTunnelHost: string;
+  sshTunnelPort: string;
+  sshTunnelUser: string;
+  sshTunnelHostKeyFingerprint: string;
+  sshTunnelSecretId: string;
   advancedJson: string;
 }
 
@@ -74,8 +97,22 @@ export interface SinkFormState {
   namespace: string;
   catalogUri: string;
   secretId: string;
+  sshTunnelMethod: SshTunnelMethod;
+  sshTunnelHost: string;
+  sshTunnelPort: string;
+  sshTunnelUser: string;
+  sshTunnelHostKeyFingerprint: string;
+  sshTunnelSecretId: string;
   advancedJson: string;
 }
+
+const SSH_TUNNEL_CONFIG_KEYS = [
+  'ssh_tunnel_method',
+  'ssh_tunnel_host',
+  'ssh_tunnel_port',
+  'ssh_tunnel_user',
+  'ssh_tunnel_host_key_fingerprint',
+] as const;
 
 const KNOWN_CONN_KEYS = new Set([
   'uri',
@@ -86,8 +123,15 @@ const KNOWN_CONN_KEYS = new Set([
   'port',
   'database',
   'sslmode',
+  ...SSH_TUNNEL_CONFIG_KEYS,
 ]);
-const KNOWN_SINK_KEYS = new Set(['endpoint', 'database', 'namespace', 'catalog_uri']);
+const KNOWN_SINK_KEYS = new Set([
+  'endpoint',
+  'database',
+  'namespace',
+  'catalog_uri',
+  ...SSH_TUNNEL_CONFIG_KEYS,
+]);
 
 /** Parse optional extra JSON fields from the Advanced JSON disclosure. Secrets never go here. */
 function parseAdvancedJson(text: string): {
@@ -130,6 +174,12 @@ export function emptyConnectionForm(kind: string = SOURCE_KINDS[0].value): Conne
     database: '',
     sslMode: PG_SSL_MODES[0],
     secretId: '',
+    sshTunnelMethod: 'none',
+    sshTunnelHost: '',
+    sshTunnelPort: '22',
+    sshTunnelUser: '',
+    sshTunnelHostKeyFingerprint: '',
+    sshTunnelSecretId: '',
     advancedJson: '',
   };
 }
@@ -152,12 +202,106 @@ export function connectionToForm(conn: Connection): ConnectionFormState {
     database: asString(cfg.database),
     sslMode: asString(cfg.sslmode) || PG_SSL_MODES[0],
     secretId: conn.secret_id ?? '',
+    sshTunnelMethod: parseSshTunnelMethod(cfg.ssh_tunnel_method),
+    sshTunnelHost: asString(cfg.ssh_tunnel_host),
+    sshTunnelPort:
+      typeof cfg.ssh_tunnel_port === 'number' || typeof cfg.ssh_tunnel_port === 'string'
+        ? String(cfg.ssh_tunnel_port)
+        : '22',
+    sshTunnelUser: asString(cfg.ssh_tunnel_user),
+    sshTunnelHostKeyFingerprint: asString(cfg.ssh_tunnel_host_key_fingerprint),
+    sshTunnelSecretId: conn.ssh_tunnel_secret_id ?? '',
     advancedJson: Object.keys(customConfig).length > 0 ? JSON.stringify(customConfig, null, 2) : '',
   };
 }
 
+type SshTunnelFieldKey =
+  | 'sshTunnelHost'
+  | 'sshTunnelPort'
+  | 'sshTunnelUser'
+  | 'sshTunnelHostKeyFingerprint'
+  | 'sshTunnelSecretId';
+
+interface SshTunnelFormFields {
+  sshTunnelMethod: SshTunnelMethod;
+  sshTunnelHost: string;
+  sshTunnelPort: string;
+  sshTunnelUser: string;
+  sshTunnelHostKeyFingerprint: string;
+  sshTunnelSecretId: string;
+}
+
+function validateAndApplySshTunnelConfig(
+  form: SshTunnelFormFields,
+  config: Record<string, unknown>,
+  opts: { validateUuid: boolean },
+  recordError: (field: SshTunnelFieldKey, message: string) => void,
+): string | null {
+  if (form.sshTunnelMethod === 'none') {
+    return null;
+  }
+  const host = form.sshTunnelHost.trim();
+  const portText = form.sshTunnelPort.trim() || '22';
+  const portNum = Number(portText);
+  const user = form.sshTunnelUser.trim();
+  const fingerprint = form.sshTunnelHostKeyFingerprint.trim();
+  const sshSecretId = form.sshTunnelSecretId.trim() || null;
+
+  let hasError = false;
+  if (!host) {
+    recordError('sshTunnelHost', 'Tunnel Host is required when SSH tunneling is enabled.');
+    hasError = true;
+  } else if (host.includes('://') || /\s/.test(host)) {
+    recordError('sshTunnelHost', 'Tunnel Host must be a bare hostname or IP address.');
+    hasError = true;
+  }
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    recordError('sshTunnelPort', 'Tunnel Port must be an integer between 1 and 65535.');
+    hasError = true;
+  }
+  if (!user) {
+    recordError('sshTunnelUser', 'Tunnel User is required when SSH tunneling is enabled.');
+    hasError = true;
+  }
+  if (!fingerprint) {
+    recordError(
+      'sshTunnelHostKeyFingerprint',
+      'Host Key Fingerprint (SHA256:...) is required to prevent MITM attacks.',
+    );
+    hasError = true;
+  } else if (!SSH_FINGERPRINT_RE.test(fingerprint)) {
+    recordError(
+      'sshTunnelHostKeyFingerprint',
+      'Host Key Fingerprint must be a pinned SHA256:<base64> fingerprint (from ssh-keyscan | ssh-keygen -lf -).',
+    );
+    hasError = true;
+  }
+  if (!sshSecretId) {
+    recordError(
+      'sshTunnelSecretId',
+      'SSH Tunnel Secret is required when SSH tunneling is enabled.',
+    );
+    hasError = true;
+  } else if (opts.validateUuid && !UUID_RE.test(sshSecretId)) {
+    recordError(
+      'sshTunnelSecretId',
+      'SSH Tunnel Secret ID must be a valid UUID (e.g. xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).',
+    );
+    hasError = true;
+  }
+
+  if (!hasError) {
+    config.ssh_tunnel_method = form.sshTunnelMethod;
+    config.ssh_tunnel_host = host;
+    config.ssh_tunnel_port = portNum;
+    config.ssh_tunnel_user = user;
+    config.ssh_tunnel_host_key_fingerprint = fingerprint;
+  }
+  return sshSecretId;
+}
+
 export type ConnectionFieldKey =
-  'name' | 'uri' | 'host' | 'port' | 'database' | 'advancedJson' | 'secretId';
+  'name' | 'uri' | 'host' | 'port' | 'database' | 'advancedJson' | 'secretId' | SshTunnelFieldKey;
 
 export type ConnectionFieldErrors = Partial<Record<ConnectionFieldKey, string>>;
 
@@ -169,6 +313,11 @@ export const CONNECTION_FIELD_ID_SUFFIX: Record<ConnectionFieldKey, string> = {
   database: 'database',
   advancedJson: 'advanced-json',
   secretId: 'secret',
+  sshTunnelHost: 'ssh-tunnel-host',
+  sshTunnelPort: 'ssh-tunnel-port',
+  sshTunnelUser: 'ssh-tunnel-user',
+  sshTunnelHostKeyFingerprint: 'ssh-tunnel-fingerprint',
+  sshTunnelSecretId: 'ssh-tunnel-secret',
 };
 
 export function validateAndBuildConnectionPayload(
@@ -182,6 +331,7 @@ export function validateAndBuildConnectionPayload(
   kind: string;
   config: Record<string, unknown>;
   secret_id: string | null;
+  ssh_tunnel_secret_id: string | null;
 } {
   const fieldErrors: ConnectionFieldErrors = {};
   let firstInvalidField: ConnectionFieldKey | undefined;
@@ -256,6 +406,11 @@ export function validateAndBuildConnectionPayload(
     }
   }
 
+  let sshTunnelSecretId: string | null = null;
+  if (form.kind === 'postgres') {
+    sshTunnelSecretId = validateAndApplySshTunnelConfig(form, config, opts, recordError);
+  }
+
   if (firstInvalidField) {
     return {
       error: fieldErrors[firstInvalidField],
@@ -265,10 +420,17 @@ export function validateAndBuildConnectionPayload(
       kind: form.kind,
       config: {},
       secret_id: fieldErrors.secretId ? null : secretId,
+      ssh_tunnel_secret_id: fieldErrors.sshTunnelSecretId ? null : sshTunnelSecretId,
     };
   }
 
-  return { name, kind: form.kind, config, secret_id: secretId };
+  return {
+    name,
+    kind: form.kind,
+    config,
+    secret_id: secretId,
+    ssh_tunnel_secret_id: sshTunnelSecretId,
+  };
 }
 
 export function emptySinkForm(kind: string = SINK_KINDS[0].value): SinkFormState {
@@ -281,6 +443,12 @@ export function emptySinkForm(kind: string = SINK_KINDS[0].value): SinkFormState
     namespace: '',
     catalogUri: '',
     secretId: '',
+    sshTunnelMethod: 'none',
+    sshTunnelHost: '',
+    sshTunnelPort: '22',
+    sshTunnelUser: '',
+    sshTunnelHostKeyFingerprint: '',
+    sshTunnelSecretId: '',
     advancedJson: '',
   };
 }
@@ -300,12 +468,28 @@ export function sinkToForm(sink: SinkRecord): SinkFormState {
     namespace: asString(cfg.namespace),
     catalogUri: asString(cfg.catalog_uri),
     secretId: sink.secret_id ?? '',
+    sshTunnelMethod: parseSshTunnelMethod(cfg.ssh_tunnel_method),
+    sshTunnelHost: asString(cfg.ssh_tunnel_host),
+    sshTunnelPort:
+      typeof cfg.ssh_tunnel_port === 'number' || typeof cfg.ssh_tunnel_port === 'string'
+        ? String(cfg.ssh_tunnel_port)
+        : '22',
+    sshTunnelUser: asString(cfg.ssh_tunnel_user),
+    sshTunnelHostKeyFingerprint: asString(cfg.ssh_tunnel_host_key_fingerprint),
+    sshTunnelSecretId: sink.ssh_tunnel_secret_id ?? '',
     advancedJson: Object.keys(customConfig).length > 0 ? JSON.stringify(customConfig, null, 2) : '',
   };
 }
 
 export type SinkFieldKey =
-  'name' | 'endpoint' | 'database' | 'objectStoreUrl' | 'namespace' | 'advancedJson' | 'secretId';
+  | 'name'
+  | 'endpoint'
+  | 'database'
+  | 'objectStoreUrl'
+  | 'namespace'
+  | 'advancedJson'
+  | 'secretId'
+  | SshTunnelFieldKey;
 
 export type SinkFieldErrors = Partial<Record<SinkFieldKey, string>>;
 
@@ -317,6 +501,11 @@ export const SINK_FIELD_ID_SUFFIX: Record<SinkFieldKey, string> = {
   namespace: 'namespace',
   advancedJson: 'advanced-json',
   secretId: 'secret',
+  sshTunnelHost: 'ssh-tunnel-host',
+  sshTunnelPort: 'ssh-tunnel-port',
+  sshTunnelUser: 'ssh-tunnel-user',
+  sshTunnelHostKeyFingerprint: 'ssh-tunnel-fingerprint',
+  sshTunnelSecretId: 'ssh-tunnel-secret',
 };
 
 export function validateAndBuildSinkPayload(
@@ -331,6 +520,7 @@ export function validateAndBuildSinkPayload(
   config: Record<string, unknown>;
   object_store_url: string | null;
   secret_id: string | null;
+  ssh_tunnel_secret_id: string | null;
 } {
   const fieldErrors: SinkFieldErrors = {};
   let firstInvalidField: SinkFieldKey | undefined;
@@ -398,6 +588,11 @@ export function validateAndBuildSinkPayload(
     }
   }
 
+  let sshTunnelSecretId: string | null = null;
+  if (form.kind === 'clickhouse') {
+    sshTunnelSecretId = validateAndApplySshTunnelConfig(form, config, opts, recordError);
+  }
+
   if (firstInvalidField) {
     return {
       error: fieldErrors[firstInvalidField],
@@ -408,6 +603,7 @@ export function validateAndBuildSinkPayload(
       config: {},
       object_store_url: null,
       secret_id: fieldErrors.secretId ? null : secretId,
+      ssh_tunnel_secret_id: fieldErrors.sshTunnelSecretId ? null : sshTunnelSecretId,
     };
   }
 
@@ -417,6 +613,7 @@ export function validateAndBuildSinkPayload(
     config,
     object_store_url: objectStoreUrl,
     secret_id: secretId,
+    ssh_tunnel_secret_id: sshTunnelSecretId,
   };
 }
 
@@ -425,9 +622,15 @@ const CONNECTOR_SECRET_PURPOSE_LABELS: Record<string, string> = {
   sink_credential: 'Sink credential',
   backup_cert: 'Backup / TDE certificate',
   connection_auth: 'Connection auth',
+  ssh_tunnel_credential: 'SSH tunnel credential',
 };
 
-const ALL_CONNECTOR_SECRET_PURPOSES = Object.keys(CONNECTOR_SECRET_PURPOSE_LABELS);
+const ALL_CONNECTOR_SECRET_PURPOSES = [
+  'connection_credential',
+  'sink_credential',
+  'backup_cert',
+  'connection_auth',
+];
 
 export function allowedConnectorSecretPurposes(
   targetKind: 'connection' | 'sink',
@@ -461,6 +664,10 @@ function SecretKeyField({
   keys,
   allowedPurposes = ALL_CONNECTOR_SECRET_PURPOSES,
   onCreateSecret,
+  label = 'Secret Key',
+  fallbackLabel = 'Secret ID (optional UUID)',
+  noneLabel = 'None (ambient credentials)',
+  hintText,
 }: {
   id: string;
   value: string;
@@ -471,6 +678,10 @@ function SecretKeyField({
   keys: readonly SecretRef[];
   allowedPurposes?: readonly string[];
   onCreateSecret?: () => void;
+  label?: string;
+  fallbackLabel?: string;
+  noneLabel?: string;
+  hintText?: ReactNode;
 }) {
   const allowedKeys = keys.filter((k) => allowedPurposes.includes(k.purpose));
   const selectedKey = value !== '' ? keys.find((k) => k.id === value) : undefined;
@@ -478,7 +689,7 @@ function SecretKeyField({
     selectedKey && !allowedPurposes.includes(selectedKey.purpose),
   );
   const hasUnknownSelectedKey = value !== '' && !selectedKey;
-  const hint = (
+  const hint = hintText ?? (
     <>
       Credentials are envelope-encrypted via Keys &amp; Secrets or{' '}
       <code className="font-mono">/api/keys</code> and never stored in config JSON.
@@ -492,7 +703,7 @@ function SecretKeyField({
     return (
       <div>
         <label htmlFor={id} className="block text-xs font-medium text-slate-700">
-          Secret Key
+          {label}
         </label>
         <div className="mt-1 flex items-center gap-2">
           <Select
@@ -503,7 +714,7 @@ function SecretKeyField({
             onChange={(e) => onChange(e.target.value)}
             className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-sm"
           >
-            <option value="">None (ambient credentials)</option>
+            <option value="">{noneLabel}</option>
             {allowedKeys.map((k) => (
               <option key={k.id} value={k.id}>
                 {k.name} ({CONNECTOR_SECRET_PURPOSE_LABELS[k.purpose] ?? k.purpose} · v{k.version})
@@ -511,8 +722,11 @@ function SecretKeyField({
             ))}
             {hasDisallowedSelectedKey && selectedKey && (
               <option value={selectedKey.id}>
-                ⚠ {selectedKey.name} ({selectedKey.purpose} · v{selectedKey.version} — not allowed
-                for connectors)
+                ⚠ {selectedKey.name} ({selectedKey.purpose} · v{selectedKey.version} —{' '}
+                {allowedPurposes.includes('ssh_tunnel_credential')
+                  ? 'not allowed for SSH tunnels'
+                  : 'not allowed for connectors'}
+                )
               </option>
             )}
             {hasUnknownSelectedKey && <option value={value}>{value}</option>}
@@ -540,20 +754,25 @@ function SecretKeyField({
             className="mt-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-800"
           >
             Selected key <span className="font-mono">{selectedKey.name}</span> has purpose{' '}
-            <span className="font-mono">{selectedKey.purpose}</span> and cannot be used as a
-            connector credential.{' '}
-            {allowedPurposes.includes('backup_cert')
-              ? 'Select a Connection credential or Backup / TDE certificate key.'
-              : 'Select a Connection credential key.'}
+            <span className="font-mono">{selectedKey.purpose}</span> and cannot be used as{' '}
+            {allowedPurposes.includes('ssh_tunnel_credential')
+              ? 'an SSH tunnel credential. Select an SSH tunnel credential key.'
+              : allowedPurposes.includes('backup_cert')
+                ? 'a connector credential. Select a Connection credential or Backup / TDE certificate key.'
+                : 'a connector credential. Select a Connection credential key.'}
           </p>
         ) : (
           <p
             id={hintId}
             className="mt-1.5 rounded-md border border-amber-200/80 bg-amber-50 px-2.5 py-1 text-[11px] text-amber-800"
           >
-            Credentials are envelope-encrypted via Keys &amp; Secrets or{' '}
-            <code className="font-mono">/api/keys</code>. Only connector credential keys can be
-            attached, and an Admin can create new credentials.
+            {hintText ?? (
+              <>
+                Credentials are envelope-encrypted via Keys &amp; Secrets or{' '}
+                <code className="font-mono">/api/keys</code>. Only connector credential keys can be
+                attached, and an Admin can create new credentials.
+              </>
+            )}
           </p>
         )}
       </div>
@@ -561,7 +780,7 @@ function SecretKeyField({
   }
 
   return (
-    <FormField id={id} label="Secret ID (optional UUID)" error={error} hint={hint}>
+    <FormField id={id} label={fallbackLabel} error={error} hint={hint}>
       {(controlProps) => (
         <TextInput
           {...controlProps}
@@ -573,6 +792,150 @@ function SecretKeyField({
         />
       )}
     </FormField>
+  );
+}
+
+function SshTunnelSection({
+  idPrefix,
+  value,
+  onChange,
+  fieldErrors = {},
+  canReadKeys,
+  canManageKeys,
+  keys,
+  onCreateSshTunnelSecret,
+}: {
+  idPrefix: string;
+  value: SshTunnelFormFields;
+  onChange: (patch: Partial<SshTunnelFormFields>) => void;
+  fieldErrors?: Partial<Record<SshTunnelFieldKey, string>>;
+  canReadKeys: boolean;
+  canManageKeys: boolean;
+  keys: readonly SecretRef[];
+  onCreateSshTunnelSecret?: () => void;
+}) {
+  const isEnabled = value.sshTunnelMethod !== 'none';
+
+  return (
+    <div className="rounded-lg border border-slate-200 bg-white/80 p-3.5 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <ShieldCheck className="h-3.5 w-3.5 text-indigo-600 shrink-0" aria-hidden="true" />
+          <span className="text-xs font-semibold text-slate-800">SSH Tunnel</span>
+        </div>
+        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600">
+          Bastion Routing
+        </span>
+      </div>
+
+      <FormField id={`${idPrefix}-ssh-tunnel-method`} label="SSH Tunnel Method">
+        {(controlProps) => (
+          <Select
+            {...controlProps}
+            value={value.sshTunnelMethod}
+            onChange={(e) => onChange({ sshTunnelMethod: parseSshTunnelMethod(e.target.value) })}
+            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
+          >
+            {SSH_TUNNEL_METHODS.map((method) => (
+              <option key={method.value} value={method.value}>
+                {method.label}
+              </option>
+            ))}
+          </Select>
+        )}
+      </FormField>
+
+      {isEnabled && (
+        <div className="space-y-3 pt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <FormField
+              id={`${idPrefix}-ssh-tunnel-host`}
+              label="Tunnel Host"
+              error={fieldErrors.sshTunnelHost}
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="text"
+                  required
+                  value={value.sshTunnelHost}
+                  onChange={(e) => onChange({ sshTunnelHost: e.target.value })}
+                  placeholder="bastion.prod.example.com"
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                />
+              )}
+            </FormField>
+            <FormField
+              id={`${idPrefix}-ssh-tunnel-port`}
+              label="Tunnel Port"
+              error={fieldErrors.sshTunnelPort}
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="text"
+                  inputMode="numeric"
+                  value={value.sshTunnelPort}
+                  onChange={(e) => onChange({ sshTunnelPort: e.target.value })}
+                  placeholder="22"
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                />
+              )}
+            </FormField>
+            <FormField
+              id={`${idPrefix}-ssh-tunnel-user`}
+              label="Tunnel User"
+              error={fieldErrors.sshTunnelUser}
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="text"
+                  required
+                  value={value.sshTunnelUser}
+                  onChange={(e) => onChange({ sshTunnelUser: e.target.value })}
+                  placeholder="unbak-tunnel"
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                />
+              )}
+            </FormField>
+            <FormField
+              id={`${idPrefix}-ssh-tunnel-fingerprint`}
+              label="Host Key Fingerprint"
+              error={fieldErrors.sshTunnelHostKeyFingerprint}
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="text"
+                  required
+                  value={value.sshTunnelHostKeyFingerprint}
+                  onChange={(e) => onChange({ sshTunnelHostKeyFingerprint: e.target.value })}
+                  placeholder="SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                />
+              )}
+            </FormField>
+          </div>
+
+          <SecretKeyField
+            id={`${idPrefix}-ssh-tunnel-secret`}
+            value={value.sshTunnelSecretId}
+            onChange={(sshTunnelSecretId) => onChange({ sshTunnelSecretId })}
+            error={fieldErrors.sshTunnelSecretId}
+            canReadKeys={canReadKeys}
+            canManageKeys={canManageKeys}
+            keys={keys}
+            allowedPurposes={['ssh_tunnel_credential']}
+            onCreateSecret={onCreateSshTunnelSecret}
+            label="SSH Tunnel Secret"
+            fallbackLabel="SSH Tunnel Secret ID (UUID)"
+            noneLabel="Select an SSH tunnel secret…"
+            hintText="SSH private keys and bastion passwords are envelope-encrypted (ADR 0008) and unwrapped only on unbak-worker."
+          />
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -650,6 +1013,7 @@ export function ConnectionStructuredFields({
   canManageKeys,
   keys,
   onCreateSecret,
+  onCreateSshTunnelSecret,
 }: {
   idPrefix: string;
   value: ConnectionFormState;
@@ -659,6 +1023,7 @@ export function ConnectionStructuredFields({
   canManageKeys: boolean;
   keys: readonly SecretRef[];
   onCreateSecret?: () => void;
+  onCreateSshTunnelSecret?: () => void;
 }) {
   return (
     <div className="space-y-3">
@@ -821,6 +1186,19 @@ export function ConnectionStructuredFields({
         </div>
       )}
 
+      {value.kind === 'postgres' && (
+        <SshTunnelSection
+          idPrefix={idPrefix}
+          value={value}
+          onChange={(patch) => onChange({ ...value, ...patch })}
+          fieldErrors={fieldErrors}
+          canReadKeys={canReadKeys}
+          canManageKeys={canManageKeys}
+          keys={keys}
+          onCreateSshTunnelSecret={onCreateSshTunnelSecret}
+        />
+      )}
+
       <AdvancedJsonDisclosure
         id={`${idPrefix}-advanced-json`}
         value={value.advancedJson}
@@ -853,6 +1231,7 @@ export function SinkStructuredFields({
   canManageKeys,
   keys,
   onCreateSecret,
+  onCreateSshTunnelSecret,
 }: {
   idPrefix: string;
   value: SinkFormState;
@@ -862,6 +1241,7 @@ export function SinkStructuredFields({
   canManageKeys: boolean;
   keys: readonly SecretRef[];
   onCreateSecret?: () => void;
+  onCreateSshTunnelSecret?: () => void;
 }) {
   return (
     <div className="space-y-3">
@@ -972,6 +1352,19 @@ export function SinkStructuredFields({
             )}
           </FormField>
         </div>
+      )}
+
+      {value.kind === 'clickhouse' && (
+        <SshTunnelSection
+          idPrefix={idPrefix}
+          value={value}
+          onChange={(patch) => onChange({ ...value, ...patch })}
+          fieldErrors={fieldErrors}
+          canReadKeys={canReadKeys}
+          canManageKeys={canManageKeys}
+          keys={keys}
+          onCreateSshTunnelSecret={onCreateSshTunnelSecret}
+        />
       )}
 
       <AdvancedJsonDisclosure
@@ -1253,15 +1646,34 @@ function resolveProbeDisplay(
             (step) => step.name !== 'Worker verification' && step.status !== 'skipped',
           );
     const displaySteps: DisplayProbeStep[] = [...baseSteps];
-    const hasTls = baseSteps.some((step) => step.name === 'TLS & Credentials');
-    if (!hasTls) {
+    const expectsSshTunnel = initial.steps.some((step) => step.name === 'SSH Tunnel');
+    const hasSshTunnel = baseSteps.some((step) => step.name === 'SSH Tunnel');
+    if (expectsSshTunnel && !hasSshTunnel) {
       displaySteps.push({
-        name: 'TLS & Credentials',
+        name: 'SSH Tunnel',
         status: 'running',
         message: activeWorkerId
-          ? `Worker ${activeWorkerId} is verifying TLS handshake and credentials...`
-          : 'Worker is verifying TLS handshake and credentials...',
+          ? `Worker ${activeWorkerId} is establishing the SSH bastion tunnel...`
+          : 'Worker is establishing the SSH bastion tunnel...',
       });
+    }
+    const hasTls = baseSteps.some((step) => step.name === 'TLS & Credentials');
+    if (!hasTls) {
+      if (expectsSshTunnel && !hasSshTunnel) {
+        displaySteps.push({
+          name: 'TLS & Credentials',
+          status: 'skipped',
+          message: 'Waiting for SSH Tunnel',
+        });
+      } else {
+        displaySteps.push({
+          name: 'TLS & Credentials',
+          status: 'running',
+          message: activeWorkerId
+            ? `Worker ${activeWorkerId} is verifying TLS handshake and credentials...`
+            : 'Worker is verifying TLS handshake and credentials...',
+        });
+      }
     }
     const hasStage2 = baseSteps.some((step) => WORKER_STAGE2_NAMES.has(step.name));
     if (!hasStage2) {
