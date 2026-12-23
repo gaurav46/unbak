@@ -94,6 +94,8 @@ interface NumericDraft {
   value: string;
 }
 
+const INVALID_LINK_GROUP_PRESET_ERROR = 'Fix the invalid link group before saving this preset.';
+
 function parseIntegerDraft(raw: string): number | null {
   const trimmed = raw.trim();
   if (!/^-?\d+$/.test(trimmed)) return null;
@@ -175,7 +177,7 @@ export function TransformPresetDrawer({
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
   const [payloadPreviewOpen, setPayloadPreviewOpen] = useState(true);
   const [invalidLinkGroupDraft, setInvalidLinkGroupDraft] = useState<{
-    column: string;
+    source: string;
     value: string;
   } | null>(null);
 
@@ -221,14 +223,22 @@ export function TransformPresetDrawer({
   }, [effectiveConfirmingDelete]);
 
   const params = columnRule.transform_params ?? null;
+  const gModeKey = generalizeModeKey(params?.mode);
+  const cTypeKey = castTypeKey(params?.target_type);
+  const draftSourceKey = `${tableRule.schema_name}.${tableRule.table_name}.${columnRule.column}:${columnRule.action}:${columnRule.preset_id ?? ''}:${gModeKey}:${cTypeKey}`;
+
   const activeLinkGroup = columnRule.action === 'fake' ? params?.link_group?.trim() || null : null;
   const activeInvalidLinkGroup =
-    invalidLinkGroupDraft && invalidLinkGroupDraft.column === columnRule.column
+    columnRule.action === 'fake' &&
+    invalidLinkGroupDraft &&
+    invalidLinkGroupDraft.source === draftSourceKey
       ? invalidLinkGroupDraft.value
       : null;
   const linkGroupInputValue = activeInvalidLinkGroup ?? params?.link_group ?? '';
   const linkGroupError =
     activeInvalidLinkGroup !== null ? validateLinkGroupName(activeInvalidLinkGroup) : null;
+  const hasActiveLinkGroupError = columnRule.action === 'fake' && linkGroupError !== null;
+  const formPresetError = hasActiveLinkGroupError ? INVALID_LINK_GROUP_PRESET_ERROR : presetError;
 
   const existingLinkGroups = useMemo(() => {
     const groups = new Set<string>();
@@ -293,8 +303,6 @@ export function TransformPresetDrawer({
       columnRule.classification === 'free_text_possible_phi');
   const maxKeepLast = isLowerEnvPhiDirect ? 4 : 8;
 
-  const gModeKey = generalizeModeKey(params?.mode);
-  const cTypeKey = castTypeKey(params?.target_type);
   const currentBucketWidth =
     params?.mode && typeof params.mode === 'object' && 'bucket' in params.mode
       ? params.mode.bucket
@@ -310,7 +318,6 @@ export function TransformPresetDrawer({
       ? params.target_type.fixed_size_binary
       : 16;
 
-  const draftSourceKey = `${tableRule.schema_name}.${tableRule.table_name}.${columnRule.column}:${columnRule.preset_id ?? ''}:${gModeKey}:${cTypeKey}`;
   const displayedBucketWidth =
     bucketWidthDraft && bucketWidthDraft.source === draftSourceKey
       ? bucketWidthDraft.value
@@ -333,6 +340,11 @@ export function TransformPresetDrawer({
     setPrecisionDraft(null);
     setScaleDraft(null);
     setFixedLenDraft(null);
+  };
+
+  const clearInvalidLinkGroupDraft = () => {
+    setInvalidLinkGroupDraft(null);
+    setPresetError((prev) => (prev === INVALID_LINK_GROUP_PRESET_ERROR ? null : prev));
   };
 
   const resolvePendingNumericParams = (): TransformParams | null => {
@@ -427,6 +439,7 @@ export function TransformPresetDrawer({
     setPresetFormMode(null);
     setIsConfirmingDelete(false);
     clearNumericDrafts();
+    clearInvalidLinkGroupDraft();
     if (!presetId) {
       onUpdateColumn({ preset_id: null });
       return;
@@ -450,6 +463,7 @@ export function TransformPresetDrawer({
   const handleActionChange = (nextAction: ColumnAction) => {
     setIsConfirmingDelete(false);
     clearNumericDrafts();
+    clearInvalidLinkGroupDraft();
     onUpdateColumn(applyRuleActionChange(columnRule, nextAction));
   };
 
@@ -472,6 +486,10 @@ export function TransformPresetDrawer({
 
   const handlePresetFormSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (hasActiveLinkGroupError) {
+      setPresetError(INVALID_LINK_GROUP_PRESET_ERROR);
+      return;
+    }
     const resolvedParams = resolvePendingNumericParams();
     clearNumericDrafts();
     const cleanedParams = sanitizeTransformParamsForAction(columnRule.action, resolvedParams);
@@ -990,9 +1008,9 @@ export function TransformPresetDrawer({
                 />
               </label>
             </div>
-            {presetError && (
+            {formPresetError && (
               <p role="alert" className="text-xs text-rose-700">
-                {presetError}
+                {formPresetError}
               </p>
             )}
             <div className="flex items-center justify-end gap-2 pt-1">
@@ -1013,7 +1031,9 @@ export function TransformPresetDrawer({
               </OutlinedButton>
               <ActionButton
                 type="submit"
-                disabled={createPreset.isPending || updatePreset.isPending}
+                disabled={
+                  createPreset.isPending || updatePreset.isPending || hasActiveLinkGroupError
+                }
                 className="rounded-md px-2.5 py-1 text-xs"
               >
                 {presetFormMode === 'edit' ? 'Save changes' : 'Create preset'}
@@ -1201,16 +1221,16 @@ export function TransformPresetDrawer({
                       const raw = e.target.value;
                       const trimmed = raw.trim();
                       if (!trimmed) {
-                        setInvalidLinkGroupDraft(null);
+                        clearInvalidLinkGroupDraft();
                         updateParams({ ...params, link_group: undefined });
                         return;
                       }
                       if (validateLinkGroupName(trimmed) === null) {
-                        setInvalidLinkGroupDraft(null);
+                        clearInvalidLinkGroupDraft();
                         updateParams({ ...params, link_group: trimmed });
                       } else {
                         setInvalidLinkGroupDraft({
-                          column: columnRule.column,
+                          source: draftSourceKey,
                           value: raw,
                         });
                       }
@@ -1221,7 +1241,7 @@ export function TransformPresetDrawer({
                     <button
                       type="button"
                       onClick={() => {
-                        setInvalidLinkGroupDraft(null);
+                        clearInvalidLinkGroupDraft();
                         updateParams({ ...params, link_group: undefined });
                       }}
                       aria-label="Clear link group"

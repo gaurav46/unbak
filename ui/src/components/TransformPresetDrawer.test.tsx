@@ -972,4 +972,305 @@ describe('TransformPresetDrawer', () => {
     expect(moveCall?.transform_params?.path_rules?.[0]?.path).toBe('$.patient.dob');
     expect(moveCall?.transform_params?.path_rules?.[1]?.path).toBe('$.patient.ssn');
   });
+
+  it('clears invalid link_group drafts on preset and action changes without reviving stale errors', async () => {
+    const user = userEvent.setup();
+    const fakePreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000403',
+      name: 'Household Identity Name',
+      description: 'Coherent synthetic household first name',
+      action: 'fake',
+      key_name: 'patient-token-key',
+      transform_params: { kind: 'first_name', link_group: 'household_identity' },
+      built_in: false,
+      created_by: 'casey.admin',
+      created_at: '2026-04-01T00:00:00Z',
+      updated_at: '2026-04-01T00:00:00Z',
+    };
+
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'first_name',
+        action: 'fake',
+        classification: 'phi.direct',
+        key_name: 'patient-token-key',
+        transform_params: { kind: 'first_name', link_group: 'patient_identity' },
+      },
+      initialPresets: [...SAMPLE_PRESETS, fakePreset],
+    });
+
+    const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    const linkGroupInput = within(dialog).getByLabelText('Link group');
+    expect(linkGroupInput).toHaveValue('patient_identity');
+
+    // Type an invalid link group.
+    await user.clear(linkGroupInput);
+    await user.click(linkGroupInput);
+    await user.paste('patient identity!');
+    expect(linkGroupInput).toHaveValue('patient identity!');
+    expect(
+      within(dialog).getByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).toBeInTheDocument();
+
+    // Selecting a preset clears the stale invalid draft and shows the preset's link_group.
+    await user.selectOptions(
+      within(dialog).getByRole('combobox', { name: 'Workspace preset' }),
+      fakePreset.id,
+    );
+    expect(linkGroupInput).toHaveValue('household_identity');
+    expect(
+      within(dialog).queryByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).not.toBeInTheDocument();
+
+    // Enter an invalid draft again, switch away from fake, and switch back to fake.
+    await user.clear(linkGroupInput);
+    await user.click(linkGroupInput);
+    await user.paste('bad group!');
+    expect(
+      within(dialog).getByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).toBeInTheDocument();
+
+    const actionSelect = within(dialog).getByRole('combobox', { name: 'Action' });
+    await user.selectOptions(actionSelect, 'tokenize');
+    expect(within(dialog).queryByLabelText('Link group')).not.toBeInTheDocument();
+
+    await user.selectOptions(actionSelect, 'fake');
+    const restoredInput = within(dialog).getByLabelText('Link group');
+    expect(restoredInput).toHaveValue('');
+    expect(
+      within(dialog).queryByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it('blocks preset creation and updates while a link_group validation error is active', async () => {
+    const user = userEvent.setup();
+    const createSpy = vi.fn();
+    const updateSpy = vi.fn();
+
+    const customFakePreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000404',
+      name: 'Patient Name Synthetic',
+      description: 'Coherent synthetic name',
+      action: 'fake',
+      key_name: 'patient-token-key',
+      transform_params: { kind: 'first_name', link_group: 'patient_identity' },
+      built_in: false,
+      created_by: 'casey.admin',
+      created_at: '2026-04-01T00:00:00Z',
+      updated_at: '2026-04-01T00:00:00Z',
+    };
+
+    server.use(
+      http.post(`${API_BASE}/transform-presets`, async ({ request }) => {
+        const body = (await request.json()) as {
+          name: string;
+          description?: string;
+          action: string;
+          key_name?: string | null;
+          transform_params?: unknown;
+        };
+        createSpy(body);
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-0000-0000-000000000498',
+            name: body.name,
+            description: body.description ?? '',
+            action: body.action,
+            key_name: body.key_name ?? null,
+            transform_params: body.transform_params ?? null,
+            built_in: false,
+            created_by: 'casey.admin',
+            created_at: '2026-04-01T00:00:00Z',
+            updated_at: '2026-04-01T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+      http.patch(`${API_BASE}/transform-presets/:id`, async ({ params, request }) => {
+        const body = (await request.json()) as {
+          name: string;
+          description?: string;
+          action: string;
+          key_name?: string | null;
+          transform_params?: unknown;
+        };
+        updateSpy(params.id, body);
+        return HttpResponse.json({
+          id: String(params.id),
+          name: body.name,
+          description: body.description ?? '',
+          action: body.action,
+          key_name: body.key_name ?? null,
+          transform_params: body.transform_params ?? null,
+          built_in: false,
+          created_by: 'casey.admin',
+          created_at: '2026-04-01T00:00:00Z',
+          updated_at: '2026-04-01T00:00:00Z',
+        });
+      }),
+    );
+
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'first_name',
+        action: 'fake',
+        classification: 'phi.direct',
+        key_name: 'patient-token-key',
+        preset_id: customFakePreset.id,
+        transform_params: { kind: 'first_name', link_group: 'patient_identity' },
+      },
+      initialPresets: [...SAMPLE_PRESETS, customFakePreset],
+    });
+
+    const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    const linkGroupInput = within(dialog).getByLabelText('Link group');
+
+    // Open Edit preset form, enter an invalid link group, and verify update is blocked.
+    await user.click(within(dialog).getByRole('button', { name: /edit preset patient name/i }));
+    fireEvent.change(linkGroupInput, { target: { value: 'patient identity!' } });
+    const editForm = within(dialog).getByTestId('preset-save-form');
+    expect(within(editForm).getByRole('alert')).toHaveTextContent(
+      'Fix the invalid link group before saving this preset.',
+    );
+    expect(within(editForm).getByRole('button', { name: /save changes/i })).toBeDisabled();
+    fireEvent.submit(editForm);
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // Cancel edit and open Save as preset; creation must also be blocked.
+    await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
+    await user.click(within(dialog).getByRole('button', { name: /save as preset/i }));
+    const saveForm = within(dialog).getByTestId('preset-save-form');
+    const nameInput = within(saveForm).getByRole('textbox', { name: 'Preset name' });
+    await user.click(nameInput);
+    await user.paste('Blocked Preset');
+
+    expect(within(saveForm).getByRole('alert')).toHaveTextContent(
+      'Fix the invalid link group before saving this preset.',
+    );
+    const createBtn = within(saveForm).getByRole('button', { name: /create preset/i });
+    expect(createBtn).toBeDisabled();
+    fireEvent.submit(saveForm);
+    expect(createSpy).not.toHaveBeenCalled();
+
+    // Fixing the link group clears the error, re-enables Create preset, and persists the new value.
+    await user.clear(linkGroupInput);
+    await user.click(linkGroupInput);
+    await user.paste('patient_identity_v2');
+    expect(within(saveForm).queryByRole('alert')).not.toBeInTheDocument();
+    expect(createBtn).toBeEnabled();
+
+    await user.click(createBtn);
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(createSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'Blocked Preset',
+        action: 'fake',
+        transform_params: { kind: 'first_name', link_group: 'patient_identity_v2' },
+      }),
+    );
+  });
+
+  it('isolates invalid link_group drafts across tables with identical column names', async () => {
+    const user = userEvent.setup();
+
+    function MultiTableHarness() {
+      const [activeTable, setActiveTable] = useState<'Patients' | 'Providers'>('Patients');
+      const [rulesByTable, setRulesByTable] = useState<
+        Record<'Patients' | 'Providers', PolicyColumnRule>
+      >({
+        Patients: {
+          column: 'first_name',
+          action: 'fake',
+          classification: 'phi.direct',
+          key_name: 'patient-token-key',
+          transform_params: { kind: 'first_name', link_group: 'patient_identity' },
+        },
+        Providers: {
+          column: 'first_name',
+          action: 'fake',
+          classification: 'phi.direct',
+          key_name: 'patient-token-key',
+          transform_params: { kind: 'first_name', link_group: 'provider_identity' },
+        },
+      });
+
+      const columnRule = rulesByTable[activeTable];
+      const tableRule: PolicyTableRule = {
+        schema_name: 'dbo',
+        table_name: activeTable,
+        entity_type: activeTable === 'Patients' ? 'patient' : 'provider',
+        entity_key_column: 'id',
+        columns: [columnRule],
+        rows: [],
+      };
+
+      return (
+        <div>
+          <button
+            type="button"
+            onClick={() =>
+              setActiveTable((prev) => (prev === 'Patients' ? 'Providers' : 'Patients'))
+            }
+          >
+            Switch table
+          </button>
+          <TransformPresetDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId={SNAP_CLINICAL_FULL}
+            environment="lower-env"
+            tableRule={tableRule}
+            columnRule={columnRule}
+            presets={SAMPLE_PRESETS}
+            editable
+            canAuthor
+            canPreview={false}
+            onUpdateColumn={(patch) =>
+              setRulesByTable((prev) => ({
+                ...prev,
+                [activeTable]: { ...prev[activeTable], ...patch },
+              }))
+            }
+            onClose={vi.fn()}
+          />
+        </div>
+      );
+    }
+
+    const queryClient = createQueryClient();
+    const session = issueMockSession('casey.admin');
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <MultiTableHarness />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    const linkGroupInput = within(dialog).getByLabelText('Link group');
+    expect(linkGroupInput).toHaveValue('patient_identity');
+
+    // Enter an invalid draft on dbo.Patients.first_name.
+    await user.clear(linkGroupInput);
+    await user.click(linkGroupInput);
+    await user.paste('patient identity!');
+    expect(
+      within(dialog).getByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).toBeInTheDocument();
+
+    // Switch to dbo.Providers.first_name without remounting the drawer.
+    fireEvent.click(screen.getByRole('button', { name: /switch table/i }));
+    expect(within(dialog).getByLabelText('Link group')).toHaveValue('provider_identity');
+    expect(
+      within(dialog).queryByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).not.toBeInTheDocument();
+
+    // Save as preset is not blocked on dbo.Providers.first_name.
+    await user.click(within(dialog).getByRole('button', { name: /save as preset/i }));
+    const saveForm = within(dialog).getByTestId('preset-save-form');
+    expect(within(saveForm).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(saveForm).getByRole('button', { name: /create preset/i })).toBeEnabled();
+  });
 });
