@@ -34,7 +34,7 @@ Sync commit: `d5a316cfd54d8274c4c723e3ba6682b07335e1046b0764ed0bd3e7443e9db067`
 | Helper projection | Row-rule referenced columns and `DateShift`/`Fake` entity keys join `helper_cols`. Helpers that are not output columns are appended to `selection.projection` and listed in `hidden_columns`. |
 | Truncate | `TableMode::Truncate` projects only output columns and leaves `hidden_columns` empty, even if a row rule names another column. |
 | Transform emit | `DeidTransform::apply_inner_impl` builds the output batch only from `plan.output_columns`, so hidden helpers are not emitted. |
-| Row exclusion | `apply_exclusions` drops rows matching any `exclude_predicates` entry. |
+| Row exclusion | `apply_exclusions` drops rows matching any `exclude_predicates` entry. The checker requires exactly one surviving row and that it is the non-matching fixture row (`id = 2`), not merely that one row remains. |
 | Lower-env keep | `enforce_lower_env_rule` rejects `Keep` on `PhiDirect` `ssn`, including a `ConditionalColumn` override. |
 
 Move the sync commit forward only after you confirm that this table and `src/main.rs` still describe the code at the new commit.
@@ -45,7 +45,7 @@ Move the sync commit forward only after you confirm that this table and `src/mai
 - Every listing of those four columns as omit / `Keep` / `Drop` / `Null` (256 listings) × three row-rule shapes: none, `ExcludeWhen status = 'dropme'`, `ExcludeWhen ssn = 'SYN-SSN-AAA'`. That is 768 compiles: 720 succeed and 48 fail because every column is omitted or `Drop`.
 - Environment `prod-analytics` for the enumeration so `Keep` on `ssn` is legal. Separate cases cover `lower-env` `Keep` on `ssn` and a `ConditionalColumn` `Keep` on `ssn`.
 - Dedicated cases: `DateShift` on `dob` with unlisted `patient_id` helper and unlisted `ssn`; `Truncate`; `ConditionalColumn` that reads unlisted `ssn` to null `status`.
-- Synthetic values only (`SYN-SSN-AAA` / `SYN-SSN-BBB`). Transform inputs contain only the compiled projection.
+- Synthetic values only (`SYN-SSN-AAA` / `SYN-SSN-BBB`). Transform inputs contain only the compiled projection. Exclusion cases use two rows: the matching row is first (`status = dropme` / `ssn = SYN-SSN-AAA`, `id = 1`) and the surviving row is second (`id = 2`).
 - A helper named by a row rule or entity binding is an authorized **read**. The property forbids emitting it unless it is also an allow-listed non-`Drop` output column.
 - `compile_preview`, `compile_policy` FK subsetting extras, JSON/XML path masks, and source decoders are out of scope.
 

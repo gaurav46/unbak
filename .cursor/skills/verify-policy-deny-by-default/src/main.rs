@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use arrow_array::{Date32Array, Int32Array, RecordBatch, StringArray};
+use arrow_array::{Array, Date32Array, Int32Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use unbak_core::{
@@ -255,22 +255,125 @@ async fn check_transform(
             fail(format!("{label}: hidden `{hidden}` survived transform"));
         }
     }
-    if ri == 1 && out.num_rows() != 1 {
+    if ri == 1 || ri == 2 {
+        assert_surviving_non_matching_row(label, choices, ri, &plan, &out).await;
+    }
+    if ri == 2 && !allowed_output(choices).contains("ssn") && out.schema().index_of("ssn").is_ok() {
+        fail(format!("{label}: ssn emitted after helper-only projection"));
+    }
+}
+
+fn kept_row_value(name: &str) -> &str {
+    match name {
+        "ssn" => "SYN-SSN-BBB",
+        "status" => "keepme",
+        "notes" => "n2",
+        other => other,
+    }
+}
+
+fn assert_keep_column_is_surviving_row(
+    label: &str,
+    plan: &unbak_policy::CompiledTablePlan,
+    out: &RecordBatch,
+) -> bool {
+    let mut identified = false;
+    for col in &plan.output_columns {
+        if !matches!(col.rule, ColumnRule::Keep) {
+            continue;
+        }
+        identified = true;
+        let idx = out
+            .schema()
+            .index_of(&col.name)
+            .unwrap_or_else(|_| fail(format!("{label}: kept column `{}` missing", col.name)));
+        if col.name == "id" {
+            let arr = out
+                .column(idx)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap_or_else(|| fail(format!("{label}: id column is not Int32")));
+            if arr.is_null(0) || arr.value(0) != 2 {
+                fail(format!(
+                    "{label}: surviving row is not the non-matching fixture row (id={})",
+                    if arr.is_null(0) {
+                        "null".to_owned()
+                    } else {
+                        arr.value(0).to_string()
+                    }
+                ));
+            }
+        } else {
+            let arr = out
+                .column(idx)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap_or_else(|| fail(format!("{label}: `{}` column is not Utf8", col.name)));
+            let expected = kept_row_value(&col.name);
+            if arr.is_null(0) || arr.value(0) != expected {
+                fail(format!(
+                    "{label}: surviving `{}` is not the non-matching fixture value",
+                    col.name
+                ));
+            }
+        }
+    }
+    identified
+}
+
+async fn assert_surviving_non_matching_row(
+    label: &str,
+    choices: [ListChoice; 4],
+    ri: usize,
+    plan: &unbak_policy::CompiledTablePlan,
+    out: &RecordBatch,
+) {
+    let predicate = if ri == 1 {
+        "status = 'dropme'"
+    } else {
+        "ssn = 'SYN-SSN-AAA'"
+    };
+    if out.num_rows() != 1 {
         fail(format!(
-            "{label}: ExcludeWhen status = 'dropme' left {} rows",
+            "{label}: ExcludeWhen {predicate} left {} rows",
             out.num_rows()
         ));
     }
-    if ri == 2 {
-        if out.num_rows() != 1 {
-            fail(format!(
-                "{label}: ExcludeWhen ssn = 'SYN-SSN-AAA' left {} rows",
-                out.num_rows()
-            ));
-        }
-        if !allowed_output(choices).contains("ssn") && out.schema().index_of("ssn").is_ok() {
-            fail(format!("{label}: ssn emitted after helper-only projection"));
-        }
+    if assert_keep_column_is_surviving_row(label, plan, out) {
+        return;
+    }
+
+    // All emitted columns are Null, so identify the surviving row with an auxiliary Keep of `id`.
+    let mut identity_choices = choices;
+    identity_choices[0] = ListChoice::Keep;
+    let rules = vec![RowRule::ExcludeWhen(
+        RowPredicate::parse(predicate).expect("pred"),
+    )];
+    let identity_plan = PolicyCompiler::compile(
+        &spec(
+            identity_choices,
+            rules,
+            PolicyState::Approved,
+            EnvironmentTag::ProdAnalytics,
+        ),
+        &catalog(),
+        &classifications(),
+    )
+    .unwrap_or_else(|e| fail(format!("{label}: identity compile {e}")));
+    let xform = DeidTransform::from_plan(identity_plan.clone(), &SyntheticKeys)
+        .await
+        .unwrap_or_else(|e| fail(format!("{label}: identity from_plan {e}")));
+    let identity_out = xform
+        .apply(batch_for(&identity_plan))
+        .unwrap_or_else(|e| fail(format!("{label}: identity apply {e}")));
+    if identity_out.num_rows() != 1 {
+        fail(format!(
+            "{label}: identity ExcludeWhen {predicate} left {} rows",
+            identity_out.num_rows()
+        ));
+    }
+    if !assert_keep_column_is_surviving_row(label, &identity_plan, &identity_out) {
+        fail(format!("{label}: identity plan emitted no Keep column"));
     }
 }
 
