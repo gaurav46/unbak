@@ -58,8 +58,9 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   partitions (`POST /api/worker/lease`). During discovery,
   `unbak-worker` reads local sources (`source-mssql-bak`), samples rows under
   [`unbak_core::ByteBudget`] permits, runs `unbak-classify` + `SampleMasker` (with
-  `execute_discovery_job` and `discover_and_classify_source` loading dispatched
-  `custom_rule_packs` alongside `RulePack::hipaa_18()` and `RulePack::secrets()`), periodically
+  `execute_discovery_job_with_options` and `discover_and_classify_source_with_concurrency` loading
+  dispatched `custom_rule_packs` alongside `RulePack::hipaa_18()` and `RulePack::secrets()`),
+  periodically
   renews leases via `POST /api/worker/discovery/{job_id}/heartbeat`, releases leases cleanly on
   graceful shutdown without marking jobs failed, and posts only catalog metadata and masked sample
   previews back to `unbak-server`.
