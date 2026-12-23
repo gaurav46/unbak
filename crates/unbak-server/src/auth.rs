@@ -82,11 +82,6 @@ impl AuthUser {
         self.profile.roles.iter().any(|r| r == role_name)
     }
 
-    /// Returns `true` if the user holds at least one built-in role in `allowed`.
-    pub fn has_any_role(&self, allowed: &[Role]) -> bool {
-        allowed.iter().any(|r| self.has_role(*r))
-    }
-
     /// Returns `true` if the user's resolved effective permission set includes `perm`.
     pub fn has_permission(&self, perm: Permission) -> bool {
         self.profile.permissions.contains(&perm)
@@ -143,22 +138,6 @@ impl AuthUser {
             let names: Vec<&'static str> = allowed.iter().map(|p| p.as_str()).collect();
             Err(ServerError::Forbidden(format!(
                 "endpoint requires one of permissions [{}]",
-                names.join(", ")
-            )))
-        }
-    }
-
-    /// Enforce that the caller holds at least one built-in role in `allowed`.
-    ///
-    /// # Errors
-    /// Returns [`ServerError::Forbidden`] if none of `allowed` are assigned.
-    pub fn require_any_role(&self, allowed: &[Role]) -> Result<()> {
-        if self.has_any_role(allowed) {
-            Ok(())
-        } else {
-            let names: Vec<&'static str> = allowed.iter().map(|r| r.as_str()).collect();
-            Err(ServerError::Forbidden(format!(
-                "endpoint requires one of roles [{}]",
                 names.join(", ")
             )))
         }
