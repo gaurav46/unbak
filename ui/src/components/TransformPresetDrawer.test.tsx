@@ -1774,4 +1774,163 @@ describe('TransformPresetDrawer', () => {
     expect(document.activeElement).not.toBe(document.body);
     linkDrawer.unmount();
   });
+
+  it('supports cast target_type, NumericDraft clearing/clamping for keep_last, max_days, and bucket, unregistered keys, and pending path diff preview inside path rules', async () => {
+    const user = userEvent.setup();
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'payload',
+        action: 'json_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          path_rules: [
+            {
+              path: '$.patient.ssn',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 2 },
+            },
+            {
+              path: '$.patient.id',
+              action: 'tokenize',
+              key_name: 'legacy-patient-key',
+              transform_params: { format_preserving: true },
+            },
+            {
+              path: '$.patient.dob',
+              action: 'date_shift',
+              transform_params: { max_days: 90, generalize_over_89: false },
+            },
+            {
+              path: '$.patient.score',
+              action: 'generalize',
+              transform_params: { mode: { bucket: 10 } },
+            },
+            {
+              path: '$.patient.age',
+              action: 'cast',
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    // 1. Unregistered key on path rule 1 displays `<key> (unregistered)` and badge instead of Default preview key.
+    const tokenizeCard = screen.getByTestId('path-rule-1');
+    const keySelect = await within(tokenizeCard).findByRole('combobox', { name: 'Key reference' });
+    await waitFor(() => {
+      expect(keySelect).toHaveValue('legacy-patient-key');
+    });
+    expect(
+      within(tokenizeCard).getByRole('option', { name: 'legacy-patient-key (unregistered)' }),
+    ).toBeInTheDocument();
+    expect(within(tokenizeCard).getByText('Unregistered')).toBeInTheDocument();
+
+    // 2. Clearing keep_last does not snap back while typing and clamps out-of-range values on blur.
+    const redactCard = screen.getByTestId('path-rule-0');
+    const keepLastInput = within(redactCard).getByRole('spinbutton', { name: /keep last/i });
+    expect(keepLastInput).toHaveValue(2);
+    await user.clear(keepLastInput);
+    expect(keepLastInput).toHaveValue(null);
+    await user.type(keepLastInput, '99');
+    expect(keepLastInput).toHaveValue(99);
+    fireEvent.blur(keepLastInput);
+    expect(keepLastInput).toHaveValue(4);
+
+    // 3. Clearing max_days does not snap back while typing and clamps to 1..3650 on blur.
+    const dateShiftCard = screen.getByTestId('path-rule-2');
+    const maxDaysInput = within(dateShiftCard).getByRole('spinbutton', { name: 'Max shift days' });
+    expect(maxDaysInput).toHaveValue(90);
+    await user.clear(maxDaysInput);
+    expect(maxDaysInput).toHaveValue(null);
+    await user.type(maxDaysInput, '0');
+    expect(maxDaysInput).toHaveValue(0);
+    fireEvent.blur(maxDaysInput);
+    expect(maxDaysInput).toHaveValue(1);
+
+    // 4. Clearing bucket width does not snap back while typing and clamps to >= 2 on blur.
+    const generalizeCard = screen.getByTestId('path-rule-3');
+    const bucketInput = within(generalizeCard).getByRole('spinbutton', { name: 'Bucket width' });
+    expect(bucketInput).toHaveValue(10);
+    await user.clear(bucketInput);
+    expect(bucketInput).toHaveValue(null);
+    await user.type(bucketInput, '1');
+    expect(bucketInput).toHaveValue(1);
+    fireEvent.blur(bucketInput);
+    expect(bucketInput).toHaveValue(2);
+
+    // 5. Selecting cast target_type works for simple types, decimal, and fixed_size_binary.
+    const castCard = screen.getByTestId('path-rule-4');
+    const castSelect = within(castCard).getByRole('combobox', { name: 'Target logical type' });
+    await user.selectOptions(castSelect, 'int32');
+    expect(castSelect).toHaveValue('int32');
+
+    // Pending path diff preview reflects the live edits in the drawer.
+    const diffPreview = screen.getByTestId('pending-path-diff-preview');
+    expect(diffPreview).toHaveTextContent('$.patient.ssn');
+    expect(diffPreview).toHaveTextContent('redact(mask_char=*, keep_last=2)');
+    expect(diffPreview).toHaveTextContent('redact(mask_char=*, keep_last=4)');
+    expect(diffPreview).toHaveTextContent('$.patient.age');
+    expect(diffPreview).toHaveTextContent('cast(target_type=int32)');
+
+    // Also test decimal and fixed_size_binary inside path rule cast.
+    await user.selectOptions(castSelect, 'decimal');
+    const precisionInput = within(castCard).getByRole('spinbutton', { name: 'Precision' });
+    await user.clear(precisionInput);
+    expect(precisionInput).toHaveValue(null);
+    await user.type(precisionInput, '20');
+    fireEvent.blur(precisionInput);
+    expect(diffPreview).toHaveTextContent('cast(target_type=decimal(20,2))');
+
+    await user.selectOptions(castSelect, 'fixed_size_binary');
+    const byteLenInput = within(castCard).getByRole('spinbutton', { name: 'Byte length' });
+    await user.clear(byteLenInput);
+    expect(byteLenInput).toHaveValue(null);
+    await user.type(byteLenInput, '32');
+    fireEvent.blur(byteLenInput);
+    expect(diffPreview).toHaveTextContent('cast(target_type=fixed_size_binary(32))');
+  });
+
+  it('preserves read-only mode on path rule leaf controls when editable is false', () => {
+    const queryClient = createQueryClient();
+    const session = issueMockSession('pat.viewer');
+    const rule: PolicyColumnRule = {
+      column: 'payload',
+      action: 'json_mask',
+      classification: 'phi.direct',
+      transform_params: {
+        path_rules: [
+          {
+            path: '$.patient.age',
+            action: 'cast',
+            transform_params: { target_type: 'int32' },
+          },
+        ],
+        on_parse_error: 'null',
+      },
+    };
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <TransformPresetDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId={SNAP_CLINICAL_FULL}
+            environment="lower-env"
+            tableRule={{ ...SAMPLE_TABLE_RULE, columns: [rule] }}
+            columnRule={rule}
+            presets={SAMPLE_PRESETS}
+            editable={false}
+            canAuthor={false}
+            canPreview={false}
+            onUpdateColumn={vi.fn()}
+            onClose={vi.fn()}
+          />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const castCard = screen.getByTestId('path-rule-0');
+    expect(within(castCard).getByRole('combobox', { name: 'Target logical type' })).toBeDisabled();
+    expect(within(castCard).getByRole('combobox', { name: 'Leaf action' })).toBeDisabled();
+  });
 });

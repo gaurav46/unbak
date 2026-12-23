@@ -4,7 +4,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type ReactNode,
   type RefObject,
   type SubmitEvent,
 } from 'react';
@@ -29,9 +28,6 @@ import {
 } from '../api/hooks';
 import type {
   ColumnAction,
-  FakeKind,
-  GeneralizeMode,
-  LogicalTypeParam,
   ParseErrorFallback,
   PathRuleParam,
   PolicyColumnRule,
@@ -42,24 +38,21 @@ import type {
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
+import { diffPathRules } from '../lib/policyDiff';
 import { POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   actionSupportsKeyName,
   applyRuleActionChange,
   defaultPathRulesForAction,
-  FAKE_KINDS,
-  formatFakeKind,
   formatParseErrorFallback,
   LEAF_COLUMN_ACTIONS,
   PARSE_ERROR_FALLBACKS,
   sanitizeTransformParamsForAction,
-  SIMPLE_CAST_TYPES,
   validateLinkGroupName,
 } from '../lib/transformParams';
 import {
   ActionButton,
-  Checkbox,
   ClearableTextInput,
   FormField,
   OutlinedButton,
@@ -67,6 +60,7 @@ import {
   TextInput,
 } from './FormControls';
 import { InlineConfirmAction } from './InlineConfirmAction';
+import { KeyReferenceField, LeafTransformParamsEditor } from './LeafTransformParamsEditor';
 import { LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -90,38 +84,7 @@ export interface TransformPresetDrawerProps {
   returnFocusRef?: RefObject<HTMLElement | null>;
 }
 
-type GeneralizeModeKey = '' | 'zip3_safe_harbor' | 'year_only' | 'bucket';
-
-type CastTypeKey = '' | (typeof SIMPLE_CAST_TYPES)[number] | 'decimal' | 'fixed_size_binary';
-
-interface NumericDraft {
-  source: string;
-  value: string;
-}
-
 const INVALID_LINK_GROUP_PRESET_ERROR = 'Fix the invalid link group before saving this preset.';
-
-function parseIntegerDraft(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!/^-?\d+$/.test(trimmed)) return null;
-  const parsed = Number.parseInt(trimmed, 10);
-  return Number.isNaN(parsed) ? null : parsed;
-}
-
-function generalizeModeKey(mode: GeneralizeMode | null | undefined): GeneralizeModeKey {
-  if (!mode) return '';
-  if (typeof mode === 'string') return mode;
-  if ('bucket' in mode) return 'bucket';
-  return '';
-}
-
-function castTypeKey(target: LogicalTypeParam | null | undefined): CastTypeKey {
-  if (!target) return '';
-  if (typeof target === 'string') return target;
-  if ('decimal' in target) return 'decimal';
-  if ('fixed_size_binary' in target) return 'fixed_size_binary';
-  return '';
-}
 
 function cloneParams(params: TransformParams | null | undefined): TransformParams | null {
   if (!params) return null;
@@ -137,401 +100,6 @@ function formatPreviewPayload(raw: string, action: ColumnAction): string {
     }
   }
   return raw;
-}
-
-interface BucketDraftHandlers {
-  displayedValue: string;
-  onChange: (raw: string) => void;
-  onBlur: () => void;
-}
-
-interface LeafActionParamsEditorProps {
-  action: ColumnAction;
-  params: TransformParams | null;
-  editable: boolean;
-  maxKeepLast: number;
-  isLowerEnvPhiDirect: boolean;
-  variant: 'column' | 'path';
-  onChangeParams: (nextParams: TransformParams | null) => void;
-  bucketDraft?: BucketDraftHandlers;
-  fakeExtra?: ReactNode;
-}
-
-function LeafActionParamsEditor({
-  action,
-  params,
-  editable,
-  maxKeepLast,
-  isLowerEnvPhiDirect,
-  variant,
-  onChangeParams,
-  bucketDraft,
-  fakeExtra,
-}: LeafActionParamsEditorProps) {
-  const isColumn = variant === 'column';
-
-  if (action === 'redact') {
-    const handleMaskCharChange = (raw: string) =>
-      onChangeParams({
-        ...params,
-        mask_char: raw || undefined,
-      });
-
-    const handleKeepLastChange = (raw: string) => {
-      const parsed = Number.parseInt(raw, 10);
-      onChangeParams({
-        ...params,
-        keep_last: Number.isNaN(parsed) ? (isColumn ? undefined : 0) : parsed,
-      });
-    };
-
-    if (isColumn) {
-      return (
-        <div className="space-y-3">
-          <FormField
-            label="Mask character"
-            hint="Single non-whitespace character"
-            className="space-y-1"
-          >
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                disabled={!editable}
-                maxLength={1}
-                value={params?.mask_char ?? ''}
-                onChange={(e) => handleMaskCharChange(e.target.value)}
-                placeholder="*"
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-              />
-            )}
-          </FormField>
-          <FormField
-            label="Keep last characters"
-            hint={
-              isLowerEnvPhiDirect
-                ? '0–4 characters allowed for PHI in lower-env'
-                : '0–8 trailing characters preserved'
-            }
-            className="space-y-1"
-          >
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                disabled={!editable}
-                type="number"
-                min={0}
-                max={maxKeepLast}
-                placeholder="4"
-                value={params?.keep_last ?? ''}
-                onChange={(e) => handleKeepLastChange(e.target.value)}
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-              />
-            )}
-          </FormField>
-        </div>
-      );
-    }
-
-    return (
-      <div className="grid grid-cols-2 gap-2">
-        <label className="block text-[11px] font-medium text-slate-700">
-          Mask char
-          <TextInput
-            disabled={!editable}
-            maxLength={1}
-            value={params?.mask_char ?? '*'}
-            onChange={(e) => handleMaskCharChange(e.target.value)}
-            className="mt-1 w-full rounded-md bg-white px-2 py-1 font-mono text-xs"
-          />
-        </label>
-        <label className="block text-[11px] font-medium text-slate-700">
-          Keep last (0–{maxKeepLast})
-          <TextInput
-            disabled={!editable}
-            type="number"
-            min={0}
-            max={maxKeepLast}
-            value={params?.keep_last ?? 4}
-            onChange={(e) => handleKeepLastChange(e.target.value)}
-            className="mt-1 w-full rounded-md bg-white px-2 py-1 text-xs"
-          />
-        </label>
-      </div>
-    );
-  }
-
-  if (action === 'tokenize') {
-    const handleFpeChange = (checked: boolean) =>
-      onChangeParams({
-        format_preserving: checked,
-      });
-
-    if (isColumn) {
-      return (
-        <label className="flex items-start gap-2 pt-1 cursor-pointer">
-          <Checkbox
-            disabled={!editable}
-            checked={Boolean(params?.format_preserving)}
-            onChange={(e) => handleFpeChange(e.target.checked)}
-            className="mt-0.5"
-          />
-          <span className="text-xs text-slate-700 leading-snug">
-            Format-preserving (Feistel FPE)
-          </span>
-        </label>
-      );
-    }
-
-    return (
-      <label className="flex items-center gap-2 text-xs text-slate-700">
-        <Checkbox
-          disabled={!editable}
-          checked={Boolean(params?.format_preserving)}
-          onChange={(e) => handleFpeChange(e.target.checked)}
-        />
-        Format-preserving (FPE)
-      </label>
-    );
-  }
-
-  if (action === 'fake') {
-    const handleKindChange = (raw: string) => {
-      const nextKind = raw ? (raw as FakeKind) : undefined;
-      if (isColumn) {
-        onChangeParams({
-          ...params,
-          kind: nextKind,
-        });
-      } else {
-        onChangeParams(nextKind ? { kind: nextKind } : null);
-      }
-    };
-
-    const kindOptions = (
-      <>
-        <option value="">{isColumn ? 'Auto (infer from column)' : 'Auto (infer from path)'}</option>
-        {FAKE_KINDS.map((k) => (
-          <option key={k} value={k}>
-            {formatFakeKind(k)}
-          </option>
-        ))}
-      </>
-    );
-
-    if (isColumn) {
-      return (
-        <div className="space-y-3">
-          <div className="space-y-1.5">
-            <label className="block text-xs font-medium text-slate-700">
-              Synthetic kind
-              <Select
-                disabled={!editable}
-                value={params?.kind ?? ''}
-                onChange={(e) => handleKindChange(e.target.value)}
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-              >
-                {kindOptions}
-              </Select>
-            </label>
-          </div>
-          {fakeExtra}
-        </div>
-      );
-    }
-
-    return (
-      <label className="block text-[11px] font-medium text-slate-700">
-        Fake category
-        <Select
-          disabled={!editable}
-          value={params?.kind ?? ''}
-          onChange={(e) => handleKindChange(e.target.value)}
-          className="mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs"
-        >
-          {kindOptions}
-        </Select>
-      </label>
-    );
-  }
-
-  if (action === 'date_shift') {
-    const handleMaxDaysChange = (raw: string) => {
-      const parsed = Number.parseInt(raw, 10);
-      onChangeParams({
-        ...params,
-        max_days: Number.isNaN(parsed) ? (isColumn ? undefined : 180) : parsed,
-      });
-    };
-
-    const handleGeneralizeOver89Change = (checked: boolean) =>
-      onChangeParams({
-        ...params,
-        generalize_over_89: checked,
-      });
-
-    if (isColumn) {
-      return (
-        <div className="space-y-3">
-          <FormField label="Max shift days" hint="Must be at least 1 day" className="space-y-1">
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                disabled={!editable}
-                type="number"
-                min={1}
-                placeholder="180"
-                value={params?.max_days ?? ''}
-                onChange={(e) => handleMaxDaysChange(e.target.value)}
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-              />
-            )}
-          </FormField>
-          <label className="flex items-start gap-2 pt-0.5 cursor-pointer">
-            <Checkbox
-              disabled={!editable}
-              checked={Boolean(params?.generalize_over_89)}
-              onChange={(e) => handleGeneralizeOver89Change(e.target.checked)}
-              className="mt-0.5"
-            />
-            <span className="text-xs text-slate-700 leading-snug">
-              Generalize age &gt; 89 (HIPAA Safe Harbor)
-            </span>
-          </label>
-        </div>
-      );
-    }
-
-    return (
-      <div className="space-y-2">
-        <label className="block text-[11px] font-medium text-slate-700">
-          Max shift days
-          <TextInput
-            disabled={!editable}
-            type="number"
-            min={1}
-            max={3650}
-            value={params?.max_days ?? 180}
-            onChange={(e) => handleMaxDaysChange(e.target.value)}
-            className="mt-1 w-full rounded-md bg-white px-2 py-1 text-xs"
-          />
-        </label>
-        <label className="flex items-center gap-2 text-xs text-slate-700">
-          <Checkbox
-            disabled={!editable}
-            checked={Boolean(params?.generalize_over_89)}
-            onChange={(e) => handleGeneralizeOver89Change(e.target.checked)}
-          />
-          HIPAA Safe Harbor age &gt; 89 top-coding
-        </label>
-      </div>
-    );
-  }
-
-  if (action === 'generalize') {
-    const modeKey = generalizeModeKey(params?.mode);
-    const bucketWidth =
-      params?.mode && typeof params.mode === 'object' && 'bucket' in params.mode
-        ? params.mode.bucket
-        : 10;
-
-    const handleModeChange = (val: GeneralizeModeKey) => {
-      if (!val) {
-        onChangeParams(null);
-      } else if (val === 'bucket') {
-        onChangeParams({ mode: { bucket: bucketWidth } });
-      } else {
-        onChangeParams({ mode: val });
-      }
-    };
-
-    const modeOptions = (
-      <>
-        <option value="">{isColumn ? 'Auto (infer from column)' : 'Auto'}</option>
-        <option value="zip3_safe_harbor">ZIP3 Safe Harbor</option>
-        <option value="year_only">Year only</option>
-        <option value="bucket">Numeric bucket</option>
-      </>
-    );
-
-    if (isColumn) {
-      return (
-        <div className="space-y-3">
-          <div className="space-y-1.5">
-            <label className="block text-xs font-medium text-slate-700">
-              Generalization mode
-              <Select
-                disabled={!editable}
-                value={modeKey}
-                onChange={(e) => handleModeChange(e.target.value as GeneralizeModeKey)}
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-              >
-                {modeOptions}
-              </Select>
-            </label>
-          </div>
-          {modeKey === 'bucket' && (
-            <FormField label="Bucket width" hint="Must be at least 2" className="space-y-1">
-              {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  disabled={!editable}
-                  type="number"
-                  min={2}
-                  value={bucketDraft ? bucketDraft.displayedValue : String(bucketWidth)}
-                  onChange={(e) => {
-                    if (bucketDraft) {
-                      bucketDraft.onChange(e.target.value);
-                      return;
-                    }
-                    const parsed = Number.parseInt(e.target.value, 10);
-                    onChangeParams({ mode: { bucket: Number.isNaN(parsed) ? 2 : parsed } });
-                  }}
-                  onBlur={bucketDraft?.onBlur}
-                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-                />
-              )}
-            </FormField>
-          )}
-        </div>
-      );
-    }
-
-    return (
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-        <label className="block text-[11px] font-medium text-slate-700">
-          Mode
-          <Select
-            disabled={!editable}
-            value={modeKey}
-            onChange={(e) => handleModeChange(e.target.value as GeneralizeModeKey)}
-            className="mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs"
-          >
-            {modeOptions}
-          </Select>
-        </label>
-        {modeKey === 'bucket' && (
-          <label className="block text-[11px] font-medium text-slate-700">
-            Bucket width
-            <TextInput
-              disabled={!editable}
-              type="number"
-              min={2}
-              value={bucketWidth}
-              onChange={(e) => {
-                const parsed = Number.parseInt(e.target.value, 10);
-                onChangeParams({
-                  mode: { bucket: Number.isNaN(parsed) ? 2 : parsed },
-                });
-              }}
-              className="mt-1 w-full rounded-md bg-white px-2 py-1 text-xs"
-            />
-          </label>
-        )}
-      </div>
-    );
-  }
-
-  return null;
 }
 
 export function TransformPresetDrawer({
@@ -583,11 +151,8 @@ export function TransformPresetDrawer({
     source: string;
     value: string;
   } | null>(null);
-
-  const [bucketWidthDraft, setBucketWidthDraft] = useState<NumericDraft | null>(null);
-  const [precisionDraft, setPrecisionDraft] = useState<NumericDraft | null>(null);
-  const [scaleDraft, setScaleDraft] = useState<NumericDraft | null>(null);
-  const [fixedLenDraft, setFixedLenDraft] = useState<NumericDraft | null>(null);
+  const [draftResetVersion, setDraftResetVersion] = useState(0);
+  const flushTopLevelDraftsRef = useRef<(() => TransformParams | null) | null>(null);
 
   const activePreset = useMemo(
     () =>
@@ -626,9 +191,8 @@ export function TransformPresetDrawer({
   }, [effectiveConfirmingDelete]);
 
   const params = columnRule.transform_params ?? null;
-  const gModeKey = generalizeModeKey(params?.mode);
-  const cTypeKey = castTypeKey(params?.target_type);
-  const draftSourceKey = `${tableRule.schema_name}.${tableRule.table_name}.${columnRule.column}:${columnRule.action}:${columnRule.preset_id ?? ''}:${gModeKey}:${cTypeKey}`;
+  const columnIdentityKey = `${tableRule.schema_name}.${tableRule.table_name}.${columnRule.column}`;
+  const draftSourceKey = `${columnIdentityKey}:${columnRule.action}:${columnRule.preset_id ?? ''}:${draftResetVersion}`;
 
   const activeLinkGroup = columnRule.action === 'fake' ? params?.link_group?.trim() || null : null;
   const activeInvalidLinkGroup =
@@ -722,43 +286,9 @@ export function TransformPresetDrawer({
       columnRule.classification === 'free_text_possible_phi');
   const maxKeepLast = isLowerEnvPhiDirect ? 4 : 8;
 
-  const currentBucketWidth =
-    params?.mode && typeof params.mode === 'object' && 'bucket' in params.mode
-      ? params.mode.bucket
-      : 10;
-  const currentDecimal =
-    params?.target_type && typeof params.target_type === 'object' && 'decimal' in params.target_type
-      ? params.target_type.decimal
-      : { precision: 18, scale: 2 };
-  const currentFixedLen =
-    params?.target_type &&
-    typeof params.target_type === 'object' &&
-    'fixed_size_binary' in params.target_type
-      ? params.target_type.fixed_size_binary
-      : 16;
-
-  const displayedBucketWidth =
-    bucketWidthDraft && bucketWidthDraft.source === draftSourceKey
-      ? bucketWidthDraft.value
-      : String(currentBucketWidth);
-  const displayedPrecision =
-    precisionDraft && precisionDraft.source === draftSourceKey
-      ? precisionDraft.value
-      : String(currentDecimal.precision);
-  const displayedScale =
-    scaleDraft && scaleDraft.source === draftSourceKey
-      ? scaleDraft.value
-      : String(currentDecimal.scale);
-  const displayedFixedLen =
-    fixedLenDraft && fixedLenDraft.source === draftSourceKey
-      ? fixedLenDraft.value
-      : String(currentFixedLen);
 
   const clearNumericDrafts = () => {
-    setBucketWidthDraft(null);
-    setPrecisionDraft(null);
-    setScaleDraft(null);
-    setFixedLenDraft(null);
+    setDraftResetVersion((prev) => prev + 1);
   };
 
   const clearInvalidLinkGroupDraft = () => {
@@ -767,84 +297,7 @@ export function TransformPresetDrawer({
   };
 
   const resolvePendingNumericParams = (): TransformParams | null => {
-    let nextParams: TransformParams | null = params;
-
-    if (
-      columnRule.action === 'generalize' &&
-      gModeKey === 'bucket' &&
-      bucketWidthDraft &&
-      bucketWidthDraft.source === draftSourceKey
-    ) {
-      const parsed = parseIntegerDraft(bucketWidthDraft.value);
-      if (parsed !== null) {
-        const clamped = Math.max(2, parsed);
-        if (clamped !== currentBucketWidth) {
-          nextParams = { ...nextParams, mode: { bucket: clamped } };
-        }
-      }
-    }
-
-    if (columnRule.action === 'cast' && cTypeKey === 'decimal') {
-      let nextPrecision = currentDecimal.precision;
-      let nextScale = currentDecimal.scale;
-      let changed = false;
-
-      if (precisionDraft && precisionDraft.source === draftSourceKey) {
-        const parsed = parseIntegerDraft(precisionDraft.value);
-        if (parsed !== null) {
-          const clamped = Math.min(38, Math.max(1, parsed));
-          if (clamped !== nextPrecision) {
-            nextPrecision = clamped;
-            changed = true;
-          }
-        }
-      }
-
-      if (scaleDraft && scaleDraft.source === draftSourceKey) {
-        const parsed = parseIntegerDraft(scaleDraft.value);
-        if (parsed !== null) {
-          const clamped = Math.min(nextPrecision, Math.max(0, parsed));
-          if (clamped !== nextScale) {
-            nextScale = clamped;
-            changed = true;
-          }
-        }
-      }
-
-      if (nextScale > nextPrecision) {
-        nextScale = nextPrecision;
-        changed = true;
-      }
-
-      if (changed) {
-        nextParams = {
-          ...nextParams,
-          target_type: {
-            decimal: {
-              precision: nextPrecision,
-              scale: nextScale,
-            },
-          },
-        };
-      }
-    }
-
-    if (
-      columnRule.action === 'cast' &&
-      cTypeKey === 'fixed_size_binary' &&
-      fixedLenDraft &&
-      fixedLenDraft.source === draftSourceKey
-    ) {
-      const parsed = parseIntegerDraft(fixedLenDraft.value);
-      if (parsed !== null) {
-        const clamped = Math.max(1, parsed);
-        if (clamped !== currentFixedLen) {
-          nextParams = { ...nextParams, target_type: { fixed_size_binary: clamped } };
-        }
-      }
-    }
-
-    return nextParams;
+    return flushTopLevelDraftsRef.current ? flushTopLevelDraftsRef.current() : params;
   };
 
   const updateParams = (nextParams: TransformParams | null) => {
@@ -983,12 +436,31 @@ export function TransformPresetDrawer({
       columnRule.classification === 'secret');
   const isLowerEnvSecret = environment === 'lower-env' && columnRule.classification === 'secret';
 
-  const currentPathRules: PathRuleParam[] =
-    isSemiStructured && params?.path_rules && params.path_rules.length > 0
-      ? params.path_rules
-      : isSemiStructured
-        ? defaultPathRulesForAction(columnRule.action as 'json_mask' | 'xml_mask')
-        : [];
+  const pathRulesParam = params?.path_rules;
+  const currentPathRules: PathRuleParam[] = useMemo(
+    () =>
+      isSemiStructured && pathRulesParam && pathRulesParam.length > 0
+        ? pathRulesParam
+        : isSemiStructured
+          ? defaultPathRulesForAction(columnRule.action as 'json_mask' | 'xml_mask')
+          : [],
+    [isSemiStructured, pathRulesParam, columnRule.action],
+  );
+  const [initialPathRulesState] = useState<{
+    key: string;
+    rules: PathRuleParam[];
+  }>(() => ({
+    key: columnIdentityKey,
+    rules: isSemiStructured ? currentPathRules.map((r) => ({ ...r })) : [],
+  }));
+  const pendingPathDiffs = useMemo(() => {
+    if (!isSemiStructured) return [];
+    const baselineRules =
+      initialPathRulesState.key === columnIdentityKey
+        ? initialPathRulesState.rules
+        : currentPathRules;
+    return diffPathRules(baselineRules, currentPathRules);
+  }, [isSemiStructured, initialPathRulesState, columnIdentityKey, currentPathRules]);
   const currentParseErrorFallback: ParseErrorFallback = params?.on_parse_error ?? 'null';
 
   const { armRemovalFocus: armPathRuleRemovalFocus, getItemRef: getPathRuleDeleteBtnRef } =
@@ -1531,348 +1003,121 @@ export function TransformPresetDrawer({
 
       {/* Key name (tokenize, fake, date_shift) */}
       {actionSupportsKeyName(columnRule.action) && (
-        <div className="space-y-1.5">
-          <label htmlFor={keyInputId} className="block text-xs font-medium text-slate-700">
-            Key name
-          </label>
-          {canReadKeys ? (
-            <Select
-              id={keyInputId}
-              disabled={!editable}
-              value={columnRule.key_name ?? ''}
-              onChange={(e) =>
-                onUpdateColumn({ key_name: e.target.value || null, preset_id: null })
-              }
-              className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-            >
-              <option value="">Select key…</option>
-              {columnRule.key_name &&
-                !tokenizationKeys.some((k) => k.name === columnRule.key_name) && (
-                  <option value={columnRule.key_name}>{columnRule.key_name} (unregistered)</option>
-                )}
-              {tokenizationKeys.map((k) => (
-                <option key={k.id} value={k.name}>
-                  {k.name} (v{k.version})
-                </option>
-              ))}
-            </Select>
-          ) : (
-            <TextInput
-              id={keyInputId}
-              disabled={!editable}
-              value={columnRule.key_name ?? ''}
-              onChange={(e) =>
-                onUpdateColumn({ key_name: e.target.value || null, preset_id: null })
-              }
-              placeholder="patient-token-key"
-              className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-            />
-          )}
-        </div>
+        <KeyReferenceField
+          id={keyInputId}
+          label="Key name"
+          emptyOptionLabel="Select key…"
+          placeholder="patient-token-key"
+          value={columnRule.key_name}
+          tokenizationKeys={tokenizationKeys}
+          canReadKeys={canReadKeys}
+          editable={editable}
+          onChange={(nextKey) => onUpdateColumn({ key_name: nextKey, preset_id: null })}
+        />
       )}
 
-      {/* Action-specific parameters */}
-      <LeafActionParamsEditor
-        action={columnRule.action}
-        params={params}
-        editable={editable}
-        maxKeepLast={maxKeepLast}
-        isLowerEnvPhiDirect={isLowerEnvPhiDirect}
-        variant="column"
-        onChangeParams={updateParams}
-        bucketDraft={{
-          displayedValue: displayedBucketWidth,
-          onChange: (raw) => {
-            setBucketWidthDraft({ source: draftSourceKey, value: raw });
-            const trimmed = raw.trim();
-            if (!/^\d+$/.test(trimmed)) return;
-            const parsed = Number.parseInt(trimmed, 10);
-            if (parsed >= 2 && parsed !== currentBucketWidth) {
-              updateParams({ mode: { bucket: parsed } });
-            }
-          },
-          onBlur: () => {
-            const parsed = parseIntegerDraft(displayedBucketWidth);
-            setBucketWidthDraft(null);
-            if (parsed === null) return;
-            const clamped = Math.max(2, parsed);
-            if (clamped !== currentBucketWidth) {
-              updateParams({ mode: { bucket: clamped } });
-            }
-          },
-        }}
-        fakeExtra={
-          <div className="space-y-1.5">
-            <FormField label="Link group" error={linkGroupError} className="space-y-1">
-              {(controlProps) => (
-                <ClearableTextInput
-                  {...controlProps}
-                  disabled={!editable}
-                  list={linkGroupDatalistId}
-                  value={linkGroupInputValue}
-                  maxLength={64}
-                  placeholder="e.g. patient_identity"
-                  clearLabel="Clear link group"
-                  clearButtonContent="Clear"
-                  containerClassName="mt-1"
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    const trimmed = raw.trim();
-                    if (!trimmed) {
+      {/* Action-specific parameters (shared leaf parameter editor) */}
+      {!isSemiStructured && (
+        <LeafTransformParamsEditor
+          action={columnRule.action}
+          params={params}
+          editable={editable}
+          maxKeepLast={maxKeepLast}
+          isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+          draftSourceKey={draftSourceKey}
+          onChange={updateParams}
+          flushRef={flushTopLevelDraftsRef}
+          extraFakeContent={
+            <div className="space-y-1.5">
+              <FormField label="Link group" error={linkGroupError} className="space-y-1">
+                {(controlProps) => (
+                  <ClearableTextInput
+                    {...controlProps}
+                    disabled={!editable}
+                    list={linkGroupDatalistId}
+                    value={linkGroupInputValue}
+                    maxLength={64}
+                    placeholder="e.g. patient_identity"
+                    clearLabel="Clear link group"
+                    clearButtonContent="Clear"
+                    containerClassName="mt-1"
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      const trimmed = raw.trim();
+                      if (!trimmed) {
+                        clearInvalidLinkGroupDraft();
+                        updateParams({ ...params, link_group: undefined });
+                        return;
+                      }
+                      if (validateLinkGroupName(trimmed) === null) {
+                        clearInvalidLinkGroupDraft();
+                        updateParams({ ...params, link_group: trimmed });
+                      } else {
+                        setInvalidLinkGroupDraft({
+                          source: draftSourceKey,
+                          value: raw,
+                        });
+                      }
+                    }}
+                    onClear={() => {
                       clearInvalidLinkGroupDraft();
                       updateParams({ ...params, link_group: undefined });
-                      return;
-                    }
-                    if (validateLinkGroupName(trimmed) === null) {
-                      clearInvalidLinkGroupDraft();
-                      updateParams({ ...params, link_group: trimmed });
-                    } else {
-                      setInvalidLinkGroupDraft({
-                        source: draftSourceKey,
-                        value: raw,
-                      });
-                    }
-                  }}
-                  onClear={() => {
-                    clearInvalidLinkGroupDraft();
-                    updateParams({ ...params, link_group: undefined });
-                  }}
-                  className="rounded-md px-2.5 py-1.5 font-mono text-xs"
-                  clearButtonClassName="rounded-md"
-                >
-                  <datalist id={linkGroupDatalistId}>
-                    {existingLinkGroups.map((group) => (
-                      <option key={group} value={group} />
-                    ))}
-                  </datalist>
-                </ClearableTextInput>
-              )}
-            </FormField>
+                    }}
+                    className="rounded-md px-2.5 py-1.5 font-mono text-xs"
+                    clearButtonClassName="rounded-md"
+                  >
+                    <datalist id={linkGroupDatalistId}>
+                      {existingLinkGroups.map((group) => (
+                        <option key={group} value={group} />
+                      ))}
+                    </datalist>
+                  </ClearableTextInput>
+                )}
+              </FormField>
 
-            {!linkGroupError && activeLinkGroup && siblingLinkedColumns.length > 0 && (
-              <div className="space-y-1.5" data-testid="link-group-siblings">
-                <p className="text-[11px] text-slate-600">
-                  Shares entity seed with {siblingLinkedColumns.length} other{' '}
-                  {siblingLinkedColumns.length === 1 ? 'column' : 'columns'} in{' '}
+              {!linkGroupError && activeLinkGroup && siblingLinkedColumns.length > 0 && (
+                <div className="space-y-1.5" data-testid="link-group-siblings">
+                  <p className="text-[11px] text-slate-600">
+                    Shares entity seed with {siblingLinkedColumns.length} other{' '}
+                    {siblingLinkedColumns.length === 1 ? 'column' : 'columns'} in{' '}
+                    <span className="font-mono">
+                      {tableRule.schema_name}.{tableRule.table_name}
+                    </span>
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {siblingLinkedColumns.map((sibling) => (
+                      <span
+                        key={sibling}
+                        className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-700"
+                      >
+                        {sibling}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {!linkGroupError && activeLinkGroup && siblingLinkedColumns.length === 0 && (
+                <p className="text-[11px] text-slate-500">
+                  Assign{' '}
+                  <code className="font-mono font-medium text-slate-700">{activeLinkGroup}</code> to
+                  other fake columns in{' '}
                   <span className="font-mono">
                     {tableRule.schema_name}.{tableRule.table_name}
-                  </span>
+                  </span>{' '}
+                  to share an entity seed.
                 </p>
-                <div className="flex flex-wrap gap-1.5">
-                  {siblingLinkedColumns.map((sibling) => (
-                    <span
-                      key={sibling}
-                      className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-700"
-                    >
-                      {sibling}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
+              )}
 
-            {!linkGroupError && activeLinkGroup && siblingLinkedColumns.length === 0 && (
-              <p className="text-[11px] text-slate-500">
-                Assign{' '}
-                <code className="font-mono font-medium text-slate-700">{activeLinkGroup}</code> to
-                other fake columns in{' '}
-                <span className="font-mono">
-                  {tableRule.schema_name}.{tableRule.table_name}
-                </span>{' '}
-                to share an entity seed.
-              </p>
-            )}
-
-            {!linkGroupError && !activeLinkGroup && (
-              <p className="text-[11px] text-slate-500">
-                Optional. Columns with the same link group emit coherent synthetic identities per
-                row.
-              </p>
-            )}
-          </div>
-        }
-      />
-
-      {columnRule.action === 'cast' && (
-        <div className="space-y-3">
-          <div className="space-y-1.5">
-            <label className="block text-xs font-medium text-slate-700">
-              Target logical type
-              <Select
-                disabled={!editable}
-                value={cTypeKey}
-                onChange={(e) => {
-                  const val = e.target.value as CastTypeKey;
-                  if (!val) {
-                    updateParams(null);
-                  } else if (val === 'decimal') {
-                    updateParams({ target_type: { decimal: currentDecimal } });
-                  } else if (val === 'fixed_size_binary') {
-                    updateParams({ target_type: { fixed_size_binary: currentFixedLen } });
-                  } else {
-                    updateParams({ target_type: val });
-                  }
-                }}
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-              >
-                <option value="">Default (utf8)</option>
-                {SIMPLE_CAST_TYPES.map((t) => (
-                  <option key={t} value={t}>
-                    {t}
-                  </option>
-                ))}
-                <option value="decimal">decimal(precision, scale)</option>
-                <option value="fixed_size_binary">fixed_size_binary(length)</option>
-              </Select>
-            </label>
-          </div>
-          {cTypeKey === 'decimal' && (
-            <div className="grid grid-cols-2 gap-2">
-              <label className="block text-xs font-medium text-slate-700">
-                Precision
-                <TextInput
-                  disabled={!editable}
-                  type="number"
-                  min={1}
-                  max={38}
-                  value={displayedPrecision}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setPrecisionDraft({ source: draftSourceKey, value: raw });
-                    const trimmed = raw.trim();
-                    if (!/^\d+$/.test(trimmed)) return;
-                    const parsed = Number.parseInt(trimmed, 10);
-                    if (parsed >= 1 && parsed <= 38 && parsed !== currentDecimal.precision) {
-                      const nextScale = Math.min(currentDecimal.scale, parsed);
-                      if (nextScale !== currentDecimal.scale) {
-                        setScaleDraft(null);
-                      }
-                      updateParams({
-                        target_type: {
-                          decimal: {
-                            precision: parsed,
-                            scale: nextScale,
-                          },
-                        },
-                      });
-                    }
-                  }}
-                  onBlur={() => {
-                    const parsed = parseIntegerDraft(displayedPrecision);
-                    setPrecisionDraft(null);
-                    if (parsed === null) return;
-                    const clamped = Math.min(38, Math.max(1, parsed));
-                    const nextScale = Math.min(currentDecimal.scale, clamped);
-                    if (nextScale !== currentDecimal.scale) {
-                      setScaleDraft(null);
-                    }
-                    if (
-                      clamped !== currentDecimal.precision ||
-                      nextScale !== currentDecimal.scale
-                    ) {
-                      updateParams({
-                        target_type: {
-                          decimal: {
-                            precision: clamped,
-                            scale: nextScale,
-                          },
-                        },
-                      });
-                    }
-                  }}
-                  className="mt-1 w-full rounded-md px-2 py-1 text-xs"
-                />
-              </label>
-              <label className="block text-xs font-medium text-slate-700">
-                Scale
-                <TextInput
-                  disabled={!editable}
-                  type="number"
-                  min={0}
-                  max={currentDecimal.precision}
-                  value={displayedScale}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setScaleDraft({ source: draftSourceKey, value: raw });
-                    const trimmed = raw.trim();
-                    if (!/^\d+$/.test(trimmed)) return;
-                    const parsed = Number.parseInt(trimmed, 10);
-                    if (
-                      parsed >= 0 &&
-                      parsed <= currentDecimal.precision &&
-                      parsed !== currentDecimal.scale
-                    ) {
-                      updateParams({
-                        target_type: {
-                          decimal: {
-                            precision: currentDecimal.precision,
-                            scale: parsed,
-                          },
-                        },
-                      });
-                    }
-                  }}
-                  onBlur={() => {
-                    const parsed = parseIntegerDraft(displayedScale);
-                    setScaleDraft(null);
-                    if (parsed === null) return;
-                    const clamped = Math.min(currentDecimal.precision, Math.max(0, parsed));
-                    if (clamped !== currentDecimal.scale) {
-                      updateParams({
-                        target_type: {
-                          decimal: {
-                            precision: currentDecimal.precision,
-                            scale: clamped,
-                          },
-                        },
-                      });
-                    }
-                  }}
-                  className="mt-1 w-full rounded-md px-2 py-1 text-xs"
-                />
-              </label>
+              {!linkGroupError && !activeLinkGroup && (
+                <p className="text-[11px] text-slate-500">
+                  Optional. Columns with the same link group emit coherent synthetic identities per
+                  row.
+                </p>
+              )}
             </div>
-          )}
-          {cTypeKey === 'fixed_size_binary' && (
-            <label className="block text-xs font-medium text-slate-700">
-              Byte length
-              <TextInput
-                disabled={!editable}
-                type="number"
-                min={1}
-                value={displayedFixedLen}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setFixedLenDraft({ source: draftSourceKey, value: raw });
-                  const trimmed = raw.trim();
-                  if (!/^\d+$/.test(trimmed)) return;
-                  const parsed = Number.parseInt(trimmed, 10);
-                  if (parsed >= 1 && parsed !== currentFixedLen) {
-                    updateParams({
-                      target_type: {
-                        fixed_size_binary: parsed,
-                      },
-                    });
-                  }
-                }}
-                onBlur={() => {
-                  const parsed = parseIntegerDraft(displayedFixedLen);
-                  setFixedLenDraft(null);
-                  if (parsed === null) return;
-                  const clamped = Math.max(1, parsed);
-                  if (clamped !== currentFixedLen) {
-                    updateParams({
-                      target_type: {
-                        fixed_size_binary: clamped,
-                      },
-                    });
-                  }
-                }}
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-              />
-            </label>
-          )}
-        </div>
+          }
+        />
       )}
 
       {isSemiStructured && (
@@ -2014,59 +1259,86 @@ export function TransformPresetDrawer({
                     </label>
 
                     {actionSupportsKeyName(sub.action) && (
-                      <label className="block text-[11px] font-medium text-slate-700">
-                        Key reference
-                        {tokenizationKeys.length > 0 ? (
-                          <Select
-                            disabled={!editable}
-                            value={sub.key_name ?? ''}
-                            onChange={(e) =>
-                              handleUpdatePathRule(idx, {
-                                key_name: e.target.value || undefined,
-                              })
-                            }
-                            className="mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs"
-                          >
-                            <option value="">Default preview key</option>
-                            {tokenizationKeys.map((k) => (
-                              <option key={k.id} value={k.name}>
-                                {k.name}
-                              </option>
-                            ))}
-                          </Select>
-                        ) : (
-                          <TextInput
-                            disabled={!editable}
-                            value={sub.key_name ?? ''}
-                            placeholder="patient-key"
-                            onChange={(e) =>
-                              handleUpdatePathRule(idx, {
-                                key_name: e.target.value.trim() || undefined,
-                              })
-                            }
-                            className="mt-1 w-full rounded-md bg-white px-2 py-1.5 font-mono text-xs"
-                          />
-                        )}
-                      </label>
+                      <KeyReferenceField
+                        label="Key reference"
+                        emptyOptionLabel="Default preview key"
+                        placeholder="patient-key"
+                        value={sub.key_name}
+                        tokenizationKeys={tokenizationKeys}
+                        canReadKeys={canReadKeys}
+                        editable={editable}
+                        compact
+                        showUnregisteredBadge
+                        onChange={(nextKey) =>
+                          handleUpdatePathRule(idx, {
+                            key_name: nextKey?.trim() || undefined,
+                          })
+                        }
+                      />
                     )}
                   </div>
 
-                  {/* Leaf-specific inline parameters */}
-                  <LeafActionParamsEditor
+                  {/* Leaf-specific parameters via shared LeafTransformParamsEditor */}
+                  <LeafTransformParamsEditor
                     action={sub.action}
                     params={subParams}
                     editable={editable}
                     maxKeepLast={maxKeepLast}
                     isLowerEnvPhiDirect={isLowerEnvPhiDirect}
-                    variant="path"
-                    onChangeParams={(next) =>
-                      handleUpdatePathRule(idx, { transform_params: next ?? undefined })
+                    draftSourceKey={`${draftSourceKey}:path-${idx}`}
+                    compact
+                    onChange={(nextSubParams) =>
+                      handleUpdatePathRule(idx, {
+                        transform_params: nextSubParams ?? undefined,
+                      })
                     }
                   />
                 </div>
               );
             })}
           </div>
+
+          {/* Pending Path Diff Preview */}
+          {pendingPathDiffs.length > 0 && (
+            <section
+              aria-label="Pending path diff preview"
+              data-testid="pending-path-diff-preview"
+              className="rounded-lg border border-slate-200 bg-white p-3 space-y-2"
+            >
+              <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                Pending path diff preview
+              </h3>
+              <div className="divide-y divide-slate-100 text-xs">
+                {pendingPathDiffs.map((pd) => (
+                  <div
+                    key={`${pd.changeType}-${pd.path}`}
+                    className="flex flex-wrap items-center justify-between gap-2 py-1.5 first:pt-0 last:pb-0"
+                  >
+                    <span className="font-mono text-[11px] font-medium text-slate-700">
+                      {pd.path}
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                      {pd.before !== null && (
+                        <span className="rounded border border-rose-200/70 bg-rose-50 px-1.5 py-0.5 text-rose-700">
+                          {pd.before}
+                        </span>
+                      )}
+                      {pd.before !== null && pd.after !== null && (
+                        <span className="text-slate-400" aria-hidden="true">
+                          →
+                        </span>
+                      )}
+                      {pd.after !== null && (
+                        <span className="rounded border border-emerald-200/70 bg-emerald-50 px-1.5 py-0.5 text-emerald-700">
+                          {pd.after}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
 
           {/* Parse Error Fallback Selector */}
           <div className="space-y-1.5 border-t border-slate-200 pt-3">
