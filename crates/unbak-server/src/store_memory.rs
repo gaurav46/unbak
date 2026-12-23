@@ -24,6 +24,7 @@ use subtle::ConstantTimeEq as _;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use unbak_core::{
     PartitionId, PartitionSpec, Projection, SecretBytes, Selection, Sensitive, TableId, Zeroizing,
+    validate_post_commit_sql,
 };
 use unbak_keys::{
     EnvelopeCipher, FileKekProvider, KEK_LEN, KekMaterial, KekProvider, KeyError, MlDsa65Keypair,
@@ -15062,6 +15063,11 @@ fn validate_and_normalize_post_job_scripts(
         if input.sql.len() > MAX_POST_JOB_SCRIPT_SQL_BYTES {
             return Err(ServerError::Validation(format!(
                 "post-job script `{name}` SQL exceeds maximum size of {MAX_POST_JOB_SCRIPT_SQL_BYTES} bytes"
+            )));
+        }
+        if let Err(err) = validate_post_commit_sql(&input.sql) {
+            return Err(ServerError::Validation(format!(
+                "post-job script `{name}` rejected: {err}"
             )));
         }
         if input.timeout_secs == 0 || input.timeout_secs > MAX_POST_JOB_SCRIPT_TIMEOUT_SECS {
@@ -31386,5 +31392,57 @@ mod tests {
                     .max(std::time::Duration::from_millis(5)),
             "expected 50x policy column growth not to cause linear slowdown: small={small_elapsed:?}, large={large_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn validate_and_normalize_post_job_scripts_rejects_dot_commands_and_unsafe_sql() {
+        let disallowed = [
+            ".shell touch /tmp/pwn\nSELECT 1;",
+            "  .system whoami",
+            "\t.read /etc/passwd",
+            "COPY (SELECT 1) TO '/tmp/leak.csv';",
+            "INSTALL httpfs;",
+            "LOAD httpfs;",
+            "SET enable_external_access = true;",
+            "PRAGMA database_list;",
+            "ATTACH '/tmp/evil.db' AS evil;",
+            "EXPORT DATABASE '/tmp/dump';",
+        ];
+
+        for sql in disallowed {
+            let err = validate_and_normalize_post_job_scripts(&[PostJobScriptInput {
+                id: None,
+                name: "unsafe-script".to_owned(),
+                sql: sql.to_owned(),
+                enabled: true,
+                timeout_secs: 30,
+                on_failure: PostJobFailurePolicy::FailRun,
+            }])
+            .expect_err("unsafe post-job script must fail validation");
+            assert!(
+                matches!(err, ServerError::Validation(_)),
+                "expected ServerError::Validation for `{sql}`, got: {err:?}"
+            );
+        }
+
+        let allowed = [
+            "SELECT count(*) FROM dbo_orders;",
+            "WITH totals AS (SELECT count(*) AS n FROM dbo_orders) SELECT * FROM totals;",
+            "DESCRIBE dbo_orders;",
+            "EXPLAIN SELECT count(*) FROM dbo_orders;",
+        ];
+        for sql in allowed {
+            let normalized = validate_and_normalize_post_job_scripts(&[PostJobScriptInput {
+                id: None,
+                name: "safe-script".to_owned(),
+                sql: sql.to_owned(),
+                enabled: true,
+                timeout_secs: 30,
+                on_failure: PostJobFailurePolicy::FailRun,
+            }])
+            .expect("safe post-job script must pass validation");
+            assert_eq!(normalized.len(), 1);
+            assert_eq!(normalized[0].sql, sql);
+        }
     }
 }

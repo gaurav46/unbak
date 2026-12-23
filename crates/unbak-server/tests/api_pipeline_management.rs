@@ -1048,3 +1048,117 @@ async fn update_pipeline_supports_optional_drift_policy_and_audits_it() {
         "mismatched target_mode should fail with 422: {err_body}"
     );
 }
+
+#[tokio::test]
+async fn create_and_update_pipeline_reject_unsafe_post_job_scripts() {
+    let fx = setup_fixture().await;
+
+    let unsafe_scripts = [
+        ".shell touch /tmp/marker\nSELECT 1;",
+        "  .system id",
+        ".read /etc/passwd",
+        "COPY (SELECT 1) TO '/tmp/out.csv';",
+        "INSTALL httpfs;",
+        "LOAD httpfs;",
+        "SET enable_external_access = true;",
+        "PRAGMA database_list;",
+        "ATTACH '/tmp/evil.db' AS evil;",
+        "EXPORT DATABASE '/tmp/dump';",
+    ];
+
+    for (idx, sql) in unsafe_scripts.iter().enumerate() {
+        let (st, body) = send_json(
+            &fx.app,
+            Method::POST,
+            "/api/pipelines",
+            Some(&fx.operator_tok),
+            Some(json!({
+                "name": format!("unsafe-create-pipe-{idx}"),
+                "connection_id": fx.connection_id,
+                "sink_id": fx.sink_id,
+                "policy_id": fx.policy_id,
+                "policy_version": 1,
+                "target_mode": "raw",
+                "post_job_scripts": [{
+                    "name": "bad-script",
+                    "sql": sql,
+                    "enabled": true,
+                    "timeout_secs": 30,
+                    "on_failure": "fail_run"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "POST /api/pipelines must reject unsafe SQL `{sql}`: {body}"
+        );
+        assert_eq!(body["error"]["code"], "validation_error");
+    }
+
+    // Legitimate read-only validation queries succeed on POST /api/pipelines.
+    let (st, created_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "safe-post-job-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "post_job_scripts": [
+                {
+                    "name": "check-count",
+                    "sql": "SELECT count(*) FROM dbo_orders;",
+                    "enabled": true,
+                    "timeout_secs": 30,
+                    "on_failure": "fail_run"
+                },
+                {
+                    "name": "inspect-schema",
+                    "sql": "WITH s AS (SELECT 1 AS ok) SELECT * FROM s;",
+                    "enabled": true,
+                    "timeout_secs": 30,
+                    "on_failure": "warn_continue"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "valid read-only post-job scripts should succeed: {created_body}"
+    );
+    let pipeline: Pipeline = serde_json::from_value(created_body).expect("created pipeline");
+
+    // PATCH /api/pipelines/{id} must also reject unsafe SQL scripts.
+    for sql in unsafe_scripts {
+        let (st, body) = send_json(
+            &fx.app,
+            Method::PATCH,
+            &format!("/api/pipelines/{}", pipeline.id),
+            Some(&fx.operator_tok),
+            Some(json!({
+                "post_job_scripts": [{
+                    "name": "bad-patch-script",
+                    "sql": sql,
+                    "enabled": true,
+                    "timeout_secs": 30,
+                    "on_failure": "fail_run"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "PATCH /api/pipelines/{{id}} must reject unsafe SQL `{sql}`: {body}"
+        );
+        assert_eq!(body["error"]["code"], "validation_error");
+    }
+}
