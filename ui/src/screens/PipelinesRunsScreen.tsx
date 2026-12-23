@@ -105,8 +105,14 @@ import { PermissionNotice } from '../components/PermissionNotice';
 import {
   PostJobScriptsEditor,
   draftsToPostJobScriptInputs,
+  getPostJobListErrorId,
+  getPostJobScriptFieldId,
   postJobScriptsToDrafts,
+  refreshPostJobScriptsValidation,
+  validatePostJobScripts,
   type PostJobScriptDraft,
+  type PostJobScriptFocusRequest,
+  type PostJobScriptsValidationResult,
 } from '../components/PostJobScriptsEditor';
 import { ProgressBar, type ProgressBarTone } from '../components/ProgressBar';
 import { ScrollableRegion } from '../components/ScrollableRegion';
@@ -2761,6 +2767,12 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>(() =>
     postJobScriptsToDrafts(pipeline.post_job_scripts ?? []),
   );
+  const [postJobValidation, setPostJobValidation] = useState<PostJobScriptsValidationResult | null>(
+    null,
+  );
+  const [postJobFocusRequest, setPostJobFocusRequest] = useState<PostJobScriptFocusRequest | null>(
+    null,
+  );
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -2792,6 +2804,26 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
       focusFieldById(`edit-pipeline-schedule-cron-${pipeline.id}`);
       return;
     }
+    const scriptValidation = validatePostJobScripts(postJobScripts);
+    if (!scriptValidation.isValid) {
+      setPostJobValidation(scriptValidation);
+      const idPrefix = `edit-pipeline-${pipeline.id}`;
+      const fieldId =
+        scriptValidation.firstInvalidIndex !== null && scriptValidation.firstInvalidField !== null
+          ? getPostJobScriptFieldId(
+              idPrefix,
+              scriptValidation.firstInvalidIndex,
+              scriptValidation.firstInvalidField,
+            )
+          : getPostJobListErrorId(idPrefix);
+      setPostJobFocusRequest((prev) => ({
+        clientKey: scriptValidation.firstInvalidClientKey,
+        fieldId,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+      return;
+    }
+    setPostJobValidation(null);
     setError(null);
     update.mutate(
       {
@@ -2905,9 +2937,12 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
             scripts={postJobScripts}
             onChange={(next) => {
               setPostJobScripts(next);
+              setPostJobValidation((prev) => refreshPostJobScriptsValidation(prev, next));
               setError(null);
             }}
             disabled={update.isPending}
+            validation={postJobValidation}
+            focusRequest={postJobFocusRequest}
           />
         </div>
       </div>
@@ -3400,6 +3435,12 @@ function CreatePipelineForm({
   const [scheduleTimezone, setScheduleTimezone] = useState('UTC');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
   const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>([]);
+  const [postJobValidation, setPostJobValidation] = useState<PostJobScriptsValidationResult | null>(
+    null,
+  );
+  const [postJobFocusRequest, setPostJobFocusRequest] = useState<PostJobScriptFocusRequest | null>(
+    null,
+  );
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -3433,6 +3474,26 @@ function CreatePipelineForm({
       focusFieldById('create-pipeline-schedule-cron');
       return;
     }
+    const scriptValidation = validatePostJobScripts(postJobScripts);
+    if (!scriptValidation.isValid) {
+      setPostJobValidation(scriptValidation);
+      const idPrefix = 'create-pipeline';
+      const fieldId =
+        scriptValidation.firstInvalidIndex !== null && scriptValidation.firstInvalidField !== null
+          ? getPostJobScriptFieldId(
+              idPrefix,
+              scriptValidation.firstInvalidIndex,
+              scriptValidation.firstInvalidField,
+            )
+          : getPostJobListErrorId(idPrefix);
+      setPostJobFocusRequest((prev) => ({
+        clientKey: scriptValidation.firstInvalidClientKey,
+        fieldId,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+      return;
+    }
+    setPostJobValidation(null);
     if (!policy || effectiveVersion === null) return;
     setError(null);
     create.mutate(
@@ -3657,9 +3718,12 @@ function CreatePipelineForm({
           scripts={postJobScripts}
           onChange={(next) => {
             setPostJobScripts(next);
+            setPostJobValidation((prev) => refreshPostJobScriptsValidation(prev, next));
             setError(null);
           }}
           disabled={create.isPending}
+          validation={postJobValidation}
+          focusRequest={postJobFocusRequest}
         />
       </div>
       <p className="sm:col-span-2 text-slate-500">

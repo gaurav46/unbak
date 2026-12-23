@@ -1,0 +1,175 @@
+import { useState } from 'react';
+import { fireEvent, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it } from 'vitest';
+import {
+  PostJobScriptsEditor,
+  draftsToPostJobScriptInputs,
+  postJobScriptsToDrafts,
+  validatePostJobScripts,
+  type PostJobScriptDraft,
+  type PostJobScriptsValidationResult,
+} from './PostJobScriptsEditor';
+
+function makeDraft(overrides: Partial<PostJobScriptDraft> = {}): PostJobScriptDraft {
+  return {
+    clientKey: 'script-1',
+    id: null,
+    name: 'Refresh Materialized Views',
+    sql: 'REFRESH MATERIALIZED VIEW analytics.mv_orders;',
+    enabled: true,
+    timeout_secs: '120',
+    on_failure: 'fail_run',
+    ...overrides,
+  };
+}
+
+function StatefulEditor({
+  initialScripts,
+  validation = null,
+}: {
+  initialScripts: PostJobScriptDraft[];
+  validation?: PostJobScriptsValidationResult | null;
+}) {
+  const [scripts, setScripts] = useState<PostJobScriptDraft[]>(initialScripts);
+  return (
+    <PostJobScriptsEditor
+      idPrefix="test-editor"
+      scripts={scripts}
+      onChange={setScripts}
+      validation={validation}
+    />
+  );
+}
+
+describe('PostJobScriptsEditor', () => {
+  it('allows clearing and retyping timeout values without coercing empty input to 1 and shows a fallback badge when blank', async () => {
+    const user = userEvent.setup();
+    render(<StatefulEditor initialScripts={[makeDraft({ timeout_secs: '120' })]} />);
+
+    const timeoutInput = screen.getByLabelText(/timeout \(secs\)/i);
+    expect(timeoutInput).toHaveValue(120);
+
+    await user.clear(timeoutInput);
+    expect(timeoutInput).toHaveValue(null);
+    expect(screen.getByText('—')).toBeInTheDocument();
+
+    await user.type(timeoutInput, '45');
+    expect(timeoutInput).toHaveValue(45);
+    expect(screen.getByText('45s')).toBeInTheDocument();
+  });
+
+  it('converts scripts to string drafts and parses/clamps timeouts only in draftsToPostJobScriptInputs', () => {
+    const drafts = postJobScriptsToDrafts([
+      {
+        id: '00000000-0000-4000-8000-000000000001',
+        name: 'Warm Cache',
+        sql: 'SELECT 1;',
+        enabled: true,
+        timeout_secs: 90,
+        on_failure: 'warn_continue',
+      },
+    ]);
+    expect(drafts[0]?.timeout_secs).toBe('90');
+
+    const inputs = draftsToPostJobScriptInputs([
+      makeDraft({ name: '  Blank timeout  ', timeout_secs: '' }),
+      makeDraft({ clientKey: 's-2', name: 'Too low', timeout_secs: '0' }),
+      makeDraft({ clientKey: 's-3', name: 'Too high', timeout_secs: '9999' }),
+      makeDraft({ clientKey: 's-4', name: 'Valid', timeout_secs: '300' }),
+    ]);
+    expect(inputs.map((i) => i.timeout_secs)).toEqual([120, 1, 3600, 300]);
+    expect(inputs[0]?.name).toBe('Blank timeout');
+  });
+
+  it('validates script count, name presence/length/uniqueness, integer timeout bounds, and SQL presence/size', () => {
+    expect(validatePostJobScripts([makeDraft()]).isValid).toBe(true);
+
+    // Whitespace-only name and SQL, blank timeout.
+    const emptyResult = validatePostJobScripts([
+      makeDraft({ clientKey: 'empty', name: '   ', timeout_secs: '', sql: '  \n\t  ' }),
+    ]);
+    expect(emptyResult.isValid).toBe(false);
+    expect(emptyResult.byClientKey['empty']?.name).toMatch(/required/i);
+    expect(emptyResult.byClientKey['empty']?.timeout_secs).toMatch(/required/i);
+    expect(emptyResult.byClientKey['empty']?.sql).toMatch(/required/i);
+    expect(emptyResult.firstInvalidClientKey).toBe('empty');
+    expect(emptyResult.firstInvalidField).toBe('name');
+
+    // Case-insensitive duplicate name and out-of-range timeouts.
+    const dupAndRange = validatePostJobScripts([
+      makeDraft({ clientKey: 'a', name: 'Refresh Views', timeout_secs: '0' }),
+      makeDraft({ clientKey: 'b', name: 'refresh views', timeout_secs: '3601' }),
+      makeDraft({ clientKey: 'c', name: 'A'.repeat(129), timeout_secs: '12.5' }),
+    ]);
+    expect(dupAndRange.isValid).toBe(false);
+    expect(dupAndRange.byClientKey['a']?.timeout_secs).toMatch(/1 and 3600/i);
+    expect(dupAndRange.byClientKey['b']?.name).toMatch(/duplicate/i);
+    expect(dupAndRange.byClientKey['b']?.timeout_secs).toMatch(/1 and 3600/i);
+    expect(dupAndRange.byClientKey['c']?.name).toMatch(/128/);
+    expect(dupAndRange.byClientKey['c']?.timeout_secs).toMatch(/whole number/i);
+
+    // SQL exceeding 64 KiB.
+    const oversizedSql = validatePostJobScripts([
+      makeDraft({ clientKey: 'big', sql: 'S'.repeat(64 * 1024 + 1) }),
+    ]);
+    expect(oversizedSql.isValid).toBe(false);
+    expect(oversizedSql.byClientKey['big']?.sql).toMatch(/64 KiB/i);
+
+    // More than 32 scripts.
+    const tooMany = validatePostJobScripts(
+      Array.from({ length: 33 }, (_, i) => makeDraft({ clientKey: `k-${i}`, name: `Script ${i}` })),
+    );
+    expect(tooMany.isValid).toBe(false);
+    expect(tooMany.listError).toMatch(/at most 32/i);
+  });
+
+  it('renders inline FormField errors and marks collapsed cards that contain errors', () => {
+    const scripts = [
+      makeDraft({ clientKey: 'first', name: 'Valid First', sql: 'SELECT 1;' }),
+      makeDraft({ clientKey: 'second', name: '', timeout_secs: '0', sql: '' }),
+    ];
+    const validation = validatePostJobScripts(scripts);
+
+    render(<StatefulEditor initialScripts={scripts} validation={validation} />);
+
+    // Second card starts collapsed and displays its error count badge.
+    expect(screen.getByText('3 errors')).toBeInTheDocument();
+  });
+
+  it('uses semantic theme tokens instead of hardcoded dark slate classes in the SQL editor', () => {
+    render(<StatefulEditor initialScripts={[makeDraft()]} />);
+
+    const textarea = screen.getByLabelText(/sql statements/i);
+    const gutter = screen.getByTestId('sql-line-gutter');
+    const wrapper = textarea.parentElement;
+
+    expect(wrapper).toHaveClass('bg-surface', 'text-on-surface');
+    expect(wrapper?.className).not.toMatch(/bg-slate-950/);
+
+    const gutterColumn = gutter.parentElement;
+    expect(gutterColumn).toHaveClass('bg-surface-container', 'border-outline-variant');
+    expect(gutterColumn?.className).not.toMatch(/bg-slate-900|border-slate-800/);
+
+    expect(gutter).toHaveClass('text-on-surface-variant', 'overflow-hidden');
+    expect(textarea).toHaveClass('text-on-surface', 'placeholder:text-placeholder');
+    expect(textarea.className).not.toMatch(/text-slate-100|placeholder:text-slate-500/);
+  });
+
+  it('constrains gutter height and synchronizes scrollTop for scripts with more than 10 lines', () => {
+    const longSql = Array.from({ length: 20 }, (_, idx) => `SELECT ${idx + 1};`).join('\n');
+    render(<StatefulEditor initialScripts={[makeDraft({ sql: longSql })]} />);
+
+    const textarea = screen.getByLabelText<HTMLTextAreaElement>(/sql statements/i);
+    const gutter = screen.getByTestId<HTMLDivElement>('sql-line-gutter');
+
+    expect(textarea).toHaveAttribute('rows', '10');
+    expect(textarea).toHaveAttribute('wrap', 'off');
+    expect(gutter).toHaveClass('absolute', 'inset-0', 'overflow-hidden');
+    expect(gutter.children).toHaveLength(20);
+
+    textarea.scrollTop = 140;
+    fireEvent.scroll(textarea);
+    expect(gutter.scrollTop).toBe(140);
+  });
+});
