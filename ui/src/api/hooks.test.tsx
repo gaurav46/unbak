@@ -15,7 +15,9 @@ import { API_BASE, apiCall, setBearerToken } from './client';
 import {
   PRIVACY_SUMMARY_GC_TIME_MS,
   REVIEW_CONCURRENCY_LIMIT,
+  SEARCH_QUERY_GC_TIME_MS,
   setRunPollIntervalMs,
+  useAuditLog,
   useCatalog,
   useCreateConnection,
   useCreatePolicy,
@@ -23,10 +25,12 @@ import {
   useDeleteConnection,
   useDeletePipeline,
   useDiscoveryJobs,
+  usePipelines,
   usePolicyDecision,
   usePolicyPrivacySummary,
   useReviewClassifications,
   useRun,
+  useRunLogs,
   useSubmitPolicyVersion,
   useUpdateConnection,
   useUpdatePipeline,
@@ -1262,5 +1266,276 @@ describe('usePolicyPrivacySummary', () => {
     });
     expect(abortedCount).toBeGreaterThanOrEqual(1);
     expect(queryClient.getQueryCache().getAll()).toHaveLength(0);
+  });
+});
+
+describe('bounded gcTime and keepPreviousData for search hooks', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('retains previous rows in useRunLogs during filter refreshes and evicts filtered cache entries after SEARCH_QUERY_GC_TIME_MS', async () => {
+    vi.useFakeTimers();
+    const runId = '00000000-0000-4000-800c-000000000888';
+    let resolveFiltered: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/runs/${runId}/logs`, async ({ request }) => {
+        const q = new URL(request.url).searchParams.get('q') ?? '';
+        if (q === 'timeout') {
+          await new Promise<void>((resolve) => {
+            resolveFiltered = resolve;
+          });
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 2,
+                timestamp: '2026-12-13T00:01:00Z',
+                level: 'warn',
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                message: 'Transient sink timeout',
+              },
+            ],
+            total_retained: 2,
+            total_matching: 1,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: null,
+            available_partitions: ['dbo.Patients#0'],
+            available_attempts: [1],
+          });
+        }
+        return HttpResponse.json({
+          run_id: runId,
+          entries: [
+            {
+              seq: 1,
+              timestamp: '2026-12-13T00:00:00Z',
+              level: 'info',
+              partition_id: 'dbo.Patients#0',
+              attempt: 1,
+              message: 'Initial log line',
+            },
+          ],
+          total_retained: 2,
+          total_matching: 2,
+          dropped_count: 0,
+          truncated: false,
+          next_cursor: null,
+          available_partitions: ['dbo.Patients#0'],
+          available_attempts: [1],
+        });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>
+        <RealtimeConnectionContext.Provider
+          value={{ connectionState: 'connected', transportKind: 'direct-ws' }}
+        >
+          {children}
+        </RealtimeConnectionContext.Provider>
+      </QueryClientProvider>
+    );
+
+    const { result, rerender, unmount } = renderHook(
+      ({ q }: { q?: string }) => useRunLogs(runId, { q, limit: 200 }, true, false),
+      { initialProps: { q: undefined as string | undefined }, wrapper },
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.data?.entries[0]?.message).toBe('Initial log line');
+
+    // Switch to filtered query while response is pending: previous rows stay visible.
+    rerender({ q: 'timeout' });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.isPlaceholderData).toBe(true);
+    expect(result.current.data?.entries[0]?.message).toBe('Initial log line');
+
+    resolveFiltered!();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.isPlaceholderData).toBe(false);
+    expect(result.current.data?.entries[0]?.message).toBe('Transient sink timeout');
+
+    // Unmount and advance past SEARCH_QUERY_GC_TIME_MS: filtered entry evicts while unfiltered retains default gcTime.
+    unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SEARCH_QUERY_GC_TIME_MS + 100);
+    });
+    const remainingKeys = queryClient
+      .getQueryCache()
+      .getAll()
+      .map((q) => q.queryKey);
+    expect(remainingKeys).toHaveLength(1);
+    expect(remainingKeys[0]).toEqual(['runs', runId, 'logs', { q: undefined, limit: 200 }]);
+  });
+
+  it('retains previous rows in useAuditLog for text-filter changes, clears for offset pagination, and evicts filtered entries after SEARCH_QUERY_GC_TIME_MS', async () => {
+    vi.useFakeTimers();
+    let resolveFiltered: (() => void) | null = null;
+    let resolvePage2: (() => void) | null = null;
+
+    const makeAuditPage = (action: string, offset: number) => ({
+      chain_valid: true,
+      pqc_verified: true,
+      entries: [
+        {
+          id: `audit-${action}-${offset}`,
+          seq: offset + 1,
+          actor_id: null,
+          actor_role: 'admin',
+          action,
+          resource_kind: 'policy',
+          resource_id: 'pol-1',
+          metadata: {},
+          prev_hash: '0'.repeat(64),
+          entry_hash: 'a'.repeat(64),
+          pqc_key_id: null,
+          pqc_algorithm: null,
+          pqc_signature_b64: null,
+          occurred_at: '2026-12-13T00:00:00Z',
+        },
+      ],
+      total: 150,
+      limit: 100,
+      offset,
+      has_more: offset === 0,
+    });
+
+    server.use(
+      http.get(`${API_BASE}/audit`, async ({ request }) => {
+        const url = new URL(request.url);
+        const action = url.searchParams.get('action');
+        const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+        if (action === 'policy.') {
+          await new Promise<void>((resolve) => {
+            resolveFiltered = resolve;
+          });
+          return HttpResponse.json(makeAuditPage('policy.approve', 0));
+        }
+        if (offset === 100) {
+          await new Promise<void>((resolve) => {
+            resolvePage2 = resolve;
+          });
+          return HttpResponse.json(makeAuditPage('auth.login', 100));
+        }
+        return HttpResponse.json(makeAuditPage('initial.event', 0));
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result, rerender, unmount } = renderHook(
+      ({ action, offset }: { action?: string; offset: number }) =>
+        useAuditLog(true, { limit: 100, offset, order: 'desc', action }),
+      { initialProps: { action: undefined as string | undefined, offset: 0 }, wrapper },
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.data?.entries[0]?.action).toBe('initial.event');
+
+    // Text filter change keeps previous rows visible while fetching.
+    rerender({ action: 'policy.', offset: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.isPlaceholderData).toBe(true);
+    expect(result.current.data?.entries[0]?.action).toBe('initial.event');
+
+    resolveFiltered!();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.isPlaceholderData).toBe(false);
+    expect(result.current.data?.entries[0]?.action).toBe('policy.approve');
+
+    // Reset back to unfiltered page 1, then paginate to offset 100: must clear data so loading indicator shows.
+    rerender({ action: undefined, offset: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    rerender({ action: undefined, offset: 100 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.data).toBeUndefined();
+
+    resolvePage2!();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.data?.entries[0]?.action).toBe('auth.login');
+
+    // Unmount and advance past SEARCH_QUERY_GC_TIME_MS: filtered audit query evicts.
+    unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SEARCH_QUERY_GC_TIME_MS + 100);
+    });
+    const remaining = queryClient.getQueryCache().getAll();
+    const hasFilteredAuditEntry = remaining.some((q) => {
+      const params = q.queryKey[1];
+      return typeof params === 'object' && params !== null && 'action' in params;
+    });
+    expect(hasFilteredAuditEntry).toBe(false);
+  });
+
+  it('evicts inactive filtered usePipelines cache entries after SEARCH_QUERY_GC_TIME_MS', async () => {
+    vi.useFakeTimers();
+
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const initialProps: { q?: string } = { q: 'claims' };
+    const { rerender, unmount } = renderHook(
+      ({ q }: { q?: string }) => usePipelines({ enabled: true, q }),
+      { initialProps, wrapper },
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(queryClient.getQueryCache().getAll()).toHaveLength(1);
+
+    rerender({ q: undefined });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(queryClient.getQueryCache().getAll()).toHaveLength(2);
+
+    // Filtered entry becomes inactive and evicts after SEARCH_QUERY_GC_TIME_MS; unfiltered entry remains.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SEARCH_QUERY_GC_TIME_MS + 100);
+    });
+    const remainingKeys = queryClient
+      .getQueryCache()
+      .getAll()
+      .map((q) => q.queryKey);
+    expect(remainingKeys).toEqual([['pipelines']]);
+    unmount();
   });
 });

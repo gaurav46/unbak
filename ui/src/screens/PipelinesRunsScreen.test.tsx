@@ -3548,4 +3548,215 @@ describe('PipelinesRunsScreen', () => {
     const inlinePanelIds = inlineTabs.map((tab) => tab.getAttribute('aria-controls'));
     expect(new Set([...createPanelIds, ...inlinePanelIds]).size).toBe(6);
   });
+
+  it('debounces rapid pipeline search typing to 1 filtered request and flushes immediately on Clear Filters', async () => {
+    const user = userEvent.setup({ delay: null });
+    const filteredQueries: Array<string | null> = [];
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, ({ request }) => {
+        const q = new URL(request.url).searchParams.get('q');
+        if (q !== null) {
+          filteredQueries.push(q);
+          return HttpResponse.json([]);
+        }
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-800b-000000000001',
+            name: 'clinical-lowerenv-to-clickhouse',
+            connection_id: '00000000-0000-4000-8002-000000000001',
+            policy_id: '00000000-0000-4000-8008-000000000001',
+            sink_id: '00000000-0000-4000-800a-000000000001',
+            target_mode: 'replace',
+            drift_policy: 'warn',
+            schedule_cron: null,
+            schedule_status: 'manual',
+            next_scheduled_run_at: null,
+            created_at: '2026-12-01T00:00:00Z',
+            updated_at: '2026-12-01T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    const searchInput = screen.getByLabelText(/search pipelines/i);
+    await user.type(searchInput, 'unmatched9');
+
+    // No filtered query fires synchronously while typing.
+    expect(filteredQueries).toHaveLength(0);
+
+    // Exactly 1 filtered query fires after the 250 ms debounce window.
+    await waitFor(() => {
+      expect(filteredQueries).toEqual(['unmatched9']);
+    });
+    expect(await screen.findByText(/no matching pipelines/i)).toBeInTheDocument();
+
+    // Clicking Clear Filters flushes immediately and restores the full list without waiting 250 ms.
+    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    await waitFor(
+      () => {
+        expect(
+          screen.getByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+        ).toBeInTheDocument();
+      },
+      { timeout: 150 },
+    );
+    expect(filteredQueries).toEqual(['unmatched9']);
+  });
+
+  it('debounces JobLogPanel search typing, preserves rows while loading, and resets appended cursor pages on debounced query change', async () => {
+    const user = userEvent.setup({ delay: null });
+    const runId = '00000000-0000-4000-800c-000000000902';
+    const sampleRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000099',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: { kind: 'full_table' },
+          status: 'completed',
+          lease_owner: 'worker-02',
+          lease_expires_at: null,
+          attempts: 1,
+          max_attempts: 3,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+      ],
+      rows_in: 100,
+      rows_out: 100,
+      bytes_written: 4096,
+      partitions_completed: 1,
+      partitions_total: 1,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T02:00:00Z',
+      finished_at: '2026-12-06T02:01:00Z',
+      commit_id: 'commit-902',
+      stage_id: 'stage-902',
+    };
+    const logRequests: Array<{ q: string | null; cursor: string | null }> = [];
+    let resolveFilteredLogs: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([sampleRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(sampleRun)),
+      http.get(`${API_BASE}/runs/${runId}/logs`, async ({ request }) => {
+        const url = new URL(request.url);
+        const q = url.searchParams.get('q');
+        const cursor = url.searchParams.get('cursor');
+        logRequests.push({ q, cursor });
+
+        if (q === 'sink-error') {
+          await new Promise<void>((resolve) => {
+            resolveFilteredLogs = resolve;
+          });
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 99,
+                timestamp: '2026-12-06T02:05:00Z',
+                level: 'error',
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                message: 'Matched sink-error entry',
+              },
+            ],
+            total_retained: 3,
+            total_matching: 1,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: null,
+            available_partitions: ['dbo.Patients#0'],
+            available_attempts: [1],
+          });
+        }
+
+        if (cursor === '2') {
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 2,
+                timestamp: '2026-12-06T02:01:00Z',
+                level: 'info',
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                message: 'Appended page 2 log line',
+              },
+            ],
+            total_retained: 3,
+            total_matching: 2,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: null,
+            available_partitions: ['dbo.Patients#0'],
+            available_attempts: [1],
+          });
+        }
+
+        return HttpResponse.json({
+          run_id: runId,
+          entries: [
+            {
+              seq: 1,
+              timestamp: '2026-12-06T02:00:00Z',
+              level: 'info',
+              partition_id: 'dbo.Patients#0',
+              attempt: 1,
+              message: 'Initial page 1 log line',
+            },
+          ],
+          total_retained: 3,
+          total_matching: 2,
+          dropped_count: 0,
+          truncated: false,
+          next_cursor: 2,
+          available_partitions: ['dbo.Patients#0'],
+          available_attempts: [1],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    const runArticle = await screen.findByRole('article', { name: `Run ${runId}` });
+    await user.click(within(runArticle).getByRole('tab', { name: /^job log$/i }));
+
+    expect(await within(runArticle).findByText('Initial page 1 log line')).toBeInTheDocument();
+
+    // Load page 2 via cursor pagination.
+    await user.click(within(runArticle).getByRole('button', { name: /load more logs/i }));
+    expect(await within(runArticle).findByText('Appended page 2 log line')).toBeInTheDocument();
+
+    logRequests.length = 0;
+
+    // Rapidly type a 10-character query: must not dispatch per keystroke.
+    const logSearchInput = within(runArticle).getByLabelText(/search job logs/i);
+    await user.type(logSearchInput, 'sink-error');
+    expect(logRequests).toHaveLength(0);
+
+    // After 250 ms, exactly 1 filtered request fires and existing rows remain visible while loading.
+    await waitFor(() => {
+      expect(logRequests).toEqual([{ q: 'sink-error', cursor: null }]);
+    });
+    expect(within(runArticle).getByText('Initial page 1 log line')).toBeInTheDocument();
+
+    // Resolve filtered response: appended page 2 from the previous query is not merged in.
+    resolveFilteredLogs!();
+    expect(await within(runArticle).findByText('Matched sink-error entry')).toBeInTheDocument();
+    expect(within(runArticle).queryByText('Appended page 2 log line')).not.toBeInTheDocument();
+  });
 });
