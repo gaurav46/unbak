@@ -58,18 +58,20 @@ use crate::models::{
     CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
     DEFAULT_FAILURE_AUTO_DISABLE_COUNT, DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
     DEFAULT_FAILURE_WARNING_COUNT, DEFAULT_FAILURE_WARNING_WINDOW_HOURS,
-    DEFAULT_RETRY_BACKOFF_MULTIPLIER, DEFAULT_RETRY_INITIAL_DELAY_SECS, DEFAULT_RETRY_MAX_ATTEMPTS,
-    DEFAULT_RETRY_MAX_DELAY_SECS, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS, DEFAULT_RETRY_BACKOFF_MULTIPLIER,
+    DEFAULT_RETRY_INITIAL_DELAY_SECS, DEFAULT_RETRY_MAX_ATTEMPTS, DEFAULT_RETRY_MAX_DELAY_SECS,
+    DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
     DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
-    DiscoveryJob, DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse,
-    EntityType, FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest,
-    FailProbeJobRequest, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
-    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse,
+    DiscoveryJob, DiscoveryJobStatus, DiscoveryJobTrigger, DocEntry, DocObjectKind, DriftPolicy,
+    DryRunResponse, EntityType, FailDiscoveryJobRequest, FailPartitionOutcome,
+    FailPartitionRequest, FailProbeJobRequest, GovernanceReadiness, HeartbeatDiscoveryJobRequest,
+    HeartbeatRequest, LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest,
+    LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse,
     MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
-    MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS,
-    MAX_RETRY_MAX_ATTEMPTS, MAX_RETRY_MAX_DELAY_SECS, MIN_RETRY_BACKOFF_MULTIPLIER,
+    MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_PRE_RUN_FRESHNESS_LIMIT_SECS,
+    MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS, MAX_RETRY_MAX_ATTEMPTS,
+    MAX_RETRY_MAX_DELAY_SECS, MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER,
     MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS, NotificationChannel,
     NotificationChannelKind, NotificationDelivery, PartitionStatus, Permission, PermissionEffect,
     PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode,
@@ -2013,6 +2015,22 @@ struct PlannedRunPartitions {
     partitions: Vec<RunPartition>,
 }
 
+const fn default_pre_run_freshness_enabled_for_drift(drift_policy: DriftPolicy) -> bool {
+    matches!(
+        drift_policy,
+        DriftPolicy::BlockBreaking | DriftPolicy::BlockAll
+    )
+}
+
+fn validate_pre_run_freshness_limit_secs(secs: u32) -> Result<()> {
+    if !(MIN_PRE_RUN_FRESHNESS_LIMIT_SECS..=MAX_PRE_RUN_FRESHNESS_LIMIT_SECS).contains(&secs) {
+        return Err(ServerError::Validation(format!(
+            "pre_run_freshness_limit_secs must be between {MIN_PRE_RUN_FRESHNESS_LIMIT_SECS} and {MAX_PRE_RUN_FRESHNESS_LIMIT_SECS} seconds"
+        )));
+    }
+    Ok(())
+}
+
 enum ScheduledSkipReason {
     ActiveRunOverlap {
         active_run_id: Uuid,
@@ -2022,6 +2040,16 @@ enum ScheduledSkipReason {
         blocking_schema_change_ids: Vec<Uuid>,
     },
     PolicyNotApproved,
+    FreshnessCheckTimedOut {
+        discovery_job_id: Uuid,
+    },
+    FreshnessCheckFailed {
+        discovery_job_id: Uuid,
+    },
+    FreshnessCheckCancelled {
+        discovery_job_id: Uuid,
+    },
+    DiscoveryQueueFull,
 }
 
 enum DiscoveryCompletionValidation {
@@ -3338,6 +3366,9 @@ impl StoreInner {
         let updated_pipeline = {
             let p = self.pipelines.get_mut(&pipeline_id)?;
             p.next_run_at = Some(next_slot);
+            p.pending_freshness_discovery_job_id = None;
+            p.pending_freshness_scheduled_for = None;
+            p.pending_freshness_snapshot_at = None;
             p.clone()
         };
         let (reason_label, active_run_id, metadata) = match reason {
@@ -3377,6 +3408,49 @@ impl StoreInner {
                     "next_run_at": next_slot,
                 }),
             ),
+            ScheduledSkipReason::FreshnessCheckTimedOut { discovery_job_id } => (
+                "freshness_check_timed_out",
+                None,
+                json!({
+                    "pipeline_id": pipeline_id,
+                    "reason": "freshness_check_timed_out",
+                    "discovery_job_id": discovery_job_id,
+                    "scheduled_for": scheduled_for,
+                    "next_run_at": next_slot,
+                }),
+            ),
+            ScheduledSkipReason::FreshnessCheckFailed { discovery_job_id } => (
+                "freshness_check_failed",
+                None,
+                json!({
+                    "pipeline_id": pipeline_id,
+                    "reason": "freshness_check_failed",
+                    "discovery_job_id": discovery_job_id,
+                    "scheduled_for": scheduled_for,
+                    "next_run_at": next_slot,
+                }),
+            ),
+            ScheduledSkipReason::FreshnessCheckCancelled { discovery_job_id } => (
+                "freshness_check_cancelled",
+                None,
+                json!({
+                    "pipeline_id": pipeline_id,
+                    "reason": "freshness_check_cancelled",
+                    "discovery_job_id": discovery_job_id,
+                    "scheduled_for": scheduled_for,
+                    "next_run_at": next_slot,
+                }),
+            ),
+            ScheduledSkipReason::DiscoveryQueueFull => (
+                "discovery_queue_full",
+                None,
+                json!({
+                    "pipeline_id": pipeline_id,
+                    "reason": "discovery_queue_full",
+                    "scheduled_for": scheduled_for,
+                    "next_run_at": next_slot,
+                }),
+            ),
         };
         let audit_event = AuditEvent {
             actor_id: None,
@@ -3395,6 +3469,286 @@ impl StoreInner {
             },
             audit_rx,
         ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_scheduled_run_for_pipeline(
+        &mut self,
+        pipeline_id: Uuid,
+        pipeline_snapshot: &Pipeline,
+        pv: &PolicyVersion,
+        scheduled_for: Timestamp,
+        next_slot: Timestamp,
+        now: Timestamp,
+        snapshot_id: Option<Uuid>,
+        audit_permit: ReservedAuditSlot<'_>,
+    ) -> Result<Option<(ScheduledTickOutcome, oneshot::Receiver<Result<AuditEntry>>)>> {
+        let Some(conn) = self
+            .connections
+            .get(&pipeline_snapshot.connection_id)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let run_id = Uuid::new_v4();
+        let stage_id = format!("stage_{}", run_id.simple());
+        let planned = self.plan_and_index_run_partitions(
+            run_id,
+            &conn.kind,
+            pv,
+            4,
+            pipeline_snapshot.retry_max_attempts,
+        )?;
+
+        let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
+        let run = Run {
+            id: run_id,
+            pipeline_id: Some(pipeline_id),
+            pipeline_name: Some(pipeline_snapshot.name.clone()),
+            snapshot_id,
+            policy_version_id: pv.id,
+            status: RunStatus::Planned,
+            read_mode: planned.read_mode,
+            stage_id: Some(stage_id),
+            commit_id: None,
+            key_versions: planned.key_versions,
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            triggered_by: pipeline_snapshot.created_by,
+            started_at: now,
+            finished_at: None,
+            partitions_total,
+            partitions_completed: 0,
+            data_committed: false,
+            post_job_results: Vec::new(),
+            partitions: planned.partitions,
+        };
+        self.insert_run(run.clone());
+
+        let updated_pipeline = {
+            let Some(p) = self.pipelines.get_mut(&pipeline_id) else {
+                return Ok(None);
+            };
+            p.last_scheduled_at = Some(now);
+            p.next_run_at = Some(next_slot);
+            p.pending_freshness_discovery_job_id = None;
+            p.pending_freshness_scheduled_for = None;
+            p.pending_freshness_snapshot_at = None;
+            p.clone()
+        };
+
+        let audit_event = AuditEvent {
+            actor_id: None,
+            actor_role: "system:scheduler".to_owned(),
+            action: "run.start".to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: run_id.to_string(),
+            metadata: json!({
+                "trigger": "schedule",
+                "pipeline_id": pipeline_id,
+                "policy_version_id": pv.id,
+                "snapshot_id": snapshot_id,
+                "partition_count": run.partitions.len(),
+                "scheduled_for": scheduled_for,
+                "next_run_at": next_slot,
+            }),
+        };
+        let audit_rx = audit_permit.enqueue(audit_event);
+        Ok(Some((
+            ScheduledTickOutcome::Started {
+                pipeline: updated_pipeline,
+                run: Box::new(run),
+            },
+            audit_rx,
+        )))
+    }
+
+    fn resolve_approved_policy_version(&self, pipeline: &Pipeline) -> Option<PolicyVersion> {
+        self.policies
+            .get(&pipeline.policy_id)
+            .filter(|policy| policy.archived_at.is_none())
+            .and_then(|policy| {
+                validate_policy_bindings(
+                    policy,
+                    pipeline.connection_id,
+                    pipeline.sink_id,
+                    pipeline.target_mode,
+                )
+                .ok()?;
+                self.policy_versions
+                    .get(&(pipeline.policy_id, pipeline.policy_version))
+            })
+            .filter(|pv| pv.state == PolicyVersionState::Approved)
+            .cloned()
+    }
+
+    fn resolve_deferred_pipeline_locked(
+        &mut self,
+        pipeline_id: Uuid,
+        now: Timestamp,
+        audit_permit: ReservedAuditSlot<'_>,
+    ) -> Result<Option<(ScheduledTickOutcome, oneshot::Receiver<Result<AuditEntry>>)>> {
+        let Some(pipeline_snapshot) = self.pipelines.get(&pipeline_id).cloned() else {
+            return Ok(None);
+        };
+        let Some(job_id) = pipeline_snapshot.pending_freshness_discovery_job_id else {
+            return Ok(None);
+        };
+        if !pipeline_snapshot.schedule_enabled {
+            if let Some(p) = self.pipelines.get_mut(&pipeline_id) {
+                p.pending_freshness_discovery_job_id = None;
+                p.pending_freshness_scheduled_for = None;
+                p.pending_freshness_snapshot_at = None;
+            }
+            return Ok(None);
+        }
+
+        let job = self.discovery_jobs.get(&job_id).cloned();
+        if let Some(ref j) = job
+            && matches!(
+                j.status,
+                DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
+            )
+        {
+            return Ok(None);
+        }
+
+        let Some(ref cron_expr) = pipeline_snapshot.schedule_cron else {
+            if let Some(p) = self.pipelines.get_mut(&pipeline_id) {
+                p.pending_freshness_discovery_job_id = None;
+                p.pending_freshness_scheduled_for = None;
+                p.pending_freshness_snapshot_at = None;
+            }
+            return Ok(None);
+        };
+        let parsed = match CronSchedule::parse(cron_expr) {
+            Ok(schedule) => schedule,
+            Err(_) => {
+                if let Some(p) = self.pipelines.get_mut(&pipeline_id) {
+                    p.schedule_enabled = false;
+                    p.next_run_at = None;
+                    p.pending_freshness_discovery_job_id = None;
+                    p.pending_freshness_scheduled_for = None;
+                    p.pending_freshness_snapshot_at = None;
+                }
+                return Ok(None);
+            }
+        };
+        let tz = match pipeline_snapshot.schedule_timezone.as_deref() {
+            Some(name) => match parse_timezone(name) {
+                Ok(tz) => tz,
+                Err(_) => {
+                    if let Some(p) = self.pipelines.get_mut(&pipeline_id) {
+                        p.schedule_enabled = false;
+                        p.next_run_at = None;
+                        p.pending_freshness_discovery_job_id = None;
+                        p.pending_freshness_scheduled_for = None;
+                        p.pending_freshness_snapshot_at = None;
+                    }
+                    return Ok(None);
+                }
+            },
+            None => TimeZone::UTC,
+        };
+        let scheduled_for = pipeline_snapshot
+            .pending_freshness_scheduled_for
+            .or(pipeline_snapshot.next_run_at)
+            .unwrap_or(now);
+        let next_slot = parsed
+            .next_run_after_in_tz(std::cmp::max(now, scheduled_for), &tz)
+            .map_err(|err| ServerError::Internal(err.to_string()))?;
+
+        match job {
+            Some(j) if j.status == DiscoveryJobStatus::Completed => {
+                let Some(pv) = self.resolve_approved_policy_version(&pipeline_snapshot) else {
+                    return Ok(self.skip_scheduled_pipeline(
+                        pipeline_id,
+                        scheduled_for,
+                        next_slot,
+                        ScheduledSkipReason::PolicyNotApproved,
+                        audit_permit,
+                    ));
+                };
+                if let Some(active_id) =
+                    self.find_blocking_active_run(pipeline_id).map(|run| run.id)
+                {
+                    return Ok(self.skip_scheduled_pipeline(
+                        pipeline_id,
+                        scheduled_for,
+                        next_slot,
+                        ScheduledSkipReason::ActiveRunOverlap {
+                            active_run_id: active_id,
+                        },
+                        audit_permit,
+                    ));
+                }
+                let blocking_drift_ids = self.blocking_schema_change_ids(&pipeline_snapshot, &pv);
+                if !blocking_drift_ids.is_empty() {
+                    return Ok(self.skip_scheduled_pipeline(
+                        pipeline_id,
+                        scheduled_for,
+                        next_slot,
+                        ScheduledSkipReason::SchemaDriftBlocked {
+                            drift_policy: pipeline_snapshot.drift_policy,
+                            blocking_schema_change_ids: blocking_drift_ids,
+                        },
+                        audit_permit,
+                    ));
+                }
+                self.start_scheduled_run_for_pipeline(
+                    pipeline_id,
+                    &pipeline_snapshot,
+                    &pv,
+                    scheduled_for,
+                    next_slot,
+                    now,
+                    j.snapshot_id,
+                    audit_permit,
+                )
+            }
+            Some(j) if j.status == DiscoveryJobStatus::Cancelled => Ok(self
+                .skip_scheduled_pipeline(
+                    pipeline_id,
+                    scheduled_for,
+                    next_slot,
+                    ScheduledSkipReason::FreshnessCheckCancelled {
+                        discovery_job_id: job_id,
+                    },
+                    audit_permit,
+                )),
+            Some(j) => {
+                let is_pending_timeout = j.started_at.is_none()
+                    && j.error_detail
+                        .as_deref()
+                        .is_some_and(|detail| detail.contains("expired"));
+                let reason = if is_pending_timeout {
+                    ScheduledSkipReason::FreshnessCheckTimedOut {
+                        discovery_job_id: job_id,
+                    }
+                } else {
+                    ScheduledSkipReason::FreshnessCheckFailed {
+                        discovery_job_id: job_id,
+                    }
+                };
+                Ok(self.skip_scheduled_pipeline(
+                    pipeline_id,
+                    scheduled_for,
+                    next_slot,
+                    reason,
+                    audit_permit,
+                ))
+            }
+            None => Ok(self.skip_scheduled_pipeline(
+                pipeline_id,
+                scheduled_for,
+                next_slot,
+                ScheduledSkipReason::FreshnessCheckFailed {
+                    discovery_job_id: job_id,
+                },
+                audit_permit,
+            )),
+        }
     }
 
     fn record_partition_status_transition(
@@ -5001,6 +5355,11 @@ impl InMemoryStore {
                 policy_version: last_version,
                 target_mode: TargetMode::Raw,
                 drift_policy: DriftPolicy::Warn,
+                pre_run_freshness_check_enabled: false,
+                pre_run_freshness_limit_secs: DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
+                pending_freshness_discovery_job_id: None,
+                pending_freshness_scheduled_for: None,
+                pending_freshness_snapshot_at: None,
                 schedule_cron: None,
                 schedule_timezone: None,
                 schedule_enabled: false,
@@ -7150,6 +7509,7 @@ impl MetadataStore for InMemoryStore {
                 id: Uuid::new_v4(),
                 connection_id,
                 status: DiscoveryJobStatus::Pending,
+                trigger_source: DiscoveryJobTrigger::Manual,
                 requested_by: Some(actor.id()),
                 lease_owner: None,
                 lease_expires_at: None,
@@ -9957,6 +10317,13 @@ impl MetadataStore for InMemoryStore {
                         DriftPolicy::Warn
                     }
                 });
+                let pre_run_freshness_check_enabled = req
+                    .pre_run_freshness_check_enabled
+                    .unwrap_or_else(|| default_pre_run_freshness_enabled_for_drift(drift_policy));
+                let pre_run_freshness_limit_secs = req
+                    .pre_run_freshness_limit_secs
+                    .unwrap_or(DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS);
+                validate_pre_run_freshness_limit_secs(pre_run_freshness_limit_secs)?;
 
                 let retry_max_attempts =
                     req.retry_max_attempts.unwrap_or(DEFAULT_RETRY_MAX_ATTEMPTS);
@@ -9984,6 +10351,11 @@ impl MetadataStore for InMemoryStore {
                     policy_version: req.policy_version,
                     target_mode: req.target_mode,
                     drift_policy,
+                    pre_run_freshness_check_enabled,
+                    pre_run_freshness_limit_secs,
+                    pending_freshness_discovery_job_id: None,
+                    pending_freshness_scheduled_for: None,
+                    pending_freshness_snapshot_at: None,
                     schedule_cron,
                     schedule_timezone,
                     schedule_enabled,
@@ -10074,6 +10446,13 @@ impl MetadataStore for InMemoryStore {
             let policy_version = req.policy_version.unwrap_or(source.policy_version);
             let target_mode = req.target_mode.unwrap_or(source.target_mode);
             let drift_policy = req.drift_policy.unwrap_or(source.drift_policy);
+            let pre_run_freshness_check_enabled = req
+                .pre_run_freshness_check_enabled
+                .unwrap_or(source.pre_run_freshness_check_enabled);
+            let pre_run_freshness_limit_secs = req
+                .pre_run_freshness_limit_secs
+                .unwrap_or(source.pre_run_freshness_limit_secs);
+            validate_pre_run_freshness_limit_secs(pre_run_freshness_limit_secs)?;
 
             guard.validate_pipeline_write_bindings(
                 connection_id,
@@ -10165,6 +10544,11 @@ impl MetadataStore for InMemoryStore {
                 policy_version,
                 target_mode,
                 drift_policy,
+                pre_run_freshness_check_enabled,
+                pre_run_freshness_limit_secs,
+                pending_freshness_discovery_job_id: None,
+                pending_freshness_scheduled_for: None,
+                pending_freshness_snapshot_at: None,
                 schedule_cron,
                 schedule_timezone,
                 schedule_enabled,
@@ -10271,6 +10655,13 @@ impl MetadataStore for InMemoryStore {
                 let next_policy_version = req.policy_version.unwrap_or(existing.policy_version);
                 let next_target_mode = req.target_mode.unwrap_or(existing.target_mode);
                 let next_drift_policy = req.drift_policy.unwrap_or(existing.drift_policy);
+                let next_pre_run_freshness_check_enabled = req
+                    .pre_run_freshness_check_enabled
+                    .unwrap_or(existing.pre_run_freshness_check_enabled);
+                let next_pre_run_freshness_limit_secs = req
+                    .pre_run_freshness_limit_secs
+                    .unwrap_or(existing.pre_run_freshness_limit_secs);
+                validate_pre_run_freshness_limit_secs(next_pre_run_freshness_limit_secs)?;
                 let tz_updated = parsed_incoming_tz.is_some();
                 let (effective_tz_name, effective_tz) = match parsed_incoming_tz {
                     Some(None) => (None, TimeZone::UTC),
@@ -10381,6 +10772,9 @@ impl MetadataStore for InMemoryStore {
                 };
 
                 let cleared_to_manual = next_schedule_cron.is_none();
+                let clear_pending_freshness = cleared_to_manual
+                    || !next_schedule_enabled
+                    || !next_pre_run_freshness_check_enabled;
                 let updated = Pipeline {
                     id: existing.id,
                     name: next_name,
@@ -10390,6 +10784,23 @@ impl MetadataStore for InMemoryStore {
                     policy_version: next_policy_version,
                     target_mode: next_target_mode,
                     drift_policy: next_drift_policy,
+                    pre_run_freshness_check_enabled: next_pre_run_freshness_check_enabled,
+                    pre_run_freshness_limit_secs: next_pre_run_freshness_limit_secs,
+                    pending_freshness_discovery_job_id: if clear_pending_freshness {
+                        None
+                    } else {
+                        existing.pending_freshness_discovery_job_id
+                    },
+                    pending_freshness_scheduled_for: if clear_pending_freshness {
+                        None
+                    } else {
+                        existing.pending_freshness_scheduled_for
+                    },
+                    pending_freshness_snapshot_at: if clear_pending_freshness {
+                        None
+                    } else {
+                        existing.pending_freshness_snapshot_at
+                    },
                     schedule_cron: next_schedule_cron,
                     schedule_timezone: next_schedule_timezone,
                     schedule_enabled: next_schedule_enabled,
@@ -10631,6 +11042,9 @@ impl MetadataStore for InMemoryStore {
                     pipeline.schedule_timezone = None;
                     pipeline.schedule_enabled = false;
                     pipeline.next_run_at = None;
+                    pipeline.pending_freshness_discovery_job_id = None;
+                    pipeline.pending_freshness_scheduled_for = None;
+                    pipeline.pending_freshness_snapshot_at = None;
                     pipeline.auto_disabled_at = None;
                     pipeline.auto_disable_reason = None;
                 }
@@ -10679,6 +11093,9 @@ impl MetadataStore for InMemoryStore {
                         }
                         pipeline.schedule_enabled = false;
                         pipeline.next_run_at = None;
+                        pipeline.pending_freshness_discovery_job_id = None;
+                        pipeline.pending_freshness_scheduled_for = None;
+                        pipeline.pending_freshness_snapshot_at = None;
                     }
                 }
             }
@@ -10840,6 +11257,9 @@ impl MetadataStore for InMemoryStore {
                 } else {
                     pipeline.schedule_enabled = false;
                     pipeline.next_run_at = None;
+                    pipeline.pending_freshness_discovery_job_id = None;
+                    pipeline.pending_freshness_scheduled_for = None;
+                    pipeline.pending_freshness_snapshot_at = None;
                     updated.push(pipeline.clone());
                 }
             }
@@ -10884,14 +11304,40 @@ impl MetadataStore for InMemoryStore {
         &self,
         now: Timestamp,
     ) -> Result<Vec<ScheduledTickOutcome>> {
-        let due_ids: Vec<Uuid> = {
+        let (deferred_ready_ids, due_ids): (Vec<Uuid>, Vec<Uuid>) = {
             let guard = self.read()?;
+            let mut deferred_ready: Vec<(Timestamp, Uuid)> = guard
+                .pipelines
+                .values()
+                .filter_map(|p| {
+                    let job_id = p.pending_freshness_discovery_job_id?;
+                    let is_still_active = guard.discovery_jobs.get(&job_id).is_some_and(|job| {
+                        matches!(
+                            job.status,
+                            DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
+                        )
+                    });
+                    if is_still_active {
+                        None
+                    } else {
+                        Some((
+                            p.pending_freshness_scheduled_for
+                                .or(p.next_run_at)
+                                .unwrap_or(now),
+                            p.id,
+                        ))
+                    }
+                })
+                .collect();
+            deferred_ready.sort();
+
             let mut due: Vec<(Timestamp, Uuid)> = guard
                 .pipelines
                 .values()
                 .filter_map(|p| {
                     if p.schedule_enabled
                         && p.schedule_cron.is_some()
+                        && p.pending_freshness_discovery_job_id.is_none()
                         && let Some(next_run_at) = p.next_run_at
                         && next_run_at <= now
                     {
@@ -10902,10 +11348,25 @@ impl MetadataStore for InMemoryStore {
                 })
                 .collect();
             due.sort();
-            due.into_iter().map(|(_, id)| id).collect()
+            (
+                deferred_ready.into_iter().map(|(_, id)| id).collect(),
+                due.into_iter().map(|(_, id)| id).collect(),
+            )
         };
 
-        let mut outcomes = Vec::with_capacity(due_ids.len());
+        let mut outcomes = Vec::with_capacity(deferred_ready_ids.len() + due_ids.len());
+
+        for pipeline_id in deferred_ready_ids {
+            let audit_permit = self.reserve_audit_slot().await?;
+            let maybe_outcome = {
+                let mut guard = self.write()?;
+                guard.resolve_deferred_pipeline_locked(pipeline_id, now, audit_permit)?
+            };
+            if let Some((outcome, audit_rx)) = maybe_outcome {
+                await_audit_entry(audit_rx).await?;
+                outcomes.push(outcome);
+            }
+        }
 
         // Kept outside `audited_write*`: loops over due pipelines with per-iteration
         // permit reservation and delegates skip-event enqueuing to `StoreInner::skip_scheduled_pipeline`.
@@ -10916,7 +11377,11 @@ impl MetadataStore for InMemoryStore {
                 let Some(pipeline_snapshot) = guard.pipelines.get(&pipeline_id).cloned() else {
                     continue;
                 };
-                if !pipeline_snapshot.schedule_enabled {
+                if !pipeline_snapshot.schedule_enabled
+                    || pipeline_snapshot
+                        .pending_freshness_discovery_job_id
+                        .is_some()
+                {
                     continue;
                 }
                 let Some(scheduled_for) = pipeline_snapshot.next_run_at else {
@@ -10966,25 +11431,7 @@ impl MetadataStore for InMemoryStore {
                     .map_err(|err| ServerError::Internal(err.to_string()))?;
 
                 // Governance check: bound policy must be active (not archived) and version Approved.
-                let policy_approved = guard
-                    .policies
-                    .get(&pipeline_snapshot.policy_id)
-                    .filter(|policy| policy.archived_at.is_none())
-                    .and_then(|policy| {
-                        validate_policy_bindings(
-                            policy,
-                            pipeline_snapshot.connection_id,
-                            pipeline_snapshot.sink_id,
-                            pipeline_snapshot.target_mode,
-                        )
-                        .ok()?;
-                        guard.policy_versions.get(&(
-                            pipeline_snapshot.policy_id,
-                            pipeline_snapshot.policy_version,
-                        ))
-                    })
-                    .filter(|pv| pv.state == PolicyVersionState::Approved)
-                    .cloned();
+                let policy_approved = guard.resolve_approved_policy_version(&pipeline_snapshot);
 
                 if let Some(pv) = policy_approved {
                     // Overlap protection: skip if any run for this pipeline is planned/running/committing.
@@ -11003,96 +11450,170 @@ impl MetadataStore for InMemoryStore {
                             audit_permit,
                         )
                     } else {
-                        let blocking_drift_ids =
-                            guard.blocking_schema_change_ids(&pipeline_snapshot, &pv);
-                        if !blocking_drift_ids.is_empty() {
-                            guard.skip_scheduled_pipeline(
-                                pipeline_id,
-                                scheduled_for,
-                                next_slot,
-                                ScheduledSkipReason::SchemaDriftBlocked {
-                                    drift_policy: pipeline_snapshot.drift_policy,
-                                    blocking_schema_change_ids: blocking_drift_ids,
-                                },
-                                audit_permit,
-                            )
-                        } else {
-                            let Some(conn) = guard
-                                .connections
+                        let latest_snapshot = guard
+                            .latest_snapshot_id_for_connection(pipeline_snapshot.connection_id)
+                            .and_then(|sid| guard.snapshots.get(&sid))
+                            .cloned();
+
+                        let needs_freshness_discovery = pipeline_snapshot
+                            .pre_run_freshness_check_enabled
+                            && !latest_snapshot.as_ref().is_some_and(|snap| {
+                                now.duration_since(snap.discovered_at)
+                                    <= SignedDuration::from_secs(i64::from(
+                                        pipeline_snapshot.pre_run_freshness_limit_secs,
+                                    ))
+                            });
+
+                        if needs_freshness_discovery {
+                            let _ = guard.reap_expired_pending_discovery_jobs(now);
+                            let existing_active_job = guard
+                                .active_discovery_by_connection
                                 .get(&pipeline_snapshot.connection_id)
-                                .cloned()
-                            else {
-                                continue;
-                            };
-                            let run_id = Uuid::new_v4();
-                            let stage_id = format!("stage_{}", run_id.simple());
-                            let planned = guard.plan_and_index_run_partitions(
-                                run_id,
-                                &conn.kind,
-                                &pv,
-                                4,
-                                pipeline_snapshot.retry_max_attempts,
-                            )?;
+                                .copied()
+                                .and_then(|jid| guard.discovery_jobs.get(&jid).cloned());
 
-                            let partitions_total =
-                                u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
-                            let run = Run {
-                                id: run_id,
-                                pipeline_id: Some(pipeline_id),
-                                pipeline_name: Some(pipeline_snapshot.name.clone()),
-                                snapshot_id: None,
-                                policy_version_id: pv.id,
-                                status: RunStatus::Planned,
-                                read_mode: planned.read_mode,
-                                stage_id: Some(stage_id),
-                                commit_id: None,
-                                key_versions: planned.key_versions,
-                                rows_in: 0,
-                                rows_out: 0,
-                                bytes_written: 0,
-                                triggered_by: pipeline_snapshot.created_by,
-                                started_at: now,
-                                finished_at: None,
-                                partitions_total,
-                                partitions_completed: 0,
-                                data_committed: false,
-                                post_job_results: Vec::new(),
-                                partitions: planned.partitions,
-                            };
-                            guard.insert_run(run.clone());
-
-                            let updated_pipeline = {
-                                let Some(p) = guard.pipelines.get_mut(&pipeline_id) else {
-                                    continue;
+                            if let Some(existing_job) = existing_active_job {
+                                let updated_pipeline = {
+                                    let Some(p) = guard.pipelines.get_mut(&pipeline_id) else {
+                                        continue;
+                                    };
+                                    p.pending_freshness_discovery_job_id = Some(existing_job.id);
+                                    p.pending_freshness_scheduled_for = Some(scheduled_for);
+                                    p.pending_freshness_snapshot_at =
+                                        latest_snapshot.as_ref().map(|s| s.discovered_at);
+                                    p.clone()
                                 };
-                                p.last_scheduled_at = Some(now);
-                                p.next_run_at = Some(next_slot);
-                                p.clone()
-                            };
-
-                            let audit_event = AuditEvent {
-                                actor_id: None,
-                                actor_role: "system:scheduler".to_owned(),
-                                action: "run.start".to_owned(),
-                                resource_kind: "run".to_owned(),
-                                resource_id: run_id.to_string(),
-                                metadata: json!({
-                                    "trigger": "schedule",
-                                    "pipeline_id": pipeline_id,
-                                    "policy_version_id": pv.id,
-                                    "partition_count": run.partitions.len(),
-                                    "scheduled_for": scheduled_for,
-                                    "next_run_at": next_slot,
-                                }),
-                            };
-                            let audit_rx = audit_permit.enqueue(audit_event);
-                            Some((
-                                ScheduledTickOutcome::Started {
-                                    pipeline: updated_pipeline,
-                                    run: Box::new(run),
-                                },
-                                audit_rx,
-                            ))
+                                let audit_event = AuditEvent {
+                                    actor_id: None,
+                                    actor_role: "system:scheduler".to_owned(),
+                                    action: "pipeline.schedule.deferred".to_owned(),
+                                    resource_kind: "pipeline".to_owned(),
+                                    resource_id: pipeline_id.to_string(),
+                                    metadata: json!({
+                                        "pipeline_id": pipeline_id,
+                                        "connection_id": pipeline_snapshot.connection_id,
+                                        "discovery_job_id": existing_job.id,
+                                        "deduplicated": true,
+                                        "freshness_limit_secs": pipeline_snapshot.pre_run_freshness_limit_secs,
+                                        "scheduled_for": scheduled_for,
+                                    }),
+                                };
+                                let audit_rx = audit_permit.enqueue(audit_event);
+                                Some((
+                                    ScheduledTickOutcome::Deferred {
+                                        pipeline: updated_pipeline,
+                                        discovery_job: existing_job,
+                                        queued_new_job: false,
+                                    },
+                                    audit_rx,
+                                ))
+                            } else if guard.active_discovery_by_connection.len()
+                                >= MAX_ACTIVE_DISCOVERY_JOBS
+                            {
+                                guard.skip_scheduled_pipeline(
+                                    pipeline_id,
+                                    scheduled_for,
+                                    next_slot,
+                                    ScheduledSkipReason::DiscoveryQueueFull,
+                                    audit_permit,
+                                )
+                            } else {
+                                let mut capacity_ok = true;
+                                while guard.discovery_jobs.len() >= MAX_DISCOVERY_JOBS {
+                                    if !guard.evict_oldest_terminal_discovery_job() {
+                                        capacity_ok = false;
+                                        break;
+                                    }
+                                }
+                                if !capacity_ok {
+                                    guard.skip_scheduled_pipeline(
+                                        pipeline_id,
+                                        scheduled_for,
+                                        next_slot,
+                                        ScheduledSkipReason::DiscoveryQueueFull,
+                                        audit_permit,
+                                    )
+                                } else {
+                                    let job = DiscoveryJob {
+                                        id: Uuid::new_v4(),
+                                        connection_id: pipeline_snapshot.connection_id,
+                                        status: DiscoveryJobStatus::Pending,
+                                        trigger_source: DiscoveryJobTrigger::Scheduler,
+                                        requested_by: None,
+                                        lease_owner: None,
+                                        lease_expires_at: None,
+                                        snapshot_id: None,
+                                        tables_discovered: 0,
+                                        suggestions_registered: 0,
+                                        error_detail: None,
+                                        created_at: now,
+                                        started_at: None,
+                                        finished_at: None,
+                                    };
+                                    guard.insert_pending_discovery_job(job.clone());
+                                    let updated_pipeline = {
+                                        let Some(p) = guard.pipelines.get_mut(&pipeline_id) else {
+                                            continue;
+                                        };
+                                        p.pending_freshness_discovery_job_id = Some(job.id);
+                                        p.pending_freshness_scheduled_for = Some(scheduled_for);
+                                        p.pending_freshness_snapshot_at =
+                                            latest_snapshot.as_ref().map(|s| s.discovered_at);
+                                        p.clone()
+                                    };
+                                    let audit_event = AuditEvent {
+                                        actor_id: None,
+                                        actor_role: "system:scheduler".to_owned(),
+                                        action: "pipeline.schedule.deferred".to_owned(),
+                                        resource_kind: "pipeline".to_owned(),
+                                        resource_id: pipeline_id.to_string(),
+                                        metadata: json!({
+                                            "pipeline_id": pipeline_id,
+                                            "connection_id": pipeline_snapshot.connection_id,
+                                            "discovery_job_id": job.id,
+                                            "trigger_source": "scheduler",
+                                            "deduplicated": false,
+                                            "freshness_limit_secs": pipeline_snapshot.pre_run_freshness_limit_secs,
+                                            "scheduled_for": scheduled_for,
+                                        }),
+                                    };
+                                    let audit_rx = audit_permit.enqueue(audit_event);
+                                    Some((
+                                        ScheduledTickOutcome::Deferred {
+                                            pipeline: updated_pipeline,
+                                            discovery_job: job,
+                                            queued_new_job: true,
+                                        },
+                                        audit_rx,
+                                    ))
+                                }
+                            }
+                        } else {
+                            let blocking_drift_ids =
+                                guard.blocking_schema_change_ids(&pipeline_snapshot, &pv);
+                            if !blocking_drift_ids.is_empty() {
+                                guard.skip_scheduled_pipeline(
+                                    pipeline_id,
+                                    scheduled_for,
+                                    next_slot,
+                                    ScheduledSkipReason::SchemaDriftBlocked {
+                                        drift_policy: pipeline_snapshot.drift_policy,
+                                        blocking_schema_change_ids: blocking_drift_ids,
+                                    },
+                                    audit_permit,
+                                )
+                            } else {
+                                guard.start_scheduled_run_for_pipeline(
+                                    pipeline_id,
+                                    &pipeline_snapshot,
+                                    &pv,
+                                    scheduled_for,
+                                    next_slot,
+                                    now,
+                                    latest_snapshot.map(|s| s.id),
+                                    audit_permit,
+                                )?
+                            }
                         }
                     }
                 } else {
@@ -11106,6 +11627,49 @@ impl MetadataStore for InMemoryStore {
                 }
             };
 
+            if let Some((outcome, audit_rx)) = maybe_outcome {
+                await_audit_entry(audit_rx).await?;
+                outcomes.push(outcome);
+            }
+        }
+
+        Ok(outcomes)
+    }
+
+    async fn resolve_deferred_pipelines_for_discovery_job(
+        &self,
+        job_id: Uuid,
+        now: Timestamp,
+    ) -> Result<Vec<ScheduledTickOutcome>> {
+        let waiting_ids: Vec<Uuid> = {
+            let guard = self.read()?;
+            let mut waiting: Vec<(Timestamp, Uuid)> = guard
+                .pipelines
+                .values()
+                .filter_map(|p| {
+                    if p.pending_freshness_discovery_job_id == Some(job_id) {
+                        Some((
+                            p.pending_freshness_scheduled_for
+                                .or(p.next_run_at)
+                                .unwrap_or(now),
+                            p.id,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            waiting.sort();
+            waiting.into_iter().map(|(_, id)| id).collect()
+        };
+
+        let mut outcomes = Vec::with_capacity(waiting_ids.len());
+        for pipeline_id in waiting_ids {
+            let audit_permit = self.reserve_audit_slot().await?;
+            let maybe_outcome = {
+                let mut guard = self.write()?;
+                guard.resolve_deferred_pipeline_locked(pipeline_id, now, audit_permit)?
+            };
             if let Some((outcome, audit_rx)) = maybe_outcome {
                 await_audit_entry(audit_rx).await?;
                 outcomes.push(outcome);
@@ -15363,6 +15927,8 @@ mod tests {
                     policy_version: pv.version,
                     target_mode: TargetMode::Lake,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: Vec::new(),
@@ -17128,6 +17694,8 @@ mod tests {
                     policy_version: pv.version,
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: Vec::new(),
@@ -17199,6 +17767,8 @@ mod tests {
                     policy_version: pv.version,
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: Vec::new(),
@@ -18335,6 +18905,8 @@ mod tests {
                     policy_version: pv.version,
                     target_mode: TargetMode::Lake,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: Vec::new(),
@@ -21641,6 +22213,7 @@ mod tests {
                     id,
                     connection_id,
                     status: DiscoveryJobStatus::Pending,
+                    trigger_source: DiscoveryJobTrigger::Manual,
                     requested_by: Some(op.id()),
                     lease_owner: None,
                     lease_expires_at: None,
@@ -21661,6 +22234,7 @@ mod tests {
                     id: id_conn_a_term,
                     connection_id: conn_a.id,
                     status: DiscoveryJobStatus::Failed,
+                    trigger_source: DiscoveryJobTrigger::Manual,
                     requested_by: Some(op.id()),
                     lease_owner: Some("w0".to_owned()),
                     lease_expires_at: None,
@@ -21872,6 +22446,7 @@ mod tests {
                     id: job_id,
                     connection_id: conn_id,
                     status: DiscoveryJobStatus::Pending,
+                    trigger_source: DiscoveryJobTrigger::Manual,
                     requested_by: Some(op.id()),
                     lease_owner: None,
                     lease_expires_at: None,
@@ -21924,6 +22499,7 @@ mod tests {
                         id: job_id,
                         connection_id: conn_id,
                         status: DiscoveryJobStatus::Completed,
+                        trigger_source: DiscoveryJobTrigger::Manual,
                         requested_by: Some(op.id()),
                         lease_owner: Some("w-seed".to_owned()),
                         lease_expires_at: None,
@@ -23259,6 +23835,8 @@ mod tests {
                     sink_id: sink.id,
                     target_mode: TargetMode::Raw,
                     drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: Vec::new(),
@@ -25984,6 +26562,8 @@ mod tests {
                     schedule_cron: None,
                     schedule_timezone: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -28700,6 +29280,7 @@ mod tests {
                         id: job_id,
                         connection_id: conn_id,
                         status: DiscoveryJobStatus::Completed,
+                        trigger_source: DiscoveryJobTrigger::Manual,
                         requested_by: None,
                         lease_owner: Some("worker-bench-01".to_owned()),
                         lease_expires_at: None,
@@ -29808,6 +30389,8 @@ mod tests {
                     policy_version: pv.version,
                     target_mode: TargetMode::Raw,
                     drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     retry_max_attempts: None,
@@ -29852,6 +30435,8 @@ mod tests {
                     policy_version: None,
                     target_mode: None,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     retry_max_attempts: None,
@@ -29942,6 +30527,8 @@ mod tests {
                     policy_version: None,
                     target_mode: None,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: None,
@@ -30889,6 +31476,8 @@ mod tests {
                         schedule_cron: None,
                         schedule_timezone: None,
                         drift_policy: Some(drift_policy),
+                        pre_run_freshness_check_enabled: None,
+                        pre_run_freshness_limit_secs: None,
                         post_job_scripts: Vec::new(),
                         retry_max_attempts: None,
                         retry_initial_delay_secs: None,
@@ -31005,6 +31594,8 @@ mod tests {
                     schedule_cron: None,
                     schedule_timezone: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -31260,6 +31851,8 @@ mod tests {
                     schedule_cron: None,
                     schedule_timezone: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -31282,6 +31875,8 @@ mod tests {
                     schedule_cron: None,
                     schedule_timezone: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,

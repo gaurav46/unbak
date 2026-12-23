@@ -20,6 +20,7 @@ import {
   Copy,
   Download,
   FileCheck,
+  Info,
   KeyRound,
   Link2,
   Pause,
@@ -1256,9 +1257,23 @@ export function PipelinesRunsScreen({
                                 className="mt-0.5 h-4 w-4 shrink-0 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
                               />
                               <div className="min-w-0 space-y-1.5">
-                                <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
-                                  {pipe.name}
-                                </h3>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
+                                    {pipe.name}
+                                  </h3>
+                                  {pipe.pending_freshness_discovery_job_id && (
+                                    <span
+                                      data-testid={`pipeline-checking-schema-${pipe.id}`}
+                                      className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800"
+                                    >
+                                      <RefreshCw
+                                        className="h-3 w-3 animate-spin text-amber-600"
+                                        aria-hidden="true"
+                                      />
+                                      Checking schema…
+                                    </span>
+                                  )}
+                                </div>
                                 <p className="text-xs text-slate-600">
                                   {nameOf(connections, pipe.connection_id)} → policy{' '}
                                   <strong>
@@ -1322,6 +1337,17 @@ export function PipelinesRunsScreen({
                                       ) : !isAutoPaused ? (
                                         <span className="text-slate-500">· Schedule paused</span>
                                       ) : null}
+                                      <span
+                                        data-testid={`pipeline-freshness-meta-${pipe.id}`}
+                                        className="text-slate-500"
+                                      >
+                                        · Pre-run check:{' '}
+                                        {pipe.pre_run_freshness_check_enabled
+                                          ? formatFreshnessLimitCompact(
+                                              pipe.pre_run_freshness_limit_secs,
+                                            )
+                                          : 'Off'}
+                                      </span>
                                       {showWarningStreak && (
                                         <span
                                           data-testid={`pipeline-failure-streak-${pipe.id}`}
@@ -1358,6 +1384,28 @@ export function PipelinesRunsScreen({
                                     </>
                                   )}
                                 </div>
+                                {pipe.pending_freshness_discovery_job_id && (
+                                  <div
+                                    role="status"
+                                    data-testid={`pipeline-freshness-banner-${pipe.id}`}
+                                    className="mt-1.5 flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50/90 px-3 py-2 text-xs text-slate-700"
+                                  >
+                                    <Info
+                                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500"
+                                      aria-hidden="true"
+                                    />
+                                    <span>
+                                      Pre-run freshness check queued (
+                                      {formatSnapshotAge(pipe.pending_freshness_snapshot_at)}, limit{' '}
+                                      {formatFreshnessLimitCompact(
+                                        pipe.pre_run_freshness_limit_secs,
+                                      )}
+                                      ). Run will start once{' '}
+                                      <code className="font-mono font-semibold">unbak-worker</code>{' '}
+                                      completes scan.
+                                    </span>
+                                  </div>
+                                )}
                               </div>
                             </div>
                             <div className="flex items-center gap-1.5 shrink-0">
@@ -2465,6 +2513,12 @@ function ClonePipelineModal({
     () => source?.policy_version ?? null,
   );
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy>(() => source?.drift_policy ?? 'warn');
+  const [preRunFreshnessEnabled, setPreRunFreshnessEnabled] = useState<boolean>(
+    () => source?.pre_run_freshness_check_enabled ?? true,
+  );
+  const [preRunFreshnessLimitSecs, setPreRunFreshnessLimitSecs] = useState<number>(
+    () => source?.pre_run_freshness_limit_secs ?? DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
+  );
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>(() =>
     initialScheduleMode(source?.schedule_cron),
   );
@@ -2524,6 +2578,8 @@ function ClonePipelineModal({
           sink_id: selectedPolicy?.sink_id ?? source.sink_id,
           target_mode: effectiveTargetMode,
           drift_policy: driftPolicy,
+          pre_run_freshness_check_enabled: preRunFreshnessEnabled,
+          pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
           schedule_cron: trimmedCron || null,
           schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
           schedule_enabled: effectiveEnabled,
@@ -2688,6 +2744,16 @@ function ClonePipelineModal({
         </label>
 
         <div className="sm:col-span-2">
+          <PreRunFreshnessFields
+            idPrefix="clone-pipeline"
+            enabled={preRunFreshnessEnabled}
+            limitSecs={preRunFreshnessLimitSecs}
+            onEnabledChange={setPreRunFreshnessEnabled}
+            onLimitSecsChange={setPreRunFreshnessLimitSecs}
+          />
+        </div>
+
+        <div className="sm:col-span-2">
           <ScheduleEditorFields
             cronFieldId="clone-pipeline-schedule-cron"
             mode={scheduleMode}
@@ -2741,6 +2807,12 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   const [name, setName] = useState(pipeline.name);
   const [policyVersion, setPolicyVersion] = useState<number>(pipeline.policy_version);
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy>(pipeline.drift_policy);
+  const [preRunFreshnessEnabled, setPreRunFreshnessEnabled] = useState<boolean>(
+    pipeline.pre_run_freshness_check_enabled,
+  );
+  const [preRunFreshnessLimitSecs, setPreRunFreshnessLimitSecs] = useState<number>(
+    pipeline.pre_run_freshness_limit_secs,
+  );
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>(() =>
     initialScheduleMode(pipeline.schedule_cron),
   );
@@ -2788,6 +2860,8 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
           name: name.trim(),
           policy_version: policyVersion,
           drift_policy: driftPolicy,
+          pre_run_freshness_check_enabled: preRunFreshnessEnabled,
+          pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
           schedule_cron: trimmedCron || null,
           schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
           post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
@@ -2866,6 +2940,15 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
             </Select>
           </label>
           <p className="mt-1 text-[11px] text-slate-500">Applies to future runs.</p>
+        </div>
+        <div className="sm:col-span-2">
+          <PreRunFreshnessFields
+            idPrefix={`edit-pipeline-${pipeline.id}`}
+            enabled={preRunFreshnessEnabled}
+            limitSecs={preRunFreshnessLimitSecs}
+            onEnabledChange={setPreRunFreshnessEnabled}
+            onLimitSecsChange={setPreRunFreshnessLimitSecs}
+          />
         </div>
         <div className="sm:col-span-2">
           <ScheduleEditorFields
@@ -3387,6 +3470,12 @@ function CreatePipelineForm({
   const [cron, setCron] = useState('');
   const [scheduleTimezone, setScheduleTimezone] = useState('UTC');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
+  const [preRunFreshnessEnabledOverride, setPreRunFreshnessEnabledOverride] = useState<
+    boolean | null
+  >(null);
+  const [preRunFreshnessLimitSecs, setPreRunFreshnessLimitSecs] = useState<number>(
+    DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
+  );
   const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>([]);
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -3395,6 +3484,9 @@ function CreatePipelineForm({
   const policy = policies.find((p) => p.id === policyId) ?? policies[0];
   const defaultDriftPolicy: DriftPolicy =
     policy?.environment === 'lower-env' ? 'block_breaking' : 'warn';
+  const effectiveDriftPolicy: DriftPolicy = driftPolicy || defaultDriftPolicy;
+  const effectivePreRunFreshnessEnabled =
+    preRunFreshnessEnabledOverride ?? effectiveDriftPolicy !== 'warn';
   const approvedVersionsQuery = usePolicyVersionSummaries(policy?.id ?? null, 'approved');
   const approvedVersions = approvedVersionsQuery.data ?? [];
   const effectiveVersion =
@@ -3432,6 +3524,8 @@ function CreatePipelineForm({
         sink_id: policy.sink_id,
         target_mode: policy.target_mode,
         ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
+        pre_run_freshness_check_enabled: effectivePreRunFreshnessEnabled,
+        pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
         schedule_cron: trimmedCron || null,
         schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
         post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
@@ -3556,6 +3650,15 @@ function CreatePipelineForm({
         <p className="mt-1 text-[11px] text-slate-500">
           Controls whether unresolved schema drift warns or blocks future runs.
         </p>
+      </div>
+      <div className="sm:col-span-2">
+        <PreRunFreshnessFields
+          idPrefix="create-pipeline"
+          enabled={effectivePreRunFreshnessEnabled}
+          limitSecs={preRunFreshnessLimitSecs}
+          onEnabledChange={setPreRunFreshnessEnabledOverride}
+          onLimitSecsChange={setPreRunFreshnessLimitSecs}
+        />
       </div>
       <div className="sm:col-span-2">
         <ScheduleEditorFields
@@ -5778,6 +5881,125 @@ const DRIFT_POLICY_OPTIONS: readonly { value: DriftPolicy; label: string }[] = [
 
 function formatDriftPolicy(policy: DriftPolicy): string {
   return DRIFT_POLICY_LABELS[policy];
+}
+
+const DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS = 900;
+
+const PRE_RUN_FRESHNESS_LIMIT_OPTIONS: readonly { value: number; label: string }[] = [
+  { value: 300, label: '5 minutes' },
+  { value: 900, label: '15 minutes' },
+  { value: 1800, label: '30 minutes' },
+  { value: 3600, label: '1 hour' },
+  { value: 21600, label: '6 hours' },
+  { value: 86400, label: '24 hours' },
+];
+
+function formatFreshnessLimitCompact(secs: number): string {
+  if (secs % 3600 === 0) return `${secs / 3600}h`;
+  if (secs % 60 === 0) return `${secs / 60}m`;
+  return `${secs}s`;
+}
+
+function formatFreshnessLimitLong(secs: number): string {
+  if (secs % 3600 === 0) {
+    const hours = secs / 3600;
+    return hours === 1 ? '1 hour' : `${hours} hours`;
+  }
+  if (secs % 60 === 0) {
+    const mins = secs / 60;
+    return mins === 1 ? '1 minute' : `${mins} minutes`;
+  }
+  return `${secs} seconds`;
+}
+
+function formatSnapshotAge(snapshotAtIso: string | null | undefined): string {
+  if (!snapshotAtIso) return 'no snapshot yet';
+  const parsed = Date.parse(snapshotAtIso);
+  if (!Number.isFinite(parsed)) return 'snapshot stale';
+  const diffSecs = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+  if (diffSecs < 60) return 'snapshot < 1m old';
+  const totalMins = Math.floor(diffSecs / 60);
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  if (hours === 0) return `snapshot ${mins}m old`;
+  if (mins === 0) return `snapshot ${hours}h old`;
+  return `snapshot ${hours}h ${mins}m old`;
+}
+
+function PreRunFreshnessFields({
+  idPrefix,
+  enabled,
+  limitSecs,
+  onEnabledChange,
+  onLimitSecsChange,
+}: {
+  idPrefix: string;
+  enabled: boolean;
+  limitSecs: number;
+  onEnabledChange: (next: boolean) => void;
+  onLimitSecsChange: (next: number) => void;
+}) {
+  const hasPreset = PRE_RUN_FRESHNESS_LIMIT_OPTIONS.some((opt) => opt.value === limitSecs);
+  const selectId = `${idPrefix}-freshness-limit`;
+  return (
+    <div
+      data-testid={`${idPrefix}-pre-run-freshness`}
+      className="rounded-lg border border-emerald-200/90 bg-emerald-50/45 p-3 space-y-2.5"
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <p className="text-xs font-semibold text-emerald-950">Pre-run schema check</p>
+          <p className="text-[11px] text-slate-600">
+            Verify schema freshness before scheduled runs
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={enabled}
+          aria-label="Pre-run schema check"
+          onClick={() => onEnabledChange(!enabled)}
+          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 ${
+            enabled ? 'bg-emerald-700' : 'bg-slate-300'
+          }`}
+        >
+          <span
+            aria-hidden="true"
+            className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+              enabled ? 'translate-x-4' : 'translate-x-0'
+            }`}
+          />
+        </button>
+      </div>
+      <label htmlFor={selectId} className="block">
+        <span className="font-medium text-slate-700">Freshness limit</span>
+        <Select
+          id={selectId}
+          value={String(limitSecs)}
+          disabled={!enabled}
+          onChange={(e) => {
+            const parsed = Number.parseInt(e.target.value, 10);
+            if (Number.isFinite(parsed)) onLimitSecsChange(parsed);
+          }}
+          className="mt-1 w-full rounded-md px-2 py-1"
+        >
+          {!hasPreset && (
+            <option value={String(limitSecs)}>{formatFreshnessLimitLong(limitSecs)}</option>
+          )}
+          {PRE_RUN_FRESHNESS_LIMIT_OPTIONS.map((opt) => (
+            <option key={opt.value} value={String(opt.value)}>
+              {opt.label}
+            </option>
+          ))}
+        </Select>
+      </label>
+      <p className="text-[11px] text-slate-600">
+        {enabled
+          ? `Queues a source scan before starting if the latest snapshot is older than ${formatFreshnessLimitLong(limitSecs)}.`
+          : 'Disabled — scheduled runs will evaluate schema drift against the last recorded snapshot.'}
+      </p>
+    </div>
+  );
 }
 
 function ReadOnlyTargetModeField({ targetMode }: { targetMode: TargetMode | null }) {

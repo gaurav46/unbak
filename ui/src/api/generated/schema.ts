@@ -2057,6 +2057,8 @@ export interface components {
             /** Format: uuid */
             policy_id?: string;
             policy_version?: number;
+            pre_run_freshness_check_enabled?: boolean;
+            pre_run_freshness_limit_secs?: number;
             schedule_cron?: string | null;
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;
@@ -2239,6 +2241,8 @@ export interface components {
             policy_id: string;
             policy_version: number;
             post_job_scripts?: components["schemas"]["PostJobScriptInput"][];
+            pre_run_freshness_check_enabled?: boolean;
+            pre_run_freshness_limit_secs?: number;
             retry_backoff_multiplier?: number;
             retry_initial_delay_secs?: number;
             retry_max_attempts?: number;
@@ -2367,9 +2371,12 @@ export interface components {
             status: components["schemas"]["DiscoveryJobStatus"];
             suggestions_registered: number;
             tables_discovered: number;
+            trigger_source: components["schemas"]["DiscoveryJobTrigger"];
         };
         /** @enum {string} */
         DiscoveryJobStatus: "pending" | "leased" | "completed" | "failed" | "cancelled";
+        /** @enum {string} */
+        DiscoveryJobTrigger: "manual" | "scheduler";
         DocEntry: {
             description: string;
             /** Format: uuid */
@@ -2659,9 +2666,17 @@ export interface components {
             /** Format: date-time */
             next_run_at?: string | null;
             /** Format: uuid */
+            pending_freshness_discovery_job_id?: string | null;
+            /** Format: date-time */
+            pending_freshness_scheduled_for?: string | null;
+            /** Format: date-time */
+            pending_freshness_snapshot_at?: string | null;
+            /** Format: uuid */
             policy_id: string;
             policy_version: number;
             post_job_scripts: components["schemas"]["PostJobScript"][];
+            pre_run_freshness_check_enabled: boolean;
+            pre_run_freshness_limit_secs: number;
             retry_backoff_multiplier: number;
             retry_initial_delay_secs: number;
             retry_max_attempts: number;
@@ -3501,6 +3516,8 @@ export interface components {
             policy_id?: string;
             policy_version?: number;
             post_job_scripts?: components["schemas"]["PostJobScriptInput"][];
+            pre_run_freshness_check_enabled?: boolean;
+            pre_run_freshness_limit_secs?: number;
             retry_backoff_multiplier?: number;
             retry_initial_delay_secs?: number;
             retry_max_attempts?: number;

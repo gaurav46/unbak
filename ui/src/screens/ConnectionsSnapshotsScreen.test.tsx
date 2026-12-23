@@ -3972,4 +3972,52 @@ describe('ConnectionsSnapshotsScreen', () => {
       expect.stringContaining('ClinicalDW_full_20261201.bak'),
     ]);
   });
+
+  it('attributes scheduler-initiated discovery jobs to System scheduler in DiscoveryStatusStrip', async () => {
+    const connId = '00000000-0000-4000-8002-000000000960';
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'prod-billing-mssql',
+              kind: 'mssql-bak',
+              config: { bucket: 's3://synthetic-backups/billing.bak' },
+              secret_id: null,
+              created_at: '2026-12-01T00:00:00Z',
+            },
+            snapshots: [],
+            discovery_jobs: [
+              {
+                id: '00000000-0000-4000-8009-000000000961',
+                connection_id: connId,
+                status: 'pending',
+                trigger_source: 'scheduler',
+                requested_by: null,
+                lease_owner: null,
+                lease_expires_at: null,
+                snapshot_id: null,
+                tables_discovered: 0,
+                suggestions_registered: 0,
+                error_detail: null,
+                created_at: new Date().toISOString(),
+                started_at: null,
+                finished_at: null,
+              },
+            ],
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+
+    expect(await screen.findByTestId('discovery-trigger-source')).toHaveTextContent(
+      'System scheduler',
+    );
+    expect(
+      screen.getByText(/discovery scan queued — waiting for an active unbak-worker…/i),
+    ).toBeInTheDocument();
+  });
 });

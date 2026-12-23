@@ -134,6 +134,8 @@ pub async fn setup_bench_pipeline(
                 policy_version: pv.version,
                 target_mode: TargetMode::Lake,
                 drift_policy: None,
+                pre_run_freshness_check_enabled: None,
+                pre_run_freshness_limit_secs: None,
                 schedule_cron: None,
                 schedule_timezone: None,
                 post_job_scripts: Vec::new(),

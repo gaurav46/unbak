@@ -22,31 +22,9 @@ use crate::store::MetadataStore;
 /// Default tick interval for the in-process pipeline cron scheduler (`15 s`).
 pub const DEFAULT_SCHEDULER_TICK_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Evaluate all due pipelines at `now` and publish corresponding real-time events.
-pub async fn run_scheduler_tick(
-    store: &dyn MetadataStore,
-    events: &EventHub,
-    now: Timestamp,
-) -> Result<Vec<ScheduledTickOutcome>> {
-    let reaped_discovery_jobs = store.reap_expired_pending_discovery_jobs(now).await?;
-    for job in reaped_discovery_jobs {
-        events.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::DiscoveryJobUpdated,
-            actor_id: None,
-            actor_username: "system:scheduler".to_owned(),
-            actor_role: "system:scheduler".to_owned(),
-            resource_kind: "discovery_job".to_owned(),
-            resource_id: job.id.to_string(),
-            parent_id: Some(job.connection_id.to_string()),
-            route_context: None,
-            summary: "Discovery scan timed out waiting for an active worker".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Warning,
-        });
-    }
-
-    let outcomes = store.evaluate_scheduled_pipelines(now).await?;
-    for outcome in &outcomes {
+/// Publish real-time control-plane events for a batch of scheduled pipeline outcomes.
+pub fn publish_scheduled_tick_outcomes(events: &EventHub, outcomes: &[ScheduledTickOutcome]) {
+    for outcome in outcomes {
         match outcome {
             ScheduledTickOutcome::Started { pipeline, run } => {
                 let run_short = run.id.to_string();
@@ -105,6 +83,30 @@ pub async fn run_scheduler_tick(
                             pipeline.name
                         )
                     }
+                    "freshness_check_timed_out" => {
+                        format!(
+                            "Scheduler skipped \"{}\" because pre-run schema discovery timed out waiting for an active worker",
+                            pipeline.name
+                        )
+                    }
+                    "freshness_check_failed" => {
+                        format!(
+                            "Scheduler skipped \"{}\" because pre-run schema discovery failed",
+                            pipeline.name
+                        )
+                    }
+                    "freshness_check_cancelled" => {
+                        format!(
+                            "Scheduler skipped \"{}\" because pre-run schema discovery was cancelled",
+                            pipeline.name
+                        )
+                    }
+                    "discovery_queue_full" => {
+                        format!(
+                            "Scheduler skipped \"{}\" because the discovery job queue is at capacity",
+                            pipeline.name
+                        )
+                    }
                     other => format!("Scheduler skipped \"{}\" ({other})", pipeline.name),
                 };
                 events.publish(RealtimeEventDraft {
@@ -121,8 +123,75 @@ pub async fn run_scheduler_tick(
                     severity: EventSeverity::Warning,
                 });
             }
+            ScheduledTickOutcome::Deferred {
+                pipeline,
+                discovery_job,
+                queued_new_job,
+            } => {
+                if *queued_new_job {
+                    events.publish(RealtimeEventDraft {
+                        kind: RealtimeEventKind::DiscoveryJobUpdated,
+                        actor_id: None,
+                        actor_username: "system:scheduler".to_owned(),
+                        actor_role: "system:scheduler".to_owned(),
+                        resource_kind: "discovery_job".to_owned(),
+                        resource_id: discovery_job.id.to_string(),
+                        parent_id: Some(discovery_job.connection_id.to_string()),
+                        route_context: None,
+                        summary: format!(
+                            "Scheduler queued pre-run freshness discovery scan for \"{}\"",
+                            pipeline.name
+                        ),
+                        affected_user_ids: None,
+                        severity: EventSeverity::Info,
+                    });
+                }
+                events.publish(RealtimeEventDraft {
+                    kind: RealtimeEventKind::PipelineUpdated,
+                    actor_id: None,
+                    actor_username: "system:scheduler".to_owned(),
+                    actor_role: "system:scheduler".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: pipeline.id.to_string(),
+                    parent_id: None,
+                    route_context: None,
+                    summary: format!(
+                        "Scheduler deferred \"{}\" pending pre-run schema freshness check",
+                        pipeline.name
+                    ),
+                    affected_user_ids: None,
+                    severity: EventSeverity::Info,
+                });
+            }
         }
     }
+}
+
+/// Evaluate all due pipelines at `now` and publish corresponding real-time events.
+pub async fn run_scheduler_tick(
+    store: &dyn MetadataStore,
+    events: &EventHub,
+    now: Timestamp,
+) -> Result<Vec<ScheduledTickOutcome>> {
+    let reaped_discovery_jobs = store.reap_expired_pending_discovery_jobs(now).await?;
+    for job in reaped_discovery_jobs {
+        events.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::DiscoveryJobUpdated,
+            actor_id: None,
+            actor_username: "system:scheduler".to_owned(),
+            actor_role: "system:scheduler".to_owned(),
+            resource_kind: "discovery_job".to_owned(),
+            resource_id: job.id.to_string(),
+            parent_id: Some(job.connection_id.to_string()),
+            route_context: None,
+            summary: "Discovery scan timed out waiting for an active worker".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Warning,
+        });
+    }
+
+    let outcomes = store.evaluate_scheduled_pipelines(now).await?;
+    publish_scheduled_tick_outcomes(events, &outcomes);
     Ok(outcomes)
 }
 

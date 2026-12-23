@@ -891,6 +891,14 @@
             "minimum": 1,
             "type": "integer"
           },
+          "pre_run_freshness_check_enabled": {
+            "type": "boolean"
+          },
+          "pre_run_freshness_limit_secs": {
+            "maximum": 86400,
+            "minimum": 60,
+            "type": "integer"
+          },
           "schedule_cron": {
             "type": [
               "string",
@@ -1655,6 +1663,14 @@
             },
             "type": "array"
           },
+          "pre_run_freshness_check_enabled": {
+            "type": "boolean"
+          },
+          "pre_run_freshness_limit_secs": {
+            "maximum": 86400,
+            "minimum": 60,
+            "type": "integer"
+          },
           "retry_backoff_multiplier": {
             "maximum": 10.0,
             "minimum": 1.0,
@@ -2139,12 +2155,16 @@
           "tables_discovered": {
             "minimum": 0,
             "type": "integer"
+          },
+          "trigger_source": {
+            "$ref": "#/components/schemas/DiscoveryJobTrigger"
           }
         },
         "required": [
           "id",
           "connection_id",
           "status",
+          "trigger_source",
           "tables_discovered",
           "suggestions_registered",
           "created_at"
@@ -2158,6 +2178,13 @@
           "completed",
           "failed",
           "cancelled"
+        ],
+        "type": "string"
+      },
+      "DiscoveryJobTrigger": {
+        "enum": [
+          "manual",
+          "scheduler"
         ],
         "type": "string"
       },
@@ -3382,6 +3409,27 @@
               "null"
             ]
           },
+          "pending_freshness_discovery_job_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pending_freshness_scheduled_for": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pending_freshness_snapshot_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "policy_id": {
             "format": "uuid",
             "type": "string"
@@ -3395,6 +3443,14 @@
               "$ref": "#/components/schemas/PostJobScript"
             },
             "type": "array"
+          },
+          "pre_run_freshness_check_enabled": {
+            "type": "boolean"
+          },
+          "pre_run_freshness_limit_secs": {
+            "maximum": 86400,
+            "minimum": 60,
+            "type": "integer"
           },
           "retry_backoff_multiplier": {
             "maximum": 10.0,
@@ -3448,6 +3504,8 @@
           "policy_version",
           "target_mode",
           "drift_policy",
+          "pre_run_freshness_check_enabled",
+          "pre_run_freshness_limit_secs",
           "schedule_enabled",
           "consecutive_failures",
           "failure_warning_window_hours",
@@ -6974,6 +7032,14 @@
               "$ref": "#/components/schemas/PostJobScriptInput"
             },
             "type": "array"
+          },
+          "pre_run_freshness_check_enabled": {
+            "type": "boolean"
+          },
+          "pre_run_freshness_limit_secs": {
+            "maximum": 86400,
+            "minimum": 60,
+            "type": "integer"
           },
           "retry_backoff_multiplier": {
             "maximum": 10.0,

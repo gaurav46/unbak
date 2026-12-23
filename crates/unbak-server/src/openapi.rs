@@ -3881,6 +3881,8 @@ fn build_schemas() -> Value {
                 "policy_version",
                 "target_mode",
                 "drift_policy",
+                "pre_run_freshness_check_enabled",
+                "pre_run_freshness_limit_secs",
                 "schedule_enabled",
                 "consecutive_failures",
                 "failure_warning_window_hours",
@@ -3902,6 +3904,11 @@ fn build_schemas() -> Value {
                 "policy_version": { "type": "integer", "minimum": 1 },
                 "target_mode": ref_schema("TargetMode"),
                 "drift_policy": ref_schema("DriftPolicy"),
+                "pre_run_freshness_check_enabled": { "type": "boolean" },
+                "pre_run_freshness_limit_secs": { "type": "integer", "minimum": 60, "maximum": 86400 },
+                "pending_freshness_discovery_job_id": { "type": ["string", "null"], "format": "uuid" },
+                "pending_freshness_scheduled_for": { "type": ["string", "null"], "format": "date-time" },
+                "pending_freshness_snapshot_at": { "type": ["string", "null"], "format": "date-time" },
                 "schedule_cron": { "type": ["string", "null"] },
                 "schedule_timezone": { "type": ["string", "null"] },
                 "schedule_enabled": { "type": "boolean" },
@@ -3939,6 +3946,8 @@ fn build_schemas() -> Value {
                 "policy_version": { "type": "integer", "minimum": 1 },
                 "target_mode": ref_schema("TargetMode"),
                 "drift_policy": ref_schema("DriftPolicy"),
+                "pre_run_freshness_check_enabled": { "type": "boolean" },
+                "pre_run_freshness_limit_secs": { "type": "integer", "minimum": 60, "maximum": 86400 },
                 "schedule_cron": { "type": ["string", "null"] },
                 "schedule_timezone": { "type": ["string", "null"] },
                 "post_job_scripts": { "type": "array", "items": ref_schema("PostJobScriptInput") },
@@ -3961,6 +3970,8 @@ fn build_schemas() -> Value {
                 "policy_version": { "type": "integer", "minimum": 1 },
                 "target_mode": ref_schema("TargetMode"),
                 "drift_policy": ref_schema("DriftPolicy"),
+                "pre_run_freshness_check_enabled": { "type": "boolean" },
+                "pre_run_freshness_limit_secs": { "type": "integer", "minimum": 60, "maximum": 86400 },
                 "schedule_cron": { "type": ["string", "null"] },
                 "schedule_timezone": { "type": ["string", "null"] },
                 "post_job_scripts": { "type": "array", "items": ref_schema("PostJobScriptInput") },
@@ -4018,6 +4029,8 @@ fn build_schemas() -> Value {
                 "policy_version": { "type": "integer", "minimum": 1 },
                 "target_mode": ref_schema("TargetMode"),
                 "drift_policy": ref_schema("DriftPolicy"),
+                "pre_run_freshness_check_enabled": { "type": "boolean" },
+                "pre_run_freshness_limit_secs": { "type": "integer", "minimum": 60, "maximum": 86400 },
                 "schedule_cron": { "type": ["string", "null"] },
                 "schedule_timezone": { "type": ["string", "null"] },
                 "schedule_enabled": { "type": "boolean" }
@@ -4816,6 +4829,13 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "DiscoveryJobTrigger",
+        json!({
+            "type": "string",
+            "enum": ["manual", "scheduler"]
+        }),
+    );
+    add(
         "DiscoveryJob",
         json!({
             "type": "object",
@@ -4823,6 +4843,7 @@ fn build_schemas() -> Value {
                 "id",
                 "connection_id",
                 "status",
+                "trigger_source",
                 "tables_discovered",
                 "suggestions_registered",
                 "created_at"
@@ -4831,6 +4852,7 @@ fn build_schemas() -> Value {
                 "id": { "type": "string", "format": "uuid" },
                 "connection_id": { "type": "string", "format": "uuid" },
                 "status": ref_schema("DiscoveryJobStatus"),
+                "trigger_source": ref_schema("DiscoveryJobTrigger"),
                 "requested_by": { "type": ["string", "null"], "format": "uuid" },
                 "lease_owner": { "type": ["string", "null"] },
                 "lease_expires_at": { "type": ["string", "null"], "format": "date-time" },
