@@ -2015,9 +2015,10 @@ function computeMockSubsetEstimate(
   const catalogByKey = new Map(catalogTables.map((t) => [`${t.schema_name}.${t.table_name}`, t]));
 
   const subsetting = definition.subsetting ?? null;
-  const samplePercent = subsetting?.sample_percent ?? 100;
-  const proportionalRatio = Math.max(0, Math.min(1, samplePercent / 100));
-  const hasRootPredicate = Boolean(subsetting?.root_predicate?.trim());
+  const targets = subsetting?.targets ?? [];
+  const primarySamplePercent = targets[0]?.sample_percent ?? 100;
+  const proportionalRatio = Math.max(0, Math.min(1, primarySamplePercent / 100));
+  const hasRootPredicate = targets.some((t) => Boolean(t.root_predicate?.trim()));
 
   // Check latest committed run for this policy and connection for run calibration.
   const policyVersionById = new Map(
@@ -2052,7 +2053,11 @@ function computeMockSubsetEstimate(
     if ([...perTable.values()].some((s) => s.rows_in > 0)) {
       calibratedRunId = run.id;
       const pv = policyVersionById.get(run.policy_version_id);
-      calibratedSamplePercent = pv?.definition.subsetting?.sample_percent ?? null;
+      const pvTargets = pv?.definition.subsetting?.targets ?? [];
+      calibratedSamplePercent =
+        pvTargets.length === 1 && targets.length === 1
+          ? (pvTargets[0]?.sample_percent ?? null)
+          : null;
       for (const [k, v] of perTable) {
         runStatsByTable.set(k, v);
       }
@@ -2067,6 +2072,9 @@ function computeMockSubsetEstimate(
     wave_index: number;
     mode: 'de_identify' | 'truncate';
     role: SubsetEstimateRole;
+    samplePercent?: number;
+    parentRefs: string[];
+    childRefs: string[];
   }
 
   const steps: StepEntry[] = [];
@@ -2090,6 +2098,13 @@ function computeMockSubsetEstimate(
           wave_index: wave.index,
           mode: step.mode,
           role: step.role,
+          samplePercent: step.samplePercent,
+          parentRefs: step.incomingEdges
+            .filter((e) => e.direction === 'parent_to_child')
+            .map((e) => e.fromTable),
+          childRefs: step.incomingEdges
+            .filter((e) => e.direction === 'child_to_lookup')
+            .map((e) => e.fromTable),
         });
       }
     }
@@ -2107,6 +2122,8 @@ function computeMockSubsetEstimate(
         wave_index: 0,
         mode,
         role: mode === 'truncate' ? 'truncate' : 'full',
+        parentRefs: [],
+        childRefs: [],
       });
     }
   }
@@ -2126,6 +2143,8 @@ function computeMockSubsetEstimate(
   const scaleCount = (source: number, r: number) =>
     Math.min(source, Math.max(0, Math.round(source * Math.max(0, Math.min(1, r)))));
 
+  const estimatedRatios = new Map<string, number>();
+
   const tables: TableSubsetEstimate[] = steps.map((step) => {
     const catTbl = catalogByKey.get(step.table_ref);
     const sourceRows = catTbl?.estimated_rows ?? null;
@@ -2141,7 +2160,16 @@ function computeMockSubsetEstimate(
     } else if (step.role === 'full') {
       ratio = 1.0;
     } else if (step.role === 'root') {
-      ratio = proportionalRatio;
+      const ownRatio = Math.max(0, Math.min(1, (step.samplePercent ?? primarySamplePercent) / 100));
+      if (step.parentRefs.length > 0) {
+        let parentRatio = 1.0;
+        for (const pRef of step.parentRefs) {
+          parentRatio *= estimatedRatios.get(pRef) ?? proportionalRatio;
+        }
+        ratio = Math.max(0, Math.min(1, 1 - (1 - ownRatio) * (1 - parentRatio)));
+      } else {
+        ratio = ownRatio;
+      }
     } else {
       const stats = runStatsByTable.get(step.table_ref);
       if (stats && stats.rows_in > 0) {
@@ -2149,15 +2177,29 @@ function computeMockSubsetEstimate(
         ratio =
           calibratedSamplePercent &&
           calibratedSamplePercent > 0 &&
-          calibratedSamplePercent !== samplePercent
-            ? Math.max(0, Math.min(1, observed * (samplePercent / calibratedSamplePercent)))
+          calibratedSamplePercent !== primarySamplePercent
+            ? Math.max(0, Math.min(1, observed * (primarySamplePercent / calibratedSamplePercent)))
             : observed;
         calibrated = true;
         usedRunCalibration = true;
+      } else if (step.role === 'downstream' && step.parentRefs.length > 0) {
+        let product = 1.0;
+        for (const pRef of step.parentRefs) {
+          product *= estimatedRatios.get(pRef) ?? proportionalRatio;
+        }
+        ratio = Math.max(0, Math.min(1, product));
+      } else if (step.role === 'upstream_lookup' && step.childRefs.length > 0) {
+        let complement = 1.0;
+        for (const cRef of step.childRefs) {
+          const r = estimatedRatios.get(cRef) ?? proportionalRatio;
+          complement *= 1 - Math.max(0, Math.min(1, r));
+        }
+        ratio = Math.max(0, Math.min(1, 1 - complement));
       } else {
         ratio = proportionalRatio;
       }
     }
+    estimatedRatios.set(step.table_ref, ratio);
 
     const estRows =
       step.role === 'truncate' ? 0 : sourceRows != null ? scaleCount(sourceRows, ratio) : null;

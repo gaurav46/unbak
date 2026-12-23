@@ -4064,17 +4064,8 @@
         ],
         "type": "object"
       },
-      "PolicySubsettingConfig": {
+      "PolicySubsetTarget": {
         "properties": {
-          "cycle_break_edges": {
-            "items": {
-              "$ref": "#/components/schemas/PolicyCycleBreakEdge"
-            },
-            "type": "array"
-          },
-          "lookup_mode": {
-            "$ref": "#/components/schemas/LookupTableMode"
-          },
           "root_predicate": {
             "type": [
               "string",
@@ -4086,14 +4077,40 @@
             "minimum": 1,
             "type": "integer"
           },
-          "seed_ref": {
-            "type": "string"
-          },
           "target_schema": {
             "type": "string"
           },
           "target_table": {
             "type": "string"
+          }
+        },
+        "required": [
+          "target_schema",
+          "target_table",
+          "sample_percent"
+        ],
+        "type": "object"
+      },
+      "PolicySubsettingConfig": {
+        "properties": {
+          "cycle_break_edges": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyCycleBreakEdge"
+            },
+            "type": "array"
+          },
+          "lookup_mode": {
+            "$ref": "#/components/schemas/LookupTableMode"
+          },
+          "seed_ref": {
+            "type": "string"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/PolicySubsetTarget"
+            },
+            "minItems": 1,
+            "type": "array"
           },
           "virtual_foreign_keys": {
             "items": {
@@ -4103,9 +4120,7 @@
           }
         },
         "required": [
-          "target_schema",
-          "target_table",
-          "sample_percent",
+          "targets",
           "seed_ref"
         ],
         "type": "object"

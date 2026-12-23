@@ -1578,25 +1578,35 @@ export function validatePolicyDefinition(
 
   if (definition.subsetting) {
     const sub = definition.subsetting;
-    if (
-      !Number.isInteger(sub.sample_percent) ||
-      sub.sample_percent < 1 ||
-      sub.sample_percent > 100
-    ) {
-      return `subsetting sample_percent must be between 1 and 100 (got ${sub.sample_percent})`;
+    if (!Array.isArray(sub.targets) || sub.targets.length === 0) {
+      return 'subsetting targets must contain at least one target table';
     }
     if (!sub.seed_ref.trim()) {
       return 'subsetting seed_ref must be non-empty';
     }
-    const targetKey = `${sub.target_schema}.${sub.target_table}`;
-    const targetRule = definition.tables.find(
-      (t) => t.schema_name === sub.target_schema && t.table_name === sub.target_table,
-    );
-    if (!targetRule) {
-      return `subsetting target table \`${targetKey}\` must be selected in the policy`;
-    }
-    if ((targetRule.mode ?? 'de_identify') === 'truncate') {
-      return `subsetting target table \`${targetKey}\` cannot use \`truncate\` mode`;
+    const seenTargets = new Set<string>();
+    for (const target of sub.targets) {
+      if (
+        !Number.isInteger(target.sample_percent) ||
+        target.sample_percent < 1 ||
+        target.sample_percent > 100
+      ) {
+        return `subsetting sample_percent must be between 1 and 100 (got ${target.sample_percent})`;
+      }
+      const targetKey = `${target.target_schema}.${target.target_table}`;
+      if (seenTargets.has(targetKey)) {
+        return `duplicate subsetting target table \`${targetKey}\``;
+      }
+      seenTargets.add(targetKey);
+      const targetRule = definition.tables.find(
+        (t) => t.schema_name === target.target_schema && t.table_name === target.target_table,
+      );
+      if (!targetRule) {
+        return `subsetting target table \`${targetKey}\` must be selected in the policy`;
+      }
+      if ((targetRule.mode ?? 'de_identify') === 'truncate') {
+        return `subsetting target table \`${targetKey}\` cannot use \`truncate\` mode`;
+      }
     }
   }
   return null;

@@ -113,12 +113,15 @@ function describeColumnWithoutPathRules(c: PolicyColumnRule): string {
 
 function describeSubsetting(s: PolicySubsettingConfig | null | undefined): string | null {
   if (!s) return null;
+  const targetDescriptions = (s.targets ?? []).map((t) => {
+    const base = `${t.target_schema}.${t.target_table} @ ${t.sample_percent}%`;
+    return t.root_predicate ? `${base} where ${t.root_predicate}` : base;
+  });
   const parts = [
-    `${s.target_schema}.${s.target_table} @ ${s.sample_percent}%`,
+    targetDescriptions.join(', '),
     `seed=${s.seed_ref}`,
     `lookup=${s.lookup_mode ?? 'full'}`,
   ];
-  if (s.root_predicate) parts.push(`where ${s.root_predicate}`);
   if ((s.cycle_break_edges ?? []).length > 0) {
     parts.push(`breaks=${(s.cycle_break_edges ?? []).length}`);
   }

@@ -1487,7 +1487,10 @@ function PolicyVersionEditor({
           ...draft,
           subsetting: {
             ...draft.subsetting,
-            root_predicate: draft.subsetting.root_predicate?.trim() || null,
+            targets: draft.subsetting.targets.map((target) => ({
+              ...target,
+              root_predicate: target.root_predicate?.trim() || null,
+            })),
           },
         }
       : draft;

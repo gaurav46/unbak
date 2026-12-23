@@ -1962,6 +1962,7 @@ pub struct RootSampleTransform {
     base_hasher: Sha256,
     key_columns: Vec<String>,
     root_predicate: Option<RowPredicate>,
+    parent_filters: Vec<ForeignKeyFilter>,
     exclude_predicates: Vec<RowPredicate>,
     emit_key_sets: Vec<KeySetExport>,
     key_store: Arc<KeptKeyStore>,
@@ -1992,10 +1993,19 @@ impl RootSampleTransform {
             base_hasher,
             key_columns,
             root_predicate,
+            parent_filters: Vec::new(),
             exclude_predicates,
             emit_key_sets,
             key_store,
         }
+    }
+
+    /// Attach parent foreign-key filters for a related target table so rows matching either this
+    /// target's own root rule or all `parent_filters` are retained (union semantics).
+    #[must_use]
+    pub fn with_parent_filters(mut self, parent_filters: Vec<ForeignKeyFilter>) -> Self {
+        self.parent_filters = parent_filters;
+        self
     }
 
     fn row_in_sample(&self, key_bytes: &[u8]) -> bool {
@@ -2026,7 +2036,8 @@ impl Transform for RootSampleTransform {
             return Ok(batch);
         }
         let n = batch.num_rows();
-        let mut keep = evaluate_exclusions(&batch, &self.exclude_predicates)?;
+        let not_excluded = evaluate_exclusions(&batch, &self.exclude_predicates)?;
+        let mut keep = not_excluded.clone();
 
         if let Some(ref pred) = self.root_predicate {
             let pred_mask = pred
@@ -2054,6 +2065,65 @@ impl Transform for RootSampleTransform {
                 }
                 if !self.row_in_sample(&key_buf) {
                     *slot = false;
+                }
+            }
+        }
+
+        // Union semantics for related target tables: keep rows that either passed this target's
+        // own root rule OR match ALL incoming parent FK filters (and are not excluded).
+        if !self.parent_filters.is_empty() {
+            let mut parent_keep: Vec<bool> = not_excluded
+                .iter()
+                .zip(keep.iter())
+                .map(|(&allowed, &already_kept)| allowed && !already_kept)
+                .collect();
+
+            if parent_keep.iter().any(|&b| b) {
+                let schema = batch.schema();
+                let mut key_buf = Vec::new();
+                let mut query_rows: Vec<usize> = Vec::new();
+                let mut query_digests: Vec<Option<KeyDigest>> = Vec::new();
+
+                for filter in &self.parent_filters {
+                    let indices = resolve_col_indices(&schema, &filter.local_columns)?;
+                    let encoder = BatchKeyEncoder::try_new(&batch, &indices)?;
+                    query_rows.clear();
+                    query_digests.clear();
+
+                    for (row_idx, slot) in parent_keep.iter_mut().enumerate() {
+                        if !*slot {
+                            continue;
+                        }
+                        if encoder.encode_row_into(row_idx, &mut key_buf)? {
+                            query_rows.push(row_idx);
+                            query_digests.push(Some(self.key_store.hash_key(&key_buf)));
+                        } else {
+                            *slot = false;
+                        }
+                    }
+
+                    if query_rows.is_empty() {
+                        break;
+                    }
+
+                    let matches = self
+                        .key_store
+                        .contains_digests(&filter.referenced_key_set, &query_digests)?;
+                    let mut any_remaining = false;
+                    for (&row_idx, matched) in query_rows.iter().zip(matches) {
+                        if matched {
+                            any_remaining = true;
+                        } else {
+                            parent_keep[row_idx] = false;
+                        }
+                    }
+                    if !any_remaining {
+                        break;
+                    }
+                }
+
+                for (slot, matched_parent) in keep.iter_mut().zip(parent_keep) {
+                    *slot |= matched_parent;
                 }
             }
         }
@@ -2333,17 +2403,21 @@ fn validate_wave_steps(
                 seed_ref,
                 key_columns,
                 root_predicate,
+                parent_filters,
             } => {
-                chain.push(Arc::new(RootSampleTransform::new(
-                    step.table.clone(),
-                    *sample_percent,
-                    seed_ref.clone(),
-                    key_columns.clone(),
-                    root_predicate.clone(),
-                    table_plan.exclude_predicates.clone(),
-                    step.emit_key_sets.clone(),
-                    Arc::clone(key_store),
-                )));
+                chain.push(Arc::new(
+                    RootSampleTransform::new(
+                        step.table.clone(),
+                        *sample_percent,
+                        seed_ref.clone(),
+                        key_columns.clone(),
+                        root_predicate.clone(),
+                        table_plan.exclude_predicates.clone(),
+                        step.emit_key_sets.clone(),
+                        Arc::clone(key_store),
+                    )
+                    .with_parent_filters(parent_filters.clone()),
+                ));
             }
             SubsetTableRole::Downstream { parent_filters } => {
                 chain.push(Arc::new(ForeignKeyFilterTransform::new(

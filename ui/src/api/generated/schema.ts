@@ -2807,14 +2807,17 @@ export interface components {
             total_source_rows: number | null;
             wave_count: number;
         };
+        PolicySubsetTarget: {
+            root_predicate?: string | null;
+            sample_percent: number;
+            target_schema: string;
+            target_table: string;
+        };
         PolicySubsettingConfig: {
             cycle_break_edges?: components["schemas"]["PolicyCycleBreakEdge"][];
             lookup_mode?: components["schemas"]["LookupTableMode"];
-            root_predicate?: string | null;
-            sample_percent: number;
             seed_ref: string;
-            target_schema: string;
-            target_table: string;
+            targets: components["schemas"]["PolicySubsetTarget"][];
             virtual_foreign_keys?: components["schemas"]["PolicyVirtualForeignKey"][];
         };
         PolicyTableRule: {

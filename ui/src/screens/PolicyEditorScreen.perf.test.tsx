@@ -293,10 +293,14 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
     }
 
     const subsettingConfig = {
-      target_schema: 'dbo',
-      target_table: 'SyntheticTable_00',
-      sample_percent: 10,
-      root_predicate: null,
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'SyntheticTable_00',
+          sample_percent: 10,
+          root_predicate: null,
+        },
+      ],
       seed_ref: 'synthetic-seed-v1',
       lookup_mode: 'full' as const,
       cycle_break_edges: [],

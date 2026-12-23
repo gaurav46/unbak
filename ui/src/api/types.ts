@@ -70,6 +70,7 @@ export type TableMode = Schemas['TableMode'];
 export type LookupTableMode = Schemas['LookupTableMode'];
 export type PolicyCycleBreakEdge = Schemas['PolicyCycleBreakEdge'];
 export type PolicyVirtualForeignKey = Schemas['PolicyVirtualForeignKey'];
+export type PolicySubsetTarget = Schemas['PolicySubsetTarget'];
 export type PolicySubsettingConfig = Schemas['PolicySubsettingConfig'];
 export type ColumnAction = Schemas['ColumnAction'];
 export type ParseErrorFallback = Schemas['ParseErrorFallback'];

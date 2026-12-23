@@ -2293,9 +2293,9 @@ pub struct PolicyVirtualForeignKey {
     pub parent_columns: Vec<String>,
 }
 
-/// Policy-level FK-graph percentage subsetting configuration.
+/// A single target root table within a multi-target [`PolicySubsettingConfig`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PolicySubsettingConfig {
+pub struct PolicySubsetTarget {
     /// Target root table schema name.
     pub target_schema: String,
     /// Target root table name.
@@ -2305,6 +2305,13 @@ pub struct PolicySubsettingConfig {
     /// Optional root filter predicate applied before percentage sampling.
     #[serde(default)]
     pub root_predicate: Option<String>,
+}
+
+/// Policy-level FK-graph percentage subsetting configuration.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PolicySubsettingConfig {
+    /// Ordered list of target root tables (must be non-empty).
+    pub targets: Vec<PolicySubsetTarget>,
     /// Deterministic seed reference controlling row-hash membership across retries and workers.
     pub seed_ref: String,
     /// Strategy for upstream lookup tables referenced by subsetted tables.
@@ -2316,6 +2323,69 @@ pub struct PolicySubsettingConfig {
     /// Policy-scoped virtual foreign-key relationships merged with physical catalog constraints.
     #[serde(default)]
     pub virtual_foreign_keys: Vec<PolicyVirtualForeignKey>,
+}
+
+impl<'de> Deserialize<'de> for PolicySubsettingConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct PolicySubsettingConfigWire {
+            #[serde(default)]
+            targets: Option<Vec<PolicySubsetTarget>>,
+            #[serde(default)]
+            target_schema: Option<String>,
+            #[serde(default)]
+            target_table: Option<String>,
+            #[serde(default)]
+            sample_percent: Option<u8>,
+            #[serde(default)]
+            root_predicate: Option<String>,
+            seed_ref: String,
+            #[serde(default)]
+            lookup_mode: LookupTableMode,
+            #[serde(default)]
+            cycle_break_edges: Vec<PolicyCycleBreakEdge>,
+            #[serde(default)]
+            virtual_foreign_keys: Vec<PolicyVirtualForeignKey>,
+        }
+
+        let wire = PolicySubsettingConfigWire::deserialize(deserializer)?;
+        let targets = if let Some(targets) = wire.targets {
+            if wire.target_schema.is_some()
+                || wire.target_table.is_some()
+                || wire.sample_percent.is_some()
+                || wire.root_predicate.is_some()
+            {
+                return Err(serde::de::Error::custom(
+                    "subsetting config cannot specify both `targets` and legacy scalar `target_schema`/`target_table`/`sample_percent`/`root_predicate` fields",
+                ));
+            }
+            targets
+        } else {
+            let target_schema = wire
+                .target_schema
+                .ok_or_else(|| serde::de::Error::missing_field("targets"))?;
+            let target_table = wire
+                .target_table
+                .ok_or_else(|| serde::de::Error::missing_field("target_table"))?;
+            let sample_percent = wire
+                .sample_percent
+                .ok_or_else(|| serde::de::Error::missing_field("sample_percent"))?;
+            vec![PolicySubsetTarget {
+                target_schema,
+                target_table,
+                sample_percent,
+                root_predicate: wire.root_predicate,
+            }]
+        };
+
+        Ok(Self {
+            targets,
+            seed_ref: wire.seed_ref,
+            lookup_mode: wire.lookup_mode,
+            cycle_break_edges: wire.cycle_break_edges,
+            virtual_foreign_keys: wire.virtual_foreign_keys,
+        })
+    }
 }
 
 /// Table selection and transformation rules within a policy definition.

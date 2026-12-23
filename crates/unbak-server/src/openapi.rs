@@ -3178,15 +3178,29 @@ fn build_schemas() -> Value {
         }),
     );
     add(
-        "PolicySubsettingConfig",
+        "PolicySubsetTarget",
         json!({
             "type": "object",
-            "required": ["target_schema", "target_table", "sample_percent", "seed_ref"],
+            "required": ["target_schema", "target_table", "sample_percent"],
             "properties": {
                 "target_schema": { "type": "string" },
                 "target_table": { "type": "string" },
                 "sample_percent": { "type": "integer", "minimum": 1, "maximum": 100 },
-                "root_predicate": { "type": ["string", "null"] },
+                "root_predicate": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "PolicySubsettingConfig",
+        json!({
+            "type": "object",
+            "required": ["targets", "seed_ref"],
+            "properties": {
+                "targets": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": ref_schema("PolicySubsetTarget")
+                },
                 "seed_ref": { "type": "string" },
                 "lookup_mode": ref_schema("LookupTableMode"),
                 "cycle_break_edges": { "type": "array", "items": ref_schema("PolicyCycleBreakEdge") },

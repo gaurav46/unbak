@@ -1987,12 +1987,16 @@ fn latest_completed_run_calibration(
         if per_table.values().any(|s| s.rows_in > 0) {
             return Some(crate::subset_estimate::RunCalibrationData {
                 run_id: run.id,
-                sample_percent: pv.definition.subsetting.as_ref().map(|s| s.sample_percent),
-                root_predicate: pv
+                sample_percent: pv
                     .definition
                     .subsetting
                     .as_ref()
-                    .and_then(|s| s.root_predicate.clone()),
+                    .and_then(|s| (s.targets.len() == 1).then(|| s.targets[0].sample_percent)),
+                root_predicate: pv.definition.subsetting.as_ref().and_then(|s| {
+                    (s.targets.len() == 1)
+                        .then(|| s.targets[0].root_predicate.clone())
+                        .flatten()
+                }),
                 per_table,
             });
         }

@@ -8,7 +8,7 @@ use crate::compiler::{CompiledTablePlan, PolicyCompiler};
 use crate::error::{PolicyError, Result};
 use crate::model::{
     ClassificationLabel, CycleBreakEdge, EnvironmentTag, LookupTableMode, PolicySpec, PolicyState,
-    SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
+    SubsetTarget, SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
 };
 use crate::predicate::RowPredicate;
 
@@ -48,6 +48,11 @@ pub enum SubsetTableRole {
     /// Skip source scanning and emit an empty table matching the compiled Arrow schema.
     Truncate,
     /// Target root table sampled deterministically by percentage and optional root predicate.
+    ///
+    /// When another target table (or its downstream subgraph) is an ancestor of this target in the
+    /// active FK graph, `parent_filters` contains the incoming parent FK filters and the worker
+    /// retains rows matching the union (logical OR) of this target's own root rule and its
+    /// `parent_filters`.
     Root {
         /// Deterministic sample percentage (`1..=100`).
         sample_percent: u8,
@@ -57,6 +62,8 @@ pub enum SubsetTableRole {
         key_columns: Vec<String>,
         /// Optional root filter predicate applied before percentage sampling.
         root_predicate: Option<RowPredicate>,
+        /// Optional parent FK filters when this target is also downstream of another target.
+        parent_filters: Vec<ForeignKeyFilter>,
     },
     /// Downstream dependent table retaining only rows matching ALL `parent_filters`.
     Downstream {
@@ -274,23 +281,30 @@ pub(crate) fn compile_policy_inner(
         return Err(PolicyError::ForeignKeyCycle { cycle });
     }
 
-    // Determine downstream tables reachable from target_table (following parent -> child).
-    let root_id = &subsetting.target_table;
-    let mut downstream: BTreeSet<TableId> = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    queue.push_back(root_id);
+    // Index configured targets and determine all subsetted tables reachable downstream from any
+    // target (following parent -> child).
+    let target_map: BTreeMap<&TableId, &SubsetTarget> = subsetting
+        .targets
+        .iter()
+        .map(|t| (&t.target_table, t))
+        .collect();
+
+    let mut subsetted_tables: BTreeSet<TableId> = subsetting
+        .targets
+        .iter()
+        .map(|t| t.target_table.clone())
+        .collect();
+    let mut queue: VecDeque<&TableId> =
+        subsetting.targets.iter().map(|t| &t.target_table).collect();
     while let Some(curr) = queue.pop_front() {
         if let Some(child_edges) = children_of.get(curr) {
             for edge in child_edges {
-                if edge.child != root_id && downstream.insert(edge.child.clone()) {
+                if subsetted_tables.insert(edge.child.clone()) {
                     queue.push_back(edge.child);
                 }
             }
         }
     }
-
-    let mut subsetted_tables: BTreeSet<TableId> = downstream.clone();
-    subsetted_tables.insert(root_id.clone());
 
     // Determine upstream lookup tables: non-subsetted active tables transitively referenced
     // by any subsetted table (following child -> parent).
@@ -322,8 +336,9 @@ pub(crate) fn compile_policy_inner(
     let mut exports_map: BTreeMap<TableId, BTreeSet<KeySetId>> = BTreeMap::new();
 
     for edge in &active_edges {
-        if subsetted_tables.contains(edge.parent) && downstream.contains(edge.child) {
-            // Downstream cascade: parent runs before child.
+        if subsetted_tables.contains(edge.parent) && subsetted_tables.contains(edge.child) {
+            // Downstream cascade: parent runs before child (applies both to non-target downstream
+            // tables and to related child target tables with union semantics).
             exec_deps
                 .entry(edge.child.clone())
                 .or_default()
@@ -372,19 +387,6 @@ pub(crate) fn compile_policy_inner(
         }
     }
 
-    // Compute root key columns for deterministic sampling.
-    let root_meta = catalog_map[root_id];
-    let root_key_columns = if root_meta.primary_key.is_empty() {
-        policy_tables[root_id]
-            .columns
-            .iter()
-            .filter(|c| !matches!(c.rule, crate::model::ColumnRule::Drop))
-            .map(|c| c.name.clone())
-            .collect()
-    } else {
-        root_meta.primary_key.clone()
-    };
-
     // Compile each table with extra hidden helper columns required for subsetting & FK matching.
     let mut compiled_tables = BTreeMap::new();
     let mut roles: BTreeMap<TableId, SubsetTableRole> = BTreeMap::new();
@@ -396,20 +398,37 @@ pub(crate) fn compile_policy_inner(
 
         let role = if table_policy.mode == TableMode::Truncate {
             SubsetTableRole::Truncate
-        } else if table_id == root_id {
+        } else if let Some(target) = target_map.get(table_id) {
+            let root_key_columns = if catalog_table.primary_key.is_empty() {
+                table_policy
+                    .columns
+                    .iter()
+                    .filter(|c| !matches!(c.rule, crate::model::ColumnRule::Drop))
+                    .map(|c| c.name.clone())
+                    .collect()
+            } else {
+                catalog_table.primary_key.clone()
+            };
             for col in &root_key_columns {
                 helpers.insert(col.clone());
             }
-            if let Some(ref pred) = subsetting.root_predicate {
+            if let Some(ref pred) = target.root_predicate {
                 for col in pred.referenced_columns() {
                     helpers.insert(col);
                 }
             }
+            let parent_filters = parent_filters_map.remove(table_id).unwrap_or_default();
+            for f in &parent_filters {
+                for col in &f.local_columns {
+                    helpers.insert(col.clone());
+                }
+            }
             SubsetTableRole::Root {
-                sample_percent: subsetting.sample_percent,
+                sample_percent: target.sample_percent,
                 seed_ref: subsetting.seed_ref.clone(),
-                key_columns: root_key_columns.clone(),
-                root_predicate: subsetting.root_predicate.clone(),
+                key_columns: root_key_columns,
+                root_predicate: target.root_predicate.clone(),
+                parent_filters,
             }
         } else if let Some(filters) = parent_filters_map.remove(table_id) {
             for f in &filters {
@@ -464,12 +483,9 @@ fn validate_subsetting_config(
     policy_tables: &BTreeMap<TableId, &TablePolicy>,
     catalog_map: &BTreeMap<TableId, &TableMeta>,
 ) -> Result<()> {
-    if !(1..=100).contains(&subsetting.sample_percent) {
+    if subsetting.targets.is_empty() {
         return Err(PolicyError::InvalidSubsetting {
-            reason: format!(
-                "sample_percent must be between 1 and 100, got {}",
-                subsetting.sample_percent
-            ),
+            reason: "subsetting targets must be non-empty".to_owned(),
         });
     }
     if subsetting.seed_ref.trim().is_empty() {
@@ -477,35 +493,54 @@ fn validate_subsetting_config(
             reason: "seed_ref must be non-empty".to_owned(),
         });
     }
-    let Some(target_policy) = policy_tables.get(&subsetting.target_table) else {
-        return Err(PolicyError::InvalidSubsetting {
-            reason: format!(
-                "target table `{}` is not allow-listed in the policy",
-                subsetting.target_table
-            ),
-        });
-    };
-    if target_policy.mode == TableMode::Truncate {
-        return Err(PolicyError::InvalidSubsetting {
-            reason: format!(
-                "target table `{}` cannot be in `truncate` mode",
-                subsetting.target_table
-            ),
-        });
-    }
-    let target_meta = catalog_map[&subsetting.target_table];
-    if let Some(ref pred) = subsetting.root_predicate {
-        let target_cols: BTreeSet<&str> = target_meta
-            .columns
-            .iter()
-            .map(|c| c.name.as_str())
-            .collect();
-        for col in pred.referenced_columns() {
-            if !target_cols.contains(col.as_str()) {
-                return Err(PolicyError::UnknownColumn {
-                    table: subsetting.target_table.to_string(),
-                    column: col,
-                });
+    let mut seen_targets: BTreeSet<&TableId> = BTreeSet::new();
+    for target in &subsetting.targets {
+        if !(1..=100).contains(&target.sample_percent) {
+            return Err(PolicyError::InvalidSubsetting {
+                reason: format!(
+                    "sample_percent for target table `{}` must be between 1 and 100, got {}",
+                    target.target_table, target.sample_percent
+                ),
+            });
+        }
+        if !seen_targets.insert(&target.target_table) {
+            return Err(PolicyError::InvalidSubsetting {
+                reason: format!(
+                    "duplicate subsetting target table `{}`",
+                    target.target_table
+                ),
+            });
+        }
+        let Some(target_policy) = policy_tables.get(&target.target_table) else {
+            return Err(PolicyError::InvalidSubsetting {
+                reason: format!(
+                    "target table `{}` is not allow-listed in the policy",
+                    target.target_table
+                ),
+            });
+        };
+        if target_policy.mode == TableMode::Truncate {
+            return Err(PolicyError::InvalidSubsetting {
+                reason: format!(
+                    "target table `{}` cannot be in `truncate` mode",
+                    target.target_table
+                ),
+            });
+        }
+        let target_meta = catalog_map[&target.target_table];
+        if let Some(ref pred) = target.root_predicate {
+            let target_cols: BTreeSet<&str> = target_meta
+                .columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect();
+            for col in pred.referenced_columns() {
+                if !target_cols.contains(col.as_str()) {
+                    return Err(PolicyError::UnknownColumn {
+                        table: target.target_table.to_string(),
+                        column: col,
+                    });
+                }
             }
         }
     }
