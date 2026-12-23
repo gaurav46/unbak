@@ -103,7 +103,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     publishes `discovery_job_updated` warning events. It then evaluates due pipelines via
     `MetadataStore::evaluate_scheduled_pipelines`, enforces approved-policy governance, schema drift
     gates (`drift_policy`), and single-active-run overlap protection (`planned`, `running`,
-    `committing`), writes `ML-DSA-65`-signed audit entries for both scheduled starts and skipped
+    `committing`, `post_job`), writes `ML-DSA-65`-signed audit entries for both scheduled starts and skipped
     ticks (`active_run_overlap`, `policy_not_approved`, `schema_drift_blocked`), broadcasts
     `run_started` and `pipeline_updated` events, and stops cleanly when `shutdown_token` cancels.
   - **Pipeline failure warning & auto-pause tracking:** pipelines track consecutive terminal run
@@ -281,6 +281,18 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     metadata (`RunListResponse`: `runs`, `total`, `limit`, `offset`, `has_more`).
   - `POST /api/runs/{id}/retry-failed` (`runs:execute`) requeues failed partitions on an existing
     run in place and broadcasts `run_updated`.
+  - **Post-commit SQL stage (`POST /api/runs/{id}/post-job`, `POST /api/runs/{id}/post-job/results`):**
+    pipelines carry optional ordered `Pipeline.post_job_scripts` validated against bounded limits
+    (`MAX_POST_JOB_SCRIPTS_PER_PIPELINE` = `32` scripts max, `MAX_POST_JOB_SCRIPT_SQL_BYTES` =
+    `64 KiB` SQL body max, timeout `1..=3600` seconds with `DEFAULT_POST_JOB_SCRIPT_TIMEOUT_SECS` =
+    `60` seconds) and per-script `PostJobFailurePolicy` (`fail_run` default, or `warn_continue`).
+    After `sink.commit` succeeds, workers transition the run into `RunStatus::PostJob` (`post_job`)
+    via `POST /api/runs/{id}/post-job` (`runs:execute`, emitting `run_updated`) and record ordered
+    per-script execution outcomes via `POST /api/runs/{id}/post-job/results` (`runs:execute`,
+    emitting `run_updated` or `run_failed`). `Run.data_committed` records that the destination
+    commit succeeded (remaining `true` even if a `fail_run` post-job script later fails, without
+    rolling back committed data), and `Run.post_job_results` stores the sanitized per-script
+    execution history.
   - **Bounded run logs:** `POST /api/worker/partitions/{id}/complete` (`CompletePartitionRequest`)
     and `POST /api/worker/partitions/{id}/fail` (`FailPartitionRequest`) accept optional inline
     `log_entries` (`runs:execute`) to ingest value-free, sanitized partition logs during completion
