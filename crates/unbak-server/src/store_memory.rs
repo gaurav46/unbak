@@ -171,7 +171,7 @@ fn validate_credential_secret_reference(
     };
     if target_changed && existing_secret_id == Some(secret_id) {
         return Err(ServerError::Forbidden(
-            "changing a connection or sink target host, URL, or connector kind while retaining an existing secret_id requires `keys:manage` permission or a new secret reference"
+            "changing a connection or sink target kind, scheme, host, port, URL, or TLS mode while retaining an existing secret_id requires `keys:manage` permission or a new secret reference"
                 .to_owned(),
         ));
     }
@@ -179,7 +179,7 @@ fn validate_credential_secret_reference(
         && locked_binding != expected_binding
     {
         return Err(ServerError::Forbidden(
-            "attaching a secret_id already bound to another connection or sink target requires `keys:manage` permission"
+            "attaching a secret_id already bound to another connection or sink target (kind, scheme, host, port, and TLS mode must match) requires `keys:manage` permission"
                 .to_owned(),
         ));
     }
@@ -213,7 +213,7 @@ fn validate_credential_secret_reference(
     });
     if bound_to_other_connection || bound_to_other_sink {
         return Err(ServerError::Forbidden(
-            "attaching a secret_id already bound to another connection or sink target requires `keys:manage` permission"
+            "attaching a secret_id already bound to another connection or sink target (kind, scheme, host, port, and TLS mode must match) requires `keys:manage` permission"
                 .to_owned(),
         ));
     }
@@ -24286,6 +24286,187 @@ mod tests {
                 .expect("reaped job retained");
             assert_eq!(reaped.job.status, ProbeJobStatus::Failed);
             assert!(reaped.job.finished_at.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_secret_binding_blocks_scheme_port_and_sslmode_downgrade_without_keys_manage()
+     {
+        let store = InMemoryStore::new();
+        let admin = mk_user(&store, "admin-bind", vec![Role::Admin]).await;
+        let op = mk_user(&store, "op-bind", vec![Role::Operator]).await;
+
+        let ch_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "ch-tls-cred".to_owned(),
+                    purpose: "sink_credential".to_owned(),
+                    kek_id: Some("kek-synthetic-01".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create ch secret");
+        let pg_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "pg-tls-cred".to_owned(),
+                    purpose: "connection_credential".to_owned(),
+                    kek_id: Some("kek-synthetic-01".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create pg secret");
+
+        let ch_sink = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "ch-tls-sink".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({"url": "https://127.0.0.1:8443", "database": "default"}),
+                    secret_id: Some(ch_secret.id),
+                },
+            )
+            .await
+            .expect("create ch sink");
+        let pg_conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "pg-tls-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({
+                        "host": "127.0.0.1",
+                        "port": 5432,
+                        "database": "app",
+                        "sslmode": "verify-full"
+                    }),
+                    secret_id: Some(pg_secret.id),
+                },
+            )
+            .await
+            .expect("create pg conn");
+
+        // Operator without keys:manage cannot create a downgraded ClickHouse sink reusing ch_secret.
+        let err = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "ch-downgraded".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({"url": "http://127.0.0.1:9999", "database": "default"}),
+                    secret_id: Some(ch_secret.id),
+                },
+            )
+            .await
+            .expect_err("operator must not downgrade clickhouse scheme/port");
+        assert!(matches!(err, ServerError::Forbidden(_)), "{err:?}");
+
+        // Operator cannot update ClickHouse sink to another port or cleartext HTTP while retaining secret_id.
+        let err = store
+            .update_sink(
+                &op,
+                ch_sink.id,
+                UpdateSinkRequest {
+                    name: None,
+                    kind: None,
+                    object_store_url: None,
+                    config: Some(json!({"url": "http://127.0.0.1:8443", "database": "default"})),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect_err("operator must not downgrade saved clickhouse sink");
+        assert!(matches!(err, ServerError::Forbidden(_)), "{err:?}");
+
+        // Operator cannot mutate PostgreSQL port or sslmode while retaining secret_id.
+        for bad_cfg in [
+            json!({"host": "127.0.0.1", "port": 9999, "database": "app", "sslmode": "verify-full"}),
+            json!({"host": "127.0.0.1", "port": "9999", "database": "app", "sslmode": "verify-full"}),
+            json!({"host": "127.0.0.1", "port": 5432, "database": "app", "sslmode": "disable"}),
+            json!({"host": "127.0.0.1", "port": 5432, "database": "app", "sslmode": "prefer"}),
+        ] {
+            let err = store
+                .update_connection(
+                    &op,
+                    pg_conn.id,
+                    UpdateConnectionRequest {
+                        name: None,
+                        kind: None,
+                        config: Some(bad_cfg.clone()),
+                        secret_id: None,
+                    },
+                )
+                .await
+                .expect_err("operator must not weaken postgres port or sslmode");
+            assert!(
+                matches!(err, ServerError::Forbidden(_)),
+                "expected Forbidden for {bad_cfg}: {err:?}"
+            );
+        }
+
+        // Operator CAN update non-security metadata while preserving host, port, and sslmode.
+        let updated = store
+            .update_connection(
+                &op,
+                pg_conn.id,
+                UpdateConnectionRequest {
+                    name: Some("pg-tls-conn-renamed".to_owned()),
+                    kind: None,
+                    config: Some(json!({
+                        "host": "127.0.0.1",
+                        "port": "5432",
+                        "database": "app_v2",
+                        "sslmode": "VERIFY-FULL"
+                    })),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("operator metadata update should succeed");
+        assert_eq!(updated.name, "pg-tls-conn-renamed");
+        assert_eq!(updated.secret_id, Some(pg_secret.id));
+
+        // Admin with keys:manage CAN migrate port/sslmode and refresh bound_target.
+        let migrated = store
+            .update_connection(
+                &admin,
+                pg_conn.id,
+                UpdateConnectionRequest {
+                    name: None,
+                    kind: None,
+                    config: Some(json!({
+                        "host": "127.0.0.1",
+                        "port": 6432,
+                        "database": "app_v2",
+                        "sslmode": "require"
+                    })),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("admin migration should succeed");
+        assert_eq!(migrated.secret_id, Some(pg_secret.id));
+        {
+            let guard = store.read().expect("read lock");
+            let stored = guard.secrets.get(&pg_secret.id).expect("pg secret");
+            assert_eq!(
+                stored
+                    .bound_target
+                    .as_ref()
+                    .map(|b| b.primary_target.as_str()),
+                Some("127.0.0.1:6432|sslmode=require")
+            );
         }
     }
 }
