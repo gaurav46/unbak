@@ -2811,6 +2811,7 @@ dependencies = [
  "arrow-select",
  "hmac",
  "proptest",
+ "serde_json",
  "sha2",
  "thiserror",
  "tokio",

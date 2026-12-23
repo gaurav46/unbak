@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
 pub use unbak_keys::PqcEncryptedEnvelope;
-pub use unbak_policy::{FakeKind, GeneralizeMode};
+pub use unbak_policy::{FakeKind, GeneralizeMode, ParseErrorFallback};
 use unbak_types::LogicalType;
 
 /// Granular control-plane permissions evaluated deny-by-default (ADR 0006 & ADR 0012).
@@ -1159,6 +1159,8 @@ pub struct GovernanceReadiness {
     pub has_connections: bool,
     /// `true` if at least one source snapshot has been discovered in the workspace.
     pub has_snapshots: bool,
+    /// `true` if at least one active user has effective permission `policies:approve`.
+    pub has_approver: bool,
 }
 
 /// Helper deserializer distinguishing omitted JSON fields (`None`), explicit `null`
@@ -1925,6 +1927,10 @@ pub enum ColumnAction {
     Generalize,
     /// Type cast.
     Cast,
+    /// Path-targeted JSON document masking (`JSONPath` sub-rules).
+    JsonMask,
+    /// Path-targeted XML document masking (`XPath` sub-rules).
+    XmlMask,
 }
 
 impl ColumnAction {
@@ -1940,6 +1946,8 @@ impl ColumnAction {
             Self::DateShift => "date_shift",
             Self::Generalize => "generalize",
             Self::Cast => "cast",
+            Self::JsonMask => "json_mask",
+            Self::XmlMask => "xml_mask",
         }
     }
 }
@@ -2031,15 +2039,33 @@ impl LogicalTypeParam {
     }
 }
 
+/// Single ordered path-targeted sub-rule inside [`TransformParams::path_rules`] for
+/// [`ColumnAction::JsonMask`] (`JSONPath`) or [`ColumnAction::XmlMask`] (`XPath`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PathRuleParam {
+    /// `JSONPath` (for `json_mask`, e.g. `$.patient.ssn`) or `XPath` (for `xml_mask`, e.g. `/record/patient/ssn`).
+    pub path: String,
+    /// Leaf scalar transformation action (`json_mask` and `xml_mask` cannot be nested).
+    pub action: ColumnAction,
+    /// Optional logical key reference name for keyed leaf actions (`tokenize`, `fake`, `date_shift`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Optional typed transform parameters for the leaf `action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<Box<TransformParams>>,
+}
+
 /// Typed transform parameters for a [`PolicyColumnRule`] or [`TransformPresetRecord`].
 ///
 /// Only the fields matching the column's [`ColumnAction`] may be populated:
 /// - `redact`: `mask_char`, `keep_last`
 /// - `tokenize`: `format_preserving`
-/// - `fake`: `kind`
+/// - `fake`: `kind`, `link_group`
 /// - `date_shift`: `max_days`, `generalize_over_89`
 /// - `generalize`: `mode`
 /// - `cast`: `target_type`
+/// - `json_mask` / `xml_mask`: `path_rules`, `on_parse_error`
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TransformParams {
@@ -2056,6 +2082,9 @@ pub struct TransformParams {
     /// Synthetic value generator category for `fake`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<FakeKind>,
+    /// Optional intra-table column link group name for `fake` so correlated columns share an entity seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_group: Option<String>,
     /// Maximum absolute shift in days for `date_shift` (`>= 1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_days: Option<u16>,
@@ -2068,6 +2097,12 @@ pub struct TransformParams {
     /// Destination canonical logical type for `cast`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_type: Option<LogicalTypeParam>,
+    /// Ordered path-targeted leaf masking rules for `json_mask` / `xml_mask`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_rules: Option<Vec<PathRuleParam>>,
+    /// Fallback behavior when a non-null JSON or XML cell fails to parse (default: `null`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_parse_error: Option<ParseErrorFallback>,
 }
 
 impl TransformParams {
@@ -2078,10 +2113,13 @@ impl TransformParams {
             && self.keep_last.is_none()
             && self.format_preserving.is_none()
             && self.kind.is_none()
+            && self.link_group.is_none()
             && self.max_days.is_none()
             && self.generalize_over_89.is_none()
             && self.mode.is_none()
             && self.target_type.is_none()
+            && self.path_rules.is_none()
+            && self.on_parse_error.is_none()
     }
 }
 
@@ -2226,6 +2264,26 @@ pub struct PolicyCycleBreakEdge {
     pub constraint_name: String,
 }
 
+/// Policy-scoped virtual foreign-key relationship declared when source schemas omit physical
+/// database foreign-key constraints.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyVirtualForeignKey {
+    /// Unique edge name identifying this virtual foreign key within the policy.
+    pub name: String,
+    /// Referencing (child) schema name.
+    pub child_schema: String,
+    /// Referencing (child) table name.
+    pub child_table: String,
+    /// Ordered referencing column names on `child_schema.child_table`.
+    pub child_columns: Vec<String>,
+    /// Referenced (parent) schema name.
+    pub parent_schema: String,
+    /// Referenced (parent) table name.
+    pub parent_table: String,
+    /// Ordered referenced column names on `parent_schema.parent_table`.
+    pub parent_columns: Vec<String>,
+}
+
 /// Policy-level FK-graph percentage subsetting configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicySubsettingConfig {
@@ -2246,6 +2304,9 @@ pub struct PolicySubsettingConfig {
     /// Steward-confirmed foreign-key edges excluded to break cyclic foreign-key references.
     #[serde(default)]
     pub cycle_break_edges: Vec<PolicyCycleBreakEdge>,
+    /// Policy-scoped virtual foreign-key relationships merged with physical catalog constraints.
+    #[serde(default)]
+    pub virtual_foreign_keys: Vec<PolicyVirtualForeignKey>,
 }
 
 /// Table selection and transformation rules within a policy definition.

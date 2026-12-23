@@ -1371,10 +1371,12 @@ export function validateTransformParams(
 
   const hasRedact = params.mask_char !== undefined || params.keep_last !== undefined;
   const hasTokenize = params.format_preserving !== undefined;
-  const hasFake = params.kind !== undefined;
+  const hasFake = params.kind !== undefined || params.link_group !== undefined;
   const hasDateShift = params.max_days !== undefined || params.generalize_over_89 !== undefined;
   const hasGeneralize = params.mode !== undefined;
   const hasCast = params.target_type !== undefined;
+  const hasSemiStructured = params.path_rules !== undefined || params.on_parse_error !== undefined;
+  const isSemiStructured = action === 'json_mask' || action === 'xml_mask';
 
   if (hasRedact && action !== 'redact') {
     return `${context}: redact parameters (\`mask_char\`, \`keep_last\`) are only valid for action \`redact\`, not \`${action}\``;
@@ -1383,7 +1385,7 @@ export function validateTransformParams(
     return `${context}: tokenize parameter (\`format_preserving\`) is only valid for action \`tokenize\`, not \`${action}\``;
   }
   if (hasFake && action !== 'fake') {
-    return `${context}: fake parameter (\`kind\`) is only valid for action \`fake\`, not \`${action}\``;
+    return `${context}: fake parameters (\`kind\`, \`link_group\`) are only valid for action \`fake\`, not \`${action}\``;
   }
   if (hasDateShift && action !== 'date_shift') {
     return `${context}: date_shift parameters (\`max_days\`, \`generalize_over_89\`) are only valid for action \`date_shift\`, not \`${action}\``;
@@ -1393,6 +1395,47 @@ export function validateTransformParams(
   }
   if (hasCast && action !== 'cast') {
     return `${context}: cast parameter (\`target_type\`) is only valid for action \`cast\`, not \`${action}\``;
+  }
+  if (hasSemiStructured && !isSemiStructured) {
+    return `${context}: semi-structured parameters (\`path_rules\`, \`on_parse_error\`) are only valid for \`json_mask\` or \`xml_mask\`, not \`${action}\``;
+  }
+  if (isSemiStructured) {
+    if (!params.path_rules || params.path_rules.length === 0) {
+      return `${context}: \`${action}\` requires at least one path rule`;
+    }
+    const fallback = params.on_parse_error ?? 'null';
+    if (
+      environment === 'lower-env' &&
+      (classification === 'phi.direct' ||
+        classification === 'free_text_possible_phi' ||
+        classification === 'secret') &&
+      fallback === 'keep'
+    ) {
+      return `${context}: lower-env policy forbids \`on_parse_error: keep\` on ${classification} columns`;
+    }
+    for (let i = 0; i < params.path_rules.length; i += 1) {
+      const sub = params.path_rules[i]!;
+      if (!sub.path.trim()) {
+        return `${context}: path_rules[${i}] path must be non-empty`;
+      }
+      if (action === 'json_mask' && !sub.path.trim().startsWith('$')) {
+        return `${context}: path_rules[${i}] JSONPath must start with \`$\``;
+      }
+      if (action === 'xml_mask' && !sub.path.trim().startsWith('/')) {
+        return `${context}: path_rules[${i}] XPath must start with \`/\``;
+      }
+      if (sub.action === 'json_mask' || sub.action === 'xml_mask') {
+        return `${context}: path_rules[${i}] cannot nest \`${sub.action}\` inside \`${action}\``;
+      }
+      const subErr = validateTransformParams(
+        sub.action,
+        environment,
+        classification,
+        sub.transform_params ?? null,
+        `${context}.path_rules[${i}]`,
+      );
+      if (subErr) return subErr;
+    }
   }
 
   if (params.mask_char !== undefined && params.mask_char !== null) {
@@ -1412,6 +1455,12 @@ export function validateTransformParams(
       params.keep_last > 4
     ) {
       return `${context}: lower-env policy caps \`keep_last\` at 4 for ${classification} columns`;
+    }
+  }
+  if (params.link_group !== undefined && params.link_group !== null) {
+    const trimmedGroup = params.link_group.trim();
+    if (!trimmedGroup || trimmedGroup.length > 64 || !/^[A-Za-z0-9_-]+$/.test(trimmedGroup)) {
+      return `${context}: \`fake\` link_group must be 1–64 ASCII alphanumeric, underscore, or hyphen characters`;
     }
   }
   if (params.max_days !== undefined && params.max_days !== null) {
@@ -1469,6 +1518,10 @@ export function validatePolicyDefinition(
     }
     const seenCols = new Set<string>();
     const labels = new Map<string, ClassificationLabel | null | undefined>();
+    const linkGroups = new Map<
+      string,
+      { firstCol: string; keyName: string | null; entityType: string }
+    >();
     for (const col of table.columns) {
       if (!col.column.trim()) return `empty column name in table \`${key}\``;
       if (seenCols.has(col.column)) {
@@ -1492,6 +1545,22 @@ export function validatePolicyDefinition(
         `column \`${key}.${col.column}\``,
       );
       if (paramProblem) return paramProblem;
+      if (col.action === 'fake' && col.transform_params?.link_group) {
+        const group = col.transform_params.link_group.trim();
+        const effKey = col.key_name?.trim() || null;
+        const effEntity = col.entity_type?.trim() || table.entity_type?.trim() || 'patient';
+        const existing = linkGroups.get(group);
+        if (existing) {
+          if (existing.keyName !== effKey) {
+            return `link_group \`${group}\` on \`${key}\` requires matching \`key_name\` across all columns in the group`;
+          }
+          if (existing.entityType !== effEntity) {
+            return `link_group \`${group}\` on \`${key}\` requires matching \`entity_type\` across all columns in the group`;
+          }
+        } else {
+          linkGroups.set(group, { firstCol: col.column, keyName: effKey, entityType: effEntity });
+        }
+      }
     }
     if (environment === 'lower-env') {
       for (const rule of table.rows ?? []) {

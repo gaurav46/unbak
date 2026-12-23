@@ -9,7 +9,7 @@ use unbak_core::{Catalog, ColumnMeta, ForeignKeyMeta, TableId, TableMeta};
 use unbak_policy::{
     ClassificationLabel, ColumnPolicy, ColumnRule, CycleBreakEdge, EnvironmentTag, LookupTableMode,
     PolicyCompiler, PolicyError, PolicySpec, PolicyState, RowPredicate, SubsetTableRole,
-    SubsettingConfig, TableMode, TablePolicy,
+    SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
 };
 use unbak_types::{LogicalType, NativeType};
 
@@ -238,6 +238,7 @@ fn ecommerce_policy(lookup_mode: LookupTableMode) -> PolicySpec {
             seed_ref: "staging-seed-2026".to_owned(),
             lookup_mode,
             cycle_break_edges: vec![],
+            virtual_foreign_keys: vec![],
         }),
     }
 }
@@ -448,6 +449,7 @@ fn cyclic_foreign_keys_are_rejected_until_broken_by_edge_or_truncate() {
             seed_ref: "seed-1".to_owned(),
             lookup_mode: LookupTableMode::Full,
             cycle_break_edges: vec![],
+            virtual_foreign_keys: vec![],
         }),
     };
 
@@ -523,4 +525,261 @@ fn invalid_subsetting_configs_are_rejected() {
     assert_eq!(PolicySpec::from_json(&json).expect("from_json"), orig);
     let yaml = orig.to_yaml().expect("to_yaml");
     assert_eq!(PolicySpec::from_yaml(&yaml).expect("from_yaml"), orig);
+}
+
+#[test]
+fn virtual_foreign_keys_compile_waves_on_bak_catalog_without_physical_fks() {
+    // Strip all physical FKs to mirror a SQL Server `.bak` catalog.
+    let mut bak_catalog = ecommerce_catalog();
+    bak_catalog.source_kind = "mssql-bak".to_owned();
+    for table in &mut bak_catalog.tables {
+        table.foreign_keys.clear();
+    }
+
+    let cls = ecommerce_classifications();
+    let mut policy = ecommerce_policy(LookupTableMode::ReferencedOnly);
+    policy.subsetting.as_mut().unwrap().virtual_foreign_keys = vec![
+        VirtualForeignKey {
+            name: "vfk_orders_customers".to_owned(),
+            child_table: TableId::new("dbo", "orders"),
+            child_columns: vec!["customer_id".to_owned()],
+            parent_table: TableId::new("dbo", "customers"),
+            parent_columns: vec!["customer_id".to_owned()],
+        },
+        VirtualForeignKey {
+            name: "vfk_items_orders".to_owned(),
+            child_table: TableId::new("dbo", "order_items"),
+            child_columns: vec!["order_id".to_owned()],
+            parent_table: TableId::new("dbo", "orders"),
+            parent_columns: vec!["order_id".to_owned()],
+        },
+        VirtualForeignKey {
+            name: "vfk_items_products".to_owned(),
+            child_table: TableId::new("dbo", "order_items"),
+            child_columns: vec!["product_id".to_owned()],
+            parent_table: TableId::new("dbo", "products"),
+            parent_columns: vec!["product_id".to_owned()],
+        },
+    ];
+
+    let plan = PolicyCompiler::compile_policy(&policy, &bak_catalog, &cls).expect("compile");
+    let wave_tables: Vec<Vec<String>> = plan
+        .waves
+        .iter()
+        .map(|w| w.tables.iter().map(|t| t.table.to_string()).collect())
+        .collect();
+    assert_eq!(
+        wave_tables,
+        vec![
+            vec!["dbo.audit_logs".to_owned(), "dbo.customers".to_owned()],
+            vec!["dbo.orders".to_owned()],
+            vec!["dbo.order_items".to_owned()],
+            vec!["dbo.products".to_owned()],
+        ]
+    );
+
+    assert!(matches!(
+        plan.waves[1].tables[0].role,
+        SubsetTableRole::Downstream { .. }
+    ));
+    assert!(matches!(
+        plan.waves[2].tables[0].role,
+        SubsetTableRole::Downstream { .. }
+    ));
+    assert!(matches!(
+        plan.waves[3].tables[0].role,
+        SubsetTableRole::UpstreamLookup { .. }
+    ));
+
+    // JSON/YAML round-trip preserves virtual_foreign_keys.
+    let json = policy.to_json().expect("to_json");
+    assert_eq!(PolicySpec::from_json(&json).expect("from_json"), policy);
+    let yaml = policy.to_yaml().expect("to_yaml");
+    assert_eq!(PolicySpec::from_yaml(&yaml).expect("from_yaml"), policy);
+
+    // Existing serialized JSON without `virtual_foreign_keys` deserializes cleanly.
+    let mut raw_val: serde_json::Value = serde_json::from_str(&json).expect("parse json");
+    raw_val["subsetting"]
+        .as_object_mut()
+        .unwrap()
+        .remove("virtual_foreign_keys");
+    let legacy_policy =
+        PolicySpec::from_json(&serde_json::to_string(&raw_val).unwrap()).expect("legacy");
+    assert!(
+        legacy_policy
+            .subsetting
+            .as_ref()
+            .unwrap()
+            .virtual_foreign_keys
+            .is_empty()
+    );
+}
+
+#[test]
+fn composite_virtual_foreign_keys_and_validation_errors() {
+    let parent = TableMeta {
+        id: TableId::new("dbo", "tenants_users"),
+        columns: vec![
+            col("tenant_id", 0, LogicalType::Int64, true),
+            col("user_id", 1, LogicalType::Int64, true),
+        ],
+        primary_key: vec!["tenant_id".to_owned(), "user_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(100),
+        estimated_bytes: None,
+    };
+    let child = TableMeta {
+        id: TableId::new("dbo", "tenant_events"),
+        columns: vec![
+            col("event_id", 0, LogicalType::Int64, true),
+            col("tenant_id", 1, LogicalType::Int64, false),
+            col("user_id", 2, LogicalType::Int64, false),
+        ],
+        primary_key: vec!["event_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(500),
+        estimated_bytes: None,
+    };
+    let catalog = Catalog {
+        source_kind: "mssql-bak".to_owned(),
+        database_name: Some("multi".to_owned()),
+        snapshot_id: Some("snap-2".to_owned()),
+        tables: vec![parent, child],
+    };
+    let cls = BTreeMap::from([
+        (
+            TableId::new("dbo", "tenants_users"),
+            BTreeMap::from([
+                ("tenant_id".to_owned(), ClassificationLabel::Public),
+                ("user_id".to_owned(), ClassificationLabel::Public),
+            ]),
+        ),
+        (
+            TableId::new("dbo", "tenant_events"),
+            BTreeMap::from([
+                ("event_id".to_owned(), ClassificationLabel::Public),
+                ("tenant_id".to_owned(), ClassificationLabel::Public),
+                ("user_id".to_owned(), ClassificationLabel::Public),
+            ]),
+        ),
+    ]);
+    let base_policy = PolicySpec {
+        id: "pol-composite-vfk".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![
+            TablePolicy {
+                table: TableId::new("dbo", "tenants_users"),
+                mode: TableMode::DeIdentify,
+                columns: vec![
+                    ColumnPolicy::new("tenant_id", ColumnRule::Keep),
+                    ColumnPolicy::new("user_id", ColumnRule::Keep),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            },
+            TablePolicy {
+                table: TableId::new("dbo", "tenant_events"),
+                mode: TableMode::DeIdentify,
+                columns: vec![ColumnPolicy::new("event_id", ColumnRule::Keep)],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            },
+        ],
+        subsetting: Some(SubsettingConfig {
+            target_table: TableId::new("dbo", "tenants_users"),
+            sample_percent: 10,
+            root_predicate: None,
+            seed_ref: "seed-1".to_owned(),
+            lookup_mode: LookupTableMode::Full,
+            cycle_break_edges: vec![],
+            virtual_foreign_keys: vec![VirtualForeignKey {
+                name: "vfk_events_users".to_owned(),
+                child_table: TableId::new("dbo", "tenant_events"),
+                child_columns: vec!["tenant_id".to_owned(), "user_id".to_owned()],
+                parent_table: TableId::new("dbo", "tenants_users"),
+                parent_columns: vec!["tenant_id".to_owned(), "user_id".to_owned()],
+            }],
+        }),
+    };
+
+    // Valid composite virtual FK compiles into 2 waves and injects hidden helper columns.
+    let plan = PolicyCompiler::compile_policy(&base_policy, &catalog, &cls).expect("compile");
+    assert_eq!(plan.waves.len(), 2);
+    assert_eq!(
+        plan.waves[0].tables[0].table,
+        TableId::new("dbo", "tenants_users")
+    );
+    assert_eq!(
+        plan.waves[1].tables[0].table,
+        TableId::new("dbo", "tenant_events")
+    );
+    assert_eq!(
+        plan.tables[&TableId::new("dbo", "tenant_events")].hidden_columns,
+        vec!["tenant_id".to_owned(), "user_id".to_owned()]
+    );
+
+    // Mismatched column arity fails.
+    let mut bad_arity = base_policy.clone();
+    bad_arity.subsetting.as_mut().unwrap().virtual_foreign_keys[0]
+        .parent_columns
+        .pop();
+    assert!(matches!(
+        PolicyCompiler::compile_policy(&bad_arity, &catalog, &cls),
+        Err(PolicyError::InvalidSubsetting { .. })
+    ));
+
+    // Missing column in catalog fails with UnknownColumn.
+    let mut bad_col = base_policy.clone();
+    bad_col.subsetting.as_mut().unwrap().virtual_foreign_keys[0].child_columns[1] =
+        "missing_col".to_owned();
+    assert!(matches!(
+        PolicyCompiler::compile_policy(&bad_col, &catalog, &cls),
+        Err(PolicyError::UnknownColumn { .. })
+    ));
+
+    // Duplicate edge name fails.
+    let mut dup_name = base_policy.clone();
+    let vfk_clone = dup_name.subsetting.as_ref().unwrap().virtual_foreign_keys[0].clone();
+    dup_name
+        .subsetting
+        .as_mut()
+        .unwrap()
+        .virtual_foreign_keys
+        .push(vfk_clone);
+    assert!(matches!(
+        PolicyCompiler::compile_policy(&dup_name, &catalog, &cls),
+        Err(PolicyError::InvalidSubsetting { .. })
+    ));
+
+    // Unselected table fails.
+    let mut bad_table = base_policy.clone();
+    bad_table.subsetting.as_mut().unwrap().virtual_foreign_keys[0].parent_table =
+        TableId::new("dbo", "not_in_policy");
+    assert!(matches!(
+        PolicyCompiler::compile_policy(&bad_table, &catalog, &cls),
+        Err(PolicyError::InvalidSubsetting { .. })
+    ));
+
+    // Cycle introduced by a virtual FK fails with ForeignKeyCycle.
+    let mut cyclic = base_policy;
+    cyclic
+        .subsetting
+        .as_mut()
+        .unwrap()
+        .virtual_foreign_keys
+        .push(VirtualForeignKey {
+            name: "vfk_cycle_back".to_owned(),
+            child_table: TableId::new("dbo", "tenants_users"),
+            child_columns: vec!["tenant_id".to_owned()],
+            parent_table: TableId::new("dbo", "tenant_events"),
+            parent_columns: vec!["tenant_id".to_owned()],
+        });
+    assert!(matches!(
+        PolicyCompiler::compile_policy(&cyclic, &catalog, &cls),
+        Err(PolicyError::ForeignKeyCycle { .. })
+    ));
 }

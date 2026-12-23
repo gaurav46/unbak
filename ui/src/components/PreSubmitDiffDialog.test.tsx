@@ -105,6 +105,9 @@ function renderDialog(props: {
   policy: Policy;
   candidate: PolicyVersion;
   open?: boolean;
+  hasApprover?: boolean;
+  canManageUsers?: boolean;
+  onOpenUsers?: () => void;
   onClose?: () => void;
   onConfirmSubmit?: () => void;
 }) {
@@ -129,6 +132,9 @@ function renderDialog(props: {
           candidate={props.candidate}
           submitting={false}
           submitError={null}
+          hasApprover={props.hasApprover}
+          canManageUsers={props.canManageUsers}
+          onOpenUsers={props.onOpenUsers}
           onClose={onClose}
           onConfirmSubmit={onConfirmSubmit}
         />
@@ -330,5 +336,58 @@ describe('PreSubmitDiffDialog', () => {
     const table = await within(dialog).findByTestId('pre-submit-diff-table');
     expect(within(table).getByText('column dob')).toBeInTheDocument();
     expect(attempts).toBe(2);
+  });
+
+  it('shows zero-Approver callout with Open Users & Access for admins and hides it when hasApprover is true', async () => {
+    const user = userEvent.setup();
+    const policy = makePolicy({ latest_version: 1, latest_approved_version: null });
+    const candidate = makeVersion(1, BASELINE_DEFINITION);
+    const onClose = vi.fn();
+    const onOpenUsers = vi.fn();
+
+    const { unmount } = renderDialog({
+      policy,
+      candidate,
+      hasApprover: false,
+      canManageUsers: true,
+      onClose,
+      onOpenUsers,
+    });
+
+    const dialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v1/i,
+    });
+    const callout = within(dialog).getByTestId('pre-submit-no-approver-callout');
+    expect(callout).toHaveTextContent(/no active approver account exists/i);
+    await user.click(within(callout).getByRole('button', { name: /open users & access/i }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onOpenUsers).toHaveBeenCalledTimes(1);
+    unmount();
+
+    // Non-admin sees plain admin escalation note without an Open Users & Access button.
+    const nonAdminView = renderDialog({
+      policy,
+      candidate,
+      hasApprover: false,
+      canManageUsers: false,
+      onOpenUsers,
+    });
+    const nonAdminCallout = await screen.findByTestId('pre-submit-no-approver-callout');
+    expect(nonAdminCallout).toHaveTextContent(/ask an admin to provision an approver account/i);
+    expect(
+      within(nonAdminCallout).queryByRole('button', { name: /open users & access/i }),
+    ).not.toBeInTheDocument();
+    nonAdminView.unmount();
+
+    // Hidden when an active Approver exists.
+    renderDialog({
+      policy,
+      candidate,
+      hasApprover: true,
+      canManageUsers: true,
+      onOpenUsers,
+    });
+    await screen.findByRole('dialog', { name: /review changes before submitting v1/i });
+    expect(screen.queryByTestId('pre-submit-no-approver-callout')).not.toBeInTheDocument();
   });
 });

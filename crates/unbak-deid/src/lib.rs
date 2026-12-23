@@ -18,6 +18,7 @@ pub mod entity;
 pub mod error;
 pub mod fake;
 pub mod redact;
+pub mod semi_structured;
 pub mod tokenize;
 pub mod transform;
 
@@ -27,16 +28,17 @@ pub use date_shift::{
     is_age_over_89, safe_harbor_over_89_bucket_day,
 };
 pub use entity::{
-    DOMAIN_DATE_SHIFT, DOMAIN_FAKE, DOMAIN_FPE, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG,
-    ENTITY_KEY_PRESENT_TAG, EntityLinkMap, extract_entity_keys, hmac_sha256_delimited,
-    hmac_sha256_framed,
+    DOMAIN_DATE_SHIFT, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_TOKENIZE,
+    ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap, extract_entity_keys,
+    hmac_sha256_delimited, hmac_sha256_framed,
 };
 pub use error::{DeidError, Result};
-pub use fake::{fake_array, generate_fake, generate_fake_opt};
+pub use fake::{fake_array, fake_array_with_link_group, generate_fake, generate_fake_opt};
 pub use redact::{
     HIPAA_LOW_POP_ZIP3, cast_array, generalize_array, generalize_zip3_safe_harbor, null_array,
     redact_array, redact_str,
 };
+pub use semi_structured::{SemiStructuredFormat, mask_semi_structured_array};
 pub use tokenize::{tokenize_array, tokenize_str};
 pub use transform::DeidTransform;
 

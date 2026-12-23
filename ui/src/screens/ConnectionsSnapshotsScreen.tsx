@@ -113,6 +113,7 @@ export function ConnectionsSnapshotsScreen({
   const canReadCredentialKeys = canRegister || canReadKeys;
   const canManageKeys = hasPermission('keys:manage');
   const canReadCatalog = hasPermission('catalog:read');
+  const canManageUsers = hasPermission('users:manage');
   const canAuthorPolicies = hasPermission('policies:author');
   const canManagePipelines = hasPermission('pipelines:manage');
 
@@ -195,22 +196,29 @@ export function ConnectionsSnapshotsScreen({
   });
   const handleSelectStage = resolveStageSelectHandler(onSelectScreen, onNavigate);
 
+  const hasApprover = governanceReadiness.hasApprover ?? false;
+  const approverReadinessLoaded = !canReadCatalog || governanceReadiness.hasApprover !== undefined;
+
   const onboarding = useMemo(
     () =>
       computeOnboardingState({
         hasConnections,
         hasSinks,
         hasSnapshots,
+        hasApprover,
         hasPolicies,
         hasPipelines,
         canManageConnections: canRegister,
+        canManageUsers,
         canAuthorPolicies,
         canManagePipelines,
       }),
     [
       canAuthorPolicies,
       canManagePipelines,
+      canManageUsers,
       canRegister,
+      hasApprover,
       hasConnections,
       hasPipelines,
       hasPolicies,
@@ -226,6 +234,7 @@ export function ConnectionsSnapshotsScreen({
     policiesQuery.isSuccess &&
     pipelinesQuery.isSuccess &&
     snapshotsSettled &&
+    approverReadinessLoaded &&
     !onboarding.isSetupComplete;
 
   let firstDiscoveredSnapshot: SnapshotSelection | null = null;
@@ -520,6 +529,13 @@ export function ConnectionsSnapshotsScreen({
       case 'open-catalog':
         openCatalog();
         break;
+      case 'open-users':
+        if (onNavigate) {
+          onNavigate({ screen: 'users', params: {} });
+        } else {
+          onSelectScreen?.('users');
+        }
+        break;
       case 'open-policy-editor':
         if (onNavigate) {
           onNavigate({ screen: 'policies', params: {} });
@@ -626,14 +642,18 @@ export function ConnectionsSnapshotsScreen({
               </p>
             </div>
           )}
-          <ol className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
+          <ol className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-5">
             {onboarding.steps.map((step, index) => {
               const isActive = index === onboarding.activeIndex;
+              const isApproverHighlight = step.id === 'approver' && !step.done;
               const canRunAction =
                 Boolean(step.action) &&
                 ((step.action?.kind !== 'open-policy-editor' &&
-                  step.action?.kind !== 'open-pipelines') ||
-                  Boolean(onSelectScreen));
+                  step.action?.kind !== 'open-pipelines' &&
+                  step.action?.kind !== 'open-users') ||
+                  Boolean(onNavigate || onSelectScreen));
+              const showStepAction =
+                Boolean(step.action) && canRunAction && (isActive || isApproverHighlight);
               return (
                 <li
                   key={step.id}
@@ -643,7 +663,9 @@ export function ConnectionsSnapshotsScreen({
                       ? 'flex flex-col justify-between rounded-lg border border-emerald-200 bg-emerald-50/50 p-3.5'
                       : isActive
                         ? 'flex flex-col justify-between rounded-lg border border-indigo-300 bg-indigo-50/50 p-3.5'
-                        : 'flex flex-col justify-between rounded-lg border border-slate-200 bg-slate-50/50 p-3.5'
+                        : isApproverHighlight
+                          ? 'flex flex-col justify-between rounded-lg border border-amber-300 bg-amber-50/60 p-3.5'
+                          : 'flex flex-col justify-between rounded-lg border border-slate-200 bg-slate-50/50 p-3.5'
                   }
                 >
                   <div>
@@ -654,7 +676,9 @@ export function ConnectionsSnapshotsScreen({
                             ? 'text-xs font-semibold text-emerald-900'
                             : isActive
                               ? 'text-xs font-semibold text-indigo-800'
-                              : 'text-xs font-semibold text-slate-700'
+                              : isApproverHighlight
+                                ? 'text-xs font-semibold text-amber-950'
+                                : 'text-xs font-semibold text-slate-700'
                         }
                       >
                         {step.title}
@@ -666,7 +690,9 @@ export function ConnectionsSnapshotsScreen({
                     </div>
                     <p
                       className={
-                        isActive ? 'mt-1 text-xs text-slate-600' : 'mt-1 text-xs text-slate-500'
+                        isActive || isApproverHighlight
+                          ? 'mt-1 text-xs text-slate-600'
+                          : 'mt-1 text-xs text-slate-500'
                       }
                     >
                       {step.description}
@@ -683,14 +709,14 @@ export function ConnectionsSnapshotsScreen({
                       </button>
                     </div>
                   )}
-                  {isActive && step.action && canRunAction && (
+                  {showStepAction && (
                     <div className="mt-2.5">
                       <button
                         type="button"
                         onClick={() => handleOnboardingAction(step.action!)}
                         className="inline-flex items-center text-xs font-semibold text-indigo-800 underline underline-offset-2 hover:text-indigo-900"
                       >
-                        {step.action.label}
+                        {step.action!.label}
                       </button>
                     </div>
                   )}

@@ -99,6 +99,7 @@ import {
   LoadingStatus,
   type LiveStatusAction,
 } from '../components/LiveStatusRegion';
+import { NoApproverCallout } from '../components/NoApproverCallout';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { PolicyDiffTable } from '../components/PolicyDiffTable';
@@ -231,6 +232,16 @@ export function PolicyEditorScreen({
   const canAuthor = hasPermission('policies:author');
   const governanceReadiness = useGovernanceStageReadiness({ enabled: canReadCatalog });
   const handleSelectStage = resolveStageSelectHandler(onSelectScreen, onNavigate);
+  const handleOpenUsers =
+    onNavigate || onSelectScreen
+      ? () => {
+          if (onNavigate) {
+            onNavigate({ screen: 'users', params: {} });
+          } else {
+            onSelectScreen?.('users');
+          }
+        }
+      : undefined;
 
   const [showArchived, setShowArchived] = useState(false);
   const policiesQuery = usePolicies(canReadCatalog, { includeArchived: showArchived });
@@ -478,6 +489,8 @@ export function PolicyEditorScreen({
               onConsumePanel={onConsumePanel}
               onRegisterDirtyGuard={onRegisterDirtyGuard}
               onOpenKeys={onOpenKeys}
+              onOpenUsers={handleOpenUsers}
+              hasApprover={governanceReadiness.hasApprover}
               onNavigate={onNavigate}
               onScreenMessage={setScreenMessage}
             />
@@ -764,6 +777,8 @@ interface PolicyVersionEditorProps {
   onConsumePanel?: () => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onOpenKeys?: (secretId?: string) => void;
+  onOpenUsers?: () => void;
+  hasApprover?: boolean;
   onNavigate?: (route: AppRoute) => boolean;
   onScreenMessage?: (
     message: { tone: 'ok' | 'error'; text: string; action?: LiveStatusAction } | null,
@@ -779,6 +794,8 @@ function PolicyVersionEditor({
   onConsumePanel,
   onRegisterDirtyGuard,
   onOpenKeys,
+  onOpenUsers,
+  hasApprover,
   onNavigate,
   onScreenMessage,
 }: PolicyVersionEditorProps) {
@@ -786,6 +803,7 @@ function PolicyVersionEditor({
   const announce = useLiveAnnounce();
   const { hasPermission } = useSession();
   const canAuthor = hasPermission('policies:author');
+  const canManageUsers = hasPermission('users:manage');
   const isArchived = Boolean(policy.archived_at);
   const canPreview =
     hasPermission('samples:view_masked') &&
@@ -2016,6 +2034,14 @@ function PolicyVersionEditor({
           Table allow-list (deny-by-default): only the tables and columns listed in a version are
           read. The server validates every version when it is saved.
         </p>
+        {hasApprover === false && !isArchived && (
+          <NoApproverCallout
+            context="policy-editor"
+            canManageUsers={canManageUsers}
+            onOpenUsers={onOpenUsers}
+            testId="policy-editor-no-approver-callout"
+          />
+        )}
         <div>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
@@ -3017,6 +3043,9 @@ function PolicyVersionEditor({
           candidate={latest}
           submitting={submitVersion.isPending}
           submitError={preSubmitError}
+          hasApprover={hasApprover}
+          canManageUsers={canManageUsers}
+          onOpenUsers={onOpenUsers}
           onClose={() => setPreSubmitOpen(false)}
           onConfirmSubmit={submitForApproval}
         />

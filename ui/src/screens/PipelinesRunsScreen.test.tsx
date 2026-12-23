@@ -3769,6 +3769,143 @@ describe('PipelinesRunsScreen', () => {
     await waitFor(() => expect(paginationNav).toHaveTextContent(/Page 1 of 3/i));
   });
 
+  it('searches runs server-side with q, resets offset to 0, shows filtered totals, and guards partial Open submissions', async () => {
+    const user = userEvent.setup();
+    const seenRequests: Array<{ q: string | null; offset: string | null }> = [];
+    const seenGetRunIds: string[] = [];
+
+    const makeUuidRun = (id: string, status: 'committed' | 'failed', minsAgo: number) => ({
+      id,
+      pipeline_id: '00000000-0000-0000-0000-000000000201',
+      pipeline_name: 'prod_orders_mask',
+      policy_version_id: '00000000-0000-0000-0000-000000000021',
+      status,
+      rows_out: 1000,
+      bytes_written: 1024 * 64,
+      triggered_by: '00000000-0000-0000-0000-000000000001',
+      started_at: new Date(Date.UTC(2026, 11, 22, 14, 0) - minsAgo * 60_000).toISOString(),
+      finished_at: new Date(Date.UTC(2026, 11, 22, 14, 2) - minsAgo * 60_000).toISOString(),
+      partitions_total: 4,
+      partitions_completed: status === 'committed' ? 4 : 2,
+      partitions: [],
+    });
+
+    const runA = makeUuidRun('7f3a9c12-1111-4000-8000-000000000001', 'committed', 10);
+    const runB = makeUuidRun('7f3a41e0-2222-4000-8000-000000000002', 'failed', 20);
+    const runC = makeUuidRun('7f3a0b88-3333-4000-8000-000000000003', 'committed', 30);
+    const runOther = makeUuidRun('12345678-4444-4000-8000-000000000004', 'committed', 5);
+    const allRuns = [runOther, runA, runB, runC];
+
+    server.use(
+      http.get(`${API_BASE}/runs`, ({ request }) => {
+        const url = new URL(request.url);
+        const q = url.searchParams.get('q');
+        const offset = url.searchParams.get('offset');
+        seenRequests.push({ q, offset });
+        const raw = q?.trim().toLowerCase() ?? '';
+        const needle = raw.startsWith('run-') ? raw.slice(4) : raw;
+        const matched = needle
+          ? allRuns.filter((r) => r.id.toLowerCase().includes(needle))
+          : allRuns;
+        const numericOffset = Number.parseInt(offset ?? '0', 10);
+        if (!needle && numericOffset === 0) {
+          return HttpResponse.json({
+            runs: [runOther],
+            total: 120,
+            limit: 50,
+            offset: 0,
+            has_more: true,
+          });
+        }
+        if (!needle && numericOffset === 50) {
+          return HttpResponse.json({
+            runs: [runA],
+            total: 120,
+            limit: 50,
+            offset: 50,
+            has_more: true,
+          });
+        }
+        return HttpResponse.json({
+          runs: matched.slice(numericOffset, numericOffset + 50),
+          total: matched.length,
+          limit: 50,
+          offset: numericOffset,
+          has_more: numericOffset + 50 < matched.length,
+        });
+      }),
+      http.get(`${API_BASE}/runs/:id`, ({ params }) => {
+        const id = String(params.id);
+        seenGetRunIds.push(id);
+        const found = allRuns.find((r) => r.id === id);
+        return found
+          ? HttpResponse.json(found)
+          : HttpResponse.json(
+              { error: { code: 'bad_request', message: 'invalid uuid' } },
+              { status: 400 },
+            );
+      }),
+      http.get(`${API_BASE}/runs/:id/compliance-report`, () =>
+        HttpResponse.json({ error: { code: 'not_found', message: 'none' } }, { status: 404 }),
+      ),
+      http.get(`${API_BASE}/runs/:id/lineage`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    // Start on page 1, navigate to page 2.
+    const paginationNav = await screen.findByRole('navigation', {
+      name: /run history pagination/i,
+    });
+    expect(paginationNav).toHaveTextContent(/Page 1 of 3 · Showing 1–1 of 120 runs/i);
+    await user.click(within(paginationNav).getByRole('button', { name: /^next$/i }));
+    await waitFor(() => {
+      expect(paginationNav).toHaveTextContent(/Page 2 of 3/i);
+    });
+
+    // Type `run-7f3a`: resets offset to 0, sends q=run-7f3a, shows inline scope caption and Page 1 of 1.
+    const searchInput = screen.getByLabelText(/open run by id/i);
+    await user.type(searchInput, 'run-7f3a');
+
+    await waitFor(() => {
+      expect(paginationNav).toHaveTextContent(/Page 1 of 1 · Showing 1–3 of 3 runs/i);
+    });
+    expect(screen.getByText(/searching full run history for/i)).toHaveTextContent(
+      /searching full run history for run-7f3a/i,
+    );
+    expect(seenRequests.at(-1)).toEqual({ q: 'run-7f3a', offset: '0' });
+
+    // Submitting a non-UUID partial string with multiple matches shows inline guidance and does NOT call GET /runs/run-7f3a.
+    const openBtn = screen.getByRole('button', { name: /^open$/i });
+    await user.click(openBtn);
+    expect(await screen.findByText(/multiple runs \(3\) match "run-7f3a"/i)).toBeInTheDocument();
+    expect(seenGetRunIds).not.toContain('run-7f3a');
+
+    // Narrowing to a unique partial match and clicking Open opens that run directly.
+    await user.clear(searchInput);
+    await user.type(searchInput, 'run-7f3a41e0');
+    await waitFor(() => {
+      expect(paginationNav).toHaveTextContent(/Page 1 of 1 · Showing 1–1 of 1 run/i);
+    });
+    await user.click(openBtn);
+    await waitFor(() => {
+      expect(seenGetRunIds).toContain(runB.id);
+    });
+
+    // Pasting a full UUID and clicking Open opens RunDetail directly.
+    await user.clear(searchInput);
+    await user.type(searchInput, runC.id);
+    await user.click(openBtn);
+    await waitFor(() => {
+      expect(seenGetRunIds).toContain(runC.id);
+    });
+
+    // Non-matching search shows the empty state.
+    await user.clear(searchInput);
+    await user.type(searchInput, 'run-deadbeef');
+    expect(await screen.findByText(/no runs match the current filters/i)).toBeInTheDocument();
+  });
+
   it('supports keyboard navigation, roving tabIndex, and ARIA tabpanel wiring in ScheduleEditorFields', async () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator', 'pipelines');
@@ -5413,5 +5550,43 @@ describe('PipelinesRunsScreen', () => {
     } finally {
       printSpy.mockRestore();
     }
+  });
+
+  it('shows zero-Approver guidance and Open Users & Access button in the unapproved-policy notice when has_approver is false', async () => {
+    const user = userEvent.setup();
+    let usersCalls = 0;
+    server.use(
+      http.get(`${API_BASE}/governance/readiness`, () =>
+        HttpResponse.json({
+          has_connections: true,
+          has_snapshots: true,
+          has_approver: false,
+        }),
+      ),
+      http.get(`${API_BASE}/policies/:id/versions`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/users`, () => {
+        usersCalls += 1;
+        return HttpResponse.json([], { status: 403 });
+      }),
+    );
+
+    // Operator without users:manage sees plain admin escalation note with zero /api/users calls.
+    const opView = renderAppAs('riley.operator', 'pipelines');
+    await user.click(await screen.findByRole('button', { name: /new pipeline/i }));
+    const opNote = await screen.findByTestId('pipeline-no-approver-note');
+    expect(opNote).toHaveTextContent(/no active approver account exists/i);
+    expect(opNote).toHaveTextContent(/ask an admin to provision an approver account/i);
+    expect(screen.queryByRole('button', { name: /open users & access/i })).not.toBeInTheDocument();
+    expect(usersCalls).toBe(0);
+    opView.unmount();
+
+    // Admin sees Open Users & Access button that navigates directly to Users & Access.
+    renderAppAs('casey.admin', 'pipelines');
+    await user.click(await screen.findByRole('button', { name: /new pipeline/i }));
+    await screen.findByTestId('pipeline-no-approver-note');
+    await user.click(screen.getByRole('button', { name: /open users & access/i }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /users & access/i }),
+    ).toBeInTheDocument();
   });
 });

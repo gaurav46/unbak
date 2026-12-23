@@ -1075,6 +1075,21 @@ describe('scoped policy mutation invalidations', () => {
           query: { from: '2026-12-15T00:00:00Z', to: '2026-12-01T00:00:00Z' },
         }),
       ).rejects.toThrow(/from/);
+
+      const shortPrefix = started.id.slice(0, 8);
+      const byRunLabel = await apiCall('get', '/runs', {
+        query: { q: `  RUN-${shortPrefix.toUpperCase()}  `, limit: 50, offset: 0 },
+      });
+      expect(byRunLabel.total).toBeGreaterThanOrEqual(1);
+      expect(byRunLabel.runs.some((r) => r.id === started.id)).toBe(true);
+      expect(byRunLabel.runs.every((r) => r.id.toLowerCase().includes(shortPrefix))).toBe(true);
+
+      const noMatch = await apiCall('get', '/runs', {
+        query: { q: 'run-zzzzzzzz', limit: 50, offset: 0 },
+      });
+      expect(noMatch.runs).toEqual([]);
+      expect(noMatch.total).toBe(0);
+      expect(noMatch.has_more).toBe(false);
     } finally {
       setBearerToken(null);
     }

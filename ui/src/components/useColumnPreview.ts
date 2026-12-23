@@ -15,6 +15,8 @@ export interface UseColumnPreviewOptions {
   snapshotId: string | null;
   tableRule: PolicyTableRule;
   columnRule: PolicyColumnRule;
+  /** Optional sibling + active columns sharing a `fake` link_group to preview together. */
+  linkedColumns?: readonly PolicyColumnRule[];
   enabled?: boolean;
   useUnmasked?: boolean;
   reason?: string | null;
@@ -43,6 +45,7 @@ export function useColumnPreview({
   snapshotId,
   tableRule,
   columnRule,
+  linkedColumns,
   enabled = true,
   useUnmasked = false,
   reason = null,
@@ -58,6 +61,7 @@ export function useColumnPreview({
     setRetryToken((n) => n + 1);
   }, []);
 
+  const hasLinkedGroup = Boolean(linkedColumns && linkedColumns.length > 1);
   const requestPayload: PolicyPreviewRequest = useMemo(
     () => ({
       table_rule: {
@@ -65,11 +69,11 @@ export function useColumnPreview({
         table_name: tableRule.table_name,
         entity_type: tableRule.entity_type ?? null,
         entity_key_column: tableRule.entity_key_column ?? null,
-        columns: [columnRule],
+        columns: hasLinkedGroup && linkedColumns ? [...linkedColumns] : [columnRule],
         rows: tableRule.rows ?? [],
       },
       snapshot_id: snapshotId,
-      column: columnRule.column,
+      column: hasLinkedGroup ? null : columnRule.column,
       use_unmasked: useUnmasked,
       reason,
     }),
@@ -79,6 +83,8 @@ export function useColumnPreview({
       tableRule.entity_type,
       tableRule.entity_key_column,
       tableRule.rows,
+      hasLinkedGroup,
+      linkedColumns,
       columnRule,
       snapshotId,
       useUnmasked,

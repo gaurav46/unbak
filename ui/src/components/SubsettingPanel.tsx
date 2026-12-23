@@ -1,10 +1,11 @@
 import { memo, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, GitBranch, X } from 'lucide-react';
+import { AlertTriangle, ArrowRight, GitBranch, Pencil, Plus, Trash2, X } from 'lucide-react';
 import type {
   CatalogTable,
   LookupTableMode,
   PolicyCycleBreakEdge,
   PolicySubsettingConfig,
+  PolicyVirtualForeignKey,
 } from '../api/types';
 import {
   buildSubsetGraphPreview,
@@ -14,6 +15,37 @@ import {
 import { Checkbox, FieldError, Select, TextInput } from './FormControls';
 import { restoreFocusOrFallback } from './LiveStatusRegion';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
+
+interface VirtualFkColumnPair {
+  childColumn: string;
+  parentColumn: string;
+}
+
+interface VirtualFkDraft {
+  editingIndex: number | null;
+  name: string;
+  nameTouched: boolean;
+  childTableKey: string;
+  parentTableKey: string;
+  pairs: VirtualFkColumnPair[];
+  error: string | null;
+}
+
+function suggestVirtualFkName(
+  childTableName: string,
+  parentTableName: string,
+  existing: readonly PolicyVirtualForeignKey[],
+  editingIndex: number | null,
+): string {
+  const base = `vfk_${childTableName || 'child'}_${parentTableName || 'parent'}`;
+  const used = new Set(existing.filter((_, i) => i !== editingIndex).map((v) => v.name.trim()));
+  if (!used.has(base)) return base;
+  let suffix = 2;
+  while (used.has(`${base}_${suffix}`)) {
+    suffix += 1;
+  }
+  return `${base}_${suffix}`;
+}
 
 export interface SubsettingPanelProps {
   tables: readonly SubsetTableSummary[];
@@ -90,6 +122,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
       seed_ref: 'lower-env-seed-v1',
       lookup_mode: 'full',
       cycle_break_edges: [],
+      virtual_foreign_keys: [],
     });
   };
 
@@ -109,9 +142,29 @@ export const SubsettingPanel = memo(function SubsettingPanel({
 
   const targetSelectId = useId();
   const targetErrorId = `${targetSelectId}-error`;
+  const childColsListId = `${targetSelectId}-vfk-child-cols`;
+  const parentColsListId = `${targetSelectId}-vfk-parent-cols`;
   const targetSelectRef = useRef<HTMLSelectElement | null>(null);
   const firstCycleBreakBtnRef = useRef<HTMLButtonElement | null>(null);
   const pendingCycleBreakFocusRef = useRef(false);
+
+  const [vfkDraft, setVfkDraft] = useState<VirtualFkDraft | null>(null);
+
+  const catalogColumnsByTable = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const ct of catalogTables) {
+      map.set(
+        tableKey(ct),
+        (ct.columns ?? []).map((c) => c.name),
+      );
+    }
+    return map;
+  }, [catalogTables]);
+
+  const virtualForeignKeys = useMemo(
+    () => subsetting?.virtual_foreign_keys ?? [],
+    [subsetting?.virtual_foreign_keys],
+  );
 
   const [samplePercentDraft, setSamplePercentDraft] = useState<{
     source: PolicySubsettingConfig | null | undefined;
@@ -163,6 +216,149 @@ export const SubsettingPanel = memo(function SubsettingPanel({
     const existing = subsetting.cycle_break_edges ?? [];
     armCycleBreakRemovalFocus(idx);
     patch({ cycle_break_edges: existing.filter((_, i) => i !== idx) });
+  };
+
+  const handleOpenAddVirtualFk = () => {
+    if (!editable || !subsetting || tables.length === 0) return;
+    const parentDefault = tables.find((t) => tableKey(t) === selectedTargetKey) ?? tables[0]!;
+    const childDefault =
+      tables.find((t) => tableKey(t) !== tableKey(parentDefault)) ?? parentDefault;
+    setVfkDraft({
+      editingIndex: null,
+      name: suggestVirtualFkName(
+        childDefault.table_name,
+        parentDefault.table_name,
+        virtualForeignKeys,
+        null,
+      ),
+      nameTouched: false,
+      childTableKey: tableKey(childDefault),
+      parentTableKey: tableKey(parentDefault),
+      pairs: [{ childColumn: '', parentColumn: '' }],
+      error: null,
+    });
+  };
+
+  const handleOpenEditVirtualFk = (idx: number) => {
+    if (!editable || !subsetting) return;
+    const vfk = virtualForeignKeys[idx];
+    if (!vfk) return;
+    const pairs: VirtualFkColumnPair[] = vfk.child_columns.map((col, i) => ({
+      childColumn: col,
+      parentColumn: vfk.parent_columns[i] ?? '',
+    }));
+    setVfkDraft({
+      editingIndex: idx,
+      name: vfk.name,
+      nameTouched: true,
+      childTableKey: `${vfk.child_schema}.${vfk.child_table}`,
+      parentTableKey: `${vfk.parent_schema}.${vfk.parent_table}`,
+      pairs: pairs.length > 0 ? pairs : [{ childColumn: '', parentColumn: '' }],
+      error: null,
+    });
+  };
+
+  const handleRemoveVirtualFk = (idx: number) => {
+    if (!editable || !subsetting) return;
+    const next = virtualForeignKeys.filter((_, i) => i !== idx);
+    if (vfkDraft) {
+      if (vfkDraft.editingIndex === idx) {
+        setVfkDraft(null);
+      } else if (vfkDraft.editingIndex !== null && vfkDraft.editingIndex > idx) {
+        setVfkDraft({ ...vfkDraft, editingIndex: vfkDraft.editingIndex - 1 });
+      }
+    }
+    patch({ virtual_foreign_keys: next });
+  };
+
+  const handleRemoveVirtualFkByName = (name: string) => {
+    if (!editable || !subsetting) return;
+    const idx = virtualForeignKeys.findIndex((v) => v.name === name);
+    if (idx === -1) return;
+    pendingCycleBreakFocusRef.current = true;
+    handleRemoveVirtualFk(idx);
+  };
+
+  const handleSaveVirtualFk = () => {
+    if (!editable || !subsetting || !vfkDraft) return;
+    const childTable = tables.find((t) => tableKey(t) === vfkDraft.childTableKey);
+    const parentTable = tables.find((t) => tableKey(t) === vfkDraft.parentTableKey);
+    if (!childTable || !parentTable) {
+      setVfkDraft({
+        ...vfkDraft,
+        error: 'Choose both a child table and a parent table from the policy allow-list.',
+      });
+      return;
+    }
+    const trimmedName = vfkDraft.name.trim();
+    if (!trimmedName) {
+      setVfkDraft({ ...vfkDraft, error: 'Virtual FK edge name is required.' });
+      return;
+    }
+    const duplicateName = virtualForeignKeys.some(
+      (v, i) => i !== vfkDraft.editingIndex && v.name.trim() === trimmedName,
+    );
+    if (duplicateName) {
+      setVfkDraft({
+        ...vfkDraft,
+        error: `A virtual foreign key named "${trimmedName}" already exists.`,
+      });
+      return;
+    }
+    if (vfkDraft.pairs.length === 0) {
+      setVfkDraft({ ...vfkDraft, error: 'At least one column pair is required.' });
+      return;
+    }
+    const childColumns: string[] = [];
+    const parentColumns: string[] = [];
+    const childCatalogCols = catalogColumnsByTable.get(vfkDraft.childTableKey) ?? [];
+    const parentCatalogCols = catalogColumnsByTable.get(vfkDraft.parentTableKey) ?? [];
+
+    for (const pair of vfkDraft.pairs) {
+      const cCol = pair.childColumn.trim();
+      const pCol = pair.parentColumn.trim();
+      if (!cCol || !pCol) {
+        setVfkDraft({
+          ...vfkDraft,
+          error: 'Every column pair must specify both a child column and a parent column.',
+        });
+        return;
+      }
+      if (childCatalogCols.length > 0 && !childCatalogCols.includes(cCol)) {
+        setVfkDraft({
+          ...vfkDraft,
+          error: `Column "${cCol}" does not exist on ${vfkDraft.childTableKey}.`,
+        });
+        return;
+      }
+      if (parentCatalogCols.length > 0 && !parentCatalogCols.includes(pCol)) {
+        setVfkDraft({
+          ...vfkDraft,
+          error: `Column "${pCol}" does not exist on ${vfkDraft.parentTableKey}.`,
+        });
+        return;
+      }
+      childColumns.push(cCol);
+      parentColumns.push(pCol);
+    }
+
+    const saved: PolicyVirtualForeignKey = {
+      name: trimmedName,
+      child_schema: childTable.schema_name,
+      child_table: childTable.table_name,
+      child_columns: childColumns,
+      parent_schema: parentTable.schema_name,
+      parent_table: parentTable.table_name,
+      parent_columns: parentColumns,
+    };
+
+    const next =
+      vfkDraft.editingIndex !== null
+        ? virtualForeignKeys.map((v, i) => (i === vfkDraft.editingIndex ? saved : v))
+        : [...virtualForeignKeys, saved];
+
+    patch({ virtual_foreign_keys: next });
+    setVfkDraft(null);
   };
 
   const selectedTargetKey = subsetting
@@ -342,6 +538,296 @@ export const SubsettingPanel = memo(function SubsettingPanel({
             />
           </label>
 
+          <div
+            data-testid="virtual-foreign-keys-section"
+            className="space-y-2.5 pt-2 border-t border-slate-100"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="text-xs font-semibold text-slate-900">Virtual foreign keys</h4>
+                <p className="text-[11px] text-slate-500">
+                  Define logical relationships not enforced by physical database constraints.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={!editable || tables.length === 0}
+                onClick={handleOpenAddVirtualFk}
+                className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Add virtual FK</span>
+              </button>
+            </div>
+
+            {virtualForeignKeys.length > 0 && (
+              <ul className="space-y-1.5" aria-label="Configured virtual foreign keys">
+                {virtualForeignKeys.map((vfk, idx) => (
+                  <li
+                    key={`${vfk.name}-${idx}`}
+                    data-testid={`virtual-fk-row-${vfk.name}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="font-mono text-slate-900">
+                        {vfk.child_schema}.{vfk.child_table}{' '}
+                        <span className="text-slate-500">({vfk.child_columns.join(', ')})</span>
+                      </span>
+                      <ArrowRight
+                        className="h-3.5 w-3.5 shrink-0 text-slate-400"
+                        aria-hidden="true"
+                      />
+                      <span className="font-mono text-slate-900">
+                        {vfk.parent_schema}.{vfk.parent_table}{' '}
+                        <span className="text-slate-500">({vfk.parent_columns.join(', ')})</span>
+                      </span>
+                      <span className="rounded-full border border-violet-200 bg-violet-100 px-2 py-0.5 text-[10px] font-semibold text-violet-800">
+                        Virtual
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-400">{vfk.name}</span>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={!editable}
+                        aria-label={`Edit virtual FK ${vfk.name}`}
+                        onClick={() => handleOpenEditVirtualFk(idx)}
+                        className="rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!editable}
+                        aria-label={`Remove virtual FK ${vfk.name}`}
+                        onClick={() => handleRemoveVirtualFk(idx)}
+                        className="rounded-md p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {editable && vfkDraft && (
+              <div
+                data-testid="virtual-fk-editor"
+                className="rounded-lg border border-indigo-200 bg-indigo-50/30 p-3 space-y-3 text-xs"
+              >
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <label className="block space-y-1">
+                    <span className="font-medium text-slate-700">Child table</span>
+                    <Select
+                      value={vfkDraft.childTableKey}
+                      onChange={(e) => {
+                        const nextChildKey = e.target.value;
+                        const childObj = tables.find((t) => tableKey(t) === nextChildKey);
+                        const parentObj = tables.find(
+                          (t) => tableKey(t) === vfkDraft.parentTableKey,
+                        );
+                        setVfkDraft({
+                          ...vfkDraft,
+                          childTableKey: nextChildKey,
+                          name: vfkDraft.nameTouched
+                            ? vfkDraft.name
+                            : suggestVirtualFkName(
+                                childObj?.table_name ?? '',
+                                parentObj?.table_name ?? '',
+                                virtualForeignKeys,
+                                vfkDraft.editingIndex,
+                              ),
+                          error: null,
+                        });
+                      }}
+                      className="w-full rounded-md px-2 py-1.5 font-mono text-xs"
+                    >
+                      {tables.map((t) => {
+                        const k = tableKey(t);
+                        return (
+                          <option key={k} value={k}>
+                            {k}
+                          </option>
+                        );
+                      })}
+                    </Select>
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="font-medium text-slate-700">Parent table</span>
+                    <Select
+                      value={vfkDraft.parentTableKey}
+                      onChange={(e) => {
+                        const nextParentKey = e.target.value;
+                        const childObj = tables.find((t) => tableKey(t) === vfkDraft.childTableKey);
+                        const parentObj = tables.find((t) => tableKey(t) === nextParentKey);
+                        setVfkDraft({
+                          ...vfkDraft,
+                          parentTableKey: nextParentKey,
+                          name: vfkDraft.nameTouched
+                            ? vfkDraft.name
+                            : suggestVirtualFkName(
+                                childObj?.table_name ?? '',
+                                parentObj?.table_name ?? '',
+                                virtualForeignKeys,
+                                vfkDraft.editingIndex,
+                              ),
+                          error: null,
+                        });
+                      }}
+                      className="w-full rounded-md px-2 py-1.5 font-mono text-xs"
+                    >
+                      {tables.map((t) => {
+                        const k = tableKey(t);
+                        return (
+                          <option key={k} value={k}>
+                            {k}
+                          </option>
+                        );
+                      })}
+                    </Select>
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="font-medium text-slate-700">Edge name</span>
+                    <TextInput
+                      value={vfkDraft.name}
+                      onChange={(e) =>
+                        setVfkDraft({
+                          ...vfkDraft,
+                          name: e.target.value,
+                          nameTouched: true,
+                          error: null,
+                        })
+                      }
+                      placeholder="vfk_orders_customers"
+                      className="w-full rounded-md px-2 py-1.5 font-mono text-xs"
+                    />
+                  </label>
+                </div>
+
+                <datalist id={childColsListId}>
+                  {(catalogColumnsByTable.get(vfkDraft.childTableKey) ?? []).map((col) => (
+                    <option key={col} value={col} />
+                  ))}
+                </datalist>
+                <datalist id={parentColsListId}>
+                  {(catalogColumnsByTable.get(vfkDraft.parentTableKey) ?? []).map((col) => (
+                    <option key={col} value={col} />
+                  ))}
+                </datalist>
+
+                <div className="space-y-2">
+                  {vfkDraft.pairs.map((pair, pairIdx) => (
+                    <div
+                      key={pairIdx}
+                      className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr_auto] items-end gap-2"
+                    >
+                      <label className="block space-y-1">
+                        <span className="font-medium text-slate-700">
+                          {pairIdx === 0 ? 'Child column' : `Child column ${pairIdx + 1}`}
+                        </span>
+                        <TextInput
+                          list={childColsListId}
+                          value={pair.childColumn}
+                          onChange={(e) => {
+                            const nextPairs = vfkDraft.pairs.map((p, i) =>
+                              i === pairIdx ? { ...p, childColumn: e.target.value } : p,
+                            );
+                            setVfkDraft({ ...vfkDraft, pairs: nextPairs, error: null });
+                          }}
+                          placeholder="e.g. customer_id"
+                          className="w-full rounded-md px-2 py-1.5 font-mono text-xs"
+                        />
+                      </label>
+
+                      <div className="hidden sm:flex items-center justify-center pb-1.5 text-slate-400">
+                        <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                      </div>
+
+                      <label className="block space-y-1">
+                        <span className="font-medium text-slate-700">
+                          {pairIdx === 0 ? 'Parent column' : `Parent column ${pairIdx + 1}`}
+                        </span>
+                        <TextInput
+                          list={parentColsListId}
+                          value={pair.parentColumn}
+                          onChange={(e) => {
+                            const nextPairs = vfkDraft.pairs.map((p, i) =>
+                              i === pairIdx ? { ...p, parentColumn: e.target.value } : p,
+                            );
+                            setVfkDraft({ ...vfkDraft, pairs: nextPairs, error: null });
+                          }}
+                          placeholder="e.g. id"
+                          className="w-full rounded-md px-2 py-1.5 font-mono text-xs"
+                        />
+                      </label>
+
+                      {vfkDraft.pairs.length > 1 ? (
+                        <button
+                          type="button"
+                          aria-label={`Remove column pair ${pairIdx + 1}`}
+                          onClick={() =>
+                            setVfkDraft({
+                              ...vfkDraft,
+                              pairs: vfkDraft.pairs.filter((_, i) => i !== pairIdx),
+                              error: null,
+                            })
+                          }
+                          className="mb-1 rounded-md p-1.5 text-slate-500 hover:bg-rose-50 hover:text-rose-700"
+                        >
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      ) : (
+                        <div className="hidden sm:block w-7" aria-hidden="true" />
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                {vfkDraft.error && (
+                  <p role="alert" className="text-xs font-medium text-rose-700">
+                    {vfkDraft.error}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setVfkDraft({
+                        ...vfkDraft,
+                        pairs: [...vfkDraft.pairs, { childColumn: '', parentColumn: '' }],
+                        error: null,
+                      })
+                    }
+                    className="inline-flex items-center gap-1 text-xs font-medium text-indigo-700 hover:text-indigo-900 hover:underline"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Column pair</span>
+                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setVfkDraft(null)}
+                      className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveVirtualFk}
+                      className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700"
+                    >
+                      Save
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
           {(subsetting.cycle_break_edges ?? []).length > 0 && (
             <div className="space-y-1">
               <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
@@ -399,23 +885,36 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                 </div>
                 {editable && preview.cycleEdgeCandidates.length > 0 && (
                   <div className="flex flex-wrap gap-1.5 pl-6">
-                    {preview.cycleEdgeCandidates.map((cand, index) => (
-                      <button
-                        key={`${cand.fromSchema}.${cand.fromTable}:${cand.constraintName}`}
-                        ref={index === 0 ? firstCycleBreakBtnRef : undefined}
-                        type="button"
-                        onClick={() =>
-                          handleAddCycleBreak({
-                            from_schema: cand.fromSchema,
-                            from_table: cand.fromTable,
-                            constraint_name: cand.constraintName,
-                          })
-                        }
-                        className="rounded-full border border-rose-300 bg-white px-2.5 py-0.5 font-mono text-[11px] font-medium text-rose-800 hover:bg-rose-100"
-                      >
-                        Break edge: {cand.fromSchema}.{cand.fromTable} ({cand.constraintName})
-                      </button>
-                    ))}
+                    {preview.cycleEdgeCandidates.map((cand, index) =>
+                      cand.origin === 'virtual' ? (
+                        <button
+                          key={`virtual:${cand.fromSchema}.${cand.fromTable}:${cand.constraintName}`}
+                          ref={index === 0 ? firstCycleBreakBtnRef : undefined}
+                          type="button"
+                          onClick={() => handleRemoveVirtualFkByName(cand.constraintName)}
+                          className="rounded-full border border-violet-300 bg-white px-2.5 py-0.5 font-mono text-[11px] font-medium text-violet-800 hover:bg-violet-100"
+                        >
+                          Remove virtual FK: {cand.fromSchema}.{cand.fromTable} (
+                          {cand.constraintName})
+                        </button>
+                      ) : (
+                        <button
+                          key={`physical:${cand.fromSchema}.${cand.fromTable}:${cand.constraintName}`}
+                          ref={index === 0 ? firstCycleBreakBtnRef : undefined}
+                          type="button"
+                          onClick={() =>
+                            handleAddCycleBreak({
+                              from_schema: cand.fromSchema,
+                              from_table: cand.fromTable,
+                              constraint_name: cand.constraintName,
+                            })
+                          }
+                          className="rounded-full border border-rose-300 bg-white px-2.5 py-0.5 font-mono text-[11px] font-medium text-rose-800 hover:bg-rose-100"
+                        >
+                          Break edge: {cand.fromSchema}.{cand.fromTable} ({cand.constraintName})
+                        </button>
+                      ),
+                    )}
                   </div>
                 )}
               </div>
@@ -446,14 +945,25 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                             </span>
                           </div>
                           {step.incomingEdges.length > 0 && (
-                            <span className="font-mono text-[11px] text-slate-600">
-                              {step.incomingEdges
-                                .map((e) =>
-                                  e.direction === 'parent_to_child'
-                                    ? `← ${e.fromTable} (${e.columns.join(', ')} → ${e.referencedColumns.join(', ')})`
-                                    : `← refs from ${e.fromTable} (${e.columns.join(', ')})`,
-                                )
-                                .join(' · ')}
+                            <span className="inline-flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-600">
+                              {step.incomingEdges.map((e, edgeIdx) => (
+                                <span
+                                  key={`${e.origin}:${e.fromTable}:${e.constraintName}:${edgeIdx}`}
+                                  className="inline-flex items-center gap-1.5"
+                                >
+                                  {edgeIdx > 0 && <span aria-hidden="true">·</span>}
+                                  <span>
+                                    {e.direction === 'parent_to_child'
+                                      ? `← ${e.fromTable} (${e.columns.join(', ')} → ${e.referencedColumns.join(', ')})`
+                                      : `← refs from ${e.fromTable} (${e.columns.join(', ')})`}
+                                  </span>
+                                  {e.origin === 'virtual' && (
+                                    <span className="rounded-full border border-violet-200 bg-violet-100 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-violet-800">
+                                      Virtual
+                                    </span>
+                                  )}
+                                </span>
+                              ))}
                             </span>
                           )}
                         </li>

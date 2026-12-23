@@ -2,13 +2,14 @@ import { formatRbacRequirement } from './rbacGuidance';
 
 export const ONBOARDING_DISMISSED_STORAGE_PREFIX = 'unbak.onboardingDismissed.v1:';
 
-type OnboardingStepId = 'source' | 'sink' | 'snapshots' | 'policy';
+type OnboardingStepId = 'source' | 'sink' | 'snapshots' | 'approver' | 'policy';
 
 type OnboardingActionKind =
   | 'add-source'
   | 'add-sink'
   | 'jump-to-snapshots'
   | 'open-catalog'
+  | 'open-users'
   | 'open-policy-editor'
   | 'open-pipelines';
 
@@ -33,9 +34,11 @@ export interface OnboardingStateInput {
   hasConnections: boolean;
   hasSinks: boolean;
   hasSnapshots: boolean;
+  hasApprover: boolean;
   hasPolicies: boolean;
   hasPipelines: boolean;
   canManageConnections: boolean;
+  canManageUsers: boolean;
   canAuthorPolicies: boolean;
   canManagePipelines: boolean;
 }
@@ -57,9 +60,11 @@ export function computeOnboardingState(input: OnboardingStateInput): OnboardingS
     hasConnections,
     hasSinks,
     hasSnapshots,
+    hasApprover,
     hasPolicies,
     hasPipelines,
     canManageConnections,
+    canManageUsers,
     canAuthorPolicies,
     canManagePipelines,
   } = input;
@@ -102,16 +107,30 @@ export function computeOnboardingState(input: OnboardingStateInput): OnboardingS
           : {}),
   };
 
-  const step4Done = hasPolicies && hasPipelines;
   const step4: OnboardingStep = {
+    id: 'approver',
+    title: '4. Add an Approver',
+    description: 'Create a second user with the Approver role for four-eyes approval',
+    done: hasApprover,
+    ...(hasApprover
+      ? {}
+      : canManageUsers
+        ? { action: { kind: 'open-users', label: 'Open Users & Access' } }
+        : {
+            roleNote: formatRbacRequirement('users:manage', 'provision an Approver account'),
+          }),
+  };
+
+  const step5Done = hasPolicies && hasPipelines;
+  const step5: OnboardingStep = {
     id: 'policy',
-    title: '4. Create policy & pipeline',
+    title: '5. Create policy & pipeline',
     description:
       hasPolicies && !hasPipelines
         ? 'Create a pipeline from an approved policy to finish setup'
-        : 'Author a policy and create a pipeline to finish setup',
-    done: step4Done,
-    ...(step4Done
+        : 'Author a policy, get it approved, and create a pipeline',
+    done: step5Done,
+    ...(step5Done
       ? {}
       : !hasPolicies
         ? canAuthorPolicies
@@ -122,9 +141,10 @@ export function computeOnboardingState(input: OnboardingStateInput): OnboardingS
           : { roleNote: formatRbacRequirement('pipelines:manage', 'create pipelines') }),
   };
 
-  const steps: readonly OnboardingStep[] = [step1, step2, step3, step4];
+  const steps: readonly OnboardingStep[] = [step1, step2, step3, step4, step5];
   const completedCount = steps.filter((step) => step.done).length;
-  const isSetupComplete = hasConnections && hasSinks && hasSnapshots && hasPolicies && hasPipelines;
+  const isSetupComplete =
+    hasConnections && hasSinks && hasSnapshots && hasApprover && hasPolicies && hasPipelines;
   const activeIndex = steps.findIndex((step) => !step.done);
 
   return {

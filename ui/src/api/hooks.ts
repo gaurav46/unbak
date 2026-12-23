@@ -1116,6 +1116,7 @@ export function useDryRunPipeline() {
 export interface RunListFilters {
   pipeline_id?: string;
   status?: RunStatus;
+  q?: string;
   limit?: number;
   offset?: number;
   include_partitions?: boolean;
@@ -1167,6 +1168,7 @@ export function useRuns(filters: RunListFilters = {}, options?: { enabled?: bool
         query: {
           pipeline_id: filters.pipeline_id,
           status: filters.status,
+          q: filters.q,
           limit: filters.limit,
           offset: filters.offset,
           include_partitions: filters.include_partitions,
@@ -1412,6 +1414,7 @@ export function useCreateUser() {
       void queryClient.invalidateQueries({ queryKey: ['users'] });
       void queryClient.invalidateQueries({ queryKey: ['roles'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
     },
   });
 }
@@ -1425,6 +1428,7 @@ export function useUpdateUser() {
       void queryClient.invalidateQueries({ queryKey: ['users'] });
       void queryClient.invalidateQueries({ queryKey: ['roles'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
     },
   });
 }
@@ -1461,6 +1465,7 @@ export function useDeleteUser() {
       void queryClient.invalidateQueries({ queryKey: ['users'] });
       void queryClient.invalidateQueries({ queryKey: ['roles'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
     },
   });
 }
@@ -1493,6 +1498,7 @@ export function useUpdateRole() {
       void queryClient.invalidateQueries({ queryKey: ['roles'] });
       void queryClient.invalidateQueries({ queryKey: ['users'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
     },
   });
 }
@@ -1504,6 +1510,7 @@ export function useDeleteRole() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['roles'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
     },
   });
 }

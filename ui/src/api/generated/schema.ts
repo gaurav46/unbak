@@ -2055,7 +2055,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask";
         ColumnPreviewResult: {
             action: components["schemas"]["ColumnAction"];
             classification: components["schemas"]["ClassificationLabel"] | null;
@@ -2405,6 +2405,7 @@ export interface components {
             bucket: number;
         };
         GovernanceReadiness: {
+            has_approver: boolean;
             has_connections: boolean;
             has_snapshots: boolean;
         };
@@ -2571,6 +2572,8 @@ export interface components {
         /** @enum {string} */
         NotificationDeliveryStatus: "delivered" | "failed" | "blocked";
         /** @enum {string} */
+        ParseErrorFallback: "null" | "redact" | "fail_run" | "keep";
+        /** @enum {string} */
         PartitionStatus: "pending" | "leased" | "completed" | "failed";
         PartitionWriteManifest: {
             artifact_ids: string[];
@@ -2578,6 +2581,12 @@ export interface components {
             partition_id: string;
             rows_in: number;
             rows_out: number;
+        };
+        PathRuleParam: {
+            action: components["schemas"]["ColumnAction"];
+            key_name?: string | null;
+            path: string;
+            transform_params?: components["schemas"]["TransformParams"] | null;
         };
         /** @enum {string} */
         Permission: "catalog:read" | "connections:manage" | "docs:write" | "classifications:review" | "classifications:rules_manage" | "samples:view_masked" | "samples:unmask" | "policies:author" | "policies:approve" | "pipelines:manage" | "pipelines:dry_run" | "runs:execute" | "keys:read" | "keys:manage" | "audit:read" | "users:manage" | "roles:manage" | "notifications:manage";
@@ -2748,6 +2757,7 @@ export interface components {
             seed_ref: string;
             target_schema: string;
             target_table: string;
+            virtual_foreign_keys?: components["schemas"]["PolicyVirtualForeignKey"][];
         };
         PolicyTableRule: {
             columns: components["schemas"]["PolicyColumnRule"][];
@@ -2799,6 +2809,15 @@ export interface components {
             /** Format: date-time */
             submitted_at?: string | null;
             version: number;
+        };
+        PolicyVirtualForeignKey: {
+            child_columns: string[];
+            child_schema: string;
+            child_table: string;
+            name: string;
+            parent_columns: string[];
+            parent_schema: string;
+            parent_table: string;
         };
         /** @enum {string} */
         PostJobFailurePolicy: "fail_run" | "warn_continue";
@@ -3327,9 +3346,12 @@ export interface components {
             generalize_over_89?: boolean | null;
             keep_last?: number | null;
             kind?: components["schemas"]["FakeKind"] | null;
+            link_group?: string | null;
             mask_char?: string | null;
             max_days?: number | null;
             mode?: components["schemas"]["GeneralizeMode"] | null;
+            on_parse_error?: components["schemas"]["ParseErrorFallback"] | null;
+            path_rules?: components["schemas"]["PathRuleParam"][] | null;
             target_type?: components["schemas"]["LogicalTypeParam"] | null;
         };
         TransformPresetRecord: {
@@ -9553,6 +9575,8 @@ export interface operations {
                 pipeline_id?: string;
                 /** @description Filter runs by execution status */
                 status?: components["schemas"]["RunStatus"];
+                /** @description Case-insensitive substring search against run UUID (an optional leading `run-` prefix is stripped) */
+                q?: string;
                 /** @description Maximum number of runs to return (default 50, max 500) */
                 limit?: number;
                 /** @description Zero-based starting offset into the newest-first run history (default 0) */

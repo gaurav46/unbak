@@ -4,6 +4,8 @@ import type {
   FakeKind,
   GeneralizeMode,
   LogicalTypeParam,
+  ParseErrorFallback,
+  PathRuleParam,
   PolicyColumnRule,
   PolicyDefinition,
   PolicyExport,
@@ -11,7 +13,13 @@ import type {
   PolicyTableRule,
   TransformParams,
 } from '../api/types';
-import { FAKE_KINDS, SIMPLE_CAST_TYPES } from './transformParams';
+import {
+  FAKE_KINDS,
+  LEAF_COLUMN_ACTIONS,
+  PARSE_ERROR_FALLBACKS,
+  SIMPLE_CAST_TYPES,
+  validateLinkGroupName,
+} from './transformParams';
 
 export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'keep',
@@ -23,10 +31,12 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'date_shift',
   'generalize',
   'cast',
+  'json_mask',
+  'xml_mask',
 ];
 
 export const POLICY_ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
-  (action) => action !== 'drop',
+  (action) => action !== 'drop' && action !== 'json_mask' && action !== 'xml_mask',
 );
 
 export const POLICY_CLASSIFICATION_LABELS: readonly ClassificationLabel[] = [
@@ -52,15 +62,26 @@ const ROW_OVERRIDE_ACTION_SET: ReadonlySet<string> = new Set(POLICY_ROW_OVERRIDE
 const CLASSIFICATION_LABEL_SET: ReadonlySet<string> = new Set(POLICY_CLASSIFICATION_LABELS);
 const FAKE_KIND_SET: ReadonlySet<string> = new Set(FAKE_KINDS);
 const SIMPLE_CAST_TYPE_SET: ReadonlySet<string> = new Set(SIMPLE_CAST_TYPES);
+const LEAF_ACTION_SET: ReadonlySet<string> = new Set(LEAF_COLUMN_ACTIONS);
+const PARSE_ERROR_FALLBACK_SET: ReadonlySet<string> = new Set(PARSE_ERROR_FALLBACKS);
 const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'mask_char',
   'keep_last',
   'format_preserving',
   'kind',
+  'link_group',
   'max_days',
   'generalize_over_89',
   'mode',
   'target_type',
+  'path_rules',
+  'on_parse_error',
+]);
+const ALLOWED_PATH_RULE_KEYS: ReadonlySet<string> = new Set([
+  'path',
+  'action',
+  'key_name',
+  'transform_params',
 ]);
 
 function validateGeneralizeMode(
@@ -179,6 +200,22 @@ function validateTransformParams(
     }
     params.kind = raw.kind as FakeKind;
   }
+  if (raw.link_group !== undefined && raw.link_group !== null) {
+    if (typeof raw.link_group !== 'string') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.link_group for ${context}: expected a string.`,
+      };
+    }
+    const groupErr = validateLinkGroupName(raw.link_group);
+    if (groupErr) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.link_group for ${context}: ${groupErr}`,
+      };
+    }
+    params.link_group = raw.link_group.trim();
+  }
   if (raw.max_days !== undefined && raw.max_days !== null) {
     if (typeof raw.max_days !== 'number' || !Number.isInteger(raw.max_days) || raw.max_days < 0) {
       return {
@@ -206,6 +243,77 @@ function validateTransformParams(
     const typeRes = validateLogicalTypeParam(raw.target_type, context);
     if (!typeRes.ok) return typeRes;
     params.target_type = typeRes.value;
+  }
+  if (raw.path_rules !== undefined && raw.path_rules !== null) {
+    if (!Array.isArray(raw.path_rules) || raw.path_rules.length === 0) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.path_rules for ${context}: expected a non-empty array.`,
+      };
+    }
+    const rules: PathRuleParam[] = [];
+    for (let idx = 0; idx < raw.path_rules.length; idx += 1) {
+      const entry: unknown = raw.path_rules[idx];
+      const entryCtx = `${context}.path_rules[${idx}]`;
+      if (!isRecord(entry)) {
+        return {
+          ok: false,
+          error: `Invalid ${entryCtx}: expected an object.`,
+        };
+      }
+      for (const k of Object.keys(entry)) {
+        if (FORBIDDEN_OBJECT_KEYS.has(k) || !ALLOWED_PATH_RULE_KEYS.has(k)) {
+          return {
+            ok: false,
+            error: `Unknown field "${k}" in ${entryCtx}.`,
+          };
+        }
+      }
+      if (!isNonEmptyString(entry.path)) {
+        return {
+          ok: false,
+          error: `Invalid ${entryCtx}.path: expected a non-empty string.`,
+        };
+      }
+      if (typeof entry.action !== 'string' || !LEAF_ACTION_SET.has(entry.action)) {
+        return {
+          ok: false,
+          error: `Invalid ${entryCtx}.action "${describeValue(entry.action)}": expected a leaf scalar action.`,
+        };
+      }
+      if (!isOptionalNullableString(entry.key_name)) {
+        return {
+          ok: false,
+          error: `Invalid ${entryCtx}.key_name: expected a string or null.`,
+        };
+      }
+      const subParamsRes = validateTransformParams(entry.transform_params, entryCtx);
+      if (!subParamsRes.ok) return subParamsRes;
+      const rule: PathRuleParam = {
+        path: entry.path,
+        action: entry.action as ColumnAction,
+      };
+      if (entry.key_name !== undefined && entry.key_name !== null) {
+        rule.key_name = entry.key_name;
+      }
+      if (subParamsRes.value) {
+        rule.transform_params = subParamsRes.value;
+      }
+      rules.push(rule);
+    }
+    params.path_rules = rules;
+  }
+  if (raw.on_parse_error !== undefined && raw.on_parse_error !== null) {
+    if (
+      typeof raw.on_parse_error !== 'string' ||
+      !PARSE_ERROR_FALLBACK_SET.has(raw.on_parse_error)
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.on_parse_error "${describeValue(raw.on_parse_error)}" for ${context}.`,
+      };
+    }
+    params.on_parse_error = raw.on_parse_error as ParseErrorFallback;
   }
   return { ok: true, value: Object.keys(params).length > 0 ? params : null };
 }
@@ -709,6 +817,57 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
         });
       }
     }
+    const virtualForeignKeys: NonNullable<
+      NonNullable<PolicyDefinition['subsetting']>['virtual_foreign_keys']
+    > = [];
+    if (rawSub.virtual_foreign_keys !== undefined) {
+      if (!Array.isArray(rawSub.virtual_foreign_keys)) {
+        return {
+          ok: false,
+          error: 'Invalid subsetting: virtual_foreign_keys must be an array.',
+        };
+      }
+      const seenVfkNames = new Set<string>();
+      for (const vfk of rawSub.virtual_foreign_keys) {
+        if (
+          !isRecord(vfk) ||
+          !isNonEmptyString(vfk.name) ||
+          !isNonEmptyString(vfk.child_schema) ||
+          !isNonEmptyString(vfk.child_table) ||
+          !isNonEmptyString(vfk.parent_schema) ||
+          !isNonEmptyString(vfk.parent_table) ||
+          !Array.isArray(vfk.child_columns) ||
+          !Array.isArray(vfk.parent_columns) ||
+          vfk.child_columns.length === 0 ||
+          vfk.child_columns.length !== vfk.parent_columns.length ||
+          !vfk.child_columns.every((c) => isNonEmptyString(c)) ||
+          !vfk.parent_columns.every((c) => isNonEmptyString(c))
+        ) {
+          return {
+            ok: false,
+            error:
+              'Invalid subsetting: each virtual_foreign_keys entry must have non-empty name, child_schema, child_table, parent_schema, parent_table, and equal-length non-empty child_columns and parent_columns.',
+          };
+        }
+        const trimmedName = vfk.name.trim();
+        if (seenVfkNames.has(trimmedName)) {
+          return {
+            ok: false,
+            error: `Invalid subsetting: duplicate virtual foreign key name "${trimmedName}".`,
+          };
+        }
+        seenVfkNames.add(trimmedName);
+        virtualForeignKeys.push({
+          name: trimmedName,
+          child_schema: vfk.child_schema.trim(),
+          child_table: vfk.child_table.trim(),
+          child_columns: vfk.child_columns.map((c) => c.trim()),
+          parent_schema: vfk.parent_schema.trim(),
+          parent_table: vfk.parent_table.trim(),
+          parent_columns: vfk.parent_columns.map((c) => c.trim()),
+        });
+      }
+    }
     subsetting = {
       target_schema: rawSub.target_schema.trim(),
       target_table: rawSub.target_table.trim(),
@@ -717,6 +876,9 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
       ...(rawSub.root_predicate !== undefined ? { root_predicate: rawSub.root_predicate } : {}),
       lookup_mode: lookupMode,
       cycle_break_edges: cycleBreakEdges,
+      ...(rawSub.virtual_foreign_keys !== undefined
+        ? { virtual_foreign_keys: virtualForeignKeys }
+        : {}),
     };
   }
 
