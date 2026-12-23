@@ -1532,7 +1532,7 @@ async fn authorize_draft_probe_secret_binding(
             ProbeJobTargetKind::Sink => "sink",
         };
         return Err(ServerError::Forbidden(format!(
-            "attaching a secret to a draft {resource} probe requires `keys:manage` permission unless the secret is already bound to a saved {resource} with the same kind and target host"
+            "attaching a secret to a draft {resource} probe requires `keys:manage` permission unless the secret is already bound to a saved {resource} with the same kind, scheme, host, port, and TLS mode"
         )));
     }
     Ok(())

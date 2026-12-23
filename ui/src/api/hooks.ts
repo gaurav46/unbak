@@ -9,12 +9,16 @@ import {
 } from '@tanstack/react-query';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import { hashPolicyPrivacySummaryRequest } from '../lib/privacySummary';
+import { recordClassificationReviewEcho } from '../lib/realtime/classificationReviewEchoRegistry';
 import { apiCall, apiDownload } from './client';
 import type {
   AbortRunRequest,
   ApprovalDecisionRequest,
   ApprovalQueueEntry,
   BulkPipelineScheduleRequest,
+  CatalogResponse,
+  ClassificationLabel,
+  ClassificationRecord,
   ClonePipelineRequest,
   ClonePolicyRequest,
   CreateApiTokenRequest,
@@ -29,7 +33,6 @@ import type {
   CreateTransformPresetRequest,
   CreateUserRequest,
   PipelineScheduleStatus,
-  Policy,
   PolicyDefinition,
   PolicyExport,
   PolicyPreviewRequest,
@@ -40,10 +43,12 @@ import type {
   ResolveSchemaChangeRequest,
   RetryFailedPartitionsRequest,
   ReviewClassificationRequest,
+  ReviewDecision,
   RotatePqcKeysRequest,
   RotateSecretRequest,
   Run,
   RunLogLevel,
+  RunLogsResponse,
   RunStatus,
   SchemaChangeSeverity,
   SchemaChangeStatus,
@@ -391,6 +396,40 @@ export interface ReviewVariables {
 /** Maximum number of in-flight review requests during a bulk review. */
 export const REVIEW_CONCURRENCY_LIMIT = 4;
 
+function patchCachedCatalogLabels(
+  queryClient: QueryClient,
+  snapshotId: string,
+  reviewedEntries: readonly { decision: ReviewDecision; record: ClassificationRecord }[],
+): void {
+  const labelByColumnId = new Map<string, ClassificationLabel>();
+  for (const { decision, record } of reviewedEntries) {
+    if (decision === 'accept' || decision === 'override') {
+      labelByColumnId.set(record.column_id, record.label);
+    }
+  }
+  if (labelByColumnId.size === 0) return;
+
+  queryClient.setQueryData<CatalogResponse>(['snapshots', snapshotId, 'catalog'], (prev) => {
+    if (!prev) return prev;
+    let catalogChanged = false;
+    const nextTables = prev.tables.map((table) => {
+      let tableChanged = false;
+      const nextColumns = table.columns.map((column) => {
+        const nextLabel = labelByColumnId.get(column.id);
+        if (nextLabel === undefined || column.classification_label === nextLabel) {
+          return column;
+        }
+        tableChanged = true;
+        return { ...column, classification_label: nextLabel };
+      });
+      if (!tableChanged) return table;
+      catalogChanged = true;
+      return { ...table, columns: nextColumns };
+    });
+    return catalogChanged ? { ...prev, tables: nextTables } : prev;
+  });
+}
+
 /**
  * Review one or more suggestions. The server reviews one suggestion per request, so a bulk
  * review runs with bounded concurrency; every outcome is reported in input order so partial
@@ -400,6 +439,10 @@ export function useReviewClassifications(snapshotId: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (reviews: readonly ReviewVariables[]) => {
+      const reviewedByIndex = new Map<
+        number,
+        { decision: ReviewDecision; record: ClassificationRecord }
+      >();
       const failureByIndex = new Map<number, { suggestionId: string; error: unknown }>();
       let nextIndex = 0;
 
@@ -411,10 +454,12 @@ export function useReviewClassifications(snapshotId: string | null) {
           const review = reviews[currentIndex];
           if (!review) continue;
           try {
-            await apiCall('post', '/classifications/{id}/review', {
+            const record = await apiCall('post', '/classifications/{id}/review', {
               path: { id: review.suggestionId },
               body: review.body,
             });
+            recordClassificationReviewEcho(record.id);
+            reviewedByIndex.set(currentIndex, { decision: review.body.decision, record });
           } catch (error) {
             failureByIndex.set(currentIndex, { suggestionId: review.suggestionId, error });
           }
@@ -423,16 +468,31 @@ export function useReviewClassifications(snapshotId: string | null) {
 
       await Promise.all(workers);
 
+      const reviewedEntries: { decision: ReviewDecision; record: ClassificationRecord }[] = [];
       const failures: { suggestionId: string; error: unknown }[] = [];
       for (let i = 0; i < reviews.length; i += 1) {
+        const reviewedEntry = reviewedByIndex.get(i);
+        if (reviewedEntry) reviewedEntries.push(reviewedEntry);
         const failure = failureByIndex.get(i);
         if (failure) failures.push(failure);
       }
 
-      return { reviewed: reviews.length - failures.length, failures };
+      if (snapshotId && reviewedEntries.length > 0) {
+        patchCachedCatalogLabels(queryClient, snapshotId, reviewedEntries);
+      }
+
+      return {
+        reviewed: reviewedEntries.length,
+        records: reviewedEntries.map((entry) => entry.record),
+        failures,
+      };
     },
-    onSettled: () => {
-      void queryClient.invalidateQueries({ queryKey: ['snapshots', snapshotId] });
+    onSettled: (data) => {
+      if (snapshotId && data && data.reviewed > 0) {
+        void queryClient.invalidateQueries({
+          queryKey: ['snapshots', snapshotId, 'classifications'],
+        });
+      }
     },
   });
 }
@@ -617,20 +677,6 @@ function policyExportQuery(policyId: string, version: number) {
   };
 }
 
-/** List immutable versions of a policy sorted descending, optionally filtered by state. */
-export function usePolicyVersions(policyId: string | null, state?: PolicyVersionState) {
-  return useQuery({
-    queryKey: ['policies', policyId, 'versions-list', state ?? 'all'],
-    enabled: Boolean(policyId),
-    queryFn: ({ signal }) =>
-      apiCall('get', '/policies/{id}/versions', {
-        path: { id: policyId ?? '' },
-        query: state ? { state } : undefined,
-        signal,
-      }),
-  });
-}
-
 /**
  * List metadata-only version summaries (`include_definition=false`) of a policy sorted
  * descending, optionally filtered by state.
@@ -719,6 +765,12 @@ export function previewPolicyColumns(
 export const PRIVACY_SUMMARY_GC_TIME_MS = 30_000;
 
 /**
+ * Bounded cache retention for filtered search queries so typed search terms
+ * do not accumulate across TanStack Query's 5-minute default `gcTime`.
+ */
+export const SEARCH_QUERY_GC_TIME_MS = 30_000;
+
+/**
  * Compute server-authoritative Privacy Hub protection coverage counts, per-table risk counts,
  * and grouped recommended column rules for a saved policy version or unsaved draft definition.
  */
@@ -743,25 +795,6 @@ export function usePolicyPrivacySummary(
 }
 
 export type { ApprovalQueueEntry };
-
-/**
- * Resolve the default baseline version for an approval queue diff.
- * Prefers `policy.latest_approved_version` when it exists and is strictly less than
- * `policy.latest_version`; otherwise falls back to `latest_version - 1` (or `null` for v1).
- */
-export function resolveApprovalBaselineVersion(policy: Policy): {
-  version: number | null;
-  isApproved: boolean;
-} {
-  const approved = policy.latest_approved_version;
-  if (approved != null && approved > 0 && approved < policy.latest_version) {
-    return { version: approved, isApproved: true };
-  }
-  if (policy.latest_version > 1) {
-    return { version: policy.latest_version - 1, isApproved: false };
-  }
-  return { version: null, isApproved: false };
-}
 
 export interface UseApprovalQueueOptions {
   showAll?: boolean;
@@ -902,6 +935,7 @@ export function usePipelines(enabledOrOptions: boolean | UsePipelinesOptions = t
     queryKey: hasFilters ? ['pipelines', 'list', { q, schedule_status }] : ['pipelines'],
     enabled,
     placeholderData: hasFilters ? keepPreviousData : undefined,
+    ...(hasFilters ? { gcTime: SEARCH_QUERY_GC_TIME_MS } : {}),
     queryFn: ({ signal }) =>
       apiCall('get', '/pipelines', {
         query: hasFilters ? { q, schedule_status } : undefined,
@@ -1019,7 +1053,10 @@ export function isRunActive(run: Pick<Run, 'status'>): boolean {
 
 let runPollIntervalMs = 2000;
 
-/** Tests shorten the poll interval instead of waiting on real time. */
+/**
+ * Tests shorten the poll interval instead of waiting on real time.
+ * @testOnly
+ */
 export function setRunPollIntervalMs(ms: number): void {
   runPollIntervalMs = ms;
 }
@@ -1127,9 +1164,16 @@ export function useRunLogs(
   isActiveRun: boolean,
 ) {
   const connectionState = useRealtimeConnectionState();
+  const trimmedQ = filters.q?.trim() || undefined;
+  const hasFilters = Boolean(
+    trimmedQ || filters.partition_id || filters.attempt !== undefined || filters.level,
+  );
   return useQuery({
     queryKey: ['runs', runId, 'logs', filters],
     enabled: Boolean(runId) && enabled,
+    placeholderData: (previousData: RunLogsResponse | undefined, previousQuery) =>
+      previousQuery?.queryKey[1] === runId ? keepPreviousData(previousData) : undefined,
+    ...(hasFilters ? { gcTime: SEARCH_QUERY_GC_TIME_MS } : {}),
     queryFn: ({ signal }) =>
       apiCall('get', '/runs/{id}/logs', {
         path: { id: runId ?? '' },
@@ -1137,7 +1181,7 @@ export function useRunLogs(
           partition_id: filters.partition_id || undefined,
           attempt: filters.attempt,
           level: filters.level,
-          q: filters.q?.trim() || undefined,
+          q: trimmedQ,
           cursor: filters.cursor,
           limit: filters.limit,
         },
@@ -1163,7 +1207,7 @@ export function useDownloadRunLogs() {
 // Post-Quantum Cryptography, Users, Roles, Permissions & Audit Log
 // ---------------------------------------------------------------------------------------------
 
-export { usePqcKeys, type UsePqcKeysOptions } from './pqcKeys';
+export { usePqcKeys } from './pqcKeys';
 
 export function useRotatePqcKeys() {
   const queryClient = useQueryClient();
@@ -1408,11 +1452,51 @@ function compactAuditQuery(params?: AuditLogPageParams): AuditLogPageParams | un
   return Object.keys(query).length > 0 ? query : undefined;
 }
 
+function extractAuditQueryKeyFilters(queryKey: readonly unknown[] | undefined): {
+  offset?: number;
+  action?: string;
+  resource_id?: string;
+} {
+  const raw = queryKey?.[1];
+  if (typeof raw !== 'object' || raw === null) {
+    return {};
+  }
+  const offset = 'offset' in raw && typeof raw.offset === 'number' ? raw.offset : undefined;
+  const action = 'action' in raw && typeof raw.action === 'string' ? raw.action : undefined;
+  const resource_id =
+    'resource_id' in raw && typeof raw.resource_id === 'string' ? raw.resource_id : undefined;
+  return { offset, action, resource_id };
+}
+
+type AuditLogResponse = Awaited<ReturnType<typeof apiCall<'/audit', 'get'>>>;
+
 export function useAuditLog(enabled = true, params?: AuditLogPageParams) {
   const query = compactAuditQuery(params);
+  const hasFilters = Boolean(
+    query?.actor_id ||
+    query?.actor_role ||
+    query?.action ||
+    query?.resource_kind ||
+    query?.resource_id ||
+    query?.from ||
+    query?.to,
+  );
   return useQuery({
     queryKey: ['audit', query ?? {}],
     enabled,
+    placeholderData: (previousData: AuditLogResponse | undefined, previousQuery) => {
+      if (!previousData) {
+        return undefined;
+      }
+      const prev = extractAuditQueryKeyFilters(previousQuery?.queryKey);
+      const prevOffset = prev.offset ?? previousData.offset;
+      const nextOffset = query?.offset ?? 0;
+      const isOffsetChange = prevOffset !== nextOffset;
+      const isTextFilterChange =
+        prev.action !== query?.action || prev.resource_id !== query?.resource_id;
+      return !isOffsetChange || isTextFilterChange ? keepPreviousData(previousData) : undefined;
+    },
+    ...(hasFilters ? { gcTime: SEARCH_QUERY_GC_TIME_MS } : {}),
     queryFn: ({ signal }) =>
       apiCall('get', '/audit', {
         query,

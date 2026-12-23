@@ -21,7 +21,7 @@ pub use model::{
     SubsettingConfig, TableMode, TablePolicy,
 };
 pub use predicate::{
-    CompareOp, CompiledRegex, Literal, MAX_PREDICATE_BYTES, MAX_PREDICATE_DEPTH,
+    CompareOp, CompiledInList, CompiledRegex, Literal, MAX_PREDICATE_BYTES, MAX_PREDICATE_DEPTH,
     MAX_PREDICATE_TOKENS, MAX_RLIKE_REGEX_BYTES, PredicateExpr, RowPredicate,
 };
 pub use subset::{

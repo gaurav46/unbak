@@ -165,15 +165,3 @@ export function dismissOnboarding(userId: string | null | undefined): void {
     // Ignore storage quota or restricted-environment errors; in-memory state still works.
   }
 }
-
-/**
- * Remove the persisted Getting Started dismissal flag for `userId` from `localStorage`.
- */
-export function clearOnboardingDismissal(userId: string | null | undefined): void {
-  if (!userId) return;
-  try {
-    window.localStorage.removeItem(dismissalKey(userId));
-  } catch {
-    // Ignore storage errors.
-  }
-}

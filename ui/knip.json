@@ -1,5 +1,15 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
-  "ignore": ["src/api/generated/schema.ts"],
-  "project": ["src/**/*.{ts,tsx,css}", "e2e/**/*.ts"]
+  "entry": ["src/main.tsx!"],
+  "project": [
+    "src/**/*.{ts,tsx,css}!",
+    "!src/**/*.test.{ts,tsx}!",
+    "!src/test/**!",
+    "src/**/*.test.{ts,tsx}",
+    "src/test/**",
+    "e2e/**/*.ts"
+  ],
+  "ignore": ["src/api/generated/schema.ts", "src/mocks/**"],
+  "ignoreExportsUsedInFile": true,
+  "tags": ["-testOnly"]
 }

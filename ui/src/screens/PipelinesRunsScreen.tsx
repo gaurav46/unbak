@@ -119,6 +119,7 @@ import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { buildAbsoluteRouteUrl, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
+import { useDebouncedValue } from '../lib/useDebouncedValue';
 
 const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
   'planned',
@@ -235,6 +236,10 @@ export function PipelinesRunsScreen({
   const accessNotice = pipelineAccessNotice({ canCreate, canDryRun, canStart });
 
   const [pipelineSearch, setPipelineSearch] = useState('');
+  const trimmedPipelineSearch = pipelineSearch.trim();
+  const debouncedPipelineSearch = useDebouncedValue(trimmedPipelineSearch, {
+    flushImmediately: trimmedPipelineSearch === '',
+  });
   const [pipelineScheduleFilter, setPipelineScheduleFilter] = useState<PipelineScheduleStatus | ''>(
     '',
   );
@@ -253,11 +258,11 @@ export function PipelinesRunsScreen({
   const pipelines = allPipelinesQuery.data ?? [];
   const filteredPipelinesQuery = usePipelines({
     enabled: canReadCatalog,
-    q: pipelineSearch.trim() || undefined,
+    q: debouncedPipelineSearch || undefined,
     schedule_status: pipelineScheduleFilter || undefined,
   });
   const filteredPipelines = filteredPipelinesQuery.data ?? [];
-  const hasPipelineFilters = Boolean(pipelineSearch.trim() || pipelineScheduleFilter);
+  const hasPipelineFilters = Boolean(trimmedPipelineSearch || pipelineScheduleFilter);
 
   const policiesQuery = usePolicies(canReadCatalog);
   const policies = policiesQuery.data ?? [];
@@ -271,7 +276,7 @@ export function PipelinesRunsScreen({
   const announce = useLiveAnnounce();
   const { copiedValue: copiedId, copy } = useCopyFeedback();
   const copyRunId = (value: string) => {
-    copy(value);
+    void copy(value);
     announce(`Copied run ID ${value} to clipboard.`);
   };
 
@@ -1575,7 +1580,9 @@ export function PipelinesRunsScreen({
             canExecute={canStart}
             onRunStarted={selectNewRun}
             copiedId={copiedId}
-            onCopyValue={copy}
+            onCopyValue={(value) => {
+              void copy(value);
+            }}
             onCopyId={copyRunId}
           />
         )}
@@ -3308,11 +3315,10 @@ function RunDetail({
                 pending={retryFailed.isPending && retryingPartitionId === null}
                 pendingLabel="Retrying…"
                 onClick={handleRetryAllFailed}
-                aria-label={`Retry Failed Partitions (${failedPartitions.length})`}
                 icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
                 className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
               >
-                Retry Failed ({failedPartitions.length})
+                Retry Failed Partitions ({failedPartitions.length})
               </ActionButton>
             )}
           </div>
@@ -3766,12 +3772,20 @@ function JobLogPanel({ run }: JobLogPanelProps) {
   const [attemptFilter, setAttemptFilter] = useState('');
   const [levelFilter, setLevelFilter] = useState<'' | RunLogLevel>('');
   const [searchInput, setSearchInput] = useState('');
+  const trimmedSearchInput = searchInput.trim();
+  const debouncedSearch = useDebouncedValue(trimmedSearchInput, {
+    flushImmediately: trimmedSearchInput === '',
+  });
   const [appendedPages, setAppendedPages] = useState<{
+    filterKey: string;
     entries: RunLogEntry[];
     nextCursor: number | null;
   } | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<{
+    filterKey: string;
+    message: string;
+  } | null>(null);
 
   const parsedAttempt = attemptFilter ? Number.parseInt(attemptFilter, 10) : undefined;
   const activeFilters = {
@@ -3779,12 +3793,24 @@ function JobLogPanel({ run }: JobLogPanelProps) {
     attempt:
       parsedAttempt !== undefined && Number.isFinite(parsedAttempt) ? parsedAttempt : undefined,
     level: levelFilter || undefined,
-    q: searchInput.trim() || undefined,
+    q: debouncedSearch || undefined,
     limit: 200,
   };
+  const activeFilterKey = JSON.stringify([
+    run.id,
+    activeFilters.partition_id ?? null,
+    activeFilters.attempt ?? null,
+    activeFilters.level ?? null,
+    activeFilters.q ?? null,
+  ]);
 
   const logsQuery = useRunLogs(run.id, activeFilters, true, isRunActive(run));
   const data = logsQuery.data;
+
+  const activeAppendedPages =
+    appendedPages && appendedPages.filterKey === activeFilterKey ? appendedPages : null;
+  const activeLoadMoreError =
+    loadMoreError && loadMoreError.filterKey === activeFilterKey ? loadMoreError.message : null;
 
   const resetPagination = () => {
     setAppendedPages(null);
@@ -3811,12 +3837,12 @@ function JobLogPanel({ run }: JobLogPanelProps) {
 
   const allEntries = (() => {
     const firstPage = data?.entries ?? [];
-    if (!appendedPages || appendedPages.entries.length === 0) {
+    if (!activeAppendedPages || activeAppendedPages.entries.length === 0) {
       return firstPage;
     }
     const seen = new Set(firstPage.map((e) => e.seq));
     const merged = [...firstPage];
-    for (const entry of appendedPages.entries) {
+    for (const entry of activeAppendedPages.entries) {
       if (!seen.has(entry.seq)) {
         seen.add(entry.seq);
         merged.push(entry);
@@ -3825,11 +3851,14 @@ function JobLogPanel({ run }: JobLogPanelProps) {
     return merged;
   })();
 
-  const nextCursor = appendedPages ? appendedPages.nextCursor : (data?.next_cursor ?? null);
+  const nextCursor = activeAppendedPages
+    ? activeAppendedPages.nextCursor
+    : (data?.next_cursor ?? null);
   const totalMatching = data?.total_matching ?? 0;
 
   const handleLoadMore = async () => {
     if (nextCursor === null || loadingMore) return;
+    const requestFilterKey = activeFilterKey;
     setLoadingMore(true);
     setLoadMoreError(null);
     try {
@@ -3845,11 +3874,15 @@ function JobLogPanel({ run }: JobLogPanelProps) {
         },
       });
       setAppendedPages((prev) => ({
-        entries: [...(prev?.entries ?? []), ...page.entries],
+        filterKey: requestFilterKey,
+        entries:
+          prev && prev.filterKey === requestFilterKey
+            ? [...prev.entries, ...page.entries]
+            : [...page.entries],
         nextCursor: page.next_cursor ?? null,
       }));
     } catch (err) {
-      setLoadMoreError(errorMessage(err));
+      setLoadMoreError({ filterKey: requestFilterKey, message: errorMessage(err) });
     } finally {
       setLoadingMore(false);
     }
@@ -4031,12 +4064,12 @@ function JobLogPanel({ run }: JobLogPanelProps) {
             </div>
           </ScrollableRegion>
 
-          {loadMoreError && (
+          {activeLoadMoreError && (
             <div
               role="alert"
               className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
             >
-              {loadMoreError}
+              {activeLoadMoreError}
             </div>
           )}
 

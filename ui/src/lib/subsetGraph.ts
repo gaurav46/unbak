@@ -60,12 +60,61 @@ interface ActiveFk {
   referencedColumns: string[];
 }
 
+export type SubsetTableSummary = Pick<PolicyTableRule, 'schema_name' | 'table_name' | 'mode'>;
+
+/**
+ * Encode the subsetting-relevant projection (`schema_name`, `table_name`, normalized `mode`)
+ * of policy table rules into a deterministic, collision-free string key.
+ *
+ * Mirrors the field-projection pattern in `privacySummary.ts` so callers can preserve a
+ * stable projected array reference whenever table order, names, and modes are unchanged.
+ */
+export function encodeSubsettingTablesKey(tables: readonly SubsetTableSummary[]): string {
+  let out = '';
+  for (const t of tables) {
+    const mode: TableMode = t.mode ?? 'de_identify';
+    out += `${t.schema_name.length}:${t.schema_name}|${t.table_name.length}:${t.table_name}|${mode};`;
+  }
+  return out;
+}
+
+/**
+ * Decode a key produced by {@link encodeSubsettingTablesKey} back into narrow
+ * {@link SubsetTableSummary} objects.
+ */
+export function decodeSubsettingTablesKey(key: string): SubsetTableSummary[] {
+  if (key.length === 0) return [];
+  const result: SubsetTableSummary[] = [];
+  let pos = 0;
+  while (pos < key.length) {
+    const schemaColon = key.indexOf(':', pos);
+    const schemaLen = Number.parseInt(key.slice(pos, schemaColon), 10);
+    const schemaStart = schemaColon + 1;
+    const schema_name = key.slice(schemaStart, schemaStart + schemaLen);
+
+    const tableLenStart = schemaStart + schemaLen + 1; // skip '|'
+    const tableColon = key.indexOf(':', tableLenStart);
+    const tableLen = Number.parseInt(key.slice(tableLenStart, tableColon), 10);
+    const tableStart = tableColon + 1;
+    const table_name = key.slice(tableStart, tableStart + tableLen);
+
+    const modeStart = tableStart + tableLen + 1; // skip '|'
+    const entryEnd = key.indexOf(';', modeStart);
+    const rawMode = key.slice(modeStart, entryEnd);
+    const mode: TableMode = rawMode === 'truncate' ? 'truncate' : 'de_identify';
+
+    result.push({ schema_name, table_name, mode });
+    pos = entryEnd + 1;
+  }
+  return result;
+}
+
 /**
  * Compute a read-only FK cascade execution preview and detect unresolved cycles for a policy
  * definition against the discovered catalog tables. Mirrors `unbak-policy::subset`.
  */
 export function buildSubsetGraphPreview(
-  tables: readonly PolicyTableRule[],
+  tables: readonly SubsetTableSummary[],
   catalogTables: readonly CatalogTable[],
   subsetting: PolicySubsettingConfig | null | undefined,
 ): SubsetGraphPreview {
@@ -79,7 +128,7 @@ export function buildSubsetGraphPreview(
     };
   }
 
-  const policyMap = new Map<string, PolicyTableRule>();
+  const policyMap = new Map<string, SubsetTableSummary>();
   for (const t of tables) {
     policyMap.set(tableKey(t.schema_name, t.table_name), t);
   }
@@ -206,8 +255,10 @@ export function buildSubsetGraphPreview(
   // Downstream reachability from targetKey (parent -> child).
   const downstream = new Set<string>();
   const queue: string[] = [targetKey];
-  while (queue.length > 0) {
-    const curr = queue.shift()!;
+  let head = 0;
+  while (head < queue.length) {
+    const curr = queue[head]!;
+    head += 1;
     for (const edge of childrenOf.get(curr) ?? []) {
       if (edge.child !== targetKey && !downstream.has(edge.child)) {
         downstream.add(edge.child);
@@ -222,8 +273,10 @@ export function buildSubsetGraphPreview(
   const upstreamLookups = new Set<string>();
   if (lookupMode === 'referenced_only') {
     const upQueue: string[] = [...subsetted];
-    while (upQueue.length > 0) {
-      const curr = upQueue.shift()!;
+    let upHead = 0;
+    while (upHead < upQueue.length) {
+      const curr = upQueue[upHead]!;
+      upHead += 1;
       for (const edge of parentsOf.get(curr) ?? []) {
         if (!subsetted.has(edge.parent) && !upstreamLookups.has(edge.parent)) {
           upstreamLookups.add(edge.parent);
@@ -268,31 +321,36 @@ export function buildSubsetGraphPreview(
     }
   }
 
-  // Kahn's topological wave scheduling.
-  const remaining = new Map<string, Set<string>>();
-  for (const [k, deps] of execDeps) {
-    remaining.set(k, new Set(deps));
+  // Kahn's topological wave scheduling via reverse adjacency and in-degree tracking.
+  const dependentsOf = new Map<string, string[]>();
+  const inDegree = new Map<string, number>();
+  let frontier: string[] = [];
+
+  for (const k of policyMap.keys()) {
+    dependentsOf.set(k, []);
+  }
+  for (const [node, deps] of execDeps) {
+    inDegree.set(node, deps.size);
+    if (deps.size === 0) {
+      frontier.push(node);
+    } else {
+      for (const dep of deps) {
+        dependentsOf.get(dep)!.push(node);
+      }
+    }
   }
 
   const waves: SubsetPreviewWave[] = [];
-  while (remaining.size > 0) {
-    const ready = [...remaining.entries()]
-      .filter(([, deps]) => deps.size === 0)
-      .map(([k]) => k)
-      .sort();
-    if (ready.length === 0) {
-      return {
-        valid: false,
-        error: 'Unable to compute topological execution order due to cyclic dependencies.',
-        cycle: [...remaining.keys()].sort(),
-        cycleEdgeCandidates: [],
-        waves: [],
-      };
-    }
+  let visitedCount = 0;
+  const totalNodes = policyMap.size;
 
+  while (frontier.length > 0) {
+    frontier.sort();
     const waveIndex = waves.length;
-    const steps: SubsetPreviewStep[] = ready.map((k) => {
-      remaining.delete(k);
+    const nextFrontier: string[] = [];
+
+    const steps: SubsetPreviewStep[] = frontier.map((k) => {
+      visitedCount += 1;
       const rule = policyMap.get(k)!;
       const mode: TableMode = rule.mode ?? 'de_identify';
       let role: SubsetPreviewRole = 'full';
@@ -305,6 +363,13 @@ export function buildSubsetGraphPreview(
       } else if (upstreamLookups.has(k)) {
         role = 'upstream_lookup';
       }
+      for (const dependent of dependentsOf.get(k) ?? []) {
+        const nextDegree = (inDegree.get(dependent) ?? 0) - 1;
+        inDegree.set(dependent, nextDegree);
+        if (nextDegree === 0) {
+          nextFrontier.push(dependent);
+        }
+      }
       return {
         table: k,
         mode,
@@ -314,13 +379,25 @@ export function buildSubsetGraphPreview(
       };
     });
 
-    for (const deps of remaining.values()) {
-      for (const k of ready) {
-        deps.delete(k);
+    waves.push({ index: waveIndex, steps });
+    frontier = nextFrontier;
+  }
+
+  if (visitedCount < totalNodes) {
+    const unvisited: string[] = [];
+    for (const [k, deg] of inDegree) {
+      if (deg > 0) {
+        unvisited.push(k);
       }
     }
-
-    waves.push({ index: waveIndex, steps });
+    unvisited.sort();
+    return {
+      valid: false,
+      error: 'Unable to compute topological execution order due to cyclic dependencies.',
+      cycle: unvisited,
+      cycleEdgeCandidates: [],
+      waves: [],
+    };
   }
 
   return {

@@ -1,5 +1,9 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { render, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import type { ConnectionTestResponse } from '../api/types';
 import {
+  TestResultBox,
   emptyConnectionForm,
   emptySinkForm,
   validateAndBuildConnectionPayload,
@@ -109,5 +113,91 @@ describe('ConnectorFormFields validation', () => {
     expect(result.error).toBeDefined();
     expect(result.fieldErrors?.endpoint).toMatch(/endpoint url must start with/i);
     expect(result.firstInvalidField).toBe('endpoint');
+  });
+});
+
+function renderTestResultBox(result: ConnectionTestResponse) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <TestResultBox result={result} />
+    </QueryClientProvider>,
+  );
+}
+
+describe('TestResultBox', () => {
+  it('exposes accessible status text for pass, warning, fatal, and skipped probe steps', () => {
+    renderTestResultBox({
+      ok: false,
+      status: 'fatal',
+      total_latency_ms: 42,
+      steps: [
+        { name: 'Config Validation', status: 'pass', message: 'Syntax valid', latency_ms: 1 },
+        {
+          name: 'Network Reachability',
+          status: 'warning',
+          message: 'High latency',
+          latency_ms: 25,
+        },
+        { name: 'TLS & Credentials', status: 'fatal', message: 'Auth failed', latency_ms: 16 },
+        { name: 'Read Access', status: 'skipped', message: 'Skipped after auth failure' },
+      ],
+    });
+
+    const items = screen.getAllByRole('listitem');
+    expect(items).toHaveLength(4);
+
+    const expected = [
+      { statusText: 'Passed', name: 'Config Validation' },
+      { statusText: 'Warning', name: 'Network Reachability' },
+      { statusText: 'Failed', name: 'TLS & Credentials' },
+      { statusText: 'Skipped', name: 'Read Access' },
+    ];
+
+    expected.forEach(({ statusText, name }, idx) => {
+      const item = items[idx];
+      expect(item).toBeDefined();
+      if (!item) return;
+      const srStatus = within(item).getByText(statusText);
+      expect(srStatus).toHaveClass('sr-only');
+      expect(item).toHaveTextContent(name);
+      expect(item.querySelector('svg[aria-hidden="true"]')).toBeInTheDocument();
+    });
+  });
+
+  it('exposes accessible status text for running and skipped steps while worker probe is active', () => {
+    renderTestResultBox({
+      ok: false,
+      status: 'warning',
+      total_latency_ms: 12,
+      job_id: '00000000-0000-4000-8099-000000000001',
+      worker_id: 'worker-01',
+      steps: [
+        { name: 'Config Validation', status: 'pass', message: 'Syntax valid', latency_ms: 2 },
+        {
+          name: 'Worker verification',
+          status: 'warning',
+          message: 'Queued for worker execution',
+          latency_ms: 10,
+        },
+      ],
+    });
+
+    const [passItem, runningItem, skippedItem] = screen.getAllByRole('listitem');
+    expect(passItem).toBeDefined();
+    expect(runningItem).toBeDefined();
+    expect(skippedItem).toBeDefined();
+    if (!passItem || !runningItem || !skippedItem) return;
+
+    expect(within(passItem).getByText('Passed')).toHaveClass('sr-only');
+    expect(within(runningItem).getByText('Running')).toHaveClass('sr-only');
+    expect(runningItem).toHaveTextContent('TLS & Credentials');
+    expect(runningItem.querySelector('svg[aria-hidden="true"]')).toBeInTheDocument();
+
+    expect(within(skippedItem).getByText('Skipped')).toHaveClass('sr-only');
+    expect(skippedItem).toHaveTextContent('Read Access');
+    expect(skippedItem.querySelector('svg[aria-hidden="true"]')).toBeInTheDocument();
   });
 });

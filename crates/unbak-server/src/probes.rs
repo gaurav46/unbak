@@ -97,29 +97,39 @@ pub async fn preflight_connection_probe(
     preflight_connection_probe_for_user(store, req, policy, false).await
 }
 
-/// Run control-plane-only pre-flight checks for a source connection, gating secret metadata
-/// (`name`, `version`) disclosure on `can_read_keys` (`Permission::KeysRead`).
-pub async fn preflight_connection_probe_for_user(
-    store: &dyn MetadataStore,
-    req: &TestConnectionRequest,
+struct PreflightInput<'a> {
+    target_kind: ProbeJobTargetKind,
+    kind: &'a str,
+    secret_id: Option<Uuid>,
     policy: ProbePolicy,
     can_read_keys: bool,
+    config_step: ProbeStepResult,
+    discovery_step: Option<ProbeStepResult>,
+    target: Option<ProbeTarget>,
+}
+
+async fn run_preflight_probe(
+    store: &dyn MetadataStore,
+    input: PreflightInput<'_>,
 ) -> PreflightOutcome {
-    let mut steps = Vec::with_capacity(4);
-    let (mut config_step, discovery_step, target) =
-        validate_connection_config(&req.kind, &req.config, store.allowed_backup_dir());
+    let PreflightInput {
+        target_kind,
+        kind,
+        secret_id,
+        policy,
+        can_read_keys,
+        mut config_step,
+        discovery_step,
+        target,
+    } = input;
+
+    let mut steps = Vec::with_capacity(3 + usize::from(discovery_step.is_some()));
     config_step.name = "Configuration".to_owned();
     let config_fatal = config_step.status == ProbeStepStatus::Fatal;
     steps.push(config_step);
 
-    let secret_step = check_secret_reference(
-        store,
-        req.secret_id,
-        ProbeJobTargetKind::Connection,
-        req.kind.as_str(),
-        can_read_keys,
-    )
-    .await;
+    let secret_step =
+        check_secret_reference(store, secret_id, target_kind, kind, can_read_keys).await;
     let secret_fatal = secret_step.status == ProbeStepStatus::Fatal;
     steps.push(secret_step);
 
@@ -151,6 +161,32 @@ pub async fn preflight_connection_probe_for_user(
     }
 }
 
+/// Run control-plane-only pre-flight checks for a source connection, gating secret metadata
+/// (`name`, `version`) disclosure on `can_read_keys` (`Permission::KeysRead`).
+pub async fn preflight_connection_probe_for_user(
+    store: &dyn MetadataStore,
+    req: &TestConnectionRequest,
+    policy: ProbePolicy,
+    can_read_keys: bool,
+) -> PreflightOutcome {
+    let (config_step, discovery_step, target) =
+        validate_connection_config(&req.kind, &req.config, store.allowed_backup_dir());
+    run_preflight_probe(
+        store,
+        PreflightInput {
+            target_kind: ProbeJobTargetKind::Connection,
+            kind: req.kind.as_str(),
+            secret_id: req.secret_id,
+            policy,
+            can_read_keys,
+            config_step,
+            discovery_step,
+            target,
+        },
+    )
+    .await
+}
+
 /// Run control-plane-only pre-flight checks for a target sink (configuration syntax, ADR 0008
 /// inline-credential rejection, secret reference existence and credential purpose verification
 /// without unwrapping, and SSRF hostname policy pre-check). Never opens data-plane sockets or
@@ -175,46 +211,22 @@ pub async fn preflight_sink_probe_for_user(
     policy: ProbePolicy,
     can_read_keys: bool,
 ) -> PreflightOutcome {
-    let mut steps = Vec::with_capacity(3);
-    let (mut config_step, target) =
+    let (config_step, target) =
         validate_sink_config(&req.kind, req.object_store_url.as_deref(), &req.config);
-    config_step.name = "Configuration".to_owned();
-    let config_fatal = config_step.status == ProbeStepStatus::Fatal;
-    steps.push(config_step);
-
-    let secret_step = check_secret_reference(
+    run_preflight_probe(
         store,
-        req.secret_id,
-        ProbeJobTargetKind::Sink,
-        req.kind.as_str(),
-        can_read_keys,
+        PreflightInput {
+            target_kind: ProbeJobTargetKind::Sink,
+            kind: req.kind.as_str(),
+            secret_id: req.secret_id,
+            policy,
+            can_read_keys,
+            config_step,
+            discovery_step: None,
+            target,
+        },
     )
-    .await;
-    let secret_fatal = secret_step.status == ProbeStepStatus::Fatal;
-    steps.push(secret_step);
-
-    let mut ssrf_fatal = false;
-    if !config_fatal
-        && let Some(ProbeTarget { host, label }) = target
-        && let Err(rejection) = validate_probe_hostname_classified(&host, policy)
-    {
-        ssrf_fatal = true;
-        steps.push(ProbeStepResult {
-            name: "TLS & Credentials".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: format!(
-                "Target `{label}` is blocked by SSRF policy ({})",
-                rejection.reason
-            ),
-            hint: Some(ssrf_rejection_hint(rejection.kind)),
-            latency_ms: Some(0),
-        });
-    }
-
-    PreflightOutcome {
-        steps,
-        has_fatal: config_fatal || secret_fatal || ssrf_fatal,
-    }
+    .await
 }
 
 /// Build a `Partial check` response when control-plane pre-flight passed but no active worker
@@ -356,6 +368,37 @@ pub fn partial_leased_timeout_response(
 struct ProbeTarget {
     host: String,
     label: String,
+}
+
+fn parse_optional_http_probe_target(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    primary_key: &str,
+    alias_key: &str,
+    invalid_message: &str,
+    invalid_hint: &str,
+) -> std::result::Result<Option<ProbeTarget>, ProbeStepResult> {
+    let Some(url) = obj
+        .get(primary_key)
+        .or_else(|| obj.get(alias_key))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    match parse_http_host_port(url) {
+        Some((host, port)) => Ok(Some(ProbeTarget {
+            label: format!("{host}:{port}"),
+            host,
+        })),
+        None => Err(ProbeStepResult {
+            name: "Configuration valid".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: invalid_message.to_owned(),
+            hint: Some(invalid_hint.to_owned()),
+            latency_ms: Some(0),
+        }),
+    }
 }
 
 fn is_local_mssql_bak_location(location: &str) -> bool {
@@ -544,38 +587,16 @@ fn validate_connection_config(
                     None,
                 );
             }
-            let target = if let Some(endpoint_url) = obj
-                .get("endpoint")
-                .or_else(|| obj.get("endpoint_url"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                match parse_http_host_port(endpoint_url) {
-                    Some((host, port)) => Some(ProbeTarget {
-                        label: format!("{host}:{port}"),
-                        host,
-                    }),
-                    None => {
-                        return (
-                            ProbeStepResult {
-                                name: "Configuration valid".to_owned(),
-                                status: ProbeStepStatus::Fatal,
-                                message: "Custom `endpoint_url` must be a valid http:// or https:// URL"
-                                    .to_owned(),
-                                hint: Some(
-                                    "Specify an endpoint like https://s3.example.com:9000 or leave blank for default cloud endpoints."
-                                        .to_owned(),
-                                ),
-                                latency_ms: Some(0),
-                            },
-                            None,
-                            None,
-                        );
-                    }
-                }
-            } else {
-                parse_uri_probe_target(location)
+            let target = match parse_optional_http_probe_target(
+                obj,
+                "endpoint",
+                "endpoint_url",
+                "Custom `endpoint_url` must be a valid http:// or https:// URL",
+                "Specify an endpoint like https://s3.example.com:9000 or leave blank for default cloud endpoints.",
+            ) {
+                Ok(Some(target)) => Some(target),
+                Ok(None) => parse_uri_probe_target(location),
+                Err(step) => return (step, None, None),
             };
             let is_local = is_local_mssql_bak_location(location);
             let config_message = if is_local {
@@ -803,68 +824,30 @@ fn validate_sink_config(
                     None,
                 );
             }
-            let target = if let Some(catalog_uri) = obj
-                .get("catalog_url")
-                .or_else(|| obj.get("catalog_uri"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                match parse_http_host_port(catalog_uri) {
-                    Some((host, port)) => Some(ProbeTarget {
-                        label: format!("{host}:{port}"),
-                        host,
-                    }),
-                    None => {
-                        return (
-                            ProbeStepResult {
-                                name: "Configuration valid".to_owned(),
-                                status: ProbeStepStatus::Fatal,
-                                message:
-                                    "Iceberg `catalog_uri` must be a valid http:// or https:// URL"
-                                        .to_owned(),
-                                hint: Some(
-                                    "Enter an http:// or https:// catalog URI or leave it blank to use the built-in SQL catalog."
-                                        .to_owned(),
-                                ),
-                                latency_ms: Some(0),
-                            },
-                            None,
-                        );
-                    }
-                }
-            } else if let Some(endpoint_url) = obj
-                .get("endpoint")
-                .or_else(|| obj.get("endpoint_url"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                match parse_http_host_port(endpoint_url) {
-                    Some((host, port)) => Some(ProbeTarget {
-                        label: format!("{host}:{port}"),
-                        host,
-                    }),
-                    None => {
-                        return (
-                            ProbeStepResult {
-                                name: "Configuration valid".to_owned(),
-                                status: ProbeStepStatus::Fatal,
-                                message:
-                                    "Iceberg custom `endpoint` must be a valid http:// or https:// URL"
-                                        .to_owned(),
-                                hint: Some(
-                                    "Specify an endpoint like https://s3.example.com:9000 or leave blank for default cloud endpoints."
-                                        .to_owned(),
-                                ),
-                                latency_ms: Some(0),
-                            },
-                            None,
-                        );
-                    }
-                }
+            let catalog_target = match parse_optional_http_probe_target(
+                obj,
+                "catalog_url",
+                "catalog_uri",
+                "Iceberg `catalog_uri` must be a valid http:// or https:// URL",
+                "Enter an http:// or https:// catalog URI or leave it blank to use the built-in SQL catalog.",
+            ) {
+                Ok(target) => target,
+                Err(step) => return (step, None),
+            };
+            let target = if let Some(target) = catalog_target {
+                Some(target)
             } else {
-                parse_uri_probe_target(warehouse)
+                match parse_optional_http_probe_target(
+                    obj,
+                    "endpoint",
+                    "endpoint_url",
+                    "Iceberg custom `endpoint` must be a valid http:// or https:// URL",
+                    "Specify an endpoint like https://s3.example.com:9000 or leave blank for default cloud endpoints.",
+                ) {
+                    Ok(Some(target)) => Some(target),
+                    Ok(None) => parse_uri_probe_target(warehouse),
+                    Err(step) => return (step, None),
+                }
             };
             (
                 ProbeStepResult {
@@ -1711,6 +1694,299 @@ mod tests {
         assert_eq!(
             ok_redacted.message,
             "Envelope-encrypted credential key verified"
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_sink_probe_for_user_rejects_ssrf_targets() {
+        let store = InMemoryStore::new();
+        let req = TestSinkRequest {
+            name: None,
+            kind: "iceberg".to_owned(),
+            object_store_url: Some("s3://synthetic-warehouse/iceberg/".to_owned()),
+            config: json!({
+                "namespace": "claims",
+                "catalog_url": "http://127.0.0.1:8181"
+            }),
+            secret_id: None,
+        };
+
+        let outcome =
+            preflight_sink_probe_for_user(&store, &req, ProbePolicy::strict(), false).await;
+        assert!(outcome.has_fatal);
+        assert_eq!(outcome.steps.len(), 3);
+        assert_eq!(outcome.steps[0].name, "Configuration");
+        assert_eq!(outcome.steps[0].status, ProbeStepStatus::Pass);
+        assert_eq!(outcome.steps[1].name, "Secret reference");
+        assert_eq!(outcome.steps[1].status, ProbeStepStatus::Warning);
+        assert_eq!(outcome.steps[2].name, "TLS & Credentials");
+        assert_eq!(outcome.steps[2].status, ProbeStepStatus::Fatal);
+        assert!(
+            outcome.steps[2]
+                .message
+                .contains("Target `127.0.0.1:8181` is blocked by SSRF policy")
+        );
+        assert_eq!(outcome.steps[2].latency_ms, Some(0));
+    }
+
+    #[tokio::test]
+    async fn preflight_skips_ssrf_check_when_configuration_is_fatal() {
+        let store = InMemoryStore::new();
+
+        // Sink with fatal config (missing database) and loopback URL must not run SSRF step.
+        let sink_req = TestSinkRequest {
+            name: None,
+            kind: "clickhouse".to_owned(),
+            object_store_url: None,
+            config: json!({
+                "endpoint": "http://127.0.0.1:8123",
+                "database": ""
+            }),
+            secret_id: None,
+        };
+        let sink_outcome =
+            preflight_sink_probe_for_user(&store, &sink_req, ProbePolicy::strict(), false).await;
+        assert!(sink_outcome.has_fatal);
+        assert_eq!(sink_outcome.steps[0].name, "Configuration");
+        assert_eq!(sink_outcome.steps[0].status, ProbeStepStatus::Fatal);
+        assert!(
+            !sink_outcome
+                .steps
+                .iter()
+                .any(|s| s.name == "TLS & Credentials"),
+            "SSRF step must be skipped when configuration is fatal"
+        );
+
+        // Connection with fatal config (missing uri) and loopback endpoint must not run SSRF step.
+        let conn_req = TestConnectionRequest {
+            name: None,
+            kind: "mssql-bak".to_owned(),
+            config: json!({
+                "uri": "",
+                "endpoint": "http://127.0.0.1:9000"
+            }),
+            secret_id: None,
+        };
+        let conn_outcome =
+            preflight_connection_probe_for_user(&store, &conn_req, ProbePolicy::strict(), false)
+                .await;
+        assert!(conn_outcome.has_fatal);
+        assert_eq!(conn_outcome.steps[0].name, "Configuration");
+        assert_eq!(conn_outcome.steps[0].status, ProbeStepStatus::Fatal);
+        assert!(
+            !conn_outcome
+                .steps
+                .iter()
+                .any(|s| s.name == "TLS & Credentials"),
+            "SSRF step must be skipped when configuration is fatal"
+        );
+    }
+
+    #[tokio::test]
+    async fn optional_http_url_alias_precedence_and_short_circuit_are_preserved() {
+        let store = InMemoryStore::new();
+
+        // mssql-bak: primary `endpoint` takes precedence over `endpoint_url`.
+        let conn_primary = TestConnectionRequest {
+            name: None,
+            kind: "mssql-bak".to_owned(),
+            config: json!({
+                "uri": "s3://synthetic-backups/sample.bak",
+                "endpoint": "http://127.0.0.1:9000",
+                "endpoint_url": "https://s3.synthetic.example:9000"
+            }),
+            secret_id: None,
+        };
+        let res = preflight_connection_probe_for_user(
+            &store,
+            &conn_primary,
+            ProbePolicy::strict(),
+            false,
+        )
+        .await;
+        assert!(res.has_fatal);
+        assert!(
+            res.steps
+                .iter()
+                .any(|s| s.name == "TLS & Credentials" && s.message.contains("127.0.0.1:9000"))
+        );
+
+        // mssql-bak: empty primary `endpoint` does not fall through to `endpoint_url`.
+        let conn_empty_primary = TestConnectionRequest {
+            name: None,
+            kind: "mssql-bak".to_owned(),
+            config: json!({
+                "uri": "s3://synthetic-backups/sample.bak",
+                "endpoint": "   ",
+                "endpoint_url": "http://127.0.0.1:9000"
+            }),
+            secret_id: None,
+        };
+        let res = preflight_connection_probe_for_user(
+            &store,
+            &conn_empty_primary,
+            ProbePolicy::strict(),
+            false,
+        )
+        .await;
+        assert!(!res.has_fatal);
+
+        // mssql-bak: `endpoint_url` alias is used when `endpoint` is absent.
+        let conn_alias = TestConnectionRequest {
+            name: None,
+            kind: "mssql-bak".to_owned(),
+            config: json!({
+                "uri": "s3://synthetic-backups/sample.bak",
+                "endpoint_url": "http://127.0.0.1:9001"
+            }),
+            secret_id: None,
+        };
+        let res =
+            preflight_connection_probe_for_user(&store, &conn_alias, ProbePolicy::strict(), false)
+                .await;
+        assert!(res.has_fatal);
+        assert!(
+            res.steps
+                .iter()
+                .any(|s| s.name == "TLS & Credentials" && s.message.contains("127.0.0.1:9001"))
+        );
+
+        // iceberg: valid `catalog_url` short-circuits and skips parsing invalid `endpoint`.
+        let iceberg_short_circuit = TestSinkRequest {
+            name: None,
+            kind: "iceberg".to_owned(),
+            object_store_url: Some("s3://synthetic-warehouse/iceberg/".to_owned()),
+            config: json!({
+                "namespace": "claims",
+                "catalog_url": "https://catalog.synthetic.example:8181",
+                "endpoint": "not-a-valid-url"
+            }),
+            secret_id: None,
+        };
+        let res = preflight_sink_probe_for_user(
+            &store,
+            &iceberg_short_circuit,
+            ProbePolicy::strict(),
+            false,
+        )
+        .await;
+        assert!(!res.has_fatal);
+
+        // iceberg: empty `catalog_url` does not fall through to `catalog_uri`,
+        // and proceeds to `endpoint_url` alias.
+        let iceberg_empty_catalog = TestSinkRequest {
+            name: None,
+            kind: "iceberg".to_owned(),
+            object_store_url: Some("s3://synthetic-warehouse/iceberg/".to_owned()),
+            config: json!({
+                "namespace": "claims",
+                "catalog_url": "",
+                "catalog_uri": "not-a-valid-url",
+                "endpoint_url": "http://127.0.0.1:9002"
+            }),
+            secret_id: None,
+        };
+        let res = preflight_sink_probe_for_user(
+            &store,
+            &iceberg_empty_catalog,
+            ProbePolicy::strict(),
+            false,
+        )
+        .await;
+        assert!(res.has_fatal);
+        assert_eq!(res.steps[0].status, ProbeStepStatus::Pass);
+        assert!(
+            res.steps
+                .iter()
+                .any(|s| s.name == "TLS & Credentials" && s.message.contains("127.0.0.1:9002"))
+        );
+    }
+
+    #[tokio::test]
+    async fn optional_http_url_invalid_values_preserve_fatal_messages_and_hints() {
+        let store = InMemoryStore::new();
+
+        // mssql-bak invalid endpoint_url
+        let mssql_req = TestConnectionRequest {
+            name: None,
+            kind: "mssql-bak".to_owned(),
+            config: json!({
+                "uri": "s3://synthetic-backups/sample.bak",
+                "endpoint_url": "ftp://invalid.example:21"
+            }),
+            secret_id: None,
+        };
+        let mssql_res =
+            preflight_connection_probe_for_user(&store, &mssql_req, ProbePolicy::strict(), false)
+                .await;
+        assert!(mssql_res.has_fatal);
+        assert_eq!(mssql_res.steps[0].name, "Configuration");
+        assert_eq!(mssql_res.steps[0].status, ProbeStepStatus::Fatal);
+        assert_eq!(
+            mssql_res.steps[0].message,
+            "Custom `endpoint_url` must be a valid http:// or https:// URL"
+        );
+        assert_eq!(
+            mssql_res.steps[0].hint.as_deref(),
+            Some(
+                "Specify an endpoint like https://s3.example.com:9000 or leave blank for default cloud endpoints."
+            )
+        );
+
+        // iceberg invalid catalog_uri
+        let iceberg_cat_req = TestSinkRequest {
+            name: None,
+            kind: "iceberg".to_owned(),
+            object_store_url: Some("s3://synthetic-warehouse/iceberg/".to_owned()),
+            config: json!({
+                "namespace": "claims",
+                "catalog_uri": "invalid-catalog"
+            }),
+            secret_id: None,
+        };
+        let iceberg_cat_res =
+            preflight_sink_probe_for_user(&store, &iceberg_cat_req, ProbePolicy::strict(), false)
+                .await;
+        assert!(iceberg_cat_res.has_fatal);
+        assert_eq!(iceberg_cat_res.steps[0].name, "Configuration");
+        assert_eq!(iceberg_cat_res.steps[0].status, ProbeStepStatus::Fatal);
+        assert_eq!(
+            iceberg_cat_res.steps[0].message,
+            "Iceberg `catalog_uri` must be a valid http:// or https:// URL"
+        );
+        assert_eq!(
+            iceberg_cat_res.steps[0].hint.as_deref(),
+            Some(
+                "Enter an http:// or https:// catalog URI or leave it blank to use the built-in SQL catalog."
+            )
+        );
+
+        // iceberg invalid endpoint
+        let iceberg_ep_req = TestSinkRequest {
+            name: None,
+            kind: "iceberg".to_owned(),
+            object_store_url: Some("s3://synthetic-warehouse/iceberg/".to_owned()),
+            config: json!({
+                "namespace": "claims",
+                "endpoint": "ftp://invalid.example:9000"
+            }),
+            secret_id: None,
+        };
+        let iceberg_ep_res =
+            preflight_sink_probe_for_user(&store, &iceberg_ep_req, ProbePolicy::strict(), false)
+                .await;
+        assert!(iceberg_ep_res.has_fatal);
+        assert_eq!(iceberg_ep_res.steps[0].name, "Configuration");
+        assert_eq!(iceberg_ep_res.steps[0].status, ProbeStepStatus::Fatal);
+        assert_eq!(
+            iceberg_ep_res.steps[0].message,
+            "Iceberg custom `endpoint` must be a valid http:// or https:// URL"
+        );
+        assert_eq!(
+            iceberg_ep_res.steps[0].hint.as_deref(),
+            Some(
+                "Specify an endpoint like https://s3.example.com:9000 or leave blank for default cloud endpoints."
+            )
         );
     }
 }

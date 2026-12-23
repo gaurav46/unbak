@@ -2,6 +2,7 @@
 //! governance enforcement, granular RBAC permissions, NIST PQC (`ML-KEM-768` + `ML-DSA-65`),
 //! envelope-encrypted secret storage, and hash-chained + PQC-signed audit logging.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -172,7 +173,7 @@ fn validate_credential_secret_reference(
     };
     if target_changed && existing_secret_id == Some(secret_id) {
         return Err(ServerError::Forbidden(
-            "changing a connection or sink target host, URL, or connector kind while retaining an existing secret_id requires `keys:manage` permission or a new secret reference"
+            "changing a connection or sink target kind, scheme, host, port, URL, or TLS mode while retaining an existing secret_id requires `keys:manage` permission or a new secret reference"
                 .to_owned(),
         ));
     }
@@ -180,7 +181,7 @@ fn validate_credential_secret_reference(
         && locked_binding != expected_binding
     {
         return Err(ServerError::Forbidden(
-            "attaching a secret_id already bound to another connection or sink target requires `keys:manage` permission"
+            "attaching a secret_id already bound to another connection or sink target (kind, scheme, host, port, and TLS mode must match) requires `keys:manage` permission"
                 .to_owned(),
         ));
     }
@@ -214,7 +215,7 @@ fn validate_credential_secret_reference(
     });
     if bound_to_other_connection || bound_to_other_sink {
         return Err(ServerError::Forbidden(
-            "attaching a secret_id already bound to another connection or sink target requires `keys:manage` permission"
+            "attaching a secret_id already bound to another connection or sink target (kind, scheme, host, port, and TLS mode must match) requires `keys:manage` permission"
                 .to_owned(),
         ));
     }
@@ -879,15 +880,6 @@ fn map_key_error(err: KeyError) -> ServerError {
     }
 }
 
-struct StoredSampleAccess {
-    _id: Uuid,
-    _suggestion_id: Uuid,
-    _accessor_id: Uuid,
-    _reason: String,
-    _audit_entry_id: Uuid,
-    _accessed_at: Timestamp,
-}
-
 #[derive(Debug)]
 struct VerifiedPqcChallenge {
     nonce: [u8; PQC_CHALLENGE_NONCE_BYTES],
@@ -1531,7 +1523,6 @@ struct StoreInner {
     classifications: BTreeMap<Uuid, Vec<ClassificationRecord>>,
     custom_rule_packs: BTreeMap<Uuid, ClassificationRulePackRecord>,
     custom_transform_presets: BTreeMap<Uuid, TransformPresetRecord>,
-    sample_accesses: Vec<StoredSampleAccess>,
     entity_types: Vec<EntityType>,
     policies: BTreeMap<Uuid, Policy>,
     policy_versions: BTreeMap<(Uuid, u32), PolicyVersion>,
@@ -1651,7 +1642,6 @@ impl StoreInner {
             classifications: BTreeMap::new(),
             custom_rule_packs: BTreeMap::new(),
             custom_transform_presets: BTreeMap::new(),
-            sample_accesses: Vec::new(),
             entity_types,
             policies: BTreeMap::new(),
             policy_versions: BTreeMap::new(),
@@ -2456,6 +2446,56 @@ impl StoreInner {
             })
     }
 
+    fn validate_pipeline_write_bindings(
+        &self,
+        connection_id: Uuid,
+        sink_id: Uuid,
+        policy_id: Uuid,
+        policy_version: u32,
+        target_mode: TargetMode,
+    ) -> Result<&Policy> {
+        if !self.connections.contains_key(&connection_id) {
+            return Err(ServerError::NotFound {
+                resource: "connection",
+                id: connection_id.to_string(),
+            });
+        }
+        if !self.sinks.contains_key(&sink_id) {
+            return Err(ServerError::NotFound {
+                resource: "sink",
+                id: sink_id.to_string(),
+            });
+        }
+        let policy = self
+            .policies
+            .get(&policy_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            })?;
+        if policy.archived_at.is_some() {
+            return Err(ServerError::Conflict(format!(
+                "archived policy `{}` cannot be bound to a pipeline",
+                policy.name
+            )));
+        }
+        let pv = self
+            .policy_versions
+            .get(&(policy_id, policy_version))
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "policy_version",
+                id: format!("{policy_id}:v{policy_version}"),
+            })?;
+        if pv.state != PolicyVersionState::Approved {
+            return Err(ServerError::Validation(format!(
+                "pipeline requires an approved policy version (v{policy_version} is {:?})",
+                pv.state
+            )));
+        }
+        validate_policy_bindings(policy, connection_id, sink_id, target_mode)?;
+        Ok(policy)
+    }
+
     fn resolve_pipeline_execution_context(
         &self,
         pipeline_id: Uuid,
@@ -3019,8 +3059,194 @@ impl Default for AuditVerifyCheckpoint {
 #[derive(Default)]
 struct AuditLogState {
     entries: Vec<AuditEntry>,
+    by_actor_id: HashMap<Uuid, Vec<usize>>,
+    by_actor_role: HashMap<String, Vec<usize>>,
+    by_action: BTreeMap<String, Vec<usize>>,
+    by_resource_kind: HashMap<String, Vec<usize>>,
+    by_resource_id: HashMap<String, Vec<usize>>,
+    by_occurred_at: BTreeMap<Timestamp, Vec<usize>>,
     checkpoint: AuditVerifyCheckpoint,
     mutation_epoch: u64,
+}
+
+impl AuditLogState {
+    fn push(&mut self, entry: AuditEntry) {
+        let idx = self.entries.len();
+        if let Some(actor_id) = entry.actor_id {
+            self.by_actor_id.entry(actor_id).or_default().push(idx);
+        }
+        self.by_actor_role
+            .entry(entry.actor_role.to_ascii_lowercase())
+            .or_default()
+            .push(idx);
+        self.by_action
+            .entry(entry.action.clone())
+            .or_default()
+            .push(idx);
+        self.by_resource_kind
+            .entry(entry.resource_kind.to_ascii_lowercase())
+            .or_default()
+            .push(idx);
+        self.by_resource_id
+            .entry(entry.resource_id.to_ascii_lowercase())
+            .or_default()
+            .push(idx);
+        self.by_occurred_at
+            .entry(entry.occurred_at)
+            .or_default()
+            .push(idx);
+        self.entries.push(entry);
+    }
+
+    #[cfg(test)]
+    fn tamper_action(&mut self, index: usize, new_action: &str) {
+        let Some(entry) = self.entries.get_mut(index) else {
+            return;
+        };
+        let old_action = std::mem::replace(&mut entry.action, new_action.to_owned());
+        if old_action != new_action {
+            if let Some(positions) = self.by_action.get_mut(&old_action) {
+                if let Ok(pos) = positions.binary_search(&index) {
+                    positions.remove(pos);
+                }
+                if positions.is_empty() {
+                    self.by_action.remove(&old_action);
+                }
+            }
+            let positions = self.by_action.entry(new_action.to_owned()).or_default();
+            if let Err(insert_at) = positions.binary_search(&index) {
+                positions.insert(insert_at, index);
+            }
+        }
+        self.checkpoint = AuditVerifyCheckpoint::default();
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+    }
+
+    fn update_exact_candidate<'a>(best: &mut Option<Cow<'a, [usize]>>, slice: &'a [usize]) -> bool {
+        if slice.is_empty() {
+            *best = Some(Cow::Borrowed(&[]));
+            return true;
+        }
+        if best.as_ref().is_none_or(|b| slice.len() < b.len()) {
+            *best = Some(Cow::Borrowed(slice));
+        }
+        false
+    }
+
+    fn collect_range_candidates<'a, I>(
+        buckets: I,
+        limit_exclusive: Option<usize>,
+    ) -> Option<Cow<'a, [usize]>>
+    where
+        I: Iterator<Item = &'a Vec<usize>>,
+    {
+        let mut single: Option<&'a [usize]> = None;
+        let mut collected: Option<Vec<usize>> = None;
+        let mut count: usize = 0;
+
+        for positions in buckets {
+            if positions.is_empty() {
+                continue;
+            }
+            count = count.saturating_add(positions.len());
+            if let Some(max) = limit_exclusive
+                && count >= max
+            {
+                return None;
+            }
+            if let Some(ref mut vec) = collected {
+                vec.extend_from_slice(positions);
+            } else if let Some(first) = single.take() {
+                let mut vec = Vec::with_capacity(count);
+                vec.extend_from_slice(first);
+                vec.extend_from_slice(positions);
+                collected = Some(vec);
+            } else {
+                single = Some(positions.as_slice());
+            }
+        }
+
+        if let Some(mut vec) = collected {
+            vec.sort_unstable();
+            Some(Cow::Owned(vec))
+        } else if let Some(slice) = single {
+            Some(Cow::Borrowed(slice))
+        } else {
+            Some(Cow::Borrowed(&[]))
+        }
+    }
+
+    /// Return the smallest sorted candidate index list for normalized filter parameters,
+    /// or `None` when no filters are active (enabling the O(limit) unfiltered slice fast path).
+    fn candidate_indices(&self, params: &AuditListParams) -> Option<Cow<'_, [usize]>> {
+        let mut best: Option<Cow<'_, [usize]>> = None;
+
+        if let Some(actor_id) = params.actor_id {
+            let slice = self
+                .by_actor_id
+                .get(&actor_id)
+                .map_or(&[][..], Vec::as_slice);
+            if Self::update_exact_candidate(&mut best, slice) {
+                return best;
+            }
+        }
+        if let Some(ref actor_role) = params.actor_role {
+            let key = actor_role.to_ascii_lowercase();
+            let slice = self.by_actor_role.get(&key).map_or(&[][..], Vec::as_slice);
+            if Self::update_exact_candidate(&mut best, slice) {
+                return best;
+            }
+        }
+        if let Some(ref resource_kind) = params.resource_kind {
+            let key = resource_kind.to_ascii_lowercase();
+            let slice = self
+                .by_resource_kind
+                .get(&key)
+                .map_or(&[][..], Vec::as_slice);
+            if Self::update_exact_candidate(&mut best, slice) {
+                return best;
+            }
+        }
+        if let Some(ref resource_id) = params.resource_id {
+            let key = resource_id.to_ascii_lowercase();
+            let slice = self.by_resource_id.get(&key).map_or(&[][..], Vec::as_slice);
+            if Self::update_exact_candidate(&mut best, slice) {
+                return best;
+            }
+        }
+
+        if let Some(ref action_prefix) = params.action {
+            let buckets = self
+                .by_action
+                .range::<str, _>((Bound::Included(action_prefix.as_str()), Bound::Unbounded))
+                .take_while(|(action, _)| action.starts_with(action_prefix.as_str()))
+                .map(|(_, positions)| positions);
+            if let Some(candidate) =
+                Self::collect_range_candidates(buckets, best.as_ref().map(|b| b.len()))
+            {
+                if candidate.is_empty() {
+                    return Some(candidate);
+                }
+                best = Some(candidate);
+            }
+        }
+
+        if params.from.is_some() || params.to.is_some() {
+            let lower = params.from.map_or(Bound::Unbounded, Bound::Included);
+            let upper = params.to.map_or(Bound::Unbounded, Bound::Included);
+            let buckets = self
+                .by_occurred_at
+                .range((lower, upper))
+                .map(|(_, positions)| positions);
+            if let Some(candidate) =
+                Self::collect_range_candidates(buckets, best.as_ref().map(|b| b.len()))
+            {
+                best = Some(candidate);
+            }
+        }
+
+        best
+    }
 }
 
 struct AuditQueueItem {
@@ -3089,7 +3315,7 @@ async fn sign_and_push_audit_entry(
         let mut log = audit_log
             .write()
             .map_err(|_| ServerError::Internal("audit log lock poisoned".to_owned()))?;
-        log.entries.push(entry.clone());
+        log.push(entry.clone());
     }
 
     Ok(entry)
@@ -3367,12 +3593,8 @@ impl InMemoryStore {
     /// Test helper: tamper with an audit entry in-place to verify chain tamper detection.
     #[cfg(test)]
     pub(crate) fn tamper_audit_for_test(&self, index: usize, new_action: &str) {
-        if let Ok(mut guard) = self.audit_log.write()
-            && let Some(entry) = guard.entries.get_mut(index)
-        {
-            entry.action = new_action.to_owned();
-            guard.checkpoint = AuditVerifyCheckpoint::default();
-            guard.mutation_epoch = guard.mutation_epoch.wrapping_add(1);
+        if let Ok(mut guard) = self.audit_log.write() {
+            guard.tamper_action(index, new_action);
         }
     }
 
@@ -6657,17 +6879,6 @@ impl MetadataStore for InMemoryStore {
             .await?;
 
         let accessed_at = Timestamp::now();
-        {
-            let mut guard = self.write()?;
-            guard.sample_accesses.push(StoredSampleAccess {
-                _id: Uuid::new_v4(),
-                _suggestion_id: suggestion_id,
-                _accessor_id: actor.id(),
-                _reason: req.reason,
-                _audit_entry_id: audit_entry.id,
-                _accessed_at: accessed_at,
-            });
-        }
 
         Ok(UnmaskSampleResponse {
             sample_id: suggestion_id,
@@ -8238,7 +8449,7 @@ impl MetadataStore for InMemoryStore {
             }
 
             let mut column_samples: BTreeMap<String, ColumnCachedSamples> = BTreeMap::new();
-            let mut unmasked_access_records: Vec<(Uuid, String, usize)> = Vec::new();
+            let mut unmasked_access_records: Vec<(String, usize)> = Vec::new();
             if let Some(sid) = snapshot_id {
                 // Collect and deterministically sort matching suggestions by descending confidence
                 // score, tie-broken by suggestion ID, so sample selection never depends on map order.
@@ -8272,11 +8483,8 @@ impl MetadataStore for InMemoryStore {
                             .cloned()
                             .collect();
                         if !vals.is_empty() {
-                            unmasked_access_records.push((
-                                suggestion.id,
-                                suggestion.column_name.clone(),
-                                vals.len(),
-                            ));
+                            unmasked_access_records
+                                .push((suggestion.column_name.clone(), vals.len()));
                             column_samples.insert(
                                 suggestion.column_name.clone(),
                                 ColumnCachedSamples {
@@ -8319,9 +8527,9 @@ impl MetadataStore for InMemoryStore {
             let reason = req.reason.as_deref().map(str::trim).unwrap_or_default();
             let accessed_columns: Vec<&str> = unmasked_access_records
                 .iter()
-                .map(|(_, col, _)| col.as_str())
+                .map(|(col, _)| col.as_str())
                 .collect();
-            let total_samples: usize = unmasked_access_records.iter().map(|(_, _, n)| *n).sum();
+            let total_samples: usize = unmasked_access_records.iter().map(|(_, n)| *n).sum();
             // Audit metadata records identifiers, counts, and reason — NEVER sample inputs or outputs!
             let audit_entry = self
                 .append_audit_event(AuditEvent {
@@ -8339,20 +8547,6 @@ impl MetadataStore for InMemoryStore {
                 })
                 .await?;
 
-            let accessed_at = Timestamp::now();
-            if !unmasked_access_records.is_empty() {
-                let mut guard = self.write()?;
-                for (suggestion_id, _, _) in unmasked_access_records {
-                    guard.sample_accesses.push(StoredSampleAccess {
-                        _id: Uuid::new_v4(),
-                        _suggestion_id: suggestion_id,
-                        _accessor_id: actor.id(),
-                        _reason: reason.to_owned(),
-                        _audit_entry_id: audit_entry.id,
-                        _accessed_at: accessed_at,
-                    });
-                }
-            }
             Some(audit_entry.id)
         } else {
             None
@@ -8558,45 +8752,13 @@ impl MetadataStore for InMemoryStore {
             None => (None, None, false, None),
         };
         self.audited_write(|guard| {
-            if !guard.connections.contains_key(&req.connection_id) {
-                return Err(ServerError::NotFound {
-                    resource: "connection",
-                    id: req.connection_id.to_string(),
-                });
-            }
-            if !guard.sinks.contains_key(&req.sink_id) {
-                return Err(ServerError::NotFound {
-                    resource: "sink",
-                    id: req.sink_id.to_string(),
-                });
-            }
-            let policy = guard
-                .policies
-                .get(&req.policy_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: req.policy_id.to_string(),
-                })?;
-            if policy.archived_at.is_some() {
-                return Err(ServerError::Conflict(format!(
-                    "archived policy `{}` cannot be bound to a pipeline",
-                    policy.name
-                )));
-            }
-            let pv = guard
-                .policy_versions
-                .get(&(req.policy_id, req.policy_version))
-                .ok_or(ServerError::NotFound {
-                    resource: "policy_version",
-                    id: format!("{}:v{}", req.policy_id, req.policy_version),
-                })?;
-            if pv.state != PolicyVersionState::Approved {
-                return Err(ServerError::Validation(format!(
-                    "pipeline requires an approved policy version (v{} is {:?})",
-                    req.policy_version, pv.state
-                )));
-            }
-            validate_policy_bindings(policy, req.connection_id, req.sink_id, req.target_mode)?;
+            let policy = guard.validate_pipeline_write_bindings(
+                req.connection_id,
+                req.sink_id,
+                req.policy_id,
+                req.policy_version,
+                req.target_mode,
+            )?;
             if guard.pipelines.values().any(|p| p.name == req.name) {
                 return Err(ServerError::Conflict(format!(
                     "pipeline `{}` already exists",
@@ -8695,45 +8857,13 @@ impl MetadataStore for InMemoryStore {
             let target_mode = req.target_mode.unwrap_or(source.target_mode);
             let drift_policy = req.drift_policy.unwrap_or(source.drift_policy);
 
-            if !guard.connections.contains_key(&connection_id) {
-                return Err(ServerError::NotFound {
-                    resource: "connection",
-                    id: connection_id.to_string(),
-                });
-            }
-            if !guard.sinks.contains_key(&sink_id) {
-                return Err(ServerError::NotFound {
-                    resource: "sink",
-                    id: sink_id.to_string(),
-                });
-            }
-            let policy = guard
-                .policies
-                .get(&policy_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: policy_id.to_string(),
-                })?;
-            if policy.archived_at.is_some() {
-                return Err(ServerError::Conflict(format!(
-                    "archived policy `{}` cannot be bound to a pipeline",
-                    policy.name
-                )));
-            }
-            let pv = guard
-                .policy_versions
-                .get(&(policy_id, policy_version))
-                .ok_or(ServerError::NotFound {
-                    resource: "policy_version",
-                    id: format!("{policy_id}:v{policy_version}"),
-                })?;
-            if pv.state != PolicyVersionState::Approved {
-                return Err(ServerError::Validation(format!(
-                    "pipeline requires an approved policy version (v{policy_version} is {:?})",
-                    pv.state
-                )));
-            }
-            validate_policy_bindings(policy, connection_id, sink_id, target_mode)?;
+            guard.validate_pipeline_write_bindings(
+                connection_id,
+                sink_id,
+                policy_id,
+                policy_version,
+                target_mode,
+            )?;
             if guard.pipelines.values().any(|p| p.name == trimmed_name) {
                 return Err(ServerError::Conflict(format!(
                     "pipeline `{trimmed_name}` already exists"
@@ -8977,46 +9107,13 @@ impl MetadataStore for InMemoryStore {
                     },
                 };
 
-            if !guard.connections.contains_key(&next_connection_id) {
-                return Err(ServerError::NotFound {
-                    resource: "connection",
-                    id: next_connection_id.to_string(),
-                });
-            }
-            if !guard.sinks.contains_key(&next_sink_id) {
-                return Err(ServerError::NotFound {
-                    resource: "sink",
-                    id: next_sink_id.to_string(),
-                });
-            }
-            let policy =
-                guard
-                    .policies
-                    .get(&next_policy_id)
-                    .ok_or_else(|| ServerError::NotFound {
-                        resource: "policy",
-                        id: next_policy_id.to_string(),
-                    })?;
-            if policy.archived_at.is_some() {
-                return Err(ServerError::Conflict(format!(
-                    "archived policy `{}` cannot be bound to a pipeline",
-                    policy.name
-                )));
-            }
-            let pv = guard
-                .policy_versions
-                .get(&(next_policy_id, next_policy_version))
-                .ok_or_else(|| ServerError::NotFound {
-                    resource: "policy_version",
-                    id: format!("{next_policy_id}:v{next_policy_version}"),
-                })?;
-            if pv.state != PolicyVersionState::Approved {
-                return Err(ServerError::Validation(format!(
-                    "pipeline requires an approved policy version (v{next_policy_version} is {:?})",
-                    pv.state
-                )));
-            }
-            validate_policy_bindings(policy, next_connection_id, next_sink_id, next_target_mode)?;
+            guard.validate_pipeline_write_bindings(
+                next_connection_id,
+                next_sink_id,
+                next_policy_id,
+                next_policy_version,
+                next_target_mode,
+            )?;
 
             let cleared_to_manual = next_schedule_cron.is_none();
             let updated = Pipeline {
@@ -11212,24 +11309,58 @@ impl MetadataStore for InMemoryStore {
         let (entries, total, has_more, checkpoint, captured_epoch, suffix) = {
             let log = self.audit_read()?;
             let full_total = log.entries.len();
-            let matching: Vec<&AuditEntry> = match params.order {
-                AuditSortOrder::Asc => log
-                    .entries
-                    .iter()
-                    .filter(|entry| matches_audit_filters(entry, &params))
-                    .collect(),
-                AuditSortOrder::Desc => log
-                    .entries
-                    .iter()
-                    .rev()
-                    .filter(|entry| matches_audit_filters(entry, &params))
-                    .collect(),
+            let (entries, total, has_more) = match log.candidate_indices(&params) {
+                None => {
+                    let total = full_total;
+                    let start = offset.min(total);
+                    let end = start.saturating_add(limit).min(total);
+                    let entries = match params.order {
+                        AuditSortOrder::Asc => log.entries[start..end].to_vec(),
+                        AuditSortOrder::Desc => {
+                            let desc_start = total.saturating_sub(end);
+                            let desc_end = total.saturating_sub(start);
+                            log.entries[desc_start..desc_end]
+                                .iter()
+                                .rev()
+                                .cloned()
+                                .collect()
+                        }
+                    };
+                    (entries, total, end < total)
+                }
+                Some(candidates) => {
+                    let mut total: usize = 0;
+                    let mut entries = Vec::with_capacity(limit.min(candidates.len()));
+                    match params.order {
+                        AuditSortOrder::Asc => {
+                            for idx in candidates.iter().copied() {
+                                if let Some(entry) = log.entries.get(idx)
+                                    && matches_audit_filters(entry, &params)
+                                {
+                                    if total >= offset && entries.len() < limit {
+                                        entries.push(entry.clone());
+                                    }
+                                    total = total.saturating_add(1);
+                                }
+                            }
+                        }
+                        AuditSortOrder::Desc => {
+                            for idx in candidates.iter().rev().copied() {
+                                if let Some(entry) = log.entries.get(idx)
+                                    && matches_audit_filters(entry, &params)
+                                {
+                                    if total >= offset && entries.len() < limit {
+                                        entries.push(entry.clone());
+                                    }
+                                    total = total.saturating_add(1);
+                                }
+                            }
+                        }
+                    }
+                    let end = offset.min(total).saturating_add(entries.len());
+                    (entries, total, end < total)
+                }
             };
-            let total = matching.len();
-            let start = offset.min(total);
-            let end = start.saturating_add(limit).min(total);
-            let entries = matching[start..end].iter().map(|e| (*e).clone()).collect();
-            let has_more = end < total;
             let checkpoint = if log.checkpoint.verified_len <= full_total {
                 log.checkpoint.clone()
             } else {
@@ -11325,16 +11456,28 @@ impl MetadataStore for InMemoryStore {
         let params = params.normalized()?;
         let cap = max_rows.clamp(1, MAX_AUDIT_EXPORT_LIMIT);
         let log = self.audit_read()?;
-        let mut entries = Vec::new();
-        let mut total_matching: usize = 0;
-        for entry in &log.entries {
-            if matches_audit_filters(entry, &params) {
-                total_matching = total_matching.saturating_add(1);
-                if entries.len() < cap {
-                    entries.push(entry.clone());
-                }
+        let (entries, total_matching) = match log.candidate_indices(&params) {
+            None => {
+                let total_matching = log.entries.len();
+                let take = cap.min(total_matching);
+                (log.entries[..take].to_vec(), total_matching)
             }
-        }
+            Some(candidates) => {
+                let mut entries = Vec::with_capacity(cap.min(candidates.len()));
+                let mut total_matching: usize = 0;
+                for idx in candidates.iter().copied() {
+                    if let Some(entry) = log.entries.get(idx)
+                        && matches_audit_filters(entry, &params)
+                    {
+                        total_matching = total_matching.saturating_add(1);
+                        if entries.len() < cap {
+                            entries.push(entry.clone());
+                        }
+                    }
+                }
+                (entries, total_matching)
+            }
+        };
         Ok(AuditExportResult {
             truncated: total_matching > entries.len(),
             total_matching: u64::try_from(total_matching).unwrap_or(u64::MAX),
@@ -14361,6 +14504,546 @@ mod tests {
         assert_eq!(after_tamper.total, 2);
         assert!(!after_tamper.chain_valid);
         assert!(!after_tamper.pqc_verified);
+    }
+
+    #[tokio::test]
+    async fn list_audit_unfiltered_fast_path_pagination_and_export_bounds() {
+        let store = InMemoryStore::new();
+
+        // Empty log: Asc, Desc, out-of-bounds offset, and export must not underflow.
+        for order in [AuditSortOrder::Asc, AuditSortOrder::Desc] {
+            for offset in [0, 10] {
+                let page = store
+                    .list_audit(AuditListParams {
+                        limit: Some(5),
+                        offset: Some(offset),
+                        order,
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("empty list_audit");
+                assert!(page.chain_valid);
+                assert!(page.pqc_verified);
+                assert_eq!(page.total, 0);
+                assert!(!page.has_more);
+                assert!(page.entries.is_empty());
+            }
+        }
+        let empty_export = store
+            .list_audit_export(AuditListParams::default(), 5)
+            .await
+            .expect("empty export");
+        assert_eq!(empty_export.total_matching, 0);
+        assert!(!empty_export.truncated);
+        assert!(empty_export.entries.is_empty());
+
+        // Populate 7 entries and verify unfiltered Asc, Desc, whitespace-only filters, and export.
+        let actor = Uuid::new_v4();
+        for idx in 1..=7 {
+            store
+                .append_audit(AuditEvent {
+                    actor_id: Some(actor),
+                    actor_role: "admin".to_owned(),
+                    action: format!("policy.step.{idx}"),
+                    resource_kind: "policy".to_owned(),
+                    resource_id: format!("pol-{idx}"),
+                    metadata: json!({ "idx": idx }),
+                })
+                .await
+                .expect("append audit");
+        }
+
+        // Asc: middle page, partial last page, offset == total, offset > total.
+        let asc_mid = store
+            .list_audit(AuditListParams {
+                limit: Some(3),
+                offset: Some(2),
+                order: AuditSortOrder::Asc,
+                // Whitespace-only filters normalize to None and use the unfiltered fast path.
+                actor_role: Some("   ".to_owned()),
+                action: Some("\t".to_owned()),
+                resource_kind: Some(" ".to_owned()),
+                resource_id: Some("".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("asc mid");
+        assert_eq!(asc_mid.total, 7);
+        assert!(asc_mid.has_more);
+        assert_eq!(
+            asc_mid.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![3, 4, 5]
+        );
+
+        let asc_tail = store
+            .list_audit(AuditListParams {
+                limit: Some(3),
+                offset: Some(6),
+                order: AuditSortOrder::Asc,
+                ..Default::default()
+            })
+            .await
+            .expect("asc tail");
+        assert_eq!(asc_tail.total, 7);
+        assert!(!asc_tail.has_more);
+        assert_eq!(
+            asc_tail.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![7]
+        );
+
+        // Desc: first page, middle page, partial last page, offset == total, offset > total.
+        let desc_mid = store
+            .list_audit(AuditListParams {
+                limit: Some(3),
+                offset: Some(2),
+                order: AuditSortOrder::Desc,
+                ..Default::default()
+            })
+            .await
+            .expect("desc mid");
+        assert_eq!(desc_mid.total, 7);
+        assert!(desc_mid.has_more);
+        assert_eq!(
+            desc_mid.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![5, 4, 3]
+        );
+
+        let desc_tail = store
+            .list_audit(AuditListParams {
+                limit: Some(3),
+                offset: Some(5),
+                order: AuditSortOrder::Desc,
+                ..Default::default()
+            })
+            .await
+            .expect("desc tail");
+        assert_eq!(desc_tail.total, 7);
+        assert!(!desc_tail.has_more);
+        assert_eq!(
+            desc_tail.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+
+        for offset in [7, 100] {
+            for order in [AuditSortOrder::Asc, AuditSortOrder::Desc] {
+                let past_end = store
+                    .list_audit(AuditListParams {
+                        limit: Some(3),
+                        offset: Some(offset),
+                        order,
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("past end");
+                assert_eq!(past_end.total, 7);
+                assert!(!past_end.has_more);
+                assert!(past_end.entries.is_empty());
+            }
+        }
+
+        // Unfiltered export truncation counts: cap < total, cap == total, cap > total.
+        let export_trunc = store
+            .list_audit_export(AuditListParams::default(), 4)
+            .await
+            .expect("export truncated");
+        assert_eq!(export_trunc.total_matching, 7);
+        assert!(export_trunc.truncated);
+        assert_eq!(
+            export_trunc
+                .entries
+                .iter()
+                .map(|e| e.seq)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+
+        let export_exact = store
+            .list_audit_export(AuditListParams::default(), 7)
+            .await
+            .expect("export exact");
+        assert_eq!(export_exact.total_matching, 7);
+        assert!(!export_exact.truncated);
+        assert_eq!(export_exact.entries.len(), 7);
+
+        let export_over = store
+            .list_audit_export(AuditListParams::default(), 20)
+            .await
+            .expect("export over");
+        assert_eq!(export_over.total_matching, 7);
+        assert!(!export_over.truncated);
+        assert_eq!(export_over.entries.len(), 7);
+    }
+
+    #[tokio::test]
+    async fn list_audit_secondary_indexes_match_linear_filter_parity() {
+        let store = InMemoryStore::new();
+        let actor_a = Uuid::new_v4();
+        let actor_b = Uuid::new_v4();
+        let actor_missing = Uuid::new_v4();
+
+        // Seed entries with mixed-case roles/kinds/ids, case-sensitive action prefixes,
+        // anonymous (actor_id = None) events, and non-monotonic occurred_at timestamps
+        // (simulating wall-clock adjustments and duplicate timestamps).
+        let base_ts = Timestamp::from_second(1_700_000_000).expect("valid base timestamp");
+        let specs = [
+            (
+                Some(actor_a),
+                "Admin",
+                "policy.approve",
+                "Policy",
+                "Pol-1",
+                20_i64,
+            ),
+            (
+                Some(actor_b),
+                "Data_Steward",
+                "doc.upsert",
+                "DOC",
+                "dbo.Patients",
+                5,
+            ),
+            (
+                Some(actor_a),
+                "ADMIN",
+                "policy.create",
+                "policy",
+                "pol-2",
+                20,
+            ),
+            (
+                None,
+                "Anonymous",
+                "auth.login.failed",
+                "Session",
+                "sess-9",
+                10,
+            ),
+            (
+                Some(actor_b),
+                "data_steward",
+                "Policy.Approve",
+                "Policy",
+                "POL-1",
+                30,
+            ),
+            (Some(actor_a), "admin", "policy_other", "Run", "run-42", 1),
+            (
+                Some(actor_b),
+                "Admin",
+                "policy.version.submit",
+                "policy",
+                "pol-2",
+                10,
+            ),
+            (
+                None,
+                "anonymous",
+                "auth.login.locked",
+                "session",
+                "SESS-9",
+                15,
+            ),
+        ];
+
+        {
+            let mut log = store.audit_write().expect("audit write");
+            for (idx, (actor_id, role, action, kind, res_id, ts_offset)) in
+                specs.into_iter().enumerate()
+            {
+                let seq = u64::try_from(idx + 1).expect("seq");
+                log.push(AuditEntry {
+                    seq,
+                    id: Uuid::new_v4(),
+                    occurred_at: base_ts + SignedDuration::from_secs(ts_offset),
+                    actor_id,
+                    actor_role: role.to_owned(),
+                    action: action.to_owned(),
+                    resource_kind: kind.to_owned(),
+                    resource_id: res_id.to_owned(),
+                    metadata: json!({ "seq": seq }),
+                    prev_hash: GENESIS_PREV_HASH.to_owned(),
+                    entry_hash: format!("hash-{seq}"),
+                    pqc_key_id: None,
+                    pqc_algorithm: None,
+                    pqc_signature_b64: None,
+                });
+            }
+        }
+
+        let all_entries: Vec<AuditEntry> = store.audit_read().expect("audit read").entries.clone();
+
+        let filter_cases: Vec<AuditListParams> = vec![
+            // Unfiltered
+            AuditListParams::default(),
+            // Single filters
+            AuditListParams {
+                actor_id: Some(actor_a),
+                ..Default::default()
+            },
+            AuditListParams {
+                actor_id: Some(actor_missing),
+                ..Default::default()
+            },
+            AuditListParams {
+                actor_role: Some("admin".to_owned()),
+                ..Default::default()
+            },
+            AuditListParams {
+                actor_role: Some("ANONYMOUS".to_owned()),
+                ..Default::default()
+            },
+            AuditListParams {
+                actor_role: Some("nonexistent".to_owned()),
+                ..Default::default()
+            },
+            AuditListParams {
+                action: Some("policy.".to_owned()),
+                ..Default::default()
+            },
+            AuditListParams {
+                action: Some("Policy.".to_owned()),
+                ..Default::default()
+            },
+            AuditListParams {
+                action: Some("POLICY.".to_owned()),
+                ..Default::default()
+            },
+            AuditListParams {
+                action: Some("auth.login.".to_owned()),
+                ..Default::default()
+            },
+            AuditListParams {
+                resource_kind: Some("POLICY".to_owned()),
+                ..Default::default()
+            },
+            AuditListParams {
+                resource_id: Some("pol-1".to_owned()),
+                ..Default::default()
+            },
+            AuditListParams {
+                resource_id: Some("DBO.PATIENTS".to_owned()),
+                ..Default::default()
+            },
+            // Time bounds (including non-monotonic timestamps)
+            AuditListParams {
+                from: Some(base_ts + SignedDuration::from_secs(10)),
+                ..Default::default()
+            },
+            AuditListParams {
+                to: Some(base_ts + SignedDuration::from_secs(15)),
+                ..Default::default()
+            },
+            AuditListParams {
+                from: Some(base_ts + SignedDuration::from_secs(10)),
+                to: Some(base_ts + SignedDuration::from_secs(20)),
+                ..Default::default()
+            },
+            AuditListParams {
+                from: Some(base_ts + SignedDuration::from_secs(100)),
+                to: Some(base_ts + SignedDuration::from_secs(200)),
+                ..Default::default()
+            },
+            // Combined filters (including selective exact + broad range, and empty intersection)
+            AuditListParams {
+                actor_id: Some(actor_a),
+                actor_role: Some("ADMIN".to_owned()),
+                action: Some("policy.".to_owned()),
+                ..Default::default()
+            },
+            AuditListParams {
+                actor_role: Some("admin".to_owned()),
+                resource_kind: Some("policy".to_owned()),
+                resource_id: Some("POL-2".to_owned()),
+                from: Some(base_ts + SignedDuration::from_secs(10)),
+                to: Some(base_ts + SignedDuration::from_secs(20)),
+                ..Default::default()
+            },
+            AuditListParams {
+                actor_id: Some(actor_a),
+                resource_id: Some("dbo.patients".to_owned()),
+                ..Default::default()
+            },
+            AuditListParams {
+                action: Some("policy.".to_owned()),
+                from: Some(base_ts + SignedDuration::from_secs(10)),
+                to: Some(base_ts + SignedDuration::from_secs(25)),
+                ..Default::default()
+            },
+            AuditListParams {
+                actor_role: Some("anonymous".to_owned()),
+                action: Some("auth.".to_owned()),
+                resource_kind: Some("SESSION".to_owned()),
+                resource_id: Some("sess-9".to_owned()),
+                from: Some(base_ts + SignedDuration::from_secs(10)),
+                to: Some(base_ts + SignedDuration::from_secs(15)),
+                ..Default::default()
+            },
+        ];
+
+        for base_case in filter_cases {
+            let normalized = base_case.normalized().expect("normalize");
+            let expected_asc: Vec<&AuditEntry> = all_entries
+                .iter()
+                .filter(|entry| matches_audit_filters(entry, &normalized))
+                .collect();
+            let expected_desc: Vec<&AuditEntry> = all_entries
+                .iter()
+                .rev()
+                .filter(|entry| matches_audit_filters(entry, &normalized))
+                .collect();
+
+            for (order, expected) in [
+                (AuditSortOrder::Asc, &expected_asc),
+                (AuditSortOrder::Desc, &expected_desc),
+            ] {
+                for (limit, offset) in [(1, 0), (2, 0), (2, 1), (2, 2), (10, 0), (3, 10)] {
+                    let mut query = base_case.clone();
+                    query.order = order;
+                    query.limit = Some(limit);
+                    query.offset = Some(offset);
+
+                    let actual = store.list_audit(query).await.expect("list_audit");
+                    let start = offset.min(expected.len());
+                    let end = start.saturating_add(limit).min(expected.len());
+                    let expected_seqs: Vec<u64> =
+                        expected[start..end].iter().map(|e| e.seq).collect();
+                    let actual_seqs: Vec<u64> = actual.entries.iter().map(|e| e.seq).collect();
+
+                    assert_eq!(
+                        actual.total,
+                        u64::try_from(expected.len()).unwrap_or(u64::MAX),
+                        "total mismatch for {base_case:?} order={order:?}"
+                    );
+                    assert_eq!(
+                        actual.has_more,
+                        end < expected.len(),
+                        "has_more mismatch for {base_case:?} order={order:?} limit={limit} offset={offset}"
+                    );
+                    assert_eq!(
+                        actual_seqs, expected_seqs,
+                        "entries mismatch for {base_case:?} order={order:?} limit={limit} offset={offset}"
+                    );
+                }
+            }
+
+            // Verify list_audit_export parity and truncation across caps.
+            for cap in [1, 2, 10] {
+                let mut query = base_case.clone();
+                query.order = AuditSortOrder::Desc; // export must always stay Asc
+                let exported = store
+                    .list_audit_export(query, cap)
+                    .await
+                    .expect("list_audit_export");
+                let expected_take = cap.min(expected_asc.len());
+                let expected_seqs: Vec<u64> = expected_asc[..expected_take]
+                    .iter()
+                    .map(|e| e.seq)
+                    .collect();
+                let actual_seqs: Vec<u64> = exported.entries.iter().map(|e| e.seq).collect();
+
+                assert_eq!(
+                    exported.total_matching,
+                    u64::try_from(expected_asc.len()).unwrap_or(u64::MAX),
+                    "export total_matching mismatch for {base_case:?}"
+                );
+                assert_eq!(
+                    exported.truncated,
+                    expected_asc.len() > expected_take,
+                    "export truncated mismatch for {base_case:?} cap={cap}"
+                );
+                assert_eq!(
+                    actual_seqs, expected_seqs,
+                    "export entries mismatch for {base_case:?} cap={cap}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tamper_audit_for_test_keeps_action_index_aligned() {
+        let store = InMemoryStore::new();
+        let actor = Uuid::new_v4();
+
+        let e1 = store
+            .append_audit(AuditEvent {
+                actor_id: Some(actor),
+                actor_role: "admin".to_owned(),
+                action: "policy.approve".to_owned(),
+                resource_kind: "policy".to_owned(),
+                resource_id: "pol-1".to_owned(),
+                metadata: json!({}),
+            })
+            .await
+            .expect("append e1");
+        let e2 = store
+            .append_audit(AuditEvent {
+                actor_id: Some(actor),
+                actor_role: "admin".to_owned(),
+                action: "policy.create".to_owned(),
+                resource_kind: "policy".to_owned(),
+                resource_id: "pol-2".to_owned(),
+                metadata: json!({}),
+            })
+            .await
+            .expect("append e2");
+
+        // Tamper e1's action to a new prefix.
+        store.tamper_audit_for_test(0, "tampered.action");
+
+        let policy_after = store
+            .list_audit(AuditListParams {
+                action: Some("policy.".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("policy query after tamper");
+        assert!(!policy_after.chain_valid);
+        assert!(!policy_after.pqc_verified);
+        assert_eq!(policy_after.total, 1);
+        assert_eq!(policy_after.entries.len(), 1);
+        assert_eq!(policy_after.entries[0].id, e2.id);
+
+        let tampered_after = store
+            .list_audit(AuditListParams {
+                action: Some("tampered.".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("tampered query after tamper");
+        assert!(!tampered_after.chain_valid);
+        assert!(!tampered_after.pqc_verified);
+        assert_eq!(tampered_after.total, 1);
+        assert_eq!(tampered_after.entries.len(), 1);
+        assert_eq!(tampered_after.entries[0].id, e1.id);
+
+        let tampered_export = store
+            .list_audit_export(
+                AuditListParams {
+                    action: Some("tampered.".to_owned()),
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .expect("tampered export");
+        assert_eq!(tampered_export.total_matching, 1);
+        assert!(!tampered_export.truncated);
+        assert_eq!(tampered_export.entries[0].id, e1.id);
+
+        // Moving e1 back to "policy.approve" restores sorted seq ordering in the action index.
+        store.tamper_audit_for_test(0, "policy.approve");
+        let restored = store
+            .list_audit(AuditListParams {
+                action: Some("policy.".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("policy query after restore");
+        assert_eq!(restored.total, 2);
+        assert_eq!(
+            restored.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![e1.seq, e2.seq]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -24310,6 +24993,187 @@ mod tests {
                 .expect("reaped job retained");
             assert_eq!(reaped.job.status, ProbeJobStatus::Failed);
             assert!(reaped.job.finished_at.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_secret_binding_blocks_scheme_port_and_sslmode_downgrade_without_keys_manage()
+     {
+        let store = InMemoryStore::new();
+        let admin = mk_user(&store, "admin-bind", vec![Role::Admin]).await;
+        let op = mk_user(&store, "op-bind", vec![Role::Operator]).await;
+
+        let ch_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "ch-tls-cred".to_owned(),
+                    purpose: "sink_credential".to_owned(),
+                    kek_id: Some("kek-synthetic-01".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create ch secret");
+        let pg_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "pg-tls-cred".to_owned(),
+                    purpose: "connection_credential".to_owned(),
+                    kek_id: Some("kek-synthetic-01".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create pg secret");
+
+        let ch_sink = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "ch-tls-sink".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({"url": "https://127.0.0.1:8443", "database": "default"}),
+                    secret_id: Some(ch_secret.id),
+                },
+            )
+            .await
+            .expect("create ch sink");
+        let pg_conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "pg-tls-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({
+                        "host": "127.0.0.1",
+                        "port": 5432,
+                        "database": "app",
+                        "sslmode": "verify-full"
+                    }),
+                    secret_id: Some(pg_secret.id),
+                },
+            )
+            .await
+            .expect("create pg conn");
+
+        // Operator without keys:manage cannot create a downgraded ClickHouse sink reusing ch_secret.
+        let err = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "ch-downgraded".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({"url": "http://127.0.0.1:9999", "database": "default"}),
+                    secret_id: Some(ch_secret.id),
+                },
+            )
+            .await
+            .expect_err("operator must not downgrade clickhouse scheme/port");
+        assert!(matches!(err, ServerError::Forbidden(_)), "{err:?}");
+
+        // Operator cannot update ClickHouse sink to another port or cleartext HTTP while retaining secret_id.
+        let err = store
+            .update_sink(
+                &op,
+                ch_sink.id,
+                UpdateSinkRequest {
+                    name: None,
+                    kind: None,
+                    object_store_url: None,
+                    config: Some(json!({"url": "http://127.0.0.1:8443", "database": "default"})),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect_err("operator must not downgrade saved clickhouse sink");
+        assert!(matches!(err, ServerError::Forbidden(_)), "{err:?}");
+
+        // Operator cannot mutate PostgreSQL port or sslmode while retaining secret_id.
+        for bad_cfg in [
+            json!({"host": "127.0.0.1", "port": 9999, "database": "app", "sslmode": "verify-full"}),
+            json!({"host": "127.0.0.1", "port": "9999", "database": "app", "sslmode": "verify-full"}),
+            json!({"host": "127.0.0.1", "port": 5432, "database": "app", "sslmode": "disable"}),
+            json!({"host": "127.0.0.1", "port": 5432, "database": "app", "sslmode": "prefer"}),
+        ] {
+            let err = store
+                .update_connection(
+                    &op,
+                    pg_conn.id,
+                    UpdateConnectionRequest {
+                        name: None,
+                        kind: None,
+                        config: Some(bad_cfg.clone()),
+                        secret_id: None,
+                    },
+                )
+                .await
+                .expect_err("operator must not weaken postgres port or sslmode");
+            assert!(
+                matches!(err, ServerError::Forbidden(_)),
+                "expected Forbidden for {bad_cfg}: {err:?}"
+            );
+        }
+
+        // Operator CAN update non-security metadata while preserving host, port, and sslmode.
+        let updated = store
+            .update_connection(
+                &op,
+                pg_conn.id,
+                UpdateConnectionRequest {
+                    name: Some("pg-tls-conn-renamed".to_owned()),
+                    kind: None,
+                    config: Some(json!({
+                        "host": "127.0.0.1",
+                        "port": "5432",
+                        "database": "app_v2",
+                        "sslmode": "VERIFY-FULL"
+                    })),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("operator metadata update should succeed");
+        assert_eq!(updated.name, "pg-tls-conn-renamed");
+        assert_eq!(updated.secret_id, Some(pg_secret.id));
+
+        // Admin with keys:manage CAN migrate port/sslmode and refresh bound_target.
+        let migrated = store
+            .update_connection(
+                &admin,
+                pg_conn.id,
+                UpdateConnectionRequest {
+                    name: None,
+                    kind: None,
+                    config: Some(json!({
+                        "host": "127.0.0.1",
+                        "port": 6432,
+                        "database": "app_v2",
+                        "sslmode": "require"
+                    })),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("admin migration should succeed");
+        assert_eq!(migrated.secret_id, Some(pg_secret.id));
+        {
+            let guard = store.read().expect("read lock");
+            let stored = guard.secrets.get(&pg_secret.id).expect("pg secret");
+            assert_eq!(
+                stored
+                    .bound_target
+                    .as_ref()
+                    .map(|b| b.primary_target.as_str()),
+                Some("127.0.0.1:6432|sslmode=require")
+            );
         }
     }
 }

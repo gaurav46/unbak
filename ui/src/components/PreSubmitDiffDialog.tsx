@@ -1,6 +1,6 @@
 import { useId, useMemo, useRef } from 'react';
 import { GitCompare, Send, X } from 'lucide-react';
-import { usePolicyVersion, usePolicyVersionSummaries } from '../api/hooks';
+import { usePolicyVersion } from '../api/hooks';
 import type { Policy, PolicyVersion } from '../api/types';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
 import { ActionButton, OutlinedButton } from './FormControls';
@@ -32,53 +32,31 @@ export function PreSubmitDiffDialog({
   const descriptionId = useId();
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
 
-  // Backward compatibility: if the server omitted `latest_approved_version`, look up versions
-  // to locate the last approved version before falling back to `candidate.version - 1`.
-  const needsVersionsFallback =
-    open && policy.latest_approved_version === undefined && candidate.version > 1;
-  const versionsQuery = usePolicyVersionSummaries(needsVersionsFallback ? policy.id : null);
-
   const baselineInfo = useMemo<{ version: number | null; isApproved: boolean }>(() => {
     const serverApproved = policy.latest_approved_version;
     if (serverApproved != null && serverApproved > 0 && serverApproved < candidate.version) {
       return { version: serverApproved, isApproved: true };
     }
-    if (needsVersionsFallback && versionsQuery.data) {
-      const approved = versionsQuery.data.find(
-        (v) => v.state === 'approved' && v.version < candidate.version,
-      );
-      if (approved) {
-        return { version: approved.version, isApproved: true };
-      }
-    }
     if (candidate.version > 1) {
       return { version: candidate.version - 1, isApproved: false };
     }
     return { version: null, isApproved: false };
-  }, [
-    policy.latest_approved_version,
-    candidate.version,
-    needsVersionsFallback,
-    versionsQuery.data,
-  ]);
+  }, [policy.latest_approved_version, candidate.version]);
 
-  const shouldFetchBaselineExport =
-    open && baselineInfo.version !== null && (!needsVersionsFallback || !versionsQuery.isLoading);
+  const shouldFetchBaselineExport = open && baselineInfo.version !== null;
 
   const baselineExportQuery = usePolicyVersion(
     policy.id,
     shouldFetchBaselineExport ? baselineInfo.version : null,
   );
 
-  const baselineDefinition = baselineExportQuery.data?.version.definition;
+  const baselineDefinition = shouldFetchBaselineExport
+    ? baselineExportQuery.data?.version.definition
+    : undefined;
 
-  const isLoadingBaseline =
-    (needsVersionsFallback && versionsQuery.isLoading) ||
-    (shouldFetchBaselineExport && baselineExportQuery.isLoading);
+  const isLoadingBaseline = shouldFetchBaselineExport && baselineExportQuery.isLoading;
 
-  const baselineError =
-    (needsVersionsFallback ? versionsQuery.error : null) ??
-    (shouldFetchBaselineExport ? baselineExportQuery.error : null);
+  const baselineError = shouldFetchBaselineExport ? baselineExportQuery.error : null;
 
   const diffEntries = useMemo(
     () =>
@@ -151,10 +129,9 @@ export function PreSubmitDiffDialog({
             error={baselineError}
             title="Unable to load baseline version for diff preview."
             onRetry={() => {
-              if (needsVersionsFallback) void versionsQuery.refetch();
-              if (shouldFetchBaselineExport) void baselineExportQuery.refetch();
+              void baselineExportQuery.refetch();
             }}
-            isRetrying={versionsQuery.isFetching || baselineExportQuery.isFetching}
+            isRetrying={baselineExportQuery.isFetching}
           />
         ) : (
           <>

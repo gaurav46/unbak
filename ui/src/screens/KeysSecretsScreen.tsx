@@ -90,7 +90,7 @@ export function KeysSecretsScreen() {
 
   const handleCopySecretId = useCallback(
     (secret: Pick<SecretRef, 'id' | 'name'>) => {
-      copySecretValue(secret.id);
+      void copySecretValue(secret.id);
       setCreatedSecretBanner(null);
       setStatusMessage(`Copied secret ID for "${secret.name}" (${secret.id}).`);
     },
