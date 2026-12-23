@@ -282,6 +282,160 @@ pub fn read_range_checked<R: BakReadAt + ?Sized>(
     })
 }
 
+/// A single byte range `(offset, len)` to be coalesced into bounded physical disk reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadRange {
+    /// Byte offset from the start of the backup input.
+    pub offset: u64,
+    /// Byte length of the range.
+    pub len: usize,
+}
+
+/// A coalesced physical byte span covering a contiguous subslice `[first_item..end_item)` of
+/// sorted input [`ReadRange`] entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoalescedSpan {
+    /// Byte offset of the first byte in the coalesced span.
+    pub offset: u64,
+    /// Total byte length of the coalesced span (including any bridged gaps up to `max_gap_bytes`).
+    pub len: usize,
+    /// Zero-based index of the first input item covered by this span.
+    pub first_item: usize,
+    /// Exclusive zero-based index after the last input item covered by this span.
+    pub end_item: usize,
+}
+
+/// Compute the next bounded [`CoalescedSpan`] starting at `start_idx` over `count` items produced by
+/// `range_at` without allocating intermediate vectors.
+///
+/// Adjacent items `prev` and `next` are merged into the same span when:
+/// 1. `next.offset >= prev_end` (sorted non-overlapping; unsorted or overlapping ranges start a new
+///    span defensively),
+/// 2. the inter-range gap `next.offset - prev_end <= max_gap_bytes`, and
+/// 3. the combined span length `next_end - span_start <= max_span_bytes`.
+///
+/// A single item whose own `len > max_span_bytes` is still returned as a 1-item span so callers
+/// never split or drop an atomic chunk or page request.
+///
+/// # Errors
+/// Returns [`BakError::Overflow`] if any range `offset + len` overflows `u64` or a combined span
+/// length overflows `usize`.
+pub(crate) fn next_coalesced_span_by<F>(
+    count: usize,
+    start_idx: usize,
+    max_gap_bytes: u64,
+    max_span_bytes: usize,
+    range_at: F,
+) -> BakResult<Option<CoalescedSpan>>
+where
+    F: Fn(usize) -> BakResult<ReadRange>,
+{
+    if start_idx >= count {
+        return Ok(None);
+    }
+
+    let first = range_at(start_idx)?;
+    let first_len_u64 = u64::try_from(first.len).map_err(|_| BakError::Overflow {
+        context: "coalesce_first_len",
+    })?;
+    let span_start = first.offset;
+    let mut span_end = span_start
+        .checked_add(first_len_u64)
+        .ok_or(BakError::Overflow {
+            context: "coalesce_first_end",
+        })?;
+    let mut span_len = first.len;
+    let mut end_item = start_idx + 1;
+
+    while end_item < count {
+        let next = range_at(end_item)?;
+        let Some(gap) = next.offset.checked_sub(span_end) else {
+            break;
+        };
+        if gap > max_gap_bytes {
+            break;
+        }
+        let next_len_u64 = u64::try_from(next.len).map_err(|_| BakError::Overflow {
+            context: "coalesce_next_len",
+        })?;
+        let next_end = next
+            .offset
+            .checked_add(next_len_u64)
+            .ok_or(BakError::Overflow {
+                context: "coalesce_next_end",
+            })?;
+        let combined_len_u64 = next_end.checked_sub(span_start).ok_or(BakError::Overflow {
+            context: "coalesce_combined_len",
+        })?;
+        let Ok(combined_len) = usize::try_from(combined_len_u64) else {
+            break;
+        };
+        if combined_len > max_span_bytes {
+            break;
+        }
+        span_end = next_end;
+        span_len = combined_len;
+        end_item += 1;
+    }
+
+    Ok(Some(CoalescedSpan {
+        offset: span_start,
+        len: span_len,
+        first_item: start_idx,
+        end_item,
+    }))
+}
+
+/// Compute the maximum [`CoalescedSpan::len`] across `count` items without allocating.
+///
+/// # Errors
+/// Returns [`BakError::Overflow`] if any range overflows `u64`.
+pub(crate) fn max_coalesced_span_len_by<F>(
+    count: usize,
+    max_gap_bytes: u64,
+    max_span_bytes: usize,
+    range_at: F,
+) -> BakResult<usize>
+where
+    F: Fn(usize) -> BakResult<ReadRange>,
+{
+    let mut idx = 0usize;
+    let mut max_len = 0usize;
+    while let Some(span) =
+        next_coalesced_span_by(count, idx, max_gap_bytes, max_span_bytes, &range_at)?
+    {
+        max_len = max_len.max(span.len);
+        idx = span.end_item;
+    }
+    Ok(max_len)
+}
+
+/// Group sorted `(offset, len)` ranges into bounded [`CoalescedSpan`]s when adjacent ranges are
+/// separated by at most `max_gap_bytes` and the combined span length stays within
+/// `max_span_bytes`.
+///
+/// # Errors
+/// Returns [`BakError::Overflow`] if any range `offset + len` overflows `u64`.
+pub fn coalesce_read_ranges(
+    ranges: &[ReadRange],
+    max_gap_bytes: u64,
+    max_span_bytes: usize,
+) -> BakResult<Vec<CoalescedSpan>> {
+    let mut spans = Vec::new();
+    let mut idx = 0usize;
+    while let Some(span) =
+        next_coalesced_span_by(ranges.len(), idx, max_gap_bytes, max_span_bytes, |i| {
+            ranges.get(i).copied().ok_or(BakError::Overflow {
+                context: "coalesce_range_index",
+            })
+        })?
+    {
+        spans.push(span);
+        idx = span.end_item;
+    }
+    Ok(spans)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,5 +557,110 @@ mod tests {
         assert!(matches!(err, BakError::Core(CoreError::Io(_))));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coalesce_read_ranges_merges_within_gap_and_span_cap() {
+        assert_eq!(
+            coalesce_read_ranges(&[], 28, 1024).expect("empty"),
+            Vec::new()
+        );
+
+        let ranges = [
+            ReadRange {
+                offset: 100,
+                len: 50,
+            },
+            // Gap of 28 bytes (exact threshold): 100..228 = 128 bytes <= 200.
+            ReadRange {
+                offset: 178,
+                len: 50,
+            },
+            // Gap of 29 bytes (> 28): must start a new span.
+            ReadRange {
+                offset: 257,
+                len: 60,
+            },
+            // Gap of 0 bytes, combined 60 + 60 = 120 <= 200: merges.
+            ReadRange {
+                offset: 317,
+                len: 60,
+            },
+            // Gap of 0 bytes, combined 120 + 90 = 210 > 200: must start a new span.
+            ReadRange {
+                offset: 377,
+                len: 90,
+            },
+        ];
+
+        let spans = coalesce_read_ranges(&ranges, 28, 200).expect("coalesce");
+        assert_eq!(
+            spans,
+            vec![
+                CoalescedSpan {
+                    offset: 100,
+                    len: 128,
+                    first_item: 0,
+                    end_item: 2,
+                },
+                CoalescedSpan {
+                    offset: 257,
+                    len: 120,
+                    first_item: 2,
+                    end_item: 4,
+                },
+                CoalescedSpan {
+                    offset: 377,
+                    len: 90,
+                    first_item: 4,
+                    end_item: 5,
+                },
+            ]
+        );
+
+        let max_len =
+            max_coalesced_span_len_by(ranges.len(), 28, 200, |i| Ok(ranges[i])).expect("max_len");
+        assert_eq!(max_len, 128);
+    }
+
+    #[test]
+    fn coalesce_read_ranges_handles_oversized_unsorted_and_overflow() {
+        // Single item larger than cap is preserved as a 1-item span; unsorted item starts a new span.
+        let ranges = [
+            ReadRange {
+                offset: 500,
+                len: 300,
+            },
+            ReadRange {
+                offset: 100,
+                len: 40,
+            },
+        ];
+        let spans = coalesce_read_ranges(&ranges, 0, 128).expect("oversized+unsorted");
+        assert_eq!(
+            spans,
+            vec![
+                CoalescedSpan {
+                    offset: 500,
+                    len: 300,
+                    first_item: 0,
+                    end_item: 1,
+                },
+                CoalescedSpan {
+                    offset: 100,
+                    len: 40,
+                    first_item: 1,
+                    end_item: 2,
+                },
+            ]
+        );
+
+        // Overflowing offset + len returns BakError::Overflow.
+        let oob = [ReadRange {
+            offset: u64::MAX - 4,
+            len: 16,
+        }];
+        let err = coalesce_read_ranges(&oob, 0, 1024).expect_err("must overflow");
+        assert!(matches!(err, BakError::Overflow { .. }));
     }
 }

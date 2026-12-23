@@ -651,15 +651,16 @@ fn render_expr_sql(expr: &PredicateExpr, table_name: &str) -> PgResult<String> {
             values,
             negated,
         } => {
-            if values.is_empty() {
+            let literals = values.values();
+            if literals.is_empty() {
                 return Err(PgSourceError::InvalidPredicate {
                     table: table_name.to_owned(),
                     reason: "IN / NOT IN predicate list must not be empty".to_owned(),
                 });
             }
             let col = quote_ident(column)?;
-            let mut rendered = Vec::with_capacity(values.len());
-            for val in values {
+            let mut rendered = Vec::with_capacity(literals.len());
+            for val in literals {
                 rendered.push(render_literal_sql(val, table_name)?);
             }
             let kw = if *negated { "NOT IN" } else { "IN" };
@@ -859,13 +860,29 @@ mod tests {
     fn render_expr_sql_rejects_empty_in_list() {
         let expr = PredicateExpr::InList {
             column: "patient_id".to_owned(),
-            values: vec![],
+            values: unbak_policy::CompiledInList::new(vec![]),
             negated: false,
         };
         assert!(matches!(
             render_expr_sql(&expr, "public.patients"),
             Err(PgSourceError::InvalidPredicate { .. })
         ));
+    }
+
+    #[test]
+    fn render_expr_sql_preserves_in_list_order_and_quoting() {
+        let table = sample_table();
+        let proj =
+            Projection::new(vec!["patient_id".to_owned(), "zip_code".to_owned()]).expect("proj");
+        let sel = Selection::new(table.id.clone(), proj).with_row_predicate(
+            "zip_code IN ('94107', 'o''reilly', '94107') AND patient_id NOT IN (30, 10, 20)",
+        );
+
+        let (query, _parsed) = build_copy_query(&table, &sel, None, None, None).expect("query");
+        assert_eq!(
+            query.sql(),
+            "COPY (SELECT \"patient_id\", \"zip_code\" FROM \"public\".\"patients\" WHERE ((\"zip_code\" IN ('94107', 'o''reilly', '94107') AND \"patient_id\" NOT IN (30, 10, 20)))) TO STDOUT (FORMAT binary)"
+        );
     }
 
     #[test]

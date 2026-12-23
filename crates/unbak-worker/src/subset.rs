@@ -2,7 +2,7 @@
 //! wave execution for multi-table [`CompiledPolicyPlan`] runs.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -26,9 +26,11 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow_select::filter::filter_record_batch;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use unbak_core::{
-    BudgetPermit, ByteBudget, CommitInfo, Ctx, Error, Sink, Source, TableId, TargetSchema,
-    Transform, WriteMode,
+    BudgetPermit, ByteBudget, CommitInfo, Ctx, Error, Partition, PartitionWrite, Selection, Sink,
+    Source, StageHandle, TableId, TargetSchema, Transform, WriteMode,
 };
 use unbak_policy::{
     CompiledPolicyPlan, CompiledTablePlan, ForeignKeyFilter, KeySetExport, KeySetId, RowPredicate,
@@ -39,7 +41,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{Result, WorkerError};
 use crate::lineage::PartitionExecutionReport;
-use crate::runner::WorkerRunner;
+use crate::runner::{WorkerConfig, WorkerRunner};
 
 /// Default in-memory byte budget for [`KeptKeyStore`] before spilling sorted keyed-digest chunks
 /// to disk (16 MiB).
@@ -531,7 +533,6 @@ fn build_fence_index(
 }
 
 struct KeptKeyStoreInner {
-    spill_seq: u64,
     spill_count: u64,
     buckets: BTreeMap<KeySetId, BucketState>,
 }
@@ -543,6 +544,7 @@ pub struct KeptKeyStore {
     hmac_key: Zeroizing<[u8; KEY_DIGEST_BYTES]>,
     spill_dir: PathBuf,
     budget: Arc<ByteBudget>,
+    spill_seq: AtomicU64,
     inner: Mutex<KeptKeyStoreInner>,
 }
 
@@ -607,12 +609,18 @@ impl KeptKeyStore {
             hmac_key,
             spill_dir,
             budget,
+            spill_seq: AtomicU64::new(0),
             inner: Mutex::new(KeptKeyStoreInner {
-                spill_seq: 0,
                 spill_count: 0,
                 buckets: BTreeMap::new(),
             }),
         })
+    }
+
+    fn next_spill_seq(&self) -> u64 {
+        self.spill_seq
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
     }
 
     /// Create a new [`KeptKeyStore`] bounded by a dedicated [`ByteBudget`] of
@@ -699,7 +707,7 @@ impl KeptKeyStore {
                 if let Some(permit) = self.budget.try_acquire(KEY_DIGEST_BYTES)? {
                     break permit;
                 }
-                if !spill_largest_bucket(&self.spill_dir, &mut guard)? {
+                if !spill_largest_bucket(&self.spill_dir, &self.spill_seq, &mut guard)? {
                     return Err(Error::BudgetExceeded {
                         requested: KEY_DIGEST_BYTES,
                         capacity: self.budget.capacity(),
@@ -736,49 +744,53 @@ impl KeptKeyStore {
     /// Returns [`unbak_core::Error`] on lock poisoning, budget closure, or spill compaction I/O
     /// failure.
     pub fn seal_key_set(&self, key_set: &KeySetId) -> unbak_core::Result<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
+        let mut bucket = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
 
-        match guard.buckets.get(key_set) {
-            Some(BucketState::Sealed { .. }) => return Ok(()),
-            None => {
-                guard.buckets.insert(
-                    key_set.clone(),
+            match guard.buckets.get(key_set) {
+                Some(BucketState::Sealed { .. }) => return Ok(()),
+                None => {
+                    guard.buckets.insert(
+                        key_set.clone(),
+                        BucketState::Sealed {
+                            sealed: Arc::new(SealedKeySet::Empty),
+                            permit: None,
+                        },
+                    );
+                    return Ok(());
+                }
+                Some(BucketState::Mutable(_)) => {}
+            }
+
+            let Some(BucketState::Mutable(bucket)) = guard.buckets.remove(key_set) else {
+                return Err(Error::bug("expected mutable bucket during seal_key_set"));
+            };
+
+            if bucket.spilled.is_empty() {
+                let sealed = if bucket.in_memory.is_empty() {
+                    drop(bucket.permit);
                     BucketState::Sealed {
                         sealed: Arc::new(SealedKeySet::Empty),
                         permit: None,
-                    },
-                );
+                    }
+                } else {
+                    BucketState::Sealed {
+                        sealed: Arc::new(SealedKeySet::InMemory(bucket.in_memory)),
+                        permit: bucket.permit,
+                    }
+                };
+                guard.buckets.insert(key_set.clone(), sealed);
                 return Ok(());
             }
-            Some(BucketState::Mutable(_)) => {}
-        }
 
-        let Some(BucketState::Mutable(mut bucket)) = guard.buckets.remove(key_set) else {
-            return Err(Error::bug("expected mutable bucket during seal_key_set"));
+            bucket
         };
 
-        if bucket.spilled.is_empty() {
-            let sealed = if bucket.in_memory.is_empty() {
-                drop(bucket.permit);
-                BucketState::Sealed {
-                    sealed: Arc::new(SealedKeySet::Empty),
-                    permit: None,
-                }
-            } else {
-                BucketState::Sealed {
-                    sealed: Arc::new(SealedKeySet::InMemory(bucket.in_memory)),
-                    permit: bucket.permit,
-                }
-            };
-            guard.buckets.insert(key_set.clone(), sealed);
-            return Ok(());
-        }
-
         // Single already-sorted chunk with no remaining in-memory keys: adopt directly without
-        // rewriting the file.
+        // rewriting the file, building any sparse fence index outside the store mutex.
         if bucket.spilled.len() == 1 && bucket.in_memory.is_empty() {
             drop(bucket.permit);
             let Some(chunk) = bucket.spilled.pop() else {
@@ -789,21 +801,14 @@ impl KeptKeyStore {
             let file = Arc::clone(&chunk.file);
             drop(chunk);
 
-            if count == 0 {
+            let sealed_state = if count == 0 {
                 let _ = fs::remove_file(&path);
-                guard.buckets.insert(
-                    key_set.clone(),
-                    BucketState::Sealed {
-                        sealed: Arc::new(SealedKeySet::Empty),
-                        permit: None,
-                    },
-                );
-                return Ok(());
-            }
-
-            let (fence_index, index_permit) = build_fence_index(&self.budget, &file, count)?;
-            guard.buckets.insert(
-                key_set.clone(),
+                BucketState::Sealed {
+                    sealed: Arc::new(SealedKeySet::Empty),
+                    permit: None,
+                }
+            } else {
+                let (fence_index, index_permit) = build_fence_index(&self.budget, &file, count)?;
                 BucketState::Sealed {
                     sealed: Arc::new(SealedKeySet::Spilled(SealedSpilledFile {
                         path,
@@ -813,12 +818,19 @@ impl KeptKeyStore {
                         page_reads: AtomicU64::new(0),
                     })),
                     permit: index_permit,
-                },
-            );
+                }
+            };
+
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
+            guard.buckets.insert(key_set.clone(), sealed_state);
             return Ok(());
         }
 
-        // Multi-chunk (or chunk + in_memory) streaming k-way merge into a single compacted file.
+        // Multi-chunk (or chunk + in_memory) streaming k-way merge into a single compacted file,
+        // performed outside the store mutex so multiple key sets in a wave compact in parallel.
         let mut mem_digests: Vec<KeyDigest> = bucket.in_memory.drain().collect();
         mem_digests.sort_unstable();
         mem_digests.dedup();
@@ -849,10 +861,8 @@ impl KeptKeyStore {
                     })?;
                     sources.push(MergeSource::File(BufReader::new(f)));
                 }
-                guard.spill_seq = guard.spill_seq.saturating_add(1);
-                let tmp_path = self
-                    .spill_dir
-                    .join(format!("merge-{:06}.bin", guard.spill_seq));
+                let seq = self.next_spill_seq();
+                let tmp_path = self.spill_dir.join(format!("merge-{seq:06}.bin"));
                 merge_sorted_streams(&tmp_path, sources).map_err(|err| {
                     Error::transient(
                         "kept_key_seal_merge",
@@ -883,10 +893,8 @@ impl KeptKeyStore {
             });
         }
 
-        guard.spill_seq = guard.spill_seq.saturating_add(1);
-        let sealed_path = self
-            .spill_dir
-            .join(format!("sealed-{:06}.bin", guard.spill_seq));
+        let seq = self.next_spill_seq();
+        let sealed_path = self.spill_dir.join(format!("sealed-{seq:06}.bin"));
         let total_count = merge_sorted_streams(&sealed_path, sources).map_err(|err| {
             Error::transient(
                 "kept_key_seal_merge",
@@ -899,28 +907,23 @@ impl KeptKeyStore {
             let _ = fs::remove_file(old_path);
         }
 
-        if total_count == 0 {
+        let sealed_state = if total_count == 0 {
             let _ = fs::remove_file(&sealed_path);
-            guard.buckets.insert(
-                key_set.clone(),
-                BucketState::Sealed {
-                    sealed: Arc::new(SealedKeySet::Empty),
-                    permit: None,
-                },
-            );
-            return Ok(());
-        }
-
-        let read_file = Arc::new(PositionalFile::open_read_only(&sealed_path).map_err(|err| {
-            let _ = fs::remove_file(&sealed_path);
-            Error::transient(
-                "kept_key_seal_open",
-                format!("failed to open compacted spill file: {err}"),
-            )
-        })?);
-        let (fence_index, index_permit) = build_fence_index(&self.budget, &read_file, total_count)?;
-        guard.buckets.insert(
-            key_set.clone(),
+            BucketState::Sealed {
+                sealed: Arc::new(SealedKeySet::Empty),
+                permit: None,
+            }
+        } else {
+            let read_file =
+                Arc::new(PositionalFile::open_read_only(&sealed_path).map_err(|err| {
+                    let _ = fs::remove_file(&sealed_path);
+                    Error::transient(
+                        "kept_key_seal_open",
+                        format!("failed to open compacted spill file: {err}"),
+                    )
+                })?);
+            let (fence_index, index_permit) =
+                build_fence_index(&self.budget, &read_file, total_count)?;
             BucketState::Sealed {
                 sealed: Arc::new(SealedKeySet::Spilled(SealedSpilledFile {
                     path: sealed_path,
@@ -930,8 +933,14 @@ impl KeptKeyStore {
                     page_reads: AtomicU64::new(0),
                 })),
                 permit: index_permit,
-            },
-        );
+            }
+        };
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
+        guard.buckets.insert(key_set.clone(), sealed_state);
         Ok(())
     }
 
@@ -1060,6 +1069,7 @@ impl Drop for KeptKeyStore {
 
 fn spill_largest_bucket(
     spill_dir: &Path,
+    spill_seq: &AtomicU64,
     inner: &mut KeptKeyStoreInner,
 ) -> unbak_core::Result<bool> {
     // 1. Prefer spilling the largest mutable bucket with in-memory digests.
@@ -1074,8 +1084,8 @@ fn spill_largest_bucket(
         .map(|(k, _)| k.clone());
 
     if let Some(bucket_id) = target_mutable {
-        inner.spill_seq = inner.spill_seq.saturating_add(1);
-        let spill_path = spill_dir.join(format!("chunk-{:06}.bin", inner.spill_seq));
+        let seq = spill_seq.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let spill_path = spill_dir.join(format!("chunk-{seq:06}.bin"));
 
         let Some(BucketState::Mutable(bucket)) = inner.buckets.get_mut(&bucket_id) else {
             return Err(Error::bug("selected spill bucket missing"));
@@ -1111,8 +1121,8 @@ fn spill_largest_bucket(
         .map(|(k, _)| k.clone());
 
     if let Some(bucket_id) = target_sealed_mem {
-        inner.spill_seq = inner.spill_seq.saturating_add(1);
-        let spill_path = spill_dir.join(format!("sealed-{:06}.bin", inner.spill_seq));
+        let seq = spill_seq.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let spill_path = spill_dir.join(format!("sealed-{seq:06}.bin"));
 
         let Some(BucketState::Sealed { sealed, permit }) = inner.buckets.get_mut(&bucket_id) else {
             return Err(Error::bug("selected sealed spill bucket missing"));
@@ -1725,14 +1735,635 @@ pub struct MultiTableExecutionReport {
     pub kept_key_spills: u64,
 }
 
+enum ValidatedWaveStep {
+    Truncate {
+        table: TableId,
+        target_schema: TargetSchema,
+    },
+    DeIdentify {
+        table: TableId,
+        selection: Selection,
+        target_schema: TargetSchema,
+        transforms: Arc<Vec<Arc<dyn Transform>>>,
+        emit_key_sets: Vec<KeySetId>,
+    },
+}
+
+struct PreparedDeIdentifyTable {
+    table: TableId,
+    stage: StageHandle,
+    transforms: Arc<Vec<Arc<dyn Transform>>>,
+    emit_key_sets: Vec<KeySetId>,
+    partitions: Vec<Partition>,
+}
+
+enum PrepareStepOutcome {
+    Truncated(TableExecutionReport),
+    DeIdentify {
+        step_idx: usize,
+        prepared: PreparedDeIdentifyTable,
+    },
+}
+
+struct WaveTableContext {
+    stage: StageHandle,
+    transforms: Arc<Vec<Arc<dyn Transform>>>,
+}
+
+struct WavePartitionTask {
+    table_idx: usize,
+    partition: Partition,
+}
+
+fn validate_wave_steps(
+    plan: &CompiledPolicyPlan,
+    wave: &unbak_policy::ExecutionWave,
+    table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
+    key_store: &Arc<KeptKeyStore>,
+) -> Result<Vec<ValidatedWaveStep>> {
+    let mut validated = Vec::with_capacity(wave.tables.len());
+    for step in &wave.tables {
+        let table_plan = plan.tables.get(&step.table).ok_or_else(|| {
+            WorkerError::InvalidConfig(format!(
+                "compiled policy plan missing table `{}`",
+                step.table
+            ))
+        })?;
+        let output_schema = table_plan
+            .output_schema()
+            .map_err(|err| WorkerError::Core(Error::data("output_schema", err.to_string())))?;
+        let target_schema = TargetSchema {
+            table: step.table.clone(),
+            arrow_schema: output_schema,
+            primary_key: Vec::new(),
+        };
+
+        if step.mode == TableMode::Truncate {
+            validated.push(ValidatedWaveStep::Truncate {
+                table: step.table.clone(),
+                target_schema,
+            });
+            continue;
+        }
+
+        let mut chain: Vec<Arc<dyn Transform>> = Vec::new();
+        match &step.role {
+            SubsetTableRole::Root {
+                sample_percent,
+                seed_ref,
+                key_columns,
+                root_predicate,
+            } => {
+                chain.push(Arc::new(RootSampleTransform::new(
+                    step.table.clone(),
+                    *sample_percent,
+                    seed_ref.clone(),
+                    key_columns.clone(),
+                    root_predicate.clone(),
+                    table_plan.exclude_predicates.clone(),
+                    step.emit_key_sets.clone(),
+                    Arc::clone(key_store),
+                )));
+            }
+            SubsetTableRole::Downstream { parent_filters } => {
+                chain.push(Arc::new(ForeignKeyFilterTransform::new(
+                    parent_filters.clone(),
+                    FilterCombineMode::All,
+                    table_plan.exclude_predicates.clone(),
+                    step.emit_key_sets.clone(),
+                    Arc::clone(key_store),
+                )));
+            }
+            SubsetTableRole::UpstreamLookup { child_filters } => {
+                chain.push(Arc::new(ForeignKeyFilterTransform::new(
+                    child_filters.clone(),
+                    FilterCombineMode::Any,
+                    table_plan.exclude_predicates.clone(),
+                    step.emit_key_sets.clone(),
+                    Arc::clone(key_store),
+                )));
+            }
+            SubsetTableRole::Full | SubsetTableRole::Truncate => {}
+        }
+
+        if let Some(extra) = table_transforms.get(&step.table) {
+            chain.extend(extra.iter().cloned());
+        }
+
+        verify_transform_chain_strips_hidden_columns(
+            &step.table,
+            table_plan,
+            &target_schema.arrow_schema,
+            &chain,
+        )?;
+
+        validated.push(ValidatedWaveStep::DeIdentify {
+            table: step.table.clone(),
+            selection: table_plan.selection.clone(),
+            target_schema,
+            transforms: Arc::new(chain),
+            emit_key_sets: step.emit_key_sets.iter().map(|e| e.id.clone()).collect(),
+        });
+    }
+    Ok(validated)
+}
+
+async fn abort_uncommitted_stages(
+    ctx: &Ctx,
+    sink: &Arc<dyn Sink>,
+    uncommitted_stages: &Arc<Mutex<BTreeMap<TableId, StageHandle>>>,
+) {
+    let stages: Vec<StageHandle> = match uncommitted_stages.lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard).into_values().collect(),
+        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner())
+            .into_values()
+            .collect(),
+    };
+    for stage in stages {
+        let _ = sink.abort(ctx, stage).await;
+    }
+}
+
+async fn cancel_and_abort_wave<T: 'static>(
+    ctx: &Ctx,
+    wave_cancel: &CancellationToken,
+    join_set: &mut JoinSet<T>,
+    sink: &Arc<dyn Sink>,
+    uncommitted_stages: &Arc<Mutex<BTreeMap<TableId, StageHandle>>>,
+) {
+    wave_cancel.cancel();
+    join_set.abort_all();
+    while join_set.join_next().await.is_some() {}
+    abort_uncommitted_stages(ctx, sink, uncommitted_stages).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_wave_steps(
+    ctx: &Ctx,
+    wave_ctx: &Ctx,
+    wave_cancel: &CancellationToken,
+    wave_index: usize,
+    worker_count: usize,
+    source: &Arc<dyn Source>,
+    sink: &Arc<dyn Sink>,
+    write_mode: WriteMode,
+    validated_steps: Vec<ValidatedWaveStep>,
+    uncommitted_stages: &Arc<Mutex<BTreeMap<TableId, StageHandle>>>,
+) -> Result<(Vec<TableExecutionReport>, Vec<PreparedDeIdentifyTable>)> {
+    if validated_steps.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let task_count = worker_count.min(validated_steps.len());
+    let queue: Arc<Mutex<VecDeque<(usize, ValidatedWaveStep)>>> = Arc::new(Mutex::new(
+        validated_steps.into_iter().enumerate().collect(),
+    ));
+    let mut join_set: JoinSet<Result<Vec<PrepareStepOutcome>>> = JoinSet::new();
+
+    for _ in 0..task_count {
+        let queue = Arc::clone(&queue);
+        let source = Arc::clone(source);
+        let sink = Arc::clone(sink);
+        let task_ctx = Ctx::new(
+            wave_ctx.run_id().clone(),
+            Arc::clone(wave_ctx.budget()),
+            wave_cancel.child_token(),
+        );
+        let uncommitted_stages = Arc::clone(uncommitted_stages);
+
+        join_set.spawn(async move {
+            let mut outcomes = Vec::new();
+            loop {
+                if task_ctx.is_cancelled() {
+                    return Err(WorkerError::Core(Error::Cancelled));
+                }
+                let next_step = {
+                    let mut guard = queue.lock().map_err(|_| {
+                        WorkerError::TaskJoin("wave prepare queue lock poisoned".to_owned())
+                    })?;
+                    guard.pop_front()
+                };
+                let Some((step_idx, step)) = next_step else {
+                    break;
+                };
+
+                match step {
+                    ValidatedWaveStep::Truncate {
+                        table,
+                        target_schema,
+                    } => {
+                        let stage = sink.prepare(&task_ctx, &target_schema, write_mode).await?;
+                        {
+                            let mut guard = uncommitted_stages.lock().map_err(|_| {
+                                WorkerError::TaskJoin("uncommitted stages lock poisoned".to_owned())
+                            })?;
+                            guard.insert(table.clone(), stage.clone());
+                        }
+                        if task_ctx.is_cancelled() {
+                            return Err(WorkerError::Core(Error::Cancelled));
+                        }
+                        let commit_info = sink.commit(&task_ctx, stage, Vec::new()).await?;
+                        {
+                            let mut guard = uncommitted_stages.lock().map_err(|_| {
+                                WorkerError::TaskJoin("uncommitted stages lock poisoned".to_owned())
+                            })?;
+                            guard.remove(&table);
+                        }
+                        outcomes.push(PrepareStepOutcome::Truncated(TableExecutionReport {
+                            table,
+                            mode: TableMode::Truncate,
+                            wave_index,
+                            commit_info,
+                            partition_reports: Vec::new(),
+                        }));
+                    }
+                    ValidatedWaveStep::DeIdentify {
+                        table,
+                        selection,
+                        target_schema,
+                        transforms,
+                        emit_key_sets,
+                    } => {
+                        let read_plan = source.plan(&task_ctx, &selection).await?;
+                        if task_ctx.is_cancelled() {
+                            return Err(WorkerError::Core(Error::Cancelled));
+                        }
+                        let stage = sink.prepare(&task_ctx, &target_schema, write_mode).await?;
+                        {
+                            let mut guard = uncommitted_stages.lock().map_err(|_| {
+                                WorkerError::TaskJoin("uncommitted stages lock poisoned".to_owned())
+                            })?;
+                            guard.insert(table.clone(), stage.clone());
+                        }
+                        if task_ctx.is_cancelled() {
+                            return Err(WorkerError::Core(Error::Cancelled));
+                        }
+                        outcomes.push(PrepareStepOutcome::DeIdentify {
+                            step_idx,
+                            prepared: PreparedDeIdentifyTable {
+                                table,
+                                stage,
+                                transforms,
+                                emit_key_sets,
+                                partitions: read_plan.partitions,
+                            },
+                        });
+                    }
+                }
+            }
+            Ok(outcomes)
+        });
+    }
+
+    let mut truncated_reports = Vec::new();
+    let mut prepared_indexed = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(outcomes)) => {
+                for outcome in outcomes {
+                    match outcome {
+                        PrepareStepOutcome::Truncated(report) => truncated_reports.push(report),
+                        PrepareStepOutcome::DeIdentify { step_idx, prepared } => {
+                            prepared_indexed.push((step_idx, prepared));
+                        }
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
+                    .await;
+                return Err(err);
+            }
+            Err(join_err) => {
+                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
+                    .await;
+                return Err(WorkerError::TaskJoin(join_err.to_string()));
+            }
+        }
+    }
+
+    // Preserve canonical `wave.tables` order for downstream scheduling and reporting.
+    prepared_indexed.sort_by_key(|(step_idx, _)| *step_idx);
+    let prepared_tables = prepared_indexed
+        .into_iter()
+        .map(|(_, prepared)| prepared)
+        .collect();
+    Ok((truncated_reports, prepared_tables))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_wave_partitions(
+    ctx: &Ctx,
+    wave_cancel: &CancellationToken,
+    worker_count: usize,
+    per_worker_budget_bytes: usize,
+    source: &Arc<dyn Source>,
+    sink: &Arc<dyn Sink>,
+    prepared_tables: &[PreparedDeIdentifyTable],
+    uncommitted_stages: &Arc<Mutex<BTreeMap<TableId, StageHandle>>>,
+) -> Result<Vec<Vec<PartitionExecutionReport>>> {
+    let mut reports_by_table: Vec<Vec<PartitionExecutionReport>> =
+        vec![Vec::new(); prepared_tables.len()];
+
+    // Interleave partitions round-robin across tables so small tables and independent tables
+    // overlap immediately on the shared worker pool.
+    let mut table_iters: Vec<(usize, std::slice::Iter<'_, Partition>)> = prepared_tables
+        .iter()
+        .enumerate()
+        .map(|(idx, table)| (idx, table.partitions.iter()))
+        .collect();
+    let mut tasks = VecDeque::new();
+    loop {
+        let mut pushed_any = false;
+        for (table_idx, iter) in &mut table_iters {
+            if let Some(partition) = iter.next() {
+                tasks.push_back(WavePartitionTask {
+                    table_idx: *table_idx,
+                    partition: partition.clone(),
+                });
+                pushed_any = true;
+            }
+        }
+        if !pushed_any {
+            break;
+        }
+    }
+
+    if tasks.is_empty() {
+        return Ok(reports_by_table);
+    }
+
+    let table_contexts: Arc<Vec<WaveTableContext>> = Arc::new(
+        prepared_tables
+            .iter()
+            .map(|t| WaveTableContext {
+                stage: t.stage.clone(),
+                transforms: Arc::clone(&t.transforms),
+            })
+            .collect(),
+    );
+    let active_workers = worker_count.min(tasks.len());
+    let queue = Arc::new(Mutex::new(tasks));
+    let mut join_set: JoinSet<Result<Vec<(usize, PartitionExecutionReport)>>> = JoinSet::new();
+
+    for idx in 0..active_workers {
+        let worker_budget = match ByteBudget::new(per_worker_budget_bytes) {
+            Ok(budget) => Arc::new(budget),
+            Err(err) => {
+                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
+                    .await;
+                return Err(WorkerError::Core(err));
+            }
+        };
+        let mut cfg = WorkerConfig::new(format!("worker-{idx}"));
+        cfg.byte_budget_bytes = per_worker_budget_bytes;
+        let runner = match WorkerRunner::new(cfg) {
+            Ok(runner) => runner,
+            Err(err) => {
+                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
+                    .await;
+                return Err(err);
+            }
+        };
+
+        let queue = Arc::clone(&queue);
+        let table_contexts = Arc::clone(&table_contexts);
+        let source = Arc::clone(source);
+        let sink = Arc::clone(sink);
+        let worker_ctx = Ctx::new(
+            ctx.run_id().clone(),
+            worker_budget,
+            wave_cancel.child_token(),
+        );
+
+        join_set.spawn(async move {
+            let mut local_reports = Vec::new();
+            loop {
+                if worker_ctx.is_cancelled() {
+                    return Err(WorkerError::Core(Error::Cancelled));
+                }
+                let next_task = {
+                    let mut guard = queue.lock().map_err(|_| {
+                        WorkerError::TaskJoin("wave partition queue lock poisoned".to_owned())
+                    })?;
+                    guard.pop_front()
+                };
+                let Some(task) = next_task else {
+                    break;
+                };
+                let WaveTableContext { stage, transforms } = &table_contexts[task.table_idx];
+                let report = runner
+                    .execute_partition(
+                        &worker_ctx,
+                        source.as_ref(),
+                        transforms.as_slice(),
+                        sink.as_ref(),
+                        stage,
+                        &task.partition,
+                    )
+                    .await?;
+                local_reports.push((task.table_idx, report));
+            }
+            Ok(local_reports)
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(worker_reports)) => {
+                for (table_idx, report) in worker_reports {
+                    reports_by_table[table_idx].push(report);
+                }
+            }
+            Ok(Err(err)) => {
+                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
+                    .await;
+                return Err(err);
+            }
+            Err(join_err) => {
+                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
+                    .await;
+                return Err(WorkerError::TaskJoin(join_err.to_string()));
+            }
+        }
+    }
+
+    for reports in &mut reports_by_table {
+        reports.sort_by_key(|r| r.write.partition_id);
+    }
+
+    Ok(reports_by_table)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_wave_tables(
+    ctx: &Ctx,
+    wave_ctx: &Ctx,
+    wave_cancel: &CancellationToken,
+    wave_index: usize,
+    worker_count: usize,
+    sink: &Arc<dyn Sink>,
+    prepared_tables: Vec<PreparedDeIdentifyTable>,
+    reports_by_table: Vec<Vec<PartitionExecutionReport>>,
+    uncommitted_stages: &Arc<Mutex<BTreeMap<TableId, StageHandle>>>,
+) -> Result<(Vec<TableExecutionReport>, BTreeSet<KeySetId>)> {
+    let mut exported_key_sets = BTreeSet::new();
+    let mut commit_jobs = VecDeque::with_capacity(prepared_tables.len());
+    for (table, partition_reports) in prepared_tables.into_iter().zip(reports_by_table) {
+        exported_key_sets.extend(table.emit_key_sets);
+        let writes: Vec<PartitionWrite> =
+            partition_reports.iter().map(|r| r.write.clone()).collect();
+        commit_jobs.push_back((table.table, table.stage, writes, partition_reports));
+    }
+
+    if commit_jobs.is_empty() {
+        return Ok((Vec::new(), exported_key_sets));
+    }
+
+    let task_count = worker_count.min(commit_jobs.len());
+    let queue = Arc::new(Mutex::new(commit_jobs));
+    let mut join_set: JoinSet<Result<Vec<TableExecutionReport>>> = JoinSet::new();
+
+    for _ in 0..task_count {
+        let queue = Arc::clone(&queue);
+        let sink = Arc::clone(sink);
+        let task_ctx = Ctx::new(
+            wave_ctx.run_id().clone(),
+            Arc::clone(wave_ctx.budget()),
+            wave_cancel.child_token(),
+        );
+        let uncommitted_stages = Arc::clone(uncommitted_stages);
+
+        join_set.spawn(async move {
+            let mut committed = Vec::new();
+            loop {
+                if task_ctx.is_cancelled() {
+                    return Err(WorkerError::Core(Error::Cancelled));
+                }
+                let next_job = {
+                    let mut guard = queue.lock().map_err(|_| {
+                        WorkerError::TaskJoin("wave commit queue lock poisoned".to_owned())
+                    })?;
+                    guard.pop_front()
+                };
+                let Some((table, stage, writes, partition_reports)) = next_job else {
+                    break;
+                };
+                let commit_info = sink.commit(&task_ctx, stage, writes).await?;
+                {
+                    let mut guard = uncommitted_stages.lock().map_err(|_| {
+                        WorkerError::TaskJoin("uncommitted stages lock poisoned".to_owned())
+                    })?;
+                    guard.remove(&table);
+                }
+                committed.push(TableExecutionReport {
+                    table,
+                    mode: TableMode::DeIdentify,
+                    wave_index,
+                    commit_info,
+                    partition_reports,
+                });
+            }
+            Ok(committed)
+        });
+    }
+
+    let mut committed_reports = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(mut reports)) => committed_reports.append(&mut reports),
+            Ok(Err(err)) => {
+                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
+                    .await;
+                return Err(err);
+            }
+            Err(join_err) => {
+                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
+                    .await;
+                return Err(WorkerError::TaskJoin(join_err.to_string()));
+            }
+        }
+    }
+
+    Ok((committed_reports, exported_key_sets))
+}
+
+async fn seal_wave_key_sets(
+    ctx: &Ctx,
+    wave_cancel: &CancellationToken,
+    worker_count: usize,
+    sink: &Arc<dyn Sink>,
+    key_store: &Arc<KeptKeyStore>,
+    exported_key_sets: BTreeSet<KeySetId>,
+    uncommitted_stages: &Arc<Mutex<BTreeMap<TableId, StageHandle>>>,
+) -> Result<()> {
+    if exported_key_sets.is_empty() {
+        return Ok(());
+    }
+
+    let task_count = worker_count.min(exported_key_sets.len());
+    let queue: Arc<Mutex<VecDeque<KeySetId>>> =
+        Arc::new(Mutex::new(exported_key_sets.into_iter().collect()));
+    let mut join_set: JoinSet<Result<()>> = JoinSet::new();
+
+    for _ in 0..task_count {
+        let queue = Arc::clone(&queue);
+        let store = Arc::clone(key_store);
+        let cancel = wave_cancel.child_token();
+
+        join_set.spawn_blocking(move || {
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(WorkerError::Core(Error::Cancelled));
+                }
+                let next_key_set = {
+                    let mut guard = queue.lock().map_err(|_| {
+                        WorkerError::TaskJoin("wave seal queue lock poisoned".to_owned())
+                    })?;
+                    guard.pop_front()
+                };
+                let Some(key_set) = next_key_set else {
+                    break;
+                };
+                store.seal_key_set(&key_set)?;
+            }
+            Ok(())
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
+                    .await;
+                return Err(err);
+            }
+            Err(join_err) => {
+                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
+                    .await;
+                return Err(WorkerError::Core(Error::transient(
+                    "kept_key_seal_join",
+                    format!("key-set sealing task failed: {join_err}"),
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 impl WorkerRunner {
     /// Execute a compiled multi-table [`CompiledPolicyPlan`] in topological wave order.
     ///
     /// - Tables in [`TableMode::Truncate`] skip `source.plan` and `source.read` entirely,
     ///   preparing the sink with the exact compiled Arrow output schema and committing zero rows.
+    /// - Independent tables within each [`unbak_policy::ExecutionWave`] overlap planning, sink
+    ///   preparation, truncate commits, partition execution, table commits, and key-set sealing
+    ///   across a shared bounded pool of `worker_count` workers while preserving deterministic
+    ///   `PartitionId` commit ordering (ADR 0010).
     /// - Root and dependent tables execute wave-by-wave, passing compact kept-key sets through a
-    ///   memory-bounded, disk-spilling [`KeptKeyStore`] while preserving deterministic
-    ///   `PartitionId` commit ordering via [`Self::run_coordinated_pool`].
+    ///   memory-bounded, disk-spilling [`KeptKeyStore`].
     ///
     /// # Errors
     /// Returns [`WorkerError`] on configuration, source, transform, spill, or sink failure.
@@ -1748,6 +2379,12 @@ impl WorkerRunner {
         write_mode: WriteMode,
         table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
     ) -> Result<MultiTableExecutionReport> {
+        if worker_count == 0 {
+            return Err(WorkerError::InvalidConfig(
+                "worker_count must be >= 1".to_owned(),
+            ));
+        }
+
         let key_store = Arc::new(KeptKeyStore::in_temp_dir(kept_key_memory_budget_bytes)?);
         let mut table_reports = BTreeMap::new();
         let mut wave_order = Vec::with_capacity(plan.waves.len());
@@ -1756,141 +2393,77 @@ impl WorkerRunner {
             if ctx.is_cancelled() {
                 return Err(WorkerError::Core(Error::Cancelled));
             }
-            let mut wave_tables = Vec::with_capacity(wave.tables.len());
 
-            for step in &wave.tables {
-                let table_plan = plan.tables.get(&step.table).ok_or_else(|| {
-                    WorkerError::InvalidConfig(format!(
-                        "compiled policy plan missing table `{}`",
-                        step.table
-                    ))
-                })?;
-                let output_schema = table_plan.output_schema().map_err(|err| {
-                    WorkerError::Core(Error::data("output_schema", err.to_string()))
-                })?;
-                let target_schema = TargetSchema {
-                    table: step.table.clone(),
-                    arrow_schema: output_schema,
-                    primary_key: Vec::new(),
-                };
+            let wave_tables: Vec<TableId> =
+                wave.tables.iter().map(|step| step.table.clone()).collect();
+            let validated_steps = validate_wave_steps(plan, wave, table_transforms, &key_store)?;
 
-                if step.mode == TableMode::Truncate {
-                    let stage = sink.prepare(ctx, &target_schema, write_mode).await?;
-                    let commit_info = sink.commit(ctx, stage, Vec::new()).await?;
-                    table_reports.insert(
-                        step.table.clone(),
-                        TableExecutionReport {
-                            table: step.table.clone(),
-                            mode: TableMode::Truncate,
-                            wave_index: wave.index,
-                            commit_info,
-                            partition_reports: Vec::new(),
-                        },
-                    );
-                    wave_tables.push(step.table.clone());
-                    continue;
-                }
+            let wave_cancel = ctx.cancel().child_token();
+            let wave_ctx = Ctx::new(
+                ctx.run_id().clone(),
+                Arc::clone(ctx.budget()),
+                wave_cancel.clone(),
+            );
+            let uncommitted_stages: Arc<Mutex<BTreeMap<TableId, StageHandle>>> =
+                Arc::new(Mutex::new(BTreeMap::new()));
 
-                let mut chain: Vec<Arc<dyn Transform>> = Vec::new();
-                match &step.role {
-                    SubsetTableRole::Root {
-                        sample_percent,
-                        seed_ref,
-                        key_columns,
-                        root_predicate,
-                    } => {
-                        chain.push(Arc::new(RootSampleTransform::new(
-                            step.table.clone(),
-                            *sample_percent,
-                            seed_ref.clone(),
-                            key_columns.clone(),
-                            root_predicate.clone(),
-                            table_plan.exclude_predicates.clone(),
-                            step.emit_key_sets.clone(),
-                            Arc::clone(&key_store),
-                        )));
-                    }
-                    SubsetTableRole::Downstream { parent_filters } => {
-                        chain.push(Arc::new(ForeignKeyFilterTransform::new(
-                            parent_filters.clone(),
-                            FilterCombineMode::All,
-                            table_plan.exclude_predicates.clone(),
-                            step.emit_key_sets.clone(),
-                            Arc::clone(&key_store),
-                        )));
-                    }
-                    SubsetTableRole::UpstreamLookup { child_filters } => {
-                        chain.push(Arc::new(ForeignKeyFilterTransform::new(
-                            child_filters.clone(),
-                            FilterCombineMode::Any,
-                            table_plan.exclude_predicates.clone(),
-                            step.emit_key_sets.clone(),
-                            Arc::clone(&key_store),
-                        )));
-                    }
-                    SubsetTableRole::Full | SubsetTableRole::Truncate => {}
-                }
+            let (truncated_reports, prepared_tables) = prepare_wave_steps(
+                ctx,
+                &wave_ctx,
+                &wave_cancel,
+                wave.index,
+                worker_count,
+                &source,
+                &sink,
+                write_mode,
+                validated_steps,
+                &uncommitted_stages,
+            )
+            .await?;
 
-                if let Some(extra) = table_transforms.get(&step.table) {
-                    chain.extend(extra.iter().cloned());
-                }
-
-                verify_transform_chain_strips_hidden_columns(
-                    &step.table,
-                    table_plan,
-                    &target_schema.arrow_schema,
-                    &chain,
-                )?;
-
-                let read_plan = source.plan(ctx, &table_plan.selection).await?;
-                let stage = sink.prepare(ctx, &target_schema, write_mode).await?;
-
-                let (commit_info, partition_reports) = Self::run_coordinated_pool(
-                    ctx,
-                    worker_count,
-                    per_worker_budget_bytes,
-                    Arc::clone(&source),
-                    Arc::new(chain),
-                    Arc::clone(&sink),
-                    stage,
-                    read_plan.partitions,
-                )
-                .await?;
-
-                if !step.emit_key_sets.is_empty() {
-                    let store = Arc::clone(&key_store);
-                    let exported_key_sets: Vec<KeySetId> = step
-                        .emit_key_sets
-                        .iter()
-                        .map(|export| export.id.clone())
-                        .collect();
-                    tokio::task::spawn_blocking(move || -> unbak_core::Result<()> {
-                        for key_set in &exported_key_sets {
-                            store.seal_key_set(key_set)?;
-                        }
-                        Ok(())
-                    })
-                    .await
-                    .map_err(|err| {
-                        WorkerError::Core(Error::transient(
-                            "kept_key_seal_join",
-                            format!("key-set sealing task failed: {err}"),
-                        ))
-                    })??;
-                }
-
-                table_reports.insert(
-                    step.table.clone(),
-                    TableExecutionReport {
-                        table: step.table.clone(),
-                        mode: TableMode::DeIdentify,
-                        wave_index: wave.index,
-                        commit_info,
-                        partition_reports,
-                    },
-                );
-                wave_tables.push(step.table.clone());
+            for report in truncated_reports {
+                table_reports.insert(report.table.clone(), report);
             }
+
+            let reports_by_table = execute_wave_partitions(
+                ctx,
+                &wave_cancel,
+                worker_count,
+                per_worker_budget_bytes,
+                &source,
+                &sink,
+                &prepared_tables,
+                &uncommitted_stages,
+            )
+            .await?;
+
+            let (committed_reports, exported_key_sets) = commit_wave_tables(
+                ctx,
+                &wave_ctx,
+                &wave_cancel,
+                wave.index,
+                worker_count,
+                &sink,
+                prepared_tables,
+                reports_by_table,
+                &uncommitted_stages,
+            )
+            .await?;
+
+            for report in committed_reports {
+                table_reports.insert(report.table.clone(), report);
+            }
+
+            seal_wave_key_sets(
+                ctx,
+                &wave_cancel,
+                worker_count,
+                &sink,
+                &key_store,
+                exported_key_sets,
+                &uncommitted_stages,
+            )
+            .await?;
 
             wave_order.push(wave_tables);
         }
@@ -2536,6 +3109,54 @@ mod tests {
                     .expect("contains b"),
                 vec![true, true, false]
             );
+        }
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn parallel_seal_key_set_compacts_multiple_spilled_buckets_concurrently() {
+        let budget = Arc::new(ByteBudget::new(256).expect("256B budget"));
+        {
+            let store = KeptKeyStore::with_budget(Arc::clone(&budget), std::env::temp_dir())
+                .expect("store");
+            let key_sets: Vec<KeySetId> = (0..4)
+                .map(|idx| KeySetId {
+                    source_table: TableId::new("dbo", format!("parallel_seal_{idx}")),
+                    columns: vec!["id".to_owned()],
+                })
+                .collect();
+
+            for (idx, ks) in key_sets.iter().enumerate() {
+                let batch: Vec<Vec<u8>> = (0..64_u32)
+                    .map(|k| format!("t{idx}-k{k:04}").into_bytes())
+                    .collect();
+                store.insert_batch(ks, batch).expect("insert_batch");
+            }
+            assert!(
+                store.spill_count() >= 4,
+                "expected disk spills across buckets before parallel seal"
+            );
+
+            std::thread::scope(|s| {
+                for ks in &key_sets {
+                    let store_ref = &store;
+                    s.spawn(move || {
+                        store_ref.seal_key_set(ks).expect("parallel seal_key_set");
+                    });
+                }
+            });
+
+            for (idx, ks) in key_sets.iter().enumerate() {
+                let mut queries: Vec<Option<Vec<u8>>> = (0..64_u32)
+                    .map(|k| Some(format!("t{idx}-k{k:04}").into_bytes()))
+                    .collect();
+                queries.push(Some(format!("t{idx}-missing").into_bytes()));
+                queries.push(None);
+                let hits = store.contains_batch(ks, &queries).expect("contains_batch");
+                assert!(hits[..64].iter().all(|&b| b));
+                assert!(!hits[64]);
+                assert!(!hits[65]);
+            }
         }
         assert_eq!(budget.stats().in_use, 0);
     }
