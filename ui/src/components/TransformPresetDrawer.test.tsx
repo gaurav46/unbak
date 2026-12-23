@@ -948,9 +948,10 @@ describe('TransformPresetDrawer', () => {
       within(dialog).getByText(/ascii letters, numbers, underscores, and hyphens/i),
     ).toBeInTheDocument();
 
-    // Clear button removes link_group and hides sibling chips.
+    // Clear button removes link_group, hides sibling chips, and restores focus to the input.
     await user.click(within(dialog).getByRole('button', { name: /clear link group/i }));
     expect(linkGroupInput).toHaveValue('');
+    expect(linkGroupInput).toHaveFocus();
     expect(within(dialog).queryByTestId('link-group-siblings')).not.toBeInTheDocument();
   });
 

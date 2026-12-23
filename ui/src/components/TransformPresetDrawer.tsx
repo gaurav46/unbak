@@ -58,6 +58,7 @@ import {
 import {
   ActionButton,
   Checkbox,
+  ClearableTextInput,
   FormField,
   OutlinedButton,
   Select,
@@ -1573,53 +1574,47 @@ export function TransformPresetDrawer({
           <div className="space-y-1.5">
             <FormField label="Link group" error={linkGroupError} className="space-y-1">
               {(controlProps) => (
-                <div className="relative mt-1">
-                  <TextInput
-                    {...controlProps}
-                    disabled={!editable}
-                    list={linkGroupDatalistId}
-                    value={linkGroupInputValue}
-                    maxLength={64}
-                    placeholder="e.g. patient_identity"
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      const trimmed = raw.trim();
-                      if (!trimmed) {
-                        clearInvalidLinkGroupDraft();
-                        updateParams({ ...params, link_group: undefined });
-                        return;
-                      }
-                      if (validateLinkGroupName(trimmed) === null) {
-                        clearInvalidLinkGroupDraft();
-                        updateParams({ ...params, link_group: trimmed });
-                      } else {
-                        setInvalidLinkGroupDraft({
-                          source: draftSourceKey,
-                          value: raw,
-                        });
-                      }
-                    }}
-                    className="w-full rounded-md px-2.5 py-1.5 pr-8 font-mono text-xs"
-                  />
-                  {editable && linkGroupInputValue !== '' && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        clearInvalidLinkGroupDraft();
-                        updateParams({ ...params, link_group: undefined });
-                      }}
-                      aria-label="Clear link group"
-                      className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-700"
-                    >
-                      <X className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                  )}
+                <ClearableTextInput
+                  {...controlProps}
+                  disabled={!editable}
+                  list={linkGroupDatalistId}
+                  value={linkGroupInputValue}
+                  maxLength={64}
+                  placeholder="e.g. patient_identity"
+                  clearLabel="Clear link group"
+                  clearButtonContent="Clear"
+                  containerClassName="mt-1"
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    const trimmed = raw.trim();
+                    if (!trimmed) {
+                      clearInvalidLinkGroupDraft();
+                      updateParams({ ...params, link_group: undefined });
+                      return;
+                    }
+                    if (validateLinkGroupName(trimmed) === null) {
+                      clearInvalidLinkGroupDraft();
+                      updateParams({ ...params, link_group: trimmed });
+                    } else {
+                      setInvalidLinkGroupDraft({
+                        source: draftSourceKey,
+                        value: raw,
+                      });
+                    }
+                  }}
+                  onClear={() => {
+                    clearInvalidLinkGroupDraft();
+                    updateParams({ ...params, link_group: undefined });
+                  }}
+                  className="rounded-md px-2.5 py-1.5 font-mono text-xs"
+                  clearButtonClassName="rounded-md"
+                >
                   <datalist id={linkGroupDatalistId}>
                     {existingLinkGroups.map((group) => (
                       <option key={group} value={group} />
                     ))}
                   </datalist>
-                </div>
+                </ClearableTextInput>
               )}
             </FormField>
 

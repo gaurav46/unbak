@@ -1,5 +1,6 @@
-import { useId, type ComponentPropsWithRef, type ReactNode } from 'react';
-import { AlertCircle, Loader2 } from 'lucide-react';
+import { useCallback, useId, useRef, type ComponentPropsWithRef, type ReactNode } from 'react';
+import { AlertCircle, Loader2, X } from 'lucide-react';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 function cx(...classes: readonly (string | false | null | undefined)[]): string {
   return classes.filter(Boolean).join(' ');
@@ -379,6 +380,116 @@ export function OutlinedButton({
         </span>
       )}
     </>
+  );
+}
+
+export interface ClearableTextInputProps extends Omit<TextInputProps, 'value'> {
+  /** Controlled input value. The clear button is rendered when non-empty and editable. */
+  value: string;
+  /** Explicit accessible name (`aria-label`) for the side-by-side clear button. */
+  clearLabel: string;
+  /** Called when the operator activates the clear button. */
+  onClear: () => void;
+  /** Optional decorative leading icon rendered inside the left side of the input (e.g. `Search`). */
+  leadingIcon?: ReactNode;
+  /** Optional visible label or icon inside the clear button. Defaults to an `X` icon. */
+  clearButtonContent?: ReactNode;
+  /** Optional classes applied to the outer flex container. */
+  containerClassName?: string;
+  /** Optional classes merged onto the side-by-side clear `OutlinedButton`. */
+  clearButtonClassName?: string;
+  /** Optional sibling elements rendered alongside the input (e.g. `<datalist>`). */
+  children?: ReactNode;
+}
+
+/**
+ * Shared text input paired with a side-by-side `OutlinedButton` clear control (>= 24x24 CSS px,
+ * WCAG 2.2 SC 2.5.8 / C42) and automatic `useDismissFocusRestore` focus return to the input when
+ * the clear button unmounts (WCAG 2.2 SC 2.4.3 / G59).
+ */
+export function ClearableTextInput({
+  value,
+  clearLabel,
+  onClear,
+  leadingIcon,
+  clearButtonContent,
+  containerClassName,
+  clearButtonClassName,
+  className,
+  disabled,
+  readOnly,
+  ref,
+  children,
+  ...props
+}: ClearableTextInputProps) {
+  const internalInputRef = useRef<HTMLInputElement | null>(null);
+  const setInputRef = useCallback(
+    (node: HTMLInputElement | null) => {
+      internalInputRef.current = node;
+      if (typeof ref === 'function') {
+        ref(node);
+      } else if (ref) {
+        ref.current = node;
+      }
+    },
+    [ref],
+  );
+
+  const showClearButton = value.length > 0 && !disabled && !readOnly;
+  const armFocusRestore = useDismissFocusRestore({
+    isVisible: showClearButton,
+    returnFocusRef: internalInputRef,
+  });
+
+  const handleClear = () => {
+    armFocusRestore();
+    onClear();
+  };
+
+  return (
+    <div className={cx('flex items-center gap-1.5', containerClassName)}>
+      {leadingIcon ? (
+        <div className="relative min-w-0 flex-1">
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500"
+          >
+            {leadingIcon}
+          </span>
+          <TextInput
+            {...props}
+            ref={setInputRef}
+            value={value}
+            disabled={disabled}
+            readOnly={readOnly}
+            className={cx('w-full pl-8', className)}
+          />
+        </div>
+      ) : (
+        <TextInput
+          {...props}
+          ref={setInputRef}
+          value={value}
+          disabled={disabled}
+          readOnly={readOnly}
+          className={cx('min-w-0 flex-1', className)}
+        />
+      )}
+      {showClearButton && (
+        <OutlinedButton
+          onClick={handleClear}
+          aria-label={clearLabel}
+          className={cx(
+            'inline-flex shrink-0 items-center justify-center min-h-8 min-w-8 rounded-lg text-xs font-medium',
+            clearButtonContent ? 'px-2.5 py-1.5' : 'h-8 w-8 p-0',
+            clearButtonClassName,
+          )}
+        >
+          {clearButtonContent ?? <X className="h-3.5 w-3.5" aria-hidden="true" />}
+        </OutlinedButton>
+      )}
+      {children}
+    </div>
   );
 }
 

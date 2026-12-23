@@ -86,6 +86,7 @@ import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
+  ClearableTextInput,
   FormErrorSummary,
   FormField,
   OutlinedButton,
@@ -1653,49 +1654,37 @@ export function PipelinesRunsScreen({
               ))}
             </Select>
             <form
-              className="flex flex-wrap items-center gap-1.5 flex-1 sm:flex-none"
+              className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto"
               onSubmit={handleLookupSubmit}
             >
               <label htmlFor="run-lookup" className="sr-only">
                 Open run by ID
               </label>
-              <div className="relative flex-1 min-w-0 sm:w-52 sm:flex-none">
-                <Search
-                  className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
-                  aria-hidden="true"
-                />
-                <TextInput
-                  id="run-lookup"
-                  value={lookupId}
-                  onChange={(e) => {
-                    setPinnedRunId(null);
-                    setLookupFeedback(null);
-                    setSubmittedLookupId(null);
-                    setPendingLookupSubmit(false);
-                    setLookupId(e.target.value);
-                    setRunsOffset(0);
-                  }}
-                  placeholder="Search run ID"
-                  className={`h-8 w-full rounded-lg pl-8 font-mono text-xs ${lookupId ? 'pr-7' : 'pr-2.5'}`}
-                />
-                {lookupId && (
-                  <button
-                    type="button"
-                    aria-label="Clear run ID search"
-                    onClick={() => {
-                      setPinnedRunId(null);
-                      setLookupFeedback(null);
-                      setSubmittedLookupId(null);
-                      setPendingLookupSubmit(false);
-                      setLookupId('');
-                      setRunsOffset(0);
-                    }}
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex items-center justify-center rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors"
-                  >
-                    <X className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                )}
-              </div>
+              <ClearableTextInput
+                id="run-lookup"
+                value={lookupId}
+                onChange={(e) => {
+                  setPinnedRunId(null);
+                  setLookupFeedback(null);
+                  setSubmittedLookupId(null);
+                  setPendingLookupSubmit(false);
+                  setLookupId(e.target.value);
+                  setRunsOffset(0);
+                }}
+                onClear={() => {
+                  setPinnedRunId(null);
+                  setLookupFeedback(null);
+                  setSubmittedLookupId(null);
+                  setPendingLookupSubmit(false);
+                  setLookupId('');
+                  setRunsOffset(0);
+                }}
+                clearLabel="Clear run ID search"
+                leadingIcon={<Search className="h-3.5 w-3.5" />}
+                placeholder="Search run ID"
+                containerClassName="flex-1 min-w-0 sm:w-52 sm:flex-none"
+                className="h-8 rounded-lg pr-2.5 font-mono text-xs"
+              />
               <OutlinedButton
                 type="submit"
                 className="h-8 rounded-full px-3 text-xs font-semibold shrink-0"
