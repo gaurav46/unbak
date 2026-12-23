@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use async_trait::async_trait;
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
-use unbak_core::{SecretBytes, Sensitive, Zeroizing};
+use unbak_core::SecretBytes;
 use unbak_policy::{
     JsonPath, MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST, MAX_PATH_RULES, MAX_REDACT_KEEP_LAST, XPath,
 };
@@ -1061,31 +1061,6 @@ pub struct NewUser {
     pub roles: Vec<Role>,
 }
 
-/// Parameters for registering a classification suggestion with masked and redacted sample previews.
-pub struct NewClassificationSuggestion {
-    /// Snapshot ID.
-    pub snapshot_id: Uuid,
-    /// Column ID.
-    pub column_id: Uuid,
-    /// Schema-qualified table name (`dbo.patients`).
-    pub table_ref: String,
-    /// Column name.
-    pub column_name: String,
-    /// Suggested sensitivity label.
-    pub suggested_label: ClassificationLabel,
-    /// Detector or value profiler identifier.
-    pub detector: String,
-    /// Confidence score in `[0.0, 1.0]`.
-    pub score: f64,
-    /// Optional sample match rate in `[0.0, 1.0]`.
-    pub match_rate: Option<f64>,
-    /// Masked sample previews safe for DataSteward display.
-    pub masked_samples: Vec<String>,
-    /// Unmasked sample values wrapped in [`Sensitive`]<[`Zeroizing`]>, accessible only via
-    /// Approver-audited unmask.
-    pub unmasked_samples: Sensitive<Zeroizing<Vec<String>>>,
-}
-
 /// Persistence contract for the unbak control plane (ADR 0003, ADR 0008, ADR 0010).
 ///
 /// Implemented by [`crate::store_memory::InMemoryStore`] for fast offline tests and local dev,
@@ -1110,15 +1085,6 @@ pub trait MetadataStore: Send + Sync {
         username: &str,
         password: ZeroizingSecret,
     ) -> Result<UserProfile>;
-
-    /// Persist a SHA-256 hashed bearer token for `user_id` and return its expiration timestamp.
-    async fn store_token(
-        &self,
-        user_id: Uuid,
-        name: &str,
-        token_hash: [u8; 32],
-        expires_at: Timestamp,
-    ) -> Result<()>;
 
     /// Look up the user associated with a SHA-256 hashed bearer token.
     async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<UserProfile>;
@@ -1225,16 +1191,6 @@ pub trait MetadataStore: Send + Sync {
         secret_id: Uuid,
         req: RotateSecretRequest,
     ) -> Result<SecretRef>;
-
-    /// Register a discovered snapshot and its catalog tables.
-    async fn register_snapshot(
-        &self,
-        connection_id: Uuid,
-        snapshot_key: String,
-        database_name: Option<String>,
-        backup_lsn: Option<String>,
-        tables: Vec<CatalogTableDto>,
-    ) -> Result<SourceSnapshot>;
 
     /// List snapshots discovered for a connection.
     async fn list_snapshots(&self, connection_id: Uuid) -> Result<Vec<SourceSnapshot>>;
@@ -1360,12 +1316,6 @@ pub trait MetadataStore: Send + Sync {
 
     /// Upsert a data-dictionary entry and append an audit entry.
     async fn upsert_doc(&self, actor: &AuthUser, req: UpsertDocRequest) -> Result<DocEntry>;
-
-    /// Register a classification suggestion (populated by worker sampling).
-    async fn register_classification_suggestion(
-        &self,
-        suggestion: NewClassificationSuggestion,
-    ) -> Result<ClassificationSuggestion>;
 
     /// List classification suggestions for a snapshot.
     ///

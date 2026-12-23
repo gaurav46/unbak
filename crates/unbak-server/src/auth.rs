@@ -909,7 +909,7 @@ mod tests {
         // Even if a tampered token hash existed in the store, PQC verification rejects it uniformly.
         let tampered_hash = hash_bearer_token(&secret_string(tampered.as_str()));
         store
-            .store_token(viewer.id, "tampered-hash", tampered_hash, future)
+            .store_token(viewer.id, tampered_hash, future)
             .await
             .expect("store tampered hash");
         let err = authenticate_bearer_token(&store, &tampered)
@@ -928,7 +928,7 @@ mod tests {
         // Overwrite token_hash mapping so the store resolves admin's signed token to viewer.id.
         let admin_hash = hash_bearer_token(&admin_pqt);
         store
-            .store_token(viewer.id, "mismatched-owner", admin_hash, future)
+            .store_token(viewer.id, admin_hash, future)
             .await
             .expect("overwrite token owner");
         let err = authenticate_bearer_token(&store, admin_pqt.expose_secret().as_str())
@@ -985,7 +985,7 @@ mod tests {
             .expect("deactivate viewer");
         let viewer_hash = hash_bearer_token(&viewer_pqt);
         store
-            .store_token(viewer.id, "stale-inactive-token", viewer_hash, future)
+            .store_token(viewer.id, viewer_hash, future)
             .await
             .expect("store token for inactive user");
         let err = authenticate_bearer_token(&store, viewer_pqt.expose_secret().as_str())
@@ -1000,7 +1000,7 @@ mod tests {
         let non_pqc_tok = format!("nonpqc_seeded_{}", "a".repeat(64));
         let non_pqc_hash = hash_bearer_token(&secret_string(non_pqc_tok.as_str()));
         store
-            .store_token(admin.id, "non-pqc-seeded", non_pqc_hash, future)
+            .store_token(admin.id, non_pqc_hash, future)
             .await
             .expect("store non-pqc hash");
         let err = authenticate_bearer_token(&store, &non_pqc_tok)
@@ -1104,7 +1104,7 @@ mod tests {
             .await
             .expect("deactivate viewer");
         store
-            .store_token(viewer.id, "inactive-hash", token_hash, future)
+            .store_token(viewer.id, token_hash, future)
             .await
             .expect("store inactive hash");
         assert!(matches!(
