@@ -10,7 +10,10 @@ const MAX_RETRY_DELAY_MS = 4000;
 
 let queryRetryBaseDelayMs = DEFAULT_QUERY_RETRY_BASE_DELAY_MS;
 
-/** Tests shorten the retry backoff instead of waiting on real wall-clock seconds. */
+/**
+ * Tests shorten the retry backoff instead of waiting on real wall-clock seconds.
+ * @testOnly
+ */
 export function setQueryRetryBaseDelayMs(ms: number): void {
   queryRetryBaseDelayMs = Math.max(0, ms);
 }

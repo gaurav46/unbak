@@ -98,7 +98,9 @@ pub use page_compression::{
     PageDictionary, ResolvedPageColumn, is_page_compressed, parse_page_data_slot,
     resolve_page_cd_column,
 };
-pub use reader::{BakReadAt, BakReader, SliceReader};
+pub use reader::{
+    BakReadAt, BakReader, CoalescedSpan, ReadRange, SliceReader, coalesce_read_ranges,
+};
 pub use record::{ParsedRecord, RecordType, VarColumnSlice, parse_record};
 pub use record_cd::{
     CD_FLAG_FORWARDED, CD_FLAG_GHOST, CD_FLAG_HAS_LONG_DATA, CD_FLAG_VERSIONING, CD_TAG_PRIMARY,

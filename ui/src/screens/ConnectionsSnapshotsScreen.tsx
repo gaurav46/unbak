@@ -1,9 +1,16 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FocusEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowRight,
-  CheckCircle2,
   Cloud,
   Database,
   GitBranch,
@@ -48,6 +55,7 @@ import {
   SINK_FIELD_ID_SUFFIX,
   SinkStructuredFields,
   connectionToForm,
+  creatableConnectorSecretPurposes,
   emptyConnectionForm,
   emptySinkForm,
   sinkToForm,
@@ -64,12 +72,13 @@ import { ActionButton, OutlinedButton } from '../components/FormControls';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { StageHandoffBar } from '../components/StageHandoffBar';
+import { StepStatusIndicator } from '../components/StepStatusIndicator';
 import { useConnectorResourceCrud } from '../components/useConnectorResourceCrud';
 import { useSession } from '../context/SessionContext';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { formatShortHash } from '../lib/format';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
-import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import {
   computeOnboardingState,
   dismissOnboarding,
@@ -434,6 +443,21 @@ export function ConnectionsSnapshotsScreen({
     'add-connection' | 'edit-connection' | 'add-sink' | 'edit-sink' | null
   >(null);
 
+  const secretDialogAllowedPurposes = (() => {
+    switch (secretDialogTarget) {
+      case 'add-connection':
+        return creatableConnectorSecretPurposes('connection', connCrud.addForm.kind);
+      case 'edit-connection':
+        return creatableConnectorSecretPurposes('connection', connCrud.editForm.kind);
+      case 'add-sink':
+        return creatableConnectorSecretPurposes('sink', sinkCrud.addForm.kind);
+      case 'edit-sink':
+        return creatableConnectorSecretPurposes('sink', sinkCrud.editForm.kind);
+      case null:
+        return creatableConnectorSecretPurposes('connection', '');
+    }
+  })();
+
   const handleConfirmDelete = () => {
     if (!deleteTarget) return;
     setDeleteError(null);
@@ -613,6 +637,7 @@ export function ConnectionsSnapshotsScreen({
               return (
                 <li
                   key={step.id}
+                  aria-current={isActive ? 'step' : undefined}
                   className={
                     step.done
                       ? 'flex flex-col justify-between rounded-lg border border-emerald-200 bg-emerald-50/50 p-3.5'
@@ -634,17 +659,10 @@ export function ConnectionsSnapshotsScreen({
                       >
                         {step.title}
                       </span>
-                      {step.done ? (
-                        <CheckCircle2
-                          className="h-4 w-4 shrink-0 text-emerald-600"
-                          aria-hidden="true"
-                        />
-                      ) : isActive ? (
-                        <span
-                          className="h-2 w-2 shrink-0 rounded-full bg-indigo-600"
-                          aria-hidden="true"
-                        />
-                      ) : null}
+                      <StepStatusIndicator
+                        status={step.done ? 'complete' : isActive ? 'current' : 'incomplete'}
+                        prefix=" "
+                      />
                     </div>
                     <p
                       className={
@@ -891,7 +909,7 @@ export function ConnectionsSnapshotsScreen({
       <CreateSecretDialog
         open={secretDialogTarget !== null}
         defaultPurpose="connection_credential"
-        allowedPurposes={['connection_credential', 'backup_cert']}
+        allowedPurposes={secretDialogAllowedPurposes}
         title="New Credential Secret"
         onClose={() => setSecretDialogTarget(null)}
         onCreated={(created) => {
@@ -935,6 +953,8 @@ function DiscoveryStatusStrip({
   isCancelling,
   onRetry,
   onCancel,
+  scanTriggerRef,
+  headingRef,
 }: {
   job: DiscoveryJob;
   nowMs: number;
@@ -944,98 +964,91 @@ function DiscoveryStatusStrip({
   isCancelling: boolean;
   onRetry: () => void;
   onCancel: () => void;
+  scanTriggerRef: RefObject<HTMLButtonElement | null>;
+  headingRef: RefObject<HTMLHeadingElement | null>;
 }) {
   const isFailed = job.status === 'failed';
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+  const scanAgainButtonRef = useRef<HTMLButtonElement | null>(null);
+  const retryButtonRef = useRef<HTMLButtonElement | null>(null);
+  const focusInStripRef = useRef(false);
+  const prevStatusRef = useRef<DiscoveryJob['status']>(job.status);
+
+  const armUnmountFocusRestore = useDismissFocusRestore({
+    isVisible: true,
+    returnFocusRef: canScan ? scanTriggerRef : headingRef,
+    restoreOnUnmount: true,
+  });
+
+  const handleStripFocus = () => {
+    focusInStripRef.current = true;
+    armUnmountFocusRestore();
+  };
+
+  const handleStripBlur = (event: FocusEvent<HTMLDivElement>) => {
+    const nextTarget = event.relatedTarget;
+    if (nextTarget instanceof Node && !event.currentTarget.contains(nextTarget)) {
+      focusInStripRef.current = false;
+    }
+  };
+
+  useEffect(() => {
+    const prevStatus = prevStatusRef.current;
+    prevStatusRef.current = job.status;
+    if (prevStatus === job.status) return;
+    if (!focusInStripRef.current) return;
+
+    const active = document.activeElement;
+    if (active !== null && active !== document.body) return;
+
+    focusInStripRef.current = false;
+
+    const targets: readonly RefObject<HTMLElement | null>[] =
+      job.status === 'failed'
+        ? [retryButtonRef, scanTriggerRef, headingRef]
+        : job.status === 'cancelled'
+          ? [scanAgainButtonRef, scanTriggerRef, headingRef]
+          : job.status === 'pending' || job.status === 'leased'
+            ? [cancelButtonRef, headingRef]
+            : [scanTriggerRef, headingRef];
+
+    for (const target of targets) {
+      const element = target.current;
+      if (!element || !element.isConnected) continue;
+      if (element instanceof HTMLButtonElement && element.disabled) continue;
+      restoreFocusOrFallback(target);
+      if (document.activeElement === element) return;
+    }
+    restoreFocusOrFallback(headingRef);
+  }, [job.status, scanTriggerRef, headingRef]);
 
   let statusClassName: string | undefined;
-  let statusContent: ReactNode = null;
+  let statusIcon: ReactNode = null;
+  let statusMessage: ReactNode = null;
+  let statusTrailing: ReactNode = null;
 
   if (job.status === 'pending') {
     if (pendingTimedOut) {
       statusClassName =
         'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900';
-      statusContent = (
+      statusIcon = (
+        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
+      );
+      statusMessage = (
         <>
-          <span className="inline-flex items-center gap-2">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
-            <span>
-              No active <code className="font-mono font-semibold">unbak-worker</code> has picked up
-              this scan yet. Start <code className="font-mono font-semibold">unbak-worker</code>{' '}
-              against this server to run discovery.
-            </span>
-          </span>
-          <span className="inline-flex items-center gap-2.5 shrink-0">
-            <span className="font-mono tabular-nums text-amber-800 whitespace-nowrap">
-              Queued {formatRelativeTime(job.created_at, nowMs)}
-            </span>
-            {canScan && (
-              <ActionButton
-                tone="outlined"
-                pending={isCancelling}
-                pendingLabel="Cancelling…"
-                onClick={onCancel}
-                icon={<X className="h-3 w-3" aria-hidden="true" />}
-                className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
-              >
-                Cancel Scan
-              </ActionButton>
-            )}
-          </span>
+          No active <code className="font-mono font-semibold">unbak-worker</code> has picked up this
+          scan yet. Start <code className="font-mono font-semibold">unbak-worker</code> against this
+          server to run discovery.
         </>
       );
-    } else {
-      statusClassName =
-        'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700';
-      statusContent = (
-        <>
-          <span className="inline-flex items-center gap-2">
-            <Loader2
-              className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
-              aria-hidden="true"
-            />
-            <span>Discovery scan queued — waiting for an active unbak-worker…</span>
-          </span>
-          <span className="inline-flex items-center gap-2.5 shrink-0">
-            <span className="font-mono tabular-nums text-slate-500 whitespace-nowrap">
-              {formatRelativeTime(job.created_at, nowMs)}
-            </span>
-            {canScan && (
-              <ActionButton
-                tone="outlined"
-                pending={isCancelling}
-                pendingLabel="Cancelling…"
-                onClick={onCancel}
-                icon={<X className="h-3 w-3" aria-hidden="true" />}
-                className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
-              >
-                Cancel Scan
-              </ActionButton>
-            )}
-          </span>
-        </>
-      );
-    }
-  } else if (job.status === 'leased') {
-    statusClassName =
-      'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-900';
-    statusContent = (
-      <>
-        <span className="inline-flex items-center gap-2">
-          <Loader2
-            className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
-            aria-hidden="true"
-          />
-          <span>
-            Scanning source via{' '}
-            <span className="font-mono font-semibold">{job.lease_owner ?? 'worker'}</span>…
-          </span>
-        </span>
+      statusTrailing = (
         <span className="inline-flex items-center gap-2.5 shrink-0">
-          <span className="font-mono tabular-nums text-indigo-700 whitespace-nowrap">
-            {formatRelativeTime(job.started_at ?? job.created_at, nowMs)}
+          <span className="font-mono tabular-nums text-amber-800 whitespace-nowrap">
+            Queued {formatRelativeTime(job.created_at, nowMs)}
           </span>
           {canScan && (
             <ActionButton
+              ref={cancelButtonRef}
               tone="outlined"
               pending={isCancelling}
               pendingLabel="Cancelling…"
@@ -1047,56 +1060,125 @@ function DiscoveryStatusStrip({
             </ActionButton>
           )}
         </span>
+      );
+    } else {
+      statusClassName =
+        'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700';
+      statusIcon = (
+        <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0" aria-hidden="true" />
+      );
+      statusMessage = 'Discovery scan queued — waiting for an active unbak-worker…';
+      statusTrailing = (
+        <span className="inline-flex items-center gap-2.5 shrink-0">
+          <span className="font-mono tabular-nums text-slate-500 whitespace-nowrap">
+            {formatRelativeTime(job.created_at, nowMs)}
+          </span>
+          {canScan && (
+            <ActionButton
+              ref={cancelButtonRef}
+              tone="outlined"
+              pending={isCancelling}
+              pendingLabel="Cancelling…"
+              onClick={onCancel}
+              icon={<X className="h-3 w-3" aria-hidden="true" />}
+              className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+            >
+              Cancel Scan
+            </ActionButton>
+          )}
+        </span>
+      );
+    }
+  } else if (job.status === 'leased') {
+    statusClassName =
+      'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-900';
+    statusIcon = (
+      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0" aria-hidden="true" />
+    );
+    statusMessage = (
+      <>
+        Scanning source via{' '}
+        <span className="font-mono font-semibold">{job.lease_owner ?? 'worker'}</span>…
       </>
+    );
+    statusTrailing = (
+      <span className="inline-flex items-center gap-2.5 shrink-0">
+        <span className="font-mono tabular-nums text-indigo-700 whitespace-nowrap">
+          {formatRelativeTime(job.started_at ?? job.created_at, nowMs)}
+        </span>
+        {canScan && (
+          <ActionButton
+            ref={cancelButtonRef}
+            tone="outlined"
+            pending={isCancelling}
+            pendingLabel="Cancelling…"
+            onClick={onCancel}
+            icon={<X className="h-3 w-3" aria-hidden="true" />}
+            className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+          >
+            Cancel Scan
+          </ActionButton>
+        )}
+      </span>
     );
   } else if (job.status === 'cancelled') {
     statusClassName =
       'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700';
-    statusContent = (
-      <>
-        <span>Discovery scan cancelled.</span>
-        <span className="inline-flex items-center gap-2.5 shrink-0">
-          <span className="text-slate-500 whitespace-nowrap">
-            {formatRelativeTime(job.finished_at ?? job.created_at, nowMs)}
-          </span>
-          {canScan && (
-            <ActionButton
-              tone="outlined"
-              pending={isTriggering}
-              pendingLabel="Starting…"
-              onClick={onRetry}
-              icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
-              className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
-            >
-              Scan Again
-            </ActionButton>
-          )}
+    statusMessage = 'Discovery scan cancelled.';
+    statusTrailing = (
+      <span className="inline-flex items-center gap-2.5 shrink-0">
+        <span className="text-slate-500 whitespace-nowrap">
+          {formatRelativeTime(job.finished_at ?? job.created_at, nowMs)}
         </span>
-      </>
+        {canScan && (
+          <ActionButton
+            ref={scanAgainButtonRef}
+            tone="outlined"
+            pending={isTriggering}
+            pendingLabel="Starting…"
+            onClick={onRetry}
+            icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
+            className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+          >
+            Scan Again
+          </ActionButton>
+        )}
+      </span>
     );
   } else if (!isFailed) {
     statusClassName =
       'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs text-emerald-900';
-    statusContent = (
+    statusMessage = (
       <>
-        <span>
-          Last scan completed by{' '}
-          <span className="font-mono font-medium">{job.lease_owner ?? 'worker'}</span> ·{' '}
-          {job.tables_discovered} {job.tables_discovered === 1 ? 'table' : 'tables'} discovered ·{' '}
-          {job.suggestions_registered} classification{' '}
-          {job.suggestions_registered === 1 ? 'suggestion' : 'suggestions'} ready
-        </span>
-        <span className="text-emerald-700 whitespace-nowrap">
-          {formatRelativeTime(job.finished_at ?? job.created_at, nowMs)}
-        </span>
+        Last scan completed by{' '}
+        <span className="font-mono font-medium">{job.lease_owner ?? 'worker'}</span> ·{' '}
+        {job.tables_discovered} {job.tables_discovered === 1 ? 'table' : 'tables'} discovered ·{' '}
+        {job.suggestions_registered} classification{' '}
+        {job.suggestions_registered === 1 ? 'suggestion' : 'suggestions'} ready
       </>
+    );
+    statusTrailing = (
+      <span className="text-emerald-700 whitespace-nowrap">
+        {formatRelativeTime(job.finished_at ?? job.created_at, nowMs)}
+      </span>
     );
   }
 
   return (
-    <>
-      <div role="status" aria-live="polite" aria-atomic="true" className={statusClassName}>
-        {statusContent}
+    <div onFocus={handleStripFocus} onBlur={handleStripBlur}>
+      <div className={statusClassName}>
+        <div className={statusMessage ? 'inline-flex items-center gap-2 min-w-0' : undefined}>
+          {statusIcon}
+          <div
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            className={statusMessage ? 'min-w-0' : undefined}
+          >
+            {statusMessage}
+          </div>
+        </div>
+        {statusTrailing}
       </div>
       {isFailed && (
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
@@ -1106,6 +1188,7 @@ function DiscoveryStatusStrip({
           </span>
           {canScan && (
             <ActionButton
+              ref={retryButtonRef}
               tone="outlined-danger"
               pending={isTriggering}
               pendingLabel="Retrying…"
@@ -1118,7 +1201,7 @@ function DiscoveryStatusStrip({
           )}
         </div>
       )}
-    </>
+    </div>
   );
 }
 
@@ -1191,12 +1274,17 @@ function ConnectionSnapshots({
     !Number.isNaN(Date.parse(latestJob.created_at)) &&
     nowMs - Date.parse(latestJob.created_at) >= WORKER_PENDING_TIMEOUT_MS;
 
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const scanTriggerRef = useRef<HTMLButtonElement | null>(null);
+
   return (
     <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4">
       <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
         <div className="flex items-center gap-2 min-w-0">
           <Database className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
-          <h3 className="text-sm font-semibold text-slate-900">{connection.name}</h3>
+          <h3 ref={headingRef} tabIndex={-1} className="text-sm font-semibold text-slate-900">
+            {connection.name}
+          </h3>
           <span className="text-xs text-slate-500">
             ({snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'})
           </span>
@@ -1214,6 +1302,7 @@ function ConnectionSnapshots({
           </ActionButton>
         ) : (
           <ActionButton
+            ref={scanTriggerRef}
             data-scan-trigger="true"
             disabled={!canScan}
             disabledReason="Scanning sources requires the Operator or Admin role."
@@ -1247,6 +1336,8 @@ function ConnectionSnapshots({
           isCancelling={cancelDiscovery.isPending}
           onRetry={() => triggerDiscovery.mutate()}
           onCancel={() => cancelDiscovery.mutate(latestJob.id)}
+          scanTriggerRef={scanTriggerRef}
+          headingRef={headingRef}
         />
       )}
       <AsyncSection

@@ -462,14 +462,36 @@ async fn streaming_v2_reads_only_partition_chunks_plus_straddling_and_projected_
             let c_idx = *chunk_by_offset
                 .get(&off)
                 .expect("every read must target an exact chunk payload offset");
-            assert_eq!(len, container.chunks[c_idx].payload_len);
-            assert!(
-                c_idx >= s && c_idx <= allowed_max,
-                "partition [{s}..{e}) read out-of-range chunk {c_idx}"
-            );
-            if s > 0 {
-                assert_ne!(c_idx, 0, "later partition must never re-read chunk 0");
+            let read_end = off
+                .checked_add(u64::try_from(len).expect("u64"))
+                .expect("read_end");
+            let mut end_idx = c_idx;
+            while end_idx < container.chunks.len() {
+                let chunk = &container.chunks[end_idx];
+                let chunk_end = u64::try_from(chunk.payload_offset)
+                    .expect("u64")
+                    .checked_add(u64::try_from(chunk.payload_len).expect("u64"))
+                    .expect("chunk_end");
+                assert!(
+                    end_idx >= s && end_idx <= allowed_max,
+                    "partition [{s}..{e}) read out-of-range chunk {end_idx}"
+                );
+                if s > 0 {
+                    assert_ne!(end_idx, 0, "later partition must never re-read chunk 0");
+                }
+                if chunk_end == read_end {
+                    break;
+                }
+                assert!(
+                    chunk_end < read_end,
+                    "coalesced read [{off}..{read_end}) did not end on an exact chunk payload boundary"
+                );
+                end_idx += 1;
             }
+            assert!(
+                end_idx < container.chunks.len(),
+                "coalesced read [{off}..{read_end}) extended past container chunks"
+            );
         }
         assert!(
             counting.total_bytes_read() < u64::try_from(backup.v2_bak.len()).expect("u64"),

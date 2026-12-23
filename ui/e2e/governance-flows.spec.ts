@@ -386,7 +386,9 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
 
   test('cross-screen deep links work across Catalog, Classification Queue, Approvals, and Policy Editor with reload and Back retention', async ({
     page,
+    context,
   }) => {
+    await context.grantPermissions(['clipboard-write']);
     await signIn(page, 'morgan.approver');
 
     // Catalog Explorer -> click ClassificationBadge link for dbo.Patients.ssn -> filtered Classification Queue.

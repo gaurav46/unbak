@@ -316,7 +316,16 @@ class CiWorkflowRoutingTest(unittest.TestCase):
         ]
         self.assertEqual(dynamic_jobs, ["rust"])
 
-        for linux_job in ("ui", "helm", "workflows", "deploy-scripts", "dco", "internal-terms"):
+        for linux_job in (
+            "ui-checks",
+            "ui-e2e",
+            "ui",
+            "helm",
+            "workflows",
+            "deploy-scripts",
+            "dco",
+            "internal-terms",
+        ):
             self.assertEqual(jobs[linux_job]["runs-on"], "ubuntu-latest")
 
         rust_steps = jobs["rust"]["steps"]

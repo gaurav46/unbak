@@ -1,0 +1,334 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
+import { describe, expect, it, vi } from 'vitest';
+import { API_BASE } from '../api/client';
+import type { Policy, PolicyDefinition, PolicyExport, PolicyVersion } from '../api/types';
+import { server } from '../mocks/server';
+import { PreSubmitDiffDialog } from './PreSubmitDiffDialog';
+
+const POLICY_ID = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1';
+
+function makePolicy(overrides: Partial<Policy> = {}): Policy {
+  return {
+    id: POLICY_ID,
+    name: 'Clinical De-ID Policy',
+    description: 'De-identification policy for clinical staging',
+    environment: 'lower-env',
+    target_mode: 'raw',
+    connection_id: '11111111-1111-1111-1111-111111111101',
+    sink_id: '22222222-2222-2222-2222-222222222201',
+    latest_version: 4,
+    latest_version_state: 'draft',
+    latest_approved_version: 2,
+    created_by: '33333333-3333-3333-3333-333333333301',
+    created_at: '2026-11-10T09:00:00Z',
+    archived_at: null,
+    archived_by: null,
+    ...overrides,
+  };
+}
+
+function makeVersion(
+  version: number,
+  definition: PolicyDefinition,
+  overrides: Partial<PolicyVersion> = {},
+): PolicyVersion {
+  return {
+    id: `bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbb0${version}`,
+    policy_id: POLICY_ID,
+    version,
+    state: 'draft',
+    author_id: '33333333-3333-3333-3333-333333333301',
+    author_username: 'alex.steward',
+    author_display_name: 'Alex Steward',
+    definition,
+    definition_hash: `hash-v${version}`,
+    created_at: '2026-11-12T09:00:00Z',
+    submitted_at: null,
+    finalized_at: null,
+    ...overrides,
+  };
+}
+
+const BASELINE_DEFINITION: PolicyDefinition = {
+  tables: [
+    {
+      schema_name: 'dbo',
+      table_name: 'Patients',
+      entity_type: 'patient',
+      entity_key_column: 'patient_id',
+      columns: [
+        {
+          column: 'mrn',
+          action: 'tokenize',
+          classification: 'phi.direct',
+          key_name: 'hipaa-token-key',
+          entity_type: 'patient',
+        },
+      ],
+      rows: [],
+    },
+  ],
+};
+
+const CANDIDATE_DEFINITION: PolicyDefinition = {
+  tables: [
+    {
+      schema_name: 'dbo',
+      table_name: 'Patients',
+      entity_type: 'clinical_patient',
+      entity_key_column: 'patient_id',
+      columns: [
+        {
+          column: 'mrn',
+          action: 'tokenize',
+          classification: 'phi.direct',
+          key_name: 'hipaa-token-key',
+          entity_type: 'clinical_patient',
+        },
+        {
+          column: 'dob',
+          action: 'date_shift',
+          classification: 'phi.direct',
+          key_name: 'hipaa-date-key',
+          entity_type: 'clinical_patient',
+        },
+      ],
+      rows: [],
+    },
+  ],
+};
+
+function renderDialog(props: {
+  policy: Policy;
+  candidate: PolicyVersion;
+  open?: boolean;
+  onClose?: () => void;
+  onConfirmSubmit?: () => void;
+}) {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, staleTime: 0 },
+      mutations: { retry: false },
+    },
+  });
+
+  const onClose = props.onClose ?? vi.fn();
+  const onConfirmSubmit = props.onConfirmSubmit ?? vi.fn();
+
+  return {
+    onClose,
+    onConfirmSubmit,
+    ...render(
+      <QueryClientProvider client={queryClient}>
+        <PreSubmitDiffDialog
+          open={props.open ?? true}
+          policy={props.policy}
+          candidate={props.candidate}
+          submitting={false}
+          submitError={null}
+          onClose={onClose}
+          onConfirmSubmit={onConfirmSubmit}
+        />
+      </QueryClientProvider>,
+    ),
+  };
+}
+
+describe('PreSubmitDiffDialog', () => {
+  it('compares against policy.latest_approved_version when present without querying versions list', async () => {
+    const policy = makePolicy({ latest_version: 4, latest_approved_version: 2 });
+    const candidate = makeVersion(4, CANDIDATE_DEFINITION);
+    const baseline = makeVersion(2, BASELINE_DEFINITION, { state: 'approved' });
+    const exportRequests: string[] = [];
+    const versionsListRequests: string[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/policies/${POLICY_ID}/versions`, ({ request }) => {
+        versionsListRequests.push(request.url);
+        return HttpResponse.json([]);
+      }),
+      http.get(`${API_BASE}/policies/${POLICY_ID}/export`, ({ request }) => {
+        const versionParam = new URL(request.url).searchParams.get('version') ?? '';
+        exportRequests.push(versionParam);
+        const body: PolicyExport = {
+          export_version: '1',
+          policy,
+          version: baseline,
+          approvals: [],
+        };
+        return HttpResponse.json(body);
+      }),
+    );
+
+    renderDialog({ policy, candidate });
+
+    const dialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v4/i,
+    });
+    expect(
+      within(dialog).getByText(/comparing v4 against v2 \(last approved\)/i),
+    ).toBeInTheDocument();
+
+    const table = await within(dialog).findByTestId('pre-submit-diff-table');
+    expect(within(table).getByText('column dob')).toBeInTheDocument();
+    expect(within(dialog).getByText('3 changes')).toBeInTheDocument();
+    expect(exportRequests).toEqual(['2']);
+    expect(versionsListRequests).toEqual([]);
+  });
+
+  it('falls back to candidate.version - 1 when latest_approved_version is null', async () => {
+    const policy = makePolicy({ latest_version: 3, latest_approved_version: null });
+    const candidate = makeVersion(3, CANDIDATE_DEFINITION);
+    const prior = makeVersion(2, BASELINE_DEFINITION, { state: 'rejected' });
+    const exportRequests: string[] = [];
+    const versionsListRequests: string[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/policies/${POLICY_ID}/versions`, ({ request }) => {
+        versionsListRequests.push(request.url);
+        return HttpResponse.json([]);
+      }),
+      http.get(`${API_BASE}/policies/${POLICY_ID}/export`, ({ request }) => {
+        const versionParam = new URL(request.url).searchParams.get('version') ?? '';
+        exportRequests.push(versionParam);
+        const body: PolicyExport = {
+          export_version: '1',
+          policy,
+          version: prior,
+          approvals: [],
+        };
+        return HttpResponse.json(body);
+      }),
+    );
+
+    renderDialog({ policy, candidate });
+
+    const dialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v3/i,
+    });
+    expect(
+      within(dialog).getByText(/comparing v3 against v2 \(prior version\)/i),
+    ).toBeInTheDocument();
+
+    const table = await within(dialog).findByTestId('pre-submit-diff-table');
+    expect(within(table).getByText('column dob')).toBeInTheDocument();
+    expect(exportRequests).toEqual(['2']);
+    expect(versionsListRequests).toEqual([]);
+  });
+
+  it('falls back to candidate.version - 1 when latest_approved_version is undefined without querying versions list', async () => {
+    const policy = makePolicy({ latest_version: 3, latest_approved_version: undefined });
+    const candidate = makeVersion(3, CANDIDATE_DEFINITION);
+    const prior = makeVersion(2, BASELINE_DEFINITION, { state: 'draft' });
+    const exportRequests: string[] = [];
+    const versionsListRequests: string[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/policies/${POLICY_ID}/versions`, ({ request }) => {
+        versionsListRequests.push(request.url);
+        return HttpResponse.json([]);
+      }),
+      http.get(`${API_BASE}/policies/${POLICY_ID}/export`, ({ request }) => {
+        const versionParam = new URL(request.url).searchParams.get('version') ?? '';
+        exportRequests.push(versionParam);
+        const body: PolicyExport = {
+          export_version: '1',
+          policy,
+          version: prior,
+          approvals: [],
+        };
+        return HttpResponse.json(body);
+      }),
+    );
+
+    renderDialog({ policy, candidate });
+
+    const dialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v3/i,
+    });
+    expect(
+      within(dialog).getByText(/comparing v3 against v2 \(prior version\)/i),
+    ).toBeInTheDocument();
+
+    await within(dialog).findByTestId('pre-submit-diff-table');
+    expect(exportRequests).toEqual(['2']);
+    expect(versionsListRequests).toEqual([]);
+  });
+
+  it('compares an initial v1 draft against an empty policy without fetching a baseline', async () => {
+    const policy = makePolicy({ latest_version: 1, latest_approved_version: null });
+    const candidate = makeVersion(1, BASELINE_DEFINITION);
+    const exportRequests: string[] = [];
+    const versionsListRequests: string[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/policies/${POLICY_ID}/versions`, ({ request }) => {
+        versionsListRequests.push(request.url);
+        return HttpResponse.json([]);
+      }),
+      http.get(`${API_BASE}/policies/${POLICY_ID}/export`, ({ request }) => {
+        exportRequests.push(request.url);
+        return HttpResponse.json({}, { status: 500 });
+      }),
+    );
+
+    renderDialog({ policy, candidate });
+
+    const dialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v1/i,
+    });
+    expect(
+      within(dialog).getByText(/initial version — comparing v1 against an empty policy/i),
+    ).toBeInTheDocument();
+
+    const table = await within(dialog).findByTestId('pre-submit-diff-table');
+    expect(within(table).getByText('column mrn')).toBeInTheDocument();
+    expect(exportRequests).toEqual([]);
+    expect(versionsListRequests).toEqual([]);
+  });
+
+  it('shows QueryErrorBanner when baseline export fails and retries via baselineExportQuery', async () => {
+    const user = userEvent.setup();
+    const policy = makePolicy({ latest_version: 4, latest_approved_version: 2 });
+    const candidate = makeVersion(4, CANDIDATE_DEFINITION);
+    const baseline = makeVersion(2, BASELINE_DEFINITION, { state: 'approved' });
+    let attempts = 0;
+
+    server.use(
+      http.get(`${API_BASE}/policies/${POLICY_ID}/export`, () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return HttpResponse.json(
+            { error: 'upstream_timeout', message: 'Baseline export timed out' },
+            { status: 500 },
+          );
+        }
+        const body: PolicyExport = {
+          export_version: '1',
+          policy,
+          version: baseline,
+          approvals: [],
+        };
+        return HttpResponse.json(body);
+      }),
+    );
+
+    renderDialog({ policy, candidate });
+
+    const dialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v4/i,
+    });
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert).toHaveTextContent(/unable to load baseline version for diff preview\./i);
+    expect(attempts).toBe(1);
+
+    await user.click(within(alert).getByRole('button', { name: /retry/i }));
+
+    const table = await within(dialog).findByTestId('pre-submit-diff-table');
+    expect(within(table).getByText('column dob')).toBeInTheDocument();
+    expect(attempts).toBe(2);
+  });
+});

@@ -16,9 +16,9 @@ use arrow_array::{
 use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
 use unbak_core::{ColumnMeta, TableId, TableMeta};
 use unbak_policy::{
-    ClassificationLabel, ColumnPolicy, ColumnRule, EntityBinding, EntityType, EnvironmentTag,
-    FakeKind, GeneralizeMode, MAX_PREDICATE_TOKENS, PolicyCompiler, PolicyError, PolicySpec,
-    PolicyState, PredicateExpr, RowPredicate, RowRule, TablePolicy,
+    ClassificationLabel, ColumnPolicy, ColumnRule, CompiledInList, EntityBinding, EntityType,
+    EnvironmentTag, FakeKind, GeneralizeMode, Literal, MAX_PREDICATE_TOKENS, PolicyCompiler,
+    PolicyError, PolicySpec, PolicyState, PredicateExpr, RowPredicate, RowRule, TablePolicy,
 };
 use unbak_types::{LogicalType, NativeType};
 
@@ -842,6 +842,331 @@ fn predicate_evaluator_covers_all_arrow_types_3vl_and_errors() {
                 Err(PolicyError::PredicateEvaluation { .. })
             ),
             "expected PredicateEvaluation error for `{bad_eval}`"
+        );
+    }
+}
+
+#[test]
+fn in_list_covers_all_arrow_types_3vl_float_edge_cases_precision_and_errors() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Utf8, true),
+        Field::new("ls", DataType::LargeUtf8, true),
+        Field::new("b", DataType::Boolean, true),
+        Field::new("i8", DataType::Int8, true),
+        Field::new("i16", DataType::Int16, true),
+        Field::new("i32", DataType::Int32, true),
+        Field::new("i64", DataType::Int64, true),
+        Field::new("u8", DataType::UInt8, true),
+        Field::new("d32", DataType::Date32, true),
+        Field::new(
+            "ts_us",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        ),
+        Field::new(
+            "ts_ns",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            true,
+        ),
+        Field::new("f32", DataType::Float32, true),
+        Field::new("f64", DataType::Float64, true),
+        Field::new("bin", DataType::Binary, true),
+    ]));
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from(vec![
+                Some("alpha"),
+                Some("beta"),
+                Some("gamma"),
+                None,
+            ])),
+            Arc::new(LargeStringArray::from(vec![
+                Some("alpha"),
+                Some("beta"),
+                Some("gamma"),
+                None,
+            ])),
+            Arc::new(BooleanArray::from(vec![
+                Some(true),
+                Some(false),
+                Some(true),
+                None,
+            ])),
+            Arc::new(Int8Array::from(vec![Some(-10), Some(0), Some(10), None])),
+            Arc::new(Int16Array::from(vec![Some(-100), Some(0), Some(100), None])),
+            Arc::new(Int32Array::from(vec![Some(1), Some(2), Some(3), None])),
+            Arc::new(Int64Array::from(vec![
+                Some(9_007_199_254_740_992),
+                Some(9_007_199_254_740_993),
+                Some(0),
+                None,
+            ])),
+            Arc::new(UInt8Array::from(vec![Some(5), Some(50), Some(200), None])),
+            Arc::new(Date32Array::from(vec![Some(10), Some(20), Some(30), None])),
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                Some(100),
+                Some(200),
+                Some(300),
+                None,
+            ])),
+            Arc::new(TimestampNanosecondArray::from(vec![
+                Some(1000),
+                Some(2000),
+                Some(3000),
+                None,
+            ])),
+            Arc::new(Float32Array::from(vec![
+                Some(-0.0_f32),
+                Some(1.5_f32),
+                Some(f32::NAN),
+                None,
+            ])),
+            Arc::new(Float64Array::from(vec![
+                Some(-0.0_f64),
+                Some(2.5_f64),
+                Some(f64::NAN),
+                None,
+            ])),
+            Arc::new(BinaryArray::from(vec![
+                Some(b"x".as_slice()),
+                None,
+                None,
+                None,
+            ])),
+        ],
+    )
+    .expect("batch");
+
+    let collect_3vl = |arr: &BooleanArray| -> Vec<Option<bool>> {
+        (0..arr.len())
+            .map(|i| (!arr.is_null(i)).then(|| arr.value(i)))
+            .collect()
+    };
+
+    // Helper: assert IN / NOT IN matches equivalent OR / AND chain and expected 3VL output.
+    let cases: Vec<(&str, &str, Vec<Option<bool>>)> = vec![
+        (
+            "s IN ('alpha', 'gamma', 'alpha')",
+            "s = 'alpha' OR s = 'gamma' OR s = 'alpha'",
+            vec![Some(true), Some(false), Some(true), None],
+        ),
+        (
+            "s NOT IN ('alpha', 'gamma')",
+            "s != 'alpha' AND s != 'gamma'",
+            vec![Some(false), Some(true), Some(false), None],
+        ),
+        (
+            "ls IN ('beta', 'missing')",
+            "ls = 'beta' OR ls = 'missing'",
+            vec![Some(false), Some(true), Some(false), None],
+        ),
+        (
+            "ls NOT IN ('beta', 'missing')",
+            "ls != 'beta' AND ls != 'missing'",
+            vec![Some(true), Some(false), Some(true), None],
+        ),
+        (
+            "b IN (TRUE, TRUE)",
+            "b = TRUE OR b = TRUE",
+            vec![Some(true), Some(false), Some(true), None],
+        ),
+        (
+            "b NOT IN (FALSE)",
+            "b != FALSE",
+            vec![Some(true), Some(false), Some(true), None],
+        ),
+        (
+            "b IN (TRUE, FALSE)",
+            "b = TRUE OR b = FALSE",
+            vec![Some(true), Some(true), Some(true), None],
+        ),
+        (
+            "b NOT IN (TRUE, FALSE)",
+            "b != TRUE AND b != FALSE",
+            vec![Some(false), Some(false), Some(false), None],
+        ),
+        (
+            "i8 IN (-10, 10)",
+            "i8 = -10 OR i8 = 10",
+            vec![Some(true), Some(false), Some(true), None],
+        ),
+        (
+            "i16 NOT IN (-100, 100)",
+            "i16 != -100 AND i16 != 100",
+            vec![Some(false), Some(true), Some(false), None],
+        ),
+        (
+            "i32 IN (1, 3.0)",
+            "i32 = 1 OR i32 = 3.0",
+            vec![Some(true), Some(false), Some(true), None],
+        ),
+        (
+            "i32 NOT IN (2.0, 2)",
+            "i32 != 2.0 AND i32 != 2",
+            vec![Some(true), Some(false), Some(true), None],
+        ),
+        // Exact i64 equality: 9007199254740992 (2^53) must NOT match 9007199254740993 (2^53 + 1),
+        // even when a float literal is also present in the same IN list.
+        (
+            "i64 IN (9007199254740992, 1.5)",
+            "i64 = 9007199254740992 OR i64 = 1.5",
+            vec![Some(true), Some(false), Some(false), None],
+        ),
+        // Float literal 9007199254740992.0 uses IEEE 754 comparison (v as f64 == 2^53),
+        // matching both 2^53 and 2^53 + 1 just like eval_compare.
+        (
+            "i64 IN (9007199254740992.0)",
+            "i64 = 9007199254740992.0",
+            vec![Some(true), Some(true), Some(false), None],
+        ),
+        // Negative zero float literal matches integer 0.
+        (
+            "i64 IN (-0.0)",
+            "i64 = -0.0",
+            vec![Some(false), Some(false), Some(true), None],
+        ),
+        (
+            "u8 IN (5, 200.0)",
+            "u8 = 5 OR u8 = 200.0",
+            vec![Some(true), Some(false), Some(true), None],
+        ),
+        (
+            "d32 IN (10, 30)",
+            "d32 = 10 OR d32 = 30",
+            vec![Some(true), Some(false), Some(true), None],
+        ),
+        (
+            "ts_us IN (100, 300)",
+            "ts_us = 100 OR ts_us = 300",
+            vec![Some(true), Some(false), Some(true), None],
+        ),
+        (
+            "ts_ns NOT IN (2000)",
+            "ts_ns != 2000",
+            vec![Some(true), Some(false), Some(true), None],
+        ),
+        // Float32: -0.0 equals 0 / 0.0, NaN never matches IN and always matches NOT IN.
+        (
+            "f32 IN (0, 1.5)",
+            "f32 = 0 OR f32 = 1.5",
+            vec![Some(true), Some(true), Some(false), None],
+        ),
+        (
+            "f32 NOT IN (0.0, 1.5)",
+            "f32 != 0.0 AND f32 != 1.5",
+            vec![Some(false), Some(false), Some(true), None],
+        ),
+        // Float64: -0.0 equals 0.0 and 0, NaN never matches.
+        (
+            "f64 IN (0.0, 2.5)",
+            "f64 = 0.0 OR f64 = 2.5",
+            vec![Some(true), Some(true), Some(false), None],
+        ),
+        (
+            "f64 NOT IN (0, 2.5)",
+            "f64 != 0 AND f64 != 2.5",
+            vec![Some(false), Some(false), Some(true), None],
+        ),
+    ];
+
+    for (in_expr, ref_expr, expected) in cases {
+        let p_in = RowPredicate::parse(in_expr).expect(in_expr);
+        let p_ref = RowPredicate::parse(ref_expr).expect(ref_expr);
+        let got_in = collect_3vl(&p_in.evaluate(&batch).expect(in_expr));
+        let got_ref = collect_3vl(&p_ref.evaluate(&batch).expect(ref_expr));
+        assert_eq!(got_in, expected, "unexpected 3VL result for `{in_expr}`");
+        assert_eq!(
+            got_in, got_ref,
+            "`{in_expr}` diverged from reference `{ref_expr}`"
+        );
+        // Also verify evaluate_mask collapses NULL to false identically.
+        let mask_in = p_in.evaluate_mask(&batch).expect(in_expr);
+        let mask_ref = p_ref.evaluate_mask(&batch).expect(ref_expr);
+        assert_eq!(mask_in, mask_ref, "mask diverged for `{in_expr}`");
+    }
+
+    // Direct CompiledInList with NaN literal: NaN never matches even against NaN column values.
+    let nan_expr = PredicateExpr::InList {
+        column: "f64".to_owned(),
+        values: CompiledInList::new(vec![Literal::Float(f64::NAN)]),
+        negated: false,
+    };
+    assert_eq!(
+        collect_3vl(&nan_expr.evaluate(&batch).expect("nan in")),
+        vec![Some(false), Some(false), Some(false), None]
+    );
+    let not_nan_expr = PredicateExpr::InList {
+        column: "f64".to_owned(),
+        values: CompiledInList::new(vec![Literal::Float(f64::NAN)]),
+        negated: true,
+    };
+    assert_eq!(
+        collect_3vl(&not_nan_expr.evaluate(&batch).expect("nan not in")),
+        vec![Some(true), Some(true), Some(true), None]
+    );
+
+    // CompiledInList preserves original literal ordering and duplicates.
+    let ordered = RowPredicate::parse("s IN ('c', 'a', 'b', 'a')").expect("parse ordered");
+    if let PredicateExpr::InList { values, .. } = ordered.expr() {
+        assert_eq!(values.len(), 4);
+        assert!(!values.is_empty());
+        assert_eq!(
+            values.values(),
+            &[
+                Literal::String("c".to_owned()),
+                Literal::String("a".to_owned()),
+                Literal::String("b".to_owned()),
+                Literal::String("a".to_owned()),
+            ]
+        );
+    } else {
+        panic!("expected PredicateExpr::InList");
+    }
+
+    // Large IN list evaluated across repeated batches.
+    let large_vals = (0..200)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let large_pred = RowPredicate::parse(format!("i32 IN ({large_vals})")).expect("large IN");
+    for _ in 0..5 {
+        let got = collect_3vl(&large_pred.evaluate(&batch).expect("large eval"));
+        assert_eq!(got, vec![Some(true), Some(true), Some(true), None]);
+    }
+
+    // Strict type-mismatch and unsupported column errors (including mixed-category lists).
+    let empty_batch = RecordBatch::new_empty(schema);
+    for bad_in in [
+        "missing_col IN (1, 2)",
+        "s IN (1, 2)",
+        "s IN ('alpha', 1)",
+        "ls IN ('alpha', TRUE)",
+        "b IN ('true')",
+        "b IN (TRUE, 1)",
+        "i8 IN ('1')",
+        "i32 IN (1, '2')",
+        "i64 IN (1, TRUE)",
+        "f32 IN ('1.5')",
+        "f64 IN (1.5, FALSE)",
+        "bin IN ('x')",
+    ] {
+        let pred = RowPredicate::parse(bad_in).expect(bad_in);
+        assert!(
+            matches!(
+                pred.evaluate(&batch),
+                Err(PolicyError::PredicateEvaluation { .. })
+            ),
+            "expected PredicateEvaluation error for `{bad_in}`"
+        );
+        // Type validation must also fire on empty (0-row) batches.
+        assert!(
+            matches!(
+                pred.evaluate(&empty_batch),
+                Err(PolicyError::PredicateEvaluation { .. })
+            ),
+            "expected PredicateEvaluation error on empty batch for `{bad_in}`"
         );
     }
 }

@@ -35,8 +35,8 @@ pub use api::{
 };
 pub use audit::{
     AuditEvent, GENESIS_PREV_HASH, build_entry, build_signed_entry, compute_entry_hash,
-    verify_chain, verify_chain_from, verify_chain_segment_with_pqc,
-    verify_chain_segment_with_pqc_decoded, verify_chain_with_pqc, verify_chain_with_pqc_decoded,
+    verify_chain, verify_chain_from, verify_chain_segment_with_pqc_decoded,
+    verify_chain_with_pqc_decoded,
 };
 pub use auth::{
     Argon2Limiter, AuthUser, DEFAULT_ARGON2_MAX_CONCURRENCY, PQC_TOKEN_PREFIX, ZeroizingSecret,
@@ -68,9 +68,10 @@ pub use store::{
     RunListParams, SecretTargetBinding, allowed_credential_secret_purposes_for_target,
     extract_secret_target_binding, has_full_admin_permissions, hash_policy_definition,
     is_allowed_credential_secret_purpose, is_allowed_credential_secret_purpose_for_target,
-    is_allowed_webhook_secret_purpose, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, target_endpoint_changed, validate_connection_config,
-    validate_object_store_url, validate_password_strength, validate_policy_definition,
+    is_allowed_webhook_secret_purpose, is_valid_object_store_bucket,
+    reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_error_detail,
+    target_endpoint_changed, validate_connection_config, validate_object_store_url,
+    validate_password_strength, validate_policy_definition,
     validate_policy_definition_with_catalog, validate_role_slug, validate_sql_ident,
     validate_username,
 };
