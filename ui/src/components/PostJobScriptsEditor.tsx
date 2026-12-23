@@ -10,7 +10,14 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { PostJobFailurePolicy, PostJobScriptInput } from '../api/types';
-import { focusFieldById, FormErrorSummary, FormField, Select, TextInput } from './FormControls';
+import {
+  focusFieldById,
+  FormErrorSummary,
+  FormField,
+  Select,
+  Switch,
+  TextInput,
+} from './FormControls';
 
 const MAX_POST_JOB_SCRIPTS_PER_PIPELINE = 32;
 const MAX_POST_JOB_SCRIPT_NAME_BYTES = 128;
@@ -264,13 +271,13 @@ function SqlScriptEditorField({ id, value, disabled, error, onChange }: SqlScrip
         'aria-describedby': ariaDescribedBy,
       }) => (
         <div
-          className={`mt-1 flex items-stretch overflow-hidden rounded-lg border bg-surface font-mono text-xs text-on-surface ${
+          className={`mt-1 flex items-stretch rounded-lg border bg-surface font-mono text-xs text-on-surface ${
             invalid
               ? 'border-rose-600 ring-2 ring-rose-600/20 focus-within:border-rose-600'
               : 'border-outline focus-within:border-indigo-500'
           }`}
         >
-          <div className="relative min-w-[2.5rem] shrink-0 border-r border-outline-variant bg-surface-container">
+          <div className="relative min-w-[2.5rem] shrink-0 rounded-l-[7px] border-r border-outline-variant bg-surface-container">
             <div
               aria-hidden="true"
               className="invisible select-none px-2.5 text-right tabular-nums leading-5"
@@ -281,7 +288,7 @@ function SqlScriptEditorField({ id, value, disabled, error, onChange }: SqlScrip
               ref={gutterRef}
               aria-hidden="true"
               data-testid="sql-line-gutter"
-              className="absolute inset-0 overflow-hidden select-none px-2.5 pt-2 pb-6 text-right tabular-nums leading-5 text-on-surface-variant"
+              className="absolute inset-0 overflow-hidden rounded-l-[7px] select-none px-2.5 pt-2 pb-6 text-right tabular-nums leading-5 text-on-surface-variant"
             >
               {Array.from({ length: lineCount }, (_, idx) => (
                 <div key={idx} className="h-5 leading-5">
@@ -307,7 +314,7 @@ function SqlScriptEditorField({ id, value, disabled, error, onChange }: SqlScrip
             }}
             placeholder="REFRESH MATERIALIZED VIEW analytics.mv_orders;"
             spellCheck={false}
-            className="min-w-0 flex-1 resize-y overflow-auto whitespace-pre bg-transparent px-3 py-2 font-mono text-xs leading-5 text-on-surface placeholder:text-placeholder placeholder:opacity-100 focus:outline-none disabled:opacity-60"
+            className="min-w-0 flex-1 resize-y overflow-auto whitespace-pre rounded-r-[7px] bg-transparent px-3 py-2 font-mono text-xs leading-5 text-on-surface placeholder:text-placeholder placeholder:opacity-100 disabled:opacity-60"
           />
         </div>
       )}
@@ -322,6 +329,7 @@ interface PostJobScriptsEditorProps {
   idPrefix: string;
   validation?: PostJobScriptsValidationResult | null;
   focusRequest?: PostJobScriptFocusRequest | null;
+  headingLevel?: 'h3' | 'h4';
 }
 
 const FAILURE_POLICY_LABELS: Record<PostJobFailurePolicy, string> = {
@@ -336,7 +344,9 @@ export function PostJobScriptsEditor({
   idPrefix,
   validation = null,
   focusRequest = null,
+  headingLevel = 'h3',
 }: PostJobScriptsEditorProps) {
+  const HeadingTag = headingLevel;
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>(() => {
     const initial: Record<string, boolean> = {};
     if (scripts[0]) {
@@ -407,7 +417,9 @@ export function PostJobScriptsEditor({
         <div className="space-y-0.5">
           <div className="flex items-center gap-2">
             <Terminal className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-            <h4 className="text-sm font-semibold text-slate-900">Post-Job Scripts</h4>
+            <HeadingTag className="text-sm font-semibold text-slate-900">
+              Post-Job Scripts
+            </HeadingTag>
             <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
               {scripts.length}
             </span>
@@ -450,6 +462,7 @@ export function PostJobScriptsEditor({
         <ol className="space-y-2.5">
           {scripts.map((script, index) => {
             const expanded = isExpanded(script.clientKey);
+            const scriptLabel = script.name.trim() || `Untitled script #${index + 1}`;
             const nameInputId = getPostJobScriptFieldId(idPrefix, index, 'name');
             const timeoutInputId = getPostJobScriptFieldId(idPrefix, index, 'timeout_secs');
             const failureSelectId = `${idPrefix}-post-job-failure-${index}`;
@@ -488,7 +501,7 @@ export function PostJobScriptsEditor({
                       {index + 1}
                     </span>
                     <span className="truncate text-sm font-semibold text-slate-900">
-                      {script.name.trim() || `Untitled script #${index + 1}`}
+                      {scriptLabel}
                     </span>
                   </button>
 
@@ -499,19 +512,23 @@ export function PostJobScriptsEditor({
                         {errorCount === 1 ? '1 error' : `${errorCount} errors`}
                       </span>
                     )}
-                    <button
-                      type="button"
-                      disabled={disabled}
-                      onClick={() => updateScript(index, { enabled: !script.enabled })}
-                      aria-pressed={script.enabled}
-                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
-                        script.enabled
-                          ? 'bg-emerald-100 text-emerald-900 hover:bg-emerald-200/80'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200/80'
-                      } disabled:cursor-not-allowed disabled:opacity-50`}
-                    >
-                      {script.enabled ? 'Enabled' : 'Disabled'}
-                    </button>
+                    <div className="inline-flex items-center gap-1.5">
+                      <Switch
+                        size="sm"
+                        checked={script.enabled}
+                        disabled={disabled}
+                        onClick={() => updateScript(index, { enabled: !script.enabled })}
+                        aria-label={`Enable ${scriptLabel}`}
+                      />
+                      <span
+                        aria-hidden="true"
+                        className={`text-[11px] font-semibold ${
+                          script.enabled ? 'text-emerald-900' : 'text-slate-600'
+                        }`}
+                      >
+                        {script.enabled ? 'Enabled' : 'Disabled'}
+                      </span>
+                    </div>
                     <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
                       {trimmedTimeout ? `${trimmedTimeout}s` : '—'}
                     </span>
@@ -566,7 +583,7 @@ export function PostJobScriptsEditor({
                             value={script.name}
                             onChange={(e) => updateScript(index, { name: e.target.value })}
                             placeholder="e.g. Refresh Materialized Views"
-                            className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-sm focus:border-indigo-500 focus:outline-none"
+                            className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-sm focus:border-indigo-500"
                           />
                         )}
                       </FormField>
@@ -588,7 +605,7 @@ export function PostJobScriptsEditor({
                             disabled={disabled}
                             value={script.timeout_secs}
                             onChange={(e) => updateScript(index, { timeout_secs: e.target.value })}
-                            className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-sm focus:border-indigo-500 focus:outline-none"
+                            className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-sm focus:border-indigo-500"
                           />
                         )}
                       </FormField>
@@ -604,7 +621,7 @@ export function PostJobScriptsEditor({
                                 on_failure: e.target.value as PostJobFailurePolicy,
                               })
                             }
-                            className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-sm focus:border-indigo-500 focus:outline-none"
+                            className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-sm focus:border-indigo-500"
                           >
                             <option value="fail_run">Fail run</option>
                             <option value="warn_continue">Warn &amp; continue</option>
