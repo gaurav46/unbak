@@ -697,6 +697,14 @@ describe('SubsettingPanel', () => {
     await user.click(within(editor).getByRole('button', { name: 'Save' }));
 
     expect(screen.getByTestId('virtual-fk-row-vfk_orders_customers')).toBeInTheDocument();
+    const editVfkBtn = screen.getByRole('button', {
+      name: 'Edit virtual FK vfk_orders_customers',
+    });
+    const removeVfkBtn = screen.getByRole('button', {
+      name: 'Remove virtual FK vfk_orders_customers',
+    });
+    expect(editVfkBtn).toHaveClass('min-h-6', 'min-w-6', 'p-1.5');
+    expect(removeVfkBtn).toHaveClass('min-h-6', 'min-w-6', 'p-1.5');
     expect(preview).toHaveTextContent('2 execution waves');
     expect(preview).toHaveTextContent('Downstream FK');
     expect(preview).toHaveTextContent('Virtual');
@@ -740,5 +748,51 @@ describe('SubsettingPanel', () => {
     expect(
       screen.getByRole('button', { name: 'Remove virtual FK vfk_orders_to_customers' }),
     ).toBeDisabled();
+  });
+
+  it('rejects a virtual foreign key whose edge name collides with a physical FK on the same child table', async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+
+    render(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={{
+          target_schema: 'dbo',
+          target_table: 'Patients',
+          sample_percent: 10,
+          root_predicate: null,
+          seed_ref: 'lower-env-seed-v1',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+          virtual_foreign_keys: [],
+        }}
+        editable={true}
+        onChange={onChange}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /add virtual fk/i }));
+    const editor = screen.getByTestId('virtual-fk-editor');
+    await user.selectOptions(
+      within(editor).getByRole('combobox', { name: 'Child table' }),
+      'dbo.Encounters',
+    );
+    await user.selectOptions(
+      within(editor).getByRole('combobox', { name: 'Parent table' }),
+      'dbo.Patients',
+    );
+    const nameInput = within(editor).getByRole('textbox', { name: 'Edge name' });
+    await user.clear(nameInput);
+    await user.type(nameInput, '  FK_Encounters_Patients  ');
+    await user.type(within(editor).getByRole('combobox', { name: 'Child column' }), 'patient_id');
+    await user.type(within(editor).getByRole('combobox', { name: 'Parent column' }), 'patient_id');
+    await user.click(within(editor).getByRole('button', { name: 'Save' }));
+
+    expect(within(editor).getByRole('alert')).toHaveTextContent(
+      /collides with an existing physical foreign key on dbo\.Encounters/i,
+    );
+    expect(onChange).not.toHaveBeenCalled();
   });
 });

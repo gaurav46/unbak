@@ -297,6 +297,17 @@ export const SubsettingPanel = memo(function SubsettingPanel({
       });
       return;
     }
+    const childCatalogTable = catalogTables.find((ct) => tableKey(ct) === vfkDraft.childTableKey);
+    const collidesWithPhysical = (childCatalogTable?.foreign_keys ?? []).some(
+      (fk) => fk.constraint_name.trim() === trimmedName,
+    );
+    if (collidesWithPhysical) {
+      setVfkDraft({
+        ...vfkDraft,
+        error: `Edge name "${trimmedName}" collides with an existing physical foreign key on ${vfkDraft.childTableKey}.`,
+      });
+      return;
+    }
     if (vfkDraft.pairs.length === 0) {
       setVfkDraft({ ...vfkDraft, error: 'At least one column pair is required.' });
       return;
@@ -584,7 +595,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                         disabled={!editable}
                         aria-label={`Edit virtual FK ${vfk.name}`}
                         onClick={() => handleOpenEditVirtualFk(idx)}
-                        className="rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+                        className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
@@ -593,7 +604,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                         disabled={!editable}
                         aria-label={`Remove virtual FK ${vfk.name}`}
                         onClick={() => handleRemoveVirtualFk(idx)}
-                        className="rounded-md p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-40"
+                        className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-md p-1.5 text-slate-500 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>

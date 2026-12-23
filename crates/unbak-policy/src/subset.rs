@@ -221,7 +221,7 @@ pub(crate) fn compile_policy_inner(
             (
                 &vfk.child_table,
                 ForeignKeyMeta {
-                    name: vfk.name.clone(),
+                    name: vfk.name.trim().to_owned(),
                     columns: vfk.child_columns.clone(),
                     referenced_table: vfk.parent_table.clone(),
                     referenced_columns: vfk.parent_columns.clone(),
@@ -575,17 +575,26 @@ fn validate_virtual_foreign_key<'a>(
             ),
         });
     }
+    let child_meta = catalog_map[&vfk.child_table];
+    if child_meta
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.name.trim() == trimmed_name)
+    {
+        return Err(PolicyError::InvalidSubsetting {
+            reason: format!(
+                "virtual foreign key `{trimmed_name}` collides with physical foreign key on `{}`",
+                vfk.child_table
+            ),
+        });
+    }
     let fk_meta = ForeignKeyMeta {
-        name: vfk.name.clone(),
+        name: trimmed_name.to_owned(),
         columns: vfk.child_columns.clone(),
         referenced_table: vfk.parent_table.clone(),
         referenced_columns: vfk.parent_columns.clone(),
     };
-    validate_fk_columns(
-        catalog_map[&vfk.child_table],
-        catalog_map[&vfk.parent_table],
-        &fk_meta,
-    )
+    validate_fk_columns(child_meta, catalog_map[&vfk.parent_table], &fk_meta)
 }
 
 fn validate_cycle_break_edge(

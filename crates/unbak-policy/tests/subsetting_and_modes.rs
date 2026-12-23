@@ -783,3 +783,64 @@ fn composite_virtual_foreign_keys_and_validation_errors() {
         Err(PolicyError::ForeignKeyCycle { .. })
     ));
 }
+
+#[test]
+fn virtual_foreign_key_trims_name_and_rejects_physical_fk_collision_on_same_child() {
+    let catalog = ecommerce_catalog();
+    let cls = ecommerce_classifications();
+
+    // Physical FK on dbo.orders is named `fk_orders_customers`.
+    // A virtual FK on the same child table with the same trimmed name must be rejected.
+    let mut colliding = ecommerce_policy(LookupTableMode::Full);
+    colliding
+        .subsetting
+        .as_mut()
+        .unwrap()
+        .virtual_foreign_keys
+        .push(VirtualForeignKey {
+            name: "  fk_orders_customers  ".to_owned(),
+            child_table: TableId::new("dbo", "orders"),
+            child_columns: vec!["customer_id".to_owned()],
+            parent_table: TableId::new("dbo", "customers"),
+            parent_columns: vec!["customer_id".to_owned()],
+        });
+    assert!(matches!(
+        PolicyCompiler::compile_policy(&colliding, &catalog, &cls),
+        Err(PolicyError::InvalidSubsetting { reason })
+            if reason.contains("collides with physical foreign key")
+    ));
+
+    // A virtual FK with surrounding whitespace on a non-colliding name compiles with the trimmed
+    // `constraint_name` in the resulting `ForeignKeyFilter`.
+    let mut trimmed_ok = ecommerce_policy(LookupTableMode::Full);
+    trimmed_ok
+        .subsetting
+        .as_mut()
+        .unwrap()
+        .virtual_foreign_keys
+        .push(VirtualForeignKey {
+            name: "  vfk_orders_customers_alt  ".to_owned(),
+            child_table: TableId::new("dbo", "orders"),
+            child_columns: vec!["customer_id".to_owned()],
+            parent_table: TableId::new("dbo", "customers"),
+            parent_columns: vec!["customer_id".to_owned()],
+        });
+    let plan = PolicyCompiler::compile_policy(&trimmed_ok, &catalog, &cls).expect("compile");
+    let orders_step = plan
+        .waves
+        .iter()
+        .flat_map(|w| w.tables.iter())
+        .find(|t| t.table == TableId::new("dbo", "orders"))
+        .expect("orders step");
+    match &orders_step.role {
+        SubsetTableRole::Downstream { parent_filters } => {
+            assert!(
+                parent_filters
+                    .iter()
+                    .any(|f| f.constraint_name == "vfk_orders_customers_alt"),
+                "expected trimmed constraint_name, got {parent_filters:?}"
+            );
+        }
+        other => panic!("expected Downstream role for orders, got {other:?}"),
+    }
+}
