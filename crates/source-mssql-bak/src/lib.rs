@@ -75,9 +75,9 @@ pub use differential::{
     DifferentialOverlay, DifferentialOverlayStats, parse_boot_lsn_info,
 };
 pub use error::{BakError, BakResult};
-pub use fuzzy::{
-    FuzzyBackupReport, FuzzyLsnTracker, StreamingFuzzyLsnAccumulator, measure_fuzzy_backup,
-};
+pub use fuzzy::{FuzzyBackupReport, StreamingFuzzyLsnAccumulator};
+#[cfg(any(test, feature = "test-support"))]
+pub use fuzzy::{FuzzyLsnTracker, measure_fuzzy_backup};
 pub use lob::{
     BlobFragmentType, DEFAULT_MAX_LOB_BYTES, InRowLobRoot, LobAddress, LobChildLink, LobPageStore,
     MAX_LOB_CHAIN_NODES, MAX_LOB_TREE_DEPTH, ParsedComplexPointer, ROW_OVERFLOW_POINTER_SIZE,
