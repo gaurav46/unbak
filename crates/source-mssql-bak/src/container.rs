@@ -323,6 +323,11 @@ impl BakContainer {
             u64::try_from(CHUNK_HEADER_SIZE).map_err(|_| BakError::Overflow {
                 context: "chunk_header_size_u64",
             })?;
+        let chunk_ctx = V2ChunkParseContext {
+            total_len,
+            max_chunk_output,
+            chunk_header_u64,
+        };
 
         let mut chunks = Vec::new();
         let mut seek_index = Vec::new();
@@ -394,115 +399,24 @@ impl BakContainer {
 
             match flags {
                 FLAG_COMPRESSED_CHUNK => {
-                    let uncomp_len =
-                        uncomp_sectors
-                            .checked_mul(SECTOR_SIZE)
-                            .ok_or(BakError::Overflow {
-                                context: "chunk_uncomp_len",
-                            })?;
-                    if uncomp_len == 0 || uncomp_len > max_chunk_output {
-                        return Err(BakError::DecompressionBomb {
-                            context: "mssqlbak_chunk_uncomp_len",
-                            actual: uncomp_len,
-                            limit: max_chunk_output,
-                        });
-                    }
-                    let payload_offset_u64 =
-                        off.checked_add(chunk_header_u64)
-                            .ok_or(BakError::Overflow {
-                                context: "chunk_payload_offset",
-                            })?;
-                    let comp_len_u64 = u64::try_from(comp_len).map_err(|_| BakError::Overflow {
-                        context: "chunk_comp_len_u64",
-                    })?;
-                    let next_off =
-                        payload_offset_u64
-                            .checked_add(comp_len_u64)
-                            .ok_or(BakError::Overflow {
-                                context: "chunk_payload_end",
-                            })?;
-                    let payload_offset =
-                        usize::try_from(payload_offset_u64).map_err(|_| BakError::Overflow {
-                            context: "chunk_payload_offset_usize",
-                        })?;
-                    if next_off > total_len {
-                        return Err(BakError::UnexpectedEof {
-                            context: "mssqlbak_compressed_chunk",
-                            offset: payload_offset,
-                            needed: comp_len,
-                        });
-                    }
-                    chunks.push(CompressedChunkDesc {
-                        index: chunks.len(),
-                        kind: ChunkKind::Compressed,
-                        payload_offset,
-                        payload_len: comp_len,
-                        uncompressed_offset: uncomp_off,
-                        uncompressed_len: uncomp_len,
-                    });
-                    let uncomp_u64 = u64::try_from(uncomp_len).map_err(|_| BakError::Overflow {
-                        context: "chunk_uncomp_u64",
-                    })?;
-                    uncomp_off = uncomp_off
-                        .checked_add(uncomp_u64)
-                        .ok_or(BakError::Overflow {
-                            context: "chunk_uncomp_off",
-                        })?;
-                    off = next_off;
+                    chunk_ctx.parse_data_chunk(
+                        ChunkKind::Compressed,
+                        uncomp_sectors,
+                        Some(comp_len),
+                        &mut off,
+                        &mut uncomp_off,
+                        &mut chunks,
+                    )?;
                 }
                 FLAG_UNCOMPRESSED_CHUNK => {
-                    let uncomp_len =
-                        uncomp_sectors
-                            .checked_mul(SECTOR_SIZE)
-                            .ok_or(BakError::Overflow {
-                                context: "raw_chunk_uncomp_len",
-                            })?;
-                    if uncomp_len == 0 || uncomp_len > max_chunk_output {
-                        return Err(BakError::DecompressionBomb {
-                            context: "mssqlbak_raw_chunk_len",
-                            actual: uncomp_len,
-                            limit: max_chunk_output,
-                        });
-                    }
-                    let payload_offset_u64 =
-                        off.checked_add(chunk_header_u64)
-                            .ok_or(BakError::Overflow {
-                                context: "raw_chunk_payload_offset",
-                            })?;
-                    let uncomp_u64 = u64::try_from(uncomp_len).map_err(|_| BakError::Overflow {
-                        context: "raw_chunk_uncomp_u64",
-                    })?;
-                    let next_off =
-                        payload_offset_u64
-                            .checked_add(uncomp_u64)
-                            .ok_or(BakError::Overflow {
-                                context: "raw_chunk_payload_end",
-                            })?;
-                    let payload_offset =
-                        usize::try_from(payload_offset_u64).map_err(|_| BakError::Overflow {
-                            context: "raw_chunk_payload_offset_usize",
-                        })?;
-                    if next_off > total_len {
-                        return Err(BakError::UnexpectedEof {
-                            context: "mssqlbak_uncompressed_chunk",
-                            offset: payload_offset,
-                            needed: uncomp_len,
-                        });
-                    }
-                    chunks.push(CompressedChunkDesc {
-                        index: chunks.len(),
-                        kind: ChunkKind::Uncompressed,
-                        payload_offset,
-                        payload_len: uncomp_len,
-                        uncompressed_offset: uncomp_off,
-                        uncompressed_len: uncomp_len,
-                    });
-                    uncomp_off = uncomp_off
-                        .checked_add(uncomp_u64)
-                        .ok_or(BakError::Overflow {
-                            context: "raw_chunk_uncomp_off",
-                        })?;
-                    off = next_off;
+                    chunk_ctx.parse_data_chunk(
+                        ChunkKind::Uncompressed,
+                        uncomp_sectors,
+                        None,
+                        &mut off,
+                        &mut uncomp_off,
+                        &mut chunks,
+                    )?;
                 }
                 FLAG_SEGMENT_END => {
                     // Advance to next 4 KiB tape-block boundary (strictly advancing).
@@ -1060,6 +974,129 @@ fn parse_seek_index_trailer_from_reader<R: BakReadAt + ?Sized>(
     }
 
     Ok(entries_end)
+}
+
+/// Error context labels for compressed vs. uncompressed `MSSQLBAK` v2 data chunks.
+struct ChunkErrorLabels {
+    uncomp_len: &'static str,
+    bomb: &'static str,
+    payload_offset: &'static str,
+    payload_len_u64: &'static str,
+    payload_end: &'static str,
+    payload_offset_usize: &'static str,
+    eof: &'static str,
+    uncomp_u64: &'static str,
+    uncomp_off: &'static str,
+}
+
+impl ChunkErrorLabels {
+    const COMPRESSED: Self = Self {
+        uncomp_len: "chunk_uncomp_len",
+        bomb: "mssqlbak_chunk_uncomp_len",
+        payload_offset: "chunk_payload_offset",
+        payload_len_u64: "chunk_comp_len_u64",
+        payload_end: "chunk_payload_end",
+        payload_offset_usize: "chunk_payload_offset_usize",
+        eof: "mssqlbak_compressed_chunk",
+        uncomp_u64: "chunk_uncomp_u64",
+        uncomp_off: "chunk_uncomp_off",
+    };
+
+    const UNCOMPRESSED: Self = Self {
+        uncomp_len: "raw_chunk_uncomp_len",
+        bomb: "mssqlbak_raw_chunk_len",
+        payload_offset: "raw_chunk_payload_offset",
+        payload_len_u64: "raw_chunk_uncomp_u64",
+        payload_end: "raw_chunk_payload_end",
+        payload_offset_usize: "raw_chunk_payload_offset_usize",
+        eof: "mssqlbak_uncompressed_chunk",
+        uncomp_u64: "raw_chunk_uncomp_u64",
+        uncomp_off: "raw_chunk_uncomp_off",
+    };
+
+    const fn for_kind(kind: ChunkKind) -> &'static Self {
+        match kind {
+            ChunkKind::Compressed => &Self::COMPRESSED,
+            ChunkKind::Uncompressed | ChunkKind::Sfmb => &Self::UNCOMPRESSED,
+        }
+    }
+}
+
+/// Immutable framing bounds shared across `MSSQLBAK` v2 data-chunk descriptor validation.
+struct V2ChunkParseContext {
+    total_len: u64,
+    max_chunk_output: usize,
+    chunk_header_u64: u64,
+}
+
+impl V2ChunkParseContext {
+    fn parse_data_chunk(
+        &self,
+        kind: ChunkKind,
+        uncomp_sectors: usize,
+        compressed_payload_len: Option<usize>,
+        off: &mut u64,
+        uncomp_off: &mut u64,
+        chunks: &mut Vec<CompressedChunkDesc>,
+    ) -> BakResult<()> {
+        let labels = ChunkErrorLabels::for_kind(kind);
+        let uncomp_len = uncomp_sectors
+            .checked_mul(SECTOR_SIZE)
+            .ok_or(BakError::Overflow {
+                context: labels.uncomp_len,
+            })?;
+        if uncomp_len == 0 || uncomp_len > self.max_chunk_output {
+            return Err(BakError::DecompressionBomb {
+                context: labels.bomb,
+                actual: uncomp_len,
+                limit: self.max_chunk_output,
+            });
+        }
+        let payload_len = compressed_payload_len.unwrap_or(uncomp_len);
+        let payload_offset_u64 =
+            off.checked_add(self.chunk_header_u64)
+                .ok_or(BakError::Overflow {
+                    context: labels.payload_offset,
+                })?;
+        let payload_len_u64 = u64::try_from(payload_len).map_err(|_| BakError::Overflow {
+            context: labels.payload_len_u64,
+        })?;
+        let next_off =
+            payload_offset_u64
+                .checked_add(payload_len_u64)
+                .ok_or(BakError::Overflow {
+                    context: labels.payload_end,
+                })?;
+        let payload_offset =
+            usize::try_from(payload_offset_u64).map_err(|_| BakError::Overflow {
+                context: labels.payload_offset_usize,
+            })?;
+        if next_off > self.total_len {
+            return Err(BakError::UnexpectedEof {
+                context: labels.eof,
+                offset: payload_offset,
+                needed: payload_len,
+            });
+        }
+        chunks.push(CompressedChunkDesc {
+            index: chunks.len(),
+            kind,
+            payload_offset,
+            payload_len,
+            uncompressed_offset: *uncomp_off,
+            uncompressed_len: uncomp_len,
+        });
+        let uncomp_u64 = u64::try_from(uncomp_len).map_err(|_| BakError::Overflow {
+            context: labels.uncomp_u64,
+        })?;
+        *uncomp_off = uncomp_off
+            .checked_add(uncomp_u64)
+            .ok_or(BakError::Overflow {
+                context: labels.uncomp_off,
+            })?;
+        *off = next_off;
+        Ok(())
+    }
 }
 
 fn align_up_strict_u64(offset: u64, align: u64) -> BakResult<u64> {
@@ -2167,6 +2204,119 @@ mod tests {
             reader.reads.load(Ordering::SeqCst),
             1,
             "must stop immediately after first span triggers cancellation"
+        );
+    }
+
+    fn synthetic_v2_xpress_header() -> Vec<u8> {
+        let mut buf = vec![0u8; MSSQLBAK_HEADER_SIZE];
+        buf[0..8].copy_from_slice(b"MSSQLBAK");
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&3u32.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn rejects_zero_sector_compressed_and_uncompressed_chunks() {
+        for (flag, expected_context) in [
+            (FLAG_COMPRESSED_CHUNK, "mssqlbak_chunk_uncomp_len"),
+            (FLAG_UNCOMPRESSED_CHUNK, "mssqlbak_raw_chunk_len"),
+        ] {
+            let mut buf = synthetic_v2_xpress_header();
+            let w0: u32 = u32::from(flag) | (16u32 << 16);
+            buf.extend_from_slice(&w0.to_le_bytes());
+            buf.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
+
+            let err = BakContainer::parse(&buf).expect_err("zero-sector chunk must fail");
+            assert!(
+                matches!(
+                    err,
+                    BakError::DecompressionBomb {
+                        context,
+                        actual: 0,
+                        limit: MAX_XPRESS_CHUNK_OUTPUT,
+                    } if context == expected_context
+                ),
+                "unexpected error for flag 0x{flag:02x}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_over_limit_max_chunk_output_for_both_chunk_kinds() {
+        let ctx = V2ChunkParseContext {
+            total_len: 16 * 1024,
+            max_chunk_output: 512,
+            chunk_header_u64: u64::try_from(CHUNK_HEADER_SIZE).expect("u64"),
+        };
+
+        for (kind, comp_len, expected_context) in [
+            (ChunkKind::Compressed, Some(64), "mssqlbak_chunk_uncomp_len"),
+            (ChunkKind::Uncompressed, None, "mssqlbak_raw_chunk_len"),
+        ] {
+            let mut off = u64::try_from(MSSQLBAK_HEADER_SIZE).expect("u64");
+            let mut uncomp_off = 0u64;
+            let mut chunks = Vec::new();
+
+            let err = ctx
+                .parse_data_chunk(kind, 2, comp_len, &mut off, &mut uncomp_off, &mut chunks)
+                .expect_err("over-limit chunk must fail");
+            assert!(
+                matches!(
+                    err,
+                    BakError::DecompressionBomb {
+                        context,
+                        actual: 1024,
+                        limit: 512,
+                    } if context == expected_context
+                ),
+                "unexpected error for {kind:?}: {err:?}"
+            );
+            assert_eq!(chunks.len(), 0);
+            assert_eq!(uncomp_off, 0);
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_payloads_for_compressed_and_uncompressed_chunks() {
+        // Compressed chunk declares comp_len = 128 bytes, but only 64 payload bytes are present.
+        let mut comp_buf = synthetic_v2_xpress_header();
+        let comp_w0: u32 = u32::from(FLAG_COMPRESSED_CHUNK) | (1u32 << 8) | (128u32 << 16);
+        comp_buf.extend_from_slice(&comp_w0.to_le_bytes());
+        comp_buf.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
+        comp_buf.extend_from_slice(&[0u8; 64]);
+
+        let comp_err = BakContainer::parse(&comp_buf).expect_err("truncated compressed chunk");
+        assert!(
+            matches!(
+                comp_err,
+                BakError::UnexpectedEof {
+                    context: "mssqlbak_compressed_chunk",
+                    offset,
+                    needed: 128,
+                } if offset == MSSQLBAK_HEADER_SIZE + CHUNK_HEADER_SIZE
+            ),
+            "unexpected compressed truncation error: {comp_err:?}"
+        );
+
+        // Uncompressed chunk declares 1 sector (512 bytes) and a small non-zero comp_len (16)
+        // in the control word; comp_len must be ignored and EOF checked against uncomp_len (512).
+        let mut raw_buf = synthetic_v2_xpress_header();
+        let raw_w0: u32 = u32::from(FLAG_UNCOMPRESSED_CHUNK) | (1u32 << 8) | (16u32 << 16);
+        raw_buf.extend_from_slice(&raw_w0.to_le_bytes());
+        raw_buf.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
+        raw_buf.extend_from_slice(&[0u8; 256]);
+
+        let raw_err = BakContainer::parse(&raw_buf).expect_err("truncated uncompressed chunk");
+        assert!(
+            matches!(
+                raw_err,
+                BakError::UnexpectedEof {
+                    context: "mssqlbak_uncompressed_chunk",
+                    offset,
+                    needed: 512,
+                } if offset == MSSQLBAK_HEADER_SIZE + CHUNK_HEADER_SIZE
+            ),
+            "unexpected uncompressed truncation error: {raw_err:?}"
         );
     }
 }
