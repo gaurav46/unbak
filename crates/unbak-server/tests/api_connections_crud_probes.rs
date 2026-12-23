@@ -1880,6 +1880,7 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
                 config: json!({"endpoint": "http://127.0.0.1:8123", "database": "clinical"}),
                 object_store_url: None,
                 secret_id: Some(tok_secret_id),
+                ssh_tunnel_secret_id: None,
             },
             vec![],
         )

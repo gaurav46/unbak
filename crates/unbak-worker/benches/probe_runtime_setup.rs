@@ -120,9 +120,11 @@ fn make_postgres_tls_lease(port: u16) -> LeasedProbeJob {
             }),
             object_store_url: None,
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         },
         wrapped_secret: None,
         wrapped_tls_secret: None,
+        wrapped_ssh_tunnel_secret: None,
     }
 }
 
@@ -155,9 +157,11 @@ fn make_clickhouse_lease(url: &str) -> LeasedProbeJob {
             }),
             object_store_url: None,
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         },
         wrapped_secret: None,
         wrapped_tls_secret: None,
+        wrapped_ssh_tunnel_secret: None,
     }
 }
 

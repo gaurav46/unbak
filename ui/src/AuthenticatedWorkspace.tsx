@@ -748,7 +748,8 @@ function AuthenticatedWorkspaceContent({
               selectedTab={
                 route.params.tab === 'audit' ||
                 route.params.tab === 'pqc' ||
-                route.params.tab === 'notifications'
+                route.params.tab === 'notifications' ||
+                route.params.tab === 'system'
                   ? route.params.tab
                   : null
               }

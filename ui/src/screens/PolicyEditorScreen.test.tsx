@@ -3182,4 +3182,54 @@ describe('PolicyEditorScreen', () => {
     ).toBeInTheDocument();
     expect(screen.queryByTestId('virtual-fk-editor')).not.toBeInTheDocument();
   });
+
+  it('configures a parameterized conditional row override in TransformPresetDrawer with live preview', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/row rule kind/i), 'when');
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "region = 'EU'",
+    );
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/override action/i), 'redact');
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+
+    // Open the Configure Conditional Override drawer for the new row rule.
+    const editBtn = within(rowRulesSection).getByRole('button', {
+      name: /configure override for mrn in row rule 1/i,
+    });
+    await user.click(editBtn);
+
+    const dialog = await screen.findByRole('dialog', { name: /configure conditional override/i });
+    expect(within(dialog).getByLabelText(/when condition/i)).toHaveValue("region = 'EU'");
+
+    // Update mask_char to `#` and keep_last to 4.
+    const maskCharInput = within(dialog).getByLabelText(/mask character/i);
+    await user.clear(maskCharInput);
+    await user.type(maskCharInput, '#');
+    const keepLastInput = within(dialog).getByLabelText(/keep last characters/i);
+    await user.clear(keepLastInput);
+    await user.type(keepLastInput, '4');
+
+    // Live conditional preview should run and show compiler check passed.
+    expect(await within(dialog).findByText(/live conditional preview/i)).toBeInTheDocument();
+    expect(await within(dialog).findByText(/compiler check passed/i)).toBeInTheDocument();
+
+    // Apply the override and verify the drawer closes and the row rule reflects the parameters.
+    await user.click(within(dialog).getByRole('button', { name: /apply override/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /configure conditional override/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      within(rowRulesSection).getByText(
+        /when region = 'EU': mrn → redact \(mask_char=#, keep_last=4\)/i,
+      ),
+    ).toBeInTheDocument();
+  });
 });

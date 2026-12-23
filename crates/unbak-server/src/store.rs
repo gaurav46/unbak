@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD as B64, STANDARD_NO_PAD as B64_NO_PAD};
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use unbak_core::SecretBytes;
@@ -34,33 +36,48 @@ use crate::models::{
     CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
     DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
-    DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
-    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionOutcome,
-    FailPartitionRequest, FailProbeJobRequest, FakeKind, GeneralizeMode, GovernanceReadiness,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
-    LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse, NotificationChannel,
-    NotificationDelivery, Permission, PermissionOverride, Pipeline, PipelineScheduleStatus, Policy,
-    PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion,
-    PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult,
-    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
-    ReportProbeProgressRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
-    RunLogLevel, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
-    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, TransformParams, TransformPresetRecord,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest,
-    UserProfile,
+    DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
+    DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
+    FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest,
+    FakeKind, GeneralizeMode, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
+    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse,
+    NotificationChannel, NotificationDelivery, Permission, PermissionOverride, Pipeline,
+    PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
+    PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
+    ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
+    Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SecretRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest,
+    StartRunRequest, TransformParams, TransformPresetRecord, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest, UserProfile, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
+    WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
 const MAX_SQL_IDENT_LEN: usize = 128;
+
+/// Maximum number of tracked worker entries retained in the bounded in-memory worker registry.
+pub const MAX_TRACKED_WORKERS: usize = 512;
+
+/// Maximum age in seconds since a worker's last poll/heartbeat to be considered `online`.
+pub const WORKER_ONLINE_THRESHOLD_SECS: i64 = 15;
+
+/// Maximum age in seconds since a worker's last poll/heartbeat to be considered `stale`
+/// before transitioning to `offline`.
+pub const WORKER_STALE_THRESHOLD_SECS: i64 = 60;
+
+/// Retention TTL in seconds (`24 hours`) before an `offline` worker is evicted from memory.
+pub const WORKER_EVICTION_TTL_SECS: i64 = 24 * 60 * 60;
 
 /// Allowed object-store URI schemes for Iceberg warehouse URLs in generated DuckDB views.
 const ALLOWED_WAREHOUSE_SCHEMES: &[&str] = &[
@@ -73,9 +90,11 @@ const ALLOWED_WAREHOUSE_SCHEMES: &[&str] = &[
 const FORBIDDEN_CONFIG_CREDENTIAL_TOKENS: &[&str] = &[
     "password",
     "passwd",
+    "passphrase",
     "secret",
     "token",
     "private_key",
+    "ssh_key",
     "sas_token",
     "access_key",
     "api_key",
@@ -94,6 +113,7 @@ pub const ALLOWED_CREDENTIAL_SECRET_PURPOSES: &[&str] = &[
     "backup_cert",
     "connection_auth",
     "tls_client_cert",
+    "ssh_tunnel_credential",
 ];
 
 /// Returns `true` if `purpose` is in [`ALLOWED_CREDENTIAL_SECRET_PURPOSES`].
@@ -114,6 +134,17 @@ pub fn is_allowed_tls_client_secret_purpose(purpose: &str) -> bool {
     ALLOWED_TLS_CLIENT_SECRET_PURPOSES.contains(&trimmed)
 }
 
+/// Explicit allow-list of secret `purpose` tags permitted for SSH bastion tunnel credentials
+/// (`ssh_tunnel_secret_id`, ADR 0008).
+pub const ALLOWED_SSH_TUNNEL_SECRET_PURPOSES: &[&str] = &["ssh_tunnel_credential"];
+
+/// Returns `true` if `purpose` is in [`ALLOWED_SSH_TUNNEL_SECRET_PURPOSES`].
+#[must_use]
+pub fn is_allowed_ssh_tunnel_secret_purpose(purpose: &str) -> bool {
+    let trimmed = purpose.trim();
+    ALLOWED_SSH_TUNNEL_SECRET_PURPOSES.contains(&trimmed)
+}
+
 /// Explicit allow-list of secret `purpose` tags permitted for outbound notification webhook
 /// HMAC-SHA256 signing (ADR 0008).
 ///
@@ -128,6 +159,22 @@ pub const ALLOWED_WEBHOOK_SECRET_PURPOSES: &[&str] = &["webhook_signing"];
 pub fn is_allowed_webhook_secret_purpose(purpose: &str) -> bool {
     let trimmed = purpose.trim();
     ALLOWED_WEBHOOK_SECRET_PURPOSES.contains(&trimmed)
+}
+
+/// Explicit allow-list of secret `purpose` tags permitted for workspace SMTP relay authentication
+/// credentials (ADR 0008).
+///
+/// Non-SMTP purposes (such as `"connection_credential"`, `"sink_credential"`, `"backup_cert"`,
+/// `"webhook_signing"`, `"tokenization"`, `"date_shift"`, `"fake_seed"`, `"audit_signing"`,
+/// `"token_signing"`, and `"credential_kem"`) are strictly rejected so callers cannot bind
+/// connector, webhook, or de-identification keys to the outbound SMTP relay.
+pub const ALLOWED_SMTP_SECRET_PURPOSES: &[&str] = &["smtp_credential"];
+
+/// Returns `true` if `purpose` is in [`ALLOWED_SMTP_SECRET_PURPOSES`].
+#[must_use]
+pub fn is_allowed_smtp_secret_purpose(purpose: &str) -> bool {
+    let trimmed = purpose.trim();
+    ALLOWED_SMTP_SECRET_PURPOSES.contains(&trimmed)
 }
 
 /// Returns the explicit allow-list of credential secret `purpose` tags permitted for a given
@@ -154,16 +201,28 @@ pub fn allowed_credential_secret_purposes_for_target(
                     "connection_credential",
                     "connection_auth",
                     "tls_client_cert",
+                    "ssh_tunnel_credential",
                 ]
             } else {
                 &["connection_credential", "connection_auth"]
             }
         }
-        ProbeJobTargetKind::Sink => &[
-            "connection_credential",
-            "sink_credential",
-            "connection_auth",
-        ],
+        ProbeJobTargetKind::Sink => {
+            if connector_kind.trim().eq_ignore_ascii_case("clickhouse") {
+                &[
+                    "connection_credential",
+                    "sink_credential",
+                    "connection_auth",
+                    "ssh_tunnel_credential",
+                ]
+            } else {
+                &[
+                    "connection_credential",
+                    "sink_credential",
+                    "connection_auth",
+                ]
+            }
+        }
     }
 }
 
@@ -197,6 +256,185 @@ pub fn is_server_generated_secret_purpose(purpose: &str) -> bool {
     SERVER_GENERATED_SECRET_PURPOSES.contains(&trimmed)
 }
 
+/// Authentication method for an optional per-connector SSH bastion tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshTunnelMethod {
+    /// Authenticate to the bastion using an envelope-encrypted SSH private key (PEM / OpenSSH).
+    SshKey,
+    /// Authenticate to the bastion using an envelope-encrypted SSH password.
+    Password,
+}
+
+impl SshTunnelMethod {
+    /// Canonical config string identifier (`"ssh_key"` or `"password"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SshKey => "ssh_key",
+            Self::Password => "password",
+        }
+    }
+}
+
+/// Validated non-secret SSH bastion tunnel configuration parsed from a connector `config` JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSshTunnelConfig {
+    /// Bastion authentication method (`ssh_key` or `password`).
+    pub method: SshTunnelMethod,
+    /// Bastion hostname or IP address.
+    pub host: String,
+    /// Bastion SSH TCP port (1..=65535, default 22).
+    pub port: u16,
+    /// Bastion SSH username.
+    pub user: String,
+    /// Canonical pinned OpenSSH SHA-256 host key fingerprint (`SHA256:<unpadded-base64>`).
+    pub host_key_fingerprint: String,
+    /// Raw 32-byte SHA-256 digest of the pinned bastion host public key.
+    pub host_key_fingerprint_bytes: [u8; 32],
+}
+
+/// Returns `true` if the connector target kind and engine support built-in SSH tunneling.
+#[must_use]
+pub fn connector_supports_ssh_tunnel(
+    target_kind: ProbeJobTargetKind,
+    connector_kind: &str,
+) -> bool {
+    matches!(
+        (
+            target_kind,
+            connector_kind.trim().to_ascii_lowercase().as_str()
+        ),
+        (ProbeJobTargetKind::Connection, "postgres") | (ProbeJobTargetKind::Sink, "clickhouse")
+    )
+}
+
+/// Parse and validate an OpenSSH SHA-256 host key fingerprint (`SHA256:<base64>`).
+///
+/// Accepts optional trailing `=` padding and normalizes to canonical unpadded `SHA256:<base64>`
+/// alongside the decoded 32-byte SHA-256 digest.
+pub fn parse_ssh_host_key_fingerprint(
+    raw: &str,
+) -> std::result::Result<(String, [u8; 32]), String> {
+    let trimmed = raw.trim();
+    let Some((prefix, b64_part)) = trimmed.split_once(':') else {
+        return Err(
+            "SSH `ssh_tunnel_host_key_fingerprint` must start with `SHA256:` followed by a base64 SHA-256 digest"
+                .to_owned(),
+        );
+    };
+    if !prefix.eq_ignore_ascii_case("sha256") || b64_part.is_empty() {
+        return Err(
+            "SSH `ssh_tunnel_host_key_fingerprint` must use `SHA256:<base64>` format".to_owned(),
+        );
+    }
+    let decoded = B64_NO_PAD
+        .decode(b64_part)
+        .or_else(|_| B64.decode(b64_part))
+        .map_err(|_| {
+            "SSH `ssh_tunnel_host_key_fingerprint` contains invalid base64 after `SHA256:`"
+                .to_owned()
+        })?;
+    let bytes: [u8; 32] = decoded.try_into().map_err(|_| {
+        "SSH `ssh_tunnel_host_key_fingerprint` must decode to a 32-byte SHA-256 digest".to_owned()
+    })?;
+    Ok((format!("SHA256:{}", B64_NO_PAD.encode(bytes)), bytes))
+}
+
+fn parse_ssh_tunnel_port(config: &serde_json::Value) -> std::result::Result<u16, String> {
+    match config.get("ssh_tunnel_port") {
+        None | Some(serde_json::Value::Null) => Ok(22),
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|&p| p >= 1)
+            .ok_or_else(|| {
+                "SSH `ssh_tunnel_port` must be an integer between 1 and 65535".to_owned()
+            }),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(22)
+            } else {
+                trimmed
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p >= 1)
+                    .ok_or_else(|| {
+                        "SSH `ssh_tunnel_port` must be an integer between 1 and 65535".to_owned()
+                    })
+            }
+        }
+        Some(_) => Err("SSH `ssh_tunnel_port` must be an integer between 1 and 65535".to_owned()),
+    }
+}
+
+/// Parse and validate optional SSH tunnel settings from a connector `config` JSON object.
+///
+/// Returns `Ok(None)` when `ssh_tunnel_method` is absent, null, empty, or `"none"`.
+/// Returns `Ok(Some(ParsedSshTunnelConfig))` when `ssh_tunnel_method` is `"ssh_key"` or
+/// `"password"` and all required bastion fields (`ssh_tunnel_host`, `ssh_tunnel_port`,
+/// `ssh_tunnel_user`, `ssh_tunnel_host_key_fingerprint`) are valid.
+pub fn parse_ssh_tunnel_config(
+    config: &serde_json::Value,
+) -> std::result::Result<Option<ParsedSshTunnelConfig>, String> {
+    let Some(obj) = config.as_object() else {
+        return Ok(None);
+    };
+    let raw_method = match obj.get("ssh_tunnel_method") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::String(s)) => s.trim().to_ascii_lowercase(),
+        Some(_) => {
+            return Err(
+                "SSH `ssh_tunnel_method` must be one of `none`, `ssh_key`, or `password`"
+                    .to_owned(),
+            );
+        }
+    };
+    let method = match raw_method.as_str() {
+        "" | "none" => return Ok(None),
+        "ssh_key" => SshTunnelMethod::SshKey,
+        "password" => SshTunnelMethod::Password,
+        _ => {
+            return Err(
+                "SSH `ssh_tunnel_method` must be one of `none`, `ssh_key`, or `password`"
+                    .to_owned(),
+            );
+        }
+    };
+    let host = config_trimmed_str(config, "ssh_tunnel_host").unwrap_or("");
+    if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(
+            "SSH tunnel requires a non-empty `ssh_tunnel_host` without whitespace or control characters"
+                .to_owned(),
+        );
+    }
+    let port = parse_ssh_tunnel_port(config)?;
+    let user = config_trimmed_str(config, "ssh_tunnel_user").unwrap_or("");
+    if user.is_empty() || user.chars().any(char::is_control) {
+        return Err(
+            "SSH tunnel requires a non-empty `ssh_tunnel_user` without control characters"
+                .to_owned(),
+        );
+    }
+    let raw_fp = config_trimmed_str(config, "ssh_tunnel_host_key_fingerprint").unwrap_or("");
+    if raw_fp.is_empty() {
+        return Err(
+            "SSH tunnel requires a pinned `ssh_tunnel_host_key_fingerprint` (`SHA256:<base64>`)"
+                .to_owned(),
+        );
+    }
+    let (host_key_fingerprint, host_key_fingerprint_bytes) =
+        parse_ssh_host_key_fingerprint(raw_fp)?;
+    Ok(Some(ParsedSshTunnelConfig {
+        method,
+        host: host.to_owned(),
+        port,
+        user: user.to_owned(),
+        host_key_fingerprint,
+        host_key_fingerprint_bytes,
+    }))
+}
+
 /// Canonical endpoint identity binding a credential secret to an authorized connector target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretTargetBinding {
@@ -215,6 +453,9 @@ pub struct SecretTargetBinding {
     /// Optional custom object-store endpoint origin (`endpoint`/`endpoint_url`) for storage-backed
     /// targets such as `mssql-bak` and `iceberg`.
     pub storage_endpoint: Option<String>,
+    /// Optional canonical SSH bastion binding (`bastion_host:bastion_port|fp=SHA256:...`) when
+    /// SSH tunneling is enabled on the connector.
+    pub ssh_tunnel: Option<String>,
 }
 
 fn normalize_binding_host(host: &str) -> String {
@@ -439,12 +680,31 @@ fn qualify_object_store_target(base_target: String, config: &serde_json::Value) 
     }
 }
 
+fn extract_ssh_tunnel_binding(config: &serde_json::Value) -> Option<Option<String>> {
+    match parse_ssh_tunnel_config(config) {
+        Ok(None) => Some(None),
+        Ok(Some(tunnel)) => {
+            let norm_host = normalize_binding_host(&tunnel.host);
+            if norm_host.is_empty() {
+                return None;
+            }
+            Some(Some(format!(
+                "{}|fp={}",
+                format_host_port(&norm_host, tunnel.port),
+                tunnel.host_key_fingerprint
+            )))
+        }
+        Err(_) => None,
+    }
+}
+
 /// Extract the canonical [`SecretTargetBinding`] for a connection or sink configuration.
 ///
 /// Matches the exact target-key precedence used by `unbak-worker` probes (`host`/`port`/`sslmode`,
 /// `url`/`endpoint`, `catalog_url`/`catalog_uri`, `uri`/`backup_uri`/`backup_path`/`path`,
-/// `endpoint`/`endpoint_url`, `account_name`, `region`) and fails closed (`None`) whenever
-/// required target fields are missing, malformed, or disagree across alias keys.
+/// `endpoint`/`endpoint_url`, `account_name`, `region`, and optional SSH bastion host/port/host
+/// key fingerprint) and fails closed (`None`) whenever required target fields are missing,
+/// malformed, or disagree across alias keys.
 #[must_use]
 pub fn extract_secret_target_binding(
     target_kind: ProbeJobTargetKind,
@@ -461,12 +721,14 @@ pub fn extract_secret_target_binding(
             }
             let port = normalize_postgres_port(config)?;
             let sslmode = normalize_postgres_sslmode(config)?;
+            let ssh_tunnel = extract_ssh_tunnel_binding(config)?;
             Some(SecretTargetBinding {
                 target_kind,
                 connector_kind: kind,
                 primary_target: format!("{}|sslmode={sslmode}", format_host_port(&host, port)),
                 secondary_target: None,
                 storage_endpoint: None,
+                ssh_tunnel,
             })
         }
         (ProbeJobTargetKind::Connection, "mssql-bak") => {
@@ -483,16 +745,19 @@ pub fn extract_secret_target_binding(
                 primary_target,
                 secondary_target: custom_endpoint.clone(),
                 storage_endpoint: custom_endpoint,
+                ssh_tunnel: None,
             })
         }
         (ProbeJobTargetKind::Sink, "clickhouse") => {
             let primary_target = resolve_consistent_http_origin(config, &["url", "endpoint"])??;
+            let ssh_tunnel = extract_ssh_tunnel_binding(config)?;
             Some(SecretTargetBinding {
                 target_kind,
                 connector_kind: kind,
                 primary_target,
                 secondary_target: None,
                 storage_endpoint: None,
+                ssh_tunnel,
             })
         }
         (ProbeJobTargetKind::Sink, "iceberg") => {
@@ -509,6 +774,7 @@ pub fn extract_secret_target_binding(
                 primary_target,
                 secondary_target,
                 storage_endpoint,
+                ssh_tunnel: None,
             })
         }
         _ => None,
@@ -548,10 +814,24 @@ pub fn target_endpoint_changed(
         "path",
         "account_name",
         "region",
+        "ssh_tunnel_method",
+        "ssh_tunnel_host",
+        "ssh_tunnel_user",
+        "ssh_tunnel_host_key_fingerprint",
     ] {
         if config_trimmed_str(existing_config, key) != config_trimmed_str(next_config, key) {
             return true;
         }
+    }
+    let ssh_port_changed = match (
+        parse_ssh_tunnel_port(existing_config),
+        parse_ssh_tunnel_port(next_config),
+    ) {
+        (Ok(a), Ok(b)) => a != b,
+        _ => true,
+    };
+    if ssh_port_changed {
+        return true;
     }
     let is_postgres = target_kind == ProbeJobTargetKind::Connection
         && existing_kind.trim().eq_ignore_ascii_case("postgres");
@@ -659,6 +939,18 @@ pub const MAX_NOTIFICATION_URL_LEN: usize = 2048;
 
 /// Maximum number of explicit pipeline IDs allowed in a notification channel scope filter.
 pub const MAX_NOTIFICATION_SCOPE_PIPELINES: usize = 200;
+
+/// Maximum number of validated RFC 5322 email recipients permitted per `email` notification channel.
+pub const MAX_NOTIFICATION_EMAIL_RECIPIENTS: usize = 20;
+
+/// Maximum byte length of a single RFC 5322 email address (RFC 5321 path limit).
+pub const MAX_EMAIL_ADDRESS_LEN: usize = 254;
+
+/// Maximum character length of a workspace SMTP relay hostname.
+pub const MAX_SMTP_HOST_LEN: usize = 255;
+
+/// Maximum character length of a workspace SMTP relay authentication username.
+pub const MAX_SMTP_USERNAME_LEN: usize = 256;
 
 /// Maximum UTF-8 byte length persisted for a redacted notification request payload preview (4 KiB).
 pub const MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES: usize = 4096;
@@ -793,6 +1085,135 @@ pub fn validate_notification_environments(
         }
     }
     deduped
+}
+
+/// Validate a single RFC 5322 email address (addr-spec) for use as a notification recipient or
+/// workspace SMTP sender, rejecting control characters and header-injection characters.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the address is empty, exceeds [`MAX_EMAIL_ADDRESS_LEN`],
+/// contains control/whitespace characters, or fails RFC 5322 parsing via `lettre::Address`.
+pub fn validate_email_address(raw: &str, field_label: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(format!(
+            "{field_label} must be non-empty"
+        )));
+    }
+    if trimmed.len() > MAX_EMAIL_ADDRESS_LEN {
+        return Err(ServerError::Validation(format!(
+            "{field_label} must be at most {MAX_EMAIL_ADDRESS_LEN} bytes"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ServerError::Validation(format!(
+            "{field_label} must not contain whitespace or control characters"
+        )));
+    }
+    let parsed: lettre::Address = trimmed.parse().map_err(|_| {
+        ServerError::Validation(format!(
+            "{field_label} `{trimmed}` is not a valid RFC 5322 email address"
+        ))
+    })?;
+    Ok(parsed.to_string())
+}
+
+/// Validate and case-insensitively deduplicate an `email` notification channel's recipient list.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the list is empty, exceeds
+/// [`MAX_NOTIFICATION_EMAIL_RECIPIENTS`] (20), or contains any invalid RFC 5322 email address.
+pub fn validate_notification_email_recipients(recipients: &[String]) -> Result<Vec<String>> {
+    if recipients.is_empty() {
+        return Err(ServerError::Validation(
+            "email notification channel must include at least one recipient email address"
+                .to_owned(),
+        ));
+    }
+    let mut deduped = Vec::with_capacity(recipients.len().min(MAX_NOTIFICATION_EMAIL_RECIPIENTS));
+    for raw in recipients {
+        let normalized = validate_email_address(raw, "recipient email address")?;
+        if !deduped
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&normalized))
+        {
+            if deduped.len() >= MAX_NOTIFICATION_EMAIL_RECIPIENTS {
+                return Err(ServerError::Validation(format!(
+                    "email notification channel may have at most {MAX_NOTIFICATION_EMAIL_RECIPIENTS} recipients"
+                )));
+            }
+            deduped.push(normalized);
+        }
+    }
+    Ok(deduped)
+}
+
+/// Validate a workspace SMTP relay hostname.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if empty, longer than [`MAX_SMTP_HOST_LEN`], or containing
+/// whitespace, control characters, scheme prefixes, or path/authority delimiters.
+pub fn validate_smtp_host(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(
+            "SMTP relay host must be non-empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_SMTP_HOST_LEN {
+        return Err(ServerError::Validation(format!(
+            "SMTP relay host must be at most {MAX_SMTP_HOST_LEN} characters"
+        )));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#'))
+    {
+        return Err(ServerError::Validation(
+            "SMTP relay host must be a bare hostname or IP address without scheme, path, or credentials"
+                .to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate a workspace SMTP relay TCP port (`1..=65535`).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if `port == 0`.
+pub fn validate_smtp_port(port: u16) -> Result<u16> {
+    if port == 0 {
+        return Err(ServerError::Validation(
+            "SMTP relay port must be between 1 and 65535".to_owned(),
+        ));
+    }
+    Ok(port)
+}
+
+/// Validate an optional workspace SMTP relay username.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if longer than [`MAX_SMTP_USERNAME_LEN`] or containing
+/// control characters.
+pub fn validate_smtp_username(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_SMTP_USERNAME_LEN {
+        return Err(ServerError::Validation(format!(
+            "SMTP username must be at most {MAX_SMTP_USERNAME_LEN} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ServerError::Validation(
+            "SMTP username must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 /// Minimum interval (in seconds) between consecutive `last_used_at` updates for the same
@@ -1169,6 +1590,21 @@ pub trait MetadataStore: Send + Sync {
     /// Returns [`ServerError::Conflict`] if referenced by pipelines.
     async fn delete_sink(&self, actor: &AuthUser, sink_id: Uuid) -> Result<DeleteSinkResponse>;
 
+    /// Idempotently seed the built-in synthetic healthcare sample dataset (source connection,
+    /// target sink, snapshot, 4 catalog tables, and 5 masked classification suggestions) and
+    /// append a tamper-evident audit entry when newly seeded.
+    ///
+    /// Pass `actor: None` when seeding at server startup via `--seed-sample-dataset`.
+    async fn seed_sample_dataset(
+        &self,
+        actor: Option<&AuthUser>,
+    ) -> Result<SeedSampleDatasetResponse>;
+
+    /// Remove all synthetic sample records tagged with `is_sample = true` without modifying any
+    /// user-created connections, sinks, snapshots, policies, or pipelines, and append an audit
+    /// entry.
+    async fn delete_sample_dataset(&self, actor: &AuthUser) -> Result<DeleteSampleDatasetResponse>;
+
     /// Return the server's currently active external KEK identifier (ADR 0008; never key bytes).
     async fn active_kek_id(&self) -> Result<String>;
 
@@ -1242,6 +1678,26 @@ pub trait MetadataStore: Send + Sync {
         &self,
         now: Timestamp,
     ) -> Result<Vec<DiscoveryJob>>;
+
+    /// Passively record an authenticated worker poll or heartbeat at `now`, returning a
+    /// [`WorkerFleetTransition`] only when the worker joined or recovered from `stale`/`offline`.
+    async fn record_worker_activity(
+        &self,
+        worker_id: &str,
+        activity_kind: WorkerActivityKind,
+        active_job_id: Option<String>,
+        now: Timestamp,
+    ) -> Result<Option<WorkerFleetTransition>>;
+
+    /// Compute the aggregate worker fleet health summary at `now`.
+    async fn worker_fleet_summary(&self, now: Timestamp) -> Result<WorkerFleetSummary>;
+
+    /// Return all tracked non-evicted workers with computed health state and uptime at `now`.
+    async fn list_workers(&self, now: Timestamp) -> Result<Vec<WorkerStatus>>;
+
+    /// Reconcile worker health transitions (`online` -> `stale` -> `offline`) and evict expired
+    /// offline workers at `now`, returning each state transition once.
+    async fn reconcile_worker_fleet(&self, now: Timestamp) -> Result<Vec<WorkerFleetTransition>>;
 
     /// Atomically lease the next pending or expired-lease discovery job for a worker.
     async fn lease_next_discovery_job(
@@ -2076,6 +2532,29 @@ pub trait MetadataStore: Send + Sync {
         self.unwrap_secret_bytes(secret_id, is_allowed_webhook_secret_purpose)
             .await
     }
+
+    /// Server-internal helper to unwrap a stored workspace SMTP relay credential into a zeroizing
+    /// [`SecretBytes`] buffer, rejecting any secret whose `purpose` is not permitted by
+    /// [`is_allowed_smtp_secret_purpose`].
+    async fn unwrap_smtp_credential_secret(&self, secret_id: Uuid) -> Result<SecretBytes> {
+        self.unwrap_secret_bytes(secret_id, is_allowed_smtp_secret_purpose)
+            .await
+    }
+
+    /// Fetch the current workspace-level SMTP relay configuration (never returns raw passwords).
+    async fn get_smtp_settings(&self) -> Result<WorkspaceSmtpSettings>;
+
+    /// Create or update the workspace-level SMTP relay configuration and append an
+    /// `ML-DSA-65`-signed audit entry.
+    async fn update_smtp_settings(
+        &self,
+        actor: &AuthUser,
+        req: UpdateWorkspaceSmtpSettingsRequest,
+    ) -> Result<WorkspaceSmtpSettings>;
+
+    /// Clear the workspace-level SMTP relay configuration and append an `ML-DSA-65`-signed audit
+    /// entry.
+    async fn clear_smtp_settings(&self, actor: &AuthUser) -> Result<WorkspaceSmtpSettings>;
 }
 
 /// Validate a local login username (`^[A-Za-z0-9._-]{2,64}$`).
@@ -2365,7 +2844,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
         }
 
         for row_rule in &table.rows {
-            for (col_name, override_action) in &row_rule.column_overrides {
+            for (col_name, override_spec) in &row_rule.column_overrides {
                 let Some((label_opt, base_action)) = col_info.get(col_name.as_str()).copied()
                 else {
                     return Err(ServerError::Validation(format!(
@@ -2377,29 +2856,53 @@ pub(crate) fn validate_policy_definition_with_lookup(
                         "row rule override targets dropped column `{table_key}.{col_name}`"
                     )));
                 }
-                if *override_action == ColumnAction::Drop {
+                let override_action = override_spec.action();
+                if override_action == ColumnAction::Drop {
                     return Err(ServerError::Validation(format!(
                         "row rule override on `{table_key}.{col_name}` cannot use `drop`; use `null` instead"
                     )));
                 }
-                if matches!(
-                    *override_action,
-                    ColumnAction::JsonMask | ColumnAction::XmlMask
-                ) {
-                    return Err(ServerError::Validation(format!(
-                        "row rule override on `{table_key}.{col_name}` cannot use `{}`; configure `{}` at the column level with `path_rules`",
-                        override_action.as_str(),
-                        override_action.as_str()
-                    )));
-                }
                 if environment == PolicyEnvironment::LowerEnv
                     && let Some(label) = label_opt
-                    && is_lower_env_action_forbidden(label, *override_action)
+                    && is_lower_env_action_forbidden(label, override_action)
                 {
                     return Err(ServerError::Validation(format!(
                         "lower-env row rule forbids `{}` override on {} column `{table_key}.{col_name}`",
                         override_action.as_str(),
                         label.as_str()
+                    )));
+                }
+                if let Some(key) = override_spec.key_name() {
+                    let trimmed_key = key.trim();
+                    if !trimmed_key.is_empty() {
+                        if !action_supports_key_name(override_action) {
+                            return Err(ServerError::Validation(format!(
+                                "row rule override `{table_key}.{col_name}` `key_name` is only supported for `tokenize`, `fake`, or `date_shift` (got `{}`)",
+                                override_action.as_str()
+                            )));
+                        }
+                        if trimmed_key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
+                            return Err(ServerError::Validation(format!(
+                                "row rule override `{table_key}.{col_name}` `key_name` exceeds maximum of {MAX_TRANSFORM_PRESET_KEY_NAME_LEN} bytes"
+                            )));
+                        }
+                    }
+                }
+                if let Some(params) = override_spec.transform_params() {
+                    validate_transform_params(
+                        override_action,
+                        params,
+                        Some(environment),
+                        label_opt,
+                        &format!("row rule override `{table_key}.{col_name}`"),
+                    )?;
+                } else if matches!(
+                    override_action,
+                    ColumnAction::JsonMask | ColumnAction::XmlMask
+                ) {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override `{table_key}.{col_name}` action `{}` requires `transform_params.path_rules` with at least one path rule",
+                        override_action.as_str()
                     )));
                 }
             }
@@ -4906,7 +5409,10 @@ pub fn validate_custom_rule_pack(pack: &RulePack) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{PolicyColumnRule, PolicyRowRule, PolicyTableRule};
+    use crate::models::{
+        PathRuleParam, PolicyColumnRule, PolicyRowRule, PolicyTableRule, RowColumnOverride,
+        RowColumnOverrideSpec, TransformParams,
+    };
     use serde_json::json;
 
     fn single_col_policy(
@@ -4968,7 +5474,10 @@ mod tests {
             ] {
                 let mut row_override_def = single_col_policy(Some(label), ColumnAction::Null);
                 let mut overrides = BTreeMap::new();
-                overrides.insert("col_a".to_owned(), forbidden_override);
+                overrides.insert(
+                    "col_a".to_owned(),
+                    RowColumnOverride::from(forbidden_override),
+                );
                 row_override_def.tables[0].rows.push(PolicyRowRule {
                     exclude_when: None,
                     when: Some("flag = 1".to_owned()),
@@ -5034,7 +5543,10 @@ mod tests {
         secret_override_redact.tables[0].rows.push(PolicyRowRule {
             exclude_when: None,
             when: Some("flag = 1".to_owned()),
-            column_overrides: BTreeMap::from([("col_a".to_owned(), ColumnAction::Redact)]),
+            column_overrides: BTreeMap::from([(
+                "col_a".to_owned(),
+                RowColumnOverride::from(ColumnAction::Redact),
+            )]),
         });
         assert!(matches!(
             validate_policy_definition(PolicyEnvironment::LowerEnv, &secret_override_redact),
@@ -5060,7 +5572,10 @@ mod tests {
         unlisted_override.tables[0].rows.push(PolicyRowRule {
             exclude_when: None,
             when: Some("status == 'active'".to_owned()),
-            column_overrides: BTreeMap::from([("unlisted_ssn".to_owned(), ColumnAction::Keep)]),
+            column_overrides: BTreeMap::from([(
+                "unlisted_ssn".to_owned(),
+                RowColumnOverride::from(ColumnAction::Keep),
+            )]),
         });
         assert!(matches!(
             validate_policy_definition(PolicyEnvironment::LowerEnv, &unlisted_override),
@@ -5072,7 +5587,10 @@ mod tests {
         dropped_override.tables[0].rows.push(PolicyRowRule {
             exclude_when: None,
             when: Some("status == 'active'".to_owned()),
-            column_overrides: BTreeMap::from([("col_a".to_owned(), ColumnAction::Null)]),
+            column_overrides: BTreeMap::from([(
+                "col_a".to_owned(),
+                RowColumnOverride::from(ColumnAction::Null),
+            )]),
         });
         assert!(matches!(
             validate_policy_definition(PolicyEnvironment::LowerEnv, &dropped_override),
@@ -5085,7 +5603,10 @@ mod tests {
         drop_action_override.tables[0].rows.push(PolicyRowRule {
             exclude_when: None,
             when: Some("status == 'active'".to_owned()),
-            column_overrides: BTreeMap::from([("col_a".to_owned(), ColumnAction::Drop)]),
+            column_overrides: BTreeMap::from([(
+                "col_a".to_owned(),
+                RowColumnOverride::from(ColumnAction::Drop),
+            )]),
         });
         assert!(matches!(
             validate_policy_definition(PolicyEnvironment::LowerEnv, &drop_action_override),
@@ -6753,6 +7274,163 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parameterized_row_overrides_serde_and_validation() {
+        use crate::models::ParseErrorFallback;
+
+        // Mixed bare string and structured override objects deserialize cleanly without migration.
+        let raw_json = json!({
+            "tables": [{
+                "schema_name": "clinical",
+                "table_name": "encounters",
+                "columns": [
+                    {
+                        "column": "notes",
+                        "classification": "free_text_possible_phi",
+                        "action": "redact",
+                        "entity_type": null,
+                        "key_name": null
+                    },
+                    {
+                        "column": "payload",
+                        "classification": "phi.direct",
+                        "action": "null",
+                        "entity_type": null,
+                        "key_name": null
+                    },
+                    {
+                        "column": "mrn",
+                        "classification": "phi.direct",
+                        "action": "tokenize",
+                        "entity_type": null,
+                        "key_name": "base-key"
+                    }
+                ],
+                "rows": [
+                    {
+                        "exclude_when": null,
+                        "when": "diagnosis_code LIKE 'F%'",
+                        "column_overrides": {
+                            "notes": {
+                                "action": "redact",
+                                "transform_params": {
+                                    "mask_char": "*",
+                                    "keep_last": 0
+                                }
+                            },
+                            "payload": {
+                                "action": "json_mask",
+                                "transform_params": {
+                                    "path_rules": [{
+                                        "path": "$.patient.ssn",
+                                        "action": "redact",
+                                        "transform_params": { "mask_char": "*", "keep_last": 4 }
+                                    }],
+                                    "on_parse_error": "null"
+                                }
+                            },
+                            "mrn": "null"
+                        }
+                    }
+                ]
+            }]
+        });
+
+        let def: PolicyDefinition = serde_json::from_value(raw_json)
+            .expect("mixed bare & structured overrides deserialize");
+        validate_policy_definition(PolicyEnvironment::LowerEnv, &def)
+            .expect("valid parameterized row overrides pass lower-env validation");
+
+        // Bare json_mask without transform_params.path_rules is rejected.
+        let mut bare_json_mask =
+            single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        bare_json_mask.tables[0].rows.push(PolicyRowRule {
+            exclude_when: None,
+            when: Some("flag = 1".to_owned()),
+            column_overrides: BTreeMap::from([(
+                "col_a".to_owned(),
+                RowColumnOverride::from(ColumnAction::JsonMask),
+            )]),
+        });
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::ProdAnalytics, &bare_json_mask),
+            Err(ServerError::Validation(_))
+        ));
+
+        // Structured xml_mask with valid path_rules passes validation.
+        let mut xml_override =
+            single_col_policy(Some(ClassificationLabel::PhiDirect), ColumnAction::Null);
+        xml_override.tables[0].rows.push(PolicyRowRule {
+            exclude_when: None,
+            when: Some("flag = 1".to_owned()),
+            column_overrides: BTreeMap::from([(
+                "col_a".to_owned(),
+                RowColumnOverride::from(RowColumnOverrideSpec {
+                    action: ColumnAction::XmlMask,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        path_rules: Some(vec![PathRuleParam {
+                            path: "/record/patient/ssn".to_owned(),
+                            action: ColumnAction::Null,
+                            key_name: None,
+                            transform_params: None,
+                        }]),
+                        on_parse_error: Some(ParseErrorFallback::Null),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                }),
+            )]),
+        });
+        validate_policy_definition(PolicyEnvironment::LowerEnv, &xml_override)
+            .expect("xml_mask override with valid path_rules passes");
+
+        // key_name on non-keyed action (redact) is rejected.
+        let mut bad_key = single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        bad_key.tables[0].rows.push(PolicyRowRule {
+            exclude_when: None,
+            when: Some("flag = 1".to_owned()),
+            column_overrides: BTreeMap::from([(
+                "col_a".to_owned(),
+                RowColumnOverride::from(RowColumnOverrideSpec {
+                    action: ColumnAction::Redact,
+                    key_name: Some("unexpected-key".to_owned()),
+                    transform_params: None,
+                    preset_id: None,
+                }),
+            )]),
+        });
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::ProdAnalytics, &bad_key),
+            Err(ServerError::Validation(_))
+        ));
+
+        // lower-env forbids redact keep_last > 4 on phi.direct in row overrides.
+        let mut bad_keep_last =
+            single_col_policy(Some(ClassificationLabel::PhiDirect), ColumnAction::Null);
+        bad_keep_last.tables[0].rows.push(PolicyRowRule {
+            exclude_when: None,
+            when: Some("flag = 1".to_owned()),
+            column_overrides: BTreeMap::from([(
+                "col_a".to_owned(),
+                RowColumnOverride::from(RowColumnOverrideSpec {
+                    action: ColumnAction::Redact,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        mask_char: Some("*".to_owned()),
+                        keep_last: Some(6),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                }),
+            )]),
+        });
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::LowerEnv, &bad_keep_last),
+            Err(ServerError::Validation(_))
+        ));
     }
 
     #[test]

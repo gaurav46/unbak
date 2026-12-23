@@ -119,9 +119,11 @@ fn make_lease(
             config,
             object_store_url,
             secret_id,
+            ssh_tunnel_secret_id: None,
         },
         wrapped_secret,
         wrapped_tls_secret: None,
+        wrapped_ssh_tunnel_secret: None,
     }
 }
 

@@ -450,6 +450,8 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
       'backup_cert',
       'webhook_signing',
       'tls_client_cert',
+      'smtp_credential',
+      'ssh_tunnel_credential',
     ]);
   });
 

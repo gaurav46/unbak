@@ -533,4 +533,66 @@ describe('SnapshotPicker', () => {
       { replace: true },
     );
   });
+
+  it('renders a Sample badge when a sample connection or snapshot is selected', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: 'conn-sample',
+            name: 'sample-clinical-bak',
+            kind: 'mssql-bak',
+            config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+            secret_id: null,
+            created_at: '2026-12-01T00:00:00Z',
+            latest_snapshot_id: 'snap-sample',
+            is_sample: true,
+          },
+          {
+            id: 'conn-real',
+            name: 'prod-clinical',
+            kind: 'mssql-bak',
+            config: { path: '/mnt/prod.bak' },
+            secret_id: null,
+            created_at: '2026-12-01T00:00:00Z',
+            latest_snapshot_id: 'snap-real',
+            is_sample: false,
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/conn-sample/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: 'snap-sample',
+            connection_id: 'conn-sample',
+            snapshot_key: 'ClinicalDW_full_20261201.bak',
+            database_name: 'ClinicalDW',
+            discovered_at: '2026-12-01T00:00:00Z',
+            is_sample: true,
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/conn-real/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: 'snap-real',
+            connection_id: 'conn-real',
+            snapshot_key: 'prod.bak',
+            database_name: 'ProdDB',
+            discovered_at: '2026-12-02T00:00:00Z',
+            is_sample: false,
+          },
+        ]),
+      ),
+    );
+
+    renderPicker({ connectionId: null, snapshotId: null });
+    expect(await screen.findByTestId('sample-badge')).toHaveTextContent('Sample');
+
+    await user.selectOptions(screen.getByLabelText('Connection'), 'conn-real');
+    await waitFor(() => {
+      expect(screen.queryByTestId('sample-badge')).not.toBeInTheDocument();
+    });
+  });
 });

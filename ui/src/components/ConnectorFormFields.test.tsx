@@ -16,8 +16,10 @@ import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { server } from '../mocks/server';
 import {
   TestResultBox,
+  connectionToForm,
   emptyConnectionForm,
   emptySinkForm,
+  sinkToForm,
   validateAndBuildConnectionPayload,
   validateAndBuildSinkPayload,
 } from './ConnectorFormFields';
@@ -126,6 +128,119 @@ describe('ConnectorFormFields validation', () => {
     expect(result.fieldErrors?.endpoint).toMatch(/endpoint url must start with/i);
     expect(result.firstInvalidField).toBe('endpoint');
   });
+
+  it('validates and serializes SSH tunnel fields on PostgreSQL connections and ClickHouse sinks', () => {
+    const invalidPg = {
+      ...emptyConnectionForm('postgres'),
+      name: 'prod-pg-tunneled',
+      host: '10.42.8.15',
+      port: '5432',
+      database: 'claims',
+      sshTunnelMethod: 'ssh_key' as const,
+      sshTunnelHost: '',
+      sshTunnelPort: '70000',
+      sshTunnelUser: '',
+      sshTunnelHostKeyFingerprint: 'MD5:bad',
+      sshTunnelSecretId: '',
+    };
+
+    const invalidRes = validateAndBuildConnectionPayload(invalidPg, {
+      requireName: true,
+      validateUuid: false,
+    });
+    expect(invalidRes.error).toBeDefined();
+    expect(invalidRes.fieldErrors?.sshTunnelHost).toMatch(/tunnel host is required/i);
+    expect(invalidRes.fieldErrors?.sshTunnelPort).toMatch(/between 1 and 65535/i);
+    expect(invalidRes.fieldErrors?.sshTunnelUser).toMatch(/tunnel user is required/i);
+    expect(invalidRes.fieldErrors?.sshTunnelHostKeyFingerprint).toMatch(/SHA256:/i);
+    expect(invalidRes.fieldErrors?.sshTunnelSecretId).toMatch(/ssh tunnel secret is required/i);
+
+    const fingerprint = 'SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU';
+    const sshSecretId = '00000000-0000-4000-8013-000000000099';
+    const validPg = {
+      ...emptyConnectionForm('postgres'),
+      name: 'prod-pg-tunneled',
+      host: '10.42.8.15',
+      port: '5432',
+      database: 'claims',
+      sshTunnelMethod: 'ssh_key' as const,
+      sshTunnelHost: 'bastion.prod.example.com',
+      sshTunnelPort: '22',
+      sshTunnelUser: 'unbak-tunnel',
+      sshTunnelHostKeyFingerprint: fingerprint,
+      sshTunnelSecretId: sshSecretId,
+    };
+
+    const builtPg = validateAndBuildConnectionPayload(validPg, {
+      requireName: true,
+      validateUuid: true,
+    });
+    expect(builtPg.error).toBeUndefined();
+    expect(builtPg.ssh_tunnel_secret_id).toBe(sshSecretId);
+    expect(builtPg.config).toMatchObject({
+      host: '10.42.8.15',
+      port: 5432,
+      database: 'claims',
+      ssh_tunnel_method: 'ssh_key',
+      ssh_tunnel_host: 'bastion.prod.example.com',
+      ssh_tunnel_port: 22,
+      ssh_tunnel_user: 'unbak-tunnel',
+      ssh_tunnel_host_key_fingerprint: fingerprint,
+    });
+
+    const roundTrippedPg = connectionToForm({
+      id: '00000000-0000-4000-8001-000000000010',
+      name: builtPg.name,
+      kind: builtPg.kind,
+      config: builtPg.config,
+      secret_id: null,
+      ssh_tunnel_secret_id: builtPg.ssh_tunnel_secret_id,
+      created_by: '00000000-0000-4000-8000-000000000001',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+    expect(roundTrippedPg.sshTunnelMethod).toBe('ssh_key');
+    expect(roundTrippedPg.sshTunnelHost).toBe('bastion.prod.example.com');
+    expect(roundTrippedPg.sshTunnelPort).toBe('22');
+    expect(roundTrippedPg.sshTunnelUser).toBe('unbak-tunnel');
+    expect(roundTrippedPg.sshTunnelHostKeyFingerprint).toBe(fingerprint);
+    expect(roundTrippedPg.sshTunnelSecretId).toBe(sshSecretId);
+    expect(roundTrippedPg.advancedJson).toBe('');
+
+    const validCh = {
+      ...emptySinkForm('clickhouse'),
+      name: 'prod-ch-tunneled',
+      endpoint: 'http://10.42.9.20:8123',
+      database: 'clinical_sandbox',
+      sshTunnelMethod: 'password' as const,
+      sshTunnelHost: 'bastion.prod.example.com',
+      sshTunnelPort: '2222',
+      sshTunnelUser: 'ch-tunnel',
+      sshTunnelHostKeyFingerprint: fingerprint,
+      sshTunnelSecretId: sshSecretId,
+    };
+    const builtCh = validateAndBuildSinkPayload(validCh, {
+      requireName: true,
+      validateUuid: true,
+    });
+    expect(builtCh.error).toBeUndefined();
+    expect(builtCh.ssh_tunnel_secret_id).toBe(sshSecretId);
+    expect(builtCh.config.ssh_tunnel_port).toBe(2222);
+
+    const roundTrippedCh = sinkToForm({
+      id: '00000000-0000-4000-8002-000000000010',
+      name: builtCh.name,
+      kind: builtCh.kind,
+      config: builtCh.config,
+      object_store_url: null,
+      secret_id: null,
+      ssh_tunnel_secret_id: builtCh.ssh_tunnel_secret_id,
+      created_by: '00000000-0000-4000-8000-000000000001',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+    expect(roundTrippedCh.sshTunnelMethod).toBe('password');
+    expect(roundTrippedCh.sshTunnelPort).toBe('2222');
+    expect(roundTrippedCh.advancedJson).toBe('');
+  });
 });
 
 function renderTestResultBox(
@@ -225,6 +340,38 @@ describe('TestResultBox', () => {
     expect(within(skippedItem).getByText('Skipped')).toHaveClass('sr-only');
     expect(skippedItem).toHaveTextContent('Read Access');
     expect(skippedItem.querySelector('svg[aria-hidden="true"]')).toBeInTheDocument();
+  });
+
+  it('renders SSH Tunnel step before TLS & Credentials when present', () => {
+    renderTestResultBox({
+      ok: true,
+      status: 'pass',
+      total_latency_ms: 85,
+      worker_id: 'worker-01',
+      steps: [
+        { name: 'Config Validation', status: 'pass', message: 'Syntax valid', latency_ms: 1 },
+        {
+          name: 'SSH Tunnel',
+          status: 'pass',
+          message: 'Connected to bastion.prod.example.com:22',
+          latency_ms: 42,
+        },
+        {
+          name: 'TLS & Credentials',
+          status: 'pass',
+          message: 'Authenticated to PostgreSQL',
+          latency_ms: 28,
+        },
+        { name: 'Read Access', status: 'pass', message: 'SELECT 1 succeeded', latency_ms: 14 },
+      ],
+    });
+
+    const items = screen.getAllByRole('listitem');
+    expect(items).toHaveLength(4);
+    expect(items[1]).toHaveTextContent('SSH Tunnel');
+    expect(items[1]).toHaveTextContent('Connected to bastion.prod.example.com:22');
+    expect(items[1]).toHaveTextContent('42 ms');
+    expect(items[2]).toHaveTextContent('TLS & Credentials');
   });
 
   it('stops polling on 404, removes worker spinner, shows expiry alert, and wires Retry check and Re-run connection test', async () => {
