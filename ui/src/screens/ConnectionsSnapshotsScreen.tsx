@@ -1251,12 +1251,14 @@ function ConnectionSnapshots({
   const snapshots = useMemo(
     () =>
       [...(snapshotsQuery.data ?? [])].sort((a, b) =>
-        a.discovered_at.localeCompare(b.discovered_at),
+        b.discovered_at.localeCompare(a.discovered_at),
       ),
     [snapshotsQuery.data],
   );
   const latestJob = discoveryJobsQuery.data?.[0];
-  const isActiveJob = latestJob?.status === 'pending' || latestJob?.status === 'leased';
+  const isActiveJob =
+    !discoveryJobsQuery.error &&
+    (latestJob?.status === 'pending' || latestJob?.status === 'leased');
 
   const lastCompletedIdRef = useRef<string | null>(null);
   useEffect(() => {
@@ -1288,14 +1290,15 @@ function ConnectionSnapshots({
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
-    if (latestJob?.status !== 'pending' && latestJob?.status !== 'leased') return;
+    if (!isActiveJob) return;
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
     }, 1_000);
     return () => window.clearInterval(timer);
-  }, [latestJob?.id, latestJob?.status]);
+  }, [isActiveJob, latestJob?.id]);
 
   const pendingTimedOut =
+    isActiveJob &&
     latestJob?.status === 'pending' &&
     !Number.isNaN(Date.parse(latestJob.created_at)) &&
     nowMs - Date.parse(latestJob.created_at) >= WORKER_PENDING_TIMEOUT_MS;
@@ -1352,19 +1355,41 @@ function ConnectionSnapshots({
           {errorMessage(cancelDiscovery.error)}
         </div>
       )}
-      {latestJob && (
-        <DiscoveryStatusStrip
-          job={latestJob}
-          nowMs={nowMs}
-          pendingTimedOut={pendingTimedOut}
-          canScan={canScan}
-          isTriggering={triggerDiscovery.isPending}
-          isCancelling={cancelDiscovery.isPending}
-          onRetry={() => triggerDiscovery.mutate()}
-          onCancel={() => cancelDiscovery.mutate(latestJob.id)}
-          scanTriggerRef={scanTriggerRef}
-          headingRef={headingRef}
-        />
+      {discoveryJobsQuery.error ? (
+        <div
+          role="alert"
+          className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+        >
+          <span className="min-w-0 break-words">
+            <strong className="font-semibold">Unable to check discovery scan status:</strong>{' '}
+            {errorMessage(discoveryJobsQuery.error)}
+          </span>
+          <ActionButton
+            tone="outlined-danger"
+            pending={discoveryJobsQuery.isFetching}
+            pendingLabel="Retrying…"
+            onClick={() => void discoveryJobsQuery.refetch()}
+            icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
+            className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+          >
+            Retry
+          </ActionButton>
+        </div>
+      ) : (
+        latestJob && (
+          <DiscoveryStatusStrip
+            job={latestJob}
+            nowMs={nowMs}
+            pendingTimedOut={pendingTimedOut}
+            canScan={canScan}
+            isTriggering={triggerDiscovery.isPending}
+            isCancelling={cancelDiscovery.isPending}
+            onRetry={() => triggerDiscovery.mutate()}
+            onCancel={() => cancelDiscovery.mutate(latestJob.id)}
+            scanTriggerRef={scanTriggerRef}
+            headingRef={headingRef}
+          />
+        )
       )}
       <AsyncSection
         isLoading={snapshotsQuery.isLoading}
