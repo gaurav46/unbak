@@ -1759,4 +1759,96 @@ describe('useProbeJob bounded error-aware polling', () => {
     expect(result.current.isTimedOut).toBe(false);
     unmount();
   });
+
+  it('cancels an in-flight request on wall-clock timeout and only sets isManualRechecking during manual refetch', async () => {
+    setProbePollIntervalMs(25);
+    setProbePollTimeoutMs(60);
+
+    const jobId = '00000000-0000-4000-8099-000000000778';
+    let requestCount = 0;
+    let firstRequestAborted = false;
+    let resolveManualRecheck: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/probe-jobs/${jobId}`, async ({ request }) => {
+        requestCount += 1;
+        if (requestCount === 1) {
+          // Hang until the wall-clock timeout cancels the in-flight query.
+          await new Promise<void>((resolve) => {
+            request.signal.addEventListener(
+              'abort',
+              () => {
+                firstRequestAborted = true;
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          return HttpResponse.json({
+            id: jobId,
+            target_kind: 'connection',
+            connector_kind: 'postgres',
+            status: 'leased',
+            lease_owner: 'worker-01',
+            steps: [],
+            created_at: '2026-12-21T00:00:00Z',
+          });
+        }
+        await new Promise<void>((resolve) => {
+          resolveManualRecheck = resolve;
+        });
+        return HttpResponse.json({
+          id: jobId,
+          target_kind: 'connection',
+          connector_kind: 'postgres',
+          status: 'completed',
+          lease_owner: 'worker-01',
+          steps: [],
+          result: {
+            ok: true,
+            status: 'pass',
+            total_latency_ms: 35,
+            job_id: jobId,
+            worker_id: 'worker-01',
+            steps: [{ name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 4 }],
+          },
+          created_at: '2026-12-21T00:00:00Z',
+          finished_at: '2026-12-21T00:00:02Z',
+        });
+      }),
+    );
+
+    const qc = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+
+    const { result, unmount } = renderHook(() => useProbeJob(jobId), { wrapper });
+
+    await waitFor(() => expect(result.current.isTimedOut).toBe(true));
+    await waitFor(() => expect(firstRequestAborted).toBe(true));
+    await waitFor(() => expect(result.current.isFetching).toBe(false));
+    expect(result.current.isManualRechecking).toBe(false);
+    expect(result.current.isError).toBe(false);
+
+    // Give manual refetch plenty of room so it does not time out while paused.
+    setProbePollTimeoutMs(DEFAULT_PROBE_POLL_TIMEOUT_MS);
+    let refetchPromise: Promise<unknown> | null = null;
+    act(() => {
+      refetchPromise = result.current.refetch();
+    });
+
+    await waitFor(() => expect(result.current.isManualRechecking).toBe(true));
+    await waitFor(() => expect(resolveManualRecheck).not.toBeNull());
+
+    await act(async () => {
+      resolveManualRecheck?.();
+      await refetchPromise;
+    });
+
+    await waitFor(() => expect(result.current.data?.status).toBe('completed'));
+    expect(result.current.isManualRechecking).toBe(false);
+    expect(result.current.isTimedOut).toBe(false);
+    unmount();
+  });
 });

@@ -1359,7 +1359,7 @@ export function TestResultBox({
 
   const isVerifiedPass = effective.ok && effective.status === 'pass';
   const isPartial = !isVerifiedPass && effective.status === 'warning';
-  const isCheckingAgain = Boolean(pollIssue && probeJobQuery.isFetching);
+  const isCheckingAgain = Boolean(pollIssue && probeJobQuery.isManualRechecking);
 
   const statusLabel = pollIssue
     ? pollIssue.statusLabel

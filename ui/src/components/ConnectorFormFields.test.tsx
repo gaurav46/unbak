@@ -469,4 +469,127 @@ describe('TestResultBox', () => {
     expect(screen.queryByText('Status check timed out')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /test row/i })).toHaveFocus();
   });
+
+  it('does not mount a spinner on Retry check when wall-clock timeout fires during an in-flight poll', async () => {
+    setProbePollIntervalMs(25);
+    setProbePollTimeoutMs(60);
+    const jobId = '00000000-0000-4000-8099-000000000889';
+
+    server.use(
+      http.get(`${API_BASE}/probe-jobs/${jobId}`, async ({ request }) => {
+        await new Promise<void>((resolve) => {
+          const timer = window.setTimeout(resolve, 2000);
+          request.signal.addEventListener(
+            'abort',
+            () => {
+              window.clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        return HttpResponse.json({
+          id: jobId,
+          target_kind: 'connection',
+          connector_kind: 'postgres',
+          status: 'leased',
+          lease_owner: 'worker-01',
+          steps: [{ name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 4 }],
+          created_at: '2026-12-21T00:00:00Z',
+        });
+      }),
+    );
+
+    const { container } = renderTestResultBox(
+      {
+        ok: false,
+        status: 'warning',
+        total_latency_ms: 25,
+        job_id: jobId,
+        worker_id: 'worker-01',
+        steps: [
+          { name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 4 },
+          {
+            name: 'Worker verification',
+            status: 'warning',
+            message: 'Running',
+            latency_ms: 21,
+          },
+        ],
+      },
+      { onRetry: () => undefined },
+    );
+
+    const alert = await screen.findByRole('alert');
+    expect(await within(alert).findByText('Status check timed out')).toBeInTheDocument();
+    expect(container.querySelector('.animate-spin')).toBeNull();
+    const retryBtn = within(alert).getByRole('button', { name: /^retry check$/i });
+    expect(retryBtn).toBeEnabled();
+  });
+
+  it('shows the Checking spinner on Retry check only while a manual recheck is in-flight', async () => {
+    const user = userEvent.setup();
+    const jobId = '00000000-0000-4000-8099-000000000890';
+    let attempt = 0;
+    const releaseRef: { current: (() => void) | null } = { current: null };
+
+    server.use(
+      http.get(`${API_BASE}/probe-jobs/${jobId}`, async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return HttpResponse.json({
+            id: jobId,
+            target_kind: 'connection',
+            connector_kind: 'postgres',
+            status: 'leased',
+            lease_owner: 'worker-01',
+            steps: [{ name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 5 }],
+            created_at: '2026-12-21T00:00:00Z',
+          });
+        }
+        if (attempt === 2) {
+          return HttpResponse.json(
+            { error: { code: 'not_found', message: 'Probe job expired' } },
+            { status: 404 },
+          );
+        }
+        await new Promise<void>((resolve) => {
+          releaseRef.current = resolve;
+        });
+        return HttpResponse.json(
+          { error: { code: 'not_found', message: 'Probe job expired' } },
+          { status: 404 },
+        );
+      }),
+    );
+
+    const { container } = renderTestResultBox(
+      {
+        ok: false,
+        status: 'warning',
+        total_latency_ms: 20,
+        job_id: jobId,
+        worker_id: 'worker-01',
+        steps: [
+          { name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 5 },
+          { name: 'Worker verification', status: 'warning', message: 'Pending', latency_ms: 15 },
+        ],
+      },
+      { onRetry: () => undefined },
+    );
+
+    const alert = await screen.findByRole('alert');
+    expect(await within(alert).findByText('Status check failed')).toBeInTheDocument();
+    expect(container.querySelector('.animate-spin')).toBeNull();
+
+    await user.click(within(alert).getByRole('button', { name: /^retry check$/i }));
+    expect(await within(alert).findByRole('button', { name: /checking…/i })).toBeDisabled();
+    expect(container.querySelector('.animate-spin')).not.toBeNull();
+
+    await waitFor(() => expect(releaseRef.current).not.toBeNull());
+    releaseRef.current?.();
+
+    expect(await within(alert).findByRole('button', { name: /^retry check$/i })).toBeEnabled();
+    expect(container.querySelector('.animate-spin')).toBeNull();
+  });
 });

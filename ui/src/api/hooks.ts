@@ -254,15 +254,19 @@ export function setProbePollTimeoutMs(ms: number): void {
  * bounded retries exhaust, or once the wall-clock timeout elapses.
  */
 export function useProbeJob(jobId: string | null) {
+  const queryClient = useQueryClient();
   const [pollEpoch, setPollEpoch] = useState(0);
   const [timedOutKey, setTimedOutKey] = useState<string | null>(null);
+  const [manualRecheckJobId, setManualRecheckJobId] = useState<string | null>(null);
   const pollKey = jobId ? `${jobId}:${pollEpoch}` : null;
   const isTimedOutForKey = Boolean(pollKey) && timedOutKey === pollKey;
+  const isManualRechecking = Boolean(jobId) && manualRecheckJobId === jobId;
   const pollDeadlineRef = useRef<number | null>(null);
+  const manualRecheckTokenRef = useRef(0);
 
   const query = useQuery({
     queryKey: ['probe-jobs', jobId],
-    enabled: Boolean(jobId),
+    enabled: Boolean(jobId) && !isTimedOutForKey,
     retry: shouldRetryQuery,
     retryDelay: queryRetryDelay,
     queryFn: ({ signal }) =>
@@ -293,24 +297,38 @@ export function useProbeJob(jobId: string | null) {
     pollDeadlineRef.current = Date.now() + timeoutMs;
     const timer = window.setTimeout(() => {
       setTimedOutKey(pollKey);
+      setManualRecheckJobId(null);
+      void queryClient.cancelQueries({ queryKey: ['probe-jobs', jobId], exact: true });
     }, timeoutMs);
     return () => {
       window.clearTimeout(timer);
     };
-  }, [pollKey, jobId, isTerminal, query.isError, isTimedOutForKey]);
+  }, [pollKey, jobId, isTerminal, query.isError, isTimedOutForKey, queryClient]);
 
   const { refetch: queryRefetch } = query;
-  const refetch = useCallback(() => {
+  const refetch = useCallback(async () => {
     setTimedOutKey(null);
     setPollEpoch((prev) => prev + 1);
-    return queryRefetch();
-  }, [queryRefetch]);
+    if (!jobId) {
+      return queryRefetch();
+    }
+    const token = ++manualRecheckTokenRef.current;
+    setManualRecheckJobId(jobId);
+    try {
+      return await queryRefetch();
+    } finally {
+      if (manualRecheckTokenRef.current === token) {
+        setManualRecheckJobId((current) => (current === jobId ? null : current));
+      }
+    }
+  }, [jobId, queryRefetch]);
 
   const isTimedOut = isTimedOutForKey && !isTerminal && !query.isError;
 
   return {
     ...query,
     isTimedOut,
+    isManualRechecking,
     refetch,
   };
 }
