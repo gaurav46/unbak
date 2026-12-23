@@ -10484,9 +10484,13 @@ impl MetadataStore for InMemoryStore {
             };
             let mut page: Vec<Run> = Vec::with_capacity(page_cap);
             if params.status.is_some() || query.is_some() {
+                let mut uuid_buf = Uuid::encode_buffer();
                 for (_, run_id) in index.range((lower, upper)).rev() {
                     if let Some(ref needle) = query
-                        && !run_id.to_string().contains(needle)
+                        && !run_id
+                            .hyphenated()
+                            .encode_lower(&mut uuid_buf)
+                            .contains(needle)
                     {
                         continue;
                     }

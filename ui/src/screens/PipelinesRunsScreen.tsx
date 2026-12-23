@@ -1533,7 +1533,7 @@ export function PipelinesRunsScreen({
                     setRunsOffset(0);
                   }}
                   placeholder="Search run ID"
-                  className={`h-8 w-full rounded-lg pl-8 font-mono text-xs ${lookupId ? 'pr-7' : 'pr-2.5'}`}
+                  className={`h-8 w-full rounded-lg pl-8 font-mono text-xs ${lookupId ? 'pr-8' : 'pr-2.5'}`}
                 />
                 {lookupId && (
                   <button
@@ -1546,7 +1546,7 @@ export function PipelinesRunsScreen({
                       setLookupId('');
                       setRunsOffset(0);
                     }}
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex items-center justify-center rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors"
+                    className="absolute right-1 top-1/2 -translate-y-1/2 inline-flex h-6 w-6 items-center justify-center rounded text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors"
                   >
                     <X className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
