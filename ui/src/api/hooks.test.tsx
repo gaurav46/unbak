@@ -17,11 +17,13 @@ import {
   DEFAULT_PROBE_POLL_TIMEOUT_MS,
   PRIVACY_SUMMARY_GC_TIME_MS,
   REVIEW_CONCURRENCY_LIMIT,
+  SCHEMA_CHANGE_RESOLVE_CONCURRENCY_LIMIT,
   SEARCH_QUERY_GC_TIME_MS,
   setProbePollIntervalMs,
   setProbePollTimeoutMs,
   setRunPollIntervalMs,
   useAuditLog,
+  useBulkResolveSchemaChanges,
   useCatalog,
   useCreateConnection,
   useCreatePolicy,
@@ -175,6 +177,117 @@ describe('useRun polling behavior with WebSocket connection state', () => {
     expect(getRunCount).toBe(countAtReconnect);
 
     unmount();
+  });
+});
+
+describe('useBulkResolveSchemaChanges', () => {
+  it('bounds concurrent resolve requests, preserves input-order outcomes, and invalidates schema-changes and audit once', async () => {
+    let activeRequests = 0;
+    let maxConcurrent = 0;
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/:id/resolve`, async ({ params }) => {
+        const id = String(params.id);
+        activeRequests += 1;
+        maxConcurrent = Math.max(maxConcurrent, activeRequests);
+        // Stagger response times so out-of-order completion exercises deterministic ordering.
+        const index = Number(id.replace('chg-', ''));
+        await new Promise((resolve) => setTimeout(resolve, (12 - index) * 8));
+        activeRequests -= 1;
+
+        if (id === 'chg-2' || id === 'chg-9') {
+          return HttpResponse.json(
+            { error: { code: 'conflict', message: `failed ${id}` } },
+            { status: 409 },
+          );
+        }
+        return HttpResponse.json({
+          id,
+          status: 'resolved',
+        });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(() => useBulkResolveSchemaChanges(), { wrapper });
+    const ids = Array.from({ length: 12 }, (_, idx) => `chg-${idx}`);
+
+    const outcome = await result.current.mutateAsync({
+      ids,
+      body: { status: 'resolved', note: 'Bulk triaged' },
+    });
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+    });
+    expect(maxConcurrent).toBeGreaterThan(1);
+    expect(maxConcurrent).toBeLessThanOrEqual(SCHEMA_CHANGE_RESOLVE_CONCURRENCY_LIMIT);
+    expect(outcome.succeededIds).toEqual([
+      'chg-0',
+      'chg-1',
+      'chg-3',
+      'chg-4',
+      'chg-5',
+      'chg-6',
+      'chg-7',
+      'chg-8',
+      'chg-10',
+      'chg-11',
+    ]);
+    expect(outcome.failures.map((f) => f.id)).toEqual(['chg-2', 'chg-9']);
+    expect(invalidateSpy).toHaveBeenCalledTimes(2);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['schema-changes'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+  });
+
+  it('spawns only ids.length workers for small batches and still invalidates once when all requests fail', async () => {
+    let activeRequests = 0;
+    let maxConcurrent = 0;
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/:id/resolve`, async ({ params }) => {
+        const id = String(params.id);
+        activeRequests += 1;
+        maxConcurrent = Math.max(maxConcurrent, activeRequests);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        activeRequests -= 1;
+        return HttpResponse.json(
+          { error: { code: 'conflict', message: `conflict ${id}` } },
+          { status: 409 },
+        );
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(() => useBulkResolveSchemaChanges(), { wrapper });
+    const outcome = await result.current.mutateAsync({
+      ids: ['chg-a', 'chg-b'],
+      body: { status: 'acknowledged', note: null },
+    });
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+    });
+    expect(maxConcurrent).toBeLessThanOrEqual(2);
+    expect(outcome.succeededIds).toEqual([]);
+    expect(outcome.failures.map((f) => f.id)).toEqual(['chg-a', 'chg-b']);
+    expect(invalidateSpy).toHaveBeenCalledTimes(2);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['schema-changes'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
   });
 });
 

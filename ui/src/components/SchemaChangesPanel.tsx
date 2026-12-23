@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowRight,
@@ -13,8 +12,13 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
-import { apiCall, errorMessage } from '../api/client';
-import { usePipelines, useResolveSchemaChange, useSchemaChanges } from '../api/hooks';
+import { errorMessage } from '../api/client';
+import {
+  useBulkResolveSchemaChanges,
+  usePipelines,
+  useResolveSchemaChange,
+  useSchemaChanges,
+} from '../api/hooks';
 import type {
   DriftPolicy,
   SchemaChange,
@@ -168,7 +172,6 @@ export function SchemaChangesPanel({
   const canAuthorPolicies = hasPermission('policies:author');
   const canManageConnections = hasPermission('connections:manage');
   const announce = useLiveAnnounce();
-  const queryClient = useQueryClient();
 
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | SchemaChangeStatus>('all');
@@ -209,6 +212,7 @@ export function SchemaChangesPanel({
   });
   const pipelinesQuery = usePipelines(canReadCatalog);
   const resolveMutation = useResolveSchemaChange();
+  const bulkResolveMutation = useBulkResolveSchemaChanges();
 
   const allChanges = useMemo(() => changesQuery.data ?? [], [changesQuery.data]);
 
@@ -527,38 +531,16 @@ export function SchemaChangesPanel({
     setBulkPendingStatus(targetStatus);
 
     try {
-      const results = await Promise.allSettled(
-        ids.map((id) =>
-          apiCall('post', '/schema-changes/{id}/resolve', {
-            path: { id },
-            body: {
-              status: targetStatus,
-              note,
-            },
-          }),
-        ),
-      );
-
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['schema-changes'] }),
-        queryClient.invalidateQueries({ queryKey: ['audit'] }),
-      ]);
-
-      const succeededIds: string[] = [];
-      const failedIds: string[] = [];
-      let firstError: string | null = null;
-
-      results.forEach((result, idx) => {
-        const id = ids[idx]!;
-        if (result.status === 'fulfilled') {
-          succeededIds.push(id);
-        } else {
-          failedIds.push(id);
-          if (!firstError) {
-            firstError = errorMessage(result.reason);
-          }
-        }
+      const { succeededIds, failures } = await bulkResolveMutation.mutateAsync({
+        ids,
+        body: {
+          status: targetStatus,
+          note,
+        },
       });
+
+      const failedIds = failures.map((failure) => failure.id);
+      const firstError = failures[0] ? errorMessage(failures[0].error) : null;
 
       const actionPast = targetStatus === 'acknowledged' ? 'Acknowledged' : 'Marked as resolved';
 

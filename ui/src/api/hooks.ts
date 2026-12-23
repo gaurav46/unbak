@@ -462,6 +462,84 @@ export function useResolveSchemaChange() {
   });
 }
 
+/** Maximum number of in-flight resolve requests during bulk schema drift triage. */
+export const SCHEMA_CHANGE_RESOLVE_CONCURRENCY_LIMIT = 4;
+
+interface BulkResolveSchemaChangesVariables {
+  ids: readonly string[];
+  body: ResolveSchemaChangeRequest;
+}
+
+interface BulkResolveSchemaChangesFailure {
+  id: string;
+  error: unknown;
+}
+
+interface BulkResolveSchemaChangesResult {
+  succeededIds: string[];
+  failures: BulkResolveSchemaChangesFailure[];
+}
+
+/**
+ * Resolve or acknowledge one or more schema changes with bounded concurrency.
+ * Every outcome is collected by input index so succeeded IDs and failures stay
+ * in deterministic input order, followed by a single post-batch query invalidation.
+ */
+export function useBulkResolveSchemaChanges() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      ids,
+      body,
+    }: BulkResolveSchemaChangesVariables): Promise<BulkResolveSchemaChangesResult> => {
+      if (ids.length === 0) {
+        return { succeededIds: [], failures: [] };
+      }
+
+      const succeededByIndex = new Map<number, string>();
+      const failureByIndex = new Map<number, BulkResolveSchemaChangesFailure>();
+      let nextIndex = 0;
+
+      const workerCount = Math.min(SCHEMA_CHANGE_RESOLVE_CONCURRENCY_LIMIT, ids.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (nextIndex < ids.length) {
+          const currentIndex = nextIndex;
+          nextIndex += 1;
+          const id = ids[currentIndex];
+          if (!id) continue;
+          try {
+            await apiCall('post', '/schema-changes/{id}/resolve', {
+              path: { id },
+              body,
+            });
+            succeededByIndex.set(currentIndex, id);
+          } catch (error) {
+            failureByIndex.set(currentIndex, { id, error });
+          }
+        }
+      });
+
+      await Promise.all(workers);
+
+      const succeededIds: string[] = [];
+      const failures: BulkResolveSchemaChangesFailure[] = [];
+      for (let i = 0; i < ids.length; i += 1) {
+        const succeededId = succeededByIndex.get(i);
+        if (succeededId !== undefined) succeededIds.push(succeededId);
+        const failure = failureByIndex.get(i);
+        if (failure) failures.push(failure);
+      }
+
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['schema-changes'] }),
+        queryClient.invalidateQueries({ queryKey: ['audit'] }),
+      ]);
+
+      return { succeededIds, failures };
+    },
+  });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Classification review
 // ---------------------------------------------------------------------------------------------
