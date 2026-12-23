@@ -1136,6 +1136,9 @@ pub struct Connection {
     pub created_by: Option<Uuid>,
     /// Creation timestamp.
     pub created_at: Timestamp,
+    /// Most recently discovered snapshot ID for this connection, if any.
+    #[serde(default)]
+    pub latest_snapshot_id: Option<Uuid>,
 }
 
 /// Source connection paired with its discovered snapshots and discovery jobs.

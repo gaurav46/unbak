@@ -1342,6 +1342,13 @@
           "kind": {
             "type": "string"
           },
+          "latest_snapshot_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
