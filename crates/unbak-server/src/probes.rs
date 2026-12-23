@@ -1561,7 +1561,7 @@ mod tests {
             })
             .await
             .expect("create user");
-        let admin = AuthUser { profile };
+        let admin = AuthUser::interactive(profile);
 
         let cred_secret = store
             .create_secret(

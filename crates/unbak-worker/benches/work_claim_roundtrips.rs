@@ -65,12 +65,8 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
         .await
         .expect("create approver user");
 
-    let operator = AuthUser {
-        profile: worker_profile,
-    };
-    let approver = AuthUser {
-        profile: approver_profile,
-    };
+    let operator = AuthUser::interactive(worker_profile);
+    let approver = AuthUser::interactive(approver_profile);
 
     let conn = store
         .create_connection(

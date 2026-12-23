@@ -663,9 +663,7 @@ async fn unified_work_lease_enforces_priority_rbac_and_idle_none() {
         .into_iter()
         .find(|u| u.roles.iter().any(|r| r == "operator"))
         .expect("operator user");
-    let actor = AuthUser {
-        profile: operator_profile,
-    };
+    let actor = AuthUser::interactive(operator_profile);
     let probe_job = fx
         .store
         .enqueue_probe_job(

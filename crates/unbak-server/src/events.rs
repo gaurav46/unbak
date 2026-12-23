@@ -1591,19 +1591,17 @@ mod tests {
     use crate::models::{Permission, UserProfile};
 
     fn user_with_permissions(perms: Vec<Permission>) -> AuthUser {
-        AuthUser {
-            profile: UserProfile {
-                id: Uuid::new_v4(),
-                username: "test.user".to_owned(),
-                display_name: "Test User".to_owned(),
-                roles: vec!["viewer".to_owned()],
-                permissions: perms,
-                permission_overrides: vec![],
-                active: true,
-                active_sessions: 1,
-                created_at: Timestamp::now(),
-            },
-        }
+        AuthUser::interactive(UserProfile {
+            id: Uuid::new_v4(),
+            username: "test.user".to_owned(),
+            display_name: "Test User".to_owned(),
+            roles: vec!["viewer".to_owned()],
+            permissions: perms,
+            permission_overrides: vec![],
+            active: true,
+            active_sessions: 1,
+            created_at: Timestamp::now(),
+        })
     }
 
     #[test]

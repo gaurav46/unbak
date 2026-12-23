@@ -36,9 +36,9 @@ use crate::audit::{
     AuditEvent, GENESIS_PREV_HASH, build_signed_entry, verify_chain_segment_with_pqc_decoded,
 };
 use crate::auth::{
-    Argon2Limiter, AuthUser, ZeroizingSecret, dummy_password_hash_async, enforce_four_eyes,
-    hash_bearer_token, mint_pqc_bearer_token, resolve_effective_permissions, secret_string,
-    token_hashes_equal, verify_pqc_bearer_token_decoded,
+    Argon2Limiter, AuthUser, AuthenticatedToken, ZeroizingSecret, dummy_password_hash_async,
+    enforce_four_eyes, hash_bearer_token, mint_pqc_bearer_token, resolve_effective_permissions,
+    secret_string, token_hashes_equal, verify_pqc_bearer_token_decoded,
 };
 use crate::cron::{CronSchedule, parse_timezone};
 use crate::error::{Result, ServerError};
@@ -5944,10 +5944,10 @@ impl MetadataStore for InMemoryStore {
         }
     }
 
-    async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<UserProfile> {
+    async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<AuthenticatedToken> {
         self.token_auth_count.fetch_add(1, Ordering::Relaxed);
         let now = Timestamp::now();
-        let (profile, should_touch) = {
+        let (authenticated, should_touch) = {
             let guard = self.read()?;
             let key = TokenHashKey(*token_hash);
             let tok = guard
@@ -5975,7 +5975,13 @@ impl MetadataStore for InMemoryStore {
                 };
                 needs_update.then_some(pid)
             });
-            (profile, should_touch)
+            let authenticated = AuthenticatedToken {
+                profile,
+                personal_token_id: tok.personal_token_id,
+                explicit_scopes: tok.scopes.clone(),
+                expires_at: tok.expires_at,
+            };
+            (authenticated, should_touch)
         };
 
         // Best-effort, non-blocking throttled timestamp update: never block or fail auth.
@@ -5996,7 +6002,7 @@ impl MetadataStore for InMemoryStore {
             }
         }
 
-        Ok(profile)
+        Ok(authenticated)
     }
 
     async fn list_connections(&self) -> Result<Vec<Connection>> {
@@ -13154,6 +13160,7 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         req: CreateApiTokenRequest,
     ) -> Result<CreateApiTokenResponse> {
+        actor.require_interactive_session()?;
         let (name, ttl_hours) = validate_api_token_request(&req.name, req.expires_in_days)?;
         let user_id = actor.id();
 
@@ -13325,6 +13332,7 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         token_id: Uuid,
     ) -> Result<RevokeApiTokenResponse> {
+        actor.require_interactive_session()?;
         let user_id = actor.id();
         self.audited_write_optional(|guard| {
             let (owner_id, existing_revoked, name, token_hash, expires_at) =
@@ -15244,7 +15252,7 @@ mod tests {
             })
             .await
             .expect("create user");
-        AuthUser { profile }
+        AuthUser::interactive(profile)
     }
 
     #[tokio::test]
@@ -17542,7 +17550,7 @@ mod tests {
             })
             .await
             .expect("create user");
-        AuthUser { profile }
+        AuthUser::interactive(profile)
     }
 
     #[tokio::test]
@@ -17573,12 +17581,15 @@ mod tests {
             .await
             .expect("store token");
 
-        let profile = store
+        let authed = store
             .authenticate_token(&valid_hash)
             .await
             .expect("valid token should authenticate");
-        assert_eq!(profile.id, user.id());
-        assert_eq!(profile.active_sessions, 1);
+        assert_eq!(authed.profile.id, user.id());
+        assert_eq!(authed.profile.active_sessions, 1);
+        assert!(authed.personal_token_id.is_none());
+        assert!(authed.explicit_scopes.is_none());
+        assert_eq!(authed.expires_at, expires);
 
         let err = store
             .authenticate_token(&near_miss)
@@ -17638,6 +17649,7 @@ mod tests {
                 .authenticate_token(&h_other)
                 .await
                 .expect("other token unaffected")
+                .profile
                 .id,
             other.id()
         );
@@ -17722,7 +17734,7 @@ mod tests {
             .authenticate_token(&dup_hash)
             .await
             .expect("replacement authenticates as u2");
-        assert_eq!(authed.id, u2.id());
+        assert_eq!(authed.profile.id, u2.id());
         assert_eq!(
             store.get_user(u1.id()).await.expect("u1").active_sessions,
             0
@@ -17876,11 +17888,11 @@ mod tests {
         // Measure before pruning (5,000 expired tokens still resident in maps).
         let t_auth_before = Instant::now();
         for _ in 0..100 {
-            let p = store
+            let authed = store
                 .authenticate_token(&active_hash)
                 .await
                 .expect("auth before prune");
-            assert_eq!(p.id, active_user.id());
+            assert_eq!(authed.profile.id, active_user.id());
         }
         let auth_before_elapsed = t_auth_before.elapsed();
 
@@ -17907,11 +17919,11 @@ mod tests {
         // Measure after pruning.
         let t_auth_after = Instant::now();
         for _ in 0..100 {
-            let p = store
+            let authed = store
                 .authenticate_token(&active_hash)
                 .await
                 .expect("auth after prune");
-            assert_eq!(p.id, active_user.id());
+            assert_eq!(authed.profile.id, active_user.id());
         }
         let auth_after_elapsed = t_auth_after.elapsed();
 
@@ -18689,7 +18701,7 @@ mod tests {
             })
             .await
             .expect("admin user");
-        let auth = AuthUser { profile: admin };
+        let auth = AuthUser::interactive(admin);
 
         let pqc_keys = store.pqc_public_keys().await.expect("pqc keys");
         let challenge = store.issue_pqc_challenge().await.expect("pqc challenge");
@@ -29386,7 +29398,7 @@ mod tests {
             })
             .await
             .expect("bootstrap admin");
-        let admin_auth = AuthUser { profile: admin };
+        let admin_auth = AuthUser::interactive(admin);
 
         // Single-admin bootstrap has no active Approver.
         let r0 = store.governance_readiness().await.expect("readiness 0");

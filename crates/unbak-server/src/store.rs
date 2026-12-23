@@ -17,7 +17,7 @@ use unbak_policy::{
 use uuid::Uuid;
 
 use crate::audit::AuditEvent;
-use crate::auth::{Argon2Limiter, AuthUser, ZeroizingSecret};
+use crate::auth::{Argon2Limiter, AuthUser, AuthenticatedToken, ZeroizingSecret};
 use crate::error::{Result, ServerError};
 use crate::events::RealtimeEventRouteContext;
 use crate::models::{
@@ -1089,8 +1089,8 @@ pub trait MetadataStore: Send + Sync {
         password: ZeroizingSecret,
     ) -> Result<UserProfile>;
 
-    /// Look up the user associated with a SHA-256 hashed bearer token.
-    async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<UserProfile>;
+    /// Look up the user and token metadata associated with a SHA-256 hashed bearer token.
+    async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<AuthenticatedToken>;
 
     /// List all registered source connections.
     async fn list_connections(&self) -> Result<Vec<Connection>>;
