@@ -398,7 +398,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Health, runtime system status & startup storage warnings:**
   - `GET /healthz` is unauthenticated and returns `HealthResponse` (`{ status, version, storage_mode }`, with `storage_mode: "in_memory"`), intentionally omitting environment configuration flags.
   - `GET /api/system/status` requires `AuthUser` (returning HTTP `401 Unauthorized` when unauthenticated and allowing any authenticated role, including `viewer`) and returns `SystemStatusResponse` (`{ storage_mode, ephemeral, ignored_database_url }`).
-  - `GET /api/governance/readiness` (`catalog:read`) returns lightweight O(1) `GovernanceReadiness` flags (`{ has_connections, has_snapshots, has_approver }`, where `has_approver` is `true` when at least one active user holds `policies:approve`) for the governance workflow bar without loading full connection or snapshot lists.
+  - `GET /api/governance/readiness` (`catalog:read`) returns lightweight `GovernanceReadiness` flags (`{ has_connections, has_snapshots, has_approver }`, where `has_approver` scans active users in `O(users)` for effective `policies:approve`) for the governance workflow bar without loading full connection or snapshot lists.
   - On startup, `log_in_memory_storage_warnings` (`crates/unbak-server/src/main.rs`) emits a `WARN` log noting that `unbak-server` runs with ephemeral `InMemoryStore` (state resets on restart) and emits a second `WARN` log listing `ignored_env_vars` whenever `DATABASE_URL` or `UNBAK_DB_MAX_CONNECTIONS` is set to a non-empty value.
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
   `ui/` generates TypeScript types directly from the server contract.
