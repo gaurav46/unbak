@@ -440,7 +440,7 @@ def _create_valid_fixture(root: Path) -> None:
         ".github/workflows/ci.yml",
         "name: CI\n"
         "jobs:\n"
-        "  ui:\n"
+        "  ui-checks:\n"
         "    runs-on: ubuntu-latest\n"
         "    defaults:\n"
         "      run:\n"
@@ -458,6 +458,15 @@ def _create_valid_fixture(root: Path) -> None:
         "      - run: npm run typecheck\n"
         "      - run: npm test\n"
         "      - run: npm run build\n"
+        "  ui-e2e:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    defaults:\n"
+        "      run:\n"
+        "        working-directory: ui\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@0000000000000000000000000000000000000000\n"
+        "      - uses: actions/setup-node@0000000000000000000000000000000000000000\n"
+        "      - run: npm ci\n"
         "      - name: Read Playwright version\n"
         "        run: |\n"
         '          version=$(node -e "console.log(1)")\n'
@@ -465,6 +474,11 @@ def _create_valid_fixture(root: Path) -> None:
         "        run: npx playwright install --with-deps chromium\n"
         "      - name: Run Playwright E2E suite\n"
         "        run: npm run test:e2e\n"
+        "  ui:\n"
+        "    needs: [detect, ui-checks, ui-e2e]\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
         "  docs:\n"
         "    runs-on: ubuntu-latest\n"
         "    steps:\n"
@@ -475,7 +489,7 @@ def _create_valid_fixture(root: Path) -> None:
         "docs/ci.md",
         "# CI\n\n"
         "## Pre-PR verification commands\n\n"
-        "### UI (`ui` job)\n\n"
+        "### UI (`ui-checks`, `ui-e2e`, and `ui` jobs)\n\n"
         "```bash\n"
         "cd ui\n"
         "npm ci\n"
@@ -1565,44 +1579,83 @@ struct SampleArgs {
             self.assertIn("ui/package.json", errors[0])
             self.assertIn("check:unused", errors[0])
 
-    def test_ui_ci_commands_zero_commands_fails_closed(self) -> None:
+    def test_ui_ci_commands_missing_e2e_in_docs_ci_md_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             _create_valid_fixture(root)
-            _write(
-                root,
-                ".github/workflows/ci.yml",
-                "name: CI\n"
-                "jobs:\n"
-                "  ui:\n"
-                "    runs-on: ubuntu-latest\n"
-                "    steps:\n"
-                "      - uses: actions/checkout@0000000000000000000000000000000000000000\n"
-                "      - run: npx playwright install --with-deps chromium\n",
+            ci_doc = root / "docs" / "ci.md"
+            ci_doc.write_text(
+                ci_doc.read_text(encoding="utf-8").replace("npm run test:e2e\n", ""),
+                encoding="utf-8",
             )
-            count, errors = check_doc_sync.check_ui_ci_commands(root)
-            self.assertEqual(count, 0)
+            _, errors = check_doc_sync.check_ui_ci_commands(root)
             self.assertEqual(len(errors), 1)
-            self.assertIn("zero npm commands", errors[0])
+            self.assertIn("docs/ci.md", errors[0])
+            self.assertIn("npm run test:e2e", errors[0])
+
+    def test_ui_ci_commands_zero_commands_fails_closed(self) -> None:
+        for empty_job in ("ui-checks", "ui-e2e"):
+            with self.subTest(empty_job=empty_job), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                _create_valid_fixture(root)
+                checks_step = (
+                    "      - run: npx playwright install --with-deps chromium\n"
+                    if empty_job == "ui-checks"
+                    else "      - run: npm ci\n      - run: npm run lint\n"
+                )
+                e2e_step = (
+                    "      - run: npx playwright install --with-deps chromium\n"
+                    if empty_job == "ui-e2e"
+                    else "      - run: npm ci\n      - run: npm run test:e2e\n"
+                )
+                _write(
+                    root,
+                    ".github/workflows/ci.yml",
+                    "name: CI\n"
+                    "jobs:\n"
+                    "  ui-checks:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - uses: actions/checkout@0000000000000000000000000000000000000000\n"
+                    f"{checks_step}"
+                    "  ui-e2e:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - uses: actions/checkout@0000000000000000000000000000000000000000\n"
+                    f"{e2e_step}",
+                )
+                count, errors = check_doc_sync.check_ui_ci_commands(root)
+                self.assertEqual(count, 0)
+                self.assertEqual(len(errors), 1)
+                self.assertIn("zero npm commands", errors[0])
+                self.assertIn(f"jobs.{empty_job}", errors[0])
 
     def test_ui_ci_commands_missing_ui_job_fails_closed(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            _create_valid_fixture(root)
-            _write(
-                root,
-                ".github/workflows/ci.yml",
-                "name: CI\n"
-                "jobs:\n"
-                "  docs:\n"
-                "    runs-on: ubuntu-latest\n"
-                "    steps:\n"
-                "      - run: python3 .github/scripts/check_doc_sync.py\n",
-            )
-            count, errors = check_doc_sync.check_ui_ci_commands(root)
-            self.assertEqual(count, 0)
-            self.assertEqual(len(errors), 1)
-            self.assertIn("jobs.ui", errors[0])
+        for missing_job, present_job, present_cmd in (
+            ("ui-checks", "ui-e2e", "npm run test:e2e"),
+            ("ui-e2e", "ui-checks", "npm run lint"),
+        ):
+            with self.subTest(missing_job=missing_job), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                _create_valid_fixture(root)
+                _write(
+                    root,
+                    ".github/workflows/ci.yml",
+                    "name: CI\n"
+                    "jobs:\n"
+                    f"  {present_job}:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    f"      - run: {present_cmd}\n"
+                    "  docs:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: python3 .github/scripts/check_doc_sync.py\n",
+                )
+                count, errors = check_doc_sync.check_ui_ci_commands(root)
+                self.assertEqual(count, 0)
+                self.assertEqual(len(errors), 1)
+                self.assertIn(f"jobs.{missing_job}", errors[0])
 
 
 class PreCommitHookParityTest(unittest.TestCase):

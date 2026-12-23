@@ -1932,28 +1932,44 @@ def check_ui_ci_commands(repo_root: Path) -> tuple[int, list[str]]:
         return 0, ["ui/package.json: missing or invalid 'scripts' object"]
 
     ci_text = ci_path.read_text(encoding="utf-8")
-    ui_job_block = _extract_workflow_job_block(ci_text, "ui")
-    if ui_job_block is None:
-        return 0, [".github/workflows/ci.yml: missing 'jobs.ui' block"]
-
-    commands = _extract_job_npm_commands(ui_job_block)
-    if not commands:
-        return 0, [
-            ".github/workflows/ci.yml: extracted zero npm commands from 'jobs.ui'"
-        ]
+    commands: list[str] = []
+    cmd_jobs: dict[str, list[str]] = {}
+    job_errors: list[str] = []
+    for job_name in ("ui-checks", "ui-e2e"):
+        job_block = _extract_workflow_job_block(ci_text, job_name)
+        if job_block is None:
+            job_errors.append(
+                f".github/workflows/ci.yml: missing 'jobs.{job_name}' block"
+            )
+            continue
+        job_commands = _extract_job_npm_commands(job_block)
+        if not job_commands:
+            job_errors.append(
+                f".github/workflows/ci.yml: extracted zero npm commands from 'jobs.{job_name}'"
+            )
+            continue
+        for cmd in job_commands:
+            if cmd not in cmd_jobs:
+                cmd_jobs[cmd] = [job_name]
+                commands.append(cmd)
+            elif job_name not in cmd_jobs[cmd]:
+                cmd_jobs[cmd].append(job_name)
+    if job_errors:
+        return 0, job_errors
 
     for cmd in commands:
+        jobs_label = ", ".join(cmd_jobs[cmd])
         if cmd.startswith("npm run "):
             script_name = cmd[len("npm run ") :]
             if script_name not in scripts:
                 errors.append(
                     f"ui/package.json: missing script '{script_name}' required by "
-                    f".github/workflows/ci.yml ui job ('{cmd}')"
+                    f".github/workflows/ci.yml {jobs_label} job ('{cmd}')"
                 )
         elif cmd == "npm test" and "test" not in scripts:
             errors.append(
-                "ui/package.json: missing script 'test' required by "
-                ".github/workflows/ci.yml ui job ('npm test')"
+                f"ui/package.json: missing script 'test' required by "
+                f".github/workflows/ci.yml {jobs_label} job ('npm test')"
             )
 
     ci_doc_text = ci_doc_path.read_text(encoding="utf-8")
@@ -1961,7 +1977,7 @@ def check_ui_ci_commands(repo_root: Path) -> tuple[int, list[str]]:
         ci_doc_text, re.compile(r"^###\s+UI\b", re.IGNORECASE)
     )
     if ci_ui_section is None:
-        errors.append("docs/ci.md: missing '### UI (ui job)' section")
+        errors.append("docs/ci.md: missing '### UI' section")
     else:
         _, ci_ui_body = ci_ui_section
         for cmd in commands:
@@ -1970,7 +1986,7 @@ def check_ui_ci_commands(repo_root: Path) -> tuple[int, list[str]]:
             )
             if not cmd_re.search(ci_ui_body):
                 errors.append(
-                    f"docs/ci.md: '### UI (ui job)' is missing UI CI command '{cmd}' "
+                    f"docs/ci.md: '### UI' is missing UI CI command '{cmd}' "
                     "from .github/workflows/ci.yml"
                 )
 
