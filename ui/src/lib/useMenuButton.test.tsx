@@ -6,12 +6,14 @@ import { useMenuButton } from './useMenuButton';
 interface MenuButtonHarnessProps {
   onTriggerRef?: (el: HTMLButtonElement | null) => void;
   allDisabled?: boolean;
+  includeLinkItem?: boolean;
   onAction?: (name: string) => void;
 }
 
 function MenuButtonHarness({
   onTriggerRef,
   allDisabled = false,
+  includeLinkItem = false,
   onAction,
 }: MenuButtonHarnessProps) {
   const {
@@ -48,6 +50,20 @@ function MenuButtonHarness({
             tabIndex={-1}
             onKeyDown={handleMenuKeyDown}
           >
+            {includeLinkItem && (
+              <a
+                href="#account"
+                role="menuitem"
+                aria-disabled={allDisabled ? 'true' : undefined}
+                onClick={(event) => {
+                  event.preventDefault();
+                  close();
+                  onAction?.('link');
+                }}
+              >
+                Link action
+              </a>
+            )}
             <button
               type="button"
               role="menuitem"
@@ -262,5 +278,85 @@ describe('useMenuButton', () => {
 
     unmount();
     expect(onTriggerRef).toHaveBeenLastCalledWith(null);
+  });
+
+  it('activates a focused anchor menuitem on Space, prevents default scroll, and closes the menu', async () => {
+    const user = userEvent.setup();
+    const onAction = vi.fn();
+    render(<MenuButtonHarness includeLinkItem onAction={onAction} />);
+
+    const trigger = screen.getByRole('button', { name: 'Actions' });
+    trigger.focus();
+    await user.keyboard('{ArrowDown}');
+
+    const linkItem = screen.getByRole('menuitem', { name: 'Link action' });
+    expect(linkItem).toHaveFocus();
+
+    let spaceDefaultPrevented = false;
+    const onDocumentKeyDown = (event: KeyboardEvent) => {
+      if (event.key === ' ') {
+        spaceDefaultPrevented = event.defaultPrevented;
+      }
+    };
+    document.addEventListener('keydown', onDocumentKeyDown);
+    try {
+      await user.keyboard(' ');
+    } finally {
+      document.removeEventListener('keydown', onDocumentKeyDown);
+    }
+
+    expect(spaceDefaultPrevented).toBe(true);
+    expect(onAction).toHaveBeenCalledTimes(1);
+    expect(onAction).toHaveBeenCalledWith('link');
+    expect(screen.queryByRole('menu', { name: 'Test actions' })).not.toBeInTheDocument();
+  });
+
+  it('fires onClick once for a native button menuitem on Space and ignores repeated, modified, or container-focused Space', async () => {
+    const user = userEvent.setup();
+    const onAction = vi.fn();
+    render(<MenuButtonHarness includeLinkItem onAction={onAction} />);
+
+    const trigger = screen.getByRole('button', { name: 'Actions' });
+    trigger.focus();
+    await user.keyboard('{ArrowDown}');
+
+    const linkItem = screen.getByRole('menuitem', { name: 'Link action' });
+    expect(linkItem).toHaveFocus();
+
+    // Repeated, modified, and already-prevented Space keydowns must not activate the anchor item.
+    fireEvent.keyDown(linkItem, { key: ' ', repeat: true });
+    fireEvent.keyDown(linkItem, { key: ' ', altKey: true });
+    fireEvent.keyDown(linkItem, { key: ' ', ctrlKey: true });
+    fireEvent.keyDown(linkItem, { key: ' ', metaKey: true });
+    const preventedSpace = new KeyboardEvent('keydown', {
+      key: ' ',
+      bubbles: true,
+      cancelable: true,
+    });
+    preventedSpace.preventDefault();
+    fireEvent(linkItem, preventedSpace);
+    expect(onAction).not.toHaveBeenCalled();
+    expect(screen.getByRole('menu', { name: 'Test actions' })).toBeInTheDocument();
+
+    // Space when focus rests on the menu container (currentIndex === -1) is a no-op.
+    const menu = screen.getByRole('menu', { name: 'Test actions' });
+    act(() => {
+      menu.focus();
+    });
+    expect(menu).toHaveFocus();
+    fireEvent.keyDown(menu, { key: ' ' });
+    expect(onAction).not.toHaveBeenCalled();
+    expect(screen.getByRole('menu', { name: 'Test actions' })).toBeInTheDocument();
+
+    // Native button menuitem keeps single browser activation on Space.
+    await user.keyboard('{ArrowDown}');
+    await user.keyboard('{ArrowDown}');
+    const firstButton = screen.getByRole('menuitem', { name: 'First action' });
+    expect(firstButton).toHaveFocus();
+
+    await user.keyboard(' ');
+    expect(onAction).toHaveBeenCalledTimes(1);
+    expect(onAction).toHaveBeenCalledWith('first');
+    expect(screen.queryByRole('menu', { name: 'Test actions' })).not.toBeInTheDocument();
   });
 });

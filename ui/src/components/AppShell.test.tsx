@@ -201,6 +201,33 @@ describe('AppShell', () => {
     expect(desktopMenuButton).toHaveAttribute('aria-expanded', 'false');
   });
 
+  it('activates Account & API Tokens on Space in the desktop account menu, navigates to /account, and dismisses the menu', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+    const desktopMenuButton = within(signedInRegion).getByRole('button', {
+      name: /^casey\.admin account menu$/i,
+    });
+
+    desktopMenuButton.focus();
+    await user.keyboard('{ArrowDown}');
+
+    const menu = screen.getByRole('menu', { name: /^account menu$/i });
+    const accountItem = within(menu).getByRole('menuitem', { name: /account & api tokens/i });
+    expect(accountItem).toHaveFocus();
+
+    await user.keyboard(' ');
+
+    expect(
+      await screen.findByRole('heading', { name: 'Account Settings', level: 1 }),
+    ).toBeVisible();
+    expect(window.location.pathname).toBe('/account');
+    expect(screen.queryByRole('menu', { name: /^account menu$/i })).not.toBeInTheDocument();
+    expect(desktopMenuButton).toHaveAttribute('aria-expanded', 'false');
+  });
+
   it('keeps the mobile account menu open while focusing internal controls and dismisses on focusin outside', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'connections');

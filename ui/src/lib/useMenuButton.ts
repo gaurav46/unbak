@@ -150,6 +150,21 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
       } else if (event.key === 'End') {
         event.preventDefault();
         items[items.length - 1]?.focus();
+      } else if (event.key === ' ') {
+        if (
+          event.defaultPrevented ||
+          event.repeat ||
+          event.altKey ||
+          event.ctrlKey ||
+          event.metaKey
+        ) {
+          return;
+        }
+        const currentItem = currentIndex >= 0 ? items[currentIndex] : undefined;
+        if (currentItem && currentItem.tagName !== 'BUTTON') {
+          event.preventDefault();
+          currentItem.click();
+        }
       }
     },
     [getEnabledItems],
