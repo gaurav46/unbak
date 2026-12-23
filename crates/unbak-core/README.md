@@ -26,6 +26,12 @@ and `civil_from_unix_days`), and `ConnectorRegistry`.
   sensitivity labels and wire strings across `unbak-classify`, `unbak-policy`, and `unbak-server`.
   `serde` derives are gated behind the opt-in `serde` Cargo feature (`default = []`) so minimal
   connectors keep their dependency tree.
+- **Post-commit SQL contract (`traits.rs`, `sink.rs`):** `Sink::execute_post_commit_sql` provides
+  an additive default method (returning an unsupported `Error::Data` for sinks that do not override
+  it) accepting `PostCommitSqlRequest` (`script_name`, `sql`, `timeout`, `commit_id`) and returning
+  value-free `PostCommitSqlOutcome` (`summary`, `rows_affected`). `sanitize_sql_error` scrubs
+  single-quoted SQL literals, control characters, and credential-bearing tokens and caps error
+  summaries at `MAX_SANITIZED_SQL_ERROR_LEN` (`256` bytes).
 
 ## Owner
 

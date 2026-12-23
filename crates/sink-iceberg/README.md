@@ -29,11 +29,19 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
   deterministic partition-keyed paths (`data/<run_segment>-<partition_id>-<file_seq:06>.parquet`)
   under `unbak_core::ByteBudget`.
 - **Iceberg Sink (`sink.rs`):** `IcebergSink` implementing `unbak_core::Sink` (`prepare` ->
-  `write` -> `commit` / `abort`) with idempotent partition retries, single-coordinator CAS commits,
-  duplicate-partition rejection, and clean `abort` rollback of uncommitted staged files.
-- **DuckDB View Generator (`duckdb.rs`):** renders safe
+  `write` -> `commit` / `abort` -> optional `execute_post_commit_sql`) with idempotent partition
+  retries, single-coordinator CAS commits, duplicate-partition rejection, and clean `abort`
+  rollback of uncommitted staged files. `IcebergConfig` exposes opt-in
+  `duckdb_post_job_enabled` (default `false`) and optional `duckdb_binary_path`; when disabled,
+  `IcebergSink::execute_post_commit_sql` returns a data error, and when enabled it renders views
+  from the catalog and runs the post-commit SQL script via an installed `DuckDbSqlExecutor` or
+  `CliDuckDbExecutor`.
+- **DuckDB View Generator & Post-Job Executor (`duckdb.rs`):** renders safe
   `CREATE OR REPLACE VIEW "<ns>_<table>" AS SELECT * FROM iceberg_scan('<current_metadata_json>');`
-  SQL scripts with strict identifier validation and single-quote escaping.
+  SQL scripts with strict identifier validation and single-quote escaping, and defines the
+  `DuckDbSqlExecutor` async trait alongside the default `CliDuckDbExecutor` (invoking the
+  configured `duckdb_binary_path`, or `"duckdb"` by default, in isolated `:memory:` mode with
+  `-bail`, no shell interpolation, `kill_on_drop(true)`, and `sanitize_sql_error` error scrubbing).
 
 ## Invariants
 
