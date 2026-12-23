@@ -1,7 +1,7 @@
 //! Worker-level integration tests proving that
 //! `PostgresSource`'s TTL catalog cache eliminates redundant `PostgresBackend::discover`
 //! round-trips during:
-//! 1. `discover_and_classify_source` over `T` tables (`1` call instead of `T + 1`).
+//! 1. `discover_and_classify_source_with_concurrency` over `T` tables (`1` call instead of `T + 1`).
 //! 2. `plan` + `WorkerRunner::run_coordinated_pool` over `T` tables and `P` partitions across `N`
 //!    concurrent workers (`1` call instead of `T * (P + 1)`).
 //! 3. Deterministic comparison of uncached baseline (`catalog_cache_ttl = ZERO`) against
@@ -30,7 +30,10 @@ use unbak_core::{
 };
 use unbak_server::models::Connection;
 use unbak_types::{LogicalType, NativeType};
-use unbak_worker::{WorkerRunner, discover_and_classify_source};
+use unbak_worker::{
+    DEFAULT_DISCOVERY_TABLE_CONCURRENCY, WorkerRunner,
+    discover_and_classify_source_with_concurrency,
+};
 use uuid::Uuid;
 
 struct CountingPostgresBackend {
@@ -266,9 +269,16 @@ async fn discover_and_classify_source_executes_single_backend_discover_across_ma
         CancellationToken::new(),
     );
 
-    let report = discover_and_classify_source(&ctx, "worker-1", &conn, &source, &[])
-        .await
-        .expect("discover and classify");
+    let report = discover_and_classify_source_with_concurrency(
+        &ctx,
+        "worker-1",
+        &conn,
+        &source,
+        &[],
+        DEFAULT_DISCOVERY_TABLE_CONCURRENCY,
+    )
+    .await
+    .expect("discover and classify");
 
     assert_eq!(report.tables.len(), NUM_TABLES);
     assert!(

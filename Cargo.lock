@@ -3550,6 +3550,7 @@ dependencies = [
  "unbak-deid",
  "unbak-keys",
  "unbak-policy",
+ "unbak-server",
  "unbak-types",
  "uuid",
 ]

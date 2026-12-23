@@ -9,10 +9,13 @@
 //!   [`ReadPlan`], [`Partition`], [`PartitionSpec`], and [`PartitionId`].
 //! - In-process connector discovery: [`ConnectorRegistry`].
 //! - Canonical governance classification labels: [`ClassificationLabel`].
+//! - Proleptic Gregorian civil calendar helpers: [`days_from_civil`], [`civil_from_days`], and
+//!   [`civil_from_unix_days`].
 
 #![forbid(unsafe_code)]
 
 pub mod budget;
+pub mod calendar;
 pub mod catalog;
 pub mod classification;
 pub mod ctx;
@@ -24,6 +27,7 @@ pub mod sink;
 pub mod traits;
 
 pub use budget::{BudgetPermit, BudgetStats, ByteBudget, MAX_BUDGET_CAPACITY};
+pub use calendar::{civil_from_days, civil_from_unix_days, days_from_civil};
 pub use catalog::{Catalog, ColumnMeta, ForeignKeyMeta, SourceCaps, TableId, TableMeta};
 pub use classification::{ClassificationLabel, ParseClassificationLabelError};
 pub use ctx::{Ctx, KeyProvider, RunId};

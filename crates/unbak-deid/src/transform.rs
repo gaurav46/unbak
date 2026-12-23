@@ -18,22 +18,17 @@ use zeroize::Zeroizing;
 
 #[cfg(test)]
 use crate::date_shift::DateShiftLookupStats;
-use crate::date_shift::{DEFAULT_REFERENCE_DATE_DAYS, DateShiftRef, date_shift_array_with_cache};
+use crate::date_shift::{
+    DEFAULT_REFERENCE_DATE_DAYS, DateOffsetCacheKey, DateShiftRef, date_shift_array_with_cache,
+};
 use crate::entity::{EntityKeyColumn, EntityLinkMap};
 use crate::error::{DeidError, Result};
 use crate::fake::fake_array_with_keys;
 use crate::redact::{cast_array, generalize_array, null_array, redact_array};
-use crate::semi_structured::{SemiStructuredFormat, mask_semi_structured_array_with_keys};
+use crate::semi_structured::{
+    CompiledSemiStructuredPlan, SemiStructuredFormat, mask_semi_structured_array_compiled,
+};
 use crate::tokenize::tokenize_array;
-
-/// Cache key for per-batch date-shift offset vectors shared across date columns.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct DateOffsetCacheKey<'a> {
-    entity_key_column: &'a str,
-    entity_type: &'a EntityType,
-    key_ref: &'a str,
-    max_days: u16,
-}
 
 /// Test-only counters verifying per-batch offset caching and masked conditional execution.
 #[cfg(test)]
@@ -81,6 +76,8 @@ pub struct DeidTransform {
     plan: CompiledTablePlan,
     output_schema: SchemaRef,
     keys: BTreeMap<String, SecretBytes>,
+    base_semi_structured: Vec<Option<CompiledSemiStructuredPlan>>,
+    conditional_semi_structured: Vec<Option<CompiledSemiStructuredPlan>>,
     entity_links: Option<EntityLinkMap>,
     date_ref: DateShiftRef,
 }
@@ -114,10 +111,39 @@ impl DeidTransform {
             let secret = key_provider.get_key(key_ref).await?;
             keys.insert(key_ref.clone(), secret);
         }
+        let mut base_semi_structured = Vec::with_capacity(plan.output_columns.len());
+        for col_plan in &plan.output_columns {
+            let ent = col_plan
+                .entity_type
+                .as_ref()
+                .unwrap_or(&EntityType::Patient);
+            let compiled =
+                compile_semi_structured_for_rule(&col_plan.name, &col_plan.rule, ent, &keys)?;
+            base_semi_structured.push(compiled);
+        }
+
+        let mut conditional_semi_structured = Vec::with_capacity(plan.conditional_rules.len());
+        for cond in &plan.conditional_rules {
+            let base_ent = plan
+                .output_columns
+                .iter()
+                .find(|c| c.name == cond.column)
+                .and_then(|c| c.entity_type.as_ref());
+            let ent = cond
+                .entity_type
+                .as_ref()
+                .or(base_ent)
+                .unwrap_or(&EntityType::Patient);
+            let compiled = compile_semi_structured_for_rule(&cond.column, &cond.rule, ent, &keys)?;
+            conditional_semi_structured.push(compiled);
+        }
+
         Ok(Self {
             plan,
             output_schema,
             keys,
+            base_semi_structured,
+            conditional_semi_structured,
             entity_links: None,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
         })
@@ -193,7 +219,7 @@ impl DeidTransform {
         // 4. Transform each output column in exact compiled output order (hidden & Drop columns
         //    are never emitted).
         let mut out_arrays: Vec<ArrayRef> = Vec::with_capacity(self.plan.output_columns.len());
-        for col_plan in &self.plan.output_columns {
+        for (col_idx, col_plan) in self.plan.output_columns.iter().enumerate() {
             let input_idx = filtered.schema().index_of(&col_plan.name).map_err(|_| {
                 DeidError::MissingColumn {
                     column: col_plan.name.clone(),
@@ -202,7 +228,13 @@ impl DeidTransform {
             let src_arr = filtered.column(input_idx);
 
             let mut active_overrides = Vec::new();
-            for (cond, mask) in self.plan.conditional_rules.iter().zip(cond_masks.iter()) {
+            for (cond_idx, (cond, mask)) in self
+                .plan
+                .conditional_rules
+                .iter()
+                .zip(cond_masks.iter())
+                .enumerate()
+            {
                 if cond.column == col_plan.name {
                     if mask.true_count() == 0 {
                         #[cfg(test)]
@@ -211,16 +243,16 @@ impl DeidTransform {
                         }
                         continue;
                     }
-                    active_overrides.push((cond, mask));
+                    active_overrides.push((cond_idx, cond, mask));
                 }
             }
 
             let full_override_pos = active_overrides
                 .iter()
-                .rposition(|(_, mask)| mask.true_count() == n && mask.null_count() == 0);
+                .rposition(|(_, _, mask)| mask.true_count() == n && mask.null_count() == 0);
 
             let (mut current, start_override_idx) = if let Some(pos) = full_override_pos
-                && let Some(&(cond, _)) = active_overrides.get(pos)
+                && let Some(&(cond_idx, cond, _)) = active_overrides.get(pos)
             {
                 #[cfg(test)]
                 {
@@ -230,6 +262,9 @@ impl DeidTransform {
                     col_plan,
                     src_arr,
                     &cond.rule,
+                    self.conditional_semi_structured
+                        .get(cond_idx)
+                        .and_then(Option::as_ref),
                     cond.entity_type.as_ref().or(col_plan.entity_type.as_ref()),
                     cond.entity_key_column
                         .as_deref()
@@ -243,6 +278,9 @@ impl DeidTransform {
                     col_plan,
                     src_arr,
                     &col_plan.rule,
+                    self.base_semi_structured
+                        .get(col_idx)
+                        .and_then(Option::as_ref),
                     col_plan.entity_type.as_ref(),
                     col_plan.entity_key_column.as_deref(),
                     None,
@@ -253,13 +291,17 @@ impl DeidTransform {
 
             // Apply remaining active ConditionalColumn overrides targeting this column in order.
             if let Some(remaining) = active_overrides.get(start_override_idx..) {
-                for &(cond, mask) in remaining {
+                for &(cond_idx, cond, mask) in remaining {
                     let true_count = mask.true_count();
                     let ent = cond.entity_type.as_ref().or(col_plan.entity_type.as_ref());
                     let key_col = cond
                         .entity_key_column
                         .as_deref()
                         .or(col_plan.entity_key_column.as_deref());
+                    let compiled_semi = self
+                        .conditional_semi_structured
+                        .get(cond_idx)
+                        .and_then(Option::as_ref);
 
                     if true_count.saturating_mul(2) <= n {
                         let sparse_src = filter(src_arr.as_ref(), mask)
@@ -274,6 +316,7 @@ impl DeidTransform {
                             col_plan,
                             &sparse_src,
                             &cond.rule,
+                            compiled_semi,
                             ent,
                             key_col,
                             Some(matching_rows.as_slice()),
@@ -300,7 +343,14 @@ impl DeidTransform {
                         .map_err(|err| DeidError::arrow("conditional_column_interleave", &err))?;
                     } else {
                         let override_arr = self.apply_column_rule(
-                            col_plan, src_arr, &cond.rule, ent, key_col, None, &mut ctx,
+                            col_plan,
+                            src_arr,
+                            &cond.rule,
+                            compiled_semi,
+                            ent,
+                            key_col,
+                            None,
+                            &mut ctx,
                         )?;
                         #[cfg(test)]
                         {
@@ -367,6 +417,7 @@ impl DeidTransform {
         col_plan: &CompiledColumnPlan,
         src_arr: &ArrayRef,
         rule: &'a ColumnRule,
+        compiled_semi: Option<&'a CompiledSemiStructuredPlan>,
         entity_type: Option<&'a EntityType>,
         entity_key_column: Option<&'a str>,
         row_indices: Option<&[usize]>,
@@ -471,6 +522,7 @@ impl DeidTransform {
                 src_arr,
                 SemiStructuredFormat::Json,
                 path_rules,
+                compiled_semi,
                 *on_parse_error,
                 entity_type,
                 entity_key_column,
@@ -485,6 +537,7 @@ impl DeidTransform {
                 src_arr,
                 SemiStructuredFormat::Xml,
                 path_rules,
+                compiled_semi,
                 *on_parse_error,
                 entity_type,
                 entity_key_column,
@@ -501,13 +554,13 @@ impl DeidTransform {
         src_arr: &ArrayRef,
         format: SemiStructuredFormat,
         path_rules: &[unbak_policy::PathMaskRule],
+        compiled_semi: Option<&'a CompiledSemiStructuredPlan>,
         on_parse_error: unbak_policy::ParseErrorFallback,
         entity_type: Option<&'a EntityType>,
         entity_key_column: Option<&'a str>,
         row_indices: Option<&[usize]>,
         ctx: &mut BatchDeidContext<'a>,
     ) -> Result<ArrayRef> {
-        let ent = entity_type.unwrap_or(&EntityType::Patient);
         let entity_keys = if let Some(key_col) = entity_key_column {
             let ek = match ctx.entity_keys.entry(key_col) {
                 Entry::Occupied(entry) => entry.into_mut(),
@@ -517,23 +570,49 @@ impl DeidTransform {
         } else {
             None
         };
-        let date_ref_days = crate::date_shift::days_from_civil(
-            self.date_ref.ref_civil.0,
-            self.date_ref.ref_civil.1,
-            self.date_ref.ref_civil.2,
-        );
-        mask_semi_structured_array_with_keys(
+        let batch_rows = ctx.batch.num_rows();
+        if let Some(compiled) = compiled_semi {
+            return mask_semi_structured_array_compiled(
+                &col_plan.name,
+                src_arr.as_ref(),
+                compiled,
+                on_parse_error,
+                entity_key_column,
+                entity_keys,
+                row_indices,
+                batch_rows,
+                self.date_ref,
+                self.entity_links.as_ref(),
+                Some(&mut ctx.date_offsets),
+                #[cfg(test)]
+                Some(&mut ctx.stats.date_shift),
+            );
+        }
+
+        // Fallback path (defensive; `from_plan` pre-compiles every `JsonMask`/`XmlMask`).
+        let ent = entity_type.unwrap_or(&EntityType::Patient);
+        let compiled = CompiledSemiStructuredPlan::compile(
             &col_plan.name,
-            src_arr.as_ref(),
             format,
             path_rules,
-            on_parse_error,
             ent,
+            &self.keys,
+        )?;
+        let mut local_date_offsets = BTreeMap::new();
+        mask_semi_structured_array_compiled(
+            &col_plan.name,
+            src_arr.as_ref(),
+            &compiled,
+            on_parse_error,
+            entity_key_column.map(|_| ""),
             entity_keys,
             row_indices,
-            &self.keys,
-            date_ref_days,
+            batch_rows,
+            self.date_ref,
             self.entity_links.as_ref(),
+            Some(&mut local_date_offsets),
+            #[cfg(test)]
+            Some(&mut ctx.stats.date_shift),
         )
     }
 
@@ -567,6 +646,33 @@ impl DeidTransform {
         self.keys.get(key_ref).ok_or_else(|| DeidError::MissingKey {
             key_ref: key_ref.to_owned(),
         })
+    }
+}
+
+fn compile_semi_structured_for_rule(
+    column: &str,
+    rule: &ColumnRule,
+    entity_type: &EntityType,
+    keys: &BTreeMap<String, SecretBytes>,
+) -> Result<Option<CompiledSemiStructuredPlan>> {
+    match rule {
+        ColumnRule::JsonMask { path_rules, .. } => CompiledSemiStructuredPlan::compile(
+            column,
+            SemiStructuredFormat::Json,
+            path_rules,
+            entity_type,
+            keys,
+        )
+        .map(Some),
+        ColumnRule::XmlMask { path_rules, .. } => CompiledSemiStructuredPlan::compile(
+            column,
+            SemiStructuredFormat::Xml,
+            path_rules,
+            entity_type,
+            keys,
+        )
+        .map(Some),
+        _ => Ok(None),
     }
 }
 
@@ -1002,5 +1108,480 @@ mod tests {
         .expect("vip dates");
         let expected_dates = zip(&vip_mask, &vip_dates, &base_dates).expect("zip dates");
         assert_eq!(out.column(3).as_ref(), expected_dates.as_ref());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn semi_structured_compiles_once_reuses_date_offsets_and_supports_conditional_overrides()
+    {
+        use unbak_policy::{ParseErrorFallback, PathMaskRule};
+
+        use crate::semi_structured::{compile_count_for_test, reset_compile_count_for_test};
+
+        let table_id = TableId::new("dbo", "semi_cache_test");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![
+                col_meta(0, "patient_id", LogicalType::Utf8, false),
+                col_meta(1, "tag", LogicalType::Utf8, false),
+                col_meta(2, "admit_date", LogicalType::Date32, false),
+                col_meta(3, "payload_json", LogicalType::Utf8, false),
+                col_meta(4, "payload_xml", LogicalType::Utf8, false),
+            ],
+            primary_key: vec!["patient_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+
+        let policy = PolicySpec {
+            subsetting: None,
+            id: "pol-semi-cache".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
+                table: table_id.clone(),
+                columns: vec![
+                    ColumnPolicy::new("patient_id", ColumnRule::Drop),
+                    ColumnPolicy::new("tag", ColumnRule::Keep),
+                    ColumnPolicy::new(
+                        "admit_date",
+                        ColumnRule::DateShift {
+                            key_ref: "k-shift".to_owned(),
+                            max_days: 180,
+                            entity_type: None,
+                            generalize_over_89: false,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "payload_json",
+                        ColumnRule::JsonMask {
+                            path_rules: vec![
+                                PathMaskRule {
+                                    path: "$.dob".to_owned(),
+                                    rule: Box::new(ColumnRule::DateShift {
+                                        key_ref: "k-shift".to_owned(),
+                                        max_days: 180,
+                                        entity_type: None,
+                                        generalize_over_89: false,
+                                    }),
+                                },
+                                PathMaskRule {
+                                    path: "$.admit".to_owned(),
+                                    rule: Box::new(ColumnRule::DateShift {
+                                        key_ref: "k-shift".to_owned(),
+                                        max_days: 180,
+                                        entity_type: None,
+                                        generalize_over_89: false,
+                                    }),
+                                },
+                            ],
+                            on_parse_error: ParseErrorFallback::FailRun,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "payload_xml",
+                        ColumnRule::XmlMask {
+                            path_rules: vec![
+                                PathMaskRule {
+                                    path: "//dob".to_owned(),
+                                    rule: Box::new(ColumnRule::DateShift {
+                                        key_ref: "k-shift".to_owned(),
+                                        max_days: 180,
+                                        entity_type: None,
+                                        generalize_over_89: false,
+                                    }),
+                                },
+                                PathMaskRule {
+                                    path: "//discharge".to_owned(),
+                                    rule: Box::new(ColumnRule::DateShift {
+                                        key_ref: "k-shift".to_owned(),
+                                        max_days: 180,
+                                        entity_type: None,
+                                        generalize_over_89: false,
+                                    }),
+                                },
+                            ],
+                            on_parse_error: ParseErrorFallback::FailRun,
+                        },
+                    ),
+                ],
+                row_rules: vec![RowRule::ConditionalColumn {
+                    when: RowPredicate::parse("tag = 'VIP'").expect("vip"),
+                    column: "payload_json".to_owned(),
+                    rule: ColumnRule::JsonMask {
+                        path_rules: vec![
+                            PathMaskRule {
+                                path: "$.dob".to_owned(),
+                                rule: Box::new(ColumnRule::DateShift {
+                                    key_ref: "k-shift".to_owned(),
+                                    max_days: 180,
+                                    entity_type: None,
+                                    generalize_over_89: false,
+                                }),
+                            },
+                            PathMaskRule {
+                                path: "$.admit".to_owned(),
+                                rule: Box::new(ColumnRule::Null),
+                            },
+                        ],
+                        on_parse_error: ParseErrorFallback::FailRun,
+                    },
+                }],
+                entity_binding: Some(EntityBinding {
+                    table: table_id,
+                    primary_entity: EntityType::Patient,
+                    key_column: "patient_id".to_owned(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+
+        let classifications = BTreeMap::from([
+            ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
+            ("tag".to_owned(), ClassificationLabel::Public),
+            ("admit_date".to_owned(), ClassificationLabel::PhiQuasi),
+            ("payload_json".to_owned(), ClassificationLabel::PhiDirect),
+            ("payload_xml".to_owned(), ClassificationLabel::PhiDirect),
+        ]);
+        let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
+        let keys = test_keys().await;
+
+        reset_compile_count_for_test();
+        let xform = DeidTransform::from_plan(plan, &keys).await.expect("xform");
+        // Compiled once for base payload_json, once for base payload_xml, once for conditional payload_json.
+        assert_eq!(compile_count_for_test(), 3);
+
+        let rows = 10_usize;
+        let ids: Vec<String> = (0..rows).map(|i| format!("PAT-{i:04}")).collect();
+        // Rows 0 and 5 are VIP (2 sparse rows).
+        let tags: Vec<&str> = (0..rows)
+            .map(|i| if i % 5 == 0 { "VIP" } else { "STD" })
+            .collect();
+        let admits: Vec<i32> = (0..rows)
+            .map(|i| 19_500 + i32::try_from(i).expect("i32"))
+            .collect();
+        let json_docs: Vec<&str> = vec![r#"{"dob":"1985-05-10","admit":"2024-01-15"}"#; rows];
+        let xml_docs: Vec<&str> =
+            vec!["<visit><dob>1985-05-10</dob><discharge>2024-01-20</discharge></visit>"; rows];
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("patient_id", DataType::Utf8, false),
+            Field::new("tag", DataType::Utf8, false),
+            Field::new("admit_date", DataType::Date32, false),
+            Field::new("payload_json", DataType::Utf8, false),
+            Field::new("payload_xml", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(ids)),
+                Arc::new(StringArray::from(tags)),
+                Arc::new(Date32Array::from(admits)),
+                Arc::new(StringArray::from(json_docs)),
+                Arc::new(StringArray::from(xml_docs)),
+            ],
+        )
+        .expect("batch");
+
+        // Run 3 batches and verify 0 additional semi-structured compilations occur.
+        for _ in 0..3 {
+            let (out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
+            assert_eq!(compile_count_for_test(), 3);
+            // Offset is computed once per row by columnar `admit_date` (10 computations),
+            // then reused across:
+            // - base payload_json: 2 dates * 10 rows = 20 hits
+            // - sparse conditional payload_json: 1 date * 2 VIP rows = 2 hits
+            // - base payload_xml: 2 dates * 10 rows = 20 hits
+            assert_eq!(stats.date_shift.computations, rows);
+            assert_eq!(stats.date_shift.cache_hits, 20 + 2 + 20);
+
+            // Verify VIP rows received conditional Null on `$.admit` while STD rows kept shifted date.
+            let out_json = out
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("json utf8");
+            let v0: serde_json::Value = serde_json::from_str(out_json.value(0)).expect("v0");
+            assert!(v0["admit"].is_null());
+            let v1: serde_json::Value = serde_json::from_str(out_json.value(1)).expect("v1");
+            assert!(v1["admit"].is_string());
+            assert_ne!(v1["admit"], "2024-01-15");
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn semi_structured_with_entity_links_inherits_patient_offset_for_cached_member_rules() {
+        use unbak_policy::{ParseErrorFallback, PathMaskRule};
+
+        use crate::date_shift::{civil_from_days, compute_entity_day_offset_opt, days_from_civil};
+
+        let table_id = TableId::new("dbo", "member_claims");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![
+                col_meta(0, "member_id", LogicalType::Utf8, false),
+                col_meta(1, "claim_json", LogicalType::Utf8, false),
+                col_meta(2, "claim_xml", LogicalType::Utf8, false),
+            ],
+            primary_key: vec!["member_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+
+        let policy = PolicySpec {
+            subsetting: None,
+            id: "pol-member-links".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
+                table: table_id.clone(),
+                columns: vec![
+                    ColumnPolicy::new("member_id", ColumnRule::Drop),
+                    ColumnPolicy::new(
+                        "claim_json",
+                        ColumnRule::JsonMask {
+                            path_rules: vec![PathMaskRule {
+                                path: "$.service_date".to_owned(),
+                                rule: Box::new(ColumnRule::DateShift {
+                                    key_ref: "k-shift".to_owned(),
+                                    max_days: 180,
+                                    entity_type: None,
+                                    generalize_over_89: false,
+                                }),
+                            }],
+                            on_parse_error: ParseErrorFallback::FailRun,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "claim_xml",
+                        ColumnRule::XmlMask {
+                            path_rules: vec![PathMaskRule {
+                                path: "//service_date".to_owned(),
+                                rule: Box::new(ColumnRule::DateShift {
+                                    key_ref: "k-shift".to_owned(),
+                                    max_days: 180,
+                                    entity_type: None,
+                                    generalize_over_89: false,
+                                }),
+                            }],
+                            on_parse_error: ParseErrorFallback::FailRun,
+                        },
+                    ),
+                ],
+                row_rules: vec![],
+                entity_binding: Some(EntityBinding {
+                    table: table_id,
+                    primary_entity: EntityType::Member,
+                    key_column: "member_id".to_owned(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+
+        let classifications = BTreeMap::from([
+            ("member_id".to_owned(), ClassificationLabel::PhiDirect),
+            ("claim_json".to_owned(), ClassificationLabel::PhiDirect),
+            ("claim_xml".to_owned(), ClassificationLabel::PhiDirect),
+        ]);
+        let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
+        let keys = test_keys().await;
+
+        let mut links = EntityLinkMap::new();
+        links.insert_member_to_patient("MEM-1", "PAT-99");
+
+        // Attach entity links AFTER `from_plan` to confirm cached prefixes are never invalidated.
+        let xform = DeidTransform::from_plan(plan, &keys)
+            .await
+            .expect("xform")
+            .with_entity_links(links.clone());
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("member_id", DataType::Utf8, false),
+            Field::new("claim_json", DataType::Utf8, false),
+            Field::new("claim_xml", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["MEM-1", "MEM-UNLINKED"])),
+                Arc::new(StringArray::from(vec![
+                    r#"{"service_date":"2024-05-01"}"#,
+                    r#"{"service_date":"2024-05-01"}"#,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    "<claim><service_date>2024-05-01</service_date></claim>",
+                    "<claim><service_date>2024-05-01</service_date></claim>",
+                ])),
+            ],
+        )
+        .expect("batch");
+
+        let (out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
+        // 2 rows computed in claim_json, 2 cache hits in claim_xml.
+        assert_eq!(stats.date_shift.computations, 2);
+        assert_eq!(stats.date_shift.cache_hits, 2);
+
+        let shift_key = keys.get_key("k-shift").await.expect("shift key");
+        let base_day = days_from_civil(2024, 5, 1);
+        let linked_off = compute_entity_day_offset_opt(
+            &EntityType::Member,
+            Some("MEM-1"),
+            &shift_key,
+            180,
+            Some(&links),
+        );
+        let patient_off = compute_entity_day_offset_opt(
+            &EntityType::Patient,
+            Some("PAT-99"),
+            &shift_key,
+            180,
+            None,
+        );
+        assert_eq!(linked_off, patient_off);
+        let unlinked_off = compute_entity_day_offset_opt(
+            &EntityType::Member,
+            Some("MEM-UNLINKED"),
+            &shift_key,
+            180,
+            Some(&links),
+        );
+
+        let fmt_days = |days: i32| -> String {
+            let (y, m, d) = civil_from_days(days);
+            format!("{y:04}-{m:02}-{d:02}")
+        };
+        let exp_linked = fmt_days(base_day + linked_off);
+        let exp_unlinked = fmt_days(base_day + unlinked_off);
+
+        let out_json = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("json");
+        let out_xml = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("xml");
+
+        let j0: serde_json::Value = serde_json::from_str(out_json.value(0)).expect("j0");
+        let j1: serde_json::Value = serde_json::from_str(out_json.value(1)).expect("j1");
+        assert_eq!(j0["service_date"], exp_linked);
+        assert_eq!(j1["service_date"], exp_unlinked);
+        assert_eq!(
+            out_xml.value(0),
+            format!("<claim><service_date>{exp_linked}</service_date></claim>")
+        );
+        assert_eq!(
+            out_xml.value(1),
+            format!("<claim><service_date>{exp_unlinked}</service_date></claim>")
+        );
+    }
+
+    #[tokio::test]
+    async fn from_plan_fails_fast_on_invalid_semi_structured_path_or_missing_leaf_key() {
+        use std::collections::BTreeSet;
+
+        use unbak_core::{Projection, Selection};
+        use unbak_policy::{CompiledConditionalRule, ParseErrorFallback, PathMaskRule};
+
+        let keys = test_keys().await;
+        let table = TableId::new("dbo", "bad_semi");
+
+        let make_plan =
+            |base_rule: ColumnRule, cond_rules: Vec<CompiledConditionalRule>| CompiledTablePlan {
+                policy_id: "pol-bad".to_owned(),
+                policy_version: 1,
+                environment: EnvironmentTag::LowerEnv,
+                table: table.clone(),
+                mode: TableMode::DeIdentify,
+                selection: Selection {
+                    table: table.clone(),
+                    projection: Projection::new(vec!["doc".to_owned()]).expect("projection"),
+                    row_predicate: None,
+                },
+                output_columns: vec![CompiledColumnPlan {
+                    name: "doc".to_owned(),
+                    source_type: LogicalType::Utf8,
+                    output_type: LogicalType::Utf8,
+                    nullable: true,
+                    classification: ClassificationLabel::PhiDirect,
+                    rule: base_rule,
+                    entity_type: Some(EntityType::Patient),
+                    entity_key_column: None,
+                    link_group: None,
+                }],
+                hidden_columns: vec![],
+                exclude_predicates: vec![],
+                conditional_rules: cond_rules,
+                entity_binding: None,
+                required_key_refs: BTreeSet::new(),
+            };
+
+        // 1. Invalid JSONPath syntax in base column fails fast in `from_plan`.
+        let bad_json_plan = make_plan(
+            ColumnRule::JsonMask {
+                path_rules: vec![PathMaskRule {
+                    path: "not_a_valid_jsonpath".to_owned(),
+                    rule: Box::new(ColumnRule::Null),
+                }],
+                on_parse_error: ParseErrorFallback::Null,
+            },
+            vec![],
+        );
+        assert!(matches!(
+            DeidTransform::from_plan(bad_json_plan, &keys).await,
+            Err(DeidError::Policy(_))
+        ));
+
+        // 2. Missing leaf key reference in base column fails fast in `from_plan`.
+        let missing_key_plan = make_plan(
+            ColumnRule::JsonMask {
+                path_rules: vec![PathMaskRule {
+                    path: "$.mrn".to_owned(),
+                    rule: Box::new(ColumnRule::Tokenize {
+                        key_ref: "missing-key".to_owned(),
+                        format_preserving: false,
+                    }),
+                }],
+                on_parse_error: ParseErrorFallback::Null,
+            },
+            vec![],
+        );
+        assert!(matches!(
+            DeidTransform::from_plan(missing_key_plan, &keys).await,
+            Err(DeidError::MissingKey { ref key_ref }) if key_ref == "missing-key"
+        ));
+
+        // 3. Invalid XPath syntax in conditional override fails fast in `from_plan`.
+        let bad_cond_plan = make_plan(
+            ColumnRule::Keep,
+            vec![CompiledConditionalRule {
+                when: RowPredicate::parse("doc != ''").expect("pred"),
+                column: "doc".to_owned(),
+                rule: ColumnRule::XmlMask {
+                    path_rules: vec![PathMaskRule {
+                        path: "///invalid[".to_owned(),
+                        rule: Box::new(ColumnRule::Null),
+                    }],
+                    on_parse_error: ParseErrorFallback::Null,
+                },
+                entity_type: None,
+                entity_key_column: None,
+            }],
+        );
+        assert!(matches!(
+            DeidTransform::from_plan(bad_cond_plan, &keys).await,
+            Err(DeidError::Policy(_))
+        ));
     }
 }
