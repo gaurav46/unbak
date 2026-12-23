@@ -8,7 +8,6 @@ import {
   type ReactNode,
   type SubmitEvent,
 } from 'react';
-import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertCircle,
   AlertTriangle,
@@ -120,7 +119,6 @@ import { PolicyStateBadge } from '../components/StatusBadge';
 import { SubsettingPanel } from '../components/SubsettingPanel';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
-import { observeElementRectWithFallback } from '../lib/virtualizer';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
@@ -3323,6 +3321,9 @@ function resolveActiveSecretId(
   return undefined;
 }
 
+const TABLE_GRID_INITIAL_RECT = { width: 800, height: 420 };
+const ALL_COLUMNS_GRID_INITIAL_RECT = { width: 920, height: 460 };
+
 function TableRuleEditor({
   rule,
   catalog,
@@ -3346,7 +3347,6 @@ function TableRuleEditor({
   const announce = useLiveAnnounce();
   const { hasPermission } = useSession();
   const keysQuery = useKeys(hasPermission('keys:read'));
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const presetsById = useMemo(
     () => new Map(transformPresets.map((p) => [p.id, p])),
     [transformPresets],
@@ -3488,19 +3488,6 @@ function TableRuleEditor({
   const toggleSelectAllVisible = () => {
     setSelectedColumns(allVisibleSelected ? new Set() : new Set(visible.map((r) => r.name)));
   };
-
-  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
-  const rowVirtualizer = useVirtualizer({
-    count: visible.length,
-    getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => 48,
-    overscan: 8,
-    initialRect: { width: 800, height: 420 },
-    observeElementRect: observeElementRectWithFallback,
-  });
-
-  const virtualRows = rowVirtualizer.getVirtualItems();
-  const totalHeight = rowVirtualizer.getTotalSize();
 
   const catalogLabelByName = useMemo(() => {
     const map = new Map<string, string | null>();
@@ -3927,14 +3914,13 @@ function TableRuleEditor({
 
         {/* Virtualized column table */}
         <PolicyColumnGrid
-          scrollContainerRef={scrollContainerRef}
           scrollContainerTestId="policy-column-grid"
           scrollContainerAriaLabel="Virtualized column allow-list"
           scrollContainerClassName="h-[420px] sm:h-[460px] scroll-pt-12"
           tableAriaLabelledBy="column-rules-heading"
           rowCount={visible.length}
-          virtualRows={virtualRows}
-          totalHeight={totalHeight}
+          estimateRowHeight={48}
+          initialRect={TABLE_GRID_INITIAL_RECT}
           getRow={(index): PolicyColumnGridRow | undefined => {
             const item = visible[index];
             if (!item) return undefined;
@@ -4301,7 +4287,6 @@ function AllColumnsRuleEditor({
   onUpdateTables,
 }: AllColumnsRuleEditorProps) {
   const announce = useLiveAnnounce();
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const presetsById = useMemo(
     () => new Map(transformPresets.map((p) => [p.id, p])),
     [transformPresets],
@@ -4478,19 +4463,6 @@ function AllColumnsRuleEditor({
   const toggleSelectAllVisible = () => {
     setSelectedRowKeys(allVisibleSelected ? new Set() : new Set(visible.map((r) => r.rowKey)));
   };
-
-  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
-  const rowVirtualizer = useVirtualizer({
-    count: visible.length,
-    getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => 50,
-    overscan: 8,
-    initialRect: { width: 920, height: 460 },
-    observeElementRect: observeElementRectWithFallback,
-  });
-
-  const virtualRows = rowVirtualizer.getVirtualItems();
-  const totalHeight = rowVirtualizer.getTotalSize();
 
   const setColumnForTable = (tKey: string, colName: string, next: PolicyColumnRule | null) => {
     const nextTables = tables.map((t) => {
@@ -4958,14 +4930,13 @@ function AllColumnsRuleEditor({
 
       {/* Virtualized cross-table column grid */}
       <PolicyColumnGrid
-        scrollContainerRef={scrollContainerRef}
         scrollContainerTestId="policy-all-columns-grid"
         scrollContainerAriaLabel="Virtualized cross-table column allow-list"
         scrollContainerClassName="h-[460px] sm:h-[520px] scroll-pt-12"
         tableAriaLabelledBy="all-columns-rules-heading"
         rowCount={visible.length}
-        virtualRows={virtualRows}
-        totalHeight={totalHeight}
+        estimateRowHeight={50}
+        initialRect={ALL_COLUMNS_GRID_INITIAL_RECT}
         getRow={(index): PolicyColumnGridRow | undefined => {
           const item = visible[index];
           if (!item) return undefined;
