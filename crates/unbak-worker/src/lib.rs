@@ -33,7 +33,10 @@ pub use probes::{
     DEFAULT_MAX_CONCURRENT_PROBES, WORKER_PROBE_TIMEOUT, WorkerProbeRuntime, execute_probe_job,
     poll_probe_once,
 };
-pub use runner::{DEFAULT_BYTE_BUDGET, DEFAULT_CHANNEL_CAPACITY, WorkerConfig, WorkerRunner};
+pub use runner::{
+    DEFAULT_BYTE_BUDGET, DEFAULT_CANCEL_GRACE_PERIOD, DEFAULT_CHANNEL_CAPACITY, WorkerConfig,
+    WorkerRunner,
+};
 pub use subset::{
     DEFAULT_KEPT_KEY_MEMORY_BUDGET, FilterCombineMode, ForeignKeyFilterTransform, KeptKeyStore,
     MultiTableExecutionReport, RootSampleTransform, TableExecutionReport,

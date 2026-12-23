@@ -839,6 +839,13 @@ pub fn sanitize_discovery_error(err: &WorkerError) -> String {
         } => {
             format!("control-plane {context} auth failed (HTTP {status}): {detail}")
         }
+        WorkerError::ControlPlaneLeaseLost {
+            context,
+            status,
+            detail,
+        } => {
+            format!("control-plane {context} lease lost (HTTP {status}): {detail}")
+        }
         WorkerError::TaskJoin(_) => "discovery worker task failed unexpectedly".to_owned(),
         WorkerError::Core(core_err) => match core_err {
             unbak_core::Error::Cancelled => "discovery scan cancelled".to_owned(),

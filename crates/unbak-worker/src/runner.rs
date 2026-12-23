@@ -43,6 +43,10 @@ pub const DEFAULT_CHANNEL_CAPACITY: usize = 8;
 /// Default worker memory budget (64 MiB).
 pub const DEFAULT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
+/// Default grace period to wait for a cancelled partition executor to unwind before dropping its
+/// execution future.
+pub const DEFAULT_CANCEL_GRACE_PERIOD: Duration = Duration::from_secs(5);
+
 /// Configuration for a [`WorkerRunner`].
 #[derive(Clone)]
 pub struct WorkerConfig {
@@ -54,6 +58,15 @@ pub struct WorkerConfig {
     pub channel_capacity: usize,
     /// Partition lease TTL in seconds when polling `unbak-server`.
     pub lease_ttl_secs: i64,
+    /// Optional override for the partition lease heartbeat interval.
+    ///
+    /// When `None`, defaults to `max(lease_ttl_secs / 2, 1)` seconds. When `Some(interval)`,
+    /// must be non-zero and no greater than `max(lease_ttl_secs / 2, 1)` seconds so operators
+    /// can tighten abort latency without risking premature lease expiry.
+    pub heartbeat_interval: Option<Duration>,
+    /// Maximum duration to wait for an active partition executor to unwind after cancellation
+    /// (lease loss, shutdown, or fatal auth error) before dropping the execution future.
+    pub cancel_grace_period: Duration,
     /// Delay between polls when no leaseable partition is available.
     pub poll_interval: Duration,
     /// Optional local backup root directory confining local `mssql-bak` discovery and probes.
@@ -80,6 +93,8 @@ impl fmt::Debug for WorkerConfig {
             .field("byte_budget_bytes", &self.byte_budget_bytes)
             .field("channel_capacity", &self.channel_capacity)
             .field("lease_ttl_secs", &self.lease_ttl_secs)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("cancel_grace_period", &self.cancel_grace_period)
             .field("poll_interval", &self.poll_interval)
             .field("allowed_backup_dir", &self.allowed_backup_dir)
             .field("has_kek_provider", &self.kek_provider.is_some())
@@ -101,6 +116,8 @@ impl WorkerConfig {
             byte_budget_bytes: DEFAULT_BYTE_BUDGET,
             channel_capacity: DEFAULT_CHANNEL_CAPACITY,
             lease_ttl_secs: 60,
+            heartbeat_interval: None,
+            cancel_grace_period: DEFAULT_CANCEL_GRACE_PERIOD,
             poll_interval: Duration::from_millis(250),
             allowed_backup_dir: None,
             kek_provider: None,
@@ -167,7 +184,7 @@ impl WorkerRunner {
     ///
     /// # Errors
     /// Returns [`WorkerError::InvalidConfig`] if `worker_id` is empty, `byte_budget_bytes == 0`,
-    /// or `channel_capacity == 0`.
+    /// `channel_capacity == 0`, or `heartbeat_interval` is zero or exceeds half the lease TTL.
     pub fn new(config: WorkerConfig) -> Result<Self> {
         if config.worker_id.trim().is_empty() {
             return Err(WorkerError::InvalidConfig(
@@ -189,12 +206,34 @@ impl WorkerRunner {
                 "discovery_table_concurrency must be positive".to_owned(),
             ));
         }
+        if let Some(interval) = config.heartbeat_interval {
+            if interval.is_zero() {
+                return Err(WorkerError::InvalidConfig(
+                    "heartbeat_interval must be positive".to_owned(),
+                ));
+            }
+            let max_heartbeat = default_heartbeat_interval(config.lease_ttl_secs);
+            if interval > max_heartbeat {
+                return Err(WorkerError::InvalidConfig(format!(
+                    "heartbeat_interval ({}ms) must not exceed half the lease TTL ({}s)",
+                    interval.as_millis(),
+                    max_heartbeat.as_secs()
+                )));
+            }
+        }
         Ok(Self { config })
     }
 
     /// Borrow the active [`WorkerConfig`].
     pub fn config(&self) -> &WorkerConfig {
         &self.config
+    }
+
+    /// Return the effective partition lease heartbeat interval.
+    pub fn effective_heartbeat_interval(&self) -> Duration {
+        self.config
+            .heartbeat_interval
+            .unwrap_or_else(|| default_heartbeat_interval(self.config.lease_ttl_secs))
     }
 
     /// Execute a single leased [`Partition`] from `source` through `transforms` into `sink`.
@@ -227,9 +266,20 @@ impl WorkerRunner {
 
         let producer_handle = AbortOnDrop(tokio::spawn(async move {
             let mut stats = PartitionStats::default();
-            while let Some(item) = source_stream.next().await {
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        let _ = tx.try_send(Err(Error::Cancelled));
+                        return Err(WorkerError::Core(Error::Cancelled));
+                    }
+                    next = source_stream.next() => match next {
+                        Some(item) => item,
+                        None => break,
+                    },
+                };
                 if cancel.is_cancelled() {
-                    let _ = tx.send(Err(Error::Cancelled)).await;
+                    let _ = tx.try_send(Err(Error::Cancelled));
                     return Err(WorkerError::Core(Error::Cancelled));
                 }
 
@@ -266,7 +316,7 @@ impl WorkerRunner {
                     batch = match transformed {
                         Ok(Ok(transformed)) => transformed,
                         Ok(Err(Error::Cancelled)) => {
-                            let _ = tx.send(Err(Error::Cancelled)).await;
+                            let _ = tx.try_send(Err(Error::Cancelled));
                             return Err(WorkerError::Core(Error::Cancelled));
                         }
                         Ok(Err(err)) => {
@@ -289,7 +339,7 @@ impl WorkerRunner {
                 let permit = match budget.acquire_cancellable(batch_bytes, &cancel).await {
                     Ok(p) => p,
                     Err(err) => {
-                        let _ = tx.send(Err(Error::Cancelled)).await;
+                        let _ = tx.try_send(Err(Error::Cancelled));
                         return Err(WorkerError::Core(err));
                     }
                 };
@@ -298,18 +348,22 @@ impl WorkerRunner {
                     .rows_out
                     .saturating_add(u64::try_from(batch.num_rows()).unwrap_or(0));
 
-                if tx
-                    .send(Ok(BudgetedBatch {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        return Err(WorkerError::Core(Error::Cancelled));
+                    }
+                    send_res = tx.send(Ok(BudgetedBatch {
                         batch,
                         _permit: permit,
-                    }))
-                    .await
-                    .is_err()
-                {
-                    return Err(WorkerError::Core(Error::transient(
-                        "worker_pipeline",
-                        "sink channel closed early",
-                    )));
+                    })) => {
+                        if send_res.is_err() {
+                            return Err(WorkerError::Core(Error::transient(
+                                "worker_pipeline",
+                                "sink channel closed early",
+                            )));
+                        }
+                    }
                 }
             }
             drop(tx);
@@ -454,6 +508,28 @@ impl WorkerRunner {
 }
 
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+fn default_heartbeat_interval(lease_ttl_secs: i64) -> Duration {
+    let heartbeat_secs = u64::try_from((lease_ttl_secs / 2).max(1)).unwrap_or(1);
+    Duration::from_secs(heartbeat_secs)
+}
+
+async fn await_partition_unwind<Fut, T>(exec_fut: Pin<&mut Fut>, grace_period: Duration) -> bool
+where
+    Fut: std::future::Future<Output = T>,
+{
+    if grace_period.is_zero() {
+        return false;
+    }
+    tokio::time::timeout(grace_period, exec_fut).await.is_ok()
+}
+
+enum PartitionStopReason {
+    Completed(Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>),
+    LeaseLost(WorkerError),
+    FatalAuth(WorkerError),
+    Shutdown,
+}
 
 fn next_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(MAX_BACKOFF)
@@ -666,11 +742,12 @@ impl WorkerRunner {
         &self,
         client: &C,
         part: unbak_server::models::RunPartition,
+        cancel: &tokio_util::sync::CancellationToken,
         executor: &mut F,
     ) -> Result<bool>
     where
         C: PartitionLeaseClient,
-        F: FnMut(unbak_server::models::RunPartition) -> Fut,
+        F: FnMut(unbak_server::models::RunPartition, tokio_util::sync::CancellationToken) -> Fut,
         Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
     {
         let row_id = part.id;
@@ -697,40 +774,181 @@ impl WorkerRunner {
             log_shipper.flush(client).await;
         }
 
-        let exec_fut = executor(part);
-        tokio::pin!(exec_fut);
+        let partition_cancel = cancel.child_token();
+        let heartbeat_interval = self.effective_heartbeat_interval();
+        let grace_period = self.config.cancel_grace_period;
 
-        let heartbeat_secs = u64::try_from((self.config.lease_ttl_secs / 2).max(1)).unwrap_or(1);
-        let mut ticker = tokio::time::interval(Duration::from_secs(heartbeat_secs));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Consume the immediate first tick so the first renewal fires after `heartbeat_secs`.
-        ticker.tick().await;
+        // Scope `exec_fut` so that if the executor does not exit within `grace_period`, its
+        // future (and any child tasks/permits it owns) is dropped immediately upon timeout.
+        let (stop_reason, unwound_cleanly) = {
+            let exec_fut = executor(part, partition_cancel.clone());
+            tokio::pin!(exec_fut);
 
-        let outcome = loop {
-            tokio::select! {
-                res = &mut exec_fut => break res,
-                _ = ticker.tick() => {
-                    if let Err(hb_err) = client
-                        .heartbeat(
+            let mut ticker = tokio::time::interval(heartbeat_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Consume the immediate first tick so the first renewal fires after `heartbeat_interval`.
+            ticker.tick().await;
+
+            let mut pending_hb: Option<
+                Pin<
+                    Box<
+                        dyn std::future::Future<Output = Result<unbak_server::models::RunPartition>>
+                            + '_,
+                    >,
+                >,
+            > = None;
+
+            let reason = loop {
+                tokio::select! {
+                    biased;
+                    res = &mut exec_fut => break PartitionStopReason::Completed(res),
+                    () = cancel.cancelled() => {
+                        // Child `partition_cancel` is automatically cancelled when `cancel` fires.
+                        break PartitionStopReason::Shutdown;
+                    }
+                    hb_res = async {
+                        match pending_hb.as_mut() {
+                            Some(fut) => fut.await,
+                            None => std::future::pending().await,
+                        }
+                    }, if pending_hb.is_some() => {
+                        pending_hb = None;
+                        if let Err(hb_err) = hb_res {
+                            if hb_err.is_fatal_auth() {
+                                tracing::error!(
+                                    worker_id = %self.config.worker_id,
+                                    partition_row_id = %row_id,
+                                    operation = hb_err.operation_context().unwrap_or("heartbeat"),
+                                    status = hb_err.http_status(),
+                                    error_kind = hb_err.kind_label(),
+                                    error = %hb_err,
+                                    "fatal control-plane auth error during partition lease heartbeat; cancelling active partition and exiting"
+                                );
+                                partition_cancel.cancel();
+                                break PartitionStopReason::FatalAuth(hb_err);
+                            }
+                            if hb_err.is_lease_lost() {
+                                tracing::warn!(
+                                    worker_id = %self.config.worker_id,
+                                    partition_row_id = %row_id,
+                                    operation = hb_err.operation_context().unwrap_or("heartbeat"),
+                                    status = hb_err.http_status(),
+                                    detail = hb_err.detail_label(),
+                                    error_kind = hb_err.kind_label(),
+                                    error = %hb_err,
+                                    "partition lease lost on heartbeat; cancelling active partition"
+                                );
+                                partition_cancel.cancel();
+                                break PartitionStopReason::LeaseLost(hb_err);
+                            }
+                            tracing::warn!(
+                                worker_id = %self.config.worker_id,
+                                partition_row_id = %row_id,
+                                operation = hb_err.operation_context().unwrap_or("heartbeat"),
+                                status = hb_err.http_status(),
+                                detail = hb_err.detail_label(),
+                                error_kind = hb_err.kind_label(),
+                                error = %hb_err,
+                                "partition lease heartbeat failed"
+                            );
+                        }
+                    }
+                    _ = ticker.tick(), if pending_hb.is_none() => {
+                        pending_hb = Some(Box::pin(client.heartbeat(
                             row_id,
                             &self.config.worker_id,
                             self.config.lease_ttl_secs,
                             None,
-                        )
-                        .await
-                    {
-                        tracing::warn!(
-                            worker_id = %self.config.worker_id,
-                            partition_row_id = %row_id,
-                            operation = hb_err.operation_context().unwrap_or("heartbeat"),
-                            status = hb_err.http_status(),
-                            detail = hb_err.detail_label(),
-                            error_kind = hb_err.kind_label(),
-                            error = %hb_err,
-                            "partition lease heartbeat failed"
-                        );
+                        )));
                     }
                 }
+            };
+            drop(pending_hb);
+
+            let unwound = match &reason {
+                PartitionStopReason::Completed(_) => true,
+                PartitionStopReason::LeaseLost(_)
+                | PartitionStopReason::Shutdown
+                | PartitionStopReason::FatalAuth(_) => {
+                    await_partition_unwind(exec_fut.as_mut(), grace_period).await
+                }
+            };
+            (reason, unwound)
+        };
+
+        let outcome = match stop_reason {
+            PartitionStopReason::Completed(outcome) => outcome,
+            PartitionStopReason::FatalAuth(hb_err) => {
+                if !unwound_cleanly {
+                    tracing::warn!(
+                        worker_id = %self.config.worker_id,
+                        partition_row_id = %row_id,
+                        grace_period_ms = grace_period.as_millis(),
+                        "partition executor did not unwind within grace period after heartbeat auth failure; dropped future"
+                    );
+                }
+                return Err(hb_err);
+            }
+            PartitionStopReason::LeaseLost(hb_err) => {
+                let status = hb_err.http_status().unwrap_or(409);
+                let msg = if unwound_cleanly {
+                    format!(
+                        "Partition {partition_id} cancelled after lease loss (HTTP {status}); skipping completion"
+                    )
+                } else {
+                    format!(
+                        "Partition {partition_id} cancelled after lease loss (HTTP {status}) and dropped after {}ms grace period; skipping completion",
+                        grace_period.as_millis()
+                    )
+                };
+                log_shipper.record(RunLogLevel::Warn, "cancelled", &msg);
+                log_shipper.flush(client).await;
+                if unwound_cleanly {
+                    tracing::info!(
+                        worker_id = %self.config.worker_id,
+                        partition_row_id = %row_id,
+                        status,
+                        "partition execution cancelled after lease loss; skipping completion and failure reporting"
+                    );
+                } else {
+                    tracing::warn!(
+                        worker_id = %self.config.worker_id,
+                        partition_row_id = %row_id,
+                        status,
+                        grace_period_ms = grace_period.as_millis(),
+                        "partition executor did not unwind within grace period after lease loss; dropped future"
+                    );
+                }
+                return Ok(false);
+            }
+            PartitionStopReason::Shutdown => {
+                let msg = if unwound_cleanly {
+                    format!(
+                        "Partition {partition_id} execution cancelled due to worker shutdown; leaving lease to expire"
+                    )
+                } else {
+                    format!(
+                        "Partition {partition_id} execution cancelled due to worker shutdown and dropped after {}ms grace period; leaving lease to expire",
+                        grace_period.as_millis()
+                    )
+                };
+                log_shipper.record(RunLogLevel::Warn, "cancelled", &msg);
+                log_shipper.flush(client).await;
+                if unwound_cleanly {
+                    tracing::info!(
+                        worker_id = %self.config.worker_id,
+                        partition_row_id = %row_id,
+                        "partition execution cancelled due to worker shutdown; leaving lease to expire"
+                    );
+                } else {
+                    tracing::warn!(
+                        worker_id = %self.config.worker_id,
+                        partition_row_id = %row_id,
+                        grace_period_ms = grace_period.as_millis(),
+                        "partition executor did not unwind within grace period during worker shutdown; dropped future"
+                    );
+                }
+                return Ok(false);
             }
         };
 
@@ -860,12 +1078,16 @@ impl WorkerRunner {
     /// partitions in a single resilient loop until `cancel` is triggered (or `max_idle_polls` is
     /// reached when set).
     ///
+    /// Each leased partition receives a child [`tokio_util::sync::CancellationToken`] derived from
+    /// `cancel` that is triggered automatically on worker shutdown or terminal heartbeat lease
+    /// loss (HTTP 409/404).
+    ///
     /// Transient control-plane HTTP and transport errors are logged with status/transport details
     /// and retried with bounded backoff instead of terminating the worker process, while
     /// non-retryable fatal authentication/authorization errors (HTTP 401/403) log at `error` level
     /// and return `Err` immediately. Partition execution failures are still reported via
-    /// [`PartitionLeaseClient::fail`] (except graceful cancellation, which leaves leases to expire
-    /// for reclaim).
+    /// [`PartitionLeaseClient::fail`] (except graceful cancellation and lease loss, which skip
+    /// completion and failure reporting).
     pub async fn run_lease_loop_with_discovery<C, F, Fut>(
         &self,
         client: &C,
@@ -876,7 +1098,7 @@ impl WorkerRunner {
     ) -> Result<usize>
     where
         C: PartitionLeaseClient + DiscoveryLeaseClient + ProbeLeaseClient,
-        F: FnMut(unbak_server::models::RunPartition) -> Fut,
+        F: FnMut(unbak_server::models::RunPartition, tokio_util::sync::CancellationToken) -> Fut,
         Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
     {
         let budget =
@@ -967,7 +1189,7 @@ impl WorkerRunner {
                     idle_polls = 0;
                     backoff = self.config.poll_interval;
                     if self
-                        .execute_leased_partition(client, *partition, &mut executor)
+                        .execute_leased_partition(client, *partition, cancel, &mut executor)
                         .await?
                     {
                         completed = completed.saturating_add(1);
@@ -1126,7 +1348,7 @@ impl WorkerRunner {
             };
 
             if self
-                .execute_leased_partition(client, part, &mut executor)
+                .execute_leased_partition(client, part, cancel, &mut executor)
                 .await?
             {
                 completed = completed.saturating_add(1);
@@ -1362,9 +1584,13 @@ mod tests {
             let _guard = tracing::subscriber::set_default(subscriber);
 
             let err = runner
-                .run_lease_loop_with_discovery(&client, None, &cancel, Some(10), |_part| async {
-                    unreachable!("no partitions leased")
-                })
+                .run_lease_loop_with_discovery(
+                    &client,
+                    None,
+                    &cancel,
+                    Some(10),
+                    |_part, _cancel| async { unreachable!("no partitions leased") },
+                )
                 .await
                 .expect_err("fatal auth must terminate loop immediately");
 
@@ -1434,7 +1660,7 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 Some(1),
-                |_part| async { unreachable!("no partitions") },
+                |_part, _cancel| async { unreachable!("no partitions") },
             )
             .await
             .expect("credential refresh should allow loop to continue");
@@ -1477,7 +1703,7 @@ mod tests {
                     None,
                     &CancellationToken::new(),
                     Some(5),
-                    |_part| async { unreachable!("no partitions") },
+                    |_part, _cancel| async { unreachable!("no partitions") },
                 )
                 .await
                 .expect_err("failed re-login must exit immediately");
@@ -1535,7 +1761,7 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 Some(1),
-                |_part| async { unreachable!("no partitions") },
+                |_part, _cancel| async { unreachable!("no partitions") },
             )
             .await
             .expect("503 should remain retryable and stop at max_idle_polls");
@@ -1558,7 +1784,7 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 Some(1),
-                |_part| async { unreachable!("no partitions") },
+                |_part, _cancel| async { unreachable!("no partitions") },
             )
             .await
             .expect("transport error should remain retryable");
@@ -1742,7 +1968,7 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 Some(1),
-                |part| async move {
+                |part, _cancel| async move {
                     Ok((
                         PartitionWriteManifest {
                             partition_id: part.partition_id,
@@ -1822,7 +2048,7 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 Some(3),
-                |_part| async { unreachable!("no partitions") },
+                |_part, _cancel| async { unreachable!("no partitions") },
             )
             .await
             .expect("idle loop");
@@ -1866,7 +2092,7 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 Some(2),
-                |_part| async { unreachable!("no partitions") },
+                |_part, _cancel| async { unreachable!("no partitions") },
             )
             .await
             .expect("fallback loop");
@@ -1966,11 +2192,13 @@ mod tests {
             heartbeats: AtomicUsize::new(0),
             on_heartbeat: Arc::new(Notify::new()),
         };
+        let cancel = tokio_util::sync::CancellationToken::new();
         let ok = runner
             .execute_leased_partition(
                 &fast_client,
                 sample_run_partition("fast-part"),
-                &mut |part| async move {
+                &cancel,
+                &mut |part, _part_cancel| async move {
                     Ok((
                         PartitionWriteManifest {
                             partition_id: part.partition_id,
@@ -1998,7 +2226,8 @@ mod tests {
             .execute_leased_partition(
                 &slow_client,
                 sample_run_partition("slow-part"),
-                &mut |part| {
+                &cancel,
+                &mut |part, _part_cancel| {
                     let wait_hb = Arc::clone(&hb_notify);
                     async move {
                         tokio::time::timeout(Duration::from_secs(5), wait_hb.notified())
