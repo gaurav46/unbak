@@ -9,11 +9,11 @@
 | `ci.yml` · **integration-smoke** | same | Docker-backed `#[ignore]` tests named `smoke_*` (factory smoke set, ClickHouse round-trip); uses the shared `rust-workspace` `Swatinem/rust-cache` with `save-if: ${{ needs.detect.outputs.use_self_hosted == 'true' }}` (refreshing the Linux x64 cache when **rust** runs on macOS and reusing **rust**'s cache without duplicate saves when **rust** runs on `ubuntu-latest`) and caches `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` | Yes |
 | `ci.yml` · **deny** | same | `cargo-deny` (root and `fuzz/`): licence allow-list (no GPL/AGPL), RustSec advisories, banned crates (`openssl`), crates.io only | Yes |
 | `ci.yml` · **fuzz-smoke-target** & **fuzz-smoke** | same | Runs each discovered `cargo-fuzz` target in a parallel `fail-fast: false` matrix for 60 s (`--target x86_64-unknown-linux-gnu`), uploading crash inputs per target as `fuzz-artifacts-<target>` (14-day retention), aggregated by the stable `Fuzz smoke (60 s per target)` summary check | Yes |
-| `ci.yml` · **ui** | same | `npm ci`, `npm run gen:api:check`, `npm run format:check`, `npm run lint`, `npm run check:unused`, `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` (Playwright) | Yes |
+| `ci.yml` · **ui-checks**, **ui-e2e** & **ui** | same | Runs **ui-checks** (`npm ci`, `npm run gen:api:check`, `npm run format:check`, `npm run lint`, `npm run check:unused`, `npm run typecheck`, `npm test`, `npm run build`) in parallel with **ui-e2e** (`npm ci`, cached Playwright Chromium install, `npm run test:e2e` with 2 CI workers, uploading `playwright-report` on failure with 14-day retention), aggregated by the stable `UI · lint, typecheck, test, build, e2e` summary check | Yes |
 | `ci.yml` · **docs** | same | Deck HTML matches `docs/deck/source/`; doc-sync contracts pass (`python3 .github/scripts/check_doc_sync.py`); relative Markdown links resolve (lychee, offline) | Yes |
 | `ci.yml` · **helm** | same | `deploy/helm/verify_render.py`: render/CLI contract checks, `NetworkPolicy` rendering, fail-closed guards, and `helm lint` for both opt-out and default-enabled configurations | Yes |
 | `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action is pinned to a 40-character commit SHA, every external container image in `Dockerfile` and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest, Rust toolchain versions across `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, and non-nightly workflow steps match `rust-toolchain.toml` (and all `migrations/*.up.sql` files are mounted in Compose), release manifest versions (`Cargo.toml` `[workspace.package].version` and internal `crates/` `[workspace.dependencies]` pins, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`) stay consistent, `#[ignore]` tests are reserved for Docker/factory integration rather than manual benchmarks, and `.github/scripts` unit tests (`test_*.py`) pass | Yes |
-| `ci.yml` · **compose** | same | Validates `deploy/docker-compose.yml` across all profiles (`--profile app --profile ui config --quiet`) and starts the default infrastructure services (`postgres`, `clickhouse`, `minio`) until healthy within 120 s (applying all SQL init migrations), dumping logs on failure and tearing down volumes afterwards | Yes |
+| `ci.yml` · **compose** | same | Validates `deploy/docker-compose.yml` across all profiles (`--profile app --profile ui config --quiet`), starts the default infrastructure services (`postgres`, `clickhouse`, `minio`) until healthy within 120 s (applying all SQL init migrations), runs `python3 .github/scripts/verify_migrations_roundtrip.py` (reverse `.down.sql` rollback, empty catalog check, forward `.up.sql` re-apply, and `pg_dump --schema-only` parity check), and dumps logs on failure before tearing down volumes | Yes |
 | `ci.yml` · **deploy-scripts** | same | Runs Python unit tests under `deploy/dev/` (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) | Yes |
 | `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) with `--locked` without pushing | Yes |
 | `pr-title.yml` · **pr-title** | PR (open, edit, reopen, sync), merge queue | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
@@ -33,7 +33,7 @@ IDs. Keep it in any new workflow, or checkout fails with "couldn't find remote r
 **Job timeouts.** Every job across `.github/workflows/*.yml` must declare an explicit positive
 integer `timeout-minutes` so hung steps cannot stall runners for GitHub's 360-minute default
 (PR jobs are capped at 5–30 minutes; `ui/playwright.config.ts` also sets a 10-minute CI
-`globalTimeout` inside the 20-minute `ui` job so `playwright-report/` still uploads on hangs).
+`globalTimeout` inside the 15-minute `ui-e2e` job so `playwright-report/` still uploads on hangs).
 Verify locally before pushing:
 
 ```bash
@@ -68,7 +68,7 @@ CI never hangs waiting for an unavailable runner.
 - **Dynamic (`GPXMacbookProMax` when available, else `ubuntu-latest`)**: `rust` only. Routing only
   `rust` to the single-slot macOS runner lets it start immediately after `detect` without queuing
   behind `ui` or lightweight checks and avoids mutating host Python packages.
-- **Always `ubuntu-latest`**: `detect` (performs runner selection), `ui`, `helm`, `workflows`,
+- **Always `ubuntu-latest`**: `detect` (performs runner selection), `ui-checks`, `ui-e2e`, `ui`, `helm`, `workflows`,
   `deploy-scripts`, `dco`, `internal-terms`, `docs` (`lycheeverse/lychee-action` downloads a Linux
   binary and uses GNU `install` flags), `deny` (`EmbarkStudios/cargo-deny-action` is a Linux-only
   Docker container action), `fuzz-smoke-target` (`--target x86_64-unknown-linux-gnu`),
@@ -104,7 +104,7 @@ cargo deny --all-features --locked check
 cargo deny --manifest-path fuzz/Cargo.toml --all-features --config deny.toml check
 ```
 
-### UI (`ui` job)
+### UI (`ui-checks`, `ui-e2e`, and `ui` jobs)
 
 ```bash
 cd ui
@@ -143,6 +143,7 @@ python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 ```bash
 docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet
 docker compose -f deploy/docker-compose.yml up -d --wait --wait-timeout 120
+python3 .github/scripts/verify_migrations_roundtrip.py
 docker compose -f deploy/docker-compose.yml down -v
 ```
 

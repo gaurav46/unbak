@@ -1484,4 +1484,118 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     expect(within(auditSection).queryByTestId('audit-event-detail-drawer')).not.toBeInTheDocument();
     expect(await within(auditSection).findByText('auth.login')).toBeInTheDocument();
   });
+
+  it('debounces rapid Action and Resource ID typing, flushes immediately on reset, and exports live filter values', async () => {
+    const user = userEvent.setup({ delay: null });
+    const auditRequests: Array<{ action: string | null; resourceId: string | null }> = [];
+    const exportRequests: Array<{ action: string | null; resourceId: string | null }> = [];
+
+    const createObjectUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-audit');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    try {
+      server.use(
+        http.get(`${API_BASE}/audit`, ({ request }) => {
+          const url = new URL(request.url);
+          const action = url.searchParams.get('action');
+          const resourceId = url.searchParams.get('resource_id');
+          auditRequests.push({ action, resourceId });
+          return HttpResponse.json({
+            chain_valid: true,
+            pqc_verified: true,
+            entries: [
+              {
+                id: 'audit-debounce-1',
+                seq: 1,
+                actor_id: null,
+                actor_role: 'admin',
+                action: action ?? 'policy.version.approve',
+                resource_kind: 'policy',
+                resource_id: resourceId ?? 'res-default',
+                metadata: {},
+                prev_hash: '0'.repeat(64),
+                entry_hash: 'b'.repeat(64),
+                pqc_key_id: null,
+                pqc_algorithm: null,
+                pqc_signature_b64: null,
+                occurred_at: '2026-12-07T10:00:00Z',
+              },
+            ],
+            total: 1,
+            limit: 100,
+            offset: 0,
+            has_more: false,
+          });
+        }),
+        http.get(`${API_BASE}/audit/export`, ({ request }) => {
+          const url = new URL(request.url);
+          exportRequests.push({
+            action: url.searchParams.get('action'),
+            resourceId: url.searchParams.get('resource_id'),
+          });
+          return new HttpResponse('id,action\naudit-1,policy.approve\n', {
+            status: 200,
+            headers: { 'Content-Type': 'text/csv; charset=utf-8' },
+          });
+        }),
+      );
+
+      renderAppAs('casey.admin', 'security');
+      const auditSection = await screen.findByRole('region', {
+        name: /post-quantum signed audit log/i,
+      });
+      await within(auditSection).findByText('policy.version.approve');
+      auditRequests.length = 0;
+
+      // Rapidly type a 10-character action filter: must fire only 1 filtered request after 250 ms.
+      const actionInput = within(auditSection).getByLabelText(/^action$/i);
+      await user.type(actionInput, 'policy.app');
+
+      // Immediately after typing, no filtered request should have been dispatched yet.
+      expect(auditRequests).toHaveLength(0);
+
+      await waitFor(() => {
+        expect(auditRequests).toHaveLength(1);
+      });
+      expect(auditRequests[0]).toEqual({ action: 'policy.app', resourceId: null });
+
+      // Rapidly type a 10-character resource ID and click Export CSV BEFORE the debounce settles:
+      // export must send the live trimmed input value.
+      auditRequests.length = 0;
+      const resourceIdInput = within(auditSection).getByLabelText(/^resource id$/i);
+      await user.type(resourceIdInput, 'resource-9');
+      expect(auditRequests).toHaveLength(0);
+
+      await user.click(within(auditSection).getByRole('button', { name: /export csv/i }));
+      await waitFor(() => {
+        expect(exportRequests).toHaveLength(1);
+      });
+      expect(exportRequests[0]).toEqual({ action: 'policy.app', resourceId: 'resource-9' });
+
+      // After the debounce settles, exactly 1 filtered audit request is sent for resource-9
+      // (exportAudit.onSuccess may separately refetch the active query before the timer fires).
+      await waitFor(() => {
+        expect(auditRequests.filter((r) => r.resourceId !== null)).toEqual([
+          { action: 'policy.app', resourceId: 'resource-9' },
+        ]);
+      });
+
+      // Clicking Reset filters flushes immediately without waiting for the 250 ms timer.
+      auditRequests.length = 0;
+      await user.click(within(auditSection).getByRole('button', { name: /reset filters/i }));
+      await waitFor(
+        () => {
+          expect(auditRequests.some((r) => r.action === null && r.resourceId === null)).toBe(true);
+        },
+        { timeout: 150 },
+      );
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+      anchorClickSpy.mockRestore();
+    }
+  });
 });

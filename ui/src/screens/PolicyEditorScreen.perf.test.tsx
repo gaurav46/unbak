@@ -13,6 +13,7 @@ import type {
 import * as policyColumnRows from '../lib/policyColumnRows';
 import * as policyDiff from '../lib/policyDiff';
 import * as policyDraftStorage from '../lib/policyDraftStorage';
+import * as subsetGraph from '../lib/subsetGraph';
 import { CONN_CLINICAL, POLICY_CLINICAL, SINK_CLICKHOUSE, SNAP_CLINICAL_FULL } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -273,5 +274,115 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
     saveSpy.mockRestore();
     buildRowsSpy.mockRestore();
     filterRowsSpy.mockRestore();
+  });
+
+  it('triggers zero buildSubsetGraphPreview calls during column, entity-type, and row rule edits while subsetting is enabled, and recomputes on table membership, mode, or subsetting edits', async () => {
+    const { policy, approvedVersion, draftVersion, catalog } = buildSyntheticEnterprisePolicy();
+
+    // Wire a chain of FKs across the first 5 synthetic tables and enable subsetting on table 0.
+    for (let t = 1; t < 5; t += 1) {
+      catalog.tables[t]!.foreign_keys = [
+        {
+          constraint_name: `FK_Synthetic_${t}_to_${t - 1}`,
+          columns: ['col_000'],
+          referenced_schema: 'dbo',
+          referenced_table: `SyntheticTable_${String(t - 1).padStart(2, '0')}`,
+          referenced_columns: ['col_000'],
+        },
+      ];
+    }
+
+    const subsettingConfig = {
+      target_schema: 'dbo',
+      target_table: 'SyntheticTable_00',
+      sample_percent: 10,
+      root_predicate: null,
+      seed_ref: 'synthetic-seed-v1',
+      lookup_mode: 'full' as const,
+      cycle_break_edges: [],
+    };
+    const draftWithSubsetting: PolicyVersion = {
+      ...draftVersion,
+      definition: {
+        ...draftVersion.definition,
+        subsetting: subsettingConfig,
+      },
+    };
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([policy])),
+      http.get(`${API_BASE}/policies/${policy.id}/versions`, () =>
+        HttpResponse.json([draftWithSubsetting, approvedVersion]),
+      ),
+      http.get(`${API_BASE}/policies/${policy.id}/export`, ({ request }) => {
+        const url = new URL(request.url);
+        const ver = Number(url.searchParams.get('version') ?? '2');
+        const payload: PolicyExport = {
+          export_version: '1',
+          policy,
+          version: ver === 1 ? approvedVersion : draftWithSubsetting,
+          approvals: [],
+        };
+        return HttpResponse.json(payload);
+      }),
+      http.get(`${API_BASE}/snapshots/:snapshotId/catalog`, () => HttpResponse.json(catalog)),
+    );
+
+    const previewSpy = vi.spyOn(subsetGraph, 'buildSubsetGraphPreview');
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Synthetic Enterprise 50x500 Policy' });
+    const entityTypeInput = await screen.findByLabelText(/entity type/i);
+    await screen.findByText('5 execution waves');
+    expect(screen.getByTestId('fk-cascade-preview')).toHaveTextContent('5 execution waves');
+
+    // Clear initial mount computation calls before measuring interactive edits.
+    previewSpy.mockClear();
+
+    // 1. Entity type edits (including the first clean -> dirty transition).
+    for (let i = 1; i <= 5; i += 1) {
+      fireEvent.change(entityTypeInput, { target: { value: `entity_${i}` } });
+    }
+
+    // 2. Column allow-checkbox toggles.
+    for (let c = 0; c < 3; c += 1) {
+      const colName = `col_${String(c).padStart(3, '0')}`;
+      const allowCheckbox = screen.getByRole('checkbox', {
+        name: new RegExp(`^allow column ${colName}$`, 'i'),
+      });
+      fireEvent.click(allowCheckbox);
+    }
+
+    // 3. Row rule addition.
+    const rowRuleExprInput = screen.getByLabelText('Row rule expression');
+    fireEvent.change(rowRuleExprInput, { target: { value: "col_001 = 'ACTIVE'" } });
+    const addRowRuleButton = screen.getByRole('button', { name: /^add rule$/i });
+    fireEvent.click(addRowRuleButton);
+
+    expect(previewSpy).toHaveBeenCalledTimes(0);
+
+    // 4. Changing table membership (excluding SyntheticTable_04) MUST recompute.
+    const includeTable4 = screen.getByRole('checkbox', {
+      name: 'Include table dbo.SyntheticTable_04',
+    });
+    fireEvent.click(includeTable4);
+    expect(previewSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('fk-cascade-preview')).toHaveTextContent('4 execution waves');
+
+    // 5. Changing a table mode to truncate MUST recompute.
+    previewSpy.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'dbo.SyntheticTable_03' }));
+    const tableModeSelect = await screen.findByLabelText('Table mode for dbo.SyntheticTable_03');
+    fireEvent.change(tableModeSelect, { target: { value: 'truncate' } });
+    expect(previewSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('fk-cascade-preview')).toHaveTextContent('3 execution waves');
+
+    // 6. Changing subsetting settings MUST recompute.
+    previewSpy.mockClear();
+    const sampleInput = screen.getByRole('spinbutton', { name: 'Sample percentage (1–100%)' });
+    fireEvent.change(sampleInput, { target: { value: '25' } });
+    expect(previewSpy).toHaveBeenCalledTimes(1);
+
+    previewSpy.mockRestore();
   });
 });

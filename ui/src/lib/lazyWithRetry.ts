@@ -46,7 +46,10 @@ export interface LazyWithRetryOptions {
 
 const registeredLoaders = new Set<ResettableLazyHandle>();
 
-/** Tests shorten the retry backoff instead of waiting on real wall-clock timers. */
+/**
+ * Tests shorten the retry backoff instead of waiting on real wall-clock timers.
+ * @testOnly
+ */
 export function setLazyRetryBaseDelayMs(ms: number): void {
   lazyRetryBaseDelayMs = Math.max(0, ms);
 }
@@ -54,12 +57,16 @@ export function setLazyRetryBaseDelayMs(ms: number): void {
 /**
  * Test-only hook to intercept dynamic import calls before retry logic runs, enabling tests to
  * reject real `React.lazy` promises deterministically.
+ * @testOnly
  */
 export function setLazyImportInterceptor(interceptor: LazyImportInterceptor | null): void {
   lazyImportInterceptor = interceptor;
 }
 
-/** Test-only helper to reset all registered module-level lazy wrappers between test cases. */
+/**
+ * Test-only helper to reset all registered module-level lazy wrappers between test cases.
+ * @testOnly
+ */
 export function resetAllLazyLoaders(): void {
   for (const loader of registeredLoaders) {
     loader.reset();

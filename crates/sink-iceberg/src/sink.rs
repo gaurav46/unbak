@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use arrow_schema::Schema;
 use async_trait::async_trait;
@@ -118,8 +118,8 @@ impl IcebergConfig {
     }
 }
 
-#[derive(Debug, Clone)]
-struct StageState {
+#[derive(Debug)]
+struct StageMeta {
     namespace: String,
     table: String,
     target_table: TableId,
@@ -128,8 +128,19 @@ struct StageState {
     iceberg_schema: IcebergSchema,
     base_metadata_location: String,
     committed_paths: BTreeSet<String>,
-    staged_files: BTreeMap<PartitionId, Vec<DataFileEntry>>,
+}
+
+#[derive(Debug, Default)]
+struct StageMutable {
+    staged_files: BTreeMap<PartitionId, Arc<[DataFileEntry]>>,
     created_paths: BTreeSet<PathBuf>,
+    finalized: bool,
+}
+
+#[derive(Debug)]
+struct StageEntry {
+    meta: Arc<StageMeta>,
+    mutable: Mutex<StageMutable>,
 }
 
 /// Partition-aware Apache Iceberg v2 [`Sink`] writing ZSTD Parquet data files under
@@ -139,7 +150,7 @@ pub struct IcebergSink {
     config: IcebergConfig,
     catalog: Arc<dyn LakeCatalog>,
     type_mapper: IcebergTypeMapper,
-    stages: RwLock<HashMap<String, StageState>>,
+    stages: RwLock<HashMap<String, Arc<StageEntry>>>,
 }
 
 impl std::fmt::Debug for IcebergSink {
@@ -253,7 +264,7 @@ impl IcebergSink {
         Ok(self.config.warehouse_root.join(namespace).join(table))
     }
 
-    fn get_stage_clone(&self, stage_id: &str) -> Result<StageState> {
+    fn get_stage(&self, stage_id: &str) -> Result<Arc<StageEntry>> {
         let guard = self
             .stages
             .read()
@@ -267,14 +278,23 @@ impl IcebergSink {
     }
 
     fn record_created_file(&self, stage_id: &str, file_path: &Path) -> Result<()> {
-        let mut guard = self
-            .stages
-            .write()
-            .map_err(|_| Error::bug("IcebergSink stages write lock poisoned"))?;
-        if let Some(stage) = guard.get_mut(stage_id) {
+        let stage = {
+            let guard = self
+                .stages
+                .read()
+                .map_err(|_| Error::bug("IcebergSink stages read lock poisoned"))?;
+            guard.get(stage_id).cloned()
+        };
+        if let Some(stage) = stage {
             let path_str = file_path.to_str().unwrap_or_default();
-            if !stage.committed_paths.contains(path_str) {
-                stage.created_paths.insert(file_path.to_path_buf());
+            if !stage.meta.committed_paths.contains(path_str) {
+                let mut mutable = stage
+                    .mutable
+                    .lock()
+                    .map_err(|_| Error::bug("IcebergSink stage mutable lock poisoned"))?;
+                if !mutable.finalized {
+                    mutable.created_paths.insert(file_path.to_path_buf());
+                }
             }
         }
         Ok(())
@@ -286,31 +306,58 @@ impl IcebergSink {
         partition_id: PartitionId,
         entries: Vec<DataFileEntry>,
     ) -> Result<()> {
-        let mut guard = self
-            .stages
-            .write()
-            .map_err(|_| Error::bug("IcebergSink stages write lock poisoned"))?;
-        let stage = guard.get_mut(stage_id).ok_or_else(|| {
+        let stage = {
+            let guard = self
+                .stages
+                .read()
+                .map_err(|_| Error::bug("IcebergSink stages read lock poisoned"))?;
+            guard.get(stage_id).cloned()
+        }
+        .ok_or_else(|| {
             Error::data(
                 "IcebergSink::write",
                 format!("stage handle `{stage_id}` was aborted or finalized during write"),
             )
         })?;
-        for entry in &entries {
-            if !stage.committed_paths.contains(&entry.file_path) {
-                stage.created_paths.insert(PathBuf::from(&entry.file_path));
+
+        let entries: Arc<[DataFileEntry]> = Arc::from(entries);
+        let mut mutable = stage
+            .mutable
+            .lock()
+            .map_err(|_| Error::bug("IcebergSink stage mutable lock poisoned"))?;
+        if mutable.finalized {
+            return Err(Error::data(
+                "IcebergSink::write",
+                format!("stage handle `{stage_id}` was aborted or finalized during write"),
+            ));
+        }
+        for entry in entries.iter() {
+            if !stage.meta.committed_paths.contains(&entry.file_path) {
+                mutable
+                    .created_paths
+                    .insert(PathBuf::from(&entry.file_path));
             }
         }
-        stage.staged_files.insert(partition_id, entries);
+        mutable.staged_files.insert(partition_id, entries);
         Ok(())
     }
 
-    fn remove_stage(&self, stage_id: &str) -> Result<Option<StageState>> {
-        let mut guard = self
-            .stages
-            .write()
-            .map_err(|_| Error::bug("IcebergSink stages write lock poisoned"))?;
-        Ok(guard.remove(stage_id))
+    fn remove_stage(&self, stage_id: &str) -> Result<Option<Arc<StageEntry>>> {
+        let stage = {
+            let mut guard = self
+                .stages
+                .write()
+                .map_err(|_| Error::bug("IcebergSink stages write lock poisoned"))?;
+            guard.remove(stage_id)
+        };
+        if let Some(ref entry) = stage {
+            let mut mutable = entry
+                .mutable
+                .lock()
+                .map_err(|_| Error::bug("IcebergSink stage mutable lock poisoned"))?;
+            mutable.finalized = true;
+        }
+        Ok(stage)
     }
     async fn ensure_table_initialized(
         &self,
@@ -423,25 +470,26 @@ impl Sink for IcebergSink {
         .map_err(|_| Error::transient("IcebergSink::prepare", "metadata load task aborted"))??;
 
         let stage_id = format!("iceberg:{namespace}.{table}:{run_segment}");
-        let state = StageState {
-            namespace: namespace.clone(),
-            table: table.clone(),
-            target_table: schema.table.clone(),
-            table_location,
-            arrow_schema: Arc::clone(&schema.arrow_schema),
-            iceberg_schema,
-            base_metadata_location,
-            committed_paths,
-            staged_files: BTreeMap::new(),
-            created_paths: BTreeSet::new(),
-        };
+        let entry = Arc::new(StageEntry {
+            meta: Arc::new(StageMeta {
+                namespace: namespace.clone(),
+                table: table.clone(),
+                target_table: schema.table.clone(),
+                table_location,
+                arrow_schema: Arc::clone(&schema.arrow_schema),
+                iceberg_schema,
+                base_metadata_location,
+                committed_paths,
+            }),
+            mutable: Mutex::new(StageMutable::default()),
+        });
 
         {
             let mut guard = self
                 .stages
                 .write()
                 .map_err(|_| Error::bug("IcebergSink stages write lock poisoned"))?;
-            guard.insert(stage_id.clone(), state);
+            guard.insert(stage_id.clone(), entry);
         }
 
         tracing::info!(
@@ -471,8 +519,9 @@ impl Sink for IcebergSink {
             return Err(Error::Cancelled);
         }
 
-        let stage = self.get_stage_clone(&handle.stage_id)?;
-        if stage.target_table != handle.target_table {
+        let stage = self.get_stage(&handle.stage_id)?;
+        let meta = &stage.meta;
+        if meta.target_table != handle.target_table {
             return Err(Error::data(
                 "IcebergSink::write",
                 "stage handle target table does not match prepared stage",
@@ -485,11 +534,11 @@ impl Sink for IcebergSink {
         let mut artifact_ids: Vec<String> = Vec::new();
 
         let mut writer = PartitionParquetWriter::new(
-            &stage.table_location,
+            &meta.table_location,
             ctx.run_id().as_str(),
             &part.id,
-            stage.arrow_schema.as_ref(),
-            &stage.iceberg_schema,
+            meta.arrow_schema.as_ref(),
+            &meta.iceberg_schema,
             PartitionParquetWriterOptions {
                 zstd_level: self.config.zstd_level,
                 batch_budget_bytes: self.config.batch_budget_bytes,
@@ -517,7 +566,7 @@ impl Sink for IcebergSink {
                 break;
             };
             let batch = batch_res?;
-            validate_batch_schema(stage.arrow_schema.as_ref(), batch.schema().as_ref())?;
+            validate_batch_schema(meta.arrow_schema.as_ref(), batch.schema().as_ref())?;
 
             if batch.num_rows() == 0 {
                 continue;
@@ -556,8 +605,8 @@ impl Sink for IcebergSink {
 
         tracing::debug!(
             run_id = %ctx.run_id(),
-            namespace = %stage.namespace,
-            table = %stage.table,
+            namespace = %meta.namespace,
+            table = %meta.table,
             partition_id = %part.id,
             rows_written,
             bytes_written,
@@ -585,21 +634,38 @@ impl Sink for IcebergSink {
         // order never changes manifest ordering or deterministic snapshot IDs.
         writes.sort_by_key(|w| w.partition_id);
 
-        let stage = self.get_stage_clone(&handle.stage_id)?;
+        let stage = self.get_stage(&handle.stage_id)?;
+        let meta = Arc::clone(&stage.meta);
+        let staged_files: BTreeMap<PartitionId, Arc<[DataFileEntry]>> = {
+            let mutable = stage
+                .mutable
+                .lock()
+                .map_err(|_| Error::bug("IcebergSink stage mutable lock poisoned"))?;
+            if mutable.finalized {
+                return Err(Error::data(
+                    "IcebergSink",
+                    format!(
+                        "unknown or already finalized stage handle `{}`",
+                        handle.stage_id
+                    ),
+                ));
+            }
+            mutable.staged_files.clone()
+        };
         let run_segment = sanitize_run_id_segment(ctx.run_id().as_str())?;
-        let data_dir = stage.table_location.join("data");
-        let metadata_dir = stage.table_location.join("metadata");
-        let base_meta_path = PathBuf::from(&stage.base_metadata_location);
+        let data_dir = meta.table_location.join("data");
+        let metadata_dir = meta.table_location.join("metadata");
+        let base_meta_path = PathBuf::from(&meta.base_metadata_location);
 
-        let stage_for_build = stage.clone();
-        let writes_for_build = writes.clone();
+        let meta_for_build = Arc::clone(&meta);
         let run_for_build = run_segment;
 
         let (snapshot_id, manifest_path, new_meta_path, new_meta_location) =
             tokio::task::spawn_blocking(move || {
                 build_snapshot_files_blocking(
-                    &stage_for_build,
-                    &writes_for_build,
+                    &meta_for_build,
+                    &staged_files,
+                    &writes,
                     &run_for_build,
                     &data_dir,
                     &metadata_dir,
@@ -614,9 +680,9 @@ impl Sink for IcebergSink {
         let cas_result = self
             .catalog
             .commit_metadata_cas(
-                &stage.namespace,
-                &stage.table,
-                &stage.base_metadata_location,
+                &meta.namespace,
+                &meta.table,
+                &meta.base_metadata_location,
                 &new_meta_location,
             )
             .await;
@@ -633,8 +699,8 @@ impl Sink for IcebergSink {
         tracing::info!(
             run_id = %ctx.run_id(),
             catalog = %self.catalog.catalog_name(),
-            namespace = %stage.namespace,
-            table = %stage.table,
+            namespace = %meta.namespace,
+            table = %meta.table,
             snapshot_id,
             partitions = tally.partitions_committed,
             total_rows = tally.total_rows,
@@ -655,8 +721,18 @@ impl Sink for IcebergSink {
             return Ok(());
         };
 
+        let created_paths: Vec<PathBuf> = {
+            let mut mutable = stage
+                .mutable
+                .lock()
+                .map_err(|_| Error::bug("IcebergSink stage mutable lock poisoned"))?;
+            std::mem::take(&mut mutable.created_paths)
+                .into_iter()
+                .collect()
+        };
+
         let mut removed: usize = 0;
-        for path in &stage.created_paths {
+        for path in &created_paths {
             match tokio::fs::remove_file(path).await {
                 Ok(()) => {
                     removed = removed.saturating_add(1);
@@ -668,8 +744,8 @@ impl Sink for IcebergSink {
 
         tracing::info!(
             run_id = %ctx.run_id(),
-            namespace = %stage.namespace,
-            table = %stage.table,
+            namespace = %stage.meta.namespace,
+            table = %stage.meta.table,
             stage_id = %handle.stage_id,
             removed_files = removed,
             "aborted Iceberg sink stage and cleaned up uncommitted Parquet files"
@@ -684,7 +760,8 @@ impl Sink for IcebergSink {
 }
 
 fn build_snapshot_files_blocking(
-    stage: &StageState,
+    meta: &StageMeta,
+    staged_files: &BTreeMap<PartitionId, Arc<[DataFileEntry]>>,
     writes: &[PartitionWrite],
     run_id: &str,
     data_dir: &Path,
@@ -694,7 +771,7 @@ fn build_snapshot_files_blocking(
     let canonical_data_dir = std::fs::canonicalize(data_dir)?;
     let mut added_files = Vec::new();
     for write in writes {
-        if let Some(staged) = stage.staged_files.get(&write.partition_id) {
+        if let Some(staged) = staged_files.get(&write.partition_id) {
             let staged_paths: Vec<&str> = staged.iter().map(|e| e.file_path.as_str()).collect();
             let write_paths: Vec<&str> = write.artifact_ids.iter().map(String::as_str).collect();
             if staged_paths == write_paths {
@@ -708,7 +785,7 @@ fn build_snapshot_files_blocking(
         for artifact in &write.artifact_ids {
             let candidate = PathBuf::from(artifact);
             ensure_path_within_canonical_dir(&candidate, &canonical_data_dir)?;
-            let entry = inspect_parquet_file(&candidate, &stage.iceberg_schema)?;
+            let entry = inspect_parquet_file(&candidate, &meta.iceberg_schema)?;
             added_files.push(entry);
         }
     }
@@ -739,7 +816,7 @@ fn build_snapshot_files_blocking(
 
     let timestamp_ms = current_timestamp_ms();
     let (next_meta, _snap) = base_meta.with_appended_snapshot(&SnapshotCommitParams {
-        previous_metadata_file: &stage.base_metadata_location,
+        previous_metadata_file: &meta.base_metadata_location,
         snapshot_id: snap_id,
         sequence_number: next_seq,
         manifest_list_path: &manifest_path_str,
@@ -1397,6 +1474,343 @@ mod tests {
         // ensure_path_within_dir directly checks escape.
         let data_dir = dir.join("dbo").join("escape_tbl").join("data");
         assert!(ensure_path_within_dir(&outside_file, &data_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_int64_target(table_name: &str) -> (TargetSchema, Arc<Schema>) {
+        use unbak_types::LogicalType;
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+        ]));
+        let target = TargetSchema {
+            table: TableId::new("dbo", table_name),
+            arrow_schema: Arc::clone(&arrow_schema),
+            primary_key: vec!["id".to_owned()],
+        };
+        (target, arrow_schema)
+    }
+
+    fn make_range_partition(table: &TableId, ordinal: u32) -> Partition {
+        use unbak_core::{PartitionSpec, Projection, Selection};
+
+        let sel = Selection::new(
+            table.clone(),
+            Projection::new(vec!["id".to_owned()]).expect("proj"),
+        );
+        Partition::new(
+            "test",
+            sel,
+            PartitionSpec::Range {
+                ordinal: u64::from(ordinal),
+                start_offset: u64::from(ordinal),
+                end_offset: u64::from(ordinal) + 1,
+            },
+            None,
+        )
+    }
+
+    fn make_int64_batch(schema: &Arc<Schema>, values: Vec<i64>) -> arrow_array::RecordBatch {
+        use arrow_array::{Int64Array, RecordBatch};
+
+        RecordBatch::try_new(Arc::clone(schema), vec![Arc::new(Int64Array::from(values))])
+            .expect("batch")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_multi_partition_writes_and_commit_succeed() {
+        use futures::stream;
+        use tokio::sync::Barrier;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{ByteBudget, RunId};
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbak-iceberg-concurrent-writes-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let (target, arrow_schema) = make_int64_target("concurrent_tbl");
+        let catalog = Arc::new(InMemorySqlCatalog::new("concurrent_lake").expect("catalog"));
+        let sink = Arc::new(
+            IcebergSink::new(
+                IcebergConfig::new(&dir, "dbo").with_max_row_group_bytes(16 * 1024),
+                Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+            )
+            .expect("sink"),
+        );
+        let budget = Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(
+            RunId::new("concurrent-run"),
+            budget,
+            CancellationToken::new(),
+        );
+        let handle = sink
+            .prepare(&ctx, &target, WriteMode::Raw)
+            .await
+            .expect("prepare");
+
+        let worker_count: u32 = 8;
+        let barrier = Arc::new(Barrier::new(worker_count as usize));
+        let mut tasks = Vec::with_capacity(worker_count as usize);
+        for ordinal in 0..worker_count {
+            let sink = Arc::clone(&sink);
+            let ctx = ctx.clone();
+            let handle = handle.clone();
+            let part = make_range_partition(&target.table, ordinal);
+            let batch = make_int64_batch(
+                &arrow_schema,
+                vec![i64::from(ordinal) * 10, i64::from(ordinal) * 10 + 1],
+            );
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                sink.write(
+                    &ctx,
+                    &handle,
+                    &part,
+                    Box::pin(stream::iter(vec![Ok(batch)])),
+                )
+                .await
+            }));
+        }
+
+        let mut writes = Vec::with_capacity(worker_count as usize);
+        for task in tasks {
+            writes.push(task.await.expect("join").expect("partition write"));
+        }
+
+        let info = sink.commit(&ctx, handle, writes).await.expect("commit");
+        assert_eq!(info.partitions_committed, worker_count as usize);
+        assert_eq!(info.total_rows, u64::from(worker_count) * 2);
+
+        let entry = catalog
+            .load_table("dbo", "concurrent_tbl")
+            .await
+            .expect("load")
+            .expect("table exists");
+        let meta = TableMetadataV2::load_from_file(Path::new(&entry.metadata_location))
+            .expect("load meta");
+        let manifest = meta
+            .load_current_manifest()
+            .expect("load manifest")
+            .expect("manifest exists");
+        assert_eq!(manifest.data_files.len(), worker_count as usize);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cas_failure_preserves_stage_so_abort_cleans_uncommitted_and_keeps_committed() {
+        use futures::stream;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{ByteBudget, RunId};
+
+        let dir =
+            std::env::temp_dir().join(format!("unbak-iceberg-cas-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let (target, arrow_schema) = make_int64_target("cas_tbl");
+        let catalog = Arc::new(InMemorySqlCatalog::new("cas_lake").expect("catalog"));
+        let sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo"),
+            Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+        )
+        .expect("sink");
+        let budget = Arc::new(ByteBudget::new(4 * 1024 * 1024).expect("budget"));
+
+        // Run 1 commits a baseline file that must survive subsequent failed CAS + abort.
+        let ctx1 = Ctx::new(
+            RunId::new("run-1"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let h1 = sink
+            .prepare(&ctx1, &target, WriteMode::Raw)
+            .await
+            .expect("prepare 1");
+        let p0 = make_range_partition(&target.table, 0);
+        let w1 = sink
+            .write(
+                &ctx1,
+                &h1,
+                &p0,
+                Box::pin(stream::iter(vec![Ok(make_int64_batch(
+                    &arrow_schema,
+                    vec![1, 2],
+                ))])),
+            )
+            .await
+            .expect("write 1");
+        let committed_file = PathBuf::from(&w1.artifact_ids[0]);
+        sink.commit(&ctx1, h1, vec![w1]).await.expect("commit 1");
+        assert!(committed_file.exists());
+
+        // Run 2 prepares on v1 and writes an uncommitted file.
+        let ctx2 = Ctx::new(
+            RunId::new("run-2"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let h2 = sink
+            .prepare(&ctx2, &target, WriteMode::Raw)
+            .await
+            .expect("prepare 2");
+        let p1 = make_range_partition(&target.table, 1);
+        let w2 = sink
+            .write(
+                &ctx2,
+                &h2,
+                &p1,
+                Box::pin(stream::iter(vec![Ok(make_int64_batch(
+                    &arrow_schema,
+                    vec![3, 4],
+                ))])),
+            )
+            .await
+            .expect("write 2");
+        let uncommitted_file = PathBuf::from(&w2.artifact_ids[0]);
+        assert!(uncommitted_file.exists());
+
+        // Competing Run 3 advances the catalog before Run 2 commits, forcing a CAS conflict.
+        let ctx3 = Ctx::new(
+            RunId::new("run-3"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let h3 = sink
+            .prepare(&ctx3, &target, WriteMode::Raw)
+            .await
+            .expect("prepare 3");
+        let w3 = sink
+            .write(
+                &ctx3,
+                &h3,
+                &p1,
+                Box::pin(stream::iter(vec![Ok(make_int64_batch(
+                    &arrow_schema,
+                    vec![5, 6],
+                ))])),
+            )
+            .await
+            .expect("write 3");
+        let winner_file = PathBuf::from(&w3.artifact_ids[0]);
+        sink.commit(&ctx3, h3, vec![w3]).await.expect("commit 3");
+
+        // Run 2's commit fails CAS and keeps its stage registered for abort cleanup.
+        assert!(sink.commit(&ctx2, h2.clone(), vec![w2]).await.is_err());
+        assert!(uncommitted_file.exists());
+
+        // Aborting Run 2 deletes only its uncommitted Parquet file, leaving committed files intact.
+        sink.abort(&ctx2, h2).await.expect("abort 2");
+        assert!(!uncommitted_file.exists());
+        assert!(committed_file.exists());
+        assert!(winner_file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn post_abort_and_post_commit_writes_are_rejected() {
+        use futures::stream;
+        use tokio::sync::oneshot;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{ByteBudget, RunId};
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbak-iceberg-post-abort-write-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let (target, arrow_schema) = make_int64_target("abort_race_tbl");
+        let catalog = Arc::new(InMemorySqlCatalog::new("abort_race_lake").expect("catalog"));
+        let sink = Arc::new(
+            IcebergSink::new(
+                IcebergConfig::new(&dir, "dbo"),
+                Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+            )
+            .expect("sink"),
+        );
+        let budget = Arc::new(ByteBudget::new(4 * 1024 * 1024).expect("budget"));
+
+        // 1. In-flight write finishes after stage is aborted -> rejected with Error::data.
+        let ctx1 = Ctx::new(
+            RunId::new("abort-race-run"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let h1 = sink
+            .prepare(&ctx1, &target, WriteMode::Raw)
+            .await
+            .expect("prepare 1");
+        let p0 = make_range_partition(&target.table, 0);
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let batch = make_int64_batch(&arrow_schema, vec![10, 20]);
+        let paused_stream: SendableBatchStream = Box::pin(stream::once(async move {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+            Ok(batch)
+        }));
+
+        let sink_clone = Arc::clone(&sink);
+        let ctx1_clone = ctx1.clone();
+        let h1_clone = h1.clone();
+        let write_task = tokio::spawn(async move {
+            sink_clone
+                .write(&ctx1_clone, &h1_clone, &p0, paused_stream)
+                .await
+        });
+
+        entered_rx.await.expect("write entered");
+        sink.abort(&ctx1, h1).await.expect("abort 1");
+        let _ = release_tx.send(());
+
+        let write_err = write_task
+            .await
+            .expect("join")
+            .expect_err("write after abort must fail");
+        assert!(matches!(write_err, Error::InvalidInput { .. }));
+        assert!(write_err.to_string().contains("aborted or finalized"));
+
+        // 2. Write started after commit is rejected with Error::data.
+        let ctx2 = Ctx::new(
+            RunId::new("post-commit-run"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let h2 = sink
+            .prepare(&ctx2, &target, WriteMode::Raw)
+            .await
+            .expect("prepare 2");
+        let p1 = make_range_partition(&target.table, 1);
+        let w2 = sink
+            .write(
+                &ctx2,
+                &h2,
+                &p1,
+                Box::pin(stream::iter(vec![Ok(make_int64_batch(
+                    &arrow_schema,
+                    vec![30],
+                ))])),
+            )
+            .await
+            .expect("write 2");
+        sink.commit(&ctx2, h2.clone(), vec![w2])
+            .await
+            .expect("commit 2");
+
+        let post_commit_err = sink
+            .write(&ctx2, &h2, &p1, Box::pin(stream::empty()))
+            .await
+            .expect_err("write after commit must fail");
+        assert!(matches!(post_commit_err, Error::InvalidInput { .. }));
+        assert!(post_commit_err.to_string().contains("already finalized"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

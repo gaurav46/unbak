@@ -17,13 +17,18 @@ describe('StageHandoffBar', () => {
 
     const stages = ['Connections', 'Catalog', 'Classification', 'Policy', 'Approvals', 'Pipelines'];
     for (const label of stages) {
-      expect(screen.getByText(label)).toBeInTheDocument();
+      expect(screen.getByText(new RegExp(`^${label}`))).toBeInTheDocument();
     }
 
-    const activeStage = screen.getByText('Policy');
+    const activeStage = screen.getByText(/^Policy/);
     expect(activeStage).toHaveAttribute('aria-current', 'step');
+    expect(activeStage).toHaveTextContent('Policy, incomplete');
+    expect(activeStage).not.toHaveTextContent(/current/i);
     expect(screen.getByText('Connections')).not.toHaveAttribute('aria-current');
     expect(screen.getByText('Approvals')).not.toHaveAttribute('aria-current');
+    expect(bar.querySelector('[data-stage-id="connections"]')).toHaveTextContent(
+      'Connections, incomplete',
+    );
   });
 
   it('invokes the contextual action callback on click and respects disabled state', async () => {
@@ -57,7 +62,9 @@ describe('StageHandoffBar', () => {
     expect(bar.querySelectorAll('svg.lucide-check')).toHaveLength(0);
     expect(bar.querySelectorAll('[data-stage-status="complete"]')).toHaveLength(0);
     expect(screen.getByTestId('stage-handoff-summary')).toHaveTextContent('0 of 6 complete');
-    expect(screen.getByText('Pipelines')).toHaveAttribute('aria-current', 'step');
+    const activeStage = screen.getByText(/^Pipelines/);
+    expect(activeStage).toHaveAttribute('aria-current', 'step');
+    expect(activeStage).toHaveTextContent('Pipelines, incomplete');
   });
 
   it('renders checkmarks only for stages marked complete in workspace state', () => {
@@ -81,13 +88,20 @@ describe('StageHandoffBar', () => {
       'data-stage-status',
       'complete',
     );
+    expect(bar.querySelector('[data-stage-id="connections"]')).toHaveTextContent(
+      'Connections, complete',
+    );
     expect(bar.querySelector('[data-stage-id="catalog"]')).toHaveAttribute(
       'data-stage-status',
       'complete',
     );
+    expect(bar.querySelector('[data-stage-id="catalog"]')).toHaveTextContent('Catalog, complete');
     expect(bar.querySelector('[data-stage-id="classifications"]')).toHaveAttribute(
       'data-stage-status',
       'incomplete',
+    );
+    expect(bar.querySelector('[data-stage-id="classifications"]')).toHaveTextContent(
+      'Classification, incomplete',
     );
     expect(screen.getByTestId('stage-handoff-summary')).toHaveTextContent('2 of 6 complete');
   });
@@ -104,9 +118,13 @@ describe('StageHandoffBar', () => {
       />,
     );
 
-    const connectionsBtn = screen.getByRole('button', { name: 'Connections' });
-    const catalogBtn = screen.getByRole('button', { name: 'Catalog' });
-    const policyBtn = screen.getByRole('button', { name: 'Policy' });
+    const connectionsBtn = screen.getByRole('button', { name: 'Connections, complete' });
+    const catalogBtn = screen.getByRole('button', { name: 'Catalog, complete' });
+    const policyBtn = screen.getByRole('button', { name: 'Policy, incomplete' });
+
+    expect(connectionsBtn).toHaveAccessibleName('Connections, complete');
+    expect(catalogBtn).toHaveAccessibleName('Catalog, complete');
+    expect(policyBtn).toHaveAccessibleName('Policy, incomplete');
 
     await user.click(connectionsBtn);
     expect(onSelectStage).toHaveBeenCalledWith('connections');
@@ -119,7 +137,9 @@ describe('StageHandoffBar', () => {
     expect(onSelectStage).toHaveBeenCalledWith('policies');
 
     // Active stage remains a non-interactive step indicator.
-    expect(screen.queryByRole('button', { name: 'Pipelines' })).not.toBeInTheDocument();
-    expect(screen.getByText('Pipelines')).toHaveAttribute('aria-current', 'step');
+    expect(screen.queryByRole('button', { name: /^Pipelines/ })).not.toBeInTheDocument();
+    const activePipelines = screen.getByText(/^Pipelines/);
+    expect(activePipelines).toHaveAttribute('aria-current', 'step');
+    expect(activePipelines).toHaveTextContent('Pipelines, incomplete');
   });
 });

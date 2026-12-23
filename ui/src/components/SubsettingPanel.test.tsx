@@ -3,6 +3,7 @@ import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { CatalogTable, PolicySubsettingConfig, PolicyTableRule } from '../api/types';
+import * as subsetGraph from '../lib/subsetGraph';
 import { SubsettingPanel } from './SubsettingPanel';
 
 const CATALOG: CatalogTable[] = [
@@ -434,5 +435,88 @@ describe('SubsettingPanel', () => {
     expect(
       screen.queryByText('Selected table is no longer eligible. Choose another table.'),
     ).not.toBeInTheDocument();
+  });
+
+  it('skips re-rendering and buildSubsetGraphPreview when unrelated parent state changes, and recomputes when table mode or membership changes', async () => {
+    const user = userEvent.setup();
+    const previewSpy = vi.spyOn(subsetGraph, 'buildSubsetGraphPreview');
+    let renderReads = 0;
+
+    const initialTables: subsetGraph.SubsetTableSummary[] = [
+      { schema_name: 'dbo', table_name: 'Patients', mode: 'de_identify' },
+      { schema_name: 'dbo', table_name: 'Encounters', mode: 'de_identify' },
+      { schema_name: 'dbo', table_name: 'AuditLogs', mode: 'truncate' },
+    ];
+    const initialSubsetting: PolicySubsettingConfig = {
+      target_schema: 'dbo',
+      target_table: 'Patients',
+      get sample_percent() {
+        renderReads += 1;
+        return 10;
+      },
+      root_predicate: null,
+      seed_ref: 'lower-env-seed-v1',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    };
+    const stableOnChange = vi.fn();
+
+    function ParentHarness() {
+      const [unrelatedCount, setUnrelatedCount] = useState(0);
+      const [tables, setTables] =
+        useState<readonly subsetGraph.SubsetTableSummary[]>(initialTables);
+      return (
+        <div>
+          <button type="button" onClick={() => setUnrelatedCount((c) => c + 1)}>
+            Bump unrelated ({unrelatedCount})
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              setTables([
+                { schema_name: 'dbo', table_name: 'Patients', mode: 'de_identify' },
+                { schema_name: 'dbo', table_name: 'Encounters', mode: 'truncate' },
+                { schema_name: 'dbo', table_name: 'AuditLogs', mode: 'truncate' },
+              ])
+            }
+          >
+            Truncate Encounters
+          </button>
+          <SubsettingPanel
+            tables={tables}
+            catalogTables={CATALOG}
+            subsetting={initialSubsetting}
+            editable={true}
+            onChange={stableOnChange}
+          />
+        </div>
+      );
+    }
+
+    render(<ParentHarness />);
+    expect(renderReads).toBeGreaterThan(0);
+    expect(previewSpy).toHaveBeenCalledTimes(1);
+
+    renderReads = 0;
+    previewSpy.mockClear();
+
+    await user.click(screen.getByRole('button', { name: /bump unrelated/i }));
+    await user.click(screen.getByRole('button', { name: /bump unrelated/i }));
+
+    expect(renderReads).toBe(0);
+    expect(previewSpy).toHaveBeenCalledTimes(0);
+
+    await user.click(screen.getByRole('button', { name: /truncate encounters/i }));
+    expect(renderReads).toBeGreaterThan(0);
+    expect(previewSpy).toHaveBeenCalledTimes(1);
+
+    const targetSelect = screen.getByRole('combobox', { name: 'Target root table' });
+    const optionTexts = within(targetSelect)
+      .getAllByRole('option')
+      .map((opt) => opt.textContent);
+    expect(optionTexts).toEqual(['dbo.Patients']);
+    expect(screen.getByTestId('fk-cascade-preview')).toHaveTextContent('1 execution wave');
+
+    previewSpy.mockRestore();
   });
 });

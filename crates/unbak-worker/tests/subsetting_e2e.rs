@@ -799,3 +799,673 @@ async fn subsetting_preserves_referential_integrity_truncates_without_scan_and_i
     );
     assert_eq!(full_prod_ids.len(), 50);
 }
+
+struct ActiveCounterGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl ActiveCounterGuard {
+    fn enter(active: &Arc<AtomicUsize>, peak: &Arc<AtomicUsize>) -> Self {
+        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(now, Ordering::SeqCst);
+        Self {
+            active: Arc::clone(active),
+        }
+    }
+}
+
+impl Drop for ActiveCounterGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn build_independent_wave_plan(
+    table_names: &[&str],
+    truncate_tables: &[&str],
+) -> (Catalog, unbak_policy::CompiledPolicyPlan) {
+    let mut tables = Vec::new();
+    let mut table_policies = Vec::new();
+
+    for &name in table_names {
+        let tid = TableId::new("dbo", name);
+        tables.push(TableMeta {
+            id: tid.clone(),
+            columns: vec![
+                col("id", 0, LogicalType::Int64, true),
+                col("label", 1, LogicalType::Utf8, false),
+            ],
+            primary_key: vec!["id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: Some(10),
+            estimated_bytes: None,
+        });
+        let mode = if truncate_tables.contains(&name) {
+            TableMode::Truncate
+        } else {
+            TableMode::DeIdentify
+        };
+        table_policies.push(TablePolicy {
+            table: tid,
+            mode,
+            columns: vec![
+                ColumnPolicy::new("id", ColumnRule::Keep),
+                ColumnPolicy::new("label", ColumnRule::Keep),
+            ],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        });
+    }
+
+    let mut cls = BTreeMap::new();
+    for t in &tables {
+        cls.insert(
+            t.id.clone(),
+            BTreeMap::from([
+                ("id".to_owned(), ClassificationLabel::Public),
+                ("label".to_owned(), ClassificationLabel::Public),
+            ]),
+        );
+    }
+
+    let catalog = Catalog {
+        source_kind: "synthetic-wave".to_owned(),
+        database_name: Some("wave_db".to_owned()),
+        snapshot_id: Some("snap-wave".to_owned()),
+        tables,
+    };
+
+    let policy = PolicySpec {
+        id: "pol-wave-test".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: table_policies,
+        subsetting: None,
+    };
+    let compiled =
+        PolicyCompiler::compile_policy(&policy, &catalog, &cls).expect("compile wave policy");
+    (catalog, compiled)
+}
+
+fn make_two_col_batch(schema: SchemaRef, start_id: i64, rows: usize) -> RecordBatch {
+    let ids: Vec<i64> = (start_id..start_id + i64::try_from(rows).unwrap()).collect();
+    let labels: Vec<String> = ids.iter().map(|i| format!("row-{i}")).collect();
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(labels)),
+        ],
+    )
+    .unwrap()
+}
+
+struct BarrierWaveSource {
+    catalog: Catalog,
+    batches_by_table: BTreeMap<TableId, RecordBatch>,
+    partitions_per_table: usize,
+    plan_barrier: Arc<tokio::sync::Barrier>,
+    read_barrier: Arc<tokio::sync::Barrier>,
+    active_reads: Arc<AtomicUsize>,
+    peak_active_reads: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Source for BarrierWaveSource {
+    fn kind(&self) -> &'static str {
+        "synthetic-wave-barrier"
+    }
+
+    async fn discover(&self, _ctx: &Ctx) -> unbak_core::Result<Catalog> {
+        Ok(self.catalog.clone())
+    }
+
+    async fn sample(
+        &self,
+        _ctx: &Ctx,
+        _req: SampleRequest,
+    ) -> unbak_core::Result<SendableBatchStream> {
+        Ok(Box::pin(futures::stream::empty()))
+    }
+
+    async fn plan(&self, _ctx: &Ctx, sel: &Selection) -> unbak_core::Result<ReadPlan> {
+        // Requires both independent tables to enter `source.plan` concurrently.
+        self.plan_barrier.wait().await;
+        let batch = self.batches_by_table.get(&sel.table).unwrap();
+        let total = batch.num_rows();
+        let per_part = (total / self.partitions_per_table).max(1);
+        let mut partitions = Vec::new();
+        for ordinal in 0..self.partitions_per_table {
+            let start = ordinal * per_part;
+            let end = if ordinal + 1 == self.partitions_per_table {
+                total
+            } else {
+                (start + per_part).min(total)
+            };
+            partitions.push(Partition::new(
+                self.kind(),
+                sel.clone(),
+                PartitionSpec::Range {
+                    ordinal: u64::try_from(ordinal).unwrap(),
+                    start_offset: u64::try_from(start).unwrap(),
+                    end_offset: u64::try_from(end).unwrap(),
+                },
+                None,
+            ));
+        }
+        Ok(ReadPlan {
+            mode: ReadMode::Selective,
+            partitions,
+            estimated_bytes: None,
+            estimated_rows: Some(u64::try_from(total).unwrap()),
+            warnings: vec![],
+        })
+    }
+
+    async fn read(&self, _ctx: &Ctx, part: &Partition) -> unbak_core::Result<SendableBatchStream> {
+        let _guard = ActiveCounterGuard::enter(&self.active_reads, &self.peak_active_reads);
+        let (ordinal, start, end) = match part.spec {
+            PartitionSpec::Range {
+                ordinal,
+                start_offset,
+                end_offset,
+            } => (
+                ordinal,
+                usize::try_from(start_offset).unwrap(),
+                usize::try_from(end_offset).unwrap(),
+            ),
+            _ => unreachable!("range partition expected"),
+        };
+        if ordinal == 0 {
+            // Requires both independent tables to enter `source.read` concurrently.
+            self.read_barrier.wait().await;
+        }
+        let full = self.batches_by_table.get(&part.selection.table).unwrap();
+        let sliced = full.slice(start, end - start);
+        Ok(Box::pin(futures::stream::iter(vec![Ok(sliced)])))
+    }
+
+    fn capabilities(&self) -> SourceCaps {
+        SourceCaps::default()
+    }
+}
+
+struct BarrierWaveSink {
+    mapper: DummyTypeMapper,
+    prepare_barrier: Arc<tokio::sync::Barrier>,
+    barrier_tables: BTreeSet<TableId>,
+    active_prepares: Arc<AtomicUsize>,
+    peak_active_prepares: Arc<AtomicUsize>,
+    committed: Mutex<BTreeMap<TableId, Vec<RecordBatch>>>,
+    staged: Mutex<BTreeMap<String, BTreeMap<PartitionId, Vec<RecordBatch>>>>,
+}
+
+#[async_trait]
+impl Sink for BarrierWaveSink {
+    fn kind(&self) -> &'static str {
+        "synthetic-wave-barrier-sink"
+    }
+
+    async fn prepare(
+        &self,
+        _ctx: &Ctx,
+        schema: &TargetSchema,
+        _mode: WriteMode,
+    ) -> unbak_core::Result<StageHandle> {
+        let _guard = ActiveCounterGuard::enter(&self.active_prepares, &self.peak_active_prepares);
+        if self.barrier_tables.contains(&schema.table) {
+            // Requires both independent tables to enter `sink.prepare` concurrently.
+            self.prepare_barrier.wait().await;
+        }
+        let stage_id = format!("stage-{}", schema.table);
+        self.staged
+            .lock()
+            .unwrap()
+            .insert(stage_id.clone(), BTreeMap::new());
+        Ok(StageHandle {
+            stage_id,
+            target_table: schema.table.clone(),
+            mode: WriteMode::Raw,
+        })
+    }
+
+    async fn write(
+        &self,
+        _ctx: &Ctx,
+        handle: &StageHandle,
+        part: &Partition,
+        mut batches: SendableBatchStream,
+    ) -> unbak_core::Result<PartitionWrite> {
+        let mut collected = Vec::new();
+        let mut rows = 0_u64;
+        while let Some(item) = batches.next().await {
+            let batch = item?;
+            rows += u64::try_from(batch.num_rows()).unwrap();
+            collected.push(batch);
+        }
+        self.staged
+            .lock()
+            .unwrap()
+            .entry(handle.stage_id.clone())
+            .or_default()
+            .insert(part.id, collected);
+        Ok(PartitionWrite {
+            partition_id: part.id,
+            rows_written: rows,
+            bytes_written: rows * 16,
+            artifact_ids: vec![],
+        })
+    }
+
+    async fn commit(
+        &self,
+        _ctx: &Ctx,
+        handle: StageHandle,
+        writes: Vec<PartitionWrite>,
+    ) -> unbak_core::Result<CommitInfo> {
+        let parts = self
+            .staged
+            .lock()
+            .unwrap()
+            .remove(&handle.stage_id)
+            .unwrap_or_default();
+        let mut rows = 0_u64;
+        let mut out = Vec::new();
+        for w in &writes {
+            rows += w.rows_written;
+            if let Some(batches) = parts.get(&w.partition_id) {
+                out.extend(batches.iter().cloned());
+            }
+        }
+        self.committed
+            .lock()
+            .unwrap()
+            .insert(handle.target_table, out);
+        Ok(CommitInfo {
+            commit_id: handle.stage_id,
+            total_rows: rows,
+            total_bytes: rows * 16,
+            partitions_committed: writes.len(),
+        })
+    }
+
+    async fn abort(&self, _ctx: &Ctx, handle: StageHandle) -> unbak_core::Result<()> {
+        self.staged.lock().unwrap().remove(&handle.stage_id);
+        Ok(())
+    }
+
+    fn type_mapper(&self) -> &dyn TypeMapper {
+        &self.mapper
+    }
+}
+
+#[tokio::test]
+async fn wave_executes_independent_tables_concurrently_without_exceeding_worker_count() {
+    let (catalog, plan) =
+        build_independent_wave_plan(&["alpha", "beta", "gamma_truncate"], &["gamma_truncate"]);
+    assert_eq!(plan.waves.len(), 1);
+
+    let alpha_id = TableId::new("dbo", "alpha");
+    let beta_id = TableId::new("dbo", "beta");
+    let gamma_id = TableId::new("dbo", "gamma_truncate");
+
+    let mut batches_by_table = BTreeMap::new();
+    for tmeta in &catalog.tables {
+        batches_by_table.insert(
+            tmeta.id.clone(),
+            make_two_col_batch(tmeta.to_arrow_schema().unwrap(), 1, 12),
+        );
+    }
+
+    let worker_count = 2;
+    let source = Arc::new(BarrierWaveSource {
+        catalog,
+        batches_by_table,
+        partitions_per_table: 3,
+        plan_barrier: Arc::new(tokio::sync::Barrier::new(2)),
+        read_barrier: Arc::new(tokio::sync::Barrier::new(2)),
+        active_reads: Arc::new(AtomicUsize::new(0)),
+        peak_active_reads: Arc::new(AtomicUsize::new(0)),
+    });
+    let sink = Arc::new(BarrierWaveSink {
+        mapper: DummyTypeMapper,
+        prepare_barrier: Arc::new(tokio::sync::Barrier::new(2)),
+        barrier_tables: BTreeSet::from([alpha_id.clone(), beta_id.clone()]),
+        active_prepares: Arc::new(AtomicUsize::new(0)),
+        peak_active_prepares: Arc::new(AtomicUsize::new(0)),
+        committed: Mutex::new(BTreeMap::new()),
+        staged: Mutex::new(BTreeMap::new()),
+    });
+
+    let ctx = Ctx::new(
+        RunId::new("run-wave-concurrency"),
+        Arc::new(ByteBudget::new(8 * 1024 * 1024).unwrap()),
+        CancellationToken::new(),
+    );
+
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        WorkerRunner::run_policy_plan(
+            &ctx,
+            worker_count,
+            2 * 1024 * 1024,
+            DEFAULT_KEPT_KEY_MEMORY_BUDGET,
+            Arc::clone(&source) as Arc<dyn Source>,
+            Arc::clone(&sink) as Arc<dyn Sink>,
+            &plan,
+            WriteMode::Raw,
+            &BTreeMap::new(),
+        ),
+    )
+    .await
+    .expect("two independent tables must overlap in plan, prepare, and read (timed out)")
+    .expect("run_policy_plan");
+
+    assert_eq!(
+        report.wave_order,
+        vec![vec![alpha_id.clone(), beta_id.clone(), gamma_id.clone()]]
+    );
+    assert_eq!(report.table_reports[&alpha_id].commit_info.total_rows, 12);
+    assert_eq!(report.table_reports[&beta_id].commit_info.total_rows, 12);
+    assert_eq!(report.table_reports[&gamma_id].commit_info.total_rows, 0);
+    assert!(source.peak_active_reads.load(Ordering::SeqCst) <= worker_count);
+    assert!(sink.peak_active_prepares.load(Ordering::SeqCst) <= worker_count);
+    assert_eq!(source.peak_active_reads.load(Ordering::SeqCst), 2);
+}
+
+struct FailingWaveSource {
+    catalog: Catalog,
+    fail_table: TableId,
+    read_barrier: Arc<tokio::sync::Barrier>,
+    peer_cancel_tokens: Mutex<BTreeMap<TableId, CancellationToken>>,
+    plan_notify_table: Option<(TableId, Arc<tokio::sync::Notify>)>,
+}
+
+#[async_trait]
+impl Source for FailingWaveSource {
+    fn kind(&self) -> &'static str {
+        "synthetic-wave-failing"
+    }
+
+    async fn discover(&self, _ctx: &Ctx) -> unbak_core::Result<Catalog> {
+        Ok(self.catalog.clone())
+    }
+
+    async fn sample(
+        &self,
+        _ctx: &Ctx,
+        _req: SampleRequest,
+    ) -> unbak_core::Result<SendableBatchStream> {
+        Ok(Box::pin(futures::stream::empty()))
+    }
+
+    async fn plan(&self, _ctx: &Ctx, sel: &Selection) -> unbak_core::Result<ReadPlan> {
+        if let Some((target, notify)) = &self.plan_notify_table
+            && *target == sel.table
+        {
+            notify.notify_waiters();
+        }
+        let partitions = (0..2_u64)
+            .map(|ordinal| {
+                Partition::new(
+                    self.kind(),
+                    sel.clone(),
+                    PartitionSpec::Range {
+                        ordinal,
+                        start_offset: ordinal * 5,
+                        end_offset: (ordinal + 1) * 5,
+                    },
+                    None,
+                )
+            })
+            .collect();
+        Ok(ReadPlan {
+            mode: ReadMode::Selective,
+            partitions,
+            estimated_bytes: None,
+            estimated_rows: Some(10),
+            warnings: vec![],
+        })
+    }
+
+    async fn read(&self, ctx: &Ctx, part: &Partition) -> unbak_core::Result<SendableBatchStream> {
+        let table = &part.selection.table;
+        if *table != self.fail_table {
+            self.peer_cancel_tokens
+                .lock()
+                .unwrap()
+                .insert(table.clone(), ctx.cancel().clone());
+        }
+        // Synchronize all 3 tables so peers are actively running when `fail_table` errors.
+        self.read_barrier.wait().await;
+        if *table == self.fail_table {
+            return Err(Error::transient(
+                "injected_read_failure",
+                "simulated partition read error",
+            ));
+        }
+        ctx.cancel().cancelled().await;
+        Err(Error::Cancelled)
+    }
+
+    fn capabilities(&self) -> SourceCaps {
+        SourceCaps::default()
+    }
+}
+
+struct AbortTrackingSink {
+    mapper: DummyTypeMapper,
+    fail_prepare_table: Option<TableId>,
+    fail_prepare_wait: Option<Arc<tokio::sync::Notify>>,
+    aborted: Mutex<Vec<StageHandle>>,
+    committed: Mutex<Vec<TableId>>,
+}
+
+#[async_trait]
+impl Sink for AbortTrackingSink {
+    fn kind(&self) -> &'static str {
+        "synthetic-abort-tracking-sink"
+    }
+
+    async fn prepare(
+        &self,
+        _ctx: &Ctx,
+        schema: &TargetSchema,
+        _mode: WriteMode,
+    ) -> unbak_core::Result<StageHandle> {
+        if self.fail_prepare_table.as_ref() == Some(&schema.table) {
+            if let Some(notify) = &self.fail_prepare_wait {
+                notify.notified().await;
+            }
+            return Err(Error::transient(
+                "injected_prepare_failure",
+                "simulated sink prepare failure",
+            ));
+        }
+        Ok(StageHandle {
+            stage_id: format!("stage-{}", schema.table),
+            target_table: schema.table.clone(),
+            mode: WriteMode::Raw,
+        })
+    }
+
+    async fn write(
+        &self,
+        _ctx: &Ctx,
+        _handle: &StageHandle,
+        part: &Partition,
+        _batches: SendableBatchStream,
+    ) -> unbak_core::Result<PartitionWrite> {
+        Ok(PartitionWrite {
+            partition_id: part.id,
+            rows_written: 0,
+            bytes_written: 0,
+            artifact_ids: vec![],
+        })
+    }
+
+    async fn commit(
+        &self,
+        _ctx: &Ctx,
+        handle: StageHandle,
+        writes: Vec<PartitionWrite>,
+    ) -> unbak_core::Result<CommitInfo> {
+        self.committed.lock().unwrap().push(handle.target_table);
+        Ok(CommitInfo {
+            commit_id: handle.stage_id,
+            total_rows: 0,
+            total_bytes: 0,
+            partitions_committed: writes.len(),
+        })
+    }
+
+    async fn abort(&self, _ctx: &Ctx, handle: StageHandle) -> unbak_core::Result<()> {
+        self.aborted.lock().unwrap().push(handle);
+        Ok(())
+    }
+
+    fn type_mapper(&self) -> &dyn TypeMapper {
+        &self.mapper
+    }
+}
+
+#[tokio::test]
+async fn wave_error_cancels_peer_tables_and_aborts_all_uncommitted_stages() {
+    let (catalog, plan) = build_independent_wave_plan(&["t1", "t2", "t3"], &[]);
+    let t1 = TableId::new("dbo", "t1");
+    let t2 = TableId::new("dbo", "t2");
+    let t3 = TableId::new("dbo", "t3");
+
+    let source = Arc::new(FailingWaveSource {
+        catalog,
+        fail_table: t1.clone(),
+        read_barrier: Arc::new(tokio::sync::Barrier::new(3)),
+        peer_cancel_tokens: Mutex::new(BTreeMap::new()),
+        plan_notify_table: None,
+    });
+    let sink = Arc::new(AbortTrackingSink {
+        mapper: DummyTypeMapper,
+        fail_prepare_table: None,
+        fail_prepare_wait: None,
+        aborted: Mutex::new(Vec::new()),
+        committed: Mutex::new(Vec::new()),
+    });
+
+    let parent_cancel = CancellationToken::new();
+    let ctx = Ctx::new(
+        RunId::new("run-wave-failure"),
+        Arc::new(ByteBudget::new(8 * 1024 * 1024).unwrap()),
+        parent_cancel.clone(),
+    );
+
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        WorkerRunner::run_policy_plan(
+            &ctx,
+            3,
+            2 * 1024 * 1024,
+            DEFAULT_KEPT_KEY_MEMORY_BUDGET,
+            Arc::clone(&source) as Arc<dyn Source>,
+            Arc::clone(&sink) as Arc<dyn Sink>,
+            &plan,
+            WriteMode::Raw,
+            &BTreeMap::new(),
+        ),
+    )
+    .await
+    .expect("wave failure must cancel peers promptly without hanging")
+    .expect_err("expected wave failure");
+
+    assert!(err.to_string().contains("simulated partition read error"));
+    // Wave uses a child token so parent ctx cancellation token remains uncancelled.
+    assert!(!parent_cancel.is_cancelled());
+
+    let peer_tokens = source.peer_cancel_tokens.lock().unwrap();
+    assert!(
+        peer_tokens
+            .get(&t2)
+            .is_some_and(CancellationToken::is_cancelled),
+        "peer table t2 must be cancelled via wave child token"
+    );
+    assert!(
+        peer_tokens
+            .get(&t3)
+            .is_some_and(CancellationToken::is_cancelled),
+        "peer table t3 must be cancelled via wave child token"
+    );
+
+    let aborted_tables: BTreeSet<TableId> = sink
+        .aborted
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|h| h.target_table.clone())
+        .collect();
+    assert_eq!(aborted_tables, BTreeSet::from([t1, t2, t3]));
+    assert!(sink.committed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn wave_prepare_error_aborts_already_prepared_peer_stages() {
+    let (catalog, plan) = build_independent_wave_plan(&["p1", "p2", "p3"], &[]);
+    let p1 = TableId::new("dbo", "p1");
+    let p2 = TableId::new("dbo", "p2");
+    let p3 = TableId::new("dbo", "p3");
+
+    // With worker_count = 2, p1 finishes sink.prepare and registers its stage before that
+    // worker picks up p3's source.plan; p3 then releases p2 to fail in sink.prepare.
+    let p1_prepared = Arc::new(tokio::sync::Notify::new());
+    let source = Arc::new(FailingWaveSource {
+        catalog,
+        fail_table: p2.clone(),
+        read_barrier: Arc::new(tokio::sync::Barrier::new(1)),
+        peer_cancel_tokens: Mutex::new(BTreeMap::new()),
+        plan_notify_table: Some((p3, Arc::clone(&p1_prepared))),
+    });
+    let sink = Arc::new(AbortTrackingSink {
+        mapper: DummyTypeMapper,
+        fail_prepare_table: Some(p2),
+        fail_prepare_wait: Some(p1_prepared),
+        aborted: Mutex::new(Vec::new()),
+        committed: Mutex::new(Vec::new()),
+    });
+
+    let ctx = Ctx::new(
+        RunId::new("run-wave-prepare-failure"),
+        Arc::new(ByteBudget::new(8 * 1024 * 1024).unwrap()),
+        CancellationToken::new(),
+    );
+
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        WorkerRunner::run_policy_plan(
+            &ctx,
+            2,
+            2 * 1024 * 1024,
+            DEFAULT_KEPT_KEY_MEMORY_BUDGET,
+            Arc::clone(&source) as Arc<dyn Source>,
+            Arc::clone(&sink) as Arc<dyn Sink>,
+            &plan,
+            WriteMode::Raw,
+            &BTreeMap::new(),
+        ),
+    )
+    .await
+    .expect("prepare failure must complete promptly")
+    .expect_err("expected prepare failure");
+
+    assert!(err.to_string().contains("simulated sink prepare failure"));
+    let aborted_tables: BTreeSet<TableId> = sink
+        .aborted
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|h| h.target_table.clone())
+        .collect();
+    assert!(
+        aborted_tables.contains(&p1),
+        "already-prepared peer stage p1 must be aborted, got {aborted_tables:?}"
+    );
+}
