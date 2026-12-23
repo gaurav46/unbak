@@ -2,7 +2,7 @@ import { AlertTriangle, FolderTree, Search, Table2 } from 'lucide-react';
 import type { CatalogTable } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
 import { EmptyState } from '../components/EmptyState';
-import { TextInput } from '../components/FormControls';
+import { OutlinedButton, TextInput } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import type { CatalogEmptyContext } from '../components/SchemaChangesPanel';
 import { formatBytes, formatNumber } from '../lib/format';
@@ -123,6 +123,13 @@ export function CatalogSchemaSidebar({
             <div className="px-2 py-4 text-xs text-slate-500">
               <LoadingStatus>Loading catalog tree…</LoadingStatus>
             </div>
+          ) : emptyContext.kind === 'error' ? (
+            <EmptyState
+              compact
+              icon={<FolderTree className="h-4 w-4" />}
+              title="Catalog unavailable"
+              description="Use Retry above to reload connections or snapshots."
+            />
           ) : emptyContext.kind === 'no-connections' || emptyContext.kind === 'no-snapshots' ? (
             <EmptyState
               compact
@@ -183,8 +190,15 @@ export function CatalogSchemaSidebar({
             }
           >
             {filteredTables.length === 0 ? (
-              <div className="px-2 py-4 text-xs text-slate-500">
-                No tables match &ldquo;{tableFilter.trim()}&rdquo;.
+              <div className="px-2 py-4 flex flex-col items-start gap-2 text-xs text-slate-500">
+                <span>No tables match &ldquo;{tableFilter.trim()}&rdquo;.</span>
+                <OutlinedButton
+                  tone="neutral"
+                  onClick={() => onChangeTableFilter('')}
+                  className="rounded-md px-2.5 py-1 text-xs font-medium"
+                >
+                  Clear filter
+                </OutlinedButton>
               </div>
             ) : (
               Object.entries(tablesBySchema).map(([schema, schemaTables]) => (

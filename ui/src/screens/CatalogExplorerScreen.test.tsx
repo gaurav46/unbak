@@ -1,11 +1,13 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { delay, http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { CONN_CLAIMS, SNAP_CLINICAL_FULL } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
+import { CatalogColumnPanel } from './CatalogColumnPanel';
 import { FILTER_ANNOUNCE_DEBOUNCE_MS } from './CatalogExplorerScreen';
 
 describe('CatalogExplorerScreen and SnapshotPicker', () => {
@@ -369,7 +371,8 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
 
     fail = false;
     server.resetHandlers();
-    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    const sidebar = screen.getByRole('complementary', { name: /schema and table tree/i });
+    await user.click(within(sidebar).getByRole('button', { name: 'Retry' }));
     expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
   });
 
@@ -820,19 +823,243 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     await user.click(within(treeAside).getByRole('button', { name: /^all tables$/i }));
     expect(screen.getByRole('heading', { name: 'All Tables' })).toBeInTheDocument();
 
-    const columnHeader = within(grid).getByRole('columnheader', { name: /^column$/i });
+    const allTablesGrid = screen.getByTestId('virtualized-column-grid');
+    const columnHeader = within(allTablesGrid).getByRole('columnheader', { name: /^column$/i });
     expect(columnHeader).toHaveClass('pl-3', 'pr-2');
-    const allTablesTypesHeader = within(grid).getByRole('columnheader', {
+    const allTablesTypesHeader = within(allTablesGrid).getByRole('columnheader', {
       name: /logical \/ native type/i,
     });
     expect(allTablesTypesHeader).not.toHaveClass('pl-3');
 
-    const allTablesTable = within(grid).getByRole('table', { name: 'All Tables' });
+    const allTablesTable = within(allTablesGrid).getByRole('table', { name: 'All Tables' });
     const allTablesFirstRow = within(
       within(allTablesTable).getAllByRole('rowgroup')[1]!,
     ).getAllByRole('row')[0]!;
     const allTablesCells = within(allTablesFirstRow).getAllByRole('cell');
     expect(allTablesCells[1]).toHaveClass('pl-3', 'pr-2', 'min-w-0');
     expect(allTablesCells[2]).not.toHaveClass('pl-3');
+  });
+
+  it('hides summary count badges during loading and catalog errors and recovers via inline column Retry', async () => {
+    const user = userEvent.setup();
+    let releaseInitial: (() => void) | undefined;
+    let releaseRetry: (() => void) | undefined;
+    let attempt = 0;
+
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/catalog`, async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          await new Promise<void>((resolve) => {
+            releaseInitial = resolve;
+          });
+          return HttpResponse.json(
+            { error: { code: 'forbidden', message: 'Catalog service unavailable' } },
+            { status: 403 },
+          );
+        }
+        await new Promise<void>((resolve) => {
+          releaseRetry = resolve;
+        });
+        return undefined;
+      }),
+    );
+
+    renderAppAs('alex.steward', 'catalog');
+
+    // Loading state hides both zero count badges.
+    expect(await screen.findByText(/loading columns…/i)).toBeInTheDocument();
+    expect(screen.queryByText(/tables discovered/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/showing 0 of 0 columns/i)).not.toBeInTheDocument();
+
+    // Wait for the catalog request to start, then release first attempt -> catalog error state.
+    await waitFor(() => {
+      expect(attempt).toBe(1);
+    });
+    releaseInitial?.();
+    expect(await screen.findByRole('heading', { name: 'Catalog unavailable' })).toBeInTheDocument();
+    expect(screen.queryByText(/tables discovered/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/showing 0 of 0 columns/i)).not.toBeInTheDocument();
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+
+    // Inline Retry button in column grid triggers refetch while keeping counts hidden.
+    const grid = screen.getByTestId('virtualized-column-grid');
+    const columnRetryButton = within(grid).getByRole('button', { name: /^retry$/i });
+    await user.click(columnRetryButton);
+
+    await waitFor(() => {
+      expect(attempt).toBe(2);
+    });
+    expect(await within(grid).findByText(/loading columns…/i)).toBeInTheDocument();
+    expect(screen.queryByText(/tables discovered/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/showing 0 of 0 columns/i)).not.toBeInTheDocument();
+
+    // Release retry -> loaded catalog restores truthful count badges.
+    server.resetHandlers();
+    releaseRetry?.();
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+    expect(screen.getByText(/tables discovered/i)).toBeInTheDocument();
+    expect(screen.getByText('Showing 9 of 9 columns')).toBeInTheDocument();
+  });
+
+  it('disables the inline Retry button in CatalogColumnPanel while isRetrying is true', () => {
+    const onRetry = vi.fn();
+    render(
+      <LiveAnnouncerProvider>
+        <CatalogColumnPanel
+          selection={{ connectionId: 'conn-1', snapshotId: 'snap-1' }}
+          tables={[]}
+          activeTable={undefined}
+          allTablesMode={false}
+          isLoading={false}
+          error={new Error('Catalog service unavailable')}
+          isRetrying={true}
+          onRetry={onRetry}
+          announceDebounceMs={FILTER_ANNOUNCE_DEBOUNCE_MS}
+          onSelectTable={vi.fn()}
+        />
+      </LiveAnnouncerProvider>,
+    );
+
+    const retryingButton = screen.getByRole('button', { name: /retrying…/i });
+    expect(retryingButton).toBeDisabled();
+    expect(screen.queryByText(/showing 0 of 0 columns/i)).not.toBeInTheDocument();
+  });
+
+  it('shows unavailable states without select-snapshot prompts when connections fail to load', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json(
+          { error: { code: 'internal', message: 'Connections store unreachable' } },
+          { status: 500 },
+        ),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'catalog');
+
+    // SnapshotPicker owns the single alert region.
+    const alerts = await screen.findAllByRole('alert');
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent(/connections store unreachable/i);
+
+    const treeAside = screen.getByRole('complementary', { name: /schema and table tree/i });
+    const grid = screen.getByTestId('virtualized-column-grid');
+    expect(within(treeAside).queryByText(/select a snapshot/i)).not.toBeInTheDocument();
+    expect(within(grid).queryByText(/select a snapshot/i)).not.toBeInTheDocument();
+    expect(within(treeAside).getByText(/catalog unavailable/i)).toBeInTheDocument();
+    expect(screen.queryByText(/tables discovered/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/showing 0 of 0 columns/i)).not.toBeInTheDocument();
+
+    // Schema Changes tab also avoids contradictory select-snapshot prompt.
+    await user.click(screen.getByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText(/schema changes unavailable/i)).toBeInTheDocument();
+    expect(screen.queryByText(/select a snapshot/i)).not.toBeInTheDocument();
+  });
+
+  it('shows unavailable states without select-snapshot prompts when snapshots fail to load', async () => {
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: 'conn-err',
+            name: 'broken-snapshots-conn',
+            kind: 'mssql-bak',
+            config: { bucket: 's3://broken' },
+            secret_id: null,
+            created_at: '2026-12-01T00:00:00Z',
+            latest_snapshot_id: null,
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/conn-err/snapshots`, () =>
+        HttpResponse.json(
+          { error: { code: 'internal', message: 'Snapshot listing failed' } },
+          { status: 500 },
+        ),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'catalog');
+    const snapAlerts = await screen.findAllByRole('alert');
+    expect(snapAlerts).toHaveLength(1);
+    expect(snapAlerts[0]).toHaveTextContent(/snapshot listing failed/i);
+
+    const snapAside = screen.getByRole('complementary', { name: /schema and table tree/i });
+    const snapGrid = screen.getByTestId('virtualized-column-grid');
+    expect(within(snapAside).queryByText(/select a snapshot/i)).not.toBeInTheDocument();
+    expect(within(snapGrid).queryByText(/select a snapshot/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/tables discovered/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/showing 0 of 0 columns/i)).not.toBeInTheDocument();
+  });
+
+  it('provides one-click Clear filter buttons in filtered-empty table and column states', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    // Filtered-empty state in CatalogSchemaSidebar.
+    const treeAside = screen.getByRole('complementary', { name: /schema and table tree/i });
+    const tableSearch = within(treeAside).getByLabelText(/filter schemas and tables/i);
+    await user.type(tableSearch, 'nonexistent-table-xyz');
+    expect(within(treeAside).getByText(/no tables match/i)).toBeInTheDocument();
+
+    await user.click(within(treeAside).getByRole('button', { name: /clear filter/i }));
+    expect(tableSearch).toHaveValue('');
+    expect(within(treeAside).getByRole('button', { name: /Patients/i })).toBeInTheDocument();
+
+    // Filtered-empty state in CatalogColumnPanel (both text filter and unsupportedOnly).
+    const columnSearch = screen.getByLabelText(/filter columns by name, type, or label/i);
+    const unsupportedCheckbox = screen.getByLabelText(/unsupported types only/i);
+    await user.type(columnSearch, 'nonexistent-column-xyz');
+    await user.click(unsupportedCheckbox);
+
+    const grid = screen.getByTestId('virtualized-column-grid');
+    expect(within(grid).getByText(/no columns match the current filter/i)).toBeInTheDocument();
+
+    await user.click(within(grid).getByRole('button', { name: /clear filter/i }));
+    expect(columnSearch).toHaveValue('');
+    expect(unsupportedCheckbox).not.toBeChecked();
+    expect(screen.getByText('Showing 9 of 9 columns')).toBeInTheDocument();
+  });
+
+  it('resets columnFilter and unsupportedOnly when switching tables, All Tables mode, or snapshots', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    // Apply filters on dbo.Patients, then switch to dbo.Encounters.
+    await user.type(screen.getByLabelText(/filter columns by name, type, or label/i), 'ssn');
+    await user.click(screen.getByLabelText(/unsupported types only/i));
+    expect(screen.getByLabelText(/filter columns by name, type, or label/i)).toHaveValue('ssn');
+    expect(screen.getByLabelText(/unsupported types only/i)).toBeChecked();
+
+    await user.click(screen.getByRole('button', { name: /Encounters/ }));
+    expect(await screen.findByRole('heading', { name: 'dbo.Encounters' })).toBeInTheDocument();
+    expect(screen.getByLabelText(/filter columns by name, type, or label/i)).toHaveValue('');
+    expect(screen.getByLabelText(/unsupported types only/i)).not.toBeChecked();
+
+    // Apply filters on dbo.Encounters, then toggle All Tables mode.
+    await user.type(screen.getByLabelText(/filter columns by name, type, or label/i), 'diagnosis');
+    await user.click(screen.getByLabelText(/unsupported types only/i));
+    const treeAside = screen.getByRole('complementary', { name: /schema and table tree/i });
+    await user.click(within(treeAside).getByRole('button', { name: /^all tables$/i }));
+    expect(screen.getByRole('heading', { name: 'All Tables' })).toBeInTheDocument();
+    expect(screen.getByLabelText(/filter columns by name, type, or label/i)).toHaveValue('');
+    expect(screen.getByLabelText(/unsupported types only/i)).not.toBeChecked();
+
+    // Apply filters in All Tables mode, then switch snapshot.
+    await user.type(screen.getByLabelText(/filter columns by name, type, or label/i), 'patient_id');
+    await user.click(screen.getByLabelText(/unsupported types only/i));
+    const snapSelect = screen.getByLabelText(/^snapshot$/i);
+    await user.selectOptions(snapSelect, SNAP_CLINICAL_FULL);
+    await waitFor(() => {
+      expect(snapSelect).toHaveValue(SNAP_CLINICAL_FULL);
+    });
+    expect(screen.getByLabelText(/filter columns by name, type, or label/i)).toHaveValue('');
+    expect(screen.getByLabelText(/unsupported types only/i)).not.toBeChecked();
   });
 });

@@ -148,6 +148,7 @@ export function SchemaDriftInlineBadge({ change }: { change: SchemaChange }) {
 
 export type CatalogEmptyContext =
   | { kind: 'loading' }
+  | { kind: 'error' }
   | { kind: 'no-connections' }
   | { kind: 'no-snapshots' }
   | { kind: 'select-snapshot' };
@@ -855,6 +856,15 @@ export function SchemaChangesPanel({
         {!snapshotId && emptyContext?.kind === 'loading' ? (
           <div className="px-5 py-8 text-xs text-slate-500">
             <LoadingStatus>Loading schema changes…</LoadingStatus>
+          </div>
+        ) : !snapshotId && emptyContext?.kind === 'error' ? (
+          <div className="p-6">
+            <EmptyState
+              compact
+              icon={<GitCompareArrows className="h-4 w-4" />}
+              title="Schema changes unavailable"
+              description="Use Retry above to reload connections or snapshots."
+            />
           </div>
         ) : !snapshotId &&
           (emptyContext?.kind === 'no-connections' || emptyContext?.kind === 'no-snapshots') ? (

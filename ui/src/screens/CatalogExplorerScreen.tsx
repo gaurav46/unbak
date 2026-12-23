@@ -72,6 +72,9 @@ export function CatalogExplorerScreen({
     ) {
       return { kind: 'loading' };
     }
+    if (connectionsQuery.error || snapshotsQuery.error) {
+      return { kind: 'error' };
+    }
     if (connectionsQuery.isSuccess && (connectionsQuery.data?.length ?? 0) === 0) {
       return { kind: 'no-connections' };
     }
@@ -85,10 +88,12 @@ export function CatalogExplorerScreen({
     return { kind: 'select-snapshot' };
   }, [
     connectionsQuery.isLoading,
+    connectionsQuery.error,
     connectionsQuery.isSuccess,
     connectionsQuery.data,
     selection.connectionId,
     snapshotsQuery.isLoading,
+    snapshotsQuery.error,
     snapshotsQuery.isSuccess,
     snapshotsQuery.data,
   ]);
@@ -275,7 +280,7 @@ export function CatalogExplorerScreen({
             <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
               {tabList}
 
-              {activeView === 'tree' && (
+              {activeView === 'tree' && Boolean(selection.snapshotId) && catalogQuery.isSuccess && (
                 <div className="text-xs text-slate-500">{tables.length} tables discovered</div>
               )}
             </div>
@@ -317,12 +322,15 @@ export function CatalogExplorerScreen({
 
               {/* Virtualized Column Grid */}
               <CatalogColumnPanel
+                key={`${selection.snapshotId ?? ''}:${activeTable?.id ?? ''}:${String(allTablesMode)}`}
                 selection={selection}
                 tables={tables}
                 activeTable={activeTable}
                 allTablesMode={allTablesMode}
                 isLoading={catalogQuery.isLoading}
                 error={catalogQuery.error}
+                isRetrying={catalogQuery.isFetching}
+                onRetry={() => void catalogQuery.refetch()}
                 announceDebounceMs={FILTER_ANNOUNCE_DEBOUNCE_MS}
                 emptyContext={emptyContext}
                 canManageConnections={canManageConnections}
