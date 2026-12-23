@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   formatBytes,
   formatDuration,
@@ -35,6 +35,17 @@ describe('format utilities', () => {
       expect(formatNumber(42)).toBe('42');
       expect(formatNumber(1040)).toBe('1,040');
       expect(formatNumber(48_900_000)).toBe('48,900,000');
+    });
+
+    it('reuses a cached Intl.NumberFormat instance across calls', () => {
+      const ctorSpy = vi.spyOn(Intl, 'NumberFormat');
+      try {
+        expect(formatNumber(1_234)).toBe('1,234');
+        expect(formatNumber(5_678_910)).toBe('5,678,910');
+        expect(ctorSpy).not.toHaveBeenCalled();
+      } finally {
+        ctorSpy.mockRestore();
+      }
     });
   });
 

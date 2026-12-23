@@ -92,7 +92,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     (`pipelines:manage`) validate standard 5-field cron expressions
     (`minute hour day-of-month month day-of-week`, evaluated in optional IANA `schedule_timezone`
     with UTC fallback when omitted), rejecting malformed or unreachable schedules
-    with HTTP `400 Bad Request` and computing `next_run_at`. `PATCH /api/pipelines/{id}` also
+    with HTTP `400 Bad Request` and computing `next_run_at`. All three endpoints also accept
+    per-pipeline partition retry backoff settings: `retry_max_attempts` (`1..=20`, default `5`),
+    `retry_initial_delay_secs` (`1..=3600`, default `10`), `retry_max_delay_secs`
+    (`>= retry_initial_delay_secs`, `<= 86_400`, default `300`), and `retry_backoff_multiplier`
+    (`1.0..=10.0`, default `2.0`). `PATCH /api/pipelines/{id}` also
     accepts optional `drift_policy` updates on `UpdatePipelineRequest` (omitted leaves unchanged).
     Operators can also duplicate existing
     pipelines via `POST /api/pipelines/{id}/clone` (`pipelines:manage`, emitting `pipeline_created`)
@@ -104,7 +108,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     publishes `discovery_job_updated` warning events. It then evaluates due pipelines via
     `MetadataStore::evaluate_scheduled_pipelines`, enforces approved-policy governance, schema drift
     gates (`drift_policy`), and single-active-run overlap protection (`planned`, `running`,
-    `committing`), writes `ML-DSA-65`-signed audit entries for both scheduled starts and skipped
+    `committing`, `post_job`), writes `ML-DSA-65`-signed audit entries for both scheduled starts and skipped
     ticks (`active_run_overlap`, `policy_not_approved`, `schema_drift_blocked`), broadcasts
     `run_started` and `pipeline_updated` events, and stops cleanly when `shutdown_token` cancels.
   - **Pipeline failure warning & auto-pause tracking:** pipelines track consecutive terminal run
@@ -145,7 +149,13 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - **Self-service personal API tokens (`GET /api/auth/tokens`, `POST /api/auth/tokens`, `DELETE /api/auth/tokens/{id}`):**
     any authenticated user may mint up to 25 active named `ML-DSA-65` tokens with bounded preset
     lifetimes (`7`, `30`, `90`, `180`, or `365` days), returned in cleartext once on creation.
-    Personal tokens inherit live effective RBAC permissions on every request, record signed
+    `POST /api/auth/tokens` accepts optional immutable `scopes` (`Option<Vec<Permission>>`),
+    validated by `validate_api_token_scopes` (rejecting empty lists or any permission not held by
+    the caller and deduplicating into canonical order; omitting `scopes` / `None` preserves legacy
+    full live-permission inheritance). On every request, `InMemoryStore::authenticate_token`
+    intersects `scopes` with the owner's live effective RBAC permissions and performs best-effort
+    `last_used_at` updates (exposed on `ApiTokenSummary`) throttled by
+    `API_TOKEN_LAST_USED_THROTTLE_SECS` (`300` seconds). Personal tokens record signed
     `auth.token.create` and `auth.token.revoke` audit entries (never logging secrets), support
     isolated single-token revocation (closing matching WebSocket sessions with `4401` while
     preserving browser sessions), and are immediately revoked alongside browser sessions on admin
@@ -271,7 +281,10 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     connector credentials without full `keys:read` visibility into de-identification or signing
     keys.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres
-  `FOR UPDATE SKIP LOCKED`), heartbeat renewal, expired-lease reclaim, and idempotent completion.
+  `FOR UPDATE SKIP LOCKED`), heartbeat renewal, expired-lease reclaim, exponential retry backoff,
+  and idempotent completion. Each `RunPartition` tracks `next_attempt_at` to gate backoff lease
+  eligibility on transient failures, along with `started_at` (first lease timestamp) and
+  `finished_at` (completion or terminal failure timestamp) for per-partition execution timing.
   - `POST /api/worker/work/lease` (`runs:execute`) accepts `LeaseWorkRequest` (`worker_id`,
     optional `run_id`, optional `lease_ttl_secs`) and returns tagged `LeasedWork` in strict
     priority order (`probe` > `discovery` > `partition` > `none`), allowing workers to acquire
@@ -285,6 +298,18 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     metadata (`RunListResponse`: `runs`, `total`, `limit`, `offset`, `has_more`).
   - `POST /api/runs/{id}/retry-failed` (`runs:execute`) requeues failed partitions on an existing
     run in place and broadcasts `run_updated`.
+  - **Post-commit SQL stage (`POST /api/runs/{id}/post-job`, `POST /api/runs/{id}/post-job/results`):**
+    pipelines carry optional ordered `Pipeline.post_job_scripts` validated against bounded limits
+    (`MAX_POST_JOB_SCRIPTS_PER_PIPELINE` = `32` scripts max, `MAX_POST_JOB_SCRIPT_SQL_BYTES` =
+    `64 KiB` SQL body max, timeout `1..=3600` seconds with `DEFAULT_POST_JOB_SCRIPT_TIMEOUT_SECS` =
+    `60` seconds) and per-script `PostJobFailurePolicy` (`fail_run` default, or `warn_continue`).
+    After `sink.commit` succeeds, workers transition the run into `RunStatus::PostJob` (`post_job`)
+    via `POST /api/runs/{id}/post-job` (`runs:execute`, emitting `run_updated`) and record ordered
+    per-script execution outcomes via `POST /api/runs/{id}/post-job/results` (`runs:execute`,
+    emitting `run_updated` or `run_failed`). `Run.data_committed` records that the destination
+    commit succeeded (remaining `true` even if a `fail_run` post-job script later fails, without
+    rolling back committed data), and `Run.post_job_results` stores the sanitized per-script
+    execution history.
   - **Bounded run logs:** `POST /api/worker/partitions/{id}/complete` (`CompletePartitionRequest`)
     and `POST /api/worker/partitions/{id}/fail` (`FailPartitionRequest`) accept optional inline
     `log_entries` (`runs:execute`) to ingest value-free, sanitized partition logs during completion
@@ -359,13 +384,10 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     for rolling upgrades.
   - **Probe secret hardening (ADR 0008):** only secrets whose `purpose` is in
     `ALLOWED_CREDENTIAL_SECRET_PURPOSES` (`connection_credential`, `sink_credential`,
-    `backup_cert`, `connection_auth`, `ssh_tunnel_credential`) may be attached to connections,
-    sinks, or probes (blocking de-identification and signing keys), and
-    `is_allowed_credential_secret_purpose_for_target` narrows that further per target
-    (`backup_cert` only on `mssql-bak` source connections; `sink_credential` only on target sinks;
-    `ssh_tunnel_credential` only for `ssh_tunnel_secret_id` on `postgres` connections and
-    `clickhouse` sinks; `connection_credential` and `connection_auth` on both). Attaching a secret
-    to a draft probe
+    `backup_cert`, `connection_auth`, `ssh_tunnel_credential`, `tls_client_cert`) may be attached to
+    connections, sinks, or probe jobs (`tls_client_cert` is valid only for PostgreSQL mTLS client
+    authentication; `ssh_tunnel_credential` is valid only for SSH bastion tunneling; `smtp_credential`
+    is valid only for workspace SMTP relay settings; `notify_signing` is valid only for notification channels).
     (`POST /api/connections/test`, `POST /api/sinks/test`) requires `keys:manage` unless the secret
     is already bound to a saved connection or sink with the same kind and canonical target endpoint
     (`extract_secret_target_binding`), and connection/sink updates that alter target-directing

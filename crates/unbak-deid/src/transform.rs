@@ -23,7 +23,9 @@ use crate::date_shift::{
 };
 use crate::entity::{EntityKeyColumn, EntityLinkMap};
 use crate::error::{DeidError, Result};
-use crate::fake::fake_array_with_keys;
+#[cfg(test)]
+use crate::fake::FakeSeedLookupStats;
+use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey, fake_array_with_cache};
 use crate::redact::{cast_array, generalize_array, null_array, redact_array};
 use crate::semi_structured::{
     CompiledSemiStructuredPlan, SemiStructuredFormat, mask_semi_structured_array_compiled,
@@ -35,6 +37,7 @@ use crate::tokenize::tokenize_array;
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct BatchDeidStats {
     date_shift: DateShiftLookupStats,
+    fake_seeds: FakeSeedLookupStats,
     conditional_skipped_zero_match: usize,
     conditional_skipped_base_full_match: usize,
     conditional_sparse_rows_transformed: usize,
@@ -43,13 +46,16 @@ struct BatchDeidStats {
 
 /// Ephemeral, stateless-across-batches context created once per [`DeidTransform::apply`] call.
 ///
-/// Borrows entity-key columns from the filtered batch without per-row heap allocations and caches
+/// Borrows entity-key columns from the filtered batch without per-row heap allocations, caches
 /// lazy per-row date-shift offsets (`0_i32` sentinel) across date columns sharing the same
-/// `(entity_key_column, entity_type, key_ref, max_days)` tuple.
+/// `(entity_key_column, entity_type, key_ref, max_days)` tuple, and caches zeroized 32-byte
+/// linked fake HMAC-SHA256 seeds across columnar and semi-structured rules sharing the same
+/// `(entity_key_column, entity_type, key_ref, link_group)` tuple.
 struct BatchDeidContext<'a> {
     batch: &'a RecordBatch,
     entity_keys: BTreeMap<&'a str, EntityKeyColumn<'a>>,
     date_offsets: BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>,
+    linked_fake_seeds: BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>,
     #[cfg(test)]
     stats: BatchDeidStats,
 }
@@ -60,6 +66,7 @@ impl<'a> BatchDeidContext<'a> {
             batch,
             entity_keys: BTreeMap::new(),
             date_offsets: BTreeMap::new(),
+            linked_fake_seeds: BTreeMap::new(),
             #[cfg(test)]
             stats: BatchDeidStats::default(),
         }
@@ -194,7 +201,10 @@ impl DeidTransform {
     ) -> Result<RecordBatch> {
         self.validate_input_schema(&batch.schema())?;
 
-        if self.plan.mode == TableMode::Truncate {
+        if matches!(
+            self.plan.mode,
+            TableMode::Truncate | TableMode::PreserveDestination
+        ) {
             return Ok(RecordBatch::new_empty(Arc::clone(&self.output_schema)));
         }
 
@@ -450,7 +460,7 @@ impl DeidTransform {
                 kind,
                 link_group,
             } => {
-                let (key, ent, _key_col, keys) = self.resolve_entity_key_context(
+                let (key, ent, key_col, keys) = self.resolve_entity_key_context(
                     &col_plan.name,
                     key_ref,
                     entity_type,
@@ -458,15 +468,31 @@ impl DeidTransform {
                     ctx.batch,
                     &mut ctx.entity_keys,
                 )?;
-                fake_array_with_keys(
+                let trimmed_group = link_group.as_deref().map(str::trim);
+                let cached_seeds = trimmed_group.map(|group| {
+                    let cache_key = LinkedFakeSeedCacheKey {
+                        entity_key_column: key_col,
+                        entity_type: ent,
+                        key_ref: key_ref.as_str(),
+                        link_group: group,
+                    };
+                    let batch_rows = ctx.batch.num_rows();
+                    ctx.linked_fake_seeds
+                        .entry(cache_key)
+                        .or_insert_with(|| LinkedFakeSeedCache::new(batch_rows))
+                });
+                fake_array_with_cache(
                     &col_plan.name,
                     src_arr.as_ref(),
                     *kind,
                     ent,
                     keys,
                     row_indices,
-                    link_group.as_deref(),
+                    trimmed_group,
                     key,
+                    cached_seeds,
+                    #[cfg(test)]
+                    Some(&mut ctx.stats.fake_seeds),
                 )
             }
             ColumnRule::DateShift {
@@ -584,8 +610,11 @@ impl DeidTransform {
                 self.date_ref,
                 self.entity_links.as_ref(),
                 Some(&mut ctx.date_offsets),
+                Some(&mut ctx.linked_fake_seeds),
                 #[cfg(test)]
                 Some(&mut ctx.stats.date_shift),
+                #[cfg(test)]
+                Some(&mut ctx.stats.fake_seeds),
             );
         }
 
@@ -599,6 +628,7 @@ impl DeidTransform {
             &self.keys,
         )?;
         let mut local_date_offsets = BTreeMap::new();
+        let mut local_linked_fake_seeds = BTreeMap::new();
         mask_semi_structured_array_compiled(
             &col_plan.name,
             src_arr.as_ref(),
@@ -611,8 +641,11 @@ impl DeidTransform {
             self.date_ref,
             self.entity_links.as_ref(),
             Some(&mut local_date_offsets),
+            Some(&mut local_linked_fake_seeds),
             #[cfg(test)]
             Some(&mut ctx.stats.date_shift),
+            #[cfg(test)]
+            Some(&mut ctx.stats.fake_seeds),
         )
     }
 
@@ -1583,5 +1616,718 @@ mod tests {
             DeidTransform::from_plan(bad_cond_plan, &keys).await,
             Err(DeidError::Policy(_))
         ));
+    }
+
+    #[test]
+    fn linked_fake_seed_cache_handles_all_zero_digest_without_false_miss() {
+        let mut cache = LinkedFakeSeedCache::new(3);
+        assert_eq!(cache.get(0), None);
+        assert_eq!(cache.get(1), None);
+        assert_eq!(cache.get(2), None);
+
+        cache.insert(1, [0_u8; 32]);
+        assert_eq!(cache.get(0), None);
+        assert_eq!(cache.get(1), Some([0_u8; 32]));
+        assert_eq!(cache.get(2), None);
+        // Out-of-bounds access is safely ignored.
+        assert_eq!(cache.get(99), None);
+        cache.insert(99, [1_u8; 32]);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn linked_fake_seed_cache_shares_seeds_across_columnar_json_xml_and_sparse_conditional() {
+        use unbak_policy::{ParseErrorFallback, PathMaskRule};
+
+        use crate::fake::generate_fake_opt;
+
+        let table_id = TableId::new("dbo", "patient_identity");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![
+                col_meta(0, "patient_id", LogicalType::Utf8, true),
+                col_meta(1, "tag", LogicalType::Utf8, false),
+                col_meta(2, "first_name", LogicalType::Utf8, true),
+                col_meta(3, "last_name", LogicalType::Utf8, true),
+                col_meta(4, "email", LogicalType::Utf8, true),
+                col_meta(5, "payload_json", LogicalType::Utf8, true),
+                col_meta(6, "payload_xml", LogicalType::Utf8, true),
+            ],
+            primary_key: vec!["patient_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+
+        let policy = PolicySpec {
+            subsetting: None,
+            id: "pol-linked-fake-cache".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
+                table: table_id.clone(),
+                columns: vec![
+                    ColumnPolicy::new("patient_id", ColumnRule::Drop),
+                    ColumnPolicy::new("tag", ColumnRule::Keep),
+                    ColumnPolicy::new(
+                        "first_name",
+                        ColumnRule::Fake {
+                            key_ref: "k-fake".to_owned(),
+                            kind: FakeKind::FirstName,
+                            // Intentional surrounding spaces to verify trimmed cache-key matching.
+                            link_group: Some(" person_group ".to_owned()),
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "last_name",
+                        ColumnRule::Fake {
+                            key_ref: "k-fake".to_owned(),
+                            kind: FakeKind::LastName,
+                            link_group: Some("person_group".to_owned()),
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "email",
+                        ColumnRule::Fake {
+                            key_ref: "k-fake".to_owned(),
+                            kind: FakeKind::Email,
+                            link_group: Some("person_group".to_owned()),
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "payload_json",
+                        ColumnRule::JsonMask {
+                            path_rules: vec![
+                                PathMaskRule {
+                                    path: "$.first_name".to_owned(),
+                                    rule: Box::new(ColumnRule::Fake {
+                                        key_ref: "k-fake".to_owned(),
+                                        kind: FakeKind::FirstName,
+                                        link_group: Some("person_group".to_owned()),
+                                    }),
+                                },
+                                PathMaskRule {
+                                    path: "$.last_name".to_owned(),
+                                    rule: Box::new(ColumnRule::Fake {
+                                        key_ref: "k-fake".to_owned(),
+                                        kind: FakeKind::LastName,
+                                        link_group: Some(" person_group ".to_owned()),
+                                    }),
+                                },
+                                PathMaskRule {
+                                    path: "$.email".to_owned(),
+                                    rule: Box::new(ColumnRule::Fake {
+                                        key_ref: "k-fake".to_owned(),
+                                        kind: FakeKind::Email,
+                                        link_group: Some("person_group".to_owned()),
+                                    }),
+                                },
+                            ],
+                            on_parse_error: ParseErrorFallback::FailRun,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "payload_xml",
+                        ColumnRule::XmlMask {
+                            path_rules: vec![PathMaskRule {
+                                path: "//full_name".to_owned(),
+                                rule: Box::new(ColumnRule::Fake {
+                                    key_ref: "k-fake".to_owned(),
+                                    kind: FakeKind::FullName,
+                                    link_group: Some("person_group".to_owned()),
+                                }),
+                            }],
+                            on_parse_error: ParseErrorFallback::FailRun,
+                        },
+                    ),
+                ],
+                row_rules: vec![
+                    RowRule::ConditionalColumn {
+                        when: RowPredicate::parse("tag = 'VIP'").expect("vip pred"),
+                        column: "email".to_owned(),
+                        rule: ColumnRule::Fake {
+                            key_ref: "k-fake".to_owned(),
+                            kind: FakeKind::FullName,
+                            link_group: Some("person_group".to_owned()),
+                        },
+                    },
+                    RowRule::ConditionalColumn {
+                        when: RowPredicate::parse("tag = 'VIP'").expect("vip json pred"),
+                        column: "payload_json".to_owned(),
+                        rule: ColumnRule::JsonMask {
+                            path_rules: vec![
+                                PathMaskRule {
+                                    path: "$.first_name".to_owned(),
+                                    rule: Box::new(ColumnRule::Fake {
+                                        key_ref: "k-fake".to_owned(),
+                                        kind: FakeKind::FullName,
+                                        link_group: Some("person_group".to_owned()),
+                                    }),
+                                },
+                                PathMaskRule {
+                                    path: "$.email".to_owned(),
+                                    rule: Box::new(ColumnRule::Null),
+                                },
+                            ],
+                            on_parse_error: ParseErrorFallback::FailRun,
+                        },
+                    },
+                ],
+                entity_binding: Some(EntityBinding {
+                    table: table_id,
+                    primary_entity: EntityType::Patient,
+                    key_column: "patient_id".to_owned(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+
+        let classifications = BTreeMap::from([
+            ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
+            ("tag".to_owned(), ClassificationLabel::Public),
+            ("first_name".to_owned(), ClassificationLabel::PhiDirect),
+            ("last_name".to_owned(), ClassificationLabel::PhiDirect),
+            ("email".to_owned(), ClassificationLabel::PhiDirect),
+            ("payload_json".to_owned(), ClassificationLabel::PhiDirect),
+            ("payload_xml".to_owned(), ClassificationLabel::PhiDirect),
+        ]);
+        let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
+        let keys = test_keys().await;
+        let fake_key = keys.get_key("k-fake").await.expect("fake key");
+        let xform = DeidTransform::from_plan(plan, &keys).await.expect("xform");
+
+        // 8 rows:
+        // - row 0, 5: VIP (triggers sparse conditional overrides on email + payload_json)
+        // - row 2: NULL first_name (cache populated later by last_name, then reused)
+        // - row 4: NULL payload_json and NULL payload_xml
+        // - row 7: NULL patient_id (absent entity key; returns absent_val without caching)
+        let patient_ids: Vec<Option<&str>> = vec![
+            Some("PAT-00"),
+            Some("PAT-01"),
+            Some("PAT-02"),
+            Some("PAT-03"),
+            Some("PAT-04"),
+            Some("PAT-05"),
+            Some("PAT-06"),
+            None,
+        ];
+        let tags: Vec<&str> = vec!["VIP", "STD", "STD", "STD", "STD", "VIP", "STD", "STD"];
+        let first_names: Vec<Option<&str>> = vec![
+            Some("A"),
+            Some("B"),
+            None,
+            Some("D"),
+            Some("E"),
+            Some("F"),
+            Some("G"),
+            Some("H"),
+        ];
+        let last_names: Vec<Option<&str>> = vec![
+            Some("L0"),
+            Some("L1"),
+            Some("L2"),
+            Some("L3"),
+            Some("L4"),
+            Some("L5"),
+            Some("L6"),
+            Some("L7"),
+        ];
+        let emails: Vec<Option<&str>> = vec![
+            Some("e0@example.com"),
+            Some("e1@example.com"),
+            Some("e2@example.com"),
+            Some("e3@example.com"),
+            Some("e4@example.com"),
+            Some("e5@example.com"),
+            Some("e6@example.com"),
+            Some("e7@example.com"),
+        ];
+        let json_doc =
+            r#"{"first_name":"OrigFirst","last_name":"OrigLast","email":"orig@example.com"}"#;
+        let json_docs: Vec<Option<&str>> = vec![
+            Some(json_doc),
+            Some(json_doc),
+            Some(json_doc),
+            Some(json_doc),
+            None,
+            Some(json_doc),
+            Some(json_doc),
+            Some(json_doc),
+        ];
+        let xml_doc = "<person><full_name>Orig Person</full_name></person>";
+        let xml_docs: Vec<Option<&str>> = vec![
+            Some(xml_doc),
+            Some(xml_doc),
+            Some(xml_doc),
+            Some(xml_doc),
+            None,
+            Some(xml_doc),
+            Some(xml_doc),
+            Some(xml_doc),
+        ];
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("patient_id", DataType::Utf8, true),
+            Field::new("tag", DataType::Utf8, false),
+            Field::new("first_name", DataType::Utf8, true),
+            Field::new("last_name", DataType::Utf8, true),
+            Field::new("email", DataType::Utf8, true),
+            Field::new("payload_json", DataType::Utf8, true),
+            Field::new("payload_xml", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(patient_ids.clone())),
+                Arc::new(StringArray::from(tags.clone())),
+                Arc::new(StringArray::from(first_names.clone())),
+                Arc::new(StringArray::from(last_names.clone())),
+                Arc::new(StringArray::from(emails.clone())),
+                Arc::new(StringArray::from(json_docs.clone())),
+                Arc::new(StringArray::from(xml_docs.clone())),
+            ],
+        )
+        .expect("batch");
+
+        let (out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
+
+        // Present-key rows are rows 0..=6 (7 rows). Each is computed exactly once:
+        // - first_name: 6 computations (row 2 is null, row 7 has absent key)
+        // - last_name: 1 computation (row 2) + 6 hits (rows 0,1,3,4,5,6)
+        // - email base: 7 hits
+        // - email sparse VIP override (rows 0, 5): 2 hits
+        // - payload_json base (rows 0,1,2,3,5,6; row 4 is null): 6 * 3 = 18 hits
+        // - payload_json sparse VIP override (rows 0, 5; 1 fake leaf each): 2 hits
+        // - payload_xml (rows 0,1,2,3,5,6; row 4 is null): 6 hits
+        assert_eq!(stats.fake_seeds.computations, 7);
+        assert_eq!(stats.fake_seeds.cache_hits, 6 + 7 + 2 + 18 + 2 + 6);
+
+        let out_first = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("first_name");
+        let out_last = out
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("last_name");
+        let out_email = out
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("email");
+        let out_json = out
+            .column(4)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("payload_json");
+        let out_xml = out
+            .column(5)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("payload_xml");
+
+        for row in 0..patient_ids.len() {
+            let ekey = patient_ids[row];
+            let exp_first = generate_fake_opt(
+                FakeKind::FirstName,
+                &EntityType::Patient,
+                ekey,
+                "first_name",
+                Some("person_group"),
+                &fake_key,
+            );
+            let exp_last = generate_fake_opt(
+                FakeKind::LastName,
+                &EntityType::Patient,
+                ekey,
+                "last_name",
+                Some("person_group"),
+                &fake_key,
+            );
+            let exp_full = generate_fake_opt(
+                FakeKind::FullName,
+                &EntityType::Patient,
+                ekey,
+                "full_name",
+                Some("person_group"),
+                &fake_key,
+            );
+            let exp_email = generate_fake_opt(
+                FakeKind::Email,
+                &EntityType::Patient,
+                ekey,
+                "email",
+                Some("person_group"),
+                &fake_key,
+            );
+
+            if first_names[row].is_none() {
+                assert!(out_first.is_null(row));
+            } else {
+                assert_eq!(out_first.value(row), exp_first);
+            }
+            assert_eq!(out_last.value(row), exp_last);
+
+            if tags[row] == "VIP" {
+                assert_eq!(out_email.value(row), exp_full);
+            } else {
+                assert_eq!(out_email.value(row), exp_email);
+            }
+
+            if json_docs[row].is_none() {
+                assert!(out_json.is_null(row));
+            } else {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(out_json.value(row)).expect("json");
+                if tags[row] == "VIP" {
+                    assert_eq!(parsed["first_name"], exp_full);
+                    assert_eq!(parsed["last_name"], "OrigLast");
+                    assert!(parsed["email"].is_null());
+                } else {
+                    assert_eq!(parsed["first_name"], exp_first);
+                    assert_eq!(parsed["last_name"], exp_last);
+                    assert_eq!(parsed["email"], exp_email);
+                }
+            }
+
+            if xml_docs[row].is_none() {
+                assert!(out_xml.is_null(row));
+            } else {
+                assert_eq!(
+                    out_xml.value(row),
+                    format!("<person><full_name>{exp_full}</full_name></person>")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn linked_fake_seed_cache_isolates_groups_keys_entities_and_unlinked_rules() {
+        use std::collections::BTreeSet;
+
+        use unbak_core::{Projection, Selection};
+
+        use crate::fake::generate_fake_opt;
+
+        let keys = test_keys().await;
+        let key_fake = keys.get_key("k-fake").await.expect("k-fake");
+        let key_alt = keys.get_key("k-shift").await.expect("k-shift");
+        let table = TableId::new("dbo", "isolation_test");
+
+        let make_col = |name: &str,
+                        rule: ColumnRule,
+                        entity_type: EntityType,
+                        entity_key_column: &str,
+                        link_group: Option<&str>| CompiledColumnPlan {
+            name: name.to_owned(),
+            source_type: LogicalType::Utf8,
+            output_type: LogicalType::Utf8,
+            nullable: false,
+            classification: ClassificationLabel::PhiDirect,
+            rule,
+            entity_type: Some(entity_type),
+            entity_key_column: Some(entity_key_column.to_owned()),
+            link_group: link_group.map(str::to_owned),
+        };
+
+        let plan = CompiledTablePlan {
+            policy_id: "pol-isolation".to_owned(),
+            policy_version: 1,
+            environment: EnvironmentTag::LowerEnv,
+            table: table.clone(),
+            mode: TableMode::DeIdentify,
+            selection: Selection {
+                table: table.clone(),
+                projection: Projection::new(vec![
+                    "patient_id".to_owned(),
+                    "member_id".to_owned(),
+                    "group_a_first".to_owned(),
+                    "group_a_last".to_owned(),
+                    "group_b_first".to_owned(),
+                    "alt_key_first".to_owned(),
+                    "member_entity_first".to_owned(),
+                    "member_key_col_first".to_owned(),
+                    "unlinked_first".to_owned(),
+                ])
+                .expect("projection"),
+                row_predicate: None,
+            },
+            output_columns: vec![
+                make_col(
+                    "group_a_first",
+                    ColumnRule::Fake {
+                        key_ref: "k-fake".to_owned(),
+                        kind: FakeKind::FirstName,
+                        link_group: Some("group_a".to_owned()),
+                    },
+                    EntityType::Patient,
+                    "patient_id",
+                    Some("group_a"),
+                ),
+                make_col(
+                    "group_a_last",
+                    ColumnRule::Fake {
+                        key_ref: "k-fake".to_owned(),
+                        kind: FakeKind::LastName,
+                        link_group: Some("group_a".to_owned()),
+                    },
+                    EntityType::Patient,
+                    "patient_id",
+                    Some("group_a"),
+                ),
+                make_col(
+                    "group_b_first",
+                    ColumnRule::Fake {
+                        key_ref: "k-fake".to_owned(),
+                        kind: FakeKind::FirstName,
+                        link_group: Some("group_b".to_owned()),
+                    },
+                    EntityType::Patient,
+                    "patient_id",
+                    Some("group_b"),
+                ),
+                make_col(
+                    "alt_key_first",
+                    ColumnRule::Fake {
+                        key_ref: "k-shift".to_owned(),
+                        kind: FakeKind::FirstName,
+                        link_group: Some("group_a".to_owned()),
+                    },
+                    EntityType::Patient,
+                    "patient_id",
+                    Some("group_a"),
+                ),
+                make_col(
+                    "member_entity_first",
+                    ColumnRule::Fake {
+                        key_ref: "k-fake".to_owned(),
+                        kind: FakeKind::FirstName,
+                        link_group: Some("group_a".to_owned()),
+                    },
+                    EntityType::Member,
+                    "patient_id",
+                    Some("group_a"),
+                ),
+                make_col(
+                    "member_key_col_first",
+                    ColumnRule::Fake {
+                        key_ref: "k-fake".to_owned(),
+                        kind: FakeKind::FirstName,
+                        link_group: Some("group_a".to_owned()),
+                    },
+                    EntityType::Patient,
+                    "member_id",
+                    Some("group_a"),
+                ),
+                make_col(
+                    "unlinked_first",
+                    ColumnRule::Fake {
+                        key_ref: "k-fake".to_owned(),
+                        kind: FakeKind::FirstName,
+                        link_group: None,
+                    },
+                    EntityType::Patient,
+                    "patient_id",
+                    None,
+                ),
+            ],
+            hidden_columns: vec!["patient_id".to_owned(), "member_id".to_owned()],
+            exclude_predicates: vec![],
+            conditional_rules: vec![],
+            entity_binding: None,
+            required_key_refs: BTreeSet::from(["k-fake".to_owned(), "k-shift".to_owned()]),
+        };
+
+        let xform = DeidTransform::from_plan(plan, &keys).await.expect("xform");
+        let rows = 4_usize;
+        let patient_ids = vec!["PAT-0", "PAT-1", "PAT-2", "PAT-3"];
+        let member_ids = vec!["MEM-0", "MEM-1", "MEM-2", "MEM-3"];
+        let placeholder = vec!["x"; rows];
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("patient_id", DataType::Utf8, false),
+            Field::new("member_id", DataType::Utf8, false),
+            Field::new("group_a_first", DataType::Utf8, false),
+            Field::new("group_a_last", DataType::Utf8, false),
+            Field::new("group_b_first", DataType::Utf8, false),
+            Field::new("alt_key_first", DataType::Utf8, false),
+            Field::new("member_entity_first", DataType::Utf8, false),
+            Field::new("member_key_col_first", DataType::Utf8, false),
+            Field::new("unlinked_first", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(patient_ids.clone())),
+                Arc::new(StringArray::from(member_ids.clone())),
+                Arc::new(StringArray::from(placeholder.clone())),
+                Arc::new(StringArray::from(placeholder.clone())),
+                Arc::new(StringArray::from(placeholder.clone())),
+                Arc::new(StringArray::from(placeholder.clone())),
+                Arc::new(StringArray::from(placeholder.clone())),
+                Arc::new(StringArray::from(placeholder.clone())),
+                Arc::new(StringArray::from(placeholder)),
+            ],
+        )
+        .expect("batch");
+
+        let (out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
+
+        // 5 distinct linked cache keys * 4 rows = 20 computations;
+        // only group_a_last hits group_a_first = 4 cache hits;
+        // unlinked_first stays uncached (0 hits, 0 linked computations).
+        assert_eq!(stats.fake_seeds.computations, 5 * rows);
+        assert_eq!(stats.fake_seeds.cache_hits, rows);
+
+        let col_str = |idx: usize| -> &StringArray {
+            out.column(idx)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8")
+        };
+
+        for row in 0..rows {
+            let pid = Some(patient_ids[row]);
+            let mid = Some(member_ids[row]);
+            assert_eq!(
+                col_str(0).value(row),
+                generate_fake_opt(
+                    FakeKind::FirstName,
+                    &EntityType::Patient,
+                    pid,
+                    "group_a_first",
+                    Some("group_a"),
+                    &key_fake,
+                )
+            );
+            assert_eq!(
+                col_str(1).value(row),
+                generate_fake_opt(
+                    FakeKind::LastName,
+                    &EntityType::Patient,
+                    pid,
+                    "group_a_last",
+                    Some("group_a"),
+                    &key_fake,
+                )
+            );
+            assert_eq!(
+                col_str(2).value(row),
+                generate_fake_opt(
+                    FakeKind::FirstName,
+                    &EntityType::Patient,
+                    pid,
+                    "group_b_first",
+                    Some("group_b"),
+                    &key_fake,
+                )
+            );
+            assert_eq!(
+                col_str(3).value(row),
+                generate_fake_opt(
+                    FakeKind::FirstName,
+                    &EntityType::Patient,
+                    pid,
+                    "alt_key_first",
+                    Some("group_a"),
+                    &key_alt,
+                )
+            );
+            assert_eq!(
+                col_str(4).value(row),
+                generate_fake_opt(
+                    FakeKind::FirstName,
+                    &EntityType::Member,
+                    pid,
+                    "member_entity_first",
+                    Some("group_a"),
+                    &key_fake,
+                )
+            );
+            assert_eq!(
+                col_str(5).value(row),
+                generate_fake_opt(
+                    FakeKind::FirstName,
+                    &EntityType::Patient,
+                    mid,
+                    "member_key_col_first",
+                    Some("group_a"),
+                    &key_fake,
+                )
+            );
+            assert_eq!(
+                col_str(6).value(row),
+                generate_fake_opt(
+                    FakeKind::FirstName,
+                    &EntityType::Patient,
+                    pid,
+                    "unlinked_first",
+                    None,
+                    &key_fake,
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn preserve_destination_mode_returns_empty_batch() {
+        use std::collections::BTreeSet;
+        use unbak_core::{Projection, Selection};
+
+        let keys = test_keys().await;
+        let table = TableId::new("dbo", "billing_archive");
+        let plan = CompiledTablePlan {
+            policy_id: "pol-preserve".to_owned(),
+            policy_version: 1,
+            environment: EnvironmentTag::LowerEnv,
+            table: table.clone(),
+            mode: TableMode::PreserveDestination,
+            selection: Selection {
+                table,
+                projection: Projection::new(vec!["invoice_id".to_owned()]).expect("projection"),
+                row_predicate: None,
+            },
+            output_columns: vec![CompiledColumnPlan {
+                name: "invoice_id".to_owned(),
+                source_type: LogicalType::Utf8,
+                output_type: LogicalType::Utf8,
+                nullable: false,
+                classification: ClassificationLabel::Public,
+                rule: ColumnRule::Keep,
+                entity_type: None,
+                entity_key_column: None,
+                link_group: None,
+            }],
+            hidden_columns: vec![],
+            exclude_predicates: vec![],
+            conditional_rules: vec![],
+            entity_binding: None,
+            required_key_refs: BTreeSet::new(),
+        };
+
+        let transform = DeidTransform::from_plan(plan, &keys)
+            .await
+            .expect("from_plan");
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "invoice_id",
+            DataType::Utf8,
+            false,
+        )]));
+        let input = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringArray::from(vec!["inv-1", "inv-2"]))],
+        )
+        .expect("input batch");
+
+        let out = transform.apply_inner(&input).expect("apply_inner");
+        assert_eq!(out.num_rows(), 0);
+        assert_eq!(out.num_columns(), 1);
+        assert_eq!(out.schema().field(0).name(), "invoice_id");
     }
 }

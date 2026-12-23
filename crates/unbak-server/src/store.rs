@@ -19,47 +19,47 @@ use unbak_policy::{
 use uuid::Uuid;
 
 use crate::audit::AuditEvent;
-use crate::auth::{Argon2Limiter, AuthUser, ZeroizingSecret};
+use crate::auth::{Argon2Limiter, AuthUser, AuthenticatedToken, ZeroizingSecret};
 use crate::error::{Result, ServerError};
 use crate::events::RealtimeEventRouteContext;
 use crate::models::{
-    AbortRunRequest, AffectedPolicyRef, ApiTokenSummary, ApprovalDecisionRequest,
-    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
-    BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogColumnDto, CatalogResponse,
-    CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ClonePipelineRequest, ClonePolicyRequest, ColumnAction,
-    CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
-    CompletePartitionRequest, CompleteProbeJobRequest, ComplianceReport, Connection,
-    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
-    CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
-    DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    AbortRunRequest, ActiveSessionSummary, AffectedPolicyRef, ApiTokenSummary,
+    ApprovalDecisionRequest, ApprovalQueueEntry, AuditEntry, AuditListResponse,
+    AuditVerifyResponse, BulkPipelineScheduleRequest, BulkPipelineScheduleResponse,
+    CatalogColumnDto, CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
+    ClassificationRulePackRecord, ClassificationSuggestion, ClonePipelineRequest,
+    ClonePolicyRequest, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
+    CompleteDiscoveryJobResponse, CompletePartitionRequest, CompleteProbeJobRequest,
+    ComplianceReport, Connection, ConnectionOverview, CreateApiTokenRequest,
+    CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
+    CreateNotificationChannelRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    CreateTransformPresetRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
     DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
     FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest,
     FakeKind, GeneralizeMode, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
     LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
-    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse,
-    NotificationChannel, NotificationDelivery, Permission, PermissionOverride, Pipeline,
-    PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
-    PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    RecordPostJobResultRequest, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
-    Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SecretRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest,
-    StartRunRequest, TransformParams, TransformPresetRecord, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
-    UpsertDocRequest, UserProfile, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
-    WorkerStatus, WorkspaceSmtpSettings,
+    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutOtherSessionsResponse,
+    LogoutResponse, NotificationChannel, NotificationDelivery, Permission, PermissionOverride,
+    Pipeline, PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob,
+    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, PushPartitionLogsRequest,
+    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
+    RunLogLevel, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
+    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    TransformParams, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
+    WorkerFleetSummary, WorkerFleetTransition, WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -113,6 +113,7 @@ pub const ALLOWED_CREDENTIAL_SECRET_PURPOSES: &[&str] = &[
     "backup_cert",
     "connection_auth",
     "ssh_tunnel_credential",
+    "tls_client_cert",
 ];
 
 /// Returns `true` if `purpose` is in [`ALLOWED_CREDENTIAL_SECRET_PURPOSES`].
@@ -131,6 +132,17 @@ pub const ALLOWED_SSH_TUNNEL_SECRET_PURPOSES: &[&str] = &["ssh_tunnel_credential
 pub fn is_allowed_ssh_tunnel_secret_purpose(purpose: &str) -> bool {
     let trimmed = purpose.trim();
     ALLOWED_SSH_TUNNEL_SECRET_PURPOSES.contains(&trimmed)
+}
+
+/// Explicit allow-list of secret `purpose` tags permitted for PostgreSQL mTLS client
+/// certificates and private keys (`config.tls_client_secret_id`, ADR 0008).
+pub const ALLOWED_TLS_CLIENT_SECRET_PURPOSES: &[&str] = &["tls_client_cert"];
+
+/// Returns `true` if `purpose` is in [`ALLOWED_TLS_CLIENT_SECRET_PURPOSES`].
+#[must_use]
+pub fn is_allowed_tls_client_secret_purpose(purpose: &str) -> bool {
+    let trimmed = purpose.trim();
+    ALLOWED_TLS_CLIENT_SECRET_PURPOSES.contains(&trimmed)
 }
 
 /// Explicit allow-list of secret `purpose` tags permitted for outbound notification webhook
@@ -170,8 +182,9 @@ pub fn is_allowed_smtp_secret_purpose(purpose: &str) -> bool {
 ///
 /// - `mssql-bak` source connections accept `connection_credential`, `backup_cert`, and
 ///   `connection_auth`.
-/// - Other source connections (such as `postgres`) accept `connection_credential` and
-///   `connection_auth`.
+/// - `postgres` source connections accept `connection_credential`, `connection_auth`, and
+///   `tls_client_cert`.
+/// - Other source connections accept `connection_credential` and `connection_auth`.
 /// - Target sinks (`clickhouse`, `iceberg`) accept `connection_credential`, `sink_credential`,
 ///   and `connection_auth`.
 #[must_use]
@@ -188,6 +201,7 @@ pub fn allowed_credential_secret_purposes_for_target(
                     "connection_credential",
                     "connection_auth",
                     "ssh_tunnel_credential",
+                    "tls_client_cert",
                 ]
             } else {
                 &["connection_credential", "connection_auth"]
@@ -1206,6 +1220,169 @@ pub fn validate_smtp_username(raw: Option<&str>) -> Result<Option<String>> {
 /// personal API token (5 minutes) so read-heavy traffic does not contend on writes.
 pub const API_TOKEN_LAST_USED_THROTTLE_SECS: i64 = 300;
 
+/// Minimum interval (in seconds) between consecutive `last_seen_at` updates for the same
+/// interactive session (5 minutes), matching [`API_TOKEN_LAST_USED_THROTTLE_SECS`].
+pub const SESSION_LAST_SEEN_THROTTLE_SECS: i64 = API_TOKEN_LAST_USED_THROTTLE_SECS;
+
+/// Maximum character length stored for a sanitized interactive session device summary.
+pub const MAX_SESSION_DEVICE_LEN: usize = 128;
+
+/// Maximum character length accepted when parsing an interactive session client IP address.
+pub const MAX_SESSION_CLIENT_IP_LEN: usize = 64;
+
+/// Sanitized client metadata captured when minting an interactive login session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionClientMetadata {
+    /// Raw or pre-sanitized `User-Agent` header value (sanitized before storage).
+    pub user_agent: Option<String>,
+    /// Raw or pre-sanitized client IP address (validated and canonicalized before storage).
+    pub client_ip: Option<String>,
+}
+
+fn sanitize_header_text(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_ws = true;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if count >= max_len {
+            break;
+        }
+        if ch.is_control() || matches!(ch, '<' | '>' | '"' | '\'' | '`' | '\\') {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                count += 1;
+                prev_ws = true;
+            }
+            continue;
+        }
+        out.push(ch);
+        count += 1;
+        prev_ws = false;
+    }
+    out.trim_end().to_owned()
+}
+
+fn extract_product_major(ua: &str, marker: &str) -> Option<String> {
+    let idx = ua.find(marker)?;
+    let rest = &ua[idx + marker.len()..];
+    let digits: String = rest
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .take(8)
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(digits)
+    }
+}
+
+fn extract_product_version(ua: &str, marker: &str) -> Option<String> {
+    let idx = ua.find(marker)?;
+    let rest = &ua[idx + marker.len()..];
+    let ver: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .take(16)
+        .collect();
+    if ver.is_empty() { None } else { Some(ver) }
+}
+
+/// Parse and sanitize a `User-Agent` header into a bounded, human-readable device summary.
+#[must_use]
+pub fn summarize_user_agent(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return "Unknown browser".to_owned();
+    };
+    let cleaned = sanitize_header_text(raw, 512);
+    if cleaned.is_empty() {
+        return "Unknown browser".to_owned();
+    }
+
+    let browser = if let Some(v) = extract_product_major(&cleaned, "Edg/")
+        .or_else(|| extract_product_major(&cleaned, "EdgA/"))
+        .or_else(|| extract_product_major(&cleaned, "EdgiOS/"))
+    {
+        Some(format!("Edge {v}"))
+    } else if let Some(v) = extract_product_major(&cleaned, "OPR/") {
+        Some(format!("Opera {v}"))
+    } else if let Some(v) = extract_product_major(&cleaned, "Firefox/")
+        .or_else(|| extract_product_major(&cleaned, "FxiOS/"))
+    {
+        Some(format!("Firefox {v}"))
+    } else if let Some(v) = extract_product_major(&cleaned, "Chrome/")
+        .or_else(|| extract_product_major(&cleaned, "CriOS/"))
+    {
+        Some(format!("Chrome {v}"))
+    } else if cleaned.contains("Safari/") {
+        if let Some(v) = extract_product_major(&cleaned, "Version/") {
+            Some(format!("Safari {v}"))
+        } else {
+            Some("Safari".to_owned())
+        }
+    } else if let Some(v) = extract_product_version(&cleaned, "curl/") {
+        Some(format!("curl {v}"))
+    } else {
+        extract_product_version(&cleaned, "unbak-cli/").map(|v| format!("unbak-cli {v}"))
+    };
+
+    let os = if cleaned.contains("iPhone") || cleaned.contains("iPad") {
+        Some("iOS")
+    } else if cleaned.contains("Android") {
+        Some("Android")
+    } else if cleaned.contains("Windows") {
+        Some("Windows")
+    } else if cleaned.contains("Macintosh") || cleaned.contains("Mac OS X") {
+        Some("macOS")
+    } else if cleaned.contains("Ubuntu") {
+        Some("Ubuntu Linux")
+    } else if cleaned.contains("Linux") {
+        Some("Linux")
+    } else {
+        None
+    };
+
+    let summary = match (browser, os) {
+        (Some(b), Some(o)) => format!("{b} on {o}"),
+        (Some(b), None) => b,
+        (None, Some(o)) => format!("Browser on {o}"),
+        (None, None) => cleaned,
+    };
+
+    sanitize_header_text(&summary, MAX_SESSION_DEVICE_LEN)
+}
+
+/// Validate, bound, and canonicalize a client IP address string (returns `None` if invalid).
+#[must_use]
+pub fn sanitize_client_ip(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let first_hop = raw.split(',').next()?.trim();
+    if first_hop.is_empty() || first_hop.len() > MAX_SESSION_CLIENT_IP_LEN {
+        return None;
+    }
+    if first_hop.chars().any(char::is_control) {
+        return None;
+    }
+    if let Ok(ip) = first_hop.parse::<std::net::IpAddr>() {
+        return Some(ip.to_string());
+    }
+    if let Ok(sock) = first_hop.parse::<std::net::SocketAddr>() {
+        return Some(sock.ip().to_string());
+    }
+    let unbracketed = first_hop
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'));
+    if let Some(inner) = unbracketed
+        && let Ok(ip) = inner.parse::<std::net::IpAddr>()
+    {
+        return Some(ip.to_string());
+    }
+    None
+}
+
 /// Validate and normalize optional permission-subset `scopes` for a personal API token.
 ///
 /// - `None` returns `Ok(None)` (legacy/unscoped full live-permission inheritance).
@@ -1515,8 +1692,8 @@ pub trait MetadataStore: Send + Sync {
         password: ZeroizingSecret,
     ) -> Result<UserProfile>;
 
-    /// Look up the user associated with a SHA-256 hashed bearer token.
-    async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<UserProfile>;
+    /// Look up the user and token metadata associated with a SHA-256 hashed bearer token.
+    async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<AuthenticatedToken>;
 
     /// List all registered source connections.
     async fn list_connections(&self) -> Result<Vec<Connection>>;
@@ -2044,10 +2221,18 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<BulkPipelineScheduleResponse>;
 
     /// Evaluate all due scheduled pipelines at `now`, enforcing approved-policy governance,
-    /// schema-drift gates, and single-active-run overlap protection, and return the recorded
-    /// outcomes.
+    /// schema-drift gates, pre-run freshness discovery gating, and single-active-run overlap
+    /// protection, and return the recorded outcomes.
     async fn evaluate_scheduled_pipelines(
         &self,
+        now: Timestamp,
+    ) -> Result<Vec<ScheduledTickOutcome>>;
+
+    /// Immediately resolve any scheduled pipelines deferred on `job_id` once that discovery job
+    /// reaches a terminal state (`completed`, `failed`, or `cancelled`).
+    async fn resolve_deferred_pipelines_for_discovery_job(
+        &self,
+        job_id: Uuid,
         now: Timestamp,
     ) -> Result<Vec<ScheduledTickOutcome>>;
 
@@ -2238,7 +2423,55 @@ pub trait MetadataStore: Send + Sync {
         user_id: Uuid,
         name: &str,
         expires_at: Timestamp,
+    ) -> Result<ZeroizingSecret> {
+        self.mint_pqc_session_token_with_metadata(
+            user_id,
+            name,
+            expires_at,
+            SessionClientMetadata::default(),
+        )
+        .await
+    }
+
+    /// Mint and persist an `ML-DSA-65` signed interactive session token (`unbak_pqt_...`) with
+    /// sanitized client device and IP metadata for self-service session inventory.
+    async fn mint_pqc_session_token_with_metadata(
+        &self,
+        user_id: Uuid,
+        name: &str,
+        expires_at: Timestamp,
+        metadata: SessionClientMetadata,
     ) -> Result<ZeroizingSecret>;
+
+    /// List active interactive sessions owned by `user_id` (excluding personal API tokens),
+    /// flagging the session matching `current_token_hash` with `is_current: true`.
+    ///
+    /// Never returns raw bearer tokens or SHA-256 token hashes.
+    async fn list_user_sessions(
+        &self,
+        user_id: Uuid,
+        current_token_hash: &[u8; 32],
+    ) -> Result<Vec<ActiveSessionSummary>>;
+
+    /// Revoke a single active interactive session owned by `actor` without affecting other
+    /// sessions or personal API tokens, appending a signed `auth.session_revoked` audit entry.
+    ///
+    /// Returns [`ServerError::NotFound`] if `session_id` does not exist, has expired, belongs to
+    /// another user, or refers to a personal API token.
+    async fn revoke_user_session(
+        &self,
+        actor: &AuthUser,
+        session_id: Uuid,
+    ) -> Result<RevokeSessionResponse>;
+
+    /// Revoke all active interactive sessions owned by `actor` except `current_token_hash`,
+    /// preserving personal API tokens, and append a signed `auth.sessions_revoked_other` audit
+    /// entry.
+    async fn logout_other_sessions(
+        &self,
+        actor: &AuthUser,
+        current_token_hash: &[u8; 32],
+    ) -> Result<LogoutOtherSessionsResponse>;
 
     /// Mint and persist a named personal `ML-DSA-65` API token (`unbak_pqt_...`) for `actor`,
     /// enforcing the per-user active token cap ([`MAX_ACTIVE_API_TOKENS_PER_USER`]) and recording
@@ -2896,36 +3129,61 @@ pub(crate) fn validate_policy_definition_with_lookup(
     }
 
     if let Some(ref sub) = definition.subsetting {
-        if !(1..=100).contains(&sub.sample_percent) {
-            return Err(ServerError::Validation(format!(
-                "subsetting sample_percent must be between 1 and 100 (got {})",
-                sub.sample_percent
-            )));
+        if sub.targets.is_empty() {
+            return Err(ServerError::Validation(
+                "subsetting targets must be non-empty".to_owned(),
+            ));
         }
         if sub.seed_ref.trim().is_empty() {
             return Err(ServerError::Validation(
                 "subsetting seed_ref must be non-empty".to_owned(),
             ));
         }
-        if sub.target_schema.trim().is_empty() || sub.target_table.trim().is_empty() {
-            return Err(ServerError::Validation(
-                "subsetting target_schema and target_table must be non-empty".to_owned(),
-            ));
-        }
-        let target_key = format!("{}.{}", sub.target_schema, sub.target_table);
-        let Some(target_rule) = definition
-            .tables
-            .iter()
-            .find(|t| t.schema_name == sub.target_schema && t.table_name == sub.target_table)
-        else {
-            return Err(ServerError::Validation(format!(
-                "subsetting target table `{target_key}` must be selected in the policy"
-            )));
-        };
-        if target_rule.mode == crate::models::TableMode::Truncate {
-            return Err(ServerError::Validation(format!(
-                "subsetting target table `{target_key}` cannot use `truncate` mode"
-            )));
+        let mut seen_targets: BTreeSet<String> = BTreeSet::new();
+        for target in &sub.targets {
+            if !(1..=100).contains(&target.sample_percent) {
+                return Err(ServerError::Validation(format!(
+                    "subsetting sample_percent must be between 1 and 100 (got {})",
+                    target.sample_percent
+                )));
+            }
+            if target.target_schema.trim().is_empty() || target.target_table.trim().is_empty() {
+                return Err(ServerError::Validation(
+                    "subsetting target_schema and target_table must be non-empty".to_owned(),
+                ));
+            }
+            let target_key = format!("{}.{}", target.target_schema, target.target_table);
+            if !seen_targets.insert(target_key.clone()) {
+                return Err(ServerError::Validation(format!(
+                    "duplicate subsetting target table `{target_key}`"
+                )));
+            }
+            let Some(target_rule) = definition.tables.iter().find(|t| {
+                t.schema_name == target.target_schema && t.table_name == target.target_table
+            }) else {
+                return Err(ServerError::Validation(format!(
+                    "subsetting target table `{target_key}` must be selected in the policy"
+                )));
+            };
+            if target_rule.mode == crate::models::TableMode::Truncate {
+                return Err(ServerError::Validation(format!(
+                    "subsetting target table `{target_key}` cannot use `truncate` mode"
+                )));
+            }
+            if target_rule.mode == crate::models::TableMode::PreserveDestination {
+                return Err(ServerError::Validation(format!(
+                    "subsetting target table `{target_key}` cannot use `preserve_destination` mode"
+                )));
+            }
+            if let Some(raw_pred) = target.root_predicate.as_deref().map(str::trim)
+                && !raw_pred.is_empty()
+            {
+                unbak_policy::RowPredicate::parse(raw_pred).map_err(|err| {
+                    ServerError::Validation(format!(
+                        "invalid subsetting root_predicate for `{target_key}`: {err}"
+                    ))
+                })?;
+            }
         }
         for edge in &sub.cycle_break_edges {
             if edge.from_schema.trim().is_empty()
@@ -3008,146 +3266,73 @@ pub fn validate_transform_params(
     effective_label: Option<ClassificationLabel>,
     target_desc: &str,
 ) -> Result<()> {
-    let has_redact = params.mask_char.is_some() || params.keep_last.is_some();
-    let has_tokenize = params.format_preserving.is_some();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ParamGroup {
+        Redact,
+        Tokenize,
+        Fake,
+        DateShift,
+        Generalize,
+        Cast,
+        SemiStructured,
+    }
+
+    let allowed_group = match action {
+        ColumnAction::Keep | ColumnAction::Drop | ColumnAction::Null => None,
+        ColumnAction::Redact => Some(ParamGroup::Redact),
+        ColumnAction::Tokenize => Some(ParamGroup::Tokenize),
+        ColumnAction::Fake => Some(ParamGroup::Fake),
+        ColumnAction::DateShift => Some(ParamGroup::DateShift),
+        ColumnAction::Generalize => Some(ParamGroup::Generalize),
+        ColumnAction::Cast => Some(ParamGroup::Cast),
+        ColumnAction::JsonMask | ColumnAction::XmlMask => Some(ParamGroup::SemiStructured),
+    };
+
     let fake_field = match (params.kind.is_some(), params.link_group.is_some()) {
         (true, true) => Some("kind/link_group"),
         (true, false) => Some("kind"),
         (false, true) => Some("link_group"),
         (false, false) => None,
     };
-    let has_date_shift = params.max_days.is_some() || params.generalize_over_89.is_some();
-    let has_generalize = params.mode.is_some();
-    let has_cast = params.target_type.is_some();
-    let has_semi_structured = params.path_rules.is_some() || params.on_parse_error.is_some();
+    let set_groups: [(ParamGroup, Option<&'static str>); 7] = [
+        (
+            ParamGroup::Redact,
+            (params.mask_char.is_some() || params.keep_last.is_some())
+                .then_some("mask_char/keep_last"),
+        ),
+        (
+            ParamGroup::Tokenize,
+            params
+                .format_preserving
+                .is_some()
+                .then_some("format_preserving"),
+        ),
+        (ParamGroup::Fake, fake_field),
+        (
+            ParamGroup::DateShift,
+            (params.max_days.is_some() || params.generalize_over_89.is_some())
+                .then_some("max_days/generalize_over_89"),
+        ),
+        (
+            ParamGroup::Generalize,
+            params.mode.is_some().then_some("mode"),
+        ),
+        (
+            ParamGroup::Cast,
+            params.target_type.is_some().then_some("target_type"),
+        ),
+        (
+            ParamGroup::SemiStructured,
+            (params.path_rules.is_some() || params.on_parse_error.is_some())
+                .then_some("path_rules/on_parse_error"),
+        ),
+    ];
 
-    let wrong_field = match action {
-        ColumnAction::Keep | ColumnAction::Drop | ColumnAction::Null => {
-            if !params.is_empty() {
-                Some("transform_params")
-            } else {
-                None
-            }
-        }
-        ColumnAction::Redact => {
-            if has_tokenize {
-                Some("format_preserving")
-            } else if fake_field.is_some() {
-                fake_field
-            } else if has_date_shift {
-                Some("max_days/generalize_over_89")
-            } else if has_generalize {
-                Some("mode")
-            } else if has_cast {
-                Some("target_type")
-            } else if has_semi_structured {
-                Some("path_rules/on_parse_error")
-            } else {
-                None
-            }
-        }
-        ColumnAction::Tokenize => {
-            if has_redact {
-                Some("mask_char/keep_last")
-            } else if fake_field.is_some() {
-                fake_field
-            } else if has_date_shift {
-                Some("max_days/generalize_over_89")
-            } else if has_generalize {
-                Some("mode")
-            } else if has_cast {
-                Some("target_type")
-            } else if has_semi_structured {
-                Some("path_rules/on_parse_error")
-            } else {
-                None
-            }
-        }
-        ColumnAction::Fake => {
-            if has_redact {
-                Some("mask_char/keep_last")
-            } else if has_tokenize {
-                Some("format_preserving")
-            } else if has_date_shift {
-                Some("max_days/generalize_over_89")
-            } else if has_generalize {
-                Some("mode")
-            } else if has_cast {
-                Some("target_type")
-            } else if has_semi_structured {
-                Some("path_rules/on_parse_error")
-            } else {
-                None
-            }
-        }
-        ColumnAction::DateShift => {
-            if has_redact {
-                Some("mask_char/keep_last")
-            } else if has_tokenize {
-                Some("format_preserving")
-            } else if fake_field.is_some() {
-                fake_field
-            } else if has_generalize {
-                Some("mode")
-            } else if has_cast {
-                Some("target_type")
-            } else if has_semi_structured {
-                Some("path_rules/on_parse_error")
-            } else {
-                None
-            }
-        }
-        ColumnAction::Generalize => {
-            if has_redact {
-                Some("mask_char/keep_last")
-            } else if has_tokenize {
-                Some("format_preserving")
-            } else if fake_field.is_some() {
-                fake_field
-            } else if has_date_shift {
-                Some("max_days/generalize_over_89")
-            } else if has_cast {
-                Some("target_type")
-            } else if has_semi_structured {
-                Some("path_rules/on_parse_error")
-            } else {
-                None
-            }
-        }
-        ColumnAction::Cast => {
-            if has_redact {
-                Some("mask_char/keep_last")
-            } else if has_tokenize {
-                Some("format_preserving")
-            } else if fake_field.is_some() {
-                fake_field
-            } else if has_date_shift {
-                Some("max_days/generalize_over_89")
-            } else if has_generalize {
-                Some("mode")
-            } else if has_semi_structured {
-                Some("path_rules/on_parse_error")
-            } else {
-                None
-            }
-        }
-        ColumnAction::JsonMask | ColumnAction::XmlMask => {
-            if has_redact {
-                Some("mask_char/keep_last")
-            } else if has_tokenize {
-                Some("format_preserving")
-            } else if fake_field.is_some() {
-                fake_field
-            } else if has_date_shift {
-                Some("max_days/generalize_over_89")
-            } else if has_generalize {
-                Some("mode")
-            } else if has_cast {
-                Some("target_type")
-            } else {
-                None
-            }
-        }
+    let wrong_field = match allowed_group {
+        None => (!params.is_empty()).then_some("transform_params"),
+        Some(allowed) => set_groups
+            .into_iter()
+            .find_map(|(group, field)| if group != allowed { field } else { None }),
     };
 
     if let Some(field) = wrong_field {
@@ -3776,6 +3961,141 @@ fn validate_mssql_bak_location(
     Ok(())
 }
 
+/// Maximum accepted byte length for a PEM CA certificate bundle in `config.ca_certificate`
+/// (256 KiB).
+const MAX_CA_CERTIFICATE_PEM_BYTES: usize = 256 * 1024;
+
+/// Extract the optional `tls_client_secret_id` UUID from a connector config JSON object.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if `tls_client_secret_id` is present and not a valid UUID
+/// string (or `null` / empty string).
+pub fn extract_tls_client_secret_id(config: &serde_json::Value) -> Result<Option<Uuid>> {
+    let Some(obj) = config.as_object() else {
+        return Ok(None);
+    };
+    let Some(val) = obj.get("tls_client_secret_id") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = val.as_str() else {
+        return Err(ServerError::Validation(
+            "postgres config `tls_client_secret_id` must be a UUID string".to_owned(),
+        ));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Uuid::parse_str(trimmed).map(Some).map_err(|_| {
+        ServerError::Validation(
+            "postgres config `tls_client_secret_id` must be a valid UUID".to_owned(),
+        )
+    })
+}
+
+/// Validate a PEM-encoded X.509 CA certificate (or multi-certificate CA bundle) supplied in
+/// `config.ca_certificate`.
+///
+/// Enforces ADR 0008 by rejecting any private key PEM block (`BEGIN ... PRIVATE KEY`) pasted into
+/// the public CA certificate field, and ensures at least one valid Base64-encoded ASN.1 SEQUENCE
+/// `CERTIFICATE` PEM block is present.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the PEM string is empty, exceeds 256 KiB, contains a
+/// private key or non-certificate PEM block, or has malformed PEM/Base64/DER encoding.
+pub fn validate_pem_ca_certificate(pem: &str) -> Result<()> {
+    use base64::Engine as _;
+
+    if pem.len() > MAX_CA_CERTIFICATE_PEM_BYTES {
+        return Err(ServerError::Validation(format!(
+            "`ca_certificate` exceeds the maximum allowed size of {MAX_CA_CERTIFICATE_PEM_BYTES} bytes"
+        )));
+    }
+    let trimmed = pem.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(
+            "`ca_certificate` must be a non-empty PEM-encoded X.509 certificate".to_owned(),
+        ));
+    }
+
+    let mut cert_count: usize = 0;
+    let mut in_cert = false;
+    let mut b64_buf = String::new();
+
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("-----BEGIN ") && line.ends_with("-----") {
+            if in_cert {
+                return Err(ServerError::Validation(
+                    "`ca_certificate` contains a nested or unclosed PEM block".to_owned(),
+                ));
+            }
+            let upper = line.to_ascii_uppercase();
+            if upper.contains("PRIVATE KEY") {
+                return Err(ServerError::Validation(
+                    "`ca_certificate` must not contain private key PEM blocks; store client keys in Keys & Secrets with purpose `tls_client_cert` (ADR 0008)"
+                        .to_owned(),
+                ));
+            }
+            if line != "-----BEGIN CERTIFICATE-----" {
+                return Err(ServerError::Validation(
+                    "`ca_certificate` must contain only `-----BEGIN CERTIFICATE-----` PEM blocks"
+                        .to_owned(),
+                ));
+            }
+            in_cert = true;
+            b64_buf.clear();
+        } else if line.starts_with("-----END ") && line.ends_with("-----") {
+            if !in_cert || line != "-----END CERTIFICATE-----" {
+                return Err(ServerError::Validation(
+                    "`ca_certificate` has a mismatched or unexpected PEM footer".to_owned(),
+                ));
+            }
+            if b64_buf.is_empty() {
+                return Err(ServerError::Validation(
+                    "`ca_certificate` contains an empty PEM certificate block".to_owned(),
+                ));
+            }
+            let der = base64::engine::general_purpose::STANDARD
+                .decode(&b64_buf)
+                .map_err(|_| {
+                    ServerError::Validation(
+                        "`ca_certificate` contains invalid Base64 data in a PEM certificate block"
+                            .to_owned(),
+                    )
+                })?;
+            // Valid X.509 DER certificates always begin with ASN.1 SEQUENCE tag 0x30.
+            if der.len() < 4 || der.first().copied() != Some(0x30) {
+                return Err(ServerError::Validation(
+                    "`ca_certificate` PEM block does not contain a valid DER X.509 certificate"
+                        .to_owned(),
+                ));
+            }
+            cert_count += 1;
+            in_cert = false;
+            b64_buf.clear();
+        } else if in_cert {
+            b64_buf.push_str(line);
+        }
+    }
+
+    if in_cert {
+        return Err(ServerError::Validation(
+            "`ca_certificate` has an unclosed `-----BEGIN CERTIFICATE-----` PEM block".to_owned(),
+        ));
+    }
+    if cert_count == 0 {
+        return Err(ServerError::Validation(
+            "`ca_certificate` must contain at least one `-----BEGIN CERTIFICATE-----` PEM block"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate connector-specific configuration fields before persisting a source connection.
 ///
 /// For `mssql-bak` connections, validates `config.uri` and `config.path` (when present) by
@@ -3783,20 +4103,38 @@ fn validate_mssql_bak_location(
 /// `file://` URIs and redundant slashes), unexpected URI schemes, and arbitrary absolute host
 /// paths outside `allowed_backup_prefix`.
 ///
+/// For `postgres` connections, validates optional `config.ca_certificate` (rejecting private key
+/// PEM blocks and malformed PEM) and optional `config.tls_client_secret_id` (valid UUID).
+///
 /// # Errors
-/// Returns [`ServerError::Validation`] if any `mssql-bak` location field violates confinement or
-/// syntax rules.
+/// Returns [`ServerError::Validation`] if any connector field violates confinement, PEM, or syntax
+/// rules.
 pub fn validate_connection_config(
     kind: &str,
     config: &serde_json::Value,
     allowed_backup_prefix: Option<&Path>,
 ) -> Result<()> {
-    if kind.trim() != "mssql-bak" {
-        return Ok(());
-    }
+    let trimmed_kind = kind.trim();
     let Some(obj) = config.as_object() else {
         return Ok(());
     };
+    if trimmed_kind == "postgres" {
+        if let Some(ca_val) = obj.get("ca_certificate")
+            && !ca_val.is_null()
+        {
+            let Some(ca_str) = ca_val.as_str() else {
+                return Err(ServerError::Validation(
+                    "postgres config `ca_certificate` must be a PEM string".to_owned(),
+                ));
+            };
+            validate_pem_ca_certificate(ca_str)?;
+        }
+        let _ = extract_tls_client_secret_id(config)?;
+        return Ok(());
+    }
+    if trimmed_kind != "mssql-bak" {
+        return Ok(());
+    }
     for key in ["uri", "backup_uri", "backup_path", "path"] {
         if let Some(val) = obj.get(key) {
             if val.is_null() {
@@ -3816,6 +4154,9 @@ pub fn validate_connection_config(
 /// Recursively reject credential-like field names inside non-secret JSON configuration objects
 /// (`Connection.config` and `SinkRecord.config`), enforcing ADR 0008 `secret_id` indirection.
 ///
+/// Permits top-level `tls_client_secret_id` solely when it holds `null` or a UUID secret reference
+/// (never raw key material), and rejects private-key PEM blocks pasted into `ca_certificate`.
+///
 /// # Errors
 /// Returns [`ServerError::Validation`] naming only the disallowed key path (never its value).
 pub fn reject_credential_keys_in_config(config: &serde_json::Value) -> Result<()> {
@@ -3824,6 +4165,19 @@ pub fn reject_credential_keys_in_config(config: &serde_json::Value) -> Result<()
             serde_json::Value::Object(map) => {
                 for (key, child) in map {
                     let normalized = key.to_ascii_lowercase().replace('-', "_");
+                    if path.is_empty() && normalized == "tls_client_secret_id" {
+                        let is_valid_ref = match child {
+                            serde_json::Value::Null => true,
+                            serde_json::Value::String(s) => {
+                                let t = s.trim();
+                                t.is_empty() || Uuid::parse_str(t).is_ok()
+                            }
+                            _ => false,
+                        };
+                        if is_valid_ref {
+                            continue;
+                        }
+                    }
                     if FORBIDDEN_CONFIG_CREDENTIAL_TOKENS
                         .iter()
                         .any(|tok| normalized.contains(tok))
@@ -3836,6 +4190,18 @@ pub fn reject_credential_keys_in_config(config: &serde_json::Value) -> Result<()
                         return Err(ServerError::Validation(format!(
                             "config key `{key_path}` appears to hold credentials; store credentials in `secrets` and reference via `secret_id` (ADR 0008)"
                         )));
+                    }
+                    if path.is_empty()
+                        && normalized == "ca_certificate"
+                        && let serde_json::Value::String(s) = child
+                    {
+                        let upper = s.to_ascii_uppercase();
+                        if upper.contains("-----BEGIN") && upper.contains("PRIVATE KEY") {
+                            return Err(ServerError::Validation(
+                                "config key `ca_certificate` must not contain private key PEM blocks; store client keys in `secrets` with purpose `tls_client_cert` (ADR 0008)"
+                                    .to_owned(),
+                            ));
+                        }
                     }
                     let next_path = if path.is_empty() {
                         key.clone()
@@ -5679,10 +6045,12 @@ mod tests {
                     },
                 ],
                 subsetting: Some(PolicySubsettingConfig {
-                    target_schema: "dbo".to_owned(),
-                    target_table: "customers".to_owned(),
-                    sample_percent: 10,
-                    root_predicate: None,
+                    targets: vec![crate::models::PolicySubsetTarget {
+                        target_schema: "dbo".to_owned(),
+                        target_table: "customers".to_owned(),
+                        sample_percent: 10,
+                        root_predicate: None,
+                    }],
                     seed_ref: "staging-seed".to_owned(),
                     lookup_mode: LookupTableMode::Full,
                     cycle_break_edges: vec![],
@@ -5691,23 +6059,68 @@ mod tests {
             };
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_ok());
 
-            sub_def.subsetting.as_mut().unwrap().sample_percent = 0;
+            sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = 0;
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
-            sub_def.subsetting.as_mut().unwrap().sample_percent = 101;
+            sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = 101;
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
-            sub_def.subsetting.as_mut().unwrap().sample_percent = 10;
+            sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = 10;
 
             sub_def.subsetting.as_mut().unwrap().seed_ref = "   ".to_owned();
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
             sub_def.subsetting.as_mut().unwrap().seed_ref = "staging-seed".to_owned();
 
-            sub_def.subsetting.as_mut().unwrap().target_table = "audit_logs".to_owned();
+            sub_def.subsetting.as_mut().unwrap().targets[0].target_table = "audit_logs".to_owned();
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
 
-            sub_def.subsetting.as_mut().unwrap().target_table = "missing".to_owned();
+            // PreserveDestination is valid on non-root tables and rejected as a subsetting target.
+            sub_def.tables[1].mode = TableMode::PreserveDestination;
+            sub_def.subsetting.as_mut().unwrap().targets[0].target_table = "customers".to_owned();
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_ok());
+
+            sub_def.subsetting.as_mut().unwrap().targets[0].target_table = "audit_logs".to_owned();
+            let err = validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def)
+                .expect_err("preserve_destination root must fail validation");
+            assert!(err.to_string().contains("preserve_destination"));
+            sub_def.tables[1].mode = TableMode::DeIdentify;
+
+            sub_def.subsetting.as_mut().unwrap().targets[0].target_table = "missing".to_owned();
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
 
-            sub_def.subsetting.as_mut().unwrap().target_table = "customers".to_owned();
+            sub_def.subsetting.as_mut().unwrap().targets[0].target_table = "customers".to_owned();
+
+            // Duplicate target table must be rejected.
+            let dup = sub_def.subsetting.as_ref().unwrap().targets[0].clone();
+            sub_def.subsetting.as_mut().unwrap().targets.push(dup);
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
+            sub_def.subsetting.as_mut().unwrap().targets.pop();
+
+            // Empty targets must be rejected.
+            let saved_target = sub_def.subsetting.as_mut().unwrap().targets.pop().unwrap();
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
+            sub_def
+                .subsetting
+                .as_mut()
+                .unwrap()
+                .targets
+                .push(saved_target);
+
+            // Legacy single-target JSON payload must deserialize and pass validation.
+            let legacy_sub: PolicySubsettingConfig = serde_json::from_value(serde_json::json!({
+                "target_schema": "dbo",
+                "target_table": "customers",
+                "sample_percent": 10,
+                "root_predicate": "id > 0",
+                "seed_ref": "staging-seed",
+                "lookup_mode": "full"
+            }))
+            .expect("legacy payload deserializes");
+            assert_eq!(legacy_sub.targets.len(), 1);
+            assert_eq!(legacy_sub.targets[0].target_table, "customers");
+            assert_eq!(
+                legacy_sub.targets[0].root_predicate.as_deref(),
+                Some("id > 0")
+            );
+
             sub_def
                 .subsetting
                 .as_mut()
@@ -7482,6 +7895,313 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "validation error: lower-env policy forbids `keep` sub-rule in `json_mask` on free_text_possible_phi column `public.events.payload` path_rules[0]"
+        );
+    }
+
+    fn sample_group_params() -> Vec<(ColumnAction, &'static str, crate::models::TransformParams)> {
+        use crate::models::{LogicalTypeParam, ParseErrorFallback, PathRuleParam, TransformParams};
+        use unbak_policy::{FakeKind, GeneralizeMode};
+
+        vec![
+            (
+                ColumnAction::Redact,
+                "mask_char/keep_last",
+                TransformParams {
+                    mask_char: Some("*".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::Redact,
+                "mask_char/keep_last",
+                TransformParams {
+                    keep_last: Some(2),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::Tokenize,
+                "format_preserving",
+                TransformParams {
+                    format_preserving: Some(true),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::Fake,
+                "kind",
+                TransformParams {
+                    kind: Some(FakeKind::FirstName),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::Fake,
+                "link_group",
+                TransformParams {
+                    link_group: Some("person".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::Fake,
+                "kind/link_group",
+                TransformParams {
+                    kind: Some(FakeKind::FirstName),
+                    link_group: Some("person".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::DateShift,
+                "max_days/generalize_over_89",
+                TransformParams {
+                    max_days: Some(30),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::DateShift,
+                "max_days/generalize_over_89",
+                TransformParams {
+                    generalize_over_89: Some(true),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::Generalize,
+                "mode",
+                TransformParams {
+                    mode: Some(GeneralizeMode::YearOnly),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::Cast,
+                "target_type",
+                TransformParams {
+                    target_type: Some(LogicalTypeParam::Utf8),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::JsonMask,
+                "path_rules/on_parse_error",
+                TransformParams {
+                    path_rules: Some(vec![PathRuleParam {
+                        path: "$.field".to_owned(),
+                        action: ColumnAction::Null,
+                        key_name: None,
+                        transform_params: None,
+                    }]),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::JsonMask,
+                "path_rules/on_parse_error",
+                TransformParams {
+                    on_parse_error: Some(ParseErrorFallback::Null),
+                    ..Default::default()
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn validate_transform_params_rejects_any_param_for_parameterless_actions() {
+        use crate::models::TransformParams;
+
+        let parameterless = [ColumnAction::Keep, ColumnAction::Drop, ColumnAction::Null];
+        let samples = sample_group_params();
+
+        for action in parameterless {
+            validate_transform_params(
+                action,
+                &TransformParams::default(),
+                None,
+                None,
+                "column `public.t.c`",
+            )
+            .expect("empty params should succeed for parameterless action");
+
+            for (_, _, params) in &samples {
+                let err =
+                    validate_transform_params(action, params, None, None, "column `public.t.c`")
+                        .expect_err("non-empty params should be rejected for parameterless action");
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "validation error: column `public.t.c` sets `transform_params`, which is not valid for action `{}`",
+                        action.as_str()
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_transform_params_rejects_every_cross_action_pair_and_fake_labels() {
+        let parameterized_actions = [
+            ColumnAction::Redact,
+            ColumnAction::Tokenize,
+            ColumnAction::Fake,
+            ColumnAction::DateShift,
+            ColumnAction::Generalize,
+            ColumnAction::Cast,
+            ColumnAction::JsonMask,
+            ColumnAction::XmlMask,
+        ];
+        let samples = sample_group_params();
+
+        let same_group = |a: ColumnAction, b: ColumnAction| {
+            a == b
+                || matches!(
+                    (a, b),
+                    (ColumnAction::JsonMask, ColumnAction::XmlMask)
+                        | (ColumnAction::XmlMask, ColumnAction::JsonMask)
+                )
+        };
+
+        for action in parameterized_actions {
+            for (owner_action, expected_label, params) in &samples {
+                if same_group(action, *owner_action) {
+                    continue;
+                }
+                let err =
+                    validate_transform_params(action, params, None, None, "column `public.t.c`")
+                        .expect_err("cross-action parameter should be rejected");
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "validation error: column `public.t.c` sets `{expected_label}`, which is not valid for action `{}`",
+                        action.as_str()
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_transform_params_preserves_multi_field_precedence_order() {
+        use crate::models::{LogicalTypeParam, ParseErrorFallback, PathRuleParam, TransformParams};
+        use unbak_policy::{FakeKind, GeneralizeMode};
+
+        let all_set = TransformParams {
+            mask_char: Some("*".to_owned()),
+            keep_last: Some(2),
+            format_preserving: Some(true),
+            kind: Some(FakeKind::FirstName),
+            link_group: Some("person".to_owned()),
+            max_days: Some(30),
+            generalize_over_89: Some(true),
+            mode: Some(GeneralizeMode::YearOnly),
+            target_type: Some(LogicalTypeParam::Utf8),
+            path_rules: Some(vec![PathRuleParam {
+                path: "$.field".to_owned(),
+                action: ColumnAction::Null,
+                key_name: None,
+                transform_params: None,
+            }]),
+            on_parse_error: Some(ParseErrorFallback::Null),
+        };
+
+        // For JsonMask, peel off each preceding disallowed group in exact precedence order.
+        let mut params = all_set.clone();
+        let expected_sequence = [
+            "mask_char/keep_last",
+            "format_preserving",
+            "kind/link_group",
+            "kind",
+            "link_group",
+            "max_days/generalize_over_89",
+            "mode",
+            "target_type",
+        ];
+
+        for expected_label in expected_sequence {
+            let err = validate_transform_params(
+                ColumnAction::JsonMask,
+                &params,
+                None,
+                None,
+                "column `public.t.c`",
+            )
+            .expect_err("disallowed parameter should be rejected in precedence order");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "validation error: column `public.t.c` sets `{expected_label}`, which is not valid for action `json_mask`"
+                )
+            );
+
+            match expected_label {
+                "mask_char/keep_last" => {
+                    params.mask_char = None;
+                    params.keep_last = None;
+                }
+                "format_preserving" => {
+                    params.format_preserving = None;
+                }
+                "kind/link_group" => {
+                    params.link_group = None;
+                }
+                "kind" => {
+                    params.kind = None;
+                    params.link_group = Some("person".to_owned());
+                }
+                "link_group" => {
+                    params.link_group = None;
+                }
+                "max_days/generalize_over_89" => {
+                    params.max_days = None;
+                    params.generalize_over_89 = None;
+                }
+                "mode" => {
+                    params.mode = None;
+                }
+                "target_type" => {
+                    params.target_type = None;
+                }
+                other => panic!("unexpected label {other}"),
+            }
+        }
+
+        // Once only semi-structured fields remain, JsonMask succeeds.
+        validate_transform_params(
+            ColumnAction::JsonMask,
+            &params,
+            None,
+            None,
+            "column `public.t.c`",
+        )
+        .expect("json_mask should succeed once only semi-structured fields remain");
+
+        // For Redact, its own group is skipped so Tokenize wins first, and SemiStructured is last.
+        let err = validate_transform_params(
+            ColumnAction::Redact,
+            &all_set,
+            None,
+            None,
+            "column `public.t.c`",
+        )
+        .expect_err("redact should skip its own group and report format_preserving first");
+        assert_eq!(
+            err.to_string(),
+            "validation error: column `public.t.c` sets `format_preserving`, which is not valid for action `redact`"
+        );
+
+        let err = validate_transform_params(
+            ColumnAction::Redact,
+            &params,
+            None,
+            None,
+            "column `public.t.c`",
+        )
+        .expect_err("redact should report path_rules/on_parse_error when only semi-structured fields remain");
+        assert_eq!(
+            err.to_string(),
+            "validation error: column `public.t.c` sets `path_rules/on_parse_error`, which is not valid for action `redact`"
         );
     }
 }

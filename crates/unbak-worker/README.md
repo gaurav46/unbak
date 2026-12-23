@@ -36,6 +36,14 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   pass compact kept-key sets across waves through a memory-bounded, disk-spilling `KeptKeyStore`,
   while tables configured with `TableMode::Truncate` skip `source.plan` and `source.read` entirely,
   preparing the sink with the exact compiled Arrow output schema and committing zero rows.
+- **Post-commit SQL script execution (`post_job.rs`, `runner.rs`):** `execute_post_job_scripts`
+  and `WorkerRunner::run_coordinated_pool_with_post_job_scripts` run enabled `PostJobScriptSpec`
+  scripts sequentially immediately after `Sink::commit` succeeds, observing `ctx.cancel()` and each
+  script's `timeout`, and sanitizing SQL errors via `unbak_core::sanitize_sql_error`. A failing
+  script never rolls back committed sink data: `PostJobFailurePolicy::FailRun` (`fail_run`) marks
+  the script `failed`, skips remaining scripts, and sets `PostJobExecutionSummary::failed = true`
+  while preserving `CommitInfo`, whereas `PostJobFailurePolicy::WarnContinue` (`warn_continue`)
+  records a sanitized warning, marks the script `warned`, and continues to subsequent scripts.
 - **Confined local `mssql-bak` discovery (`--allowed-backup-dir`, fail-closed):** local `mssql-bak`
   discovery fails closed unless `unbak-worker` is started with `--allowed-backup-dir`
   (`WorkerConfig::allowed_backup_dir`). Before reading, the worker rejects traversal (`..`,
@@ -77,9 +85,9 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   `/api/worker/probes/{job_id}/complete`, and `/api/worker/probes/{job_id}/fail`. KEK-wrapped
   `WrappedSecret` envelopes delivered by `unbak-server` are first validated against
   `ALLOWED_CREDENTIAL_SECRET_PURPOSES` (`connection_credential`, `sink_credential`, `backup_cert`,
-  `connection_auth`, `ssh_tunnel_credential`) via `is_allowed_credential_secret_purpose` (and
-  `is_allowed_ssh_tunnel_secret_purpose` for `wrapped_ssh_tunnel_secret`) in
-  `unwrap_lease_credentials`
+  `connection_auth`, `ssh_tunnel_credential`, `tls_client_cert`) via
+  `is_allowed_credential_secret_purpose` / `is_allowed_ssh_tunnel_secret_purpose` /
+  `is_allowed_tls_client_secret_purpose` in `unbak-server`, so `tokenization` or `kek` secrets
   (`crates/unbak-worker/src/probes.rs`) before KEK unwrapping — rejecting non-credential purposes
   (such as de-identification or signing keys) fail-closed — and then unwrapped locally via
   `--kek-file` (or the `UNBAK_KEK_FILE` environment fallback) into zeroizing `SecretBytes` buffers

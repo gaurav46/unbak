@@ -106,11 +106,11 @@ describe('useRun polling behavior with WebSocket connection state', () => {
 
     const { rerender, unmount } = render(
       <QueryClientProvider client={queryClient}>
-        <RealtimeConnectionContext.Provider
+        <RealtimeConnectionContext
           value={{ connectionState: 'connected', transportKind: 'direct-ws' }}
         >
           <ActiveRunProbe runId={runId} />
-        </RealtimeConnectionContext.Provider>
+        </RealtimeConnectionContext>
       </QueryClientProvider>,
     );
 
@@ -130,11 +130,11 @@ describe('useRun polling behavior with WebSocket connection state', () => {
     // Transition to 'reconnecting' -> polling resumes within one runPollIntervalMs (200 ms).
     rerender(
       <QueryClientProvider client={queryClient}>
-        <RealtimeConnectionContext.Provider
+        <RealtimeConnectionContext
           value={{ connectionState: 'reconnecting', transportKind: 'direct-ws' }}
         >
           <ActiveRunProbe runId={runId} />
-        </RealtimeConnectionContext.Provider>
+        </RealtimeConnectionContext>
       </QueryClientProvider>,
     );
 
@@ -147,11 +147,11 @@ describe('useRun polling behavior with WebSocket connection state', () => {
     const countBeforeDisconnect = getRunCount;
     rerender(
       <QueryClientProvider client={queryClient}>
-        <RealtimeConnectionContext.Provider
+        <RealtimeConnectionContext
           value={{ connectionState: 'disconnected', transportKind: 'direct-ws' }}
         >
           <ActiveRunProbe runId={runId} />
-        </RealtimeConnectionContext.Provider>
+        </RealtimeConnectionContext>
       </QueryClientProvider>,
     );
 
@@ -164,11 +164,11 @@ describe('useRun polling behavior with WebSocket connection state', () => {
     const countAtReconnect = getRunCount;
     rerender(
       <QueryClientProvider client={queryClient}>
-        <RealtimeConnectionContext.Provider
+        <RealtimeConnectionContext
           value={{ connectionState: 'connected', transportKind: 'direct-ws' }}
         >
           <ActiveRunProbe runId={runId} />
-        </RealtimeConnectionContext.Provider>
+        </RealtimeConnectionContext>
       </QueryClientProvider>,
     );
 
@@ -638,11 +638,11 @@ describe('useDiscoveryJobs polling behavior with WebSocket connection state', ()
 
     const { rerender, unmount } = render(
       <QueryClientProvider client={queryClient}>
-        <RealtimeConnectionContext.Provider
+        <RealtimeConnectionContext
           value={{ connectionState: 'connected', transportKind: 'direct-ws' }}
         >
           <ActiveDiscoveryJobsProbe connectionId={connectionId} />
-        </RealtimeConnectionContext.Provider>
+        </RealtimeConnectionContext>
       </QueryClientProvider>,
     );
 
@@ -661,11 +661,11 @@ describe('useDiscoveryJobs polling behavior with WebSocket connection state', ()
     // Transition to 'reconnecting' -> polling resumes at 1,500 ms.
     rerender(
       <QueryClientProvider client={queryClient}>
-        <RealtimeConnectionContext.Provider
+        <RealtimeConnectionContext
           value={{ connectionState: 'reconnecting', transportKind: 'direct-ws' }}
         >
           <ActiveDiscoveryJobsProbe connectionId={connectionId} />
-        </RealtimeConnectionContext.Provider>
+        </RealtimeConnectionContext>
       </QueryClientProvider>,
     );
 
@@ -678,11 +678,11 @@ describe('useDiscoveryJobs polling behavior with WebSocket connection state', ()
     const countBeforeDisconnect = getJobsCount;
     rerender(
       <QueryClientProvider client={queryClient}>
-        <RealtimeConnectionContext.Provider
+        <RealtimeConnectionContext
           value={{ connectionState: 'disconnected', transportKind: 'direct-ws' }}
         >
           <ActiveDiscoveryJobsProbe connectionId={connectionId} />
-        </RealtimeConnectionContext.Provider>
+        </RealtimeConnectionContext>
       </QueryClientProvider>,
     );
 
@@ -695,11 +695,11 @@ describe('useDiscoveryJobs polling behavior with WebSocket connection state', ()
     const countAtReconnect = getJobsCount;
     rerender(
       <QueryClientProvider client={queryClient}>
-        <RealtimeConnectionContext.Provider
+        <RealtimeConnectionContext
           value={{ connectionState: 'connected', transportKind: 'direct-ws' }}
         >
           <ActiveDiscoveryJobsProbe connectionId={connectionId} />
-        </RealtimeConnectionContext.Provider>
+        </RealtimeConnectionContext>
       </QueryClientProvider>,
     );
 
@@ -1473,11 +1473,11 @@ describe('bounded gcTime and keepPreviousData for search hooks', () => {
     });
     const wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={queryClient}>
-        <RealtimeConnectionContext.Provider
+        <RealtimeConnectionContext
           value={{ connectionState: 'connected', transportKind: 'direct-ws' }}
         >
           {children}
-        </RealtimeConnectionContext.Provider>
+        </RealtimeConnectionContext>
       </QueryClientProvider>
     );
 
@@ -1935,10 +1935,14 @@ describe('usePolicySubsetEstimate', () => {
               },
             ],
             subsetting: {
-              target_schema: 'dbo',
-              target_table: 'Patients',
-              sample_percent: 10,
-              root_predicate: null,
+              targets: [
+                {
+                  target_schema: 'dbo',
+                  target_table: 'Patients',
+                  sample_percent: 10,
+                  root_predicate: null,
+                },
+              ],
               seed_ref: 'seed-1',
               lookup_mode: 'full',
               cycle_break_edges: [],

@@ -123,6 +123,7 @@ fn make_lease(
         },
         wrapped_secret,
         wrapped_ssh_tunnel_secret: None,
+        wrapped_tls_secret: None,
     }
 }
 
@@ -1082,5 +1083,702 @@ async fn object_store_list_probe_rejects_query_fragment_and_invalid_buckets_with
     assert!(
         ok_resp.ok,
         "expected dotted S3 bucket name to succeed: {ok_resp:?}"
+    );
+}
+
+struct TempDirGuard(std::path::PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TestPki {
+    root_ca_pem: String,
+    inter_ca_pem: String,
+    bundle_ca_pem: String,
+    other_ca_pem: String,
+    server_loopback_cert_pem: String,
+    server_loopback_key_pem: String,
+    server_wrong_san_cert_pem: String,
+    server_wrong_san_key_pem: String,
+    client_cert_pem: String,
+    client_key_pem: String,
+    untrusted_client_cert_pem: String,
+    untrusted_client_key_pem: String,
+}
+
+fn run_openssl(dir: &std::path::Path, args: &[&str]) {
+    let output = std::process::Command::new("openssl")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run openssl");
+    assert!(
+        output.status.success(),
+        "openssl {:?} failed:\nstdout: {}\nstderr: {}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn generate_test_pki() -> TestPki {
+    let dir = std::env::temp_dir().join(format!("unbak-pg-tls-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create temp pki dir");
+    let _guard = TempDirGuard(dir.clone());
+
+    std::fs::write(
+        dir.join("ca.ext"),
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n",
+    )
+    .expect("write ca.ext");
+    std::fs::write(
+        dir.join("server_loopback.ext"),
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n",
+    )
+    .expect("write server_loopback.ext");
+    std::fs::write(
+        dir.join("server_wrong.ext"),
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:wrong-host.example\n",
+    )
+    .expect("write server_wrong.ext");
+    std::fs::write(
+        dir.join("client.ext"),
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n",
+    )
+    .expect("write client.ext");
+
+    // 1. Root CA
+    run_openssl(
+        &dir,
+        &[
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            "root.key",
+            "-out",
+            "root.crt",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=Unbak Test Root CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+    );
+
+    // 2. Intermediate CA signed by Root CA
+    run_openssl(
+        &dir,
+        &[
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            "inter.key",
+            "-out",
+            "inter.csr",
+            "-subj",
+            "/CN=Unbak Test Intermediate CA",
+        ],
+    );
+    run_openssl(
+        &dir,
+        &[
+            "x509",
+            "-req",
+            "-in",
+            "inter.csr",
+            "-CA",
+            "root.crt",
+            "-CAkey",
+            "root.key",
+            "-CAcreateserial",
+            "-out",
+            "inter.crt",
+            "-days",
+            "2",
+            "-extfile",
+            "ca.ext",
+        ],
+    );
+
+    // 3. Unrelated CA (for negative verification tests)
+    run_openssl(
+        &dir,
+        &[
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            "other.key",
+            "-out",
+            "other.crt",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=Unrelated Test CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+    );
+
+    // 4. Server leaf with IP:127.0.0.1 SAN signed by Intermediate CA
+    run_openssl(
+        &dir,
+        &[
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            "srv_loopback.key",
+            "-out",
+            "srv_loopback.csr",
+            "-subj",
+            "/CN=127.0.0.1",
+        ],
+    );
+    run_openssl(
+        &dir,
+        &[
+            "x509",
+            "-req",
+            "-in",
+            "srv_loopback.csr",
+            "-CA",
+            "inter.crt",
+            "-CAkey",
+            "inter.key",
+            "-CAcreateserial",
+            "-out",
+            "srv_loopback.crt",
+            "-days",
+            "2",
+            "-extfile",
+            "server_loopback.ext",
+        ],
+    );
+
+    // 5. Server leaf with mismatched SAN signed by Root CA
+    run_openssl(
+        &dir,
+        &[
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            "srv_wrong.key",
+            "-out",
+            "srv_wrong.csr",
+            "-subj",
+            "/CN=wrong-host.example",
+        ],
+    );
+    run_openssl(
+        &dir,
+        &[
+            "x509",
+            "-req",
+            "-in",
+            "srv_wrong.csr",
+            "-CA",
+            "root.crt",
+            "-CAkey",
+            "root.key",
+            "-CAcreateserial",
+            "-out",
+            "srv_wrong.crt",
+            "-days",
+            "2",
+            "-extfile",
+            "server_wrong.ext",
+        ],
+    );
+
+    // 6. Trusted mTLS client cert signed by Root CA
+    run_openssl(
+        &dir,
+        &[
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            "client.key",
+            "-out",
+            "client.csr",
+            "-subj",
+            "/CN=unbak-pg-client",
+        ],
+    );
+    run_openssl(
+        &dir,
+        &[
+            "x509",
+            "-req",
+            "-in",
+            "client.csr",
+            "-CA",
+            "root.crt",
+            "-CAkey",
+            "root.key",
+            "-CAcreateserial",
+            "-out",
+            "client.crt",
+            "-days",
+            "2",
+            "-extfile",
+            "client.ext",
+        ],
+    );
+
+    // 7. Untrusted mTLS client cert signed by Other CA
+    run_openssl(
+        &dir,
+        &[
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            "untrusted_client.key",
+            "-out",
+            "untrusted_client.csr",
+            "-subj",
+            "/CN=untrusted-client",
+        ],
+    );
+    run_openssl(
+        &dir,
+        &[
+            "x509",
+            "-req",
+            "-in",
+            "untrusted_client.csr",
+            "-CA",
+            "other.crt",
+            "-CAkey",
+            "other.key",
+            "-CAcreateserial",
+            "-out",
+            "untrusted_client.crt",
+            "-days",
+            "2",
+            "-extfile",
+            "client.ext",
+        ],
+    );
+
+    let root_ca_pem = std::fs::read_to_string(dir.join("root.crt")).expect("read root.crt");
+    let inter_ca_pem = std::fs::read_to_string(dir.join("inter.crt")).expect("read inter.crt");
+    let bundle_ca_pem = format!("{root_ca_pem}\n{inter_ca_pem}");
+    let other_ca_pem = std::fs::read_to_string(dir.join("other.crt")).expect("read other.crt");
+    let server_loopback_cert_pem =
+        std::fs::read_to_string(dir.join("srv_loopback.crt")).expect("read srv_loopback.crt");
+    let server_loopback_key_pem =
+        std::fs::read_to_string(dir.join("srv_loopback.key")).expect("read srv_loopback.key");
+    let server_wrong_san_cert_pem =
+        std::fs::read_to_string(dir.join("srv_wrong.crt")).expect("read srv_wrong.crt");
+    let server_wrong_san_key_pem =
+        std::fs::read_to_string(dir.join("srv_wrong.key")).expect("read srv_wrong.key");
+    let client_cert_pem = std::fs::read_to_string(dir.join("client.crt")).expect("read client.crt");
+    let client_key_pem = std::fs::read_to_string(dir.join("client.key")).expect("read client.key");
+    let untrusted_client_cert_pem = std::fs::read_to_string(dir.join("untrusted_client.crt"))
+        .expect("read untrusted_client.crt");
+    let untrusted_client_key_pem = std::fs::read_to_string(dir.join("untrusted_client.key"))
+        .expect("read untrusted_client.key");
+
+    TestPki {
+        root_ca_pem,
+        inter_ca_pem,
+        bundle_ca_pem,
+        other_ca_pem,
+        server_loopback_cert_pem,
+        server_loopback_key_pem,
+        server_wrong_san_cert_pem,
+        server_wrong_san_key_pem,
+        client_cert_pem,
+        client_key_pem,
+        untrusted_client_cert_pem,
+        untrusted_client_key_pem,
+    }
+}
+
+async fn pg_send_generic<S: tokio::io::AsyncWrite + Unpin>(sock: &mut S, tag: u8, payload: &[u8]) {
+    let len = u32::try_from(payload.len() + 4).expect("len");
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push(tag);
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(payload);
+    let _ = sock.write_all(&frame).await;
+}
+
+async fn spawn_mock_tls_postgres(
+    server_chain_pem: &str,
+    server_key_pem: &str,
+    client_ca_pem: Option<&str>,
+) -> u16 {
+    use rustls::pki_types::pem::PemObject as _;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::server::WebPkiClientVerifier;
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(server_chain_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .expect("parse server certs");
+    let key = PrivateKeyDer::from_pem_slice(server_key_pem.as_bytes()).expect("parse server key");
+
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .expect("tls versions");
+
+    let server_cfg = if let Some(ca_pem) = client_ca_pem {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+            roots.add(cert.expect("client ca")).expect("add client ca");
+        }
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .expect("build client verifier");
+        builder
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .expect("mtls server config")
+    } else {
+        builder
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("tls server config")
+    };
+
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tls pg");
+    let port = listener.local_addr().expect("addr").port();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                // Expect PostgreSQL SSLRequest (8 bytes: length=8, code=80877103).
+                let mut req = [0u8; 8];
+                if sock.read_exact(&mut req).await.is_err() {
+                    return;
+                }
+                if req != [0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f] {
+                    return;
+                }
+                if sock.write_all(b"S").await.is_err() {
+                    return;
+                }
+                let Ok(mut tls) = acceptor.accept(sock).await else {
+                    return;
+                };
+                // Read StartupMessage
+                let mut len_buf = [0u8; 4];
+                if tls.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut body = vec![0u8; len.saturating_sub(4)];
+                if tls.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                // AuthenticationOk + ReadyForQuery('I')
+                pg_send_generic(&mut tls, b'R', &0u32.to_be_bytes()).await;
+                pg_send_generic(&mut tls, b'Z', b"I").await;
+
+                // Answer simple queries until client sends Terminate ('X').
+                let mut hdr = [0u8; 5];
+                while tls.read_exact(&mut hdr).await.is_ok() {
+                    let tag = hdr[0];
+                    let qlen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+                    let mut qbuf = vec![0u8; qlen];
+                    if tls.read_exact(&mut qbuf).await.is_err() {
+                        break;
+                    }
+                    if tag == b'X' {
+                        break;
+                    }
+                    if tag == b'Q' {
+                        // DataRow with 1 column ("1")
+                        let mut dr = Vec::new();
+                        dr.extend_from_slice(&1u16.to_be_bytes());
+                        dr.extend_from_slice(&1u32.to_be_bytes());
+                        dr.push(b'1');
+                        pg_send_generic(&mut tls, b'D', &dr).await;
+                        pg_send_generic(&mut tls, b'C', b"SELECT 1\0").await;
+                        pg_send_generic(&mut tls, b'Z', b"I").await;
+                        let _ = tls.flush().await;
+                    }
+                }
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+
+    port
+}
+
+async fn wrap_tls_secret(kek: &Arc<dyn KekProvider>, pem_bundle: &str) -> WrappedSecret {
+    let cipher = EnvelopeCipher::new(Arc::clone(kek));
+    cipher
+        .wrap_secret(
+            format!("tls-sec-{}", Uuid::new_v4()),
+            "tls_client_cert",
+            pem_bundle.as_bytes(),
+        )
+        .await
+        .expect("wrap tls client cert secret")
+}
+
+#[tokio::test]
+async fn postgres_tls_verify_ca_verify_full_bundle_and_mtls() {
+    let pki = generate_test_pki();
+    let kek: Arc<dyn KekProvider> = Arc::new(MemoryKekProvider::new());
+    let runtime = WorkerProbeRuntime::new(
+        Some(Arc::clone(&kek)),
+        ProbePolicy::allow_loopback_for_tests(),
+        None,
+        4,
+    );
+    let auth_secret = wrap_secret_json(&kek, json!({"username": "pguser", "password": ""})).await;
+    let auth_secret_id = Uuid::new_v4();
+
+    // Server 1: Leaf signed by Intermediate CA with IP:127.0.0.1 SAN (server sends leaf only,
+    // so client must trust the multi-cert Root+Intermediate CA bundle).
+    let chain_port = spawn_mock_tls_postgres(
+        &pki.server_loopback_cert_pem,
+        &pki.server_loopback_key_pem,
+        None,
+    )
+    .await;
+
+    // 1. verify-full with multi-cert CA bundle (root + intermediate) succeeds.
+    let lease_ok = make_lease(
+        ProbeJobTargetKind::Connection,
+        "postgres",
+        json!({
+            "host": "127.0.0.1",
+            "port": chain_port,
+            "database": "claims",
+            "sslmode": "verify-full",
+            "ca_certificate": pki.bundle_ca_pem,
+        }),
+        None,
+        Some(auth_secret_id),
+        Some(auth_secret.clone()),
+    );
+    let resp_ok = execute_probe_job("worker-pg-tls", &lease_ok, &runtime).await;
+    assert!(
+        resp_ok.ok,
+        "verify-full with multi-cert CA bundle should succeed: {resp_ok:?}"
+    );
+
+    // 2. verify-full with wrong CA fails TLS verification.
+    let lease_wrong_ca = make_lease(
+        ProbeJobTargetKind::Connection,
+        "postgres",
+        json!({
+            "host": "127.0.0.1",
+            "port": chain_port,
+            "database": "claims",
+            "sslmode": "verify-full",
+            "ca_certificate": pki.other_ca_pem,
+        }),
+        None,
+        Some(auth_secret_id),
+        Some(auth_secret.clone()),
+    );
+    let resp_wrong_ca = execute_probe_job("worker-pg-tls", &lease_wrong_ca, &runtime).await;
+    assert!(
+        !resp_wrong_ca.ok,
+        "verify-full with wrong CA must fail: {resp_wrong_ca:?}"
+    );
+
+    // Server 2: Leaf signed by Root CA with mismatched SAN (wrong-host.example).
+    let wrong_san_port = spawn_mock_tls_postgres(
+        &pki.server_wrong_san_cert_pem,
+        &pki.server_wrong_san_key_pem,
+        None,
+    )
+    .await;
+
+    // 3. verify-full against mismatched SAN fails hostname verification.
+    let lease_san_fail = make_lease(
+        ProbeJobTargetKind::Connection,
+        "postgres",
+        json!({
+            "host": "127.0.0.1",
+            "port": wrong_san_port,
+            "database": "claims",
+            "sslmode": "verify-full",
+            "ca_certificate": pki.root_ca_pem,
+        }),
+        None,
+        Some(auth_secret_id),
+        Some(auth_secret.clone()),
+    );
+    let resp_san_fail = execute_probe_job("worker-pg-tls", &lease_san_fail, &runtime).await;
+    assert!(
+        !resp_san_fail.ok,
+        "verify-full must fail when server SAN mismatches host: {resp_san_fail:?}"
+    );
+
+    // 4. verify-ca against mismatched SAN succeeds when CA chain matches.
+    let lease_verify_ca_ok = make_lease(
+        ProbeJobTargetKind::Connection,
+        "postgres",
+        json!({
+            "host": "127.0.0.1",
+            "port": wrong_san_port,
+            "database": "claims",
+            "sslmode": "verify-ca",
+            "ca_certificate": pki.root_ca_pem,
+        }),
+        None,
+        Some(auth_secret_id),
+        Some(auth_secret.clone()),
+    );
+    let resp_verify_ca_ok = execute_probe_job("worker-pg-tls", &lease_verify_ca_ok, &runtime).await;
+    assert!(
+        resp_verify_ca_ok.ok,
+        "verify-ca must pass when CA chain matches even with mismatched SAN: {resp_verify_ca_ok:?}"
+    );
+
+    // 5. verify-ca against wrong CA still fails.
+    let lease_verify_ca_bad = make_lease(
+        ProbeJobTargetKind::Connection,
+        "postgres",
+        json!({
+            "host": "127.0.0.1",
+            "port": wrong_san_port,
+            "database": "claims",
+            "sslmode": "verify-ca",
+            "ca_certificate": pki.other_ca_pem,
+        }),
+        None,
+        Some(auth_secret_id),
+        Some(auth_secret.clone()),
+    );
+    let resp_verify_ca_bad =
+        execute_probe_job("worker-pg-tls", &lease_verify_ca_bad, &runtime).await;
+    assert!(
+        !resp_verify_ca_bad.ok,
+        "verify-ca must fail when server certificate is signed by an untrusted CA: {resp_verify_ca_bad:?}"
+    );
+
+    // Server 3: mTLS-required PostgreSQL server trusting Root CA for client certs.
+    let full_server_chain = format!("{}\n{}", pki.server_loopback_cert_pem, pki.inter_ca_pem);
+    let mtls_port = spawn_mock_tls_postgres(
+        &full_server_chain,
+        &pki.server_loopback_key_pem,
+        Some(&pki.root_ca_pem),
+    )
+    .await;
+
+    // 6. mTLS succeeds when a trusted wrapped_tls_secret is provided.
+    let client_pem_bundle = format!("{}\n{}", pki.client_cert_pem, pki.client_key_pem);
+    let tls_secret = wrap_tls_secret(&kek, &client_pem_bundle).await;
+    let tls_secret_id = Uuid::new_v4();
+    let mut lease_mtls_ok = make_lease(
+        ProbeJobTargetKind::Connection,
+        "postgres",
+        json!({
+            "host": "127.0.0.1",
+            "port": mtls_port,
+            "database": "claims",
+            "sslmode": "verify-full",
+            "ca_certificate": pki.root_ca_pem,
+            "tls_client_secret_id": tls_secret_id,
+        }),
+        None,
+        Some(auth_secret_id),
+        Some(auth_secret.clone()),
+    );
+    lease_mtls_ok.wrapped_tls_secret = Some(tls_secret);
+    let resp_mtls_ok = execute_probe_job("worker-pg-mtls", &lease_mtls_ok, &runtime).await;
+    assert!(
+        resp_mtls_ok.ok,
+        "mTLS with trusted client cert should succeed: {resp_mtls_ok:?}"
+    );
+
+    // 7. mTLS fails when no client certificate is provided.
+    let lease_mtls_missing = make_lease(
+        ProbeJobTargetKind::Connection,
+        "postgres",
+        json!({
+            "host": "127.0.0.1",
+            "port": mtls_port,
+            "database": "claims",
+            "sslmode": "verify-full",
+            "ca_certificate": pki.root_ca_pem,
+        }),
+        None,
+        Some(auth_secret_id),
+        Some(auth_secret.clone()),
+    );
+    let resp_mtls_missing =
+        execute_probe_job("worker-pg-mtls", &lease_mtls_missing, &runtime).await;
+    assert!(
+        !resp_mtls_missing.ok,
+        "mTLS server must reject connection without client cert: {resp_mtls_missing:?}"
+    );
+
+    // 8. mTLS fails when client cert is signed by an untrusted CA.
+    let untrusted_bundle = format!(
+        "{}\n{}",
+        pki.untrusted_client_cert_pem, pki.untrusted_client_key_pem
+    );
+    let untrusted_tls_secret = wrap_tls_secret(&kek, &untrusted_bundle).await;
+    let untrusted_tls_secret_id = Uuid::new_v4();
+    let mut lease_mtls_untrusted = make_lease(
+        ProbeJobTargetKind::Connection,
+        "postgres",
+        json!({
+            "host": "127.0.0.1",
+            "port": mtls_port,
+            "database": "claims",
+            "sslmode": "verify-full",
+            "ca_certificate": pki.root_ca_pem,
+            "tls_client_secret_id": untrusted_tls_secret_id,
+        }),
+        None,
+        Some(auth_secret_id),
+        Some(auth_secret),
+    );
+    lease_mtls_untrusted.wrapped_tls_secret = Some(untrusted_tls_secret);
+    let resp_mtls_untrusted =
+        execute_probe_job("worker-pg-mtls", &lease_mtls_untrusted, &runtime).await;
+    assert!(
+        !resp_mtls_untrusted.ok,
+        "mTLS server must reject untrusted client cert: {resp_mtls_untrusted:?}"
     );
 }

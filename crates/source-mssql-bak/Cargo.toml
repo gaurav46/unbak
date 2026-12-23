@@ -10,6 +10,10 @@ description = "Clean-room SQL Server .bak (MTF / MSSQLBAK v2 / MS-XCA XPRESS) so
 [lints]
 workspace = true
 
+[features]
+default = []
+test-support = []
+
 [dependencies]
 aes = { version = "0.9.4", default-features = false, features = ["zeroize"] }
 arrow-array.workspace = true
@@ -33,6 +37,7 @@ libc.workspace = true
 
 [dev-dependencies]
 arrow-ipc.workspace = true
+source-mssql-bak = { path = ".", features = ["test-support"] }
 unbak-keys.workspace = true
 
 [[bench]]

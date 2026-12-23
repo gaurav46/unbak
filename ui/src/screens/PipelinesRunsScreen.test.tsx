@@ -3,14 +3,24 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import * as hooksModule from '../api/hooks';
 import { setRunPollIntervalMs } from '../api/hooks';
-import type { ComplianceReport, LineageEdge, Pipeline, Run, RunPartition } from '../api/types';
+import type {
+  ComplianceReport,
+  LineageEdge,
+  Pipeline,
+  Run,
+  RunLogEntry,
+  RunPartition,
+} from '../api/types';
 import * as FormControlsModule from '../components/FormControls';
 import { publishMockRealtimePacket } from '../lib/realtime/mockRealtimeBus';
+import * as runMetricsModule from '../lib/runMetrics';
 import * as runPartitionsModule from '../lib/runPartitions';
 import { PIPELINE_CLAIMS, PIPELINE_CLINICAL, POLICY_CLINICAL, POLICY_PROD } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
+import { setJobLogRenderObserver } from './PipelinesRunsScreen';
 
 function runListPage(
   runs: unknown[],
@@ -25,7 +35,10 @@ function runListPage(
 
 describe('PipelinesRunsScreen', () => {
   beforeEach(() => setRunPollIntervalMs(20));
-  afterEach(() => setRunPollIntervalMs(2000));
+  afterEach(() => {
+    setJobLogRenderObserver(null);
+    setRunPollIntervalMs(2000);
+  });
 
   it('preselects the highest approved policy version and blocks submission when no approved version exists', async () => {
     const user = userEvent.setup();
@@ -603,6 +616,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000301',
@@ -722,6 +736,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000311',
@@ -832,6 +847,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000321',
@@ -970,6 +986,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000331',
@@ -1049,6 +1066,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000341',
@@ -2359,6 +2377,8 @@ describe('PipelinesRunsScreen', () => {
         sink_id: '00000000-0000-4000-8003-000000000001',
         target_mode: 'raw',
         drift_policy: 'block_breaking',
+        pre_run_freshness_check_enabled: true,
+        pre_run_freshness_limit_secs: 900,
         schedule_cron: '0 * * * *',
         schedule_enabled: false,
         next_run_at: null,
@@ -2379,6 +2399,7 @@ describe('PipelinesRunsScreen', () => {
         retry_initial_delay_secs: 10,
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
+        destination_namespace_mode: 'destination_defined',
         created_at: '2026-11-19T09:00:00Z',
       },
       {
@@ -2390,6 +2411,8 @@ describe('PipelinesRunsScreen', () => {
         sink_id: '00000000-0000-4000-8003-000000000002',
         target_mode: 'lake',
         drift_policy: 'warn',
+        pre_run_freshness_check_enabled: false,
+        pre_run_freshness_limit_secs: 900,
         schedule_cron: '0 2 * * *',
         schedule_enabled: true,
         next_run_at: '2026-12-22T02:00:00Z',
@@ -2409,6 +2432,7 @@ describe('PipelinesRunsScreen', () => {
         retry_initial_delay_secs: 10,
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
+        destination_namespace_mode: 'destination_defined',
         created_at: '2026-11-14T09:00:00Z',
       },
     ];
@@ -2527,6 +2551,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 3,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000401',
@@ -3049,6 +3074,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 2,
       triggered_by: 'riley.operator',
       started_at: '2026-12-15T03:36:30Z',
@@ -3577,6 +3603,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 4,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [],
       rows_in: 1000,
       rows_out: 1000,
@@ -3695,6 +3722,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 4,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [],
       rows_in: 100,
       rows_out: 100,
@@ -4099,6 +4127,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -4254,6 +4283,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -4422,6 +4452,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -4586,6 +4617,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -4709,6 +4741,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -5011,6 +5044,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 288,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 500,
       rows_in: 144_000,
       rows_out: 144_000,
@@ -5034,7 +5068,7 @@ describe('PipelinesRunsScreen', () => {
     const partitionsRegion = within(detail).getByRole('region', { name: 'Run partitions table' });
     const table = within(partitionsRegion).getByRole('table', { name: 'Run partitions' });
     expect(table).toHaveAttribute('aria-rowcount', '501');
-    expect(table).toHaveAttribute('aria-colcount', '7');
+    expect(table).toHaveAttribute('aria-colcount', '8');
 
     const initialDataRows = within(table).getAllByRole('row').slice(1);
     expect(initialDataRows.length).toBeGreaterThan(0);
@@ -5078,6 +5112,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 0,
       rows_in: 50_000,
       rows_out: 50_000,
@@ -5240,6 +5275,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 4,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 12,
       rows_in: 4000,
       rows_out: 4000,
@@ -5302,6 +5338,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 0,
       rows_in: 50_000,
       rows_out: 50_000,
@@ -5460,6 +5497,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 2,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000701',
@@ -5609,6 +5647,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000711',
@@ -5715,6 +5754,74 @@ describe('PipelinesRunsScreen', () => {
     ]);
   });
 
+  it('blocks invalid collapsed post-job script submissions in EditPipelineForm, auto-expands the invalid card, and focuses its first invalid field', async () => {
+    const user = userEvent.setup();
+    let patchCalled = false;
+    server.use(
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}`, () => {
+        patchCalled = true;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const editBtn = await screen.findByRole('button', {
+      name: /edit clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(editBtn);
+
+    const form = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+
+    // Add a 3rd script, leave it invalid, then collapse it before submitting.
+    await user.click(within(form).getByRole('button', { name: /add script/i }));
+    const collapseBtn = within(form).getByRole('button', { name: /untitled script #3/i });
+    await user.click(collapseBtn);
+    expect(collapseBtn).toHaveAttribute('aria-expanded', 'false');
+
+    await user.click(within(form).getByRole('button', { name: /save changes/i }));
+
+    expect(patchCalled).toBe(false);
+    expect(collapseBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(within(form).getByText('Script name is required.')).toBeInTheDocument();
+    expect(within(form).getByText('SQL statements are required.')).toBeInTheDocument();
+
+    const nameInputs = within(form).getAllByLabelText(/script name/i);
+    expect(nameInputs[nameInputs.length - 1]).toHaveFocus();
+  });
+
+  it('blocks invalid post-job scripts in CreatePipelineForm and focuses the invalid timeout input', async () => {
+    const user = userEvent.setup();
+    let postCalled = false;
+    server.use(
+      http.post(`${API_BASE}/pipelines`, () => {
+        postCalled = true;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    await user.click(await screen.findByRole('button', { name: /new pipeline/i }));
+    const form = await screen.findByRole('form', { name: /create pipeline/i });
+
+    await user.type(within(form).getByLabelText(/pipeline name/i), 'post-job-validation-pipeline');
+    await user.click(within(form).getByRole('button', { name: /add script/i }));
+
+    await user.type(within(form).getByLabelText(/script name/i), 'Refresh Views');
+    const timeoutInput = within(form).getByLabelText(/timeout \(secs\)/i);
+    await user.clear(timeoutInput);
+    await user.type(within(form).getByLabelText(/sql statements/i), 'SELECT 1;');
+
+    await user.click(within(form).getByRole('button', { name: /create pipeline/i }));
+
+    expect(postCalled).toBe(false);
+    expect(within(form).getByText(/timeout is required/i)).toBeInTheDocument();
+    expect(timeoutInput).toHaveFocus();
+  });
+
   it('renders Post-Job Scripts tab and separates data commit status from post-job failure in RunDetail', async () => {
     const user = userEvent.setup();
     const runId = '00000000-0000-4000-8000-000000009955';
@@ -5738,6 +5845,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_total: 1,
       partitions_completed: 1,
       data_committed: true,
+      destination_targets: [],
       post_job_results: [
         {
           script_id: '00000000-0000-4000-8000-000000009101',
@@ -5912,6 +6020,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       rows_in: 12_500,
       rows_out: 12_500,
       bytes_written: 1_200_000,
@@ -5991,7 +6100,9 @@ describe('PipelinesRunsScreen', () => {
     expect(screen.getByText(/retrying · in \d+s \(transient\)/i)).toBeInTheDocument();
     expect(screen.getByText('S3 503 SlowDown on chunk upload')).toBeInTheDocument();
 
-    const retryNowBtn = screen.getByRole('button', { name: /retry partition dbo\.Claims#1 now/i });
+    const retryNowBtn = screen.getByRole('button', {
+      name: /retry now for partition dbo\.Claims#1/i,
+    });
     expect(retryNowBtn).toHaveTextContent('Retry Now');
     await user.click(retryNowBtn);
 
@@ -6013,6 +6124,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 2,
       data_committed: true,
       post_job_results: [],
+      destination_targets: [],
       rows_in: 1000,
       rows_out: 1000,
       bytes_written: 64_000,
@@ -6185,5 +6297,946 @@ describe('PipelinesRunsScreen', () => {
     expect(seenRunDetails).not.toContain(runCancelOnly.id);
     expect(screen.queryByText(/searching full run history for/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/multiple runs|no runs match/i)).not.toBeInTheDocument();
+  });
+
+  it('renders Duration, amber backoff countdown, leased badge, and Retry Now in the flat All partitions table for large runs', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-800c-0000000003e9';
+    const nextAttemptIso = new Date(Date.now() + 25_000).toISOString();
+    const retryPayloads: Array<Record<string, unknown>> = [];
+
+    const extraPartitions: Run['partitions'] = Array.from({ length: 96 }, (_, idx) => ({
+      id: `00000000-0000-4000-800d-00000000${String(idx + 10).padStart(4, '0')}`,
+      run_id: runId,
+      partition_id: `dbo.Encounters#${idx + 2}`,
+      table_schema: 'dbo',
+      table_name: 'Encounters',
+      spec: {},
+      status: 'completed' as const,
+      attempts: 1,
+      max_attempts: 5,
+      lease_owner: null,
+      lease_expires_at: null,
+      next_attempt_at: null,
+      checkpoint: null,
+      error_kind: null,
+      error_detail: null,
+      started_at: '2026-12-23T10:00:00Z',
+      finished_at: '2026-12-23T10:00:31.200Z',
+      write_manifest: {
+        partition_id: `dbo.Encounters#${idx + 2}`,
+        rows_in: 1_000,
+        rows_out: 1_000,
+        bytes_written: 64_000,
+        artifact_ids: [`enc-${idx + 2}.parquet`],
+      },
+    }));
+
+    let currentRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLAIMS,
+      pipeline_name: 'claims-to-iceberg-lake',
+      policy_version_id: '00000000-0000-4000-8004-000000000001',
+      snapshot_id: null,
+      status: 'running',
+      read_mode: 'selective',
+      partitions_total: 100,
+      partitions_completed: 97,
+      data_committed: false,
+      post_job_results: [],
+      destination_targets: [],
+      rows_in: 220_800,
+      rows_out: 220_800,
+      bytes_written: 12_000_000,
+      key_versions: {},
+      stage_id: 'stage-flat-retry-1',
+      commit_id: null,
+      triggered_by: '00000000-0000-4000-8001-000000000002',
+      started_at: '2026-12-23T10:00:00Z',
+      finished_at: null,
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000001',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'pending',
+          attempts: 2,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: nextAttemptIso,
+          checkpoint: null,
+          error_kind: 'transient',
+          error_detail: 'sink write timeout: retrying after backoff',
+          started_at: '2026-12-23T10:00:00Z',
+          finished_at: null,
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000002',
+          run_id: runId,
+          partition_id: 'dbo.Patients#1',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'failed',
+          attempts: 5,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: 'transient',
+          error_detail: 'connection reset by peer',
+          started_at: '2026-12-23T10:00:00Z',
+          finished_at: '2026-12-23T10:01:14Z',
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000003',
+          run_id: runId,
+          partition_id: 'dbo.Encounters#0',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'leased',
+          attempts: 1,
+          max_attempts: 5,
+          lease_owner: 'worker-02',
+          lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:00:10Z',
+          finished_at: null,
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000004',
+          run_id: runId,
+          partition_id: 'dbo.Encounters#1',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:00:00Z',
+          finished_at: '2026-12-23T10:00:31.200Z',
+          write_manifest: {
+            partition_id: 'dbo.Encounters#1',
+            rows_in: 124_800,
+            rows_out: 124_800,
+            bytes_written: 6_400_000,
+            artifact_ids: ['enc-1.parquet'],
+          },
+        },
+        ...extraPartitions,
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([currentRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(currentRun)),
+      http.post(`${API_BASE}/runs/${runId}/retry-failed`, async ({ request }) => {
+        const payload = (await request.json()) as Record<string, unknown>;
+        retryPayloads.push(payload);
+        currentRun = {
+          ...currentRun,
+          partitions: currentRun.partitions.map((p) =>
+            p.partition_id === 'dbo.Patients#0'
+              ? { ...p, next_attempt_at: null, error_kind: null, error_detail: null }
+              : p,
+          ),
+        };
+        return HttpResponse.json(currentRun);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    // Runs with >= 100 partitions default to the flat All partitions virtualized table.
+    const flatTable = await screen.findByRole('table', { name: 'Run partitions' });
+    expect(flatTable).toHaveAttribute('aria-colcount', '8');
+    expect(within(flatTable).getByRole('columnheader', { name: 'Duration' })).toBeInTheDocument();
+
+    // Retrying row has amber styling, countdown badge, error detail, and Retry Now action.
+    expect(within(flatTable).getByText(/retrying · in \d+s \(transient\)/i)).toBeInTheDocument();
+    expect(
+      within(flatTable).getByText('sink write timeout: retrying after backoff'),
+    ).toBeInTheDocument();
+
+    // Failed and completed rows show formatted durations; leased row shows indigo badge.
+    expect(within(flatTable).getByText('1m 14s')).toBeInTheDocument();
+    expect(within(flatTable).getAllByText('31.2s').length).toBeGreaterThan(0);
+    const leasedBadge = within(flatTable).getByText('leased');
+    expect(leasedBadge).toHaveClass('bg-indigo-100', 'text-indigo-900');
+
+    const retryNowBtn = within(flatTable).getByRole('button', {
+      name: /retry now for partition dbo\.Patients#0/i,
+    });
+    expect(retryNowBtn).toHaveTextContent('Retry Now');
+    expect(
+      within(flatTable).getByRole('button', { name: /retry partition dbo\.Patients#1$/i }),
+    ).toHaveTextContent('Retry');
+
+    await user.click(retryNowBtn);
+    await waitFor(() =>
+      expect(within(flatTable).queryByText(/retrying · in \d+s/i)).not.toBeInTheDocument(),
+    );
+    expect(retryPayloads).toEqual([{ partition_ids: ['dbo.Patients#0'] }]);
+  });
+
+  it('caps unfinished partition durations at run.finished_at and suppresses retry controls on aborted runs', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-800c-0000000003ea';
+
+    const abortedRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLAIMS,
+      pipeline_name: 'claims-to-iceberg-lake',
+      policy_version_id: '00000000-0000-4000-8004-000000000001',
+      snapshot_id: null,
+      status: 'aborted',
+      read_mode: 'selective',
+      partitions_total: 2,
+      partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
+      destination_targets: [],
+      rows_in: 10_000,
+      rows_out: 10_000,
+      bytes_written: 1_048_576,
+      key_versions: {},
+      stage_id: 'stage-aborted-1',
+      commit_id: null,
+      triggered_by: '00000000-0000-4000-8001-000000000002',
+      started_at: '2026-12-20T10:00:00Z',
+      finished_at: '2026-12-20T10:01:00Z',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000201',
+          run_id: runId,
+          partition_id: 'dbo.Claims#0',
+          table_schema: 'dbo',
+          table_name: 'Claims',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-20T10:00:00Z',
+          finished_at: '2026-12-20T10:00:25Z',
+          write_manifest: {
+            partition_id: 'dbo.Claims#0',
+            rows_in: 10_000,
+            rows_out: 10_000,
+            bytes_written: 1_048_576,
+            artifact_ids: ['claims-0.parquet'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000202',
+          run_id: runId,
+          partition_id: 'dbo.Claims#1',
+          table_schema: 'dbo',
+          table_name: 'Claims',
+          spec: {},
+          status: 'pending',
+          attempts: 2,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: '2026-12-20T10:01:30Z',
+          checkpoint: null,
+          error_kind: 'transient',
+          error_detail: 'aborted while waiting for retry backoff',
+          started_at: '2026-12-20T10:00:20Z',
+          finished_at: null,
+          write_manifest: null,
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([abortedRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(abortedRun)),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    // By-table view: unfinished partition duration is capped at run.finished_at (40s, not days).
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+    expect(within(detail).getByText('40s')).toBeInTheDocument();
+    expect(
+      within(detail).queryByRole('button', { name: /retry partition/i }),
+    ).not.toBeInTheDocument();
+
+    // Switch to flat All partitions view: duration is also capped at 40s and Retry Now is suppressed.
+    await user.click(within(detail).getByRole('button', { name: /all partitions \(2\)/i }));
+    const flatTable = await within(detail).findByRole('table', { name: 'Run partitions' });
+    expect(within(flatTable).getByText('40s')).toBeInTheDocument();
+    expect(
+      within(flatTable).queryByRole('button', { name: /retry partition/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('isolates 1-second live-clock ticks to leaf components without re-rendering RunDetail, RunAbortControls, JobLogPanel, or recomputing static table rollups', async () => {
+    const user = userEvent.setup();
+    setRunPollIntervalMs(60_000);
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    const baseNowMs = Date.parse('2026-12-23T10:02:00.000Z');
+    vi.setSystemTime(baseNowMs);
+
+    const runId = '00000000-0000-4000-800d-000000009701';
+    const activeRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      status: 'running',
+      read_mode: 'selective',
+      partitions_total: 3,
+      partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
+      destination_targets: [],
+      rows_in: 120_000,
+      rows_out: 120_000,
+      bytes_written: 12 * 1024 * 1024,
+      key_versions: { hmac: 3 },
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-23T10:00:00.000Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage-9701',
+      partitions: [
+        {
+          id: '00000000-0000-4000-8008-000000009701',
+          run_id: runId,
+          partition_id: 'dbo.Orders#0',
+          table_schema: 'dbo',
+          table_name: 'Orders',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:00:00.000Z',
+          finished_at: '2026-12-23T10:00:45.000Z',
+          write_manifest: {
+            partition_id: 'dbo.Orders#0',
+            rows_in: 60_000,
+            rows_out: 60_000,
+            bytes_written: 6 * 1024 * 1024,
+            artifact_ids: ['ord-0'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-8008-000000009702',
+          run_id: runId,
+          partition_id: 'dbo.Claims#0',
+          table_schema: 'dbo',
+          table_name: 'Claims',
+          spec: {},
+          status: 'leased',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:01:30.000Z',
+          finished_at: null,
+          write_manifest: {
+            partition_id: 'dbo.Claims#0',
+            rows_in: 60_000,
+            rows_out: 60_000,
+            bytes_written: 6 * 1024 * 1024,
+            artifact_ids: ['clm-0'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-8008-000000009703',
+          run_id: runId,
+          partition_id: 'dbo.Claims#1',
+          table_schema: 'dbo',
+          table_name: 'Claims',
+          spec: {},
+          status: 'pending',
+          attempts: 2,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: '2026-12-23T10:02:25.000Z',
+          checkpoint: null,
+          error_kind: 'transient',
+          error_detail: 'S3 503 SlowDown',
+          started_at: null,
+          finished_at: null,
+          write_manifest: null,
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([activeRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(activeRun)),
+      http.get(`${API_BASE}/runs/${runId}/logs`, () =>
+        HttpResponse.json({
+          run_id: runId,
+          entries: [
+            {
+              seq: 1,
+              ts: '2026-12-23T10:01:30.000Z',
+              level: 'info',
+              partition_id: 'dbo.Claims#0',
+              attempt: 1,
+              message: 'Leased partition dbo.Claims#0',
+            },
+          ],
+          total_matching: 1,
+          next_cursor: null,
+          truncated: false,
+          available_partitions: ['dbo.Claims#0', 'dbo.Claims#1', 'dbo.Orders#0'],
+          available_attempts: [1, 2],
+        }),
+      ),
+    );
+
+    const useRunSpy = vi.spyOn(hooksModule, 'useRun');
+    const useAbortRunSpy = vi.spyOn(hooksModule, 'useAbortRun');
+    const useRunLogsSpy = vi.spyOn(hooksModule, 'useRunLogs');
+    const buildStaticRollupsSpy = vi.spyOn(runMetricsModule, 'buildStaticTableRollups');
+
+    try {
+      renderAppAs('riley.operator', 'pipelines');
+
+      const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+      await within(detail).findByText('dbo.Claims#0');
+      expect(within(detail).getByText(/retrying · in 25s \(transient\)/i)).toBeInTheDocument();
+      expect(within(detail).getByText('2m')).toBeInTheDocument();
+
+      const claimsRow = within(detail)
+        .getByRole('button', { name: /collapse dbo\.claims/i })
+        .closest('tr');
+      const ordersRow = within(detail)
+        .getByRole('button', { name: /expand dbo\.orders/i })
+        .closest('tr');
+      const claimsPartRow = within(detail).getByText('dbo.Claims#0').closest('tr');
+      expect(claimsRow).not.toBeNull();
+      expect(ordersRow).not.toBeNull();
+      expect(claimsPartRow).not.toBeNull();
+      expect(within(claimsRow!).getByText('30s')).toBeInTheDocument();
+      expect(within(ordersRow!).getByText('45s')).toBeInTheDocument();
+      expect(within(claimsPartRow!).getByText('30s')).toBeInTheDocument();
+
+      // Static rollup aggregation ran once for the initial partitions reference.
+      expect(buildStaticRollupsSpy).toHaveBeenCalledTimes(1);
+
+      useRunSpy.mockClear();
+      useAbortRunSpy.mockClear();
+      useRunLogsSpy.mockClear();
+      buildStaticRollupsSpy.mockClear();
+
+      // Advance 5 seconds: live leaves update in lockstep; RunDetail, RunAbortControls, and rollups do not re-run.
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+
+      expect(within(detail).getByText('2m 5s')).toBeInTheDocument();
+      expect(within(claimsRow!).getByText('35s')).toBeInTheDocument();
+      expect(within(ordersRow!).getByText('45s')).toBeInTheDocument();
+      expect(within(claimsPartRow!).getByText('35s')).toBeInTheDocument();
+      expect(within(detail).getByText(/retrying · in 20s \(transient\)/i)).toBeInTheDocument();
+
+      expect(useRunSpy).not.toHaveBeenCalled();
+      expect(useAbortRunSpy).not.toHaveBeenCalled();
+      expect(buildStaticRollupsSpy).not.toHaveBeenCalled();
+
+      // Switching to Job Log tab must not recompute table rollups, and ticks must not re-render JobLogPanel.
+      await user.click(within(detail).getByRole('tab', { name: /job log/i }));
+      await within(detail).findByLabelText(/filter logs by partition/i);
+      expect(buildStaticRollupsSpy).not.toHaveBeenCalled();
+
+      useRunSpy.mockClear();
+      useAbortRunSpy.mockClear();
+      useRunLogsSpy.mockClear();
+      buildStaticRollupsSpy.mockClear();
+
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+
+      expect(within(detail).getByText('2m 10s')).toBeInTheDocument();
+      expect(useRunSpy).not.toHaveBeenCalled();
+      expect(useAbortRunSpy).not.toHaveBeenCalled();
+      expect(useRunLogsSpy).not.toHaveBeenCalled();
+      expect(buildStaticRollupsSpy).not.toHaveBeenCalled();
+
+      // Switching to Post-Job Scripts tab and toggling to flat view must not recompute table rollups.
+      await user.click(within(detail).getByRole('tab', { name: /post-job scripts/i }));
+      expect(buildStaticRollupsSpy).not.toHaveBeenCalled();
+
+      await user.click(within(detail).getByRole('tab', { name: /tables.*partitions/i }));
+      await user.click(within(detail).getByRole('button', { name: /all partitions/i }));
+      expect(buildStaticRollupsSpy).not.toHaveBeenCalled();
+    } finally {
+      useRunSpy.mockRestore();
+      useAbortRunSpy.mockRestore();
+      useRunLogsSpy.mockRestore();
+      buildStaticRollupsSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('subscribes to zero 1-second intervals for completed runs, tables, and partitions', async () => {
+    const user = userEvent.setup();
+    setRunPollIntervalMs(60_000);
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    vi.setSystemTime(Date.parse('2026-12-23T10:05:00.000Z'));
+
+    const runId = '00000000-0000-4000-800d-000000009702';
+    const completedRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      status: 'committed',
+      read_mode: 'selective',
+      partitions_total: 1,
+      partitions_completed: 1,
+      data_committed: true,
+      post_job_results: [],
+      destination_targets: [],
+      rows_in: 60_000,
+      rows_out: 60_000,
+      bytes_written: 6 * 1024 * 1024,
+      key_versions: { hmac: 3 },
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-23T10:00:00.000Z',
+      finished_at: '2026-12-23T10:01:00.000Z',
+      commit_id: 'commit-9702',
+      stage_id: 'stage-9702',
+      partitions: [
+        {
+          id: '00000000-0000-4000-8008-000000009710',
+          run_id: runId,
+          partition_id: 'dbo.Orders#0',
+          table_schema: 'dbo',
+          table_name: 'Orders',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:00:00.000Z',
+          finished_at: '2026-12-23T10:00:45.000Z',
+          write_manifest: {
+            partition_id: 'dbo.Orders#0',
+            rows_in: 60_000,
+            rows_out: 60_000,
+            bytes_written: 6 * 1024 * 1024,
+            artifact_ids: ['ord-0'],
+          },
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([completedRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(completedRun)),
+    );
+
+    const setIntervalSpy = vi.spyOn(window, 'setInterval');
+    try {
+      renderAppAs('riley.operator', 'pipelines');
+
+      const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+      const expandOrdersBtn = await within(detail).findByRole('button', {
+        name: /expand dbo\.orders/i,
+      });
+      await user.click(expandOrdersBtn);
+      expect(await within(detail).findByText('dbo.Orders#0')).toBeInTheDocument();
+
+      const oneSecondIntervals = setIntervalSpy.mock.calls.filter(([, delay]) => delay === 1_000);
+      expect(oneSecondIntervals).toHaveLength(0);
+    } finally {
+      setIntervalSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('virtualizes multi-page job logs (< 40 mounted rows for 1,000 entries), measures wrapped rows without overlap, and isolates renders from RunDetail timers and search typing', async () => {
+    setRunPollIntervalMs(60_000);
+    const user = userEvent.setup({ delay: null });
+    const runId = '00000000-0000-4000-800c-000000009601';
+    const totalEntries = 1_000;
+    const pageSize = 200;
+
+    const allLogEntries: RunLogEntry[] = Array.from({ length: totalEntries }, (_, i) => ({
+      run_id: runId,
+      seq: i + 1,
+      timestamp: `2026-12-06T03:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}Z`,
+      level: i % 50 === 0 ? 'error' : i % 20 === 0 ? 'warn' : 'info',
+      partition_id: `dbo.Events#${i % 4}`,
+      attempt: 1,
+      stage: 'extract',
+      worker_id: 'worker-01',
+      message:
+        i === 0
+          ? 'Wrapped multi-line stack trace payload: line 1 / line 2 / line 3 across container width'
+          : `Structured synthetic log line #${i + 1}`,
+    }));
+
+    const activeRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'running',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000009601',
+          run_id: runId,
+          partition_id: 'dbo.Events#0',
+          table_schema: 'dbo',
+          table_name: 'Events',
+          spec: { kind: 'full_table' },
+          status: 'pending',
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: new Date(Date.now() + 60_000).toISOString(),
+          attempts: 1,
+          max_attempts: 3,
+          error_kind: 'timeout',
+          error_detail: 'Synthetic retry backoff',
+          write_manifest: null,
+        },
+      ],
+      rows_in: 10_000,
+      rows_out: 8_000,
+      bytes_written: 1_048_576,
+      partitions_completed: 0,
+      data_committed: false,
+      post_job_results: [],
+      destination_targets: [],
+      partitions_total: 1,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T03:00:00Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage-9601',
+    };
+
+    const capturedTickCallbacks: Array<() => void> = [];
+    const realSetInterval = window.setInterval.bind(window);
+    const setIntervalSpy = vi.spyOn(window, 'setInterval').mockImplementation(((
+      handler: TimerHandler,
+      timeout?: number,
+    ) => {
+      if (timeout === 1_000 && typeof handler === 'function') {
+        capturedTickCallbacks.push(handler as () => void);
+      }
+      return realSetInterval(handler, timeout);
+    }) as typeof window.setInterval);
+
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement): DOMRect {
+        const seqAttr = this.getAttribute('data-log-seq');
+        if (seqAttr !== null) {
+          const height = seqAttr === '1' ? 96 : 34;
+          return {
+            x: 0,
+            y: 0,
+            width: 760,
+            height,
+            top: 0,
+            left: 0,
+            right: 760,
+            bottom: height,
+            toJSON: () => ({}),
+          };
+        }
+        return {
+          x: 0,
+          y: 0,
+          width: 0,
+          height: 0,
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          toJSON: () => ({}),
+        };
+      });
+
+    let panelRenders = 0;
+    let listRenders = 0;
+    setJobLogRenderObserver((component) => {
+      if (component === 'JobLogPanel') {
+        panelRenders += 1;
+      } else {
+        listRenders += 1;
+      }
+    });
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([activeRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(activeRun)),
+      http.get(`${API_BASE}/runs/${runId}/logs`, ({ request }) => {
+        const url = new URL(request.url);
+        const cursorParam = url.searchParams.get('cursor');
+        const cursor = cursorParam ? Number.parseInt(cursorParam, 10) : 0;
+        const slice = allLogEntries.slice(cursor, cursor + pageSize);
+        const nextCursor = cursor + slice.length < totalEntries ? cursor + slice.length : null;
+        return HttpResponse.json({
+          run_id: runId,
+          entries: slice,
+          total_retained: totalEntries,
+          total_matching: totalEntries,
+          dropped_count: 0,
+          truncated: false,
+          next_cursor: nextCursor,
+          available_partitions: ['dbo.Events#0', 'dbo.Events#1', 'dbo.Events#2', 'dbo.Events#3'],
+          available_attempts: [1],
+        });
+      }),
+    );
+
+    try {
+      renderAppAs('riley.operator', 'pipelines');
+      const runArticle = await screen.findByRole('article', { name: `Run ${runId}` });
+      await user.click(within(runArticle).getByRole('tab', { name: /^job log$/i }));
+
+      expect(
+        await within(runArticle).findByText(/Wrapped multi-line stack trace payload/i),
+      ).toBeInTheDocument();
+
+      // Load 4 additional 200-line pages to reach 1,000 retained entries in the panel.
+      for (let page = 2; page <= 5; page += 1) {
+        await user.click(within(runArticle).getByRole('button', { name: /load more logs/i }));
+        await waitFor(() => {
+          expect(
+            within(runArticle).getByText(
+              new RegExp(`Showing ${(page * pageSize).toLocaleString()} of 1,000 lines`),
+            ),
+          ).toBeInTheDocument();
+        });
+      }
+
+      const logsRegion = within(runArticle).getByRole('region', { name: 'Job execution logs' });
+      const initialRows = logsRegion.querySelectorAll<HTMLElement>('[data-log-seq]');
+      expect(initialRows.length).toBeGreaterThan(0);
+      expect(initialRows.length).toBeLessThan(40);
+      expect(
+        within(logsRegion).queryByText('Structured synthetic log line #500'),
+      ).not.toBeInTheDocument();
+
+      // Dynamic height measurement: seq 1 measured 96px, so seq 2 must start at >= 96px (no overlap).
+      const secondRow = logsRegion.querySelector<HTMLElement>('[data-log-seq="2"]');
+      expect(secondRow).not.toBeNull();
+      expect(secondRow?.style.transform).toBe('translateY(96px)');
+
+      // Scroll down to mid-stream (entry 500) and verify virtualized window updates while staying bounded.
+      logsRegion.scrollTop = 500 * 34;
+      fireEvent.scroll(logsRegion);
+
+      await waitFor(() => {
+        expect(
+          within(logsRegion).getByText('Structured synthetic log line #500'),
+        ).toBeInTheDocument();
+      });
+      expect(
+        within(logsRegion).queryByText(/Wrapped multi-line stack trace payload/i),
+      ).not.toBeInTheDocument();
+      const scrolledRows = logsRegion.querySelectorAll<HTMLElement>('[data-log-seq]');
+      expect(scrolledRows.length).toBeLessThan(40);
+
+      // Parent timer isolation: the shared ref-counted 1-second useLiveClock tick must produce 0 JobLogPanel/JobLogList renders.
+      expect(capturedTickCallbacks).toHaveLength(1);
+      panelRenders = 0;
+      listRenders = 0;
+      for (let tick = 0; tick < 3; tick += 1) {
+        act(() => {
+          for (const cb of capturedTickCallbacks) {
+            cb();
+          }
+        });
+      }
+      expect(panelRenders).toBe(0);
+      expect(listRenders).toBe(0);
+
+      // Search keystroke isolation: typing into searchInput before debounce settles produces 0 JobLogList renders.
+      const searchInput = within(runArticle).getByLabelText(/search job logs/i);
+      panelRenders = 0;
+      listRenders = 0;
+      await user.type(searchInput, 'timeout');
+      expect(panelRenders).toBeGreaterThan(0);
+      expect(listRenders).toBe(0);
+    } finally {
+      rectSpy.mockRestore();
+      setIntervalSpy.mockRestore();
+    }
+  });
+
+  it('restores focus to the Search pipelines input when Clear Filters unmounts the filtered empty state', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    const searchInput = screen.getByLabelText(/search pipelines/i);
+    await user.type(searchInput, 'nonexistent-pipeline-xyz');
+    expect(await screen.findByText(/no matching pipelines/i)).toBeInTheDocument();
+
+    const clearFiltersBtn = screen.getByRole('button', { name: /clear filters/i });
+    clearFiltersBtn.focus();
+    expect(clearFiltersBtn).toHaveFocus();
+
+    await user.click(clearFiltersBtn);
+    await waitFor(() => {
+      expect(searchInput).toHaveFocus();
+    });
+    expect(searchInput).toHaveValue('');
+    expect(
+      await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+    ).toBeInTheDocument();
+  });
+
+  it('displays Checking schema… badge, deferred freshness banner, and updates pre-run freshness settings in EditPipelineForm', async () => {
+    const user = userEvent.setup();
+    const patchPayloads: Array<Record<string, unknown>> = [];
+    const staleSnapshotAt = new Date(Date.now() - (3 * 60 + 12) * 60_000).toISOString();
+    let pipelines: Pipeline[] = [
+      {
+        id: PIPELINE_CLAIMS,
+        name: 'nightly-billing-mask',
+        connection_id: '00000000-0000-4000-8002-000000000002',
+        policy_id: POLICY_CLINICAL,
+        policy_version: 2,
+        sink_id: '00000000-0000-4000-8003-000000000002',
+        target_mode: 'lake',
+        drift_policy: 'block_breaking',
+        destination_namespace_mode: 'source_defined',
+        pre_run_freshness_check_enabled: true,
+        pre_run_freshness_limit_secs: 900,
+        pending_freshness_discovery_job_id: '00000000-0000-4000-8009-000000000099',
+        pending_freshness_scheduled_for: '2026-12-23T02:00:00Z',
+        pending_freshness_snapshot_at: staleSnapshotAt,
+        schedule_cron: '0 2 * * *',
+        schedule_timezone: null,
+        schedule_enabled: true,
+        next_run_at: '2026-12-23T02:00:00Z',
+        last_scheduled_at: null,
+        consecutive_failures: 0,
+        first_failure_at: null,
+        failure_warning_sent_at: null,
+        auto_disabled_at: null,
+        auto_disable_reason: null,
+        failure_warning_count: 20,
+        failure_warning_window_hours: 96,
+        failure_auto_disable_count: 30,
+        failure_auto_disable_window_hours: 168,
+        post_job_scripts: [],
+        retry_max_attempts: 5,
+        retry_initial_delay_secs: 10,
+        retry_max_delay_secs: 300,
+        retry_backoff_multiplier: 2,
+        created_by: '00000000-0000-4000-8001-000000000002',
+        created_at: '2026-11-19T09:00:00Z',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(pipelines)),
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLAIMS}`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        patchPayloads.push(body);
+        pipelines = pipelines.map((p) =>
+          p.id === PIPELINE_CLAIMS
+            ? {
+                ...p,
+                pre_run_freshness_check_enabled:
+                  typeof body.pre_run_freshness_check_enabled === 'boolean'
+                    ? body.pre_run_freshness_check_enabled
+                    : p.pre_run_freshness_check_enabled,
+                pre_run_freshness_limit_secs:
+                  typeof body.pre_run_freshness_limit_secs === 'number'
+                    ? body.pre_run_freshness_limit_secs
+                    : p.pre_run_freshness_limit_secs,
+              }
+            : p,
+        );
+        return HttpResponse.json(pipelines[0]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    expect(
+      await screen.findByTestId(`pipeline-checking-schema-${PIPELINE_CLAIMS}`),
+    ).toHaveTextContent('Checking schema…');
+    expect(screen.getByTestId(`pipeline-freshness-meta-${PIPELINE_CLAIMS}`)).toHaveTextContent(
+      /Pre-run check: 15m/i,
+    );
+    expect(screen.getByTestId(`pipeline-freshness-banner-${PIPELINE_CLAIMS}`)).toHaveTextContent(
+      /Pre-run freshness check queued \(snapshot 3h 12m old, limit 15m\)\. Run will start once unbak-worker completes scan\./i,
+    );
+
+    // Open EditPipelineForm, change freshness limit to 1 hour (3600s), and toggle off then on.
+    await user.click(screen.getByRole('button', { name: /edit nightly-billing-mask/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline nightly-billing-mask/i,
+    });
+    const limitSelect = within(editForm).getByLabelText(/freshness limit/i);
+    await user.selectOptions(limitSelect, '3600');
+    const toggle = within(editForm).getByRole('switch', { name: /pre-run schema check/i });
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+    expect(limitSelect).toBeDisabled();
+
+    await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
+    await waitFor(() => expect(patchPayloads).toHaveLength(1));
+    expect(patchPayloads[0]).toMatchObject({
+      pre_run_freshness_check_enabled: false,
+      pre_run_freshness_limit_secs: 3600,
+    });
+    expect(
+      await screen.findByTestId(`pipeline-freshness-meta-${PIPELINE_CLAIMS}`),
+    ).toHaveTextContent(/Pre-run check: Off/i);
   });
 });
