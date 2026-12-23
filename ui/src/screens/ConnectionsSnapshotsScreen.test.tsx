@@ -6,6 +6,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { API_BASE } from '../api/client';
 import type { Connection, RealtimeEventKind } from '../api/types';
+import {
+  allowedConnectorSecretPurposes,
+  creatableConnectorSecretPurposes,
+} from '../components/ConnectorFormFields';
 import { RealtimeConnectionContext, RealtimeProvider } from '../context/RealtimeContext';
 import { SessionProvider } from '../context/SessionContext';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
@@ -2355,46 +2359,161 @@ describe('ConnectionsSnapshotsScreen', () => {
   it('filters SecretKeyField to credential purposes, warns on legacy masking key, and scopes inline CreateSecretDialog', async () => {
     const user = userEvent.setup();
     const legacyMaskingKeyId = '00000000-0000-4000-8014-000000000001'; // patient-token-key (tokenization)
+    const backupCertKeyId = '00000000-0000-4000-8014-000000000099';
     const legacyConnId = '00000000-0000-4000-8002-000000000888';
+    const pgConnId = '00000000-0000-4000-8002-000000000889';
+    const clickhouseSinkId = '00000000-0000-4000-8003-000000000888';
+    const icebergSinkId = '00000000-0000-4000-8003-000000000889';
+
+    expect(allowedConnectorSecretPurposes('connection', 'mssql-bak')).toEqual([
+      'connection_credential',
+      'backup_cert',
+      'connection_auth',
+    ]);
+    expect(allowedConnectorSecretPurposes('connection', 'postgres')).toEqual([
+      'connection_credential',
+      'connection_auth',
+    ]);
+    expect(allowedConnectorSecretPurposes('sink', 'clickhouse')).toEqual([
+      'connection_credential',
+      'sink_credential',
+      'connection_auth',
+    ]);
+    expect(creatableConnectorSecretPurposes('connection', 'mssql-bak')).toEqual([
+      'connection_credential',
+      'backup_cert',
+    ]);
+    expect(creatableConnectorSecretPurposes('connection', 'postgres')).toEqual([
+      'connection_credential',
+    ]);
+    expect(creatableConnectorSecretPurposes('sink', 'clickhouse')).toEqual([
+      'connection_credential',
+    ]);
+    expect(creatableConnectorSecretPurposes('sink', 'iceberg')).toEqual(['connection_credential']);
+
+    const customConnections = [
+      {
+        id: legacyConnId,
+        name: 'legacy-masked-conn',
+        kind: 'mssql-bak',
+        config: { uri: 's3://synthetic-backups/mssql/legacy/' },
+        secret_id: legacyMaskingKeyId,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-12-10T09:00:00Z',
+      },
+      {
+        id: pgConnId,
+        name: 'pg-bad-cert-conn',
+        kind: 'postgres',
+        config: {
+          host: 'pg.synthetic.example',
+          port: 5432,
+          database: 'claims',
+          sslmode: 'require',
+        },
+        secret_id: backupCertKeyId,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-12-10T09:05:00Z',
+      },
+    ];
+
+    const customSinks = [
+      {
+        id: clickhouseSinkId,
+        name: 'clickhouse-bad-cert-sink',
+        kind: 'clickhouse',
+        config: {
+          endpoint: 'http://clickhouse.synthetic.example:8123',
+          database: 'clinical_sandbox',
+        },
+        object_store_url: null,
+        secret_id: backupCertKeyId,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-12-10T09:10:00Z',
+      },
+      {
+        id: icebergSinkId,
+        name: 'iceberg-scoped-sink',
+        kind: 'iceberg',
+        config: { namespace: 'claims_lake' },
+        object_store_url: 's3://synthetic-warehouse/iceberg/',
+        secret_id: null,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-12-10T09:15:00Z',
+      },
+    ];
 
     server.use(
-      http.get(`${API_BASE}/connections/overview`, () =>
+      http.get(`${API_BASE}/keys`, () =>
         HttpResponse.json([
           {
-            connection: {
-              id: legacyConnId,
-              name: 'legacy-masked-conn',
-              kind: 'mssql-bak',
-              config: { uri: 's3://synthetic-backups/mssql/legacy/' },
-              secret_id: legacyMaskingKeyId,
-              created_by: '00000000-0000-4000-8001-000000000005',
-              created_at: '2026-12-10T09:00:00Z',
-            },
+            id: '00000000-0000-4000-8013-000000000001',
+            name: 's3-clinical-backups-cred',
+            purpose: 'connection_credential',
+            kek_id: 'kek-primary-2026',
+            algorithm: 'AES-256-GCM',
+            version: 1,
+            created_by: '00000000-0000-4000-8001-000000000005',
+            created_at: '2026-11-02T09:45:00Z',
+            rotated_at: null,
+            used_by: [],
+          },
+          {
+            id: backupCertKeyId,
+            name: 'mssql-tde-cert',
+            purpose: 'backup_cert',
+            kek_id: 'kek-primary-2026',
+            algorithm: 'AES-256-GCM',
+            version: 1,
+            created_by: '00000000-0000-4000-8001-000000000005',
+            created_at: '2026-11-02T09:46:00Z',
+            rotated_at: null,
+            used_by: [],
+          },
+          {
+            id: legacyMaskingKeyId,
+            name: 'patient-token-key',
+            purpose: 'tokenization',
+            kek_id: 'kek-primary-2026',
+            algorithm: 'AES-256-GCM',
+            version: 1,
+            created_by: '00000000-0000-4000-8001-000000000005',
+            created_at: '2026-11-02T09:47:00Z',
+            rotated_at: null,
+            used_by: [],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json(
+          customConnections.map((connection) => ({
+            connection,
             snapshots: [],
             discovery_jobs: [],
-          },
-        ]),
+          })),
+        ),
       ),
-      http.get(`${API_BASE}/connections`, () =>
-        HttpResponse.json([
-          {
-            id: legacyConnId,
-            name: 'legacy-masked-conn',
-            kind: 'mssql-bak',
-            config: { uri: 's3://synthetic-backups/mssql/legacy/' },
-            secret_id: legacyMaskingKeyId,
-            created_by: '00000000-0000-4000-8001-000000000005',
-            created_at: '2026-12-10T09:00:00Z',
-          },
-        ]),
-      ),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json(customConnections)),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(customSinks)),
     );
+
+    const openAndReadSecretDialogPurposes = async (container: HTMLElement) => {
+      await user.click(within(container).getByRole('button', { name: /\+ new secret/i }));
+      const secretDialog = await screen.findByRole('dialog');
+      const purposeOptions = within(within(secretDialog).getByLabelText(/^purpose$/i))
+        .getAllByRole('option')
+        .map((opt) => (opt as HTMLOptionElement).value);
+      await user.click(within(secretDialog).getByRole('button', { name: /^cancel$/i }));
+      return purposeOptions;
+    };
 
     renderAppAs('casey.admin', 'connections');
     const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+    const sinksSection = screen.getByRole('region', { name: /target sinks/i });
     await within(sourcesSection).findByText('legacy-masked-conn');
+    await within(sinksSection).findByText('clickhouse-bad-cert-sink');
 
-    // 1. Add Source dropdown hides tokenization/date_shift/fake_seed keys.
+    // 1. Add Source (mssql-bak default) hides tokenization keys and permits backup_cert.
     await user.click(within(sourcesSection).getByRole('button', { name: /add source/i }));
     const addForm = within(sourcesSection).getByRole('form', {
       name: /register source connection/i,
@@ -2407,32 +2526,97 @@ describe('ConnectionsSnapshotsScreen', () => {
       within(addSecretSelect).queryByRole('option', { name: /patient-token-key/i }),
     ).not.toBeInTheDocument();
 
-    // 2. "+ New Secret" opened from /connections only lists connection_credential and backup_cert.
-    await user.click(within(addForm).getByRole('button', { name: /\+ new secret/i }));
-    const secretDialog = await screen.findByRole('dialog');
-    const purposeOptions = within(within(secretDialog).getByLabelText(/^purpose$/i))
-      .getAllByRole('option')
-      .map((opt) => (opt as HTMLOptionElement).value);
-    expect(purposeOptions).toEqual(['connection_credential', 'backup_cert']);
-    await user.click(within(secretDialog).getByRole('button', { name: /^cancel$/i }));
+    expect(await openAndReadSecretDialogPurposes(addForm)).toEqual([
+      'connection_credential',
+      'backup_cert',
+    ]);
 
-    // 3. Edit mode on a legacy connection with a bound tokenization key shows a warning option + alert.
+    // 2. Switching Add Source from mssql-bak to postgres while a backup_cert key is selected
+    //    scopes "+ New Secret" to connection_credential and shows a non-contradictory alert.
+    await user.selectOptions(addSecretSelect, backupCertKeyId);
+    expect(within(addForm).queryByRole('alert')).not.toBeInTheDocument();
+    await user.selectOptions(within(addForm).getByLabelText(/source kind/i), 'postgres');
+
+    expect(await openAndReadSecretDialogPurposes(addForm)).toEqual(['connection_credential']);
+    const switchedAlert = within(addForm).getByRole('alert');
+    expect(switchedAlert).toHaveTextContent(
+      /has purpose backup_cert and cannot be used as a connector credential\. Select a Connection credential key\./i,
+    );
+    expect(switchedAlert).not.toHaveTextContent(/backup \/ tde certificate/i);
+    await user.click(within(addForm).getByRole('button', { name: /^cancel$/i }));
+
+    // 3. Edit mode on mssql-bak with a bound tokenization key offers both purposes and suggests both.
     await user.click(
       within(sourcesSection).getByRole('button', { name: /^edit legacy-masked-conn$/i }),
     );
-    const editForm = within(sourcesSection).getByRole('form', {
+    const editMssqlForm = within(sourcesSection).getByRole('form', {
       name: /edit source connection legacy-masked-conn/i,
     });
-    const editSecretSelect = within(editForm).getByLabelText(/^secret key$/i);
+    const editSecretSelect = within(editMssqlForm).getByLabelText(/^secret key$/i);
     expect(editSecretSelect).toHaveValue(legacyMaskingKeyId);
     expect(
       within(editSecretSelect).getByRole('option', {
         name: /patient-token-key \(tokenization · v1 — not allowed for connectors\)/i,
       }),
     ).toBeInTheDocument();
-    expect(within(editForm).getByRole('alert')).toHaveTextContent(
-      /has purpose tokenization and cannot be used as a connector credential/i,
+    expect(within(editMssqlForm).getByRole('alert')).toHaveTextContent(
+      /has purpose tokenization and cannot be used as a connector credential\. Select a Connection credential or Backup \/ TDE certificate key\./i,
     );
+    expect(await openAndReadSecretDialogPurposes(editMssqlForm)).toEqual([
+      'connection_credential',
+      'backup_cert',
+    ]);
+    await user.click(within(editMssqlForm).getByRole('button', { name: /^cancel$/i }));
+
+    // 4. Edit mode on postgres with a bound backup_cert key scopes "+ New Secret" and alert copy.
+    await user.click(
+      within(sourcesSection).getByRole('button', { name: /^edit pg-bad-cert-conn$/i }),
+    );
+    const editPgForm = within(sourcesSection).getByRole('form', {
+      name: /edit source connection pg-bad-cert-conn/i,
+    });
+    const pgAlert = within(editPgForm).getByRole('alert');
+    expect(pgAlert).toHaveTextContent(
+      /has purpose backup_cert and cannot be used as a connector credential\. Select a Connection credential key\./i,
+    );
+    expect(pgAlert).not.toHaveTextContent(/backup \/ tde certificate/i);
+    expect(await openAndReadSecretDialogPurposes(editPgForm)).toEqual(['connection_credential']);
+    await user.click(within(editPgForm).getByRole('button', { name: /^cancel$/i }));
+
+    // 5. Add Sink scopes "+ New Secret" to connection_credential for both ClickHouse and Iceberg.
+    await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
+    const addSinkForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
+    expect(await openAndReadSecretDialogPurposes(addSinkForm)).toEqual(['connection_credential']);
+    await user.selectOptions(within(addSinkForm).getByLabelText(/sink engine/i), 'iceberg');
+    expect(await openAndReadSecretDialogPurposes(addSinkForm)).toEqual(['connection_credential']);
+    await user.click(within(addSinkForm).getByRole('button', { name: /^cancel$/i }));
+
+    // 6. Edit Sink (ClickHouse with bound backup_cert and Iceberg) scopes "+ New Secret" and alert copy.
+    await user.click(
+      within(sinksSection).getByRole('button', { name: /^edit clickhouse-bad-cert-sink$/i }),
+    );
+    const editClickhouseForm = within(sinksSection).getByRole('form', {
+      name: /edit target sink clickhouse-bad-cert-sink/i,
+    });
+    const clickhouseAlert = within(editClickhouseForm).getByRole('alert');
+    expect(clickhouseAlert).toHaveTextContent(
+      /has purpose backup_cert and cannot be used as a connector credential\. Select a Connection credential key\./i,
+    );
+    expect(clickhouseAlert).not.toHaveTextContent(/backup \/ tde certificate/i);
+    expect(await openAndReadSecretDialogPurposes(editClickhouseForm)).toEqual([
+      'connection_credential',
+    ]);
+    await user.click(within(editClickhouseForm).getByRole('button', { name: /^cancel$/i }));
+
+    await user.click(
+      within(sinksSection).getByRole('button', { name: /^edit iceberg-scoped-sink$/i }),
+    );
+    const editIcebergForm = within(sinksSection).getByRole('form', {
+      name: /edit target sink iceberg-scoped-sink/i,
+    });
+    expect(await openAndReadSecretDialogPurposes(editIcebergForm)).toEqual([
+      'connection_credential',
+    ]);
   });
 
   it('guards unsaved connection and sink edits when switching Edit targets and disables Save & continue when required fields are missing', async () => {
