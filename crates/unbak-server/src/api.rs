@@ -71,7 +71,7 @@ use crate::notifications::{
     NotificationDispatcherConfig, publish_delivery_recorded_event, replay_notification_delivery,
     send_test_notification,
 };
-use crate::openapi::build_openapi_spec;
+use crate::openapi::openapi_json_bytes;
 use crate::probes::{
     ProbePolicy, finalize_response_with_meta, partial_leased_timeout_response,
     partial_timeout_response, preflight_connection_probe_for_user, preflight_sink_probe_for_user,
@@ -754,8 +754,16 @@ async fn get_system_status(
     Json(state.storage_status.clone())
 }
 
-async fn get_openapi() -> Json<serde_json::Value> {
-    Json(build_openapi_spec())
+async fn get_openapi() -> Result<impl IntoResponse> {
+    let bytes = openapi_json_bytes().map_err(ServerError::Internal)?;
+    Ok((
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        bytes,
+    ))
 }
 
 async fn get_pqc_keys(State(state): State<AppState>) -> Result<Json<PqcPublicKeysResponse>> {

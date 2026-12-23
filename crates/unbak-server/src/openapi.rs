@@ -3,6 +3,9 @@
 //! Served live at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so `ui/`
 //! generates TypeScript types directly from the server contract.
 
+use std::sync::OnceLock;
+
+use axum::body::Bytes;
 use serde_json::{Value, json};
 
 use crate::models::ClassificationLabel;
@@ -43,6 +46,25 @@ pub fn openapi_json_pretty() -> serde_json::Result<String> {
     let mut out = serde_json::to_string_pretty(&build_openapi_spec())?;
     out.push('\n');
     Ok(out)
+}
+
+/// Return the compact OpenAPI 3.1.0 specification as pre-serialized JSON bytes cached in a
+/// process-wide [`OnceLock`].
+///
+/// Subsequent calls return an O(1) reference-counted clone of the shared [`axum::body::Bytes`]
+/// buffer without rebuilding or re-serializing the specification tree.
+///
+/// # Errors
+/// Returns an error string only if JSON serialization of the static OpenAPI specification fails.
+pub fn openapi_json_bytes() -> std::result::Result<Bytes, String> {
+    static OPENAPI_JSON_BYTES: OnceLock<std::result::Result<Bytes, String>> = OnceLock::new();
+    OPENAPI_JSON_BYTES
+        .get_or_init(|| {
+            serde_json::to_vec(&build_openapi_spec())
+                .map(Bytes::from)
+                .map_err(|err| err.to_string())
+        })
+        .clone()
 }
 
 fn ref_schema(name: &str) -> Value {
@@ -4970,5 +4992,20 @@ mod tests {
             }
         }
         check_refs(&spec, schemas);
+    }
+
+    #[test]
+    fn openapi_json_bytes_matches_spec_and_reuses_buffer() {
+        let expected = serde_json::to_vec(&build_openapi_spec()).expect("serialize openapi spec");
+        let first = openapi_json_bytes().expect("first cached openapi_json_bytes");
+        let second = openapi_json_bytes().expect("second cached openapi_json_bytes");
+
+        assert_eq!(first.as_ref(), expected.as_slice());
+        assert_eq!(second.as_ref(), expected.as_slice());
+        assert_eq!(
+            first.as_ptr(),
+            second.as_ptr(),
+            "openapi_json_bytes must reuse the same cached Bytes allocation across calls"
+        );
     }
 }

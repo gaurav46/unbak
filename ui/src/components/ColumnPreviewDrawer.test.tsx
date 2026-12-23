@@ -120,12 +120,16 @@ describe('ColumnPreviewDrawer', () => {
     expect(dialog).toHaveAttribute('aria-modal', 'true');
 
     const closeButton = within(dialog).getByRole('button', { name: /close column preview/i });
+    const bodyRegion = within(dialog).getByRole('region', { name: /column preview/i });
     const unmaskToggle = within(dialog).getByRole('button', { name: /preview unmasked/i });
 
     // Initial focus moves to the Close button.
     expect(closeButton).toHaveFocus();
+    expect(bodyRegion).toHaveAttribute('tabindex', '0');
 
-    // Tab cycles within the modal drawer and wraps back to Close button without reaching background controls.
+    // Tab cycles through the focusable ScrollableRegion body and unmask toggle, wrapping back to Close button.
+    await user.tab();
+    expect(bodyRegion).toHaveFocus();
     await user.tab();
     expect(unmaskToggle).toHaveFocus();
     await user.tab();
@@ -205,5 +209,44 @@ describe('ColumnPreviewDrawer', () => {
     // Pressing Escape when the unmask form is closed dismisses the drawer.
     await user.keyboard('{Escape}');
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the scrollable body region keyboard-reachable via Tab when canUnmask is false', async () => {
+    const user = userEvent.setup();
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: 0 },
+        mutations: { retry: false },
+      },
+    });
+    const session = issueMockSession('alex.steward');
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <ColumnPreviewDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId="snap-clinical-2026-04-01"
+            tableRule={SAMPLE_TABLE_RULE}
+            columnRule={SAMPLE_COLUMN_RULE}
+            onClose={vi.fn()}
+          />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByTestId('column-preview-drawer');
+    expect(dialog).toHaveRole('dialog');
+    const closeButton = within(dialog).getByRole('button', { name: /close column preview/i });
+    const bodyRegion = within(dialog).getByRole('region', { name: /column preview/i });
+
+    expect(closeButton).toHaveFocus();
+    expect(bodyRegion).toHaveAttribute('tabindex', '0');
+
+    await user.tab();
+    expect(bodyRegion).toHaveFocus();
+
+    await user.tab();
+    expect(closeButton).toHaveFocus();
   });
 });

@@ -1,11 +1,17 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import type { RoleRecord, UserProfile } from '../api/types';
 import { App } from '../App';
+import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
+import { createInitialMockState, PERMISSION_CATALOG, toProfile } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
+import { RolesTab } from './user-management/RolesTab';
+import { UsersTab } from './user-management/UsersTab';
 
 async function openMoreMenu(user: ReturnType<typeof userEvent.setup>, card: HTMLElement) {
   await user.click(within(card).getByRole('button', { name: /more actions/i }));
@@ -574,6 +580,10 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     ).toBeInTheDocument();
 
     await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
+    const cancelDialog = await screen.findByRole('dialog', {
+      name: /unsaved user access changes/i,
+    });
+    await user.click(within(cancelDialog).getByRole('button', { name: /discard changes/i }));
     await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
     const reopenedEditForm = within(alexCard).getByRole('form', {
       name: /edit access for alex\.steward/i,
@@ -1120,5 +1130,352 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     });
     expect(within(alexCard).queryByRole('menu')).not.toBeInTheDocument();
     expect(moreBtn).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('pins a dirty edited user row above filtered results, preserves edits on Reset/Clear filters, clears clean editors when filtered out, and guards Cancel', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
+    const alexCard = screen.getByRole('article', { name: /user alex\.steward/i });
+
+    // 1. Clean open editor is closed when filtered out, so clearing filters does not re-open it.
+    await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
+    expect(
+      within(alexCard).getByRole('form', { name: /edit access for alex\.steward/i }),
+    ).toBeInTheDocument();
+
+    const searchInput = screen.getByLabelText(/search users/i);
+    await user.type(searchInput, 'morgan');
+    expect(screen.queryByRole('article', { name: /user alex\.steward/i })).not.toBeInTheDocument();
+    await user.clear(searchInput);
+    const alexCardAfterClear = screen.getByRole('article', { name: /user alex\.steward/i });
+    expect(
+      within(alexCardAfterClear).queryByRole('form', { name: /edit access for alex\.steward/i }),
+    ).not.toBeInTheDocument();
+
+    // 2. Dirty open editor stays pinned above filtered rows across search, status, role, and Reset filters.
+    await user.click(within(alexCardAfterClear).getByRole('button', { name: /edit access/i }));
+    const editForm = within(alexCardAfterClear).getByRole('form', {
+      name: /edit access for alex\.steward/i,
+    });
+    const displayNameInput = within(editForm).getByLabelText(/display name/i);
+    await user.clear(displayNameInput);
+    await user.type(displayNameInput, 'Alex Chen (Draft)');
+    expect(within(alexCardAfterClear).getByTestId('user-unsaved-changes-badge')).toHaveTextContent(
+      'Unsaved changes',
+    );
+
+    // Search filter that excludes Alex pins the card above matching rows without losing edits.
+    await user.type(searchInput, 'morgan');
+    const pinnedCard = screen.getByRole('article', { name: /user alex\.steward/i });
+    expect(pinnedCard).toHaveAttribute('data-pinned', 'true');
+    expect(within(pinnedCard).getByTestId('pinned-editing-user-banner')).toHaveTextContent(
+      /pinned while editing — hidden by current filter/i,
+    );
+    expect(
+      within(pinnedCard).getByRole('form', { name: /edit access for alex\.steward/i }),
+    ).toBeInTheDocument();
+    expect(within(pinnedCard).getByLabelText(/display name/i)).toHaveValue('Alex Chen (Draft)');
+    expect(screen.getByRole('article', { name: /user morgan\.approver/i })).toBeInTheDocument();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(/pinned while editing/i);
+
+    // Changing status and role filters to match zero rows keeps the pinned card mounted above EmptyState.
+    await user.selectOptions(screen.getByLabelText(/filter by status/i), 'inactive');
+    await user.selectOptions(screen.getByLabelText(/filter by role/i), 'viewer');
+    expect(
+      screen.getByRole('heading', { name: /no user accounts match the current filters/i }),
+    ).toBeInTheDocument();
+    expect(within(pinnedCard).getByLabelText(/display name/i)).toHaveValue('Alex Chen (Draft)');
+
+    // Clicking Reset filters clears filters while preserving unsaved edits.
+    await user.click(screen.getByRole('button', { name: /reset filters/i }));
+    expect(searchInput).toHaveValue('');
+    expect(screen.getByLabelText(/filter by status/i)).toHaveValue('all');
+    expect(screen.getByLabelText(/filter by role/i)).toHaveValue('all');
+    expect(pinnedCard).not.toHaveAttribute('data-pinned');
+    expect(within(pinnedCard).getByLabelText(/display name/i)).toHaveValue('Alex Chen (Draft)');
+
+    // Filter again and click Clear filter on the pinned banner.
+    await user.type(searchInput, 'morgan');
+    expect(within(pinnedCard).getByTestId('pinned-editing-user-banner')).toBeInTheDocument();
+    await user.click(within(pinnedCard).getByRole('button', { name: /clear filter/i }));
+    expect(searchInput).toHaveValue('');
+    expect(within(pinnedCard).getByLabelText(/display name/i)).toHaveValue('Alex Chen (Draft)');
+
+    // 3. Clicking Cancel while dirty invokes guardAction and opens UnsavedChangesDialog.
+    await user.click(within(pinnedCard).getByRole('button', { name: /^cancel$/i }));
+    const stayDialog = await screen.findByRole('dialog', {
+      name: /unsaved user access changes/i,
+    });
+    await user.click(within(stayDialog).getByRole('button', { name: /^stay$/i }));
+    expect(within(pinnedCard).getByLabelText(/display name/i)).toHaveValue('Alex Chen (Draft)');
+
+    await user.click(within(pinnedCard).getByRole('button', { name: /^cancel$/i }));
+    const discardDialog = await screen.findByRole('dialog', {
+      name: /unsaved user access changes/i,
+    });
+    await user.click(within(discardDialog).getByRole('button', { name: /discard changes/i }));
+    expect(
+      within(pinnedCard).queryByRole('form', { name: /edit access for alex\.steward/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it(
+    'reconciles live [' +
+      "'roles'" +
+      '] refetches in RolePermissionEditor for clean auto-sync, dirty conflicts, and deleted custom roles',
+    async () => {
+      const user = userEvent.setup();
+      const customRole: RoleRecord = {
+        id: 'role-custom-live',
+        name: 'live_auditor',
+        display_name: 'Live Auditor',
+        description: 'Initial description',
+        built_in: false,
+        permissions: ['catalog:read', 'audit:read'],
+        user_count: 0,
+        created_at: '2026-11-01T09:00:00Z',
+        updated_at: '2026-11-01T09:00:00Z',
+      };
+      const initialState = createInitialMockState();
+      let currentRoles: RoleRecord[] = [
+        ...initialState.roles.map((r) => ({ ...r, permissions: [...r.permissions] })),
+        { ...customRole, permissions: [...customRole.permissions] },
+      ];
+
+      server.use(http.get(`${API_BASE}/roles`, () => HttpResponse.json(currentRoles)));
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      render(
+        <LiveAnnouncerProvider>
+          <QueryClientProvider client={queryClient}>
+            <RolesTab permissions={PERMISSION_CATALOG} selectedRoleId={customRole.id} />
+          </QueryClientProvider>
+        </LiveAnnouncerProvider>,
+      );
+
+      const editForm = await screen.findByRole('form', { name: /edit role live_auditor/i });
+      const descInput = within(editForm).getByLabelText(/description/i);
+      const saveBtn = within(editForm).getByRole('button', { name: /save role permissions/i });
+      expect(descInput).toHaveValue('Initial description');
+      expect(saveBtn).toBeDisabled();
+
+      // 1. Clean auto-sync: background refetch updates untouched editor silently with zero dirty badge.
+      currentRoles = currentRoles.map((r) =>
+        r.id === customRole.id
+          ? {
+              ...r,
+              display_name: 'Live Auditor v2',
+              description: 'Synced from another admin',
+              updated_at: '2026-11-01T10:00:00Z',
+            }
+          : r,
+      );
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['roles'] });
+      });
+
+      await waitFor(() => {
+        expect(descInput).toHaveValue('Synced from another admin');
+      });
+      expect(within(editForm).getByLabelText(/display name/i)).toHaveValue('Live Auditor v2');
+      expect(saveBtn).toBeDisabled();
+      expect(screen.queryByTestId('role-unsaved-changes-badge')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('role-conflict-banner')).not.toBeInTheDocument();
+
+      // 2. Dirty conflict: local draft is preserved and conflict banner offers Keep my edits & Reload latest.
+      await user.clear(descInput);
+      await user.type(descInput, 'My local draft');
+      expect(saveBtn).toBeEnabled();
+
+      currentRoles = currentRoles.map((r) =>
+        r.id === customRole.id
+          ? {
+              ...r,
+              description: 'Concurrent server edit 1',
+              updated_at: '2026-11-01T10:05:00Z',
+            }
+          : r,
+      );
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['roles'] });
+      });
+
+      const conflictBanner = await screen.findByTestId('role-conflict-banner');
+      expect(conflictBanner).toHaveTextContent(/updated by another admin/i);
+      expect(descInput).toHaveValue('My local draft');
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(/updated by another admin/i);
+
+      // Keep my edits rebases baseline and dismisses banner while keeping local draft.
+      await user.click(within(conflictBanner).getByRole('button', { name: /keep my edits/i }));
+      expect(screen.queryByTestId('role-conflict-banner')).not.toBeInTheDocument();
+      expect(descInput).toHaveValue('My local draft');
+      expect(saveBtn).toBeEnabled();
+
+      // A subsequent server update re-triggers the conflict banner; Reload latest adopts server values.
+      currentRoles = currentRoles.map((r) =>
+        r.id === customRole.id
+          ? {
+              ...r,
+              description: 'Concurrent server edit 2',
+              updated_at: '2026-11-01T10:10:00Z',
+            }
+          : r,
+      );
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['roles'] });
+      });
+
+      const secondConflict = await screen.findByTestId('role-conflict-banner');
+      await user.click(within(secondConflict).getByRole('button', { name: /reload latest/i }));
+      expect(screen.queryByTestId('role-conflict-banner')).not.toBeInTheDocument();
+      expect(descInput).toHaveValue('Concurrent server edit 2');
+      expect(saveBtn).toBeDisabled();
+
+      // 3. Deleted custom role while dirty shows explicit notice instead of jumping to roles[0].
+      await user.type(descInput, ' + unsaved');
+      expect(saveBtn).toBeEnabled();
+
+      currentRoles = currentRoles.filter((r) => r.id !== customRole.id);
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['roles'] });
+      });
+
+      const deletedBanner = await screen.findByTestId('role-deleted-banner');
+      expect(deletedBanner).toHaveTextContent(/role deleted by another admin/i);
+      expect(screen.getByRole('form', { name: /edit role live_auditor/i })).toBeInTheDocument();
+      expect(descInput).toHaveValue('Concurrent server edit 2 + unsaved');
+      expect(saveBtn).toBeDisabled();
+
+      await user.click(within(deletedBanner).getByRole('button', { name: /return to roles/i }));
+      expect(screen.queryByTestId('role-deleted-banner')).not.toBeInTheDocument();
+      expect(await screen.findByRole('form', { name: /edit role admin/i })).toBeInTheDocument();
+    },
+  );
+
+  it(
+    'reconciles live [' +
+      "'users'" +
+      '] refetches in EditUserAccessPanel for clean auto-sync and dirty conflict resolution',
+    async () => {
+      const user = userEvent.setup();
+      const initialState = createInitialMockState();
+      let currentUsers: UserProfile[] = initialState.users.map((u) => toProfile(u, initialState));
+      const alexId = currentUsers.find((u) => u.username === 'alex.steward')!.id;
+      const adminUser = currentUsers.find((u) => u.username === 'casey.admin')!;
+
+      server.use(
+        http.get(`${API_BASE}/users`, () => HttpResponse.json(currentUsers)),
+        http.get(`${API_BASE}/roles`, () => HttpResponse.json(initialState.roles)),
+      );
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      render(
+        <LiveAnnouncerProvider>
+          <QueryClientProvider client={queryClient}>
+            <UsersTab
+              currentUserId={adminUser.id}
+              callerPermissions={adminUser.permissions}
+              permissions={PERMISSION_CATALOG}
+            />
+          </QueryClientProvider>
+        </LiveAnnouncerProvider>,
+      );
+
+      const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
+      await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
+      const editForm = within(alexCard).getByRole('form', {
+        name: /edit access for alex\.steward/i,
+      });
+      const displayNameInput = within(editForm).getByLabelText(/display name/i);
+      expect(displayNameInput).toHaveValue('Alex Chen');
+
+      // 1. Clean auto-sync updates untouched editor silently with no dirty badge or conflict banner.
+      currentUsers = currentUsers.map((u) =>
+        u.id === alexId ? { ...u, display_name: 'Alex Chen (Synced)' } : u,
+      );
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['users'] });
+      });
+
+      await waitFor(() => {
+        expect(displayNameInput).toHaveValue('Alex Chen (Synced)');
+      });
+      expect(screen.queryByTestId('user-unsaved-changes-badge')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('user-conflict-banner')).not.toBeInTheDocument();
+
+      // 2. Dirty conflict preserves draft and offers Keep my edits & Reload latest.
+      await user.clear(displayNameInput);
+      await user.type(displayNameInput, 'Alex Local Draft');
+      expect(within(alexCard).getByTestId('user-unsaved-changes-badge')).toHaveTextContent(
+        'Unsaved changes',
+      );
+
+      currentUsers = currentUsers.map((u) =>
+        u.id === alexId ? { ...u, display_name: 'Alex Concurrent Edit 1' } : u,
+      );
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['users'] });
+      });
+
+      const conflictBanner = await screen.findByTestId('user-conflict-banner');
+      expect(conflictBanner).toHaveTextContent(/updated by another admin/i);
+      expect(displayNameInput).toHaveValue('Alex Local Draft');
+
+      await user.click(within(conflictBanner).getByRole('button', { name: /keep my edits/i }));
+      expect(screen.queryByTestId('user-conflict-banner')).not.toBeInTheDocument();
+      expect(displayNameInput).toHaveValue('Alex Local Draft');
+      expect(within(alexCard).getByTestId('user-unsaved-changes-badge')).toBeInTheDocument();
+
+      currentUsers = currentUsers.map((u) =>
+        u.id === alexId ? { ...u, display_name: 'Alex Concurrent Edit 2' } : u,
+      );
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['users'] });
+      });
+
+      const secondConflict = await screen.findByTestId('user-conflict-banner');
+      await user.click(within(secondConflict).getByRole('button', { name: /reload latest/i }));
+      expect(screen.queryByTestId('user-conflict-banner')).not.toBeInTheDocument();
+      expect(displayNameInput).toHaveValue('Alex Concurrent Edit 2');
+      expect(screen.queryByTestId('user-unsaved-changes-badge')).not.toBeInTheDocument();
+    },
+  );
+
+  it('restores keyboard focus when removing permission override chips via Enter', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+    expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /new user/i }));
+    const createForm = screen.getByRole('form', { name: /create user/i });
+    const permissionSelect = within(createForm).getByLabelText(/override permission/i);
+    const addOverrideBtn = within(createForm).getByRole('button', { name: /add override/i });
+
+    await user.selectOptions(permissionSelect, 'audit:read');
+    await user.click(addOverrideBtn);
+    await user.selectOptions(permissionSelect, 'catalog:read');
+    await user.click(addOverrideBtn);
+
+    const removeAudit = within(createForm).getByRole('button', {
+      name: /remove override audit:read/i,
+    });
+    removeAudit.focus();
+    await user.keyboard('{Enter}');
+    const removeCatalog = within(createForm).getByRole('button', {
+      name: /remove override catalog:read/i,
+    });
+    expect(removeCatalog).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+    expect(document.activeElement).not.toBe(document.body);
+    expect(permissionSelect).toHaveFocus();
   });
 });
