@@ -7,6 +7,7 @@ import type {
   ColumnTypeClass,
 } from '../api/types';
 import { formatClassificationLabel } from '../lib/presentation';
+import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   ActionButton,
   Checkbox,
@@ -138,6 +139,7 @@ function RulePackEditorDrawerContent({
   const titleId = useId();
   const baseId = useId();
   const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const addRuleBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const [name, setName] = useState(initialPack?.name ?? '');
   const [version, setVersion] = useState(initialPack?.version ?? '1.0.0');
@@ -150,6 +152,13 @@ function RulePackEditorDrawerContent({
   );
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [localError, setLocalError] = useState<string | null>(null);
+
+  const { armRemovalFocus: armRuleRemovalFocus, getItemRef: getRuleRemoveBtnRef } =
+    useListRemovalFocus({
+      itemCount: rules.length,
+      fallbackRef: addRuleBtnRef,
+      fallbackToMainContent: false,
+    });
 
   const clearFieldError = (fieldId: string) => {
     setFieldErrors((prev) => {
@@ -191,7 +200,9 @@ function RulePackEditorDrawerContent({
     setRules((prev) => [...prev, emptyRuleDraft()]);
   };
 
-  const handleRemoveRule = (key: string) => {
+  const handleRemoveRule = (key: string, index: number) => {
+    if (rules.length <= 1) return;
+    armRuleRemovalFocus(index);
     setLocalError(null);
     setFieldErrors({});
     setRules((prev) => (prev.length > 1 ? prev.filter((r) => r.key !== key) : prev));
@@ -437,6 +448,7 @@ function RulePackEditorDrawerContent({
                 </p>
               </div>
               <OutlinedButton
+                ref={addRuleBtnRef}
                 type="button"
                 onClick={handleAddRule}
                 disabled={saving}
@@ -462,8 +474,9 @@ function RulePackEditorDrawerContent({
                       </span>
                       {rules.length > 1 && (
                         <button
+                          ref={getRuleRemoveBtnRef(index)}
                           type="button"
-                          onClick={() => handleRemoveRule(rule.key)}
+                          onClick={() => handleRemoveRule(rule.key, index)}
                           disabled={saving}
                           aria-label={`Remove rule ${index + 1}`}
                           className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
