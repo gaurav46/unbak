@@ -1225,12 +1225,9 @@ impl StoredPersonalToken {
 enum StoredSecretMaterial {
     /// Genuine ADR 0008 AES-256-GCM envelope produced by [`EnvelopeCipher`] (decryptable under
     /// the configured [`KekProvider`]).
-    Envelope(Sensitive<WrappedSecret>),
+    Envelope(Box<Sensitive<WrappedSecret>>),
     /// Pre-wrapped ciphertext + wrapped DEK uploaded directly by a CLI or external KMS caller.
-    PreWrapped {
-        _ciphertext: Sensitive<Zeroizing<Vec<u8>>>,
-        _wrapped_dek: Sensitive<Zeroizing<Vec<u8>>>,
-    },
+    PreWrapped,
 }
 
 struct StoredSecret {
@@ -3835,9 +3832,7 @@ impl StoreInner {
                     {
                         Some(wrapped.expose_secret().clone())
                     }
-                    StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped { .. } => {
-                        None
-                    }
+                    StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped => None,
                 })
         });
 
@@ -5215,7 +5210,7 @@ impl InMemoryStore {
             })?;
             match &stored.material {
                 StoredSecretMaterial::Envelope(w) => w.expose_secret().clone(),
-                StoredSecretMaterial::PreWrapped { .. } => {
+                StoredSecretMaterial::PreWrapped => {
                     return Err(ServerError::Validation(
                         "secret was uploaded pre-wrapped without server-managed envelope metadata"
                             .to_owned(),
@@ -7516,21 +7511,22 @@ impl MetadataStore for InMemoryStore {
                 )
                 .await
                 .map_err(map_key_error)?;
-            StoredSecretMaterial::Envelope(Sensitive::new(wrapped))
+            StoredSecretMaterial::Envelope(Box::new(Sensitive::new(wrapped)))
         } else if let (Some(ct_hex), Some(dek_hex)) = (req.ciphertext_hex, req.wrapped_dek_hex) {
-            let ciphertext = hex::decode(ct_hex)
-                .map_err(|_| ServerError::Validation("invalid hex ciphertext".to_owned()))?;
-            let wrapped_dek = hex::decode(dek_hex)
-                .map_err(|_| ServerError::Validation("invalid hex wrapped_dek".to_owned()))?;
+            let ciphertext = Zeroizing::new(
+                hex::decode(ct_hex)
+                    .map_err(|_| ServerError::Validation("invalid hex ciphertext".to_owned()))?,
+            );
+            let wrapped_dek = Zeroizing::new(
+                hex::decode(dek_hex)
+                    .map_err(|_| ServerError::Validation("invalid hex wrapped_dek".to_owned()))?,
+            );
             if ciphertext.is_empty() || wrapped_dek.is_empty() {
                 return Err(ServerError::Validation(
                     "ciphertext_hex and wrapped_dek_hex must be non-empty".to_owned(),
                 ));
             }
-            StoredSecretMaterial::PreWrapped {
-                _ciphertext: Sensitive::new(Zeroizing::new(ciphertext)),
-                _wrapped_dek: Sensitive::new(Zeroizing::new(wrapped_dek)),
-            }
+            StoredSecretMaterial::PreWrapped
         } else {
             let cipher = EnvelopeCipher::new(Arc::new(RequestedKekProvider {
                 inner: Arc::clone(&self.kek_provider),
@@ -7540,7 +7536,7 @@ impl MetadataStore for InMemoryStore {
                 .generate_and_wrap_key(&secret_id_str, &purpose)
                 .await
                 .map_err(map_key_error)?;
-            StoredSecretMaterial::Envelope(Sensitive::new(wrapped))
+            StoredSecretMaterial::Envelope(Box::new(Sensitive::new(wrapped)))
         };
 
         self.audited_write(|guard| {
@@ -7661,7 +7657,7 @@ impl MetadataStore for InMemoryStore {
             }
             let envelope = match &stored.material {
                 StoredSecretMaterial::Envelope(w) => Some(w.expose_secret().clone()),
-                StoredSecretMaterial::PreWrapped { .. } => None,
+                StoredSecretMaterial::PreWrapped => None,
             };
             (
                 stored.meta.name.clone(),
@@ -7715,7 +7711,9 @@ impl MetadataStore for InMemoryStore {
                 .await
                 .map_err(map_key_error)?;
             (
-                Some(StoredSecretMaterial::Envelope(Sensitive::new(wrapped))),
+                Some(StoredSecretMaterial::Envelope(Box::new(Sensitive::new(
+                    wrapped,
+                )))),
                 true,
                 target_kek_id != existing_kek_id,
             )
@@ -7726,7 +7724,9 @@ impl MetadataStore for InMemoryStore {
                     .rewrap_dek(&wrapped, Some(&target_kek_id))
                     .await
                     .map_err(map_key_error)?;
-                Some(StoredSecretMaterial::Envelope(Sensitive::new(next)))
+                Some(StoredSecretMaterial::Envelope(Box::new(Sensitive::new(
+                    next,
+                ))))
             } else {
                 None
             };
@@ -7734,12 +7734,6 @@ impl MetadataStore for InMemoryStore {
         } else {
             (None, false, false)
         };
-
-        let mut fallback_prewrapped_dek = Zeroizing::new(vec![0u8; 48]);
-        if kek_changed && !value_updated && updated_material.is_none() {
-            getrandom::fill(&mut fallback_prewrapped_dek)
-                .map_err(|e| ServerError::Crypto(format!("CSPRNG failed: {e}")))?;
-        }
 
         self.audited_write(|guard| {
             if let Some(ref candidate_name) = next_name {
@@ -7790,10 +7784,6 @@ impl MetadataStore for InMemoryStore {
                     stored.meta.rotated_at = Some(Timestamp::now());
                     if let Some(new_mat) = updated_material {
                         stored.material = new_mat;
-                    } else if let StoredSecretMaterial::PreWrapped { _wrapped_dek, .. } =
-                        &mut stored.material
-                    {
-                        *_wrapped_dek = Sensitive::new(fallback_prewrapped_dek);
                     }
                 }
                 (stored.meta.clone(), previous_name)
@@ -7917,7 +7907,7 @@ impl MetadataStore for InMemoryStore {
             })?;
             let envelope = match &stored.material {
                 StoredSecretMaterial::Envelope(w) => Some(w.expose_secret().clone()),
-                StoredSecretMaterial::PreWrapped { .. } => None,
+                StoredSecretMaterial::PreWrapped => None,
             };
             (stored.meta.version, envelope)
         };
@@ -7928,16 +7918,12 @@ impl MetadataStore for InMemoryStore {
                 .rewrap_dek(&wrapped, Some(&new_kek_id))
                 .await
                 .map_err(map_key_error)?;
-            Some(StoredSecretMaterial::Envelope(Sensitive::new(rewrapped)))
+            Some(StoredSecretMaterial::Envelope(Box::new(Sensitive::new(
+                rewrapped,
+            ))))
         } else {
             None
         };
-
-        let mut new_wrapped_dek = Zeroizing::new(vec![0u8; 48]);
-        if rotated_material.is_none() {
-            getrandom::fill(&mut new_wrapped_dek)
-                .map_err(|e| ServerError::Crypto(format!("CSPRNG failed: {e}")))?;
-        }
 
         self.audited_write(|guard| {
             let mut updated = {
@@ -7958,10 +7944,6 @@ impl MetadataStore for InMemoryStore {
                 stored.meta.rotated_at = Some(Timestamp::now());
                 if let Some(new_mat) = rotated_material {
                     stored.material = new_mat;
-                } else if let StoredSecretMaterial::PreWrapped { _wrapped_dek, .. } =
-                    &mut stored.material
-                {
-                    *_wrapped_dek = Sensitive::new(new_wrapped_dek);
                 }
                 stored.meta.clone()
             };
@@ -15693,7 +15675,7 @@ impl MetadataStore for InMemoryStore {
             }
             match &stored.material {
                 StoredSecretMaterial::Envelope(w) => w.expose_secret().clone(),
-                StoredSecretMaterial::PreWrapped { .. } => {
+                StoredSecretMaterial::PreWrapped => {
                     return Err(ServerError::Validation(
                         "secret was uploaded pre-wrapped without server-managed envelope metadata"
                             .to_owned(),
