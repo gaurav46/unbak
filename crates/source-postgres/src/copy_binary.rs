@@ -35,7 +35,7 @@ use arrow_array::{
 };
 use arrow_schema::SchemaRef;
 use tokio_util::sync::CancellationToken;
-use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
+use unbak_core::Error as CoreError;
 use unbak_types::LogicalType;
 
 use crate::error::{PgResult, PgSourceError};
@@ -98,8 +98,8 @@ pub struct CopyBinaryConfig {
     pub max_field_bytes: usize,
     /// Optional row cap (for example `SampleRequest::max_rows`).
     pub max_rows: Option<usize>,
-    /// Optional cumulative decoded Arrow output memory cap in bytes (automatically bounded by
-    /// `ByteBudget::capacity` in [`decode_copy_binary_budgeted`]).
+    /// Optional cumulative decoded Arrow output memory cap in bytes (bounded by
+    /// [`unbak_core::ByteBudget`] in streaming callers using [`PgCopyStreamDecoder`]).
     pub max_decoded_bytes: Option<usize>,
 }
 
@@ -114,95 +114,12 @@ impl Default for CopyBinaryConfig {
     }
 }
 
-/// Decode a complete PostgreSQL `COPY ... FORMAT binary` byte slice into Arrow [`RecordBatch`]es,
-/// reserving all working-set and output memory from `budget` and observing `cancel`.
-///
-/// Never holds one [`BudgetPermit`] while awaiting a second permit on the same [`ByteBudget`]:
-/// 1. Fails fast with [`CoreError::BudgetExceeded`] if `bytes.len() > budget.capacity()`.
-/// 2. Acquires a single combined `decode_permit` covering both the raw wire buffer and active
-///    builder working set (clamped to `budget.capacity()`), runs decoding in `spawn_blocking`
-///    with `max_decoded_bytes <= budget.capacity()`, drops `bytes`, and releases `decode_permit`.
-/// 3. Acquires `output_permit` for the final Arrow batch memory size.
-///
-/// # Errors
-/// Returns [`PgSourceError`] if the stream header, tuples, fields, or trailer are malformed, a
-/// bomb cap or `ByteBudget` capacity is exceeded, or `cancel` is triggered.
-pub async fn decode_copy_binary_budgeted(
-    bytes: Arc<[u8]>,
-    schema: SchemaRef,
-    config: CopyBinaryConfig,
-    budget: &ByteBudget,
-    cancel: &CancellationToken,
-) -> PgResult<(Vec<RecordBatch>, BudgetPermit)> {
-    if cancel.is_cancelled() {
-        return Err(PgSourceError::Core(CoreError::Cancelled));
-    }
-
-    let capacity = budget.capacity();
-    let wire_len = bytes.len();
-    if wire_len > capacity {
-        return Err(PgSourceError::Core(CoreError::BudgetExceeded {
-            requested: wire_len,
-            capacity,
-        }));
-    }
-
-    // Reserve a single combined permit covering the in-memory wire buffer plus builder headroom,
-    // clamped to `capacity` so this task never holds one permit while waiting on another.
-    let builder_headroom = capacity.saturating_sub(wire_len);
-    let reserve_bytes = wire_len
-        .saturating_add(config.target_batch_bytes.min(builder_headroom))
-        .min(capacity);
-    let decode_permit = budget.acquire_cancellable(reserve_bytes, cancel).await?;
-
-    let effective_batch_bytes = config
-        .target_batch_bytes
-        .min(builder_headroom.max(1))
-        .max(1);
-    let effective_max_decoded = Some(
-        config
-            .max_decoded_bytes
-            .map_or(capacity, |m| m.min(capacity)),
-    );
-    let effective_config = CopyBinaryConfig {
-        target_batch_bytes: effective_batch_bytes,
-        max_decoded_bytes: effective_max_decoded,
-        ..config
-    };
-
-    let decode_cancel = cancel.clone();
-    let decode_result = tokio::task::spawn_blocking(move || {
-        // `bytes` is moved into this blocking task and dropped before returning.
-        decode_copy_binary(&bytes, &schema, effective_config, &decode_cancel)
-    })
-    .await;
-
-    // Release the combined wire+working-set permit BEFORE acquiring `output_permit` so this task
-    // never deadlocks against itself on a tight ByteBudget.
-    drop(decode_permit);
-
-    let batches = decode_result.map_err(|_| PgSourceError::BackendTransient {
-        context: "copy_binary_decode",
-        detail: "blocking PGCOPY decode task aborted".to_owned(),
-    })??;
-
-    let out_bytes = batches
-        .iter()
-        .try_fold(0usize, |acc, b| acc.checked_add(b.get_array_memory_size()))
-        .ok_or_else(|| PgSourceError::LimitExceeded {
-            offset: 0,
-            reason: "decoded Arrow batch memory size overflowed usize".to_owned(),
-        })?;
-
-    let output_permit = budget.acquire_cancellable(out_bytes, cancel).await?;
-    Ok((batches, output_permit))
-}
-
 /// Synchronously parse a PostgreSQL `COPY ... FORMAT binary` buffer into Arrow [`RecordBatch`]es
 /// matching `schema`.
 ///
-/// Callers in async contexts should prefer [`decode_copy_binary_budgeted`] or reserve permits from
-/// [`ByteBudget`] before invoking this function inside `spawn_blocking`.
+/// Callers in async contexts should prefer incremental streaming via [`PgCopyStreamDecoder`]
+/// with [`unbak_core::ByteBudget`], or reserve permits from [`unbak_core::ByteBudget`] before
+/// invoking this function inside `spawn_blocking`.
 ///
 /// # Errors
 /// Returns [`PgSourceError`] on empty schemas or any header, framing, type-payload, limit,
@@ -2134,38 +2051,6 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn budgeted_decoder_reserves_and_releases_byte_budget() {
-        let schema = schema_from_specs(&[("id", LogicalType::Int32, false)]);
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int32Array::from(vec![10, 20, 30]))],
-        )
-        .expect("batch");
-        let wire: Arc<[u8]> = encode_copy_binary_batch(&batch).expect("encode").into();
-
-        let budget = ByteBudget::new(64 * 1024).expect("budget");
-        let cancel = CancellationToken::new();
-        let (batches, permit) = decode_copy_binary_budgeted(
-            wire,
-            schema,
-            CopyBinaryConfig {
-                target_batch_bytes: 1024,
-                ..CopyBinaryConfig::default()
-            },
-            &budget,
-            &cancel,
-        )
-        .await
-        .expect("budgeted decode");
-
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].num_rows(), 3);
-        assert!(budget.stats().peak_in_use > 0);
-        drop(permit);
-        assert_eq!(budget.stats().in_use, 0);
-    }
-
     #[test]
     fn empty_schema_is_rejected_before_looping_on_zero_field_tuples() {
         let empty_schema = Arc::new(Schema::empty());
@@ -2410,9 +2295,9 @@ mod tests {
         assert!(decode_pg_numeric(&thousand, 3, 0, 0, 0, "n", 0).is_err());
     }
 
-    #[tokio::test]
-    async fn header_tuple_field_framing_per_type_payload_and_encoder_errors() {
-        // 1. Pre-cancelled decode_copy_binary and decode_copy_binary_budgeted.
+    #[test]
+    fn header_tuple_field_framing_per_type_payload_and_encoder_errors() {
+        // 1. Pre-cancelled decode_copy_binary.
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         let simple_schema = schema_from_specs(&[("id", LogicalType::Int32, false)]);
@@ -2426,18 +2311,6 @@ mod tests {
                 CopyBinaryConfig::default(),
                 &cancelled
             ),
-            Err(PgSourceError::Core(CoreError::Cancelled))
-        ));
-        let budget = ByteBudget::new(64 * 1024).expect("budget");
-        assert!(matches!(
-            decode_copy_binary_budgeted(
-                Arc::from(empty_stream.clone()),
-                Arc::clone(&simple_schema),
-                CopyBinaryConfig::default(),
-                &budget,
-                &cancelled,
-            )
-            .await,
             Err(PgSourceError::Core(CoreError::Cancelled))
         ));
 
