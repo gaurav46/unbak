@@ -728,6 +728,7 @@ async fn failure_thresholds_warning_auto_pause_commit_reset_and_resume() {
                     error_kind: "source_connection_timeout".to_owned(),
                     error_detail: "connection timed out".to_owned(),
                     retryable,
+                    log_entries: Vec::new(),
                 },
                 ts,
             )
@@ -1068,6 +1069,7 @@ async fn failure_thresholds_validation_explicit_disable_and_http_events() {
                 error_kind: "source_io".to_owned(),
                 error_detail: "io error".to_owned(),
                 retryable: false,
+                log_entries: Vec::new(),
             },
             two_hours_ago,
         )
