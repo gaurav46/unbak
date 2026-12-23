@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent,
   type SubmitEvent,
 } from 'react';
 import {
@@ -17,16 +18,20 @@ import {
   Filter,
   Globe,
   Lock,
+  Mail,
   MessageSquare,
   Plus,
   RefreshCw,
   RotateCcw,
   Send,
+  Server,
   ShieldAlert,
   Trash2,
+  X,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
+  useClearWorkspaceSmtpSettings,
   useCreateNotificationChannel,
   useDeleteNotificationChannel,
   useKeys,
@@ -36,6 +41,8 @@ import {
   useRetryNotificationDelivery,
   useTestNotificationChannel,
   useUpdateNotificationChannel,
+  useUpdateWorkspaceSmtpSettings,
+  useWorkspaceSmtpSettings,
 } from '../api/hooks';
 import type {
   NotificationChannel,
@@ -44,9 +51,10 @@ import type {
   NotificationDeliveryStatus,
   PolicyEnvironment,
   RealtimeEventKind,
+  SmtpTlsMode,
 } from '../api/types';
 import { AsyncSection } from './AsyncSection';
-import { CreateSecretDialog } from './CreateSecretDialog';
+import { CreateSecretDialog, type SecretPurposeValue } from './CreateSecretDialog';
 import { EmptyState } from './EmptyState';
 import {
   ActionButton,
@@ -63,6 +71,7 @@ import {
 import { InlineConfirmAction } from './InlineConfirmAction';
 import { InlineDisclosure } from './InlineDisclosure';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
+import { ModalDialog } from './ModalDialog';
 import { ScrollableRegion } from './ScrollableRegion';
 import { useSession } from '../context/SessionContext';
 import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
@@ -176,8 +185,23 @@ function formatPayloadPreview(preview: string | null | undefined): string {
   }
 }
 
+const MAX_EMAIL_RECIPIENTS = 20;
+const BASIC_EMAIL_RE = /^[^\s@<>(),;:\\"[\]]+@[^\s@<>(),;:\\"[\]]+\.[^\s@<>(),;:\\"[\]]+$/;
+
+function isValidEmailAddress(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 254) return false;
+  return BASIC_EMAIL_RE.test(trimmed);
+}
+
 function channelKindLabel(kind: NotificationChannelKind): string {
-  return kind === 'slack_webhook' ? 'Slack webhook' : 'Generic HTTPS';
+  if (kind === 'slack_webhook') return 'Slack webhook';
+  if (kind === 'email') return 'Email';
+  return 'Generic HTTPS';
+}
+
+function smtpTlsModeLabel(mode: SmtpTlsMode | null | undefined): string {
+  return mode === 'tls' ? 'TLS' : 'STARTTLS';
 }
 
 function maskUrlForDisplay(url: string): string {
@@ -235,6 +259,7 @@ interface ChannelFormSnapshot {
   kind: NotificationChannelKind;
   name: string;
   url: string;
+  recipients: readonly string[];
   secretId: string;
   enabled: boolean;
   events: readonly RealtimeEventKind[];
@@ -256,11 +281,13 @@ export function NotificationChannelsPanel({
   const canManageKeys = hasPermission('keys:manage');
   const canReadCatalog = hasPermission('catalog:read');
 
+  const smtpQuery = useWorkspaceSmtpSettings(true);
   const channelsQuery = useNotificationChannels(true);
   const keysQuery = useKeys(canReadKeys);
   const pipelinesQuery = usePipelines(canReadCatalog);
   const [deliveryChannelFilter, setDeliveryChannelFilter] = useState('');
 
+  const smtpSettings = smtpQuery.data;
   const channels = useMemo(() => channelsQuery.data ?? [], [channelsQuery.data]);
   const effectiveDeliveryChannelFilter =
     channelsQuery.isSuccess &&
@@ -274,6 +301,8 @@ export function NotificationChannelsPanel({
     limit: 50,
   });
 
+  const updateSmtpSettings = useUpdateWorkspaceSmtpSettings();
+  const clearSmtpSettings = useClearWorkspaceSmtpSettings();
   const createChannel = useCreateNotificationChannel();
   const updateChannel = useUpdateNotificationChannel();
   const deleteChannel = useDeleteNotificationChannel();
@@ -281,6 +310,8 @@ export function NotificationChannelsPanel({
   const retryDelivery = useRetryNotificationDelivery();
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const recipientInputRef = useRef<HTMLInputElement | null>(null);
+  const smtpHostInputRef = useRef<HTMLInputElement | null>(null);
   const configuredChannelsHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -288,6 +319,8 @@ export function NotificationChannelsPanel({
   const [kind, setKind] = useState<NotificationChannelKind>('slack_webhook');
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
+  const [recipients, setRecipients] = useState<string[]>([]);
+  const [recipientDraft, setRecipientDraft] = useState('');
   const [secretId, setSecretId] = useState('');
   const [enabled, setEnabled] = useState(true);
   const [selectedEvents, setSelectedEvents] = useState<RealtimeEventKind[]>([
@@ -300,9 +333,13 @@ export function NotificationChannelsPanel({
   const [fieldErrors, setFieldErrors] = useState<{
     name?: string;
     url?: string;
+    recipients?: string;
     events?: string;
   }>({});
   const [formFeedback, setFormFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
+    null,
+  );
+  const [smtpFeedback, setSmtpFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
     null,
   );
   const [channelFeedback, setChannelFeedback] = useState<{
@@ -319,16 +356,39 @@ export function NotificationChannelsPanel({
   const [retryingDeliveryId, setRetryingDeliveryId] = useState<string | null>(null);
   const [expandedDeliveryId, setExpandedDeliveryId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [createSecretOpen, setCreateSecretOpen] = useState(false);
+  const [createSecretTarget, setCreateSecretTarget] = useState<'webhook' | 'smtp' | null>(null);
+
+  // Workspace SMTP Relay modal state
+  const [smtpDialogOpen, setSmtpDialogOpen] = useState(false);
+  const [smtpHost, setSmtpHost] = useState('');
+  const [smtpPort, setSmtpPort] = useState('587');
+  const [smtpTlsMode, setSmtpTlsMode] = useState<SmtpTlsMode>('starttls');
+  const [smtpFromAddress, setSmtpFromAddress] = useState('');
+  const [smtpUsername, setSmtpUsername] = useState('');
+  const [smtpSecretId, setSmtpSecretId] = useState('');
+  const [smtpFieldErrors, setSmtpFieldErrors] = useState<{
+    host?: string;
+    port?: string;
+    fromAddress?: string;
+  }>({});
+  const [smtpDialogError, setSmtpDialogError] = useState<string | null>(null);
 
   const deliveries = deliveriesQuery.data ?? [];
   const secrets = keysQuery.data ?? [];
   const webhookSigningSecrets = secrets.filter((sec) => sec.purpose === 'webhook_signing');
+  const smtpCredentialSecrets = secrets.filter((sec) => sec.purpose === 'smtp_credential');
   const trimmedSecretId = secretId.trim();
   const hasSelectedSecretInList =
     trimmedSecretId === '' || webhookSigningSecrets.some((sec) => sec.id === trimmedSecretId);
   const legacySelectedSecret = !hasSelectedSecretInList
     ? secrets.find((sec) => sec.id === trimmedSecretId)
+    : undefined;
+  const trimmedSmtpSecretId = smtpSecretId.trim();
+  const hasSelectedSmtpSecretInList =
+    trimmedSmtpSecretId === '' ||
+    smtpCredentialSecrets.some((sec) => sec.id === trimmedSmtpSecretId);
+  const legacySelectedSmtpSecret = !hasSelectedSmtpSecretInList
+    ? secrets.find((sec) => sec.id === trimmedSmtpSecretId)
     : undefined;
   const pipelines = useMemo(() => pipelinesQuery.data ?? [], [pipelinesQuery.data]);
   const pipelineNameById = useMemo(
@@ -340,12 +400,155 @@ export function NotificationChannelsPanel({
     [channels, effectiveDeliveryChannelFilter],
   );
 
+  const openSmtpDialog = useCallback(() => {
+    setSmtpHost(smtpSettings?.host ?? '');
+    setSmtpPort(String(smtpSettings?.port ?? 587));
+    setSmtpTlsMode(smtpSettings?.tls_mode ?? 'starttls');
+    setSmtpFromAddress(smtpSettings?.from_address ?? '');
+    setSmtpUsername(smtpSettings?.username ?? '');
+    setSmtpSecretId(smtpSettings?.secret_id ?? '');
+    setSmtpFieldErrors({});
+    setSmtpDialogError(null);
+    setSmtpDialogOpen(true);
+  }, [smtpSettings]);
+
+  const handleSaveSmtpSettings = async (ev: SubmitEvent<HTMLFormElement>) => {
+    ev.preventDefault();
+    setSmtpDialogError(null);
+    const trimmedHost = smtpHost.trim();
+    const parsedPort = Number.parseInt(smtpPort.trim(), 10);
+    const trimmedFrom = smtpFromAddress.trim();
+    const nextErrors: { host?: string; port?: string; fromAddress?: string } = {};
+    if (!trimmedHost) {
+      nextErrors.host = 'SMTP relay host is required.';
+    }
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      nextErrors.port = 'Port must be an integer between 1 and 65535.';
+    }
+    if (!isValidEmailAddress(trimmedFrom)) {
+      nextErrors.fromAddress = 'Enter a valid RFC 5322 sender email address.';
+    }
+    if (nextErrors.host || nextErrors.port || nextErrors.fromAddress) {
+      setSmtpFieldErrors(nextErrors);
+      if (nextErrors.host) focusFieldById('smtp-relay-host');
+      else if (nextErrors.port) focusFieldById('smtp-relay-port');
+      else focusFieldById('smtp-relay-from');
+      return;
+    }
+    setSmtpFieldErrors({});
+    try {
+      const saved = await updateSmtpSettings.mutateAsync({
+        host: trimmedHost,
+        port: parsedPort,
+        tls_mode: smtpTlsMode,
+        from_address: trimmedFrom,
+        username: smtpUsername.trim() ? smtpUsername.trim() : null,
+        secret_id: trimmedSmtpSecretId ? trimmedSmtpSecretId : null,
+      });
+      setSmtpDialogOpen(false);
+      setSmtpFeedback({
+        kind: 'ok',
+        text: `Saved workspace SMTP relay (${saved.host}:${saved.port}, ${smtpTlsModeLabel(saved.tls_mode)}).`,
+      });
+    } catch (err) {
+      setSmtpDialogError(errorMessage(err));
+    }
+  };
+
+  const handleClearSmtpSettings = async () => {
+    setSmtpDialogError(null);
+    try {
+      await clearSmtpSettings.mutateAsync();
+      setSmtpDialogOpen(false);
+      setSmtpFeedback({
+        kind: 'ok',
+        text: 'Cleared workspace SMTP relay configuration.',
+      });
+    } catch (err) {
+      setSmtpDialogError(errorMessage(err));
+    }
+  };
+
+  const commitRecipientDraft = useCallback(
+    (rawDraft: string): { next: string[]; error?: string } => {
+      const tokens = rawDraft
+        .split(/[\s,;]+/)
+        .map((token) => token.trim())
+        .filter(Boolean);
+      if (tokens.length === 0) {
+        return { next: recipients };
+      }
+      const next = [...recipients];
+      const seen = new Set(next.map((email) => email.toLowerCase()));
+      for (const token of tokens) {
+        if (!isValidEmailAddress(token)) {
+          return {
+            next,
+            error: `"${token}" is not a valid email address.`,
+          };
+        }
+        const lower = token.toLowerCase();
+        if (seen.has(lower)) {
+          continue;
+        }
+        if (next.length >= MAX_EMAIL_RECIPIENTS) {
+          return {
+            next,
+            error: `At most ${MAX_EMAIL_RECIPIENTS} recipient email addresses are allowed per channel.`,
+          };
+        }
+        seen.add(lower);
+        next.push(token);
+      }
+      return { next };
+    },
+    [recipients],
+  );
+
+  const handleRecipientKeyDown = (ev: KeyboardEvent<HTMLInputElement>) => {
+    if (ev.key === 'Enter' || ev.key === ',' || ev.key === ';') {
+      ev.preventDefault();
+      if (!recipientDraft.trim()) return;
+      const { next, error } = commitRecipientDraft(recipientDraft);
+      setRecipients(next);
+      if (error) {
+        setFieldErrors((prev) => ({ ...prev, recipients: error }));
+      } else {
+        setRecipientDraft('');
+        setFieldErrors((prev) => (prev.recipients ? { ...prev, recipients: undefined } : prev));
+      }
+    } else if (ev.key === 'Backspace' && recipientDraft === '' && recipients.length > 0) {
+      setRecipients((prev) => prev.slice(0, -1));
+      setFieldErrors((prev) => (prev.recipients ? { ...prev, recipients: undefined } : prev));
+    }
+  };
+
+  const handleRecipientBlur = () => {
+    if (!recipientDraft.trim()) return;
+    const { next, error } = commitRecipientDraft(recipientDraft);
+    setRecipients(next);
+    if (error) {
+      setFieldErrors((prev) => ({ ...prev, recipients: error }));
+    } else {
+      setRecipientDraft('');
+      setFieldErrors((prev) => (prev.recipients ? { ...prev, recipients: undefined } : prev));
+    }
+  };
+
+  const removeRecipient = (emailToRemove: string) => {
+    setRecipients((prev) => prev.filter((item) => item !== emailToRemove));
+    setFieldErrors((prev) => (prev.recipients ? { ...prev, recipients: undefined } : prev));
+    recipientInputRef.current?.focus();
+  };
+
   const resetFormFields = useCallback(() => {
     setEditingId(null);
     setEditBaseline(null);
     setKind('slack_webhook');
     setName('');
     setUrl('');
+    setRecipients([]);
+    setRecipientDraft('');
     setSecretId('');
     setEnabled(true);
     setSelectedEvents([...DEFAULT_CHANNEL_EVENTS]);
@@ -365,6 +568,7 @@ export function NotificationChannelsPanel({
       kind: channel.kind,
       name: channel.name,
       url: channel.url,
+      recipients: [...(channel.recipients ?? [])],
       secretId: channel.secret_id ?? '',
       enabled: channel.enabled,
       events: [...channel.events],
@@ -376,6 +580,8 @@ export function NotificationChannelsPanel({
     setKind(baseline.kind);
     setName(baseline.name);
     setUrl(baseline.url);
+    setRecipients([...baseline.recipients]);
+    setRecipientDraft('');
     setSecretId(baseline.secretId);
     setEnabled(baseline.enabled);
     setSelectedEvents([...baseline.events]);
@@ -414,6 +620,7 @@ export function NotificationChannelsPanel({
       kind: 'slack_webhook',
       name: '',
       url: '',
+      recipients: [],
       secretId: '',
       enabled: true,
       events: DEFAULT_CHANNEL_EVENTS,
@@ -424,6 +631,8 @@ export function NotificationChannelsPanel({
       kind !== baseline.kind ||
       name !== baseline.name ||
       url !== baseline.url ||
+      recipientDraft.trim() !== '' ||
+      !sameStringSet(recipients, baseline.recipients) ||
       secretId !== baseline.secretId ||
       enabled !== baseline.enabled ||
       !sameStringSet(selectedEvents, baseline.events) ||
@@ -435,6 +644,8 @@ export function NotificationChannelsPanel({
     kind,
     name,
     url,
+    recipients,
+    recipientDraft,
     secretId,
     enabled,
     selectedEvents,
@@ -444,55 +655,93 @@ export function NotificationChannelsPanel({
 
   const saveDisabledReason = useMemo(() => {
     if (!name.trim()) return 'Channel name is required.';
-    if (!url.trim().startsWith('https://')) {
+    if (kind === 'email') {
+      const { next, error } = commitRecipientDraft(recipientDraft);
+      if (error) return error;
+      if (next.length === 0) return 'Add at least one valid recipient email address.';
+    } else if (!url.trim().startsWith('https://')) {
       return 'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
     }
     if (selectedEvents.length === 0) return 'Select at least one subscribed event.';
     return undefined;
-  }, [name, url, selectedEvents.length]);
+  }, [kind, name, url, recipientDraft, commitRecipientDraft, selectedEvents.length]);
   const canSave = saveDisabledReason === undefined;
 
-  const validateChannelFields = useCallback((): string | null => {
+  const validateChannelFields = useCallback((): {
+    error: string | null;
+    effectiveRecipients: string[];
+  } => {
     const trimmedName = name.trim();
     const trimmedUrl = url.trim();
-    const nextFieldErrors: { name?: string; url?: string; events?: string } = {};
+    const nextFieldErrors: {
+      name?: string;
+      url?: string;
+      recipients?: string;
+      events?: string;
+    } = {};
+    let effectiveRecipients = recipients;
     if (!trimmedName) {
       nextFieldErrors.name = 'Channel name is required.';
     }
-    if (!trimmedUrl.startsWith('https://')) {
+    if (kind === 'email') {
+      const committed = commitRecipientDraft(recipientDraft);
+      effectiveRecipients = committed.next;
+      if (committed.next.length !== recipients.length) {
+        setRecipients(committed.next);
+      }
+      if (committed.error) {
+        nextFieldErrors.recipients = committed.error;
+      } else {
+        if (recipientDraft.trim()) {
+          setRecipientDraft('');
+        }
+        if (effectiveRecipients.length === 0) {
+          nextFieldErrors.recipients = 'Add at least one valid recipient email address.';
+        }
+      }
+    } else if (!trimmedUrl.startsWith('https://')) {
       nextFieldErrors.url =
         'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
     }
     if (selectedEvents.length === 0) {
       nextFieldErrors.events = 'Select at least one subscribed event.';
     }
-    if (nextFieldErrors.name || nextFieldErrors.url || nextFieldErrors.events) {
+    if (
+      nextFieldErrors.name ||
+      nextFieldErrors.url ||
+      nextFieldErrors.recipients ||
+      nextFieldErrors.events
+    ) {
       setFieldErrors(nextFieldErrors);
       if (nextFieldErrors.name) {
         focusFieldById('notif-channel-name');
-        return nextFieldErrors.name;
+        return { error: nextFieldErrors.name, effectiveRecipients };
       }
       if (nextFieldErrors.url) {
         focusFieldById('notif-channel-url');
-        return nextFieldErrors.url;
+        return { error: nextFieldErrors.url, effectiveRecipients };
+      }
+      if (nextFieldErrors.recipients) {
+        focusFieldById('notif-channel-recipients');
+        return { error: nextFieldErrors.recipients, effectiveRecipients };
       }
       focusFieldById(`notif-event-${PRIMARY_EVENT_OPTIONS[0]!.kind}`);
-      return nextFieldErrors.events!;
+      return { error: nextFieldErrors.events!, effectiveRecipients };
     }
     setFieldErrors({});
-    return null;
-  }, [name, url, selectedEvents.length]);
+    return { error: null, effectiveRecipients };
+  }, [kind, name, url, recipients, recipientDraft, commitRecipientDraft, selectedEvents.length]);
 
   const saveChannelAsync = useCallback(async () => {
     setFormFeedback(null);
 
-    const validationError = validateChannelFields();
+    const { error: validationError, effectiveRecipients } = validateChannelFields();
     if (validationError) {
       throw new Error(validationError);
     }
 
     const trimmedName = name.trim();
-    const trimmedUrl = url.trim();
+    const trimmedUrl = kind === 'email' ? '' : url.trim();
     const effectiveSecretId =
       kind === 'generic_webhook' && trimmedSecretId ? trimmedSecretId : null;
 
@@ -503,6 +752,7 @@ export function NotificationChannelsPanel({
           name: trimmedName,
           kind,
           url: trimmedUrl,
+          recipients: kind === 'email' ? effectiveRecipients : [],
           events: selectedEvents,
           pipeline_ids: selectedPipelineIds,
           environments: selectedEnvironments,
@@ -517,6 +767,7 @@ export function NotificationChannelsPanel({
         name: trimmedName,
         kind,
         url: trimmedUrl,
+        recipients: kind === 'email' ? effectiveRecipients : [],
         events: selectedEvents,
         pipeline_ids: selectedPipelineIds,
         environments: selectedEnvironments,
@@ -604,7 +855,7 @@ export function NotificationChannelsPanel({
   const handleSubmit = async (ev: SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
     setFormFeedback(null);
-    if (validateChannelFields()) {
+    if (validateChannelFields().error) {
       return;
     }
     try {
@@ -639,9 +890,11 @@ export function NotificationChannelsPanel({
     try {
       const delivery = await testChannel.mutateAsync(channel.id);
       if (delivery.status === 'delivered') {
+        const protocol = channel.kind === 'email' ? 'SMTP' : 'HTTP';
+        const fallbackCode = channel.kind === 'email' ? 250 : 200;
         setChannelFeedback({
           kind: 'ok',
-          text: `Test notification delivered to "${channel.name}" (HTTP ${delivery.http_status ?? 200}).`,
+          text: `Test notification delivered to "${channel.name}" (${protocol} ${delivery.http_status ?? fallbackCode}).`,
         });
       } else {
         setChannelFeedback({
@@ -683,9 +936,11 @@ export function NotificationChannelsPanel({
     try {
       const replayed = await retryDelivery.mutateAsync(delivery.id);
       if (replayed.status === 'delivered') {
+        const protocol = replayed.channel_kind === 'email' ? 'SMTP' : 'HTTP';
+        const fallbackCode = replayed.channel_kind === 'email' ? 250 : 200;
         setDeliveryFeedback({
           kind: 'ok',
-          text: `Replayed delivery to "${replayed.channel_name}" (HTTP ${replayed.http_status ?? 200}).`,
+          text: `Replayed delivery to "${replayed.channel_name}" (${protocol} ${replayed.http_status ?? fallbackCode}).`,
         });
       } else {
         setDeliveryFeedback({
@@ -705,6 +960,60 @@ export function NotificationChannelsPanel({
 
   return (
     <div className="space-y-5">
+      {/* Workspace SMTP Relay status strip */}
+      <section
+        aria-label="Workspace SMTP relay"
+        className="rounded-2xl border border-slate-200 bg-white px-5 py-3.5 shadow-xs space-y-2.5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-700">
+              <Server className="h-4 w-4" aria-hidden="true" />
+            </span>
+            <span className="text-sm font-semibold text-slate-900">Workspace SMTP Relay</span>
+            {smtpQuery.isLoading ? (
+              <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
+                Checking…
+              </span>
+            ) : smtpSettings?.configured ? (
+              <>
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
+                  Configured
+                </span>
+                <span className="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-700 break-all">
+                  {smtpSettings.host}:{smtpSettings.port} ({smtpTlsModeLabel(smtpSettings.tls_mode)}
+                  ) · {smtpSettings.from_address}
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-900">
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+                  Not configured
+                </span>
+                <span className="text-xs text-slate-600">
+                  Configure a workspace SMTP relay to dispatch outbound email alerts.
+                </span>
+              </>
+            )}
+          </div>
+          <OutlinedButton
+            onClick={openSmtpDialog}
+            className="shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold"
+          >
+            Configure SMTP
+          </OutlinedButton>
+        </div>
+
+        <LiveStatusRegion
+          message={smtpFeedback?.text ?? null}
+          tone={smtpFeedback?.kind === 'err' ? 'error' : 'success'}
+          className="text-xs"
+          onDismiss={() => setSmtpFeedback(null)}
+        />
+      </section>
+
       {/* Main 12-column configuration split */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Left 7 columns: Configured Channels */}
@@ -722,7 +1031,8 @@ export function NotificationChannelsPanel({
                 Configured Channels
               </h2>
               <p className="text-xs text-slate-600 mt-0.5">
-                Outbound Slack and HTTPS webhook targets dispatched even when no browser is open.
+                Outbound email, Slack, and HTTPS webhook targets dispatched even when no browser is
+                open.
               </p>
             </div>
             <OutlinedButton
@@ -762,6 +1072,7 @@ export function NotificationChannelsPanel({
             <ul className="space-y-3" aria-label="Configured alert channels list">
               {channels.map((channel) => {
                 const isSlack = channel.kind === 'slack_webhook';
+                const isEmail = channel.kind === 'email';
                 const isTesting = testingChannelId === channel.id;
                 const isToggling = togglingChannelId === channel.id;
                 const isDeleting = deletingChannelId === channel.id && deleteChannel.isPending;
@@ -781,8 +1092,16 @@ export function NotificationChannelsPanel({
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="min-w-0 flex-1 space-y-1.5">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white border border-slate-200 text-slate-700">
-                            {isSlack ? (
+                          <span
+                            className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${
+                              isEmail
+                                ? 'border-indigo-200 bg-indigo-50 text-indigo-700'
+                                : 'border-slate-200 bg-white text-slate-700'
+                            }`}
+                          >
+                            {isEmail ? (
+                              <Mail className="h-3.5 w-3.5" aria-hidden="true" />
+                            ) : isSlack ? (
                               <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
                             ) : (
                               <Globe className="h-3.5 w-3.5" aria-hidden="true" />
@@ -803,7 +1122,9 @@ export function NotificationChannelsPanel({
                         </div>
 
                         <div className="font-mono text-xs text-slate-600 break-all">
-                          {maskUrlForDisplay(channel.url)}
+                          {isEmail
+                            ? (channel.recipients ?? []).join(', ')
+                            : maskUrlForDisplay(channel.url)}
                         </div>
 
                         <div className="flex flex-wrap gap-1.5 pt-0.5">
@@ -931,7 +1252,8 @@ export function NotificationChannelsPanel({
                 {editingId ? 'Edit Alert Channel' : 'New Alert Channel'}
               </h2>
               <p className="text-xs text-slate-600 mt-0.5">
-                HTTPS-only targets with SSRF protection, no redirects, and metadata-only payloads.
+                Route governance alerts to email, Slack, or HTTPS webhooks with SSRF protection and
+                metadata-only payloads.
               </p>
             </div>
             {editingId && (
@@ -945,32 +1267,54 @@ export function NotificationChannelsPanel({
             {/* Kind segmented control */}
             <fieldset className="space-y-1.5">
               <legend className="text-xs font-semibold text-slate-700">Target type</legend>
-              <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1">
+              <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1">
                 <button
                   type="button"
                   aria-pressed={kind === 'slack_webhook'}
-                  onClick={() => setKind('slack_webhook')}
-                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  onClick={() => {
+                    setKind('slack_webhook');
+                    setFieldErrors((prev) => ({ ...prev, recipients: undefined }));
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors ${
                     kind === 'slack_webhook'
                       ? 'bg-white text-slate-900 shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
-                  Slack webhook
+                  <MessageSquare className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span className="truncate">Slack webhook</span>
                 </button>
                 <button
                   type="button"
                   aria-pressed={kind === 'generic_webhook'}
-                  onClick={() => setKind('generic_webhook')}
-                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  onClick={() => {
+                    setKind('generic_webhook');
+                    setFieldErrors((prev) => ({ ...prev, recipients: undefined }));
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors ${
                     kind === 'generic_webhook'
                       ? 'bg-white text-slate-900 shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  <Globe className="h-3.5 w-3.5" aria-hidden="true" />
-                  Generic HTTPS
+                  <Globe className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span className="truncate">Generic HTTPS</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={kind === 'email'}
+                  onClick={() => {
+                    setKind('email');
+                    setFieldErrors((prev) => ({ ...prev, url: undefined }));
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors ${
+                    kind === 'email'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Mail className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span className="truncate">Email</span>
                 </button>
               </div>
             </fieldset>
@@ -997,47 +1341,132 @@ export function NotificationChannelsPanel({
                   placeholder={
                     kind === 'slack_webhook'
                       ? 'e.g. Slack #data-platform-ops'
-                      : 'e.g. PagerDuty Security Webhook'
+                      : kind === 'email'
+                        ? 'e.g. Prod Ops Distribution List'
+                        : 'e.g. PagerDuty Security Webhook'
                   }
                   required
                 />
               )}
             </FormField>
 
-            <FormField
-              id="notif-channel-url"
-              label="Endpoint URL"
-              labelClassName="block text-xs font-semibold text-slate-700"
-              hint={
-                <>
-                  Must use <code className="font-mono">https://</code>. Loopback, link-local,
-                  metadata, and private IPs are blocked by server policy.
-                </>
-              }
-              error={fieldErrors.url}
-              className="space-y-1.5"
-            >
-              {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  type="url"
-                  value={url}
-                  onChange={(ev) => {
-                    setUrl(ev.target.value);
-                    if (fieldErrors.url) {
-                      setFieldErrors((prev) => ({ ...prev, url: undefined }));
+            {kind === 'email' ? (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="notif-channel-recipients"
+                    className="block text-xs font-semibold text-slate-700"
+                  >
+                    Recipients
+                  </label>
+                  <span className="font-mono text-[11px] text-slate-500">
+                    {recipients.length} / {MAX_EMAIL_RECIPIENTS}
+                  </span>
+                </div>
+                <div
+                  className={`flex min-h-[42px] flex-wrap items-center gap-1.5 rounded-lg border bg-white px-2.5 py-2 transition-colors focus-within:ring-2 ${
+                    fieldErrors.recipients
+                      ? 'border-rose-600 focus-within:ring-rose-600/20'
+                      : 'border-slate-300 focus-within:border-indigo-500 focus-within:ring-indigo-500/20'
+                  }`}
+                >
+                  {recipients.map((email) => (
+                    <span
+                      key={email}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-800"
+                    >
+                      <span>{email}</span>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${email}`}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          removeRecipient(email);
+                        }}
+                        className="inline-flex h-4 w-4 items-center justify-center rounded text-slate-500 hover:bg-slate-200 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-indigo-600"
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    </span>
+                  ))}
+                  <input
+                    ref={recipientInputRef}
+                    id="notif-channel-recipients"
+                    type="text"
+                    inputMode="email"
+                    value={recipientDraft}
+                    aria-invalid={fieldErrors.recipients ? true : undefined}
+                    aria-describedby={
+                      fieldErrors.recipients
+                        ? 'notif-channel-recipients-error'
+                        : 'notif-channel-recipients-hint'
                     }
-                  }}
-                  className="w-full rounded-lg px-3 py-2 text-xs"
-                  placeholder={
-                    kind === 'slack_webhook'
-                      ? 'https://hooks.slack.com/services/T000/B000/XXX'
-                      : 'https://hooks.example.com/unbak-alerts'
-                  }
-                  required
-                />
-              )}
-            </FormField>
+                    onChange={(ev) => {
+                      setRecipientDraft(ev.target.value);
+                      if (fieldErrors.recipients) {
+                        setFieldErrors((prev) => ({ ...prev, recipients: undefined }));
+                      }
+                    }}
+                    onKeyDown={handleRecipientKeyDown}
+                    onBlur={handleRecipientBlur}
+                    placeholder={recipients.length === 0 ? 'Add email…' : 'Add another…'}
+                    className="min-w-[120px] flex-1 bg-transparent text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                  />
+                </div>
+                <FieldError id="notif-channel-recipients-error" error={fieldErrors.recipients} />
+                <p id="notif-channel-recipients-hint" className="text-[11px] text-slate-500">
+                  Up to 20 email addresses or distribution lists. Press Enter or comma to add.
+                  Delivered via workspace SMTP relay.
+                </p>
+                {smtpQuery.isSuccess && !smtpSettings?.configured && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
+                    <span>Workspace SMTP relay is not configured yet.</span>
+                    <button
+                      type="button"
+                      onClick={openSmtpDialog}
+                      className="font-semibold text-amber-950 underline hover:no-underline"
+                    >
+                      Configure SMTP
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <FormField
+                id="notif-channel-url"
+                label="Endpoint URL"
+                labelClassName="block text-xs font-semibold text-slate-700"
+                hint={
+                  <>
+                    Must use <code className="font-mono">https://</code>. Loopback, link-local,
+                    metadata, and private IPs are blocked by server policy.
+                  </>
+                }
+                error={fieldErrors.url}
+                className="space-y-1.5"
+              >
+                {(controlProps) => (
+                  <TextInput
+                    {...controlProps}
+                    type="url"
+                    value={url}
+                    onChange={(ev) => {
+                      setUrl(ev.target.value);
+                      if (fieldErrors.url) {
+                        setFieldErrors((prev) => ({ ...prev, url: undefined }));
+                      }
+                    }}
+                    className="w-full rounded-lg px-3 py-2 text-xs"
+                    placeholder={
+                      kind === 'slack_webhook'
+                        ? 'https://hooks.slack.com/services/T000/B000/XXX'
+                        : 'https://hooks.example.com/unbak-alerts'
+                    }
+                    required
+                  />
+                )}
+              </FormField>
+            )}
 
             {kind === 'generic_webhook' &&
               (canReadKeys ? (
@@ -1051,7 +1480,7 @@ export function NotificationChannelsPanel({
                     </label>
                     <OutlinedButton
                       disabled={!canManageKeys}
-                      onClick={() => setCreateSecretOpen(true)}
+                      onClick={() => setCreateSecretTarget('webhook')}
                       title={
                         canManageKeys
                           ? 'Create a new envelope-encrypted webhook signing secret'
@@ -1340,8 +1769,8 @@ export function NotificationChannelsPanel({
           <div>
             <h2 className="text-base font-semibold text-slate-900">Recent Deliveries</h2>
             <p className="text-xs text-slate-600 mt-0.5">
-              Bounded delivery audit of recent webhook and Slack dispatches (up to 3 exponential
-              retries on transient errors).
+              Bounded delivery audit of recent webhook, Slack, and SMTP email dispatches (up to 3
+              exponential retries on transient errors).
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1434,7 +1863,7 @@ export function NotificationChannelsPanel({
                     Event
                   </th>
                   <th scope="col" className="px-4 py-2.5">
-                    HTTP Status
+                    Status
                   </th>
                   <th scope="col" className="px-4 py-2.5">
                     Attempts
@@ -1613,16 +2042,291 @@ export function NotificationChannelsPanel({
         </AsyncSection>
       </section>
 
+      {/* Workspace SMTP Relay Configuration Dialog */}
+      <ModalDialog
+        open={smtpDialogOpen}
+        onClose={() => setSmtpDialogOpen(false)}
+        labelledBy="smtp-settings-dialog-title"
+        initialFocusRef={smtpHostInputRef}
+        className="w-full max-w-lg rounded-2xl bg-white shadow-xl border border-slate-200"
+        formProps={{
+          onSubmit: (ev) => void handleSaveSmtpSettings(ev),
+          noValidate: true,
+        }}
+        header={
+          <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
+            <div>
+              <h2
+                id="smtp-settings-dialog-title"
+                className="text-base font-semibold text-slate-900"
+              >
+                Configure Workspace SMTP Relay
+              </h2>
+              <p className="text-xs text-slate-600 mt-0.5">
+                Used by all email alert channels. Relay hostnames are SSRF-checked before every
+                connection.
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label="Close SMTP settings dialog"
+              onClick={() => setSmtpDialogOpen(false)}
+              className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+        }
+        footer={
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/70 px-5 py-3.5">
+            <div>
+              {smtpSettings?.configured && (
+                <OutlinedButton
+                  disabled={clearSmtpSettings.isPending || updateSmtpSettings.isPending}
+                  onClick={() => void handleClearSmtpSettings()}
+                  className="rounded-lg px-3 py-1.5 text-xs text-rose-700 border-rose-200 hover:bg-rose-50"
+                >
+                  {clearSmtpSettings.isPending ? 'Clearing…' : 'Clear SMTP'}
+                </OutlinedButton>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <OutlinedButton
+                onClick={() => setSmtpDialogOpen(false)}
+                className="rounded-lg px-3.5 py-1.5 text-xs"
+              >
+                Cancel
+              </OutlinedButton>
+              <ActionButton
+                type="submit"
+                disabled={updateSmtpSettings.isPending || clearSmtpSettings.isPending}
+                className="rounded-lg px-4 py-1.5 text-xs"
+              >
+                {updateSmtpSettings.isPending ? 'Saving…' : 'Save SMTP settings'}
+              </ActionButton>
+            </div>
+          </div>
+        }
+      >
+        <div className="space-y-4 p-5">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <FormField
+              id="smtp-relay-host"
+              label="SMTP Host"
+              labelClassName="block text-xs font-semibold text-slate-700"
+              error={smtpFieldErrors.host}
+              className="sm:col-span-2 space-y-1.5"
+            >
+              {(controlProps) => (
+                <TextInput
+                  ref={smtpHostInputRef}
+                  {...controlProps}
+                  value={smtpHost}
+                  onChange={(ev) => {
+                    setSmtpHost(ev.target.value);
+                    if (smtpFieldErrors.host) {
+                      setSmtpFieldErrors((prev) => ({ ...prev, host: undefined }));
+                    }
+                  }}
+                  placeholder="smtp.corp.example.com"
+                  className="w-full rounded-lg px-3 py-2 text-xs font-mono"
+                  required
+                />
+              )}
+            </FormField>
+
+            <FormField
+              id="smtp-relay-port"
+              label="Port"
+              labelClassName="block text-xs font-semibold text-slate-700"
+              error={smtpFieldErrors.port}
+              className="space-y-1.5"
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={smtpPort}
+                  onChange={(ev) => {
+                    setSmtpPort(ev.target.value);
+                    if (smtpFieldErrors.port) {
+                      setSmtpFieldErrors((prev) => ({ ...prev, port: undefined }));
+                    }
+                  }}
+                  className="w-full rounded-lg px-3 py-2 text-xs font-mono"
+                  required
+                />
+              )}
+            </FormField>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label
+                htmlFor="smtp-relay-tls-mode"
+                className="block text-xs font-semibold text-slate-700"
+              >
+                TLS Mode
+              </label>
+              <Select
+                id="smtp-relay-tls-mode"
+                value={smtpTlsMode}
+                onChange={(ev) => {
+                  const nextMode = ev.target.value as SmtpTlsMode;
+                  setSmtpTlsMode(nextMode);
+                  if (nextMode === 'tls' && smtpPort === '587') setSmtpPort('465');
+                  if (nextMode === 'starttls' && smtpPort === '465') setSmtpPort('587');
+                }}
+                className="w-full rounded-lg px-3 py-2 text-xs"
+              >
+                <option value="starttls">STARTTLS (port 587)</option>
+                <option value="tls">Implicit TLS (port 465)</option>
+              </Select>
+            </div>
+
+            <FormField
+              id="smtp-relay-from"
+              label="From Address"
+              labelClassName="block text-xs font-semibold text-slate-700"
+              error={smtpFieldErrors.fromAddress}
+              className="space-y-1.5"
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="email"
+                  value={smtpFromAddress}
+                  onChange={(ev) => {
+                    setSmtpFromAddress(ev.target.value);
+                    if (smtpFieldErrors.fromAddress) {
+                      setSmtpFieldErrors((prev) => ({ ...prev, fromAddress: undefined }));
+                    }
+                  }}
+                  placeholder="alerts@unbak.example.com"
+                  className="w-full rounded-lg px-3 py-2 text-xs font-mono"
+                  required
+                />
+              )}
+            </FormField>
+          </div>
+
+          <FormField
+            id="smtp-relay-username"
+            label="SMTP Username (optional)"
+            labelClassName="block text-xs font-semibold text-slate-700"
+            className="space-y-1.5"
+          >
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                value={smtpUsername}
+                onChange={(ev) => setSmtpUsername(ev.target.value)}
+                placeholder="e.g. alerts-relay"
+                className="w-full rounded-lg px-3 py-2 text-xs font-mono"
+              />
+            )}
+          </FormField>
+
+          {canReadKeys ? (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="smtp-relay-secret"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  SMTP Password Secret (optional)
+                </label>
+                <OutlinedButton
+                  disabled={!canManageKeys}
+                  onClick={() => setCreateSecretTarget('smtp')}
+                  title={
+                    canManageKeys
+                      ? 'Create a new envelope-encrypted SMTP relay credential secret'
+                      : 'Creating secrets requires keys:manage (Admin role)'
+                  }
+                  className="shrink-0 rounded-lg px-2.5 py-1 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+                >
+                  + New Secret
+                </OutlinedButton>
+              </div>
+              <Select
+                id="smtp-relay-secret"
+                value={smtpSecretId}
+                onChange={(ev) => setSmtpSecretId(ev.target.value)}
+                className="w-full rounded-lg px-3 py-2 text-xs"
+              >
+                <option value="">None (unauthenticated relay)</option>
+                {smtpCredentialSecrets.map((sec) => (
+                  <option key={sec.id} value={sec.id}>
+                    {sec.name} (v{sec.version})
+                  </option>
+                ))}
+                {!hasSelectedSmtpSecretInList && (
+                  <option value={trimmedSmtpSecretId}>
+                    {legacySelectedSmtpSecret
+                      ? `${legacySelectedSmtpSecret.name} (${legacySelectedSmtpSecret.purpose})`
+                      : trimmedSmtpSecretId}
+                  </option>
+                )}
+              </Select>
+              <p className="text-[11px] text-slate-500">
+                Select an <code className="font-mono">smtp_credential</code> secret in{' '}
+                <code className="font-mono">unbak-keys</code>. Passwords are unwrapped in memory
+                only during delivery and never logged.
+              </p>
+            </div>
+          ) : (
+            <FormField
+              id="smtp-relay-secret"
+              label="SMTP Password Secret ID (optional UUID)"
+              labelClassName="block text-xs font-semibold text-slate-700"
+              hint="Requires keys:manage to bind an smtp_credential secret."
+              className="space-y-1.5"
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  value={smtpSecretId}
+                  onChange={(ev) => setSmtpSecretId(ev.target.value)}
+                  placeholder="Optional smtp_credential secret UUID"
+                  className="w-full rounded-lg px-3 py-2 text-xs font-mono"
+                />
+              )}
+            </FormField>
+          )}
+
+          <LiveStatusRegion
+            message={smtpDialogError}
+            tone="error"
+            className="text-xs"
+            onDismiss={() => setSmtpDialogError(null)}
+          />
+        </div>
+      </ModalDialog>
+
       <CreateSecretDialog
-        open={createSecretOpen}
-        defaultPurpose="webhook_signing"
-        title="New Webhook Signing Secret"
-        onClose={() => setCreateSecretOpen(false)}
+        open={createSecretTarget !== null}
+        defaultPurpose={
+          (createSecretTarget === 'smtp'
+            ? 'smtp_credential'
+            : 'webhook_signing') satisfies SecretPurposeValue
+        }
+        allowedPurposes={createSecretTarget === 'smtp' ? ['smtp_credential'] : undefined}
+        title={
+          createSecretTarget === 'smtp'
+            ? 'New SMTP Relay Credential Secret'
+            : 'New Webhook Signing Secret'
+        }
+        onClose={() => setCreateSecretTarget(null)}
         onCreated={(created) => {
-          if (created.purpose === 'webhook_signing') {
+          if (createSecretTarget === 'smtp' && created.purpose === 'smtp_credential') {
+            setSmtpSecretId(created.id);
+          } else if (createSecretTarget === 'webhook' && created.purpose === 'webhook_signing') {
             setSecretId(created.id);
           }
-          setCreateSecretOpen(false);
+          setCreateSecretTarget(null);
         }}
       />
     </div>

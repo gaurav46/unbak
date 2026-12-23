@@ -43,7 +43,7 @@ type ConnectorValidationResult<TCreate, TTest, TUpdate = TCreate> =
 
 export interface UseConnectorResourceCrudOptions<
   TItem extends { id: string },
-  TForm extends { secretId: string },
+  TForm extends { secretId: string; sshTunnelSecretId?: string },
   TCreate,
   TTest,
   TUpdate = TCreate,
@@ -65,7 +65,7 @@ export interface UseConnectorResourceCrudOptions<
 
 export interface ConnectorResourceCrudState<
   TItem extends { id: string },
-  TForm extends { secretId: string },
+  TForm extends { secretId: string; sshTunnelSecretId?: string },
 > {
   showForm: boolean;
   setShowForm: (open: boolean) => void;
@@ -105,6 +105,8 @@ export interface ConnectorResourceCrudState<
   dismissRowProbe: (itemId: string) => void;
   setAddSecretId: (secretId: string) => void;
   setEditSecretId: (secretId: string) => void;
+  setAddSshTunnelSecretId: (sshTunnelSecretId: string) => void;
+  setEditSshTunnelSecretId: (sshTunnelSecretId: string) => void;
   clearEditingIfDeleted: (deletedId: string) => void;
 }
 
@@ -118,7 +120,7 @@ function focusInvalidControl(fullId: string) {
 
 export function useConnectorResourceCrud<
   TItem extends { id: string },
-  TForm extends { secretId: string },
+  TForm extends { secretId: string; sshTunnelSecretId?: string },
   TCreate,
   TTest,
   TUpdate = TCreate,
@@ -502,6 +504,20 @@ export function useConnectorResourceCrud<
     setEditProbe(null);
   };
 
+  const setAddSshTunnelSecretId = (sshTunnelSecretId: string) => {
+    setAddForm((prev) => ({ ...prev, sshTunnelSecretId }));
+    setAddError(null);
+    setAddFieldErrors({});
+    setAddProbe(null);
+  };
+
+  const setEditSshTunnelSecretId = (sshTunnelSecretId: string) => {
+    setEditForm((prev) => ({ ...prev, sshTunnelSecretId }));
+    setEditError(null);
+    setEditFieldErrors({});
+    setEditProbe(null);
+  };
+
   const clearEditingIfDeleted = (deletedId: string) => {
     setEditingId((cur) => {
       if (cur === deletedId) {
@@ -552,6 +568,8 @@ export function useConnectorResourceCrud<
     dismissRowProbe,
     setAddSecretId,
     setEditSecretId,
+    setAddSshTunnelSecretId,
+    setEditSshTunnelSecretId,
     clearEditingIfDeleted,
   };
 }

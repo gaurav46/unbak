@@ -57,6 +57,7 @@ async fn setup_multi_table_pipeline(
                 kind: "mssql-bak".to_owned(),
                 config: json!({}),
                 secret_id: None,
+                ssh_tunnel_secret_id: None,
             },
         )
         .await
@@ -69,6 +70,7 @@ async fn setup_multi_table_pipeline(
                 kind: "iceberg".to_owned(),
                 config: json!({}),
                 secret_id: None,
+                ssh_tunnel_secret_id: None,
                 object_store_url: Some("s3://bucket/complete-partition-multi".to_owned()),
             },
         )

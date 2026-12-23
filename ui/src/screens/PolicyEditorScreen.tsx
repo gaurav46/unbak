@@ -30,6 +30,7 @@ import {
   Search,
   Send,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   Upload,
   Users,
@@ -72,6 +73,8 @@ import type {
   PolicyTableRule,
   PolicyVersion,
   PolicyVersionSummary,
+  RowColumnOverride,
+  RowColumnOverrideSpec,
   SchemaChange,
   SecretRef,
   TableMode,
@@ -165,6 +168,10 @@ import { buildDefaultScreenAction } from '../lib/screenAccess';
 import {
   actionSupportsKeyName,
   applyRuleActionChange,
+  compactRowOverride,
+  defaultPathRulesForAction,
+  formatRowOverrideSummary,
+  normalizeRowOverride,
   summarizeColumnParams,
 } from '../lib/transformParams';
 
@@ -925,6 +932,11 @@ function PolicyVersionEditor({
   } | null>(null);
   const [paramTarget, setParamTarget] = useState<{
     tableKey: string;
+    column: string;
+  } | null>(null);
+  const [overrideTarget, setOverrideTarget] = useState<{
+    tableKey: string;
+    rowRuleIndex: number;
     column: string;
   } | null>(null);
 
@@ -1689,10 +1701,29 @@ function PolicyVersionEditor({
       ? (paramRule.columns.find((c) => c.column === paramTarget?.column) ?? null)
       : null;
 
+  const overrideRule = overrideTarget
+    ? displayedDefinition.tables.find((t) => tableKey(t) === overrideTarget.tableKey)
+    : undefined;
+  const activeOverrideRowRule =
+    overrideRule && overrideTarget && overrideTarget.tableKey === activeKey
+      ? (overrideRule.rows?.[overrideTarget.rowRuleIndex] ?? null)
+      : null;
+  const activeOverrideColumn =
+    overrideRule && activeOverrideRowRule && overrideTarget
+      ? (overrideRule.columns.find((c) => c.column === overrideTarget.column) ?? null)
+      : null;
+  const activeOverrideRaw =
+    activeOverrideRowRule && overrideTarget
+      ? activeOverrideRowRule.column_overrides?.[overrideTarget.column]
+      : undefined;
+  const activeOverrideSpec = activeOverrideRaw ? normalizeRowOverride(activeOverrideRaw) : null;
+
   const paramTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const overrideTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const handlePreviewColumnForTable = (targetTableKey: string, column: string) => {
     setParamTarget(null);
+    setOverrideTarget(null);
     setPreviewTarget((prev) => {
       if (prev && prev.tableKey === targetTableKey && prev.column === column) {
         return null;
@@ -1712,6 +1743,7 @@ function PolicyVersionEditor({
     trigger?: HTMLButtonElement | null,
   ) => {
     setPreviewTarget(null);
+    setOverrideTarget(null);
     setParamTarget((prev) => {
       if (prev && prev.tableKey === targetTableKey && prev.column === column) {
         paramTriggerRef.current = null;
@@ -1727,11 +1759,37 @@ function PolicyVersionEditor({
     handleConfigureColumnForTable(activeKey, column, trigger);
   };
 
+  const handleConfigureRowOverride = (
+    rowRuleIndex: number,
+    column: string,
+    trigger?: HTMLButtonElement | null,
+  ) => {
+    if (!activeKey) return;
+    setPreviewTarget(null);
+    setParamTarget(null);
+    setOverrideTarget((prev) => {
+      if (
+        prev &&
+        prev.tableKey === activeKey &&
+        prev.rowRuleIndex === rowRuleIndex &&
+        prev.column === column
+      ) {
+        overrideTriggerRef.current = null;
+        return null;
+      }
+      overrideTriggerRef.current = trigger ?? null;
+      return { tableKey: activeKey, rowRuleIndex, column };
+    });
+  };
+
   const handleCloseParams = useCallback(() => {
     setParamTarget(null);
   }, []);
   const handleClosePreview = useCallback(() => {
     setPreviewTarget(null);
+  }, []);
+  const handleCloseOverride = useCallback(() => {
+    setOverrideTarget(null);
   }, []);
 
   const saveDisabledReason = !canAuthor
@@ -2956,9 +3014,15 @@ function PolicyVersionEditor({
               atRiskOnly={atRiskOnly}
               atRiskColumnNames={activeAtRiskColumns}
               activeParamColumn={activeParamColumn?.column ?? null}
+              activeOverrideTarget={
+                overrideTarget && overrideTarget.tableKey === activeKey
+                  ? { rowRuleIndex: overrideTarget.rowRuleIndex, column: overrideTarget.column }
+                  : null
+              }
               transformPresets={transformPresets}
               onPreviewColumn={handlePreviewColumn}
               onConfigureColumn={handleConfigureColumn}
+              onConfigureRowOverride={handleConfigureRowOverride}
               onOpenKeys={onOpenKeys}
               onDeleteRowRule={(nextRule, ruleLabel) =>
                 deleteRowRule(activeKey, nextRule, ruleLabel)
@@ -3020,6 +3084,59 @@ function PolicyVersionEditor({
         />
       )}
 
+      {overrideTarget &&
+        overrideRule &&
+        activeOverrideRowRule &&
+        activeOverrideColumn &&
+        activeOverrideSpec && (
+          <TransformPresetDrawer
+            key={`${policy.id}:${tableKey(overrideRule)}:row-${overrideTarget.rowRuleIndex}:${overrideTarget.column}`}
+            policyId={policy.id}
+            snapshotId={snapshot?.id ?? null}
+            environment={policy.environment}
+            tableRule={overrideRule}
+            columnRule={activeOverrideColumn}
+            presets={transformPresets}
+            editable={editable}
+            canAuthor={canAuthor}
+            canPreview={canPreview}
+            onUpdateColumn={() => {
+              // Unused in conditional-override mode; edits are committed via conditionalOverride.onApply.
+            }}
+            conditionalOverride={{
+              rowRuleIndex: overrideTarget.rowRuleIndex,
+              predicate: activeOverrideRowRule.when ?? '',
+              override: activeOverrideSpec,
+              onApply: (nextPredicate: string, nextOverride: RowColumnOverrideSpec) => {
+                const targetTableKey = tableKey(overrideRule);
+                const targetRowIdx = overrideTarget.rowRuleIndex;
+                const targetCol = overrideTarget.column;
+                const compacted: RowColumnOverride = compactRowOverride(nextOverride);
+                update((tables) =>
+                  tables.map((t) => {
+                    if (tableKey(t) !== targetTableKey) return t;
+                    const nextRows = (t.rows ?? []).map((rr, i) => {
+                      if (i !== targetRowIdx) return rr;
+                      return {
+                        ...rr,
+                        when: nextPredicate,
+                        column_overrides: {
+                          ...(rr.column_overrides ?? {}),
+                          [targetCol]: compacted,
+                        },
+                      };
+                    });
+                    return { ...t, rows: nextRows };
+                  }),
+                );
+                setOverrideTarget(null);
+              },
+            }}
+            onClose={handleCloseOverride}
+            returnFocusRef={overrideTriggerRef}
+          />
+        )}
+
       <PolicyVersionHistoryDrawer
         open={historyOpen}
         policy={policy}
@@ -3077,9 +3194,15 @@ interface TableRuleEditorProps {
   atRiskOnly?: boolean;
   atRiskColumnNames?: ReadonlySet<string>;
   activeParamColumn: string | null;
+  activeOverrideTarget?: { rowRuleIndex: number; column: string } | null;
   transformPresets: readonly TransformPresetRecord[];
   onPreviewColumn?: (column: string) => void;
   onConfigureColumn?: (column: string, trigger?: HTMLButtonElement | null) => void;
+  onConfigureRowOverride?: (
+    rowRuleIndex: number,
+    column: string,
+    trigger?: HTMLButtonElement | null,
+  ) => void;
   onOpenKeys?: (secretId?: string) => void;
   onDeleteRowRule?: (next: PolicyTableRule, ruleLabel: string) => void;
   onChange: (next: PolicyTableRule) => void;
@@ -3227,9 +3350,11 @@ function TableRuleEditor({
   atRiskOnly = false,
   atRiskColumnNames,
   activeParamColumn,
+  activeOverrideTarget = null,
   transformPresets,
   onPreviewColumn,
   onConfigureColumn,
+  onConfigureRowOverride,
   onOpenKeys,
   onDeleteRowRule,
   onChange,
@@ -3580,12 +3705,22 @@ function TableRuleEditor({
       return;
     }
     setRuleError(null);
+    const initialOverride: RowColumnOverride =
+      ruleAction === 'json_mask' || ruleAction === 'xml_mask'
+        ? {
+            action: ruleAction,
+            transform_params: {
+              path_rules: defaultPathRulesForAction(ruleAction),
+              on_parse_error: 'null',
+            },
+          }
+        : ruleAction;
     const next: PolicyRowRule =
       ruleKind === 'exclude_when'
         ? { exclude_when: expr, column_overrides: {} }
         : {
             when: expr,
-            column_overrides: { [effectiveRuleColumn]: ruleAction },
+            column_overrides: { [effectiveRuleColumn]: initialOverride },
           };
     onChange({ ...rule, rows: [...(rule.rows ?? []), next] });
     setRuleExpr('');
@@ -4157,34 +4292,129 @@ function TableRuleEditor({
           isPreserved ? 'opacity-85' : ''
         }`}
       >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 id="row-rules-heading" className="text-sm font-semibold text-slate-900">
-            Row rules
-          </h3>
-          {isPreserved && (
-            <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700">
-              <Lock className="h-3 w-3" aria-hidden="true" />
-              Read-only
-            </span>
-          )}
+        <div className="space-y-0.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h3 id="row-rules-heading" className="text-sm font-semibold text-slate-900">
+                Row rules
+              </h3>
+              <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                {(rule.rows ?? []).length} {(rule.rows ?? []).length === 1 ? 'rule' : 'rules'}
+              </span>
+            </div>
+            {isPreserved && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700">
+                <Lock className="h-3 w-3" aria-hidden="true" />
+                Read-only
+              </span>
+            )}
+          </div>
+          <p className="text-xs text-slate-500">
+            Conditional row exclusions and column transform overrides evaluated in order.
+          </p>
         </div>
-        <ul className="space-y-1.5">
+        <ul className="space-y-2">
           {(rule.rows ?? []).length === 0 && (
             <li className="text-xs text-slate-500">No row rules: every row is read.</li>
           )}
           {(rule.rows ?? []).map((rr, idx) => {
-            const overrides = Object.entries(rr.column_overrides ?? {})
-              .map(([c, a]) => `${c} → ${a}`)
+            const overrideEntries = Object.entries(rr.column_overrides ?? {});
+            const overridesSummary = overrideEntries
+              .map(([c, ov]) => `${c} → ${formatRowOverrideSummary(ov)}`)
               .join(', ');
             const text = rr.exclude_when
               ? `exclude when ${rr.exclude_when}`
-              : `when ${rr.when ?? '?'}: ${overrides || '(no column overrides)'}`;
+              : `when ${rr.when ?? '?'}: ${overridesSummary || '(no column overrides)'}`;
+            const isRuleActive = activeOverrideTarget?.rowRuleIndex === idx;
             return (
               <li
                 key={`${idx}-${text}`}
-                className="flex items-center justify-between gap-2 rounded-md border border-slate-200 px-3 py-1.5 text-xs font-mono break-all sm:break-normal"
+                className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors ${
+                  isRuleActive
+                    ? 'border-indigo-500 bg-indigo-50/40 ring-1 ring-indigo-500/25'
+                    : 'border-slate-200 bg-white'
+                }`}
               >
-                {text}
+                <div className="min-w-0 flex-1 flex flex-wrap items-center gap-2">
+                  {rr.exclude_when ? (
+                    <>
+                      <span className="inline-flex shrink-0 items-center rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-rose-700">
+                        EXCLUDE
+                      </span>
+                      <span className="font-mono text-slate-800 break-all sm:break-normal">
+                        exclude when {rr.exclude_when}
+                      </span>
+                    </>
+                  ) : overrideEntries.length === 0 ? (
+                    <>
+                      <span className="inline-flex shrink-0 items-center rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-indigo-700">
+                        OVERRIDE
+                      </span>
+                      <span className="font-mono text-slate-800 break-all sm:break-normal">
+                        {text}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="inline-flex shrink-0 items-center rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-indigo-700">
+                        OVERRIDE
+                      </span>
+                      <span className="font-mono text-slate-800 break-all sm:break-normal">
+                        {text}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {overrideEntries.map(([colName, ov]) => {
+                          const isColActive =
+                            isRuleActive && activeOverrideTarget?.column === colName;
+                          const spec = normalizeRowOverride(ov);
+                          const paramSummary = summarizeColumnParams({
+                            column: colName,
+                            action: spec.action,
+                            transform_params: spec.transform_params ?? null,
+                          });
+                          return (
+                            <span key={colName} className="inline-flex items-center gap-1.5">
+                              {spec.key_name && (
+                                <span className="inline-flex items-center rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-800">
+                                  key: {spec.key_name}
+                                </span>
+                              )}
+                              {paramSummary && (
+                                <span className="inline-flex items-center rounded border border-indigo-200 bg-indigo-50/70 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-800">
+                                  {paramSummary}
+                                </span>
+                              )}
+                              {onConfigureRowOverride && (
+                                <button
+                                  type="button"
+                                  aria-label={`Configure override for ${colName} in row rule ${idx + 1}`}
+                                  disabled={isPreserved}
+                                  onClick={(e) =>
+                                    onConfigureRowOverride(idx, colName, e.currentTarget)
+                                  }
+                                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-sans text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-indigo-600 disabled:opacity-50 disabled:cursor-not-allowed ${
+                                    isColActive
+                                      ? 'border-indigo-500 bg-indigo-100 text-indigo-900'
+                                      : 'border-slate-200 bg-white text-indigo-700 hover:bg-indigo-50'
+                                  }`}
+                                >
+                                  <SlidersHorizontal className="h-3 w-3" aria-hidden="true" />
+                                  <span>
+                                    {overrideEntries.length > 1
+                                      ? `${rulesEditable ? 'Edit' : 'View'} ${colName}`
+                                      : rulesEditable
+                                        ? 'Edit'
+                                        : 'View'}
+                                  </span>
+                                </button>
+                              )}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                </div>
                 <button
                   ref={getRowRuleDeleteBtnRef(idx)}
                   type="button"

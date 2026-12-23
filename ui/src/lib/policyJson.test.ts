@@ -473,4 +473,130 @@ describe('parsePolicyImportJson', () => {
       );
     }
   });
+
+  it('validates parameterized RowColumnOverrideSpec entries on JSON import', () => {
+    const validMixed = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [
+              { column: 'mrn', action: 'tokenize' },
+              { column: 'payload', action: 'keep' },
+              { column: 'zip_code', action: 'keep' },
+            ],
+            rows: [
+              {
+                when: "region = 'EU'",
+                column_overrides: {
+                  zip_code: 'null',
+                  mrn: {
+                    action: 'redact',
+                    transform_params: { mask_char: '#', keep_last: 4 },
+                  },
+                  payload: {
+                    action: 'json_mask',
+                    transform_params: {
+                      path_rules: [{ path: '$.patient.ssn', action: 'redact' }],
+                      on_parse_error: 'null',
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(validMixed.ok).toBe(true);
+    if (validMixed.ok) {
+      expect(validMixed.definition.tables[0]?.rows?.[0]?.column_overrides).toEqual({
+        zip_code: 'null',
+        mrn: {
+          action: 'redact',
+          transform_params: { mask_char: '#', keep_last: 4 },
+        },
+        payload: {
+          action: 'json_mask',
+          transform_params: {
+            path_rules: [{ path: '$.patient.ssn', action: 'redact' }],
+            on_parse_error: 'null',
+          },
+        },
+      });
+    }
+
+    const unknownField = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [{ column: 'mrn', action: 'tokenize' }],
+            rows: [
+              {
+                when: "region = 'EU'",
+                column_overrides: {
+                  mrn: { action: 'redact', extra_field: true },
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(unknownField.ok).toBe(false);
+    if (!unknownField.ok) {
+      expect(unknownField.error).toMatch(/unknown row override field "extra_field"/i);
+    }
+
+    const dropStructured = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [{ column: 'mrn', action: 'tokenize' }],
+            rows: [
+              {
+                when: "region = 'EU'",
+                column_overrides: {
+                  mrn: { action: 'drop' },
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(dropStructured.ok).toBe(false);
+    if (!dropStructured.ok) {
+      expect(dropStructured.error).toMatch(/cannot use "drop"/i);
+    }
+
+    const bareJsonMask = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [{ column: 'payload', action: 'keep' }],
+            rows: [
+              {
+                when: "region = 'EU'",
+                column_overrides: {
+                  payload: 'json_mask',
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(bareJsonMask.ok).toBe(false);
+    if (!bareJsonMask.ok) {
+      expect(bareJsonMask.error).toMatch(/path_rules/i);
+    }
+  });
 });

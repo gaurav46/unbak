@@ -15,6 +15,7 @@ import {
 } from '../api/client';
 import { getRunPollIntervalMs } from '../api/hooks';
 import { buildSubsetGraphPreview } from '../lib/subsetGraph';
+import { normalizeRowOverride } from '../lib/transformParams';
 import type {
   AbortRunRequest,
   ApiTokenStatus,
@@ -44,6 +45,7 @@ import type {
   CreateSinkRequest,
   CreateTransformPresetRequest,
   CreateUserRequest,
+  DeleteSampleDatasetResponse,
   DiscoveryJob,
   EventSeverity,
   LoginRequest,
@@ -59,6 +61,7 @@ import type {
   PolicyPreviewRequest,
   PolicyPreviewResponse,
   PolicyPrivacySummaryRequest,
+  SeedSampleDatasetResponse,
   PolicyPrivacySummaryResponse,
   PolicySubsetEstimateRequest,
   PolicySubsetEstimateResponse,
@@ -110,7 +113,10 @@ import type {
   UpdateSinkRequest,
   UpdateTransformPresetRequest,
   UpdateUserRequest,
+  UpdateWorkspaceSmtpSettingsRequest,
   UserProfile,
+  WorkerFleetStatus,
+  WorkerStatus,
 } from '../api/types';
 import { isValidTimeZone, validateCronExpression } from '../lib/cron';
 import { toCsv } from '../lib/export';
@@ -179,6 +185,7 @@ interface MockStateSyncSnapshot {
   lineage: MockState['lineage'];
   notificationChannels: MockState['notificationChannels'];
   notificationDeliveries: MockState['notificationDeliveries'];
+  smtpSettings: MockState['smtpSettings'];
 }
 
 function serializeStateSync(): MockStateSyncSnapshot {
@@ -252,11 +259,13 @@ function serializeStateSync(): MockStateSyncSnapshot {
     lineage: state.lineage.map((l) => ({ ...l })),
     notificationChannels: state.notificationChannels.map((c) => ({
       ...c,
+      recipients: [...(c.recipients ?? [])],
       events: [...c.events],
       pipeline_ids: [...(c.pipeline_ids ?? [])],
       environments: [...(c.environments ?? [])],
     })),
     notificationDeliveries: state.notificationDeliveries.map((d) => ({ ...d })),
+    smtpSettings: { ...state.smtpSettings },
   };
 }
 
@@ -306,6 +315,9 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
   }
   if (Array.isArray(snap.notificationDeliveries)) {
     state.notificationDeliveries = snap.notificationDeliveries;
+  }
+  if (snap.smtpSettings) {
+    state.smtpSettings = { ...snap.smtpSettings };
   }
   for (const uid of revokedUserIds) {
     revokeUserTokens(uid);
@@ -369,20 +381,21 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   notification_channel_updated: 'security',
   notification_channel_deleted: 'security',
   notification_delivery_recorded: 'security',
+  worker_fleet_updated: 'security',
 };
 
 function computeMockSecretUsedBy(secretId: string): SecretUsageRef[] {
   const secret = state.secrets.find((s) => s.id === secretId);
   const refs: SecretUsageRef[] = [
     ...state.connections
-      .filter((conn) => conn.secret_id === secretId)
+      .filter((conn) => conn.secret_id === secretId || conn.ssh_tunnel_secret_id === secretId)
       .map((conn) => ({
         resource_kind: 'connection',
         resource_id: conn.id,
         resource_name: conn.name,
       })),
     ...state.sinks
-      .filter((sink) => sink.secret_id === secretId)
+      .filter((sink) => sink.secret_id === secretId || sink.ssh_tunnel_secret_id === secretId)
       .map((sink) => ({
         resource_kind: 'sink',
         resource_id: sink.id,
@@ -395,6 +408,15 @@ function computeMockSecretUsedBy(secretId: string): SecretUsageRef[] {
         resource_id: ch.id,
         resource_name: ch.name,
       })),
+    ...(state.smtpSettings.configured && state.smtpSettings.secret_id === secretId
+      ? [
+          {
+            resource_kind: 'smtp_settings',
+            resource_id: 'workspace',
+            resource_name: `Workspace SMTP Relay (${state.smtpSettings.host ?? 'smtp'})`,
+          },
+        ]
+      : []),
   ];
   if (secret) {
     const seenPolicies = new Set<string>();
@@ -528,6 +550,40 @@ function scheduleMockRunProgress(runId: string, caller: UserProfile): void {
   mockRunTimers.set(runId, timer);
 }
 
+function createDefaultMockWorkers(): WorkerStatus[] {
+  const now = Date.now();
+  return [
+    {
+      worker_id: 'worker-prod-east-1',
+      status: 'online',
+      first_seen_at: new Date(now - (4 * 3600 + 18 * 60) * 1000).toISOString(),
+      last_seen_at: new Date(now - 2_000).toISOString(),
+      uptime_secs: 4 * 3600 + 18 * 60,
+      activity_kind: 'discovery',
+      active_job_id: 'disc-prod-postgres',
+    },
+    {
+      worker_id: 'worker-prod-east-2',
+      status: 'online',
+      first_seen_at: new Date(now - (4 * 3600 + 12 * 60) * 1000).toISOString(),
+      last_seen_at: new Date(now - 1_000).toISOString(),
+      uptime_secs: 4 * 3600 + 12 * 60,
+      activity_kind: 'idle',
+      active_job_id: null,
+    },
+  ];
+}
+
+let mockWorkers: WorkerStatus[] = createDefaultMockWorkers();
+
+/**
+ * Override the mock worker fleet list in unit tests.
+ * @testOnly
+ */
+export function setMockWorkers(workers: WorkerStatus[]): void {
+  mockWorkers = workers.map((w) => ({ ...w }));
+}
+
 export function resetMockState(): void {
   for (const timer of pendingMockTimers) {
     clearTimeout(timer);
@@ -535,6 +591,7 @@ export function resetMockState(): void {
   pendingMockTimers.clear();
   clearAllMockRunTimers();
   state = createInitialMockState();
+  mockWorkers = createDefaultMockWorkers();
   mockEventSeq = 0;
 }
 
@@ -1070,6 +1127,7 @@ const ALLOWED_CREDENTIAL_SECRET_PURPOSES = new Set([
   'sink_credential',
   'backup_cert',
   'connection_auth',
+  'ssh_tunnel_credential',
 ]);
 
 function allowedCredentialPurposesForTarget(
@@ -1107,6 +1165,91 @@ function assertAllowedConnectorSecret(
         : `secret_id references a secret whose purpose is not permitted for \`${connectorKind}\` credentials; expected one of ${expected}`,
     );
   }
+}
+
+function assertAllowedSshTunnelSecret(secretId: string, canReadKeys: boolean): void {
+  if (!UUID_RE.test(secretId)) {
+    throw validation('ssh_tunnel_secret_id must be a valid UUID');
+  }
+  const found = state.secrets.find((s) => s.id === secretId);
+  if (!found) {
+    throw validation(`ssh_tunnel_secret_id \`${secretId}\` does not reference an existing key`);
+  }
+  if (found.purpose !== 'ssh_tunnel_credential') {
+    throw validation(
+      canReadKeys
+        ? `ssh_tunnel_secret_id references a secret with purpose \`${found.purpose}\`; expected \`ssh_tunnel_credential\``
+        : 'ssh_tunnel_secret_id references a secret whose purpose is not `ssh_tunnel_credential`',
+    );
+  }
+}
+
+function buildMockSshTunnelStep(
+  cfg: Record<string, unknown>,
+  sshTunnelSecretId: string | null,
+  canReadKeys: boolean,
+): ProbeStepResult | null {
+  const method =
+    typeof cfg.ssh_tunnel_method === 'string' ? cfg.ssh_tunnel_method.trim().toLowerCase() : 'none';
+  if (method !== 'ssh_key' && method !== 'password') {
+    return null;
+  }
+  const host = typeof cfg.ssh_tunnel_host === 'string' ? cfg.ssh_tunnel_host.trim() : '';
+  const port =
+    cfg.ssh_tunnel_port === undefined || cfg.ssh_tunnel_port === null
+      ? 22
+      : Number(cfg.ssh_tunnel_port);
+  const fingerprint =
+    typeof cfg.ssh_tunnel_host_key_fingerprint === 'string'
+      ? cfg.ssh_tunnel_host_key_fingerprint.trim()
+      : '';
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535 || !fingerprint) {
+    return {
+      name: 'SSH Tunnel',
+      status: 'fatal',
+      message: 'SSH tunnel configuration is incomplete',
+      hint: 'Provide Tunnel Host, Tunnel Port, Tunnel User, and a pinned SHA256 host key fingerprint.',
+      latency_ms: 1,
+    };
+  }
+  if (!sshTunnelSecretId) {
+    return {
+      name: 'SSH Tunnel',
+      status: 'fatal',
+      message: 'SSH tunnel requires an `ssh_tunnel_secret_id`',
+      hint: 'Attach an envelope-encrypted SSH tunnel credential secret.',
+      latency_ms: 1,
+    };
+  }
+  const found = state.secrets.find((s) => s.id === sshTunnelSecretId);
+  if (!found || found.purpose !== 'ssh_tunnel_credential') {
+    return {
+      name: 'SSH Tunnel',
+      status: 'fatal',
+      message:
+        canReadKeys && found
+          ? `Secret \`${found.name}\` has purpose \`${found.purpose}\`; expected \`ssh_tunnel_credential\``
+          : 'Referenced SSH tunnel secret was not found or has an invalid purpose',
+      hint: 'Attach an SSH tunnel credential secret (private key or password).',
+      latency_ms: 1,
+    };
+  }
+  if (host.includes('unreachable')) {
+    return {
+      name: 'SSH Tunnel',
+      status: 'fatal',
+      message: `SSH handshake to ${host}:${port} timed out after 3000 ms`,
+      hint: 'Verify bastion reachability, firewall rules, and pinned host key fingerprint.',
+      latency_ms: 3000,
+    };
+  }
+  return {
+    name: 'SSH Tunnel',
+    status: 'pass',
+    message: `Connected to ${host}:${port}`,
+    hint: null,
+    latency_ms: 42,
+  };
 }
 
 function probeSecretStep(
@@ -1190,6 +1333,7 @@ function runMockConnectionProbe(
   config: unknown,
   secretId: string | null,
   canReadKeys = true,
+  sshTunnelSecretId: string | null = null,
 ): ConnectionTestResponse {
   const steps: ProbeStepResult[] = [];
   const cfg =
@@ -1313,7 +1457,26 @@ function runMockConnectionProbe(
       });
       const host = typeof cfg.host === 'string' ? cfg.host.trim() : '';
       const port = cfg.port === undefined || cfg.port === null ? 5432 : Number(cfg.port);
-      if (host.includes('unreachable')) {
+      const sshStep = buildMockSshTunnelStep(cfg, sshTunnelSecretId, canReadKeys);
+      if (sshStep) {
+        steps.push(sshStep);
+      }
+      if (sshStep?.status === 'fatal') {
+        steps.push({
+          name: 'TLS & Credentials',
+          status: 'skipped',
+          message: 'Skipped until SSH tunnel succeeds',
+          hint: null,
+          latency_ms: 0,
+        });
+        steps.push({
+          name: 'Read Access',
+          status: 'skipped',
+          message: 'Skipped until authentication succeeds',
+          hint: null,
+          latency_ms: 0,
+        });
+      } else if (host.includes('unreachable')) {
         steps.push({
           name: 'TLS & Credentials',
           status: 'fatal',
@@ -1393,6 +1556,7 @@ function runMockSinkProbe(
   objectStoreUrl: string | null,
   secretId: string | null,
   canReadKeys = true,
+  sshTunnelSecretId: string | null = null,
 ): ConnectionTestResponse {
   const steps: ProbeStepResult[] = [];
   const cfg =
@@ -1483,7 +1647,26 @@ function runMockSinkProbe(
     if (kind === 'clickhouse') {
       const endpoint = typeof cfg.endpoint === 'string' ? cfg.endpoint.trim() : '';
       const database = typeof cfg.database === 'string' ? cfg.database.trim() : 'default';
-      if (endpoint.includes('unreachable')) {
+      const sshStep = buildMockSshTunnelStep(cfg, sshTunnelSecretId, canReadKeys);
+      if (sshStep) {
+        steps.push(sshStep);
+      }
+      if (sshStep?.status === 'fatal') {
+        steps.push({
+          name: 'TLS & Credentials',
+          status: 'skipped',
+          message: 'Skipped until SSH tunnel succeeds',
+          hint: null,
+          latency_ms: 0,
+        });
+        steps.push({
+          name: 'Target Database',
+          status: 'skipped',
+          message: 'Skipped until authentication succeeds',
+          hint: null,
+          latency_ms: 0,
+        });
+      } else if (endpoint.includes('unreachable')) {
         steps.push({
           name: 'TLS & Credentials',
           status: 'fatal',
@@ -2432,11 +2615,28 @@ export const handlers: HttpHandler[] = [
     { public: true },
   ),
   route('get', '/auth/me', ({ caller }) => caller),
-  route('get', '/system/status', () => ({
-    storage_mode: 'in_memory',
-    ephemeral: true,
-    ignored_database_url: false,
-  })),
+  route('get', '/system/status', () => {
+    const activeCount = mockWorkers.filter((w) => w.status === 'online').length;
+    const staleCount = mockWorkers.filter((w) => w.status === 'stale').length;
+    const fleetStatus: WorkerFleetStatus =
+      staleCount > 0 ? 'degraded' : activeCount > 0 ? 'healthy' : 'offline';
+    let lastWorkerSeenAt: string | null = null;
+    for (const worker of mockWorkers) {
+      if (!lastWorkerSeenAt || Date.parse(worker.last_seen_at) > Date.parse(lastWorkerSeenAt)) {
+        lastWorkerSeenAt = worker.last_seen_at;
+      }
+    }
+    return {
+      storage_mode: 'in_memory',
+      ephemeral: true,
+      ignored_database_url: false,
+      active_workers_count: activeCount,
+      stale_workers_count: staleCount,
+      fleet_status: fleetStatus,
+      last_worker_seen_at: lastWorkerSeenAt,
+    };
+  }),
+  route('get', '/system/workers', () => mockWorkers.map((w) => ({ ...w }))),
   route('get', '/auth/tokens', ({ caller }) => {
     const nowMs = Date.now();
     return state.personalTokens
@@ -3352,6 +3552,412 @@ export const handlers: HttpHandler[] = [
       ),
     };
   }),
+  route('post', '/onboarding/sample-dataset', ({ caller }): SeedSampleDatasetResponse => {
+    requirePermission(caller, 'connections:manage');
+    const SAMPLE_CONN_ID = '5a000000-0000-4000-8000-000000000001';
+    const SAMPLE_SINK_ID = '5a000000-0000-4000-8000-000000000002';
+    const SAMPLE_SNAP_ID = '5a000000-0000-4000-8000-000000000003';
+    const SAMPLE_JOB_ID = '5a000000-0000-4000-8000-000000000004';
+    const now = new Date().toISOString();
+
+    let created = false;
+    let conn = state.connections.find((c) => c.id === SAMPLE_CONN_ID);
+    if (!conn) {
+      conn = {
+        id: SAMPLE_CONN_ID,
+        name: 'sample-clinical-bak',
+        kind: 'mssql-bak',
+        config: {
+          path: '/synthetic/ClinicalDW_full_20261201.bak',
+          description: 'Synthetic healthcare dataset · 4 tables · 5 classification suggestions',
+        },
+        secret_id: null,
+        created_by: caller.id,
+        created_at: now,
+        latest_snapshot_id: SAMPLE_SNAP_ID,
+        is_sample: true,
+      };
+      state.connections.push(conn);
+      created = true;
+    }
+
+    let sink = state.sinks.find((s) => s.id === SAMPLE_SINK_ID);
+    if (!sink) {
+      sink = {
+        id: SAMPLE_SINK_ID,
+        name: 'sample-clickhouse-sandbox',
+        kind: 'clickhouse',
+        object_store_url: null,
+        config: {
+          endpoint: 'http://clickhouse.synthetic.example:8123',
+          database: 'clinical_sandbox',
+        },
+        secret_id: null,
+        created_by: caller.id,
+        created_at: now,
+        is_sample: true,
+      };
+      state.sinks.push(sink);
+      created = true;
+    }
+
+    let snap = state.snapshots.find((s) => s.id === SAMPLE_SNAP_ID);
+    if (!snap) {
+      snap = {
+        id: SAMPLE_SNAP_ID,
+        connection_id: SAMPLE_CONN_ID,
+        snapshot_key: 'ClinicalDW_full_20261201.bak',
+        database_name: 'ClinicalDW',
+        backup_lsn: '42000000012400001',
+        content_hash: 'ae1c282b4f276eb20d75e3757904966a7e6ed12b27a4c1cea1938064cdfdfdc6',
+        discovered_at: now,
+        is_sample: true,
+      };
+      state.snapshots.push(snap);
+      created = true;
+    }
+
+    if (!state.discoveryJobs.some((j) => j.id === SAMPLE_JOB_ID)) {
+      state.discoveryJobs.push({
+        id: SAMPLE_JOB_ID,
+        connection_id: SAMPLE_CONN_ID,
+        status: 'completed',
+        requested_by: caller.id,
+        lease_owner: 'sample-seeder',
+        snapshot_id: SAMPLE_SNAP_ID,
+        tables_discovered: 4,
+        suggestions_registered: 5,
+        error_detail: null,
+        created_at: now,
+        started_at: now,
+        finished_at: now,
+      });
+    }
+
+    if (!state.catalogs.has(SAMPLE_SNAP_ID)) {
+      state.catalogs.set(SAMPLE_SNAP_ID, {
+        snapshotId: SAMPLE_SNAP_ID,
+        tables: [
+          {
+            id: '5a000000-0000-4000-8001-000000000001',
+            schema_name: 'dbo',
+            table_name: 'patients',
+            primary_key: ['patient_id'],
+            estimated_rows: 125000,
+            estimated_bytes: 64000000,
+            description: 'Synthetic patient demographics table',
+            columns: [
+              {
+                id: '5a000000-0000-4000-8002-000000000001',
+                ordinal: 0,
+                name: 'patient_id',
+                native_type: 'BIGINT',
+                logical_type: 'Int64',
+                nullable: false,
+                is_primary_key: true,
+                description: 'Surrogate patient primary key',
+                classification_label: null,
+              },
+              {
+                id: '5a000000-0000-4000-8002-000000000002',
+                ordinal: 1,
+                name: 'ssn',
+                native_type: 'CHAR(11)',
+                logical_type: 'Utf8',
+                nullable: true,
+                is_primary_key: false,
+                description: 'Synthetic SSN',
+                classification_label: 'phi.direct',
+              },
+              {
+                id: '5a000000-0000-4000-8002-000000000003',
+                ordinal: 2,
+                name: 'email',
+                native_type: 'NVARCHAR(256)',
+                logical_type: 'Utf8',
+                nullable: true,
+                is_primary_key: false,
+                description: 'Synthetic email',
+                classification_label: 'pii',
+              },
+              {
+                id: '5a000000-0000-4000-8002-000000000004',
+                ordinal: 3,
+                name: 'date_of_birth',
+                native_type: 'DATE',
+                logical_type: 'Date32',
+                nullable: false,
+                is_primary_key: false,
+                description: 'Synthetic date of birth',
+                classification_label: 'phi.quasi',
+              },
+              {
+                id: '5a000000-0000-4000-8002-000000000005',
+                ordinal: 4,
+                name: 'zip_code',
+                native_type: 'VARCHAR(10)',
+                logical_type: 'Utf8',
+                nullable: true,
+                is_primary_key: false,
+                description: 'Synthetic postal ZIP code',
+                classification_label: 'phi.quasi',
+              },
+            ],
+            foreign_keys: [],
+          },
+          {
+            id: '5a000000-0000-4000-8001-000000000002',
+            schema_name: 'dbo',
+            table_name: 'encounters',
+            primary_key: ['encounter_id'],
+            estimated_rows: 340000,
+            estimated_bytes: 192000000,
+            description: 'Synthetic clinical encounters',
+            columns: [
+              {
+                id: '5a000000-0000-4000-8002-000000000006',
+                ordinal: 0,
+                name: 'encounter_id',
+                native_type: 'BIGINT',
+                logical_type: 'Int64',
+                nullable: false,
+                is_primary_key: true,
+                description: 'Surrogate encounter primary key',
+                classification_label: null,
+              },
+              {
+                id: '5a000000-0000-4000-8002-000000000007',
+                ordinal: 1,
+                name: 'clinical_notes',
+                native_type: 'NVARCHAR(MAX)',
+                logical_type: 'Utf8',
+                nullable: true,
+                is_primary_key: false,
+                description: 'Synthetic free-text clinical notes',
+                classification_label: 'free_text_possible_phi',
+              },
+            ],
+            foreign_keys: [],
+          },
+          {
+            id: '5a000000-0000-4000-8001-000000000003',
+            schema_name: 'dbo',
+            table_name: 'lab_results',
+            primary_key: ['lab_result_id'],
+            estimated_rows: 890000,
+            estimated_bytes: 310000000,
+            description: 'Synthetic laboratory observations',
+            columns: [
+              {
+                id: '5a000000-0000-4000-8002-000000000008',
+                ordinal: 0,
+                name: 'lab_result_id',
+                native_type: 'BIGINT',
+                logical_type: 'Int64',
+                nullable: false,
+                is_primary_key: true,
+                description: 'Surrogate lab result primary key',
+                classification_label: null,
+              },
+            ],
+            foreign_keys: [],
+          },
+          {
+            id: '5a000000-0000-4000-8001-000000000004',
+            schema_name: 'dbo',
+            table_name: 'claims',
+            primary_key: ['claim_id'],
+            estimated_rows: 215000,
+            estimated_bytes: 98000000,
+            description: 'Synthetic billing claims',
+            columns: [
+              {
+                id: '5a000000-0000-4000-8002-000000000009',
+                ordinal: 0,
+                name: 'claim_id',
+                native_type: 'BIGINT',
+                logical_type: 'Int64',
+                nullable: false,
+                is_primary_key: true,
+                description: 'Surrogate claim primary key',
+                classification_label: null,
+              },
+            ],
+            foreign_keys: [],
+          },
+        ],
+      });
+    }
+
+    if (!state.suggestions.some((s) => s.snapshot_id === SAMPLE_SNAP_ID)) {
+      state.suggestions.push(
+        {
+          id: '5a000000-0000-4000-8003-000000000001',
+          snapshot_id: SAMPLE_SNAP_ID,
+          column_id: '5a000000-0000-4000-8002-000000000002',
+          table_ref: 'dbo.patients',
+          column_name: 'ssn',
+          suggested_label: 'phi.direct',
+          recommended_action: 'tokenize',
+          detector: 'hipaa18.ssn',
+          score: 0.99,
+          match_rate: 0.98,
+          evidence_hash: 'sample-ssn-hash',
+          masked_samples: ['***-**-6789', '***-**-4321'],
+          status: 'pending',
+          approved_classification: null,
+        },
+        {
+          id: '5a000000-0000-4000-8003-000000000002',
+          snapshot_id: SAMPLE_SNAP_ID,
+          column_id: '5a000000-0000-4000-8002-000000000003',
+          table_ref: 'dbo.patients',
+          column_name: 'email',
+          suggested_label: 'pii',
+          recommended_action: 'fake',
+          detector: 'hipaa18.email',
+          score: 0.96,
+          match_rate: 0.95,
+          evidence_hash: 'sample-email-hash',
+          masked_samples: ['j***@example.org', 'm***@example.org'],
+          status: 'pending',
+          approved_classification: null,
+        },
+        {
+          id: '5a000000-0000-4000-8003-000000000003',
+          snapshot_id: SAMPLE_SNAP_ID,
+          column_id: '5a000000-0000-4000-8002-000000000004',
+          table_ref: 'dbo.patients',
+          column_name: 'date_of_birth',
+          suggested_label: 'phi.quasi',
+          recommended_action: 'date_shift',
+          detector: 'hipaa18.dob',
+          score: 0.94,
+          match_rate: 1.0,
+          evidence_hash: 'sample-dob-hash',
+          masked_samples: ['1984-**-**', '1971-**-**'],
+          status: 'pending',
+          approved_classification: null,
+        },
+        {
+          id: '5a000000-0000-4000-8003-000000000004',
+          snapshot_id: SAMPLE_SNAP_ID,
+          column_id: '5a000000-0000-4000-8002-000000000005',
+          table_ref: 'dbo.patients',
+          column_name: 'zip_code',
+          suggested_label: 'phi.quasi',
+          recommended_action: 'generalize',
+          detector: 'hipaa18.zip',
+          score: 0.91,
+          match_rate: 0.97,
+          evidence_hash: 'sample-zip-hash',
+          masked_samples: ['021**', '941**'],
+          status: 'pending',
+          approved_classification: null,
+        },
+        {
+          id: '5a000000-0000-4000-8003-000000000005',
+          snapshot_id: SAMPLE_SNAP_ID,
+          column_id: '5a000000-0000-4000-8002-000000000007',
+          table_ref: 'dbo.encounters',
+          column_name: 'clinical_notes',
+          suggested_label: 'free_text_possible_phi',
+          recommended_action: 'redact',
+          detector: 'hipaa18.free_text',
+          score: 0.87,
+          match_rate: 0.42,
+          evidence_hash: 'sample-notes-hash',
+          masked_samples: ['[REDACTED FREE TEXT]'],
+          status: 'pending',
+          approved_classification: null,
+        },
+      );
+    }
+
+    if (created) {
+      emitMockEvent(caller, {
+        kind: 'connection_created',
+        resourceKind: 'connection',
+        resourceId: conn.id,
+        summary: `${caller.username} loaded sample source "${conn.name}"`,
+        severity: 'success',
+      });
+      emitMockEvent(caller, {
+        kind: 'sink_created',
+        resourceKind: 'sink',
+        resourceId: sink.id,
+        summary: `${caller.username} loaded sample sink "${sink.name}"`,
+        severity: 'success',
+      });
+      emitMockEvent(caller, {
+        kind: 'snapshot_discovered',
+        resourceKind: 'snapshot',
+        resourceId: snap.id,
+        parentId: conn.id,
+        summary: `${caller.username} seeded sample snapshot "${snap.snapshot_key}"`,
+        severity: 'success',
+      });
+    }
+
+    return {
+      created,
+      connection: conn,
+      sink,
+      snapshot: snap,
+      tables_count: 4,
+      suggestions_count: 5,
+    };
+  }),
+  route('delete', '/onboarding/sample-dataset', ({ caller }): DeleteSampleDatasetResponse => {
+    requirePermission(caller, 'connections:manage');
+    const sampleConnIds = new Set(
+      state.connections.filter((c) => c.is_sample === true).map((c) => c.id),
+    );
+    const sampleSinkIds = new Set(state.sinks.filter((s) => s.is_sample === true).map((s) => s.id));
+    const sampleSnapIds = new Set(
+      state.snapshots
+        .filter((s) => s.is_sample === true || sampleConnIds.has(s.connection_id))
+        .map((s) => s.id),
+    );
+
+    state.connections = state.connections.filter((c) => !sampleConnIds.has(c.id));
+    state.sinks = state.sinks.filter((s) => !sampleSinkIds.has(s.id));
+    state.snapshots = state.snapshots.filter((s) => !sampleSnapIds.has(s.id));
+    state.discoveryJobs = state.discoveryJobs.filter((j) => !sampleConnIds.has(j.connection_id));
+    state.suggestions = state.suggestions.filter((s) => !sampleSnapIds.has(s.snapshot_id));
+    for (const snapId of sampleSnapIds) {
+      state.catalogs.delete(snapId);
+    }
+
+    for (const connId of sampleConnIds) {
+      emitMockEvent(caller, {
+        kind: 'connection_deleted',
+        resourceKind: 'connection',
+        resourceId: connId,
+        summary: `${caller.username} removed sample source connection`,
+        severity: 'info',
+      });
+    }
+    for (const sinkId of sampleSinkIds) {
+      emitMockEvent(caller, {
+        kind: 'sink_deleted',
+        resourceKind: 'sink',
+        resourceId: sinkId,
+        summary: `${caller.username} removed sample target sink`,
+        severity: 'info',
+      });
+    }
+
+    const connectionsDeleted = sampleConnIds.size;
+    const sinksDeleted = sampleSinkIds.size;
+    const snapshotsDeleted = sampleSnapIds.size;
+    return {
+      deleted: connectionsDeleted > 0 || sinksDeleted > 0 || snapshotsDeleted > 0,
+      connections_deleted: connectionsDeleted,
+      sinks_deleted: sinksDeleted,
+      snapshots_deleted: snapshotsDeleted,
+    };
+  }),
   route('get', '/connections/credential-keys', ({ caller }) => {
     requireAnyPermission(caller, ['connections:manage', 'keys:read']);
     return state.secrets.filter((secret) => ALLOWED_CREDENTIAL_SECRET_PURPOSES.has(secret.purpose));
@@ -3377,12 +3983,19 @@ export const handlers: HttpHandler[] = [
           caller.permissions.includes('keys:read'),
         );
       }
+      if (body.ssh_tunnel_secret_id) {
+        assertAllowedSshTunnelSecret(
+          body.ssh_tunnel_secret_id,
+          caller.permissions.includes('keys:read'),
+        );
+      }
       const created = {
         id: nextMockId(MOCK_ID_KIND.connection),
         name: body.name.trim(),
         kind: body.kind.trim(),
         config: body.config ?? {},
         secret_id: body.secret_id ?? null,
+        ssh_tunnel_secret_id: body.ssh_tunnel_secret_id ?? null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -3432,6 +4045,17 @@ export const handlers: HttpHandler[] = [
         existing.secret_id = body.secret_id;
       } else {
         existing.secret_id = null;
+      }
+    }
+    if ('ssh_tunnel_secret_id' in body) {
+      if (body.ssh_tunnel_secret_id) {
+        assertAllowedSshTunnelSecret(
+          body.ssh_tunnel_secret_id,
+          caller.permissions.includes('keys:read'),
+        );
+        existing.ssh_tunnel_secret_id = body.ssh_tunnel_secret_id;
+      } else {
+        existing.ssh_tunnel_secret_id = null;
       }
     }
     await appendMockAuditEntry(state, {
@@ -3510,6 +4134,7 @@ export const handlers: HttpHandler[] = [
       body.config,
       body.secret_id ?? null,
       caller.permissions.includes('keys:read'),
+      body.ssh_tunnel_secret_id ?? null,
     );
   }),
   route('post', '/connections/{id}/test', ({ params, caller }) => {
@@ -3522,6 +4147,7 @@ export const handlers: HttpHandler[] = [
       conn.config,
       conn.secret_id ?? null,
       caller.permissions.includes('keys:read'),
+      conn.ssh_tunnel_secret_id ?? null,
     );
   }),
   route('get', '/sinks', ({ caller }) => {
@@ -3552,6 +4178,12 @@ export const handlers: HttpHandler[] = [
           caller.permissions.includes('keys:read'),
         );
       }
+      if (body.ssh_tunnel_secret_id) {
+        assertAllowedSshTunnelSecret(
+          body.ssh_tunnel_secret_id,
+          caller.permissions.includes('keys:read'),
+        );
+      }
       const created = {
         id: nextMockId(MOCK_ID_KIND.sink),
         name: body.name.trim(),
@@ -3559,6 +4191,7 @@ export const handlers: HttpHandler[] = [
         config: body.config ?? {},
         object_store_url: body.object_store_url ?? null,
         secret_id: body.secret_id ?? null,
+        ssh_tunnel_secret_id: body.ssh_tunnel_secret_id ?? null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -3618,6 +4251,17 @@ export const handlers: HttpHandler[] = [
         existing.secret_id = body.secret_id;
       } else {
         existing.secret_id = null;
+      }
+    }
+    if ('ssh_tunnel_secret_id' in body) {
+      if (body.ssh_tunnel_secret_id) {
+        assertAllowedSshTunnelSecret(
+          body.ssh_tunnel_secret_id,
+          caller.permissions.includes('keys:read'),
+        );
+        existing.ssh_tunnel_secret_id = body.ssh_tunnel_secret_id;
+      } else {
+        existing.ssh_tunnel_secret_id = null;
       }
     }
     await appendMockAuditEntry(state, {
@@ -3682,6 +4326,7 @@ export const handlers: HttpHandler[] = [
       body.object_store_url ?? null,
       body.secret_id ?? null,
       caller.permissions.includes('keys:read'),
+      body.ssh_tunnel_secret_id ?? null,
     );
   }),
   route('post', '/sinks/{id}/test', ({ params, caller }) => {
@@ -3695,6 +4340,7 @@ export const handlers: HttpHandler[] = [
       sink.object_store_url ?? null,
       sink.secret_id ?? null,
       caller.permissions.includes('keys:read'),
+      sink.ssh_tunnel_secret_id ?? null,
     );
   }),
   route('get', '/probe-jobs/{job_id}', ({ params, caller }) => {
@@ -5036,6 +5682,43 @@ export const handlers: HttpHandler[] = [
       throw validation(`column \`${body.column ?? ''}\` is not in table_rule.columns`);
     }
 
+    const rowRules = tableRule.rows ?? [];
+    for (let rIdx = 0; rIdx < rowRules.length; rIdx += 1) {
+      const rr = rowRules[rIdx];
+      if (!rr) continue;
+      for (const [colName, rawOv] of Object.entries(rr.column_overrides ?? {})) {
+        const ov = normalizeRowOverride(rawOv);
+        if (ov.action === 'drop') {
+          throw validation(`row rule #${rIdx + 1} override on \`${colName}\` cannot use \`drop\``);
+        }
+        const colMeta = tableRule.columns.find((c) => c.column === colName);
+        const paramProblem = validateTransformParams(
+          ov.action,
+          null,
+          colMeta?.classification,
+          ov.transform_params,
+          `row rule #${rIdx + 1} override on \`${colName}\``,
+        );
+        if (paramProblem) {
+          throw validation(paramProblem);
+        }
+      }
+    }
+
+    const selectedRowRuleIndex = body.row_rule_index ?? null;
+    if (
+      selectedRowRuleIndex !== null &&
+      (!Number.isInteger(selectedRowRuleIndex) ||
+        selectedRowRuleIndex < 0 ||
+        selectedRowRuleIndex >= rowRules.length)
+    ) {
+      throw validation(
+        `row_rule_index ${String(selectedRowRuleIndex)} is out of range for table_rule.rows (length ${rowRules.length})`,
+      );
+    }
+    const selectedRowRule =
+      selectedRowRuleIndex !== null ? (rowRules[selectedRowRuleIndex] ?? null) : null;
+
     let snapshotId: string | null = body.snapshot_id ?? null;
     if (snapshotId) {
       const snap = state.snapshots.find((s) => s.id === snapshotId);
@@ -5063,7 +5746,18 @@ export const handlers: HttpHandler[] = [
     const accessedColumns: string[] = [];
     let totalUnmasked = 0;
 
-    const results: ColumnPreviewResult[] = targetColumns.map((colRule) => {
+    const results: ColumnPreviewResult[] = targetColumns.map((baseColRule) => {
+      const rawOverride = selectedRowRule?.column_overrides?.[baseColRule.column];
+      const overrideSpec = rawOverride ? normalizeRowOverride(rawOverride) : null;
+      const colRule: PolicyColumnRule = overrideSpec
+        ? {
+            ...baseColRule,
+            action: overrideSpec.action,
+            key_name: overrideSpec.key_name ?? baseColRule.key_name ?? null,
+            transform_params: overrideSpec.transform_params ?? null,
+          }
+        : baseColRule;
+
       const catCol = catalogTable?.columns.find((c) => c.name === colRule.column);
       const logicalType = catCol?.logical_type ?? 'utf8';
       const catalogLabel = (catCol?.classification_label ?? null) as ClassificationLabel | null;
@@ -5083,6 +5777,14 @@ export const handlers: HttpHandler[] = [
         catalogLabel,
         catCol?.unsupported_reason ?? null,
       );
+      if (selectedRowRule && overrideSpec) {
+        const pred = selectedRowRule.when?.trim() ?? '';
+        if (!pred) {
+          warnings.push('Row rule predicate (`when`) is empty.');
+        } else if ((pred.match(/'/g)?.length ?? 0) % 2 !== 0) {
+          warnings.push(`Invalid row rule predicate \`${pred}\`: unterminated string literal.`);
+        }
+      }
 
       const effectiveKeyName =
         colRule.action === 'tokenize' ||
@@ -6944,6 +7646,68 @@ export const handlers: HttpHandler[] = [
       throw err;
     }
   }),
+  route('get', '/notifications/smtp', ({ caller }) => {
+    requirePermission(caller, 'notifications:manage');
+    return { ...state.smtpSettings };
+  }),
+  route('put', '/notifications/smtp', async ({ request, caller }) => {
+    requirePermission(caller, 'notifications:manage');
+    const body = await jsonBody<UpdateWorkspaceSmtpSettingsRequest>(request);
+    const host = body.host?.trim() ?? '';
+    const fromAddress = body.from_address?.trim() ?? '';
+    const username = body.username?.trim() || null;
+    if (!host) throw validation('SMTP relay host must not be empty');
+    if (!Number.isInteger(body.port) || body.port < 1 || body.port > 65535) {
+      throw validation('SMTP relay port must be between 1 and 65535');
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fromAddress)) {
+      throw validation('SMTP sender address must be a valid RFC 5322 email address');
+    }
+    const nextSecretId = body.secret_id ?? null;
+    const secretChanged = nextSecretId !== (state.smtpSettings.secret_id ?? null);
+    const endpointChangedWithSecret =
+      nextSecretId !== null &&
+      (host !== state.smtpSettings.host || body.port !== state.smtpSettings.port);
+    if ((secretChanged && nextSecretId !== null) || endpointChangedWithSecret) {
+      requirePermission(caller, 'keys:manage');
+    }
+    if (nextSecretId) {
+      const secret = state.secrets.find((s) => s.id === nextSecretId);
+      if (!secret) throw notFound('secret', nextSecretId);
+      if (secret.purpose !== 'smtp_credential') {
+        throw validation(
+          caller.permissions.includes('keys:read')
+            ? `SMTP relay authentication requires an \`smtp_credential\` secret (secret \`${secret.id}\` has purpose \`${secret.purpose}\`)`
+            : 'SMTP relay authentication requires an `smtp_credential` secret',
+        );
+      }
+    }
+    state.smtpSettings = {
+      configured: true,
+      host,
+      port: body.port,
+      tls_mode: body.tls_mode ?? 'starttls',
+      from_address: fromAddress,
+      username,
+      secret_id: nextSecretId,
+      updated_at: new Date().toISOString(),
+    };
+    return { ...state.smtpSettings };
+  }),
+  route('delete', '/notifications/smtp', ({ caller }) => {
+    requirePermission(caller, 'notifications:manage');
+    state.smtpSettings = {
+      configured: false,
+      host: null,
+      port: null,
+      tls_mode: null,
+      from_address: null,
+      username: null,
+      secret_id: null,
+      updated_at: null,
+    };
+    return { ...state.smtpSettings };
+  }),
   route('get', '/notifications/channels', ({ caller }) => {
     requirePermission(caller, 'notifications:manage');
     return [...state.notificationChannels];
@@ -6956,27 +7720,61 @@ export const handlers: HttpHandler[] = [
       const body = await jsonBody<CreateNotificationChannelRequest>(request);
       const name = body.name?.trim() ?? '';
       const url = body.url?.trim() ?? '';
+      const rawRecipients = body.recipients ?? [];
       if (!name) throw validation('notification channel name must not be empty');
-      if (!url.startsWith('https://')) {
-        throw validation('notification webhook URL must use https://');
-      }
       if (!body.events || body.events.length === 0) {
         throw validation('notification channel must subscribe to at least one event');
       }
       if (state.notificationChannels.some((c) => c.name.toLowerCase() === name.toLowerCase())) {
         throw conflict(`notification channel named \`${name}\` already exists`);
       }
-      if (body.secret_id) {
-        const secret = state.secrets.find((s) => s.id === body.secret_id);
-        if (!secret) {
-          throw notFound('secret', body.secret_id);
+      const recipients: string[] = [];
+      if (body.kind === 'email') {
+        if (url) {
+          throw validation('email notification channels must not specify a webhook URL');
         }
-        if (secret.purpose !== 'webhook_signing') {
+        if (body.secret_id) {
           throw validation(
-            caller.permissions.includes('keys:read')
-              ? `webhook signing requires a \`webhook_signing\` secret (secret \`${secret.id}\` has purpose \`${secret.purpose}\`)`
-              : 'webhook signing requires a `webhook_signing` secret',
+            'email notification channels use workspace SMTP relay credentials and must not attach a webhook signing secret',
           );
+        }
+        const seen = new Set<string>();
+        for (const raw of rawRecipients) {
+          const email = raw.trim();
+          if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            throw validation(`recipient "${email}" must be a valid RFC 5322 email address`);
+          }
+          const lower = email.toLowerCase();
+          if (!seen.has(lower)) {
+            seen.add(lower);
+            recipients.push(email);
+          }
+        }
+        if (recipients.length === 0) {
+          throw validation('email notification channel must include at least one recipient');
+        }
+        if (recipients.length > 20) {
+          throw validation('email notification channel supports at most 20 recipients');
+        }
+      } else {
+        if (!url.startsWith('https://')) {
+          throw validation('notification webhook URL must use https://');
+        }
+        if (rawRecipients.length > 0) {
+          throw validation('recipients are only supported for email notification channels');
+        }
+        if (body.secret_id) {
+          const secret = state.secrets.find((s) => s.id === body.secret_id);
+          if (!secret) {
+            throw notFound('secret', body.secret_id);
+          }
+          if (secret.purpose !== 'webhook_signing') {
+            throw validation(
+              caller.permissions.includes('keys:read')
+                ? `webhook signing requires a \`webhook_signing\` secret (secret \`${secret.id}\` has purpose \`${secret.purpose}\`)`
+                : 'webhook signing requires a `webhook_signing` secret',
+            );
+          }
         }
       }
       const pipelineIds = [...new Set(body.pipeline_ids ?? [])];
@@ -6991,12 +7789,13 @@ export const handlers: HttpHandler[] = [
         id: nextMockId(MOCK_ID_KIND.notificationChannel),
         name,
         kind: body.kind,
-        url,
+        url: body.kind === 'email' ? '' : url,
+        recipients,
         events: [...new Set(body.events)],
         pipeline_ids: pipelineIds,
         environments,
         enabled: body.enabled ?? true,
-        secret_id: body.secret_id ?? null,
+        secret_id: body.kind === 'generic_webhook' ? (body.secret_id ?? null) : null,
         created_at: now,
         updated_at: now,
       };
@@ -7029,15 +7828,48 @@ export const handlers: HttpHandler[] = [
       }
       channel.name = nextName;
     }
-    if (body.kind !== undefined && body.kind !== null) {
-      channel.kind = body.kind;
-    }
-    if (body.url !== undefined && body.url !== null) {
-      const nextUrl = body.url.trim();
-      if (!nextUrl.startsWith('https://')) {
-        throw validation('notification webhook URL must use https://');
+    const nextKind = body.kind ?? channel.kind;
+    channel.kind = nextKind;
+    if (nextKind === 'email') {
+      if (body.url !== undefined && body.url !== null && body.url.trim() !== '') {
+        throw validation('email notification channels must not specify a webhook URL');
       }
-      channel.url = nextUrl;
+      channel.url = '';
+      if (body.recipients !== undefined && body.recipients !== null) {
+        const seen = new Set<string>();
+        const normalized: string[] = [];
+        for (const raw of body.recipients) {
+          const email = raw.trim();
+          if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            throw validation(`recipient "${email}" must be a valid RFC 5322 email address`);
+          }
+          const lower = email.toLowerCase();
+          if (!seen.has(lower)) {
+            seen.add(lower);
+            normalized.push(email);
+          }
+        }
+        if (normalized.length === 0) {
+          throw validation('email notification channel must include at least one recipient');
+        }
+        if (normalized.length > 20) {
+          throw validation('email notification channel supports at most 20 recipients');
+        }
+        channel.recipients = normalized;
+      }
+      channel.secret_id = null;
+    } else {
+      if (body.url !== undefined && body.url !== null) {
+        const nextUrl = body.url.trim();
+        if (!nextUrl.startsWith('https://')) {
+          throw validation('notification webhook URL must use https://');
+        }
+        channel.url = nextUrl;
+      }
+      if (body.recipients !== undefined && body.recipients !== null && body.recipients.length > 0) {
+        throw validation('recipients are only supported for email notification channels');
+      }
+      channel.recipients = [];
     }
     if (body.events !== undefined && body.events !== null) {
       if (body.events.length === 0) {
@@ -7060,7 +7892,7 @@ export const handlers: HttpHandler[] = [
     if (body.enabled !== undefined && body.enabled !== null) {
       channel.enabled = body.enabled;
     }
-    if (body.secret_id !== undefined) {
+    if (nextKind !== 'email' && body.secret_id !== undefined) {
       if (body.secret_id !== null) {
         const secret = state.secrets.find((s) => s.id === body.secret_id);
         if (!secret) {
@@ -7107,6 +7939,8 @@ export const handlers: HttpHandler[] = [
     const deliveryId = nextMockId(MOCK_ID_KIND.notificationDelivery);
     const eventId = nextMockId(MOCK_ID_KIND.audit);
     const eventKind = channel.events[0] ?? 'run_failed';
+    const isEmail = channel.kind === 'email';
+    const smtpUnconfigured = isEmail && !state.smtpSettings.configured;
     const delivery: NotificationDelivery = {
       id: deliveryId,
       channel_id: channel.id,
@@ -7114,10 +7948,10 @@ export const handlers: HttpHandler[] = [
       channel_kind: channel.kind,
       event_id: eventId,
       event_kind: eventKind,
-      status: 'delivered',
-      http_status: 200,
+      status: smtpUnconfigured ? 'failed' : 'delivered',
+      http_status: smtpUnconfigured ? null : isEmail ? 250 : 200,
       attempts: 1,
-      error_detail: null,
+      error_detail: smtpUnconfigured ? 'workspace SMTP relay is not configured' : null,
       request_payload_preview: JSON.stringify({
         delivery_id: deliveryId,
         event_id: eventId,
@@ -7127,7 +7961,11 @@ export const handlers: HttpHandler[] = [
         summary: `Test notification for channel "${channel.name}" from unbak Governance Console`,
         is_test: true,
       }),
-      response_body_snippet: '{"ok":true}',
+      response_body_snippet: smtpUnconfigured
+        ? null
+        : isEmail
+          ? '250 2.0.0 OK queued'
+          : '{"ok":true}',
       replayed_from_delivery_id: null,
       is_test: true,
       attempted_at: new Date().toISOString(),
@@ -7138,8 +7976,8 @@ export const handlers: HttpHandler[] = [
       resourceKind: 'notification_delivery',
       resourceId: delivery.id,
       parentId: channel.id,
-      summary: `Notification delivery ${delivery.id} (delivered) recorded for channel ${channel.id}`,
-      severity: 'success',
+      summary: `Notification delivery ${delivery.id} (${delivery.status}) recorded for channel ${channel.id}`,
+      severity: smtpUnconfigured ? 'warning' : 'success',
     });
     return delivery;
   }),
@@ -7161,6 +7999,8 @@ export const handlers: HttpHandler[] = [
     const channel = state.notificationChannels.find((c) => c.id === original.channel_id);
     if (!channel) throw notFound('notification_channel', original.channel_id);
     const deliveryId = nextMockId(MOCK_ID_KIND.notificationDelivery);
+    const isEmail = channel.kind === 'email';
+    const smtpUnconfigured = isEmail && !state.smtpSettings.configured;
     const replayed: NotificationDelivery = {
       id: deliveryId,
       channel_id: channel.id,
@@ -7168,12 +8008,16 @@ export const handlers: HttpHandler[] = [
       channel_kind: channel.kind,
       event_id: original.event_id,
       event_kind: original.event_kind,
-      status: 'delivered',
-      http_status: 200,
+      status: smtpUnconfigured ? 'failed' : 'delivered',
+      http_status: smtpUnconfigured ? null : isEmail ? 250 : 200,
       attempts: 1,
-      error_detail: null,
+      error_detail: smtpUnconfigured ? 'workspace SMTP relay is not configured' : null,
       request_payload_preview: original.request_payload_preview ?? null,
-      response_body_snippet: '{"status":"accepted","replayed":true}',
+      response_body_snippet: smtpUnconfigured
+        ? null
+        : isEmail
+          ? '250 2.0.0 OK replayed'
+          : '{"status":"accepted","replayed":true}',
       replayed_from_delivery_id: original.id,
       is_test: original.is_test,
       attempted_at: new Date().toISOString(),
@@ -7184,8 +8028,8 @@ export const handlers: HttpHandler[] = [
       resourceKind: 'notification_delivery',
       resourceId: replayed.id,
       parentId: channel.id,
-      summary: `Notification delivery ${replayed.id} (delivered) recorded for channel ${channel.id}`,
-      severity: 'success',
+      summary: `Notification delivery ${replayed.id} (${replayed.status}) recorded for channel ${channel.id}`,
+      severity: smtpUnconfigured ? 'warning' : 'success',
     });
     return replayed;
   }),
