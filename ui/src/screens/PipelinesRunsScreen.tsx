@@ -1890,6 +1890,28 @@ function serializeScheduleTimezone(mode: ScheduleMode, timezone: string): string
   return !trimmed || trimmed === 'UTC' ? null : trimmed;
 }
 
+function validateScheduleCron(
+  mode: ScheduleMode,
+  cron: string,
+  timezone: string,
+  options?: { allowEmptyCron?: boolean },
+): {
+  trimmedCron: string;
+  validation: ReturnType<typeof validateCronExpression> | null;
+  cronError: string | null;
+  isCronInvalid: boolean;
+} {
+  const trimmedCron = mode === 'manual' ? '' : cron.trim();
+  const validation =
+    mode !== 'manual' && trimmedCron
+      ? validateCronExpression(trimmedCron, undefined, timezone)
+      : null;
+  const cronError = validation !== null && !validation.valid ? validation.error : null;
+  const isCronInvalid =
+    (!options?.allowEmptyCron && mode === 'cron' && trimmedCron === '') || cronError !== null;
+  return { trimmedCron, validation, cronError, isCronInvalid };
+}
+
 const SCHEDULE_MODE_TABS: readonly TabItem<ScheduleMode>[] = [
   { id: 'manual', label: 'Manual' },
   { id: 'scheduled', label: 'Scheduled' },
@@ -1915,12 +1937,7 @@ function ScheduleEditorFields({
   onCronChange: (nextCron: string) => void;
   onTimezoneChange: (nextTimezone: string) => void;
 }) {
-  const trimmedCron = cron.trim();
-  const validation =
-    mode !== 'manual' && trimmedCron
-      ? validateCronExpression(trimmedCron, undefined, timezone)
-      : null;
-  const cronError = validation !== null && !validation.valid ? validation.error : null;
+  const { trimmedCron, validation, cronError } = validateScheduleCron(mode, cron, timezone);
   const tzOptions = getTimeZoneOptions(timezone);
   const selectedPreset = findSchedulePreset(trimmedCron);
 
@@ -2115,14 +2132,11 @@ function ClonePipelineModal({
       : (approvedVersions[0]?.version ??
         (source && policyId === source.policy_id ? source.policy_version : null));
 
-  const trimmedCron = scheduleMode === 'manual' ? '' : scheduleCron.trim();
-  const cronValidation =
-    scheduleMode !== 'manual' && trimmedCron
-      ? validateCronExpression(trimmedCron, undefined, scheduleTimezone)
-      : null;
-  const isCronInvalid =
-    (scheduleMode === 'cron' && trimmedCron === '') ||
-    (cronValidation !== null && !cronValidation.valid);
+  const { trimmedCron, isCronInvalid } = validateScheduleCron(
+    scheduleMode,
+    scheduleCron,
+    scheduleTimezone,
+  );
   const effectiveEnabled = trimmedCron !== '' && scheduleEnabled;
 
   if (!source) return null;
@@ -2378,14 +2392,11 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
         },
       ];
 
-  const trimmedCron = scheduleMode === 'manual' ? '' : scheduleCron.trim();
-  const cronValidation =
-    scheduleMode !== 'manual' && trimmedCron
-      ? validateCronExpression(trimmedCron, undefined, scheduleTimezone)
-      : null;
-  const isCronInvalid =
-    (scheduleMode === 'cron' && trimmedCron === '') ||
-    (cronValidation !== null && !cronValidation.valid);
+  const { trimmedCron, isCronInvalid } = validateScheduleCron(
+    scheduleMode,
+    scheduleCron,
+    scheduleTimezone,
+  );
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -2567,12 +2578,12 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   );
   const [error, setError] = useState<string | null>(null);
 
-  const trimmedCron = mode === 'manual' ? '' : cronInput.trim();
-  const validation =
-    mode !== 'manual' && trimmedCron
-      ? validateCronExpression(trimmedCron, undefined, timezone)
-      : null;
-  const cronError = validation && !validation.valid ? validation.error : null;
+  const { trimmedCron, cronError, isCronInvalid } = validateScheduleCron(
+    mode,
+    cronInput,
+    timezone,
+    { allowEmptyCron: true },
+  );
   const effectiveEnabled = trimmedCron !== '' && enabled;
   const cronFieldId = `inline-schedule-cron-${pipeline.id}`;
 
@@ -2596,7 +2607,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     }
   }
 
-  const canSave = (trimmedCron === '' || Boolean(validation?.valid)) && guardrailError === null;
+  const canSave = !isCronInvalid && guardrailError === null;
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -2819,14 +2830,7 @@ function CreatePipelineForm({
     !approvedVersionsQuery.error &&
     approvedVersions.length === 0;
 
-  const trimmedCron = scheduleMode === 'manual' ? '' : cron.trim();
-  const cronValidation =
-    scheduleMode !== 'manual' && trimmedCron
-      ? validateCronExpression(trimmedCron, undefined, scheduleTimezone)
-      : null;
-  const isCronInvalid =
-    (scheduleMode === 'cron' && trimmedCron === '') ||
-    (cronValidation !== null && !cronValidation.valid);
+  const { trimmedCron, isCronInvalid } = validateScheduleCron(scheduleMode, cron, scheduleTimezone);
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
