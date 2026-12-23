@@ -2840,31 +2840,16 @@ pub fn validate_transform_params(
                 }
             }
 
-            if environment == Some(PolicyEnvironment::LowerEnv) {
-                match effective_label {
-                    Some(
-                        ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi,
-                    ) if sub.action == ColumnAction::Keep => {
-                        return Err(ServerError::Validation(format!(
-                            "lower-env policy forbids `keep` sub-rule in `{}` on {} {sub_desc}",
-                            action.as_str(),
-                            effective_label.map_or("phi", ClassificationLabel::as_str)
-                        )));
-                    }
-                    Some(ClassificationLabel::Secret)
-                        if is_lower_env_action_forbidden(
-                            ClassificationLabel::Secret,
-                            sub.action,
-                        ) =>
-                    {
-                        return Err(ServerError::Validation(format!(
-                            "lower-env policy forbids `{}` sub-rule in `{}` on secret {sub_desc}",
-                            sub.action.as_str(),
-                            action.as_str()
-                        )));
-                    }
-                    _ => {}
-                }
+            if environment == Some(PolicyEnvironment::LowerEnv)
+                && let Some(label) = effective_label
+                && is_lower_env_action_forbidden(label, sub.action)
+            {
+                return Err(ServerError::Validation(format!(
+                    "lower-env policy forbids `{}` sub-rule in `{}` on {} {sub_desc}",
+                    sub.action.as_str(),
+                    action.as_str(),
+                    label.as_str()
+                )));
             }
 
             if let Some(sub_params) = sub.transform_params.as_deref() {
@@ -6556,5 +6541,104 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn lower_env_semi_structured_forbids_cast_and_generalize_on_phi_direct_and_free_text() {
+        use crate::models::{LogicalTypeParam, PathRuleParam, TransformParams};
+        use unbak_policy::GeneralizeMode;
+
+        let forbidden_sub_rules = [
+            (
+                ColumnAction::Cast,
+                Some(Box::new(TransformParams {
+                    target_type: Some(LogicalTypeParam::Utf8),
+                    ..Default::default()
+                })),
+            ),
+            (
+                ColumnAction::Generalize,
+                Some(Box::new(TransformParams {
+                    mode: Some(GeneralizeMode::YearOnly),
+                    ..Default::default()
+                })),
+            ),
+        ];
+        let protected_labels = [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+        ];
+        let allowed_lower_env_labels = [
+            ClassificationLabel::PhiQuasi,
+            ClassificationLabel::Pii,
+            ClassificationLabel::Confidential,
+            ClassificationLabel::Public,
+        ];
+
+        for (parent_action, path) in [
+            (ColumnAction::JsonMask, "$.patient.ssn"),
+            (ColumnAction::XmlMask, "/record/patient/ssn"),
+        ] {
+            for (sub_action, sub_params) in &forbidden_sub_rules {
+                let params = TransformParams {
+                    path_rules: Some(vec![
+                        PathRuleParam {
+                            path: path.to_owned(),
+                            action: ColumnAction::Null,
+                            key_name: None,
+                            transform_params: None,
+                        },
+                        PathRuleParam {
+                            path: path.to_owned(),
+                            action: *sub_action,
+                            key_name: None,
+                            transform_params: sub_params.clone(),
+                        },
+                    ]),
+                    on_parse_error: Some(ParseErrorFallback::Null),
+                    ..Default::default()
+                };
+
+                for label in protected_labels {
+                    let err = validate_transform_params(
+                        parent_action,
+                        &params,
+                        Some(PolicyEnvironment::LowerEnv),
+                        Some(label),
+                        "column `dbo.patients.payload`",
+                    )
+                    .expect_err("lower-env must reject forbidden semi-structured sub-rule");
+                    let msg = err.to_string();
+                    assert!(
+                        msg.contains(sub_action.as_str())
+                            && msg.contains(parent_action.as_str())
+                            && msg.contains(label.as_str())
+                            && msg.contains("path_rules[1]"),
+                        "unexpected validation error message: {msg}"
+                    );
+
+                    // prod-analytics continues to allow cast and generalize sub-rules.
+                    validate_transform_params(
+                        parent_action,
+                        &params,
+                        Some(PolicyEnvironment::ProdAnalytics),
+                        Some(label),
+                        "column `dbo.patients.payload`",
+                    )
+                    .expect("prod-analytics allows cast/generalize sub-rules");
+                }
+
+                for label in allowed_lower_env_labels {
+                    validate_transform_params(
+                        parent_action,
+                        &params,
+                        Some(PolicyEnvironment::LowerEnv),
+                        Some(label),
+                        "column `dbo.patients.payload`",
+                    )
+                    .expect("lower-env allows cast/generalize sub-rules on non-direct-PHI labels");
+                }
+            }
+        }
     }
 }

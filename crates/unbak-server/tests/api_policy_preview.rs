@@ -896,3 +896,231 @@ async fn store_load_policy_preview_context_enforces_rbac_and_deterministic_sugge
     let resp: PolicyPreviewResponse = serde_json::from_value(body).expect("parse resp");
     assert_eq!(resp.columns[0].samples[0].input, "MRN-HIGH-0001");
 }
+
+#[tokio::test]
+async fn lower_env_semi_structured_cast_and_generalize_rejected_on_version_and_warned_on_preview() {
+    let h = setup_harness().await;
+
+    // Fetch connection_id and sink_id from the lower-env policy to create a prod-analytics policy.
+    let (pol_status, pol_list) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/policies",
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(pol_status, StatusCode::OK, "list policies: {pol_list}");
+    let pol_body = pol_list
+        .as_array()
+        .expect("policies array")
+        .iter()
+        .find(|p| p["id"] == json!(h.policy_id))
+        .expect("lower-env policy in list");
+    let conn_id: Uuid = serde_json::from_value(pol_body["connection_id"].clone()).expect("conn_id");
+    let sink_id: Uuid = serde_json::from_value(pol_body["sink_id"].clone()).expect("sink_id");
+
+    let (prod_status, prod_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "Prod-Analytics Semi-Structured Policy",
+            "description": "Synthetic prod-analytics policy",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "prod-analytics",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(
+        prod_status,
+        StatusCode::CREATED,
+        "create prod policy: {prod_body}"
+    );
+    let prod_policy_id: Uuid =
+        serde_json::from_value(prod_body["id"].clone()).expect("prod_policy_id");
+
+    let lower_versions_uri = format!("/api/policies/{}/versions", h.policy_id);
+    let lower_preview_uri = format!("/api/policies/{}/preview", h.policy_id);
+    let prod_versions_uri = format!("/api/policies/{prod_policy_id}/versions");
+
+    let cases = [
+        (
+            "json_mask",
+            "$.patient.ssn",
+            "cast",
+            json!({ "target_type": "utf8" }),
+        ),
+        (
+            "json_mask",
+            "$.patient.dob",
+            "generalize",
+            json!({ "mode": "year_only" }),
+        ),
+        (
+            "xml_mask",
+            "/record/patient/ssn",
+            "cast",
+            json!({ "target_type": "utf8" }),
+        ),
+        (
+            "xml_mask",
+            "/record/patient/dob",
+            "generalize",
+            json!({ "mode": "year_only" }),
+        ),
+    ];
+
+    for (parent_action, path, sub_action, sub_params) in cases {
+        for classification in ["phi.direct", "free_text_possible_phi"] {
+            let table_rule = json!({
+                "schema_name": "dbo",
+                "table_name": "patients",
+                "entity_type": null,
+                "entity_key_column": null,
+                "columns": [{
+                    "column": "payload",
+                    "classification": classification,
+                    "action": parent_action,
+                    "entity_type": null,
+                    "key_name": null,
+                    "transform_params": {
+                        "path_rules": [{
+                            "path": path,
+                            "action": sub_action,
+                            "transform_params": sub_params
+                        }],
+                        "on_parse_error": "null"
+                    }
+                }]
+            });
+
+            // Lower-env version creation must fail with HTTP 422.
+            let (ver_status, ver_body) = send_json(
+                &h.app,
+                Method::POST,
+                &lower_versions_uri,
+                Some(&h.steward_tok),
+                Some(json!({ "definition": { "tables": [table_rule.clone()] } })),
+            )
+            .await;
+            assert_eq!(
+                ver_status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "expected 422 for {parent_action}/{sub_action} on {classification}, got {ver_body}"
+            );
+            let err_text = ver_body.to_string();
+            assert!(
+                err_text.contains(sub_action)
+                    && err_text.contains(parent_action)
+                    && err_text.contains(classification)
+                    && err_text.contains("path_rules[0]"),
+                "unexpected 422 body: {err_text}"
+            );
+
+            // Lower-env preview must surface PolicyCompiler LowerEnvKeepForbidden warning.
+            let (prev_status, prev_body) = send_json(
+                &h.app,
+                Method::POST,
+                &lower_preview_uri,
+                Some(&h.steward_tok),
+                Some(json!({ "table_rule": table_rule })),
+            )
+            .await;
+            assert_eq!(
+                prev_status,
+                StatusCode::OK,
+                "preview should succeed with warnings: {prev_body}"
+            );
+            let resp: PolicyPreviewResponse =
+                serde_json::from_value(prev_body).expect("parse preview resp");
+            assert!(
+                !resp.columns[0].warnings.is_empty(),
+                "expected non-empty preview warnings for {parent_action}/{sub_action} on {classification}"
+            );
+            assert!(
+                resp.columns[0]
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("lower-env")),
+                "expected lower-env warning, got {:?}",
+                resp.columns[0].warnings
+            );
+        }
+
+        // phi.quasi in lower-env remains allowed.
+        let quasi_table_rule = json!({
+            "schema_name": "dbo",
+            "table_name": "patients",
+            "entity_type": null,
+            "entity_key_column": null,
+            "columns": [{
+                "column": "payload",
+                "classification": "phi.quasi",
+                "action": parent_action,
+                "entity_type": null,
+                "key_name": null,
+                "transform_params": {
+                    "path_rules": [{
+                        "path": path,
+                        "action": sub_action,
+                        "transform_params": sub_params
+                    }],
+                    "on_parse_error": "null"
+                }
+            }]
+        });
+        let (quasi_status, quasi_body) = send_json(
+            &h.app,
+            Method::POST,
+            &lower_versions_uri,
+            Some(&h.steward_tok),
+            Some(json!({ "definition": { "tables": [quasi_table_rule] } })),
+        )
+        .await;
+        assert_eq!(
+            quasi_status,
+            StatusCode::CREATED,
+            "phi.quasi should be allowed in lower-env for {parent_action}/{sub_action}: {quasi_body}"
+        );
+
+        // prod-analytics remains allowed even on phi.direct.
+        let prod_table_rule = json!({
+            "schema_name": "dbo",
+            "table_name": "patients",
+            "entity_type": null,
+            "entity_key_column": null,
+            "columns": [{
+                "column": "payload",
+                "classification": "phi.direct",
+                "action": parent_action,
+                "entity_type": null,
+                "key_name": null,
+                "transform_params": {
+                    "path_rules": [{
+                        "path": path,
+                        "action": sub_action,
+                        "transform_params": sub_params
+                    }],
+                    "on_parse_error": "null"
+                }
+            }]
+        });
+        let (prod_ver_status, prod_ver_body) = send_json(
+            &h.app,
+            Method::POST,
+            &prod_versions_uri,
+            Some(&h.steward_tok),
+            Some(json!({ "definition": { "tables": [prod_table_rule] } })),
+        )
+        .await;
+        assert_eq!(
+            prod_ver_status,
+            StatusCode::CREATED,
+            "prod-analytics should allow {parent_action}/{sub_action} on phi.direct: {prod_ver_body}"
+        );
+    }
+}

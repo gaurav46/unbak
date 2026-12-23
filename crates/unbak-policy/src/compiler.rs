@@ -602,7 +602,7 @@ fn is_lower_env_semi_structured_forbidden(
                 return true;
             }
             path_rules.iter().any(|pr| match pr.rule.as_ref() {
-                ColumnRule::Keep => true,
+                ColumnRule::Keep | ColumnRule::Cast(_) | ColumnRule::Generalize { .. } => true,
                 ColumnRule::Redact { keep_last, .. } => {
                     *keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
                 }
@@ -1504,5 +1504,96 @@ mod semi_structured_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn enforces_lower_env_semi_structured_cast_and_generalize_guardrails() {
+        let forbidden_sub_rules = [
+            ColumnRule::Cast(LogicalType::Utf8),
+            ColumnRule::Generalize {
+                mode: GeneralizeMode::YearOnly,
+            },
+        ];
+        let protected_labels = [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+        ];
+        let allowed_lower_env_labels = [
+            ClassificationLabel::PhiQuasi,
+            ClassificationLabel::Pii,
+            ClassificationLabel::Confidential,
+            ClassificationLabel::Public,
+        ];
+
+        for sub_rule in &forbidden_sub_rules {
+            let cases = [
+                (
+                    "payload",
+                    "jsonb",
+                    ColumnRule::JsonMask {
+                        path_rules: vec![PathMaskRule {
+                            path: "$.patient.ssn".to_owned(),
+                            rule: Box::new(sub_rule.clone()),
+                        }],
+                        on_parse_error: ParseErrorFallback::Null,
+                    },
+                ),
+                (
+                    "doc",
+                    "xml",
+                    ColumnRule::XmlMask {
+                        path_rules: vec![PathMaskRule {
+                            path: "/record/patient/ssn".to_owned(),
+                            rule: Box::new(sub_rule.clone()),
+                        }],
+                        on_parse_error: ParseErrorFallback::Null,
+                    },
+                ),
+            ];
+
+            for (col_name, native_type, rule) in &cases {
+                for label in protected_labels {
+                    let err = compile_rule(
+                        EnvironmentTag::LowerEnv,
+                        label,
+                        col_name,
+                        native_type,
+                        rule.clone(),
+                    )
+                    .expect_err("lower-env must reject cast/generalize sub-rule on protected PHI");
+                    assert!(
+                        matches!(
+                            err,
+                            PolicyError::LowerEnvKeepForbidden {
+                                label: err_label,
+                                ..
+                            } if err_label == label
+                        ),
+                        "expected LowerEnvKeepForbidden for {label:?}, got {err:?}"
+                    );
+
+                    // prod-analytics continues to allow cast/generalize sub-rules.
+                    compile_rule(
+                        EnvironmentTag::ProdAnalytics,
+                        label,
+                        col_name,
+                        native_type,
+                        rule.clone(),
+                    )
+                    .expect("prod-analytics allows cast/generalize sub-rule");
+                }
+
+                for label in allowed_lower_env_labels {
+                    compile_rule(
+                        EnvironmentTag::LowerEnv,
+                        label,
+                        col_name,
+                        native_type,
+                        rule.clone(),
+                    )
+                    .expect("lower-env allows cast/generalize sub-rule on non-direct-PHI labels");
+                }
+            }
+        }
     }
 }
