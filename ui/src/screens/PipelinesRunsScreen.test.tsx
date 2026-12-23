@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { setRunPollIntervalMs } from '../api/hooks';
 import type { Pipeline, Run } from '../api/types';
+import { publishMockRealtimePacket } from '../lib/realtime/mockRealtimeBus';
 import { PIPELINE_CLAIMS, PIPELINE_CLINICAL, POLICY_CLINICAL, POLICY_PROD } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -3768,6 +3769,533 @@ describe('PipelinesRunsScreen', () => {
     resolveFilteredLogs!();
     expect(await within(runArticle).findByText('Matched sink-error entry')).toBeInTheDocument();
     expect(within(runArticle).queryByText('Appended page 2 log line')).not.toBeInTheDocument();
+  });
+
+  it('derives tail cursor on active runs after next_cursor is null, preserves rows on empty tail checks, and loads newly emitted logs', async () => {
+    const user = userEvent.setup({ delay: null });
+    const runId = '00000000-0000-4000-800c-000000000903';
+    const activeRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'running',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000101',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: { kind: 'full_table' },
+          status: 'leased',
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          attempts: 1,
+          max_attempts: 3,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+      ],
+      rows_in: 120,
+      rows_out: 120,
+      bytes_written: 8192,
+      partitions_completed: 0,
+      partitions_total: 1,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T02:00:00Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage-903',
+    };
+
+    const cursorsRequested: Array<string | null> = [];
+    let emitThirdLine = false;
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([activeRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(activeRun)),
+      http.get(`${API_BASE}/runs/${runId}/logs`, ({ request }) => {
+        const url = new URL(request.url);
+        const cursor = url.searchParams.get('cursor');
+        cursorsRequested.push(cursor);
+
+        if (cursor === '1') {
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 2,
+                timestamp: '2026-12-06T02:00:05Z',
+                level: 'info',
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                message: 'Active run page 2 tail line',
+              },
+            ],
+            total_retained: 2,
+            total_matching: 2,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: null,
+            available_partitions: ['dbo.Patients#0'],
+            available_attempts: [1],
+          });
+        }
+
+        if (cursor === '2') {
+          if (!emitThirdLine) {
+            return HttpResponse.json({
+              run_id: runId,
+              entries: [],
+              total_retained: 2,
+              total_matching: 2,
+              dropped_count: 0,
+              truncated: false,
+              next_cursor: null,
+              available_partitions: ['dbo.Patients#0'],
+              available_attempts: [1],
+            });
+          }
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 3,
+                timestamp: '2026-12-06T02:00:10Z',
+                level: 'info',
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                message: 'Newly emitted tail line seq 3',
+              },
+            ],
+            total_retained: 3,
+            total_matching: 3,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: null,
+            available_partitions: ['dbo.Patients#0'],
+            available_attempts: [1],
+          });
+        }
+
+        return HttpResponse.json({
+          run_id: runId,
+          entries: [
+            {
+              seq: 1,
+              timestamp: '2026-12-06T02:00:00Z',
+              level: 'info',
+              partition_id: 'dbo.Patients#0',
+              attempt: 1,
+              message: 'Active run initial line',
+            },
+          ],
+          total_retained: emitThirdLine ? 3 : 2,
+          total_matching: emitThirdLine ? 3 : 2,
+          dropped_count: 0,
+          truncated: false,
+          next_cursor: 1,
+          available_partitions: ['dbo.Patients#0'],
+          available_attempts: [1],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    const runArticle = await screen.findByRole('article', { name: `Run ${runId}` });
+    await user.click(within(runArticle).getByRole('tab', { name: /^job log$/i }));
+
+    expect(await within(runArticle).findByText('Active run initial line')).toBeInTheDocument();
+    expect(within(runArticle).getByText('Showing 1 of 2 lines · Active run')).toBeInTheDocument();
+
+    // Load page 2; server returns next_cursor: null at the current tail.
+    await user.click(within(runArticle).getByRole('button', { name: /^load more logs$/i }));
+    expect(await within(runArticle).findByText('Active run page 2 tail line')).toBeInTheDocument();
+
+    // At the current tail of an active run, the action remains available as "Check for newer logs".
+    const checkTailBtn = within(runArticle).getByRole('button', {
+      name: /^check for newer logs$/i,
+    });
+    await user.click(checkTailBtn);
+
+    // Empty tail check keeps existing entries intact and shows a brief status note.
+    expect(await within(runArticle).findByText('No newer log lines yet.')).toBeInTheDocument();
+    expect(within(runArticle).getByText('Active run initial line')).toBeInTheDocument();
+    expect(within(runArticle).getByText('Active run page 2 tail line')).toBeInTheDocument();
+    expect(cursorsRequested).toContain('2');
+
+    // Once a new tail entry is emitted, checking again appends seq 3 and clears the empty note.
+    emitThirdLine = true;
+    await user.click(within(runArticle).getByRole('button', { name: /^check for newer logs$/i }));
+    expect(
+      await within(runArticle).findByText('Newly emitted tail line seq 3'),
+    ).toBeInTheDocument();
+    expect(within(runArticle).queryByText('No newer log lines yet.')).not.toBeInTheDocument();
+  });
+
+  it('switches back to Load more logs when page-one total_matching grows after active tail next_cursor was null', async () => {
+    const user = userEvent.setup({ delay: null });
+    const runId = '00000000-0000-4000-800c-000000000904';
+    const activeRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'running',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000102',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: { kind: 'full_table' },
+          status: 'leased',
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          attempts: 1,
+          max_attempts: 3,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+      ],
+      rows_in: 120,
+      rows_out: 120,
+      bytes_written: 8192,
+      partitions_completed: 0,
+      partitions_total: 1,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T02:00:00Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage-904',
+    };
+
+    let pageOneTotal = 2;
+    const cursorsRequested: Array<string | null> = [];
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([activeRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(activeRun)),
+      http.get(`${API_BASE}/runs/${runId}/logs`, ({ request }) => {
+        const url = new URL(request.url);
+        const cursor = url.searchParams.get('cursor');
+        cursorsRequested.push(cursor);
+
+        if (cursor === '1') {
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 2,
+                timestamp: '2026-12-06T02:00:05Z',
+                level: 'info',
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                message: 'Loaded tail line seq 2',
+              },
+            ],
+            total_retained: 2,
+            total_matching: 2,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: null,
+            available_partitions: ['dbo.Patients#0'],
+            available_attempts: [1],
+          });
+        }
+
+        if (cursor === '2') {
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 3,
+                timestamp: '2026-12-06T02:00:12Z',
+                level: 'info',
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                message: 'Loaded newly polled line seq 3',
+              },
+            ],
+            total_retained: 3,
+            total_matching: 3,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: null,
+            available_partitions: ['dbo.Patients#0'],
+            available_attempts: [1],
+          });
+        }
+
+        return HttpResponse.json({
+          run_id: runId,
+          entries: [
+            {
+              seq: 1,
+              timestamp: '2026-12-06T02:00:00Z',
+              level: 'info',
+              partition_id: 'dbo.Patients#0',
+              attempt: 1,
+              message: 'Page one line seq 1',
+            },
+          ],
+          total_retained: pageOneTotal,
+          total_matching: pageOneTotal,
+          dropped_count: 0,
+          truncated: false,
+          next_cursor: 1,
+          available_partitions: ['dbo.Patients#0'],
+          available_attempts: [1],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    const runArticle = await screen.findByRole('article', { name: `Run ${runId}` });
+    await user.click(within(runArticle).getByRole('tab', { name: /^job log$/i }));
+
+    expect(await within(runArticle).findByText('Page one line seq 1')).toBeInTheDocument();
+    await user.click(within(runArticle).getByRole('button', { name: /^load more logs$/i }));
+    expect(await within(runArticle).findByText('Loaded tail line seq 2')).toBeInTheDocument();
+
+    // Simulate a realtime run_updated invalidation refetching page one with total_matching = 3.
+    pageOneTotal = 3;
+    act(() => {
+      publishMockRealtimePacket({
+        event: {
+          id: '00000000-0000-4000-800e-000000000904',
+          seq: 101,
+          kind: 'run_updated',
+          resource_id: runId,
+          resource_kind: 'run',
+          screen: 'pipelines',
+          severity: 'info',
+          actor_id: null,
+          actor_username: 'worker-01',
+          actor_role: 'worker',
+          summary: 'Run updated with new logs',
+          occurred_at: '2026-12-06T02:00:12Z',
+        },
+      });
+    });
+
+    const loadMoreBtn = await within(runArticle).findByRole('button', {
+      name: /^load more logs$/i,
+    });
+    expect(within(runArticle).getByText('Showing 2 of 3 lines · Active run')).toBeInTheDocument();
+
+    await user.click(loadMoreBtn);
+    expect(
+      await within(runArticle).findByText('Loaded newly polled line seq 3'),
+    ).toBeInTheDocument();
+    expect(cursorsRequested).toContain('2');
+  });
+
+  it('keeps Check for newer logs available on truncated active runs where total_matching plateaus', async () => {
+    const user = userEvent.setup({ delay: null });
+    const runId = '00000000-0000-4000-800c-000000000905';
+    const activeRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'running',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000103',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: { kind: 'full_table' },
+          status: 'leased',
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          attempts: 1,
+          max_attempts: 3,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+      ],
+      rows_in: 500,
+      rows_out: 500,
+      bytes_written: 16384,
+      partitions_completed: 0,
+      partitions_total: 1,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T02:00:00Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage-905',
+    };
+
+    const cursorsRequested: Array<string | null> = [];
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([activeRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(activeRun)),
+      http.get(`${API_BASE}/runs/${runId}/logs`, ({ request }) => {
+        const url = new URL(request.url);
+        const cursor = url.searchParams.get('cursor');
+        cursorsRequested.push(cursor);
+
+        if (cursor === '7') {
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 8,
+                timestamp: '2026-12-06T02:02:00Z',
+                level: 'warn',
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                message: 'Post-eviction tail line seq 8',
+              },
+            ],
+            total_retained: 2,
+            total_matching: 2,
+            dropped_count: 6,
+            truncated: true,
+            next_cursor: null,
+            available_partitions: ['dbo.Patients#0'],
+            available_attempts: [1],
+          });
+        }
+
+        return HttpResponse.json({
+          run_id: runId,
+          entries: [
+            {
+              seq: 6,
+              timestamp: '2026-12-06T02:01:00Z',
+              level: 'info',
+              partition_id: 'dbo.Patients#0',
+              attempt: 1,
+              message: 'Retained window line seq 6',
+            },
+            {
+              seq: 7,
+              timestamp: '2026-12-06T02:01:30Z',
+              level: 'info',
+              partition_id: 'dbo.Patients#0',
+              attempt: 1,
+              message: 'Retained window line seq 7',
+            },
+          ],
+          total_retained: 2,
+          total_matching: 2,
+          dropped_count: 5,
+          truncated: true,
+          next_cursor: null,
+          available_partitions: ['dbo.Patients#0'],
+          available_attempts: [1],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    const runArticle = await screen.findByRole('article', { name: `Run ${runId}` });
+    await user.click(within(runArticle).getByRole('tab', { name: /^job log$/i }));
+
+    expect(await within(runArticle).findByText('Retained window line seq 7')).toBeInTheDocument();
+    const checkNewerBtn = within(runArticle).getByRole('button', {
+      name: /^check for newer logs$/i,
+    });
+    await user.click(checkNewerBtn);
+
+    expect(
+      await within(runArticle).findByText('Post-eviction tail line seq 8'),
+    ).toBeInTheDocument();
+    expect(cursorsRequested).toContain('7');
+  });
+
+  it('keeps pagination button hidden at the tail of completed runs', async () => {
+    const user = userEvent.setup({ delay: null });
+    const runId = '00000000-0000-4000-800c-000000000906';
+    const completedRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'committed',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000104',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: { kind: 'full_table' },
+          status: 'completed',
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          attempts: 1,
+          max_attempts: 3,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+      ],
+      rows_in: 100,
+      rows_out: 100,
+      bytes_written: 4096,
+      partitions_completed: 1,
+      partitions_total: 1,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T02:00:00Z',
+      finished_at: '2026-12-06T02:01:00Z',
+      commit_id: 'commit-906',
+      stage_id: 'stage-906',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([completedRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(completedRun)),
+      http.get(`${API_BASE}/runs/${runId}/logs`, () =>
+        HttpResponse.json({
+          run_id: runId,
+          entries: [
+            {
+              seq: 1,
+              timestamp: '2026-12-06T02:00:00Z',
+              level: 'info',
+              partition_id: 'dbo.Patients#0',
+              attempt: 1,
+              message: 'Completed run final log line',
+            },
+          ],
+          total_retained: 1,
+          total_matching: 1,
+          dropped_count: 0,
+          truncated: false,
+          next_cursor: null,
+          available_partitions: ['dbo.Patients#0'],
+          available_attempts: [1],
+        }),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    const runArticle = await screen.findByRole('article', { name: `Run ${runId}` });
+    await user.click(within(runArticle).getByRole('tab', { name: /^job log$/i }));
+
+    expect(await within(runArticle).findByText('Completed run final log line')).toBeInTheDocument();
+    expect(
+      within(runArticle).queryByRole('button', { name: /load more logs|check for newer logs/i }),
+    ).not.toBeInTheDocument();
   });
 
   it('shows read-only target mode and updates Schema-drift gate in place from EditPipelineForm', async () => {
