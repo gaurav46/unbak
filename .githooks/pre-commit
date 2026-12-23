@@ -68,6 +68,7 @@ while IFS= read -r -d '' path; do
         | docs/deck/source/slides/*.html \
         | deploy/docker-compose.yml \
         | deploy/helm/unbak/values.yaml \
+        | deploy/helm/unbak/templates/NOTES.txt \
         | rust-toolchain.toml \
         | docs/api/openapi.json \
         | *.md)

@@ -1,6 +1,6 @@
 //! Synthetic selective-planning latency benchmark.
 //!
-//! Measures `locate_chunk_via_seek_index` and `AllocationIndex::chunks_for_extent_range` on a
+//! Measures `locate_chunk_via_seek_index` and `AllocationIndex::chunks_for_extent_range_cancellable` on a
 //! synthetic `MSSQLBAK` v2 container with 50,000 `0x2c` seek-index entries and 10,000 pages.
 //!
 //! Run with:
@@ -106,11 +106,13 @@ fn main() {
     let locate_elapsed = t0.elapsed();
     assert_eq!(found, NUM_PAGES);
 
-    // 2. Full extent-range planning (`chunks_for_extent_range` across all extent ranges).
+    // 2. Full extent-range planning (`chunks_for_extent_range_cancellable` across all extent ranges).
     let t1 = Instant::now();
     let mut total_chunk_refs = 0usize;
     for &range in &extent_ranges {
-        let chunks = alloc_index.chunks_for_extent_range(black_box(&container), black_box(range));
+        let chunks = alloc_index
+            .chunks_for_extent_range_cancellable(black_box(&container), black_box(range), None)
+            .expect("chunks_for_extent_range_cancellable");
         total_chunk_refs += chunks.len();
     }
     let plan_elapsed = t1.elapsed();
@@ -130,7 +132,7 @@ fn main() {
         (locate_elapsed.as_nanos() as f64) / (NUM_PAGES as f64)
     );
     println!(
-        "chunks_for_extent_range ({} ranges, 10,000 pages): {:.3} ms ({total_chunk_refs} chunk refs)",
+        "chunks_for_extent_range_cancellable ({} ranges, 10,000 pages): {:.3} ms ({total_chunk_refs} chunk refs)",
         extent_ranges.len(),
         plan_elapsed.as_secs_f64() * 1_000.0,
     );

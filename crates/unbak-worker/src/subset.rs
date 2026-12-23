@@ -26,7 +26,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow_select::filter::filter_record_batch;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
     BudgetPermit, ByteBudget, CommitInfo, Ctx, Error, Partition, PartitionWrite, Selection, Sink,
@@ -2417,6 +2417,73 @@ async fn cancel_and_abort_wave<T: 'static>(
     abort_uncommitted_stages(ctx, sink, uncommitted_stages).await;
 }
 
+fn pop_wave_queue_item<T>(
+    cancel: &CancellationToken,
+    queue: &Mutex<VecDeque<T>>,
+    poison_msg: &str,
+) -> Result<Option<T>> {
+    if cancel.is_cancelled() {
+        return Err(WorkerError::Core(Error::Cancelled));
+    }
+    let mut guard = queue
+        .lock()
+        .map_err(|_| WorkerError::TaskJoin(poison_msg.to_owned()))?;
+    Ok(guard.pop_front())
+}
+
+fn record_uncommitted_stage(
+    uncommitted_stages: &Mutex<BTreeMap<TableId, StageHandle>>,
+    table: &TableId,
+    stage: &StageHandle,
+) -> Result<()> {
+    let mut guard = uncommitted_stages
+        .lock()
+        .map_err(|_| WorkerError::TaskJoin("uncommitted stages lock poisoned".to_owned()))?;
+    guard.insert(table.clone(), stage.clone());
+    Ok(())
+}
+
+fn remove_uncommitted_stage(
+    uncommitted_stages: &Mutex<BTreeMap<TableId, StageHandle>>,
+    table: &TableId,
+) -> Result<()> {
+    let mut guard = uncommitted_stages
+        .lock()
+        .map_err(|_| WorkerError::TaskJoin("uncommitted stages lock poisoned".to_owned()))?;
+    guard.remove(table);
+    Ok(())
+}
+
+async fn drain_wave_join_set<T, F, E>(
+    ctx: &Ctx,
+    wave_cancel: &CancellationToken,
+    join_set: &mut JoinSet<Result<T>>,
+    sink: &Arc<dyn Sink>,
+    uncommitted_stages: &Arc<Mutex<BTreeMap<TableId, StageHandle>>>,
+    mut on_ok: F,
+    map_join_err: E,
+) -> Result<()>
+where
+    T: 'static,
+    F: FnMut(T),
+    E: FnOnce(JoinError) -> WorkerError,
+{
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(value)) => on_ok(value),
+            Ok(Err(err)) => {
+                cancel_and_abort_wave(ctx, wave_cancel, join_set, sink, uncommitted_stages).await;
+                return Err(err);
+            }
+            Err(join_err) => {
+                cancel_and_abort_wave(ctx, wave_cancel, join_set, sink, uncommitted_stages).await;
+                return Err(map_join_err(join_err));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prepare_wave_steps(
     ctx: &Ctx,
@@ -2453,42 +2520,23 @@ async fn prepare_wave_steps(
 
         join_set.spawn(async move {
             let mut outcomes = Vec::new();
-            loop {
-                if task_ctx.is_cancelled() {
-                    return Err(WorkerError::Core(Error::Cancelled));
-                }
-                let next_step = {
-                    let mut guard = queue.lock().map_err(|_| {
-                        WorkerError::TaskJoin("wave prepare queue lock poisoned".to_owned())
-                    })?;
-                    guard.pop_front()
-                };
-                let Some((step_idx, step)) = next_step else {
-                    break;
-                };
-
+            while let Some((step_idx, step)) = pop_wave_queue_item(
+                task_ctx.cancel(),
+                &queue,
+                "wave prepare queue lock poisoned",
+            )? {
                 match step {
                     ValidatedWaveStep::Truncate {
                         table,
                         target_schema,
                     } => {
                         let stage = sink.prepare(&task_ctx, &target_schema, write_mode).await?;
-                        {
-                            let mut guard = uncommitted_stages.lock().map_err(|_| {
-                                WorkerError::TaskJoin("uncommitted stages lock poisoned".to_owned())
-                            })?;
-                            guard.insert(table.clone(), stage.clone());
-                        }
+                        record_uncommitted_stage(&uncommitted_stages, &table, &stage)?;
                         if task_ctx.is_cancelled() {
                             return Err(WorkerError::Core(Error::Cancelled));
                         }
                         let commit_info = sink.commit(&task_ctx, stage, Vec::new()).await?;
-                        {
-                            let mut guard = uncommitted_stages.lock().map_err(|_| {
-                                WorkerError::TaskJoin("uncommitted stages lock poisoned".to_owned())
-                            })?;
-                            guard.remove(&table);
-                        }
+                        remove_uncommitted_stage(&uncommitted_stages, &table)?;
                         outcomes.push(PrepareStepOutcome::Truncated(TableExecutionReport {
                             table,
                             mode: TableMode::Truncate,
@@ -2509,12 +2557,7 @@ async fn prepare_wave_steps(
                             return Err(WorkerError::Core(Error::Cancelled));
                         }
                         let stage = sink.prepare(&task_ctx, &target_schema, write_mode).await?;
-                        {
-                            let mut guard = uncommitted_stages.lock().map_err(|_| {
-                                WorkerError::TaskJoin("uncommitted stages lock poisoned".to_owned())
-                            })?;
-                            guard.insert(table.clone(), stage.clone());
-                        }
+                        record_uncommitted_stage(&uncommitted_stages, &table, &stage)?;
                         if task_ctx.is_cancelled() {
                             return Err(WorkerError::Core(Error::Cancelled));
                         }
@@ -2537,30 +2580,25 @@ async fn prepare_wave_steps(
 
     let mut truncated_reports = Vec::new();
     let mut prepared_indexed = Vec::new();
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(Ok(outcomes)) => {
-                for outcome in outcomes {
-                    match outcome {
-                        PrepareStepOutcome::Truncated(report) => truncated_reports.push(report),
-                        PrepareStepOutcome::DeIdentify { step_idx, prepared } => {
-                            prepared_indexed.push((step_idx, prepared));
-                        }
+    drain_wave_join_set(
+        ctx,
+        wave_cancel,
+        &mut join_set,
+        sink,
+        uncommitted_stages,
+        |outcomes| {
+            for outcome in outcomes {
+                match outcome {
+                    PrepareStepOutcome::Truncated(report) => truncated_reports.push(report),
+                    PrepareStepOutcome::DeIdentify { step_idx, prepared } => {
+                        prepared_indexed.push((step_idx, prepared));
                     }
                 }
             }
-            Ok(Err(err)) => {
-                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
-                    .await;
-                return Err(err);
-            }
-            Err(join_err) => {
-                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
-                    .await;
-                return Err(WorkerError::TaskJoin(join_err.to_string()));
-            }
-        }
-    }
+        },
+        |join_err| WorkerError::TaskJoin(join_err.to_string()),
+    )
+    .await?;
 
     // Preserve canonical `wave.tables` order for downstream scheduling and reporting.
     prepared_indexed.sort_by_key(|(step_idx, _)| *step_idx);
@@ -2658,19 +2696,11 @@ async fn execute_wave_partitions(
 
         join_set.spawn(async move {
             let mut local_reports = Vec::new();
-            loop {
-                if worker_ctx.is_cancelled() {
-                    return Err(WorkerError::Core(Error::Cancelled));
-                }
-                let next_task = {
-                    let mut guard = queue.lock().map_err(|_| {
-                        WorkerError::TaskJoin("wave partition queue lock poisoned".to_owned())
-                    })?;
-                    guard.pop_front()
-                };
-                let Some(task) = next_task else {
-                    break;
-                };
+            while let Some(task) = pop_wave_queue_item(
+                worker_ctx.cancel(),
+                &queue,
+                "wave partition queue lock poisoned",
+            )? {
                 let WaveTableContext { stage, transforms } = &table_contexts[task.table_idx];
                 let report = runner
                     .execute_partition(
@@ -2688,25 +2718,20 @@ async fn execute_wave_partitions(
         });
     }
 
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(Ok(worker_reports)) => {
-                for (table_idx, report) in worker_reports {
-                    reports_by_table[table_idx].push(report);
-                }
+    drain_wave_join_set(
+        ctx,
+        wave_cancel,
+        &mut join_set,
+        sink,
+        uncommitted_stages,
+        |worker_reports| {
+            for (table_idx, report) in worker_reports {
+                reports_by_table[table_idx].push(report);
             }
-            Ok(Err(err)) => {
-                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
-                    .await;
-                return Err(err);
-            }
-            Err(join_err) => {
-                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
-                    .await;
-                return Err(WorkerError::TaskJoin(join_err.to_string()));
-            }
-        }
-    }
+        },
+        |join_err| WorkerError::TaskJoin(join_err.to_string()),
+    )
+    .await?;
 
     for reports in &mut reports_by_table {
         reports.sort_by_key(|r| r.write.partition_id);
@@ -2756,26 +2781,11 @@ async fn commit_wave_tables(
 
         join_set.spawn(async move {
             let mut committed = Vec::new();
-            loop {
-                if task_ctx.is_cancelled() {
-                    return Err(WorkerError::Core(Error::Cancelled));
-                }
-                let next_job = {
-                    let mut guard = queue.lock().map_err(|_| {
-                        WorkerError::TaskJoin("wave commit queue lock poisoned".to_owned())
-                    })?;
-                    guard.pop_front()
-                };
-                let Some((table, stage, writes, partition_reports)) = next_job else {
-                    break;
-                };
+            while let Some((table, stage, writes, partition_reports)) =
+                pop_wave_queue_item(task_ctx.cancel(), &queue, "wave commit queue lock poisoned")?
+            {
                 let commit_info = sink.commit(&task_ctx, stage, writes).await?;
-                {
-                    let mut guard = uncommitted_stages.lock().map_err(|_| {
-                        WorkerError::TaskJoin("uncommitted stages lock poisoned".to_owned())
-                    })?;
-                    guard.remove(&table);
-                }
+                remove_uncommitted_stage(&uncommitted_stages, &table)?;
                 committed.push(TableExecutionReport {
                     table,
                     mode: TableMode::DeIdentify,
@@ -2789,21 +2799,16 @@ async fn commit_wave_tables(
     }
 
     let mut committed_reports = Vec::new();
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(Ok(mut reports)) => committed_reports.append(&mut reports),
-            Ok(Err(err)) => {
-                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
-                    .await;
-                return Err(err);
-            }
-            Err(join_err) => {
-                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
-                    .await;
-                return Err(WorkerError::TaskJoin(join_err.to_string()));
-            }
-        }
-    }
+    drain_wave_join_set(
+        ctx,
+        wave_cancel,
+        &mut join_set,
+        sink,
+        uncommitted_stages,
+        |mut reports| committed_reports.append(&mut reports),
+        |join_err| WorkerError::TaskJoin(join_err.to_string()),
+    )
+    .await?;
 
     Ok((committed_reports, exported_key_sets))
 }
@@ -2832,45 +2837,30 @@ async fn seal_wave_key_sets(
         let cancel = wave_cancel.child_token();
 
         join_set.spawn_blocking(move || {
-            loop {
-                if cancel.is_cancelled() {
-                    return Err(WorkerError::Core(Error::Cancelled));
-                }
-                let next_key_set = {
-                    let mut guard = queue.lock().map_err(|_| {
-                        WorkerError::TaskJoin("wave seal queue lock poisoned".to_owned())
-                    })?;
-                    guard.pop_front()
-                };
-                let Some(key_set) = next_key_set else {
-                    break;
-                };
+            while let Some(key_set) =
+                pop_wave_queue_item(&cancel, &queue, "wave seal queue lock poisoned")?
+            {
                 store.seal_key_set(&key_set)?;
             }
             Ok(())
         });
     }
 
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
-                    .await;
-                return Err(err);
-            }
-            Err(join_err) => {
-                cancel_and_abort_wave(ctx, wave_cancel, &mut join_set, sink, uncommitted_stages)
-                    .await;
-                return Err(WorkerError::Core(Error::transient(
-                    "kept_key_seal_join",
-                    format!("key-set sealing task failed: {join_err}"),
-                )));
-            }
-        }
-    }
-
-    Ok(())
+    drain_wave_join_set(
+        ctx,
+        wave_cancel,
+        &mut join_set,
+        sink,
+        uncommitted_stages,
+        |()| {},
+        |join_err| {
+            WorkerError::Core(Error::transient(
+                "kept_key_seal_join",
+                format!("key-set sealing task failed: {join_err}"),
+            ))
+        },
+    )
+    .await
 }
 
 impl WorkerRunner {

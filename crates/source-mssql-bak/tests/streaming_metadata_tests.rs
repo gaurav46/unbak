@@ -4,9 +4,11 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used)]
 
+use std::collections::HashSet;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
@@ -895,5 +897,411 @@ async fn metadata_scan_rejects_single_chunk_exceeding_window_cap_as_decompressio
         matches!(err, CoreError::InvalidInput { .. })
             && err.to_string().contains("decompression limit exceeded"),
         "expected DecompressionBomb error, got {err:?}"
+    );
+}
+
+/// Reader wrapper that records the set of OS thread IDs executing Phase 2 reads (excluding the
+/// initial container header probe at offset 0).
+#[derive(Debug)]
+struct ThreadTrackingReader {
+    inner: Arc<dyn BakReadAt>,
+    header_reads_to_skip: usize,
+    read_count: AtomicUsize,
+    phase2_threads: Mutex<HashSet<ThreadId>>,
+}
+
+impl ThreadTrackingReader {
+    fn new(inner: Arc<dyn BakReadAt>, header_reads_to_skip: usize) -> Self {
+        Self {
+            inner,
+            header_reads_to_skip,
+            read_count: AtomicUsize::new(0),
+            phase2_threads: Mutex::new(HashSet::new()),
+        }
+    }
+
+    fn phase2_thread_ids(&self) -> HashSet<ThreadId> {
+        self.phase2_threads.lock().expect("lock").clone()
+    }
+}
+
+impl BakReadAt for ThreadTrackingReader {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if self.read_count.fetch_add(1, Ordering::SeqCst) >= self.header_reads_to_skip {
+            self.phase2_threads
+                .lock()
+                .expect("lock")
+                .insert(std::thread::current().id());
+        }
+        self.inner.read_exact_at(offset, buf)
+    }
+}
+
+fn build_uncompressed_mtf_bytes(pages: &[[u8; PAGE_SIZE]]) -> Vec<u8> {
+    let mut mtf = Vec::with_capacity(192 + pages.len() * PAGE_SIZE);
+    let mut tape = vec![0u8; 60];
+    tape[0..4].copy_from_slice(b"TAPE");
+    tape[8..10].copy_from_slice(&60u16.to_le_bytes());
+    mtf.extend_from_slice(&tape);
+    let mut spad = [0u8; 22];
+    spad[0..4].copy_from_slice(b"SPAD");
+    mtf.extend_from_slice(&spad);
+    mtf.extend_from_slice(&[0u8; 2]);
+
+    let mut msda = vec![0u8; 60];
+    msda[0..4].copy_from_slice(b"MSDA");
+    msda[8..10].copy_from_slice(&60u16.to_le_bytes());
+    mtf.extend_from_slice(&msda);
+
+    let mqda_len = u64::try_from(pages.len() * PAGE_SIZE + 2).expect("u64");
+    let mut mqda = [0u8; 22];
+    mqda[0..4].copy_from_slice(b"MQDA");
+    mqda[8..16].copy_from_slice(&mqda_len.to_le_bytes());
+    mtf.extend_from_slice(&mqda);
+    mtf.extend_from_slice(&[0u8; 2]);
+    for p in pages {
+        mtf.extend_from_slice(p);
+    }
+    mtf.extend_from_slice(&spad);
+    mtf.extend_from_slice(&[0u8; 2]);
+    mtf
+}
+
+#[tokio::test]
+async fn multi_window_v2_and_uncompressed_metadata_equivalence_on_single_blocking_thread() {
+    let checkpt_lsn = PageLsn {
+        vlf_seq: 10,
+        block_offset: 100,
+        slot_number: 1,
+    };
+    let fuzzy_lsn = PageLsn {
+        vlf_seq: 10,
+        block_offset: 250,
+        slot_number: 2,
+    };
+    let (core_pages, table_id, expected_rows) = build_core_pages(false, fuzzy_lsn, checkpt_lsn);
+    let ref_mtf = build_uncompressed_mtf_bytes(&core_pages);
+    let ref_pages = extract_mqda_pages(&ref_mtf).expect("ref pages");
+    let ref_discovered = discover_catalog(&ref_pages).expect("ref catalog");
+    let ref_fuzzy = measure_fuzzy_backup(&ref_pages, &ref_discovered, None).expect("ref fuzzy");
+
+    let async_thread = std::thread::current().id();
+    let budget = Arc::new(ByteBudget::new(SIXTY_FOUR_MIB).expect("budget"));
+
+    // 1. Multi-window uncompressed TAPE (> 4 MiB => >= 5 windows of 1 MiB).
+    let tape_inner = Arc::new(VirtualLargeTapeReader::new(&core_pages, 512));
+    let tape_tracker = Arc::new(ThreadTrackingReader::new(tape_inner, 1));
+    let tape_source = MssqlBakSource::from_reader(Arc::clone(&tape_tracker) as Arc<dyn BakReadAt>);
+    let ctx = Ctx::new(
+        RunId::new("equiv-uncomp"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    assert_eq!(
+        tape_source.discover(&ctx).await.expect("discover tape"),
+        ref_discovered.catalog
+    );
+    let tape_threads = tape_tracker.phase2_thread_ids();
+    assert_eq!(
+        tape_threads.len(),
+        1,
+        "all uncompressed Phase 2 windows must execute on one blocking thread"
+    );
+    assert!(
+        !tape_threads.contains(&async_thread),
+        "Phase 2 must not execute on the async worker thread"
+    );
+    assert_eq!(
+        tape_source
+            .measure_fuzzy_backup(&ctx)
+            .await
+            .expect("fuzzy tape"),
+        ref_fuzzy
+    );
+    run_full_lifecycle(&tape_source, &budget, &table_id, &expected_rows).await;
+
+    // 2. Multi-window compressed MSSQLBAK v2 (XPRESS and ZSTD, > 16 MiB => >= 3 windows of 8 MiB).
+    for algo in [CompressionAlgorithm::Xpress, CompressionAlgorithm::Zstd] {
+        let bak = build_large_v2_container(algo, &core_pages, 280);
+        let source = MssqlBakSource::from_bytes(bak);
+        let ctx_v2 = Ctx::new(
+            RunId::new("equiv-v2"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        assert_eq!(
+            source.discover(&ctx_v2).await.expect("discover v2"),
+            ref_discovered.catalog
+        );
+        assert_eq!(
+            source
+                .measure_fuzzy_backup(&ctx_v2)
+                .await
+                .expect("fuzzy v2"),
+            ref_fuzzy
+        );
+        run_full_lifecycle(&source, &budget, &table_id, &expected_rows).await;
+    }
+    assert_eq!(budget.stats().in_use, 0);
+}
+
+#[tokio::test]
+async fn uncompressed_mtf_observes_cancellation_mid_scan_and_under_budget_wait() {
+    let lsn = PageLsn {
+        vlf_seq: 10,
+        block_offset: 10,
+        slot_number: 1,
+    };
+    let (core_pages, _, _) = build_core_pages(true, lsn, lsn);
+    // ~6 MiB uncompressed TAPE backup => 6 windows of 1 MiB.
+    let mut padded_pages = core_pages;
+    padded_pages.resize(768, [0u8; PAGE_SIZE]);
+    let mtf = build_uncompressed_mtf_bytes(&padded_pages);
+
+    let budget = Arc::new(ByteBudget::new(SIXTY_FOUR_MIB).expect("budget"));
+
+    // Part A: Mid-scan cancellation on read #3 stops well before reading all windows.
+    let cancel = CancellationToken::new();
+    let cancel_reader = Arc::new(CountingCancellingReader {
+        data: mtf.clone(),
+        read_calls: AtomicUsize::new(0),
+        max_single_read: AtomicUsize::new(0),
+        bytes_read: AtomicU64::new(0),
+        cancel: Some((cancel.clone(), 3)),
+    });
+    let ctx = Ctx::new(RunId::new("uncomp-mid-cancel"), Arc::clone(&budget), cancel);
+    let source = MssqlBakSource::from_reader(Arc::clone(&cancel_reader) as Arc<dyn BakReadAt>);
+    let err = source.discover(&ctx).await.expect_err("must cancel");
+    assert!(
+        matches!(err, CoreError::Cancelled),
+        "expected CoreError::Cancelled, got {err:?}"
+    );
+    assert_eq!(budget.stats().in_use, 0);
+    assert!(
+        cancel_reader.read_calls.load(Ordering::SeqCst) <= 4,
+        "cancelled uncompressed scan should stop promptly"
+    );
+
+    // Part B: Cancellation while waiting on a contended ByteBudget exits cleanly without deadlock.
+    let tight_budget = Arc::new(ByteBudget::new(2 * 1024 * 1024).expect("2 MiB budget"));
+    let blocker = tight_budget
+        .acquire(1_800_000)
+        .await
+        .expect("hold most of budget");
+    let wait_cancel = CancellationToken::new();
+    let header_done = Arc::new(tokio::sync::Notify::new());
+    let wait_reader = Arc::new(NotifyOnFinalReadReader {
+        data: mtf,
+        final_read_notified: Arc::clone(&header_done),
+        phase2_threads: Mutex::new(HashSet::new()),
+        header_skipped: AtomicUsize::new(0),
+        notify_on_first_read: true,
+    });
+    let wait_ctx = Ctx::new(
+        RunId::new("uncomp-budget-wait-cancel"),
+        Arc::clone(&tight_budget),
+        wait_cancel.clone(),
+    );
+    let wait_source = MssqlBakSource::from_reader(wait_reader as Arc<dyn BakReadAt>);
+
+    let discover_handle = tokio::spawn(async move { wait_source.discover(&wait_ctx).await });
+    header_done.notified().await;
+    wait_cancel.cancel();
+
+    let wait_err = discover_handle
+        .await
+        .expect("task join")
+        .expect_err("must cancel");
+    assert!(
+        matches!(wait_err, CoreError::Cancelled),
+        "expected CoreError::Cancelled, got {wait_err:?}"
+    );
+    drop(blocker);
+    assert_eq!(tight_budget.stats().in_use, 0);
+}
+
+#[tokio::test]
+async fn concurrent_metadata_scans_under_tight_budget_are_deadlock_free() {
+    let lsn = PageLsn {
+        vlf_seq: 10,
+        block_offset: 10,
+        slot_number: 1,
+    };
+    let (core_pages, table_id, _) = build_core_pages(true, lsn, lsn);
+    // ~20 MiB uncompressed ZSTD v2 => 3 windows of 8 MiB.
+    let v2_bak = build_large_v2_container(CompressionAlgorithm::Zstd, &core_pages, 320);
+    // ~4 MiB uncompressed TAPE => 5 windows of 1 MiB.
+    let tape_reader = Arc::new(VirtualLargeTapeReader::new(&core_pages, 512));
+
+    // Tight 10 MiB budget: fits one 8 MiB v2 window at a time, forcing contention across
+    // concurrent scans so any hold-and-wait deadlock would hang.
+    let tight_budget = Arc::new(ByteBudget::new(10 * 1024 * 1024).expect("10 MiB budget"));
+
+    let mut handles = Vec::new();
+    for i in 0..2 {
+        let bak_clone = v2_bak.clone();
+        let budget_clone = Arc::clone(&tight_budget);
+        let tid = table_id.clone();
+        handles.push(tokio::spawn(async move {
+            let src = MssqlBakSource::from_bytes(bak_clone);
+            let ctx = Ctx::new(
+                RunId::new(format!("contend-v2-{i}")),
+                budget_clone,
+                CancellationToken::new(),
+            );
+            let cat = src.discover(&ctx).await.expect("contended v2 discover");
+            assert!(cat.table(&tid).is_some());
+        }));
+    }
+    for i in 0..2 {
+        let reader_clone = Arc::clone(&tape_reader);
+        let budget_clone = Arc::clone(&tight_budget);
+        let tid = table_id.clone();
+        handles.push(tokio::spawn(async move {
+            let src = MssqlBakSource::from_reader(reader_clone as Arc<dyn BakReadAt>);
+            let ctx = Ctx::new(
+                RunId::new(format!("contend-tape-{i}")),
+                budget_clone,
+                CancellationToken::new(),
+            );
+            let cat = src.discover(&ctx).await.expect("contended tape discover");
+            assert!(cat.table(&tid).is_some());
+        }));
+    }
+
+    for h in handles {
+        h.await.expect("worker task panicked");
+    }
+
+    let stats = tight_budget.stats();
+    assert_eq!(
+        stats.in_use, 0,
+        "all permits released after contended scans"
+    );
+    assert!(
+        stats.peak_in_use <= tight_budget.capacity(),
+        "peak_in_use ({}) exceeded budget capacity ({})",
+        stats.peak_in_use,
+        tight_budget.capacity()
+    );
+}
+
+/// Reader wrapper that notifies an async listener when the final read range reaches EOF
+/// (immediately preceding Phase 3 `mtf_parser.finish()` and `acc.finish()`).
+#[derive(Debug)]
+struct NotifyOnFinalReadReader {
+    data: Vec<u8>,
+    final_read_notified: Arc<tokio::sync::Notify>,
+    phase2_threads: Mutex<HashSet<ThreadId>>,
+    header_skipped: AtomicUsize,
+    notify_on_first_read: bool,
+}
+
+impl BakReadAt for NotifyOnFinalReadReader {
+    fn len(&self) -> u64 {
+        u64::try_from(self.data.len()).unwrap_or(u64::MAX)
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let call_idx = self.header_skipped.fetch_add(1, Ordering::SeqCst);
+        if call_idx >= 1 {
+            self.phase2_threads
+                .lock()
+                .expect("lock")
+                .insert(std::thread::current().id());
+        }
+        let start = usize::try_from(offset)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset"))?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "overflow"))?;
+        let slice = self
+            .data
+            .get(start..end)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "eof"))?;
+        buf.copy_from_slice(slice);
+        if (self.notify_on_first_read && call_idx == 0)
+            || (!self.notify_on_first_read && end == self.data.len())
+        {
+            self.final_read_notified.notify_one();
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn single_threaded_runtime_makes_progress_during_large_page_set_finalization() {
+    let lsn = PageLsn {
+        vlf_seq: 10,
+        block_offset: 10,
+        slot_number: 1,
+    };
+    let (mut pages, table_id, _) = build_core_pages(true, lsn, lsn);
+
+    // Append 2,000 non-zero data pages belonging to the table's allocation unit (`inrow_au_obj = 810`)
+    // so Phase 3 `AllocationIndexBuilder::finish` builds a large BTreeMap across multiple windows.
+    let inrow_au_obj = 810i32;
+    for i in 0..2_000i32 {
+        let page_id = 100 + i;
+        let row = make_simple_row(1000 + i, "payload");
+        pages.push(build_page_with_slots(
+            inrow_au_obj,
+            0,
+            1,
+            page_id,
+            lsn,
+            &[row],
+        ));
+    }
+    let mtf = build_uncompressed_mtf_bytes(&pages);
+
+    let main_thread = std::thread::current().id();
+    let final_read_notified = Arc::new(tokio::sync::Notify::new());
+    let reader = Arc::new(NotifyOnFinalReadReader {
+        data: mtf,
+        final_read_notified: Arc::clone(&final_read_notified),
+        phase2_threads: Mutex::new(HashSet::new()),
+        header_skipped: AtomicUsize::new(0),
+        notify_on_first_read: false,
+    });
+
+    let budget = Arc::new(ByteBudget::new(SIXTY_FOUR_MIB).expect("budget"));
+    let ctx = Ctx::new(
+        RunId::new("single-thread-progress"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let source = MssqlBakSource::from_reader(Arc::clone(&reader) as Arc<dyn BakReadAt>);
+
+    let async_ticks = Arc::new(AtomicUsize::new(0));
+    let ticks_bg = Arc::clone(&async_ticks);
+    let bg_task = tokio::spawn(async move {
+        final_read_notified.notified().await;
+        for _ in 0..16 {
+            ticks_bg.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let cat = source.discover(&ctx).await.expect("discover large set");
+    bg_task.await.expect("bg task");
+
+    assert!(cat.table(&table_id).is_some());
+    assert_eq!(async_ticks.load(Ordering::SeqCst), 16);
+    assert_eq!(budget.stats().in_use, 0);
+
+    let threads = reader.phase2_threads.lock().expect("lock").clone();
+    assert_eq!(
+        threads.len(),
+        1,
+        "Phase 2 reads should run on a single blocking worker thread"
+    );
+    assert!(
+        !threads.contains(&main_thread),
+        "Phase 2 and Phase 3 must run off the single-threaded Tokio async worker thread"
     );
 }
