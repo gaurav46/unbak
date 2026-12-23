@@ -65,6 +65,7 @@ import {
 import { InlineConfirmAction } from './InlineConfirmAction';
 import { LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
+import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 import { TransformPresetOptions } from './TransformPresetOptions';
 import { useColumnPreview } from './useColumnPreview';
@@ -716,19 +717,31 @@ export function TransformPresetDrawer({
                             <span className="block text-[10px] font-semibold uppercase tracking-wider text-slate-500">
                               Before
                             </span>
-                            <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap break-all rounded-md border border-slate-200 bg-slate-50 p-2 font-mono text-[11px] leading-relaxed text-slate-700">
-                              {formatPreviewPayload(pair.input, columnRule.action)}
-                            </pre>
+                            <ScrollableRegion
+                              axis="y"
+                              ariaLabel="Before masking payload preview"
+                              className="max-h-36 rounded-md border border-slate-200 bg-slate-50 p-2"
+                            >
+                              <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-slate-700">
+                                {formatPreviewPayload(pair.input, columnRule.action)}
+                              </pre>
+                            </ScrollableRegion>
                           </div>
                           <div className="space-y-1">
                             <span className="block text-[10px] font-semibold uppercase tracking-wider text-indigo-700">
                               After
                             </span>
-                            <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap break-all rounded-md border border-indigo-200 bg-indigo-50/50 p-2 font-mono text-[11px] leading-relaxed text-indigo-900">
-                              {pair.output === null
-                                ? 'NULL'
-                                : formatPreviewPayload(pair.output, columnRule.action)}
-                            </pre>
+                            <ScrollableRegion
+                              axis="y"
+                              ariaLabel="After masking payload preview"
+                              className="max-h-36 rounded-md border border-indigo-200 bg-indigo-50/50 p-2"
+                            >
+                              <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-indigo-900">
+                                {pair.output === null
+                                  ? 'NULL'
+                                  : formatPreviewPayload(pair.output, columnRule.action)}
+                              </pre>
+                            </ScrollableRegion>
                           </div>
                         </div>
                       ))}

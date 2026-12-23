@@ -972,4 +972,74 @@ describe('TransformPresetDrawer', () => {
     expect(moveCall?.transform_params?.path_rules?.[0]?.path).toBe('$.patient.dob');
     expect(moveCall?.transform_params?.path_rules?.[1]?.path).toBe('$.patient.ssn');
   });
+
+  it.each([
+    {
+      action: 'json_mask' as const,
+      path: '$.patient.ssn',
+      expectedText: '"patient"',
+    },
+    {
+      action: 'xml_mask' as const,
+      path: '/record/patient/ssn',
+      expectedText: '<record>',
+    },
+  ])(
+    'renders $action Before and After payload previews inside keyboard-focusable ScrollableRegion landmarks',
+    async ({ action, path, expectedText }) => {
+      const user = userEvent.setup();
+      renderHarness({
+        canPreview: true,
+        initialColumnRule: {
+          column: 'clinical_payload',
+          action,
+          classification: 'phi.direct',
+          transform_params: {
+            path_rules: [
+              {
+                path,
+                action: 'redact',
+                transform_params: { mask_char: '*', keep_last: 4 },
+              },
+            ],
+            on_parse_error: 'null',
+          },
+        },
+      });
+
+      await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+
+      const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
+      const payloadPreview = await within(dialog).findByTestId('semi-structured-payload-preview');
+
+      const beforeRegion = within(payloadPreview).getByRole('region', {
+        name: 'Before masking payload preview',
+      });
+      const afterRegion = within(payloadPreview).getByRole('region', {
+        name: 'After masking payload preview',
+      });
+
+      for (const region of [beforeRegion, afterRegion]) {
+        expect(region).toHaveAttribute('role', 'region');
+        expect(region).toHaveAttribute('tabindex', '0');
+        expect(region).toHaveClass('overflow-y-auto', 'focus-visible:outline-offset-[-2px]');
+        const pre = region.querySelector('pre');
+        expect(pre).not.toBeNull();
+        expect(pre).not.toHaveClass('overflow-y-auto');
+        expect(pre).toHaveTextContent(expectedText);
+      }
+
+      // Collapsing Live payload preview unmounts both ScrollableRegion landmarks cleanly.
+      await user.click(within(dialog).getByRole('button', { name: /live payload preview/i }));
+      expect(
+        within(dialog).queryByTestId('semi-structured-payload-preview'),
+      ).not.toBeInTheDocument();
+      expect(
+        within(dialog).queryByRole('region', { name: 'Before masking payload preview' }),
+      ).not.toBeInTheDocument();
+      expect(
+        within(dialog).queryByRole('region', { name: 'After masking payload preview' }),
+      ).not.toBeInTheDocument();
+    },
+  );
 });
