@@ -135,6 +135,43 @@ export function sanitizeTransformParamsForAction(
   return Object.keys(clean).length > 0 ? clean : null;
 }
 
+interface ApplyRuleActionChangeOptions {
+  /**
+   * Explicit key override. When omitted (`undefined`), any existing `key_name` is preserved
+   * when `nextAction` supports keys. When provided (`string | null`), that value is trimmed
+   * (or cleared to `null` if blank) when `nextAction` supports keys.
+   */
+  keyName?: string | null;
+}
+
+type RuleActionChangePatch = Pick<
+  PolicyColumnRule,
+  'action' | 'key_name' | 'transform_params' | 'preset_id'
+>;
+
+/**
+ * Compute a server-valid column rule patch when changing a column's transform action:
+ * updates `action`, strips incompatible `transform_params`, clears `preset_id`, and
+ * preserves, applies, or clears `key_name` according to `actionSupportsKeyName`.
+ */
+export function applyRuleActionChange(
+  current: Pick<PolicyColumnRule, 'key_name' | 'transform_params'>,
+  nextAction: ColumnAction,
+  options?: ApplyRuleActionChangeOptions,
+): RuleActionChangePatch {
+  const nextKeyName = actionSupportsKeyName(nextAction)
+    ? options?.keyName !== undefined
+      ? options.keyName?.trim() || null
+      : (current.key_name ?? null)
+    : null;
+  return {
+    action: nextAction,
+    key_name: nextKeyName,
+    transform_params: sanitizeTransformParamsForAction(nextAction, current.transform_params),
+    preset_id: null,
+  };
+}
+
 /**
  * Concise summary string for the Parameters column pill in the Policy Editor table.
  */

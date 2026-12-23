@@ -1,11 +1,14 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
+import { API_BASE } from '../api/client';
 import type { Policy, PolicyDefinition, PolicyPrivacySummaryResponse } from '../api/types';
 import { SessionProvider } from '../context/SessionContext';
 import { issueMockSession } from '../mocks/handlers';
-import { RecommendedRulesDrawer } from './RecommendedRulesDrawer';
+import { server } from '../mocks/server';
+import { RecommendedRulesDrawer, type AppliedRecommendedRule } from './RecommendedRulesDrawer';
 
 const SAMPLE_POLICY: Policy = {
   id: 'pol-test-1',
@@ -73,7 +76,10 @@ const SAMPLE_SUMMARY: PolicyPrivacySummaryResponse = {
   ],
 };
 
-function renderDrawer() {
+function renderDrawer(options?: {
+  canPreview?: boolean;
+  onApplyRules?: (rules: readonly AppliedRecommendedRule[]) => void;
+}) {
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: { retry: false, staleTime: 0 },
@@ -94,9 +100,9 @@ function renderDrawer() {
           summary={SAMPLE_SUMMARY}
           canAuthor={true}
           editable={true}
-          canPreview={false}
+          canPreview={options?.canPreview ?? false}
           onClose={vi.fn()}
-          onApplyRules={vi.fn()}
+          onApplyRules={options?.onApplyRules ?? vi.fn()}
         />
       </SessionProvider>
     </QueryClientProvider>,
@@ -134,5 +140,90 @@ describe('RecommendedRulesDrawer', () => {
     expect(
       within(group).getByRole('checkbox', { name: 'Select all phi.direct recommendations' }),
     ).toBeInTheDocument();
+  });
+
+  it('shows the key selector and passes key_name on preview and apply for fake and date_shift actions', async () => {
+    const user = userEvent.setup();
+    const previewPayloads: Array<{
+      table_rule: { columns: Array<{ action: string; key_name?: string | null }> };
+    }> = [];
+    const onApplyRules = vi.fn();
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, async ({ request }) => {
+        const body = (await request.json()) as {
+          table_rule: { columns: Array<{ action: string; key_name?: string | null }> };
+        };
+        previewPayloads.push(body);
+        return HttpResponse.json({
+          policy_id: SAMPLE_POLICY.id,
+          snapshot_id: 'snap-1',
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          sample_rows: 1,
+          used_unmasked: false,
+          columns: [
+            {
+              column: 'mrn',
+              action: body.table_rule.columns[0]?.action ?? 'fake',
+              dropped: false,
+              samples: [{ before: '***-4821', after: 'FAKE-9912' }],
+            },
+          ],
+        });
+      }),
+    );
+
+    renderDrawer({ canPreview: true, onApplyRules });
+
+    const row = screen.getByTestId('recommendation-row-dbo.Patients.mrn');
+    const actionSelect = within(row).getByLabelText('Recommended action for dbo.Patients.mrn');
+
+    // Switch to fake -> key selector stays visible and populates available keys.
+    await user.selectOptions(actionSelect, 'fake');
+    const keySelect = await within(row).findByLabelText('Tokenization key for dbo.Patients.mrn');
+    await waitFor(() => {
+      expect(
+        within(keySelect).getByRole('option', { name: 'patient-token-key' }),
+      ).toBeInTheDocument();
+    });
+    await user.selectOptions(keySelect, 'patient-token-key');
+
+    // Masked preview sends the selected key_name for fake.
+    await user.click(within(row).getByRole('button', { name: /preview masked output/i }));
+    await waitFor(() => expect(previewPayloads).toHaveLength(1));
+    expect(previewPayloads[0]?.table_rule.columns[0]).toMatchObject({
+      action: 'fake',
+      key_name: 'patient-token-key',
+    });
+
+    // Switch to date_shift -> key selector remains visible and preserves the chosen key on apply.
+    await user.selectOptions(actionSelect, 'date_shift');
+    expect(within(row).getByLabelText('Tokenization key for dbo.Patients.mrn')).toHaveValue(
+      'patient-token-key',
+    );
+    await user.click(screen.getByRole('button', { name: /apply 1 rule/i }));
+    expect(onApplyRules).toHaveBeenCalledWith([
+      expect.objectContaining({
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        column_name: 'mrn',
+        action: 'date_shift',
+        key_name: 'patient-token-key',
+      }),
+    ]);
+
+    // Switch to null -> key selector is hidden and key_name is cleared on apply.
+    await user.selectOptions(actionSelect, 'null');
+    expect(
+      within(row).queryByLabelText('Tokenization key for dbo.Patients.mrn'),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /apply 1 rule/i }));
+    expect(onApplyRules).toHaveBeenLastCalledWith([
+      expect.objectContaining({
+        action: 'null',
+        key_name: null,
+      }),
+    ]);
   });
 });

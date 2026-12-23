@@ -8,6 +8,7 @@ import type {
 import { diffPolicyDefinitions } from './policyDiff';
 import { formatPolicyExportJson, parsePolicyImportJson } from './policyJson';
 import {
+  applyRuleActionChange,
   formatTransformParamsForDiff,
   sanitizeTransformParamsForAction,
   summarizeColumnParams,
@@ -98,6 +99,80 @@ describe('transformParams helpers', () => {
     ).toEqual({ mask_char: '*', keep_last: 4 });
 
     expect(sanitizeTransformParamsForAction('keep', { max_days: 90 })).toBeNull();
+  });
+
+  it('applies action changes by sanitizing transform_params, clearing preset_id, and resolving key_name', () => {
+    const redactWithPreset: PolicyColumnRule = {
+      column: 'ssn',
+      action: 'redact',
+      classification: 'phi.direct',
+      key_name: null,
+      preset_id: SAMPLE_PRESET.id,
+      transform_params: { mask_char: '#', keep_last: 4 },
+    };
+
+    for (const nextAction of ['tokenize', 'fake', 'date_shift', 'null', 'keep'] as const) {
+      const patch = applyRuleActionChange(redactWithPreset, nextAction);
+      expect(patch.action).toBe(nextAction);
+      expect(patch.transform_params).toBeNull();
+      expect(patch.preset_id).toBeNull();
+      expect(patch.key_name).toBeNull();
+    }
+
+    const keyedTokenize: PolicyColumnRule = {
+      column: 'mrn',
+      action: 'tokenize',
+      classification: 'phi.direct',
+      key_name: 'patient-token-key',
+      preset_id: SAMPLE_PRESET.id,
+      transform_params: { format_preserving: true },
+    };
+
+    // Preserves key_name across key-supporting actions and strips incompatible params.
+    expect(applyRuleActionChange(keyedTokenize, 'fake')).toEqual({
+      action: 'fake',
+      key_name: 'patient-token-key',
+      transform_params: null,
+      preset_id: null,
+    });
+    expect(applyRuleActionChange(keyedTokenize, 'date_shift')).toEqual({
+      action: 'date_shift',
+      key_name: 'patient-token-key',
+      transform_params: null,
+      preset_id: null,
+    });
+
+    // Applies explicit keyName override (trimmed) and clears keyName when explicitly null/blank.
+    expect(
+      applyRuleActionChange(keyedTokenize, 'date_shift', { keyName: '  shared-date-key  ' }),
+    ).toEqual({
+      action: 'date_shift',
+      key_name: 'shared-date-key',
+      transform_params: null,
+      preset_id: null,
+    });
+    expect(applyRuleActionChange(keyedTokenize, 'fake', { keyName: null })).toEqual({
+      action: 'fake',
+      key_name: null,
+      transform_params: null,
+      preset_id: null,
+    });
+
+    // Drops key_name when transitioning to non-keyed actions even if an override is provided.
+    expect(applyRuleActionChange(keyedTokenize, 'null', { keyName: 'ignored-key' })).toEqual({
+      action: 'null',
+      key_name: null,
+      transform_params: null,
+      preset_id: null,
+    });
+
+    // Retains compatible params when re-selecting the same action while still clearing preset_id.
+    expect(applyRuleActionChange(redactWithPreset, 'redact')).toEqual({
+      action: 'redact',
+      key_name: null,
+      transform_params: { mask_char: '#', keep_last: 4 },
+      preset_id: null,
+    });
   });
 
   it('formats transform params deterministically for policy diffs', () => {
