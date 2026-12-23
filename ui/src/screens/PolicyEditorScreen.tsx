@@ -1055,6 +1055,12 @@ function PolicyVersionEditor({
   const latestDefinition = latest?.definition;
   const snapshotId = snapshot?.id ?? null;
 
+  const snapshotsReady = !policy.connection_id || !snapshotsQuery.isLoading;
+  const activeVersionQuery = isViewingHistory ? versionQuery : latestVersionQuery;
+  const versionReady =
+    (!isViewingHistory && dirty) || viewedVersionNumber <= 0 || !activeVersionQuery.isLoading;
+  const privacySummaryReady = snapshotsReady && versionReady;
+
   const livePrivacySummaryRequest = useMemo(() => {
     if (isViewingHistory) {
       const projected = viewedDefinition
@@ -1089,12 +1095,15 @@ function PolicyVersionEditor({
   );
   const privacySummaryImmediateScope = `${policy.id}|${isViewingHistory ? 'history' : 'live'}|${viewedVersionNumber ?? ''}|${snapshot?.id ?? ''}`;
 
-  const [debouncedPrivacySummaryRequest, setDebouncedPrivacySummaryRequest] = useState(
-    () => livePrivacySummaryRequest,
-  );
+  const [debouncedPrivacySummary, setDebouncedPrivacySummary] = useState(() => ({
+    scope: privacySummaryImmediateScope,
+    request: livePrivacySummaryRequest,
+    ready: privacySummaryReady,
+  }));
   const privacySummaryTimerRef = useRef<number | null>(null);
   const dispatchedPrivacyHashRef = useRef<string>(livePrivacySummaryHash);
   const dispatchedPrivacyScopeRef = useRef<string>(privacySummaryImmediateScope);
+  const wasPrivacySummaryReadyRef = useRef<boolean>(privacySummaryReady);
   const pendingPrivacyHashRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -1106,15 +1115,31 @@ function PolicyVersionEditor({
       pendingPrivacyHashRef.current = null;
     };
 
+    if (!privacySummaryReady) {
+      cancelTimer();
+      wasPrivacySummaryReadyRef.current = false;
+      return;
+    }
+
+    const becameReady = !wasPrivacySummaryReadyRef.current;
     const scopeChanged = dispatchedPrivacyScopeRef.current !== privacySummaryImmediateScope;
-    const shouldDispatchImmediately = scopeChanged || isViewingHistory || !dirty;
+    const shouldDispatchImmediately = becameReady || scopeChanged || isViewingHistory || !dirty;
 
     if (shouldDispatchImmediately) {
       cancelTimer();
-      if (scopeChanged || dispatchedPrivacyHashRef.current !== livePrivacySummaryHash) {
+      if (
+        becameReady ||
+        scopeChanged ||
+        dispatchedPrivacyHashRef.current !== livePrivacySummaryHash
+      ) {
+        wasPrivacySummaryReadyRef.current = true;
         dispatchedPrivacyScopeRef.current = privacySummaryImmediateScope;
         dispatchedPrivacyHashRef.current = livePrivacySummaryHash;
-        setDebouncedPrivacySummaryRequest(livePrivacySummaryRequest);
+        setDebouncedPrivacySummary({
+          scope: privacySummaryImmediateScope,
+          request: livePrivacySummaryRequest,
+          ready: true,
+        });
       }
       return;
     }
@@ -1135,9 +1160,14 @@ function PolicyVersionEditor({
     privacySummaryTimerRef.current = window.setTimeout(() => {
       privacySummaryTimerRef.current = null;
       pendingPrivacyHashRef.current = null;
+      wasPrivacySummaryReadyRef.current = true;
       dispatchedPrivacyScopeRef.current = privacySummaryImmediateScope;
       dispatchedPrivacyHashRef.current = livePrivacySummaryHash;
-      setDebouncedPrivacySummaryRequest(livePrivacySummaryRequest);
+      setDebouncedPrivacySummary({
+        scope: privacySummaryImmediateScope,
+        request: livePrivacySummaryRequest,
+        ready: true,
+      });
     }, POLICY_DRAFT_SAVE_DEBOUNCE_MS);
   }, [
     dirty,
@@ -1145,6 +1175,7 @@ function PolicyVersionEditor({
     livePrivacySummaryHash,
     livePrivacySummaryRequest,
     privacySummaryImmediateScope,
+    privacySummaryReady,
   ]);
 
   useEffect(() => {
@@ -1156,7 +1187,16 @@ function PolicyVersionEditor({
     };
   }, []);
 
-  const privacySummaryQuery = usePolicyPrivacySummary(policy.id, debouncedPrivacySummaryRequest);
+  const isDebouncedPrivacySummaryInSync =
+    debouncedPrivacySummary.ready && debouncedPrivacySummary.scope === privacySummaryImmediateScope;
+  const effectivePrivacySummaryRequest =
+    !isDebouncedPrivacySummaryInSync || isViewingHistory || !dirty
+      ? livePrivacySummaryRequest
+      : debouncedPrivacySummary.request;
+
+  const privacySummaryQuery = usePolicyPrivacySummary(policy.id, effectivePrivacySummaryRequest, {
+    enabled: privacySummaryReady,
+  });
   const privacySummary = privacySummaryQuery.data;
 
   const tablePrivacyByRef = useMemo(() => {
@@ -2774,7 +2814,7 @@ function PolicyVersionEditor({
 
       <PrivacyHubSummaryStrip
         summary={privacySummary}
-        isLoading={privacySummaryQuery.isLoading}
+        isLoading={privacySummaryQuery.isLoading || !privacySummaryReady}
         isFetching={privacySummaryQuery.isFetching}
         error={privacySummaryQuery.error}
         onRetry={() => void privacySummaryQuery.refetch()}
@@ -2788,6 +2828,7 @@ function PolicyVersionEditor({
         key={`${policy.id}:${(isViewingHistory ? viewedVersion?.id : latest?.id) ?? `v${viewedVersionNumber}`}`}
         policyId={policy.id}
         snapshotId={snapshot?.id ?? null}
+        snapshotReady={snapshotsReady}
         tables={subsettingTables}
         catalogTables={catalogTables}
         subsetting={displayedDefinition.subsetting}

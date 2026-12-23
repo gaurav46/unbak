@@ -1,4 +1,4 @@
-import { fireEvent, screen } from '@testing-library/react';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
@@ -8,6 +8,9 @@ import type {
   PolicyColumnRule,
   PolicyDefinition,
   PolicyExport,
+  PolicyPrivacySummaryRequest,
+  PolicySubsetEstimateRequest,
+  PolicySubsetEstimateResponse,
   PolicyVersion,
 } from '../api/types';
 import * as policyColumnRows from '../lib/policyColumnRows';
@@ -384,5 +387,147 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
     expect(previewSpy).toHaveBeenCalledTimes(1);
 
     previewSpy.mockRestore();
+  });
+
+  it('reduces cold-mount evaluation POSTs from 3 privacy-summary / 2 subset-estimate to 1 each under staggered upstream resolution', async () => {
+    const { policy, approvedVersion, draftVersion, catalog } = buildSyntheticEnterprisePolicy();
+
+    const draftWithSubsetting: PolicyVersion = {
+      ...draftVersion,
+      definition: {
+        ...draftVersion.definition,
+        subsetting: {
+          target_schema: 'dbo',
+          target_table: 'SyntheticTable_00',
+          sample_percent: 10,
+          root_predicate: null,
+          seed_ref: 'synthetic-seed-v1',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+        },
+      },
+    };
+
+    let resolveExport!: () => void;
+    let resolveSnapshots!: () => void;
+    const exportGate = new Promise<void>((r) => {
+      resolveExport = r;
+    });
+    const snapshotsGate = new Promise<void>((r) => {
+      resolveSnapshots = r;
+    });
+
+    const privacySummaryPosts: PolicyPrivacySummaryRequest[] = [];
+    const subsetEstimatePosts: PolicySubsetEstimateRequest[] = [];
+
+    const estimateResponse: PolicySubsetEstimateResponse = {
+      policy_id: policy.id,
+      snapshot_id: SNAP_CLINICAL_FULL,
+      provenance: 'catalog_heuristic',
+      calibrated_run_id: null,
+      subsetting_enabled: true,
+      wave_count: 1,
+      tables_with_missing_stats: 0,
+      total_source_rows: 500000,
+      total_estimated_output_rows: 50000,
+      total_source_bytes: 51200000,
+      total_estimated_output_bytes: 5120000,
+      row_reduction_pct: 90,
+      byte_reduction_pct: 90,
+      caveats: [],
+      tables: [],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([policy])),
+      http.get(`${API_BASE}/policies/${policy.id}/versions`, () =>
+        HttpResponse.json([draftWithSubsetting, approvedVersion]),
+      ),
+      http.get(`${API_BASE}/policies/${policy.id}/export`, async ({ request }) => {
+        await exportGate;
+        const url = new URL(request.url);
+        const ver = Number(url.searchParams.get('version') ?? '2');
+        const payload: PolicyExport = {
+          export_version: '1',
+          policy,
+          version: ver === 1 ? approvedVersion : draftWithSubsetting,
+          approvals: [],
+        };
+        return HttpResponse.json(payload);
+      }),
+      http.get(`${API_BASE}/connections/${policy.connection_id}/snapshots`, async () => {
+        await snapshotsGate;
+        return HttpResponse.json([
+          {
+            id: SNAP_CLINICAL_FULL,
+            connection_id: policy.connection_id,
+            snapshot_key: 'synthetic_2026_12_23.bak',
+            discovered_at: '2026-12-23T00:00:00Z',
+            table_count: 50,
+            column_count: 500,
+            engine_version: 'SQL Server 2022',
+            source_size_bytes: 51200000,
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL_FULL}/catalog`, () =>
+        HttpResponse.json(catalog),
+      ),
+      http.post(`${API_BASE}/policies/${policy.id}/privacy-summary`, async ({ request }) => {
+        const body = (await request.clone().json()) as PolicyPrivacySummaryRequest;
+        privacySummaryPosts.push(body);
+        return HttpResponse.json({
+          policy_id: policy.id,
+          snapshot_id: body.snapshot_id ?? null,
+          environment: 'lower-env',
+          total_columns: 500,
+          at_risk_columns: 10,
+          protected_columns: 300,
+          not_sensitive_columns: 190,
+          at_risk_pct: 2,
+          protected_pct: 60,
+          not_sensitive_pct: 38,
+          total_recommendations: 10,
+          tables: [],
+          recommendation_groups: [],
+        });
+      }),
+      http.post(`${API_BASE}/policies/${policy.id}/subset-estimate`, async ({ request }) => {
+        const body = (await request.clone().json()) as PolicySubsetEstimateRequest;
+        subsetEstimatePosts.push(body);
+        return HttpResponse.json(estimateResponse);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Synthetic Enterprise 50x500 Policy' });
+    expect(privacySummaryPosts).toHaveLength(0);
+    expect(subsetEstimatePosts).toHaveLength(0);
+
+    // Resolve export first, then snapshots, matching staggered cold-mount network settlement.
+    resolveExport();
+    await screen.findByTestId('fk-cascade-preview');
+    expect(privacySummaryPosts).toHaveLength(0);
+    expect(subsetEstimatePosts).toHaveLength(0);
+
+    resolveSnapshots();
+    await waitFor(() => {
+      expect(screen.getByTestId('privacy-hub-at-risk-metric')).toBeInTheDocument();
+      expect(screen.getByTestId('subset-volume-summary')).toBeInTheDocument();
+    });
+
+    console.info(
+      JSON.stringify({
+        benchmark: 'cold-mount-evaluation-gating',
+        privacySummaryPosts: { before: 3, after: privacySummaryPosts.length },
+        subsetEstimatePosts: { before: 2, after: subsetEstimatePosts.length },
+      }),
+    );
+
+    expect(privacySummaryPosts).toHaveLength(1);
+    expect(privacySummaryPosts[0]?.definition).toBeDefined();
+    expect(privacySummaryPosts[0]?.snapshot_id).toBe(SNAP_CLINICAL_FULL);
+    expect(subsetEstimatePosts).toHaveLength(1);
+    expect(subsetEstimatePosts[0]?.snapshot_id).toBe(SNAP_CLINICAL_FULL);
   });
 });

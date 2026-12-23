@@ -3,15 +3,28 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
-import type { PolicyExport } from '../api/types';
+import type {
+  PolicyExport,
+  PolicyPrivacySummaryRequest,
+  PolicyPrivacySummaryResponse,
+  PolicySubsetEstimateRequest,
+  PolicySubsetEstimateResponse,
+} from '../api/types';
 import * as policyColumnRows from '../lib/policyColumnRows';
 import * as policyDiff from '../lib/policyDiff';
 import * as policyDraftStorage from '../lib/policyDraftStorage';
-import { loadPolicyDraft } from '../lib/policyDraftStorage';
+import { loadPolicyDraft, savePolicyDraft } from '../lib/policyDraftStorage';
 import * as privacySummaryLib from '../lib/privacySummary';
 import { POLICY_DRAFT_SAVE_DEBOUNCE_MS } from './PolicyEditorScreen';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
-import { CONN_CLAIMS, MOCK_USERS, SINK_ICEBERG } from '../mocks/data';
+import {
+  CONN_CLAIMS,
+  CONN_CLINICAL,
+  MOCK_USERS,
+  POLICY_CLINICAL,
+  SINK_ICEBERG,
+  SNAP_CLINICAL_FULL,
+} from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -3231,5 +3244,636 @@ describe('PolicyEditorScreen', () => {
         /when region = 'EU': mrn → redact \(mask_char=#, keep_last=4\)/i,
       ),
     ).toBeInTheDocument();
+  });
+
+  it('gates privacy-summary POST on staggered export and snapshot loads and dispatches once per policy with settled definition and snapshot_id', async () => {
+    const user = userEvent.setup();
+    const policyId = POLICY_CLINICAL;
+    const connectionId = CONN_CLINICAL;
+    const expectedSnapshotId = SNAP_CLINICAL_FULL;
+    const claimsPolicyId = '00000000-0000-4000-8008-000000000002';
+
+    const createDeferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+
+    const exportGate = createDeferred<void>();
+    const snapshotsGate = createDeferred<void>();
+    let exportRequested = false;
+    let snapshotsRequested = false;
+
+    const clinicalPrivacyPosts: PolicyPrivacySummaryRequest[] = [];
+    const claimsPrivacyPosts: PolicyPrivacySummaryRequest[] = [];
+
+    const makeSummary = (pid: string, snapshotId: string | null): PolicyPrivacySummaryResponse => ({
+      policy_id: pid,
+      snapshot_id: snapshotId,
+      environment: 'lower-env',
+      total_columns: 8,
+      at_risk_columns: 1,
+      protected_columns: 5,
+      not_sensitive_columns: 2,
+      at_risk_pct: 12.5,
+      protected_pct: 62.5,
+      not_sensitive_pct: 25,
+      total_recommendations: 1,
+      tables: [],
+      recommendation_groups: [],
+    });
+
+    server.use(
+      http.get(`${API_BASE}/policies/${policyId}/export`, async ({ request }) => {
+        exportRequested = true;
+        await exportGate.promise;
+        const url = new URL(request.url);
+        const ver = Number(url.searchParams.get('version') ?? '3');
+        const payload: PolicyExport = {
+          export_version: '1',
+          policy: {
+            id: policyId,
+            name: 'Lower-Env Clinical De-ID',
+            description: 'Clinical lower-env policy',
+            connection_id: connectionId,
+            sink_id: SINK_ICEBERG,
+            environment: 'lower-env',
+            target_mode: 'lake',
+            latest_version: 3,
+            latest_version_state: 'draft',
+            latest_approved_version: 2,
+            archived_at: null,
+            archived_by: null,
+            created_by: MOCK_USERS[1]!.id,
+            created_at: '2026-12-01T00:00:00Z',
+          },
+          version: {
+            id: `00000000-0000-4000-8009-00000000000${ver}`,
+            policy_id: policyId,
+            version: ver,
+            state: ver === 2 ? 'approved' : 'draft',
+            definition: {
+              tables: [
+                {
+                  schema_name: 'dbo',
+                  table_name: 'Patients',
+                  columns: [{ column: 'ssn', action: 'redact', classification: 'phi.direct' }],
+                  rows: [],
+                },
+              ],
+            },
+            definition_hash: `hash-v${ver}`,
+            author_id: MOCK_USERS[1]!.id,
+            created_at: '2026-12-01T00:00:00Z',
+            submitted_at: null,
+            finalized_at: null,
+          },
+          approvals: [],
+        };
+        return HttpResponse.json(payload);
+      }),
+      http.get(`${API_BASE}/connections/${connectionId}/snapshots`, async () => {
+        snapshotsRequested = true;
+        await snapshotsGate.promise;
+        return HttpResponse.json([
+          {
+            id: expectedSnapshotId,
+            connection_id: connectionId,
+            snapshot_key: 'clinical_2026_12_23.bak',
+            discovered_at: '2026-12-23T00:00:00Z',
+            table_count: 2,
+            column_count: 8,
+            engine_version: 'SQL Server 2022',
+            source_size_bytes: 102400,
+          },
+        ]);
+      }),
+      http.post(`${API_BASE}/policies/${policyId}/privacy-summary`, async ({ request }) => {
+        const body = (await request.clone().json()) as PolicyPrivacySummaryRequest;
+        clinicalPrivacyPosts.push(body);
+        return HttpResponse.json(makeSummary(policyId, body.snapshot_id ?? null));
+      }),
+      http.post(`${API_BASE}/policies/${claimsPolicyId}/privacy-summary`, async ({ request }) => {
+        const body = (await request.clone().json()) as PolicyPrivacySummaryRequest;
+        claimsPrivacyPosts.push(body);
+        return HttpResponse.json(makeSummary(claimsPolicyId, body.snapshot_id ?? null));
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await waitFor(() => {
+      expect(exportRequested).toBe(true);
+      expect(snapshotsRequested).toBe(true);
+    });
+
+    // While both upstream queries are pending: loading strip is shown and ZERO privacy-summary POSTs have fired.
+    expect(screen.getByTestId('privacy-hub-strip')).toHaveTextContent(
+      /computing protection coverage/i,
+    );
+    expect(clinicalPrivacyPosts).toHaveLength(0);
+
+    // Stagger step 1: resolve version export while snapshots are still pending -> still ZERO privacy-summary POSTs.
+    exportGate.resolve();
+    await screen.findByText('v3');
+    expect(screen.getByTestId('privacy-hub-strip')).toHaveTextContent(
+      /computing protection coverage/i,
+    );
+    expect(clinicalPrivacyPosts).toHaveLength(0);
+
+    // Stagger step 2: resolve snapshots -> exactly ONE privacy-summary POST fires with settled definition + snapshot_id.
+    snapshotsGate.resolve();
+    await waitFor(() => {
+      expect(screen.getByTestId('privacy-hub-at-risk-metric')).toHaveTextContent('1 At-Risk');
+    });
+    expect(clinicalPrivacyPosts).toHaveLength(1);
+    expect(clinicalPrivacyPosts[0]?.definition).toBeDefined();
+    expect(clinicalPrivacyPosts[0]?.snapshot_id).toBe(expectedSnapshotId);
+
+    // Policy switch to Claims Sandbox Subset also dispatches at most ONE privacy-summary POST.
+    const claimsExportGate = createDeferred<void>();
+    const claimsSnapshotsGate = createDeferred<void>();
+    server.use(
+      http.get(`${API_BASE}/policies/${claimsPolicyId}/export`, async () => {
+        await claimsExportGate.promise;
+        const payload: PolicyExport = {
+          export_version: '1',
+          policy: {
+            id: claimsPolicyId,
+            name: 'Claims Sandbox Subset',
+            description: 'Claims subset policy',
+            connection_id: CONN_CLAIMS,
+            sink_id: SINK_ICEBERG,
+            environment: 'lower-env',
+            target_mode: 'lake',
+            latest_version: 1,
+            latest_version_state: 'draft',
+            latest_approved_version: null,
+            archived_at: null,
+            archived_by: null,
+            created_by: MOCK_USERS[1]!.id,
+            created_at: '2026-12-01T00:00:00Z',
+          },
+          version: {
+            id: '00000000-0000-4000-8009-000000000010',
+            policy_id: claimsPolicyId,
+            version: 1,
+            state: 'draft',
+            definition: {
+              tables: [
+                {
+                  schema_name: 'public',
+                  table_name: 'claims',
+                  columns: [{ column: 'claim_id', action: 'keep', classification: 'public' }],
+                  rows: [],
+                },
+              ],
+            },
+            definition_hash: 'claims-hash-v1',
+            author_id: MOCK_USERS[1]!.id,
+            created_at: '2026-12-01T00:00:00Z',
+            submitted_at: null,
+            finalized_at: null,
+          },
+          approvals: [],
+        };
+        return HttpResponse.json(payload);
+      }),
+      http.get(`${API_BASE}/connections/${CONN_CLAIMS}/snapshots`, async () => {
+        await claimsSnapshotsGate.promise;
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8003-000000000002',
+            connection_id: CONN_CLAIMS,
+            snapshot_key: 'claims_2026_12_23',
+            discovered_at: '2026-12-23T00:00:00Z',
+            table_count: 1,
+            column_count: 4,
+            engine_version: 'PostgreSQL 16',
+            source_size_bytes: 51200,
+          },
+        ]);
+      }),
+    );
+
+    const policiesAside = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(policiesAside).getByRole('button', { name: /claims sandbox subset/i }));
+    await screen.findByRole('heading', { name: /claims sandbox subset/i });
+    expect(claimsPrivacyPosts).toHaveLength(0);
+
+    claimsSnapshotsGate.resolve();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(claimsPrivacyPosts).toHaveLength(0);
+
+    claimsExportGate.resolve();
+    await waitFor(() => {
+      expect(claimsPrivacyPosts).toHaveLength(1);
+    });
+    expect(claimsPrivacyPosts[0]?.definition).toBeDefined();
+    expect(claimsPrivacyPosts[0]?.snapshot_id).toBe('00000000-0000-4000-8003-000000000002');
+  });
+
+  it('resolves privacy summary without hanging for latest_version === 0, empty snapshots, errored snapshots, restored drafts, and historical versions', async () => {
+    const user = userEvent.setup();
+    const policyId = POLICY_CLINICAL;
+    const connectionId = CONN_CLINICAL;
+    const expectedSnapshotId = SNAP_CLINICAL_FULL;
+
+    const makeSummary = (snapshotId: string | null): PolicyPrivacySummaryResponse => ({
+      policy_id: policyId,
+      snapshot_id: snapshotId,
+      environment: 'lower-env',
+      total_columns: 4,
+      at_risk_columns: 0,
+      protected_columns: 4,
+      not_sensitive_columns: 0,
+      at_risk_pct: 0,
+      protected_pct: 100,
+      not_sensitive_pct: 0,
+      total_recommendations: 0,
+      tables: [],
+      recommendation_groups: [],
+    });
+
+    // Edge case 1: policy.latest_version === 0
+    {
+      const posts: PolicyPrivacySummaryRequest[] = [];
+      server.use(
+        http.get(`${API_BASE}/policies`, () =>
+          HttpResponse.json([
+            {
+              id: policyId,
+              name: 'Empty New Policy',
+              description: 'No versions yet',
+              connection_id: connectionId,
+              sink_id: SINK_ICEBERG,
+              environment: 'lower-env',
+              target_mode: 'lake',
+              latest_version: 0,
+              latest_version_state: null,
+              latest_approved_version: null,
+              archived_at: null,
+              archived_by: null,
+              created_by: MOCK_USERS[1]!.id,
+              created_at: '2026-12-01T00:00:00Z',
+            },
+          ]),
+        ),
+        http.get(`${API_BASE}/policies/${policyId}/versions`, () => HttpResponse.json([])),
+        http.post(`${API_BASE}/policies/${policyId}/privacy-summary`, async ({ request }) => {
+          const body = (await request.clone().json()) as PolicyPrivacySummaryRequest;
+          posts.push(body);
+          return HttpResponse.json(makeSummary(body.snapshot_id ?? null));
+        }),
+      );
+
+      const view = renderAppAs('alex.steward', 'policies');
+      await screen.findByRole('heading', { name: 'Empty New Policy' });
+      await waitFor(() =>
+        expect(screen.getByTestId('privacy-hub-all-protected')).toBeInTheDocument(),
+      );
+      expect(posts).toHaveLength(1);
+      expect(posts[0]?.snapshot_id).toBeTruthy();
+      view.unmount();
+      server.resetHandlers();
+    }
+
+    // Edge case 2: empty snapshots array []
+    {
+      const posts: PolicyPrivacySummaryRequest[] = [];
+      server.use(
+        http.get(`${API_BASE}/connections/${connectionId}/snapshots`, () => HttpResponse.json([])),
+        http.post(`${API_BASE}/policies/${policyId}/privacy-summary`, async ({ request }) => {
+          const body = (await request.clone().json()) as PolicyPrivacySummaryRequest;
+          posts.push(body);
+          return HttpResponse.json(makeSummary(body.snapshot_id ?? null));
+        }),
+      );
+
+      const view = renderAppAs('alex.steward', 'policies');
+      await screen.findByText('v3');
+      await waitFor(() =>
+        expect(screen.getByTestId('privacy-hub-all-protected')).toBeInTheDocument(),
+      );
+      expect(posts).toHaveLength(1);
+      expect(posts[0]?.definition).toBeDefined();
+      expect(posts[0]?.snapshot_id).toBeNull();
+      view.unmount();
+      server.resetHandlers();
+    }
+
+    // Edge case 3: errored snapshotsQuery (HTTP 500)
+    {
+      const posts: PolicyPrivacySummaryRequest[] = [];
+      server.use(
+        http.get(`${API_BASE}/connections/${connectionId}/snapshots`, () =>
+          HttpResponse.json({ error: 'upstream_failure' }, { status: 500 }),
+        ),
+        http.post(`${API_BASE}/policies/${policyId}/privacy-summary`, async ({ request }) => {
+          const body = (await request.clone().json()) as PolicyPrivacySummaryRequest;
+          posts.push(body);
+          return HttpResponse.json(makeSummary(body.snapshot_id ?? null));
+        }),
+      );
+
+      const view = renderAppAs('alex.steward', 'policies');
+      await screen.findByText('v3');
+      await waitFor(() =>
+        expect(screen.getByTestId('privacy-hub-all-protected')).toBeInTheDocument(),
+      );
+      expect(posts).toHaveLength(1);
+      expect(posts[0]?.definition).toBeDefined();
+      expect(posts[0]?.snapshot_id).toBeNull();
+      view.unmount();
+      server.resetHandlers();
+    }
+
+    // Edge case 4: restored sessionStorage draft (dirty === true) with delayed snapshots
+    {
+      const alexUser = MOCK_USERS.find((u) => u.username === 'alex.steward')!;
+      savePolicyDraft(alexUser.id, {
+        policyId,
+        policyName: 'Lower-Env Clinical De-ID',
+        baseVersionId: '00000000-0000-4000-8009-000000000003',
+        baseVersionNumber: 3,
+        draft: {
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              columns: [{ column: 'ssn', action: 'null', classification: 'phi.direct' }],
+              rows: [],
+            },
+          ],
+        },
+        updatedAt: '2026-12-23T00:00:00Z',
+      });
+
+      let resolveSnapshots!: () => void;
+      const snapshotsGate = new Promise<void>((r) => {
+        resolveSnapshots = r;
+      });
+      const posts: PolicyPrivacySummaryRequest[] = [];
+
+      server.use(
+        http.get(`${API_BASE}/connections/${connectionId}/snapshots`, async () => {
+          await snapshotsGate;
+          return HttpResponse.json([
+            {
+              id: expectedSnapshotId,
+              connection_id: connectionId,
+              snapshot_key: 'clinical_2026_12_23.bak',
+              discovered_at: '2026-12-23T00:00:00Z',
+              table_count: 1,
+              column_count: 1,
+              engine_version: 'SQL Server 2022',
+              source_size_bytes: 1024,
+            },
+          ]);
+        }),
+        http.post(`${API_BASE}/policies/${policyId}/privacy-summary`, async ({ request }) => {
+          const body = (await request.clone().json()) as PolicyPrivacySummaryRequest;
+          posts.push(body);
+          return HttpResponse.json(makeSummary(body.snapshot_id ?? null));
+        }),
+      );
+
+      const view = renderAppAs('alex.steward', 'policies');
+      await screen.findByText(/unsaved changes/i);
+      expect(posts).toHaveLength(0);
+
+      resolveSnapshots();
+      await waitFor(() => expect(posts).toHaveLength(1));
+      expect(posts[0]?.snapshot_id).toBe(expectedSnapshotId);
+      expect(posts[0]?.definition?.tables[0]?.columns[0]?.action).toBe('null');
+      view.unmount();
+      window.sessionStorage.clear();
+      server.resetHandlers();
+    }
+
+    // Edge case 5: historical version selection waits for versionQuery to settle before posting
+    {
+      let resolveHistoryExport!: () => void;
+      const historyExportGate = new Promise<void>((r) => {
+        resolveHistoryExport = r;
+      });
+      const posts: PolicyPrivacySummaryRequest[] = [];
+
+      server.use(
+        http.get(`${API_BASE}/policies/${policyId}/export`, async ({ request }) => {
+          const url = new URL(request.url);
+          const ver = Number(url.searchParams.get('version') ?? '3');
+          if (ver === 2) {
+            await historyExportGate;
+          }
+          const payload: PolicyExport = {
+            export_version: '1',
+            policy: {
+              id: policyId,
+              name: 'Lower-Env Clinical De-ID',
+              description: 'Clinical policy',
+              connection_id: connectionId,
+              sink_id: SINK_ICEBERG,
+              environment: 'lower-env',
+              target_mode: 'lake',
+              latest_version: 3,
+              latest_version_state: 'draft',
+              latest_approved_version: 2,
+              archived_at: null,
+              archived_by: null,
+              created_by: MOCK_USERS[1]!.id,
+              created_at: '2026-12-01T00:00:00Z',
+            },
+            version: {
+              id: `00000000-0000-4000-8009-00000000000${ver}`,
+              policy_id: policyId,
+              version: ver,
+              state: ver === 2 ? 'approved' : 'draft',
+              definition: {
+                tables: [
+                  {
+                    schema_name: 'dbo',
+                    table_name: 'Patients',
+                    columns: [
+                      {
+                        column: 'ssn',
+                        action: ver === 2 ? 'tokenize' : 'redact',
+                        classification: 'phi.direct',
+                      },
+                    ],
+                    rows: [],
+                  },
+                ],
+              },
+              definition_hash: `hash-v${ver}`,
+              author_id: MOCK_USERS[1]!.id,
+              created_at: '2026-12-01T00:00:00Z',
+              submitted_at: null,
+              finalized_at: null,
+            },
+            approvals: [],
+          };
+          return HttpResponse.json(payload);
+        }),
+        http.post(`${API_BASE}/policies/${policyId}/privacy-summary`, async ({ request }) => {
+          const body = (await request.clone().json()) as PolicyPrivacySummaryRequest;
+          posts.push(body);
+          return HttpResponse.json(makeSummary(body.snapshot_id ?? null));
+        }),
+      );
+
+      const view = renderAppAs('alex.steward', 'policies');
+      await waitFor(() => expect(posts).toHaveLength(1));
+
+      const versionSelect = screen.getByRole('combobox', { name: /policy version/i });
+      await user.selectOptions(versionSelect, '2');
+      // Still 1 POST while historical v2 export is loading.
+      expect(posts).toHaveLength(1);
+
+      resolveHistoryExport();
+      await waitFor(() => expect(posts).toHaveLength(2));
+      expect(posts[1]?.version).toBe(2);
+      expect(posts[1]?.definition?.tables[0]?.columns[0]?.action).toBe('tokenize');
+      expect(posts[1]?.snapshot_id).toBeTruthy();
+      view.unmount();
+    }
+  });
+
+  it('gates subset-estimate POST on staggered snapshot resolution so it fires once with resolved snapshot_id', async () => {
+    const policyId = POLICY_CLINICAL;
+    const connectionId = CONN_CLINICAL;
+    const expectedSnapshotId = SNAP_CLINICAL_FULL;
+
+    let resolveSnapshots!: () => void;
+    const snapshotsGate = new Promise<void>((r) => {
+      resolveSnapshots = r;
+    });
+    const subsetEstimatePosts: PolicySubsetEstimateRequest[] = [];
+
+    const estimateResponse: PolicySubsetEstimateResponse = {
+      policy_id: policyId,
+      snapshot_id: expectedSnapshotId,
+      provenance: 'catalog_heuristic',
+      calibrated_run_id: null,
+      subsetting_enabled: true,
+      wave_count: 1,
+      tables_with_missing_stats: 0,
+      total_source_rows: 1000,
+      total_estimated_output_rows: 100,
+      total_source_bytes: 10000,
+      total_estimated_output_bytes: 1000,
+      row_reduction_pct: 90,
+      byte_reduction_pct: 90,
+      caveats: [],
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          table_ref: 'dbo.Patients',
+          wave_index: 0,
+          mode: 'de_identify',
+          role: 'root',
+          source_rows: 1000,
+          estimated_output_rows: 100,
+          source_bytes: 10000,
+          estimated_output_bytes: 1000,
+          row_retention_pct: 10,
+          calibrated: false,
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/policies/${policyId}/export`, () => {
+        const payload: PolicyExport = {
+          export_version: '1',
+          policy: {
+            id: policyId,
+            name: 'Lower-Env Clinical De-ID',
+            description: 'Clinical policy with subsetting',
+            connection_id: connectionId,
+            sink_id: SINK_ICEBERG,
+            environment: 'lower-env',
+            target_mode: 'lake',
+            latest_version: 3,
+            latest_version_state: 'draft',
+            latest_approved_version: 2,
+            archived_at: null,
+            archived_by: null,
+            created_by: MOCK_USERS[1]!.id,
+            created_at: '2026-12-01T00:00:00Z',
+          },
+          version: {
+            id: '00000000-0000-4000-8009-000000000003',
+            policy_id: policyId,
+            version: 3,
+            state: 'draft',
+            definition: {
+              tables: [
+                {
+                  schema_name: 'dbo',
+                  table_name: 'Patients',
+                  mode: 'de_identify',
+                  columns: [{ column: 'patient_id', action: 'keep', classification: 'public' }],
+                  rows: [],
+                },
+              ],
+              subsetting: {
+                target_schema: 'dbo',
+                target_table: 'Patients',
+                sample_percent: 10,
+                root_predicate: null,
+                seed_ref: 'clinical-seed-v1',
+                lookup_mode: 'full',
+                cycle_break_edges: [],
+              },
+            },
+            definition_hash: 'hash-v3-subset',
+            author_id: MOCK_USERS[1]!.id,
+            created_at: '2026-12-01T00:00:00Z',
+            submitted_at: null,
+            finalized_at: null,
+          },
+          approvals: [],
+        };
+        return HttpResponse.json(payload);
+      }),
+      http.get(`${API_BASE}/connections/${connectionId}/snapshots`, async () => {
+        await snapshotsGate;
+        return HttpResponse.json([
+          {
+            id: expectedSnapshotId,
+            connection_id: connectionId,
+            snapshot_key: 'clinical_2026_12_23.bak',
+            discovered_at: '2026-12-23T00:00:00Z',
+            table_count: 1,
+            column_count: 1,
+            engine_version: 'SQL Server 2022',
+            source_size_bytes: 10000,
+          },
+        ]);
+      }),
+      http.post(`${API_BASE}/policies/${policyId}/subset-estimate`, async ({ request }) => {
+        const body = (await request.clone().json()) as PolicySubsetEstimateRequest;
+        subsetEstimatePosts.push(body);
+        return HttpResponse.json(estimateResponse);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    // Export resolves first and renders the subsetting cascade preview, but snapshots are still loading.
+    await screen.findByTestId('fk-cascade-preview');
+    expect(subsetEstimatePosts).toHaveLength(0);
+
+    // Resolve snapshots -> exactly ONE subset-estimate POST fires with resolved snapshot_id.
+    resolveSnapshots();
+    await waitFor(() => {
+      expect(screen.getByTestId('subset-volume-summary')).toBeInTheDocument();
+    });
+    expect(subsetEstimatePosts).toHaveLength(1);
+    expect(subsetEstimatePosts[0]?.snapshot_id).toBe(expectedSnapshotId);
   });
 });
