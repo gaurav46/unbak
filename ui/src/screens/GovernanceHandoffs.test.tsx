@@ -73,7 +73,10 @@ describe('Governance stage handoffs', () => {
       window.history.replaceState(null, '', '/');
       const { unmount } = renderAppAs('casey.admin', item.screen);
       const bar = await screen.findByTestId('stage-handoff-bar');
-      expect(within(bar).getByText(item.stage)).toHaveAttribute('aria-current', 'step');
+      expect(within(bar).getByText(new RegExp(`^${item.stage}`))).toHaveAttribute(
+        'aria-current',
+        'step',
+      );
       expect(within(bar).getByRole('button', { name: item.action })).toBeInTheDocument();
       unmount();
     }
@@ -397,7 +400,10 @@ describe('Governance stage handoffs', () => {
       window.history.replaceState(null, '', '/');
       const { unmount } = renderAppAs('casey.admin', item.screen);
       const bar = await screen.findByTestId('stage-handoff-bar');
-      expect(within(bar).getByText(item.stage)).toHaveAttribute('aria-current', 'step');
+      expect(within(bar).getByText(new RegExp(`^${item.stage}`))).toHaveAttribute(
+        'aria-current',
+        'step',
+      );
       expect(within(bar).getByTestId('stage-handoff-summary')).toHaveTextContent('0 of 6 complete');
       expect(bar.querySelectorAll('svg.lucide-check')).toHaveLength(0);
       if (item.screen === 'pipelines') {
@@ -414,7 +420,7 @@ describe('Governance stage handoffs', () => {
     renderAppAs('alex.steward', 'pipelines');
 
     const bar = await screen.findByTestId('stage-handoff-bar');
-    await user.click(within(bar).getByRole('button', { name: 'Policy' }));
+    await user.click(within(bar).getByRole('button', { name: /^Policy,/ }));
     expect(
       await screen.findByRole('heading', { level: 1, name: /policy editor/i }),
     ).toBeInTheDocument();
@@ -426,7 +432,7 @@ describe('Governance stage handoffs', () => {
     await user.type(entityInput, 'patient_dirty_stage_nav');
 
     const policyBar = screen.getByTestId('stage-handoff-bar');
-    await user.click(within(policyBar).getByRole('button', { name: 'Connections' }));
+    await user.click(within(policyBar).getByRole('button', { name: /^Connections,/ }));
     const dialog = await screen.findByRole('dialog');
     expect(dialog).toHaveTextContent(/unsaved/i);
 

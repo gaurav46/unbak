@@ -3,7 +3,6 @@ import { useQueries, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowRight,
-  CheckCircle2,
   Cloud,
   Database,
   GitBranch,
@@ -65,6 +64,7 @@ import { ActionButton, OutlinedButton } from '../components/FormControls';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { StageHandoffBar } from '../components/StageHandoffBar';
+import { StepStatusIndicator } from '../components/StepStatusIndicator';
 import { useConnectorResourceCrud } from '../components/useConnectorResourceCrud';
 import { useSession } from '../context/SessionContext';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
@@ -629,6 +629,7 @@ export function ConnectionsSnapshotsScreen({
               return (
                 <li
                   key={step.id}
+                  aria-current={isActive ? 'step' : undefined}
                   className={
                     step.done
                       ? 'flex flex-col justify-between rounded-lg border border-emerald-200 bg-emerald-50/50 p-3.5'
@@ -650,17 +651,10 @@ export function ConnectionsSnapshotsScreen({
                       >
                         {step.title}
                       </span>
-                      {step.done ? (
-                        <CheckCircle2
-                          className="h-4 w-4 shrink-0 text-emerald-600"
-                          aria-hidden="true"
-                        />
-                      ) : isActive ? (
-                        <span
-                          className="h-2 w-2 shrink-0 rounded-full bg-indigo-600"
-                          aria-hidden="true"
-                        />
-                      ) : null}
+                      <StepStatusIndicator
+                        status={step.done ? 'complete' : isActive ? 'current' : 'incomplete'}
+                        prefix=" "
+                      />
                     </div>
                     <p
                       className={
