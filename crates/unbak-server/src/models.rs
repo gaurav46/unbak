@@ -1280,6 +1280,9 @@ pub struct Connection {
     pub config: serde_json::Value,
     /// Optional reference to an envelope-encrypted credential secret.
     pub secret_id: Option<Uuid>,
+    /// Optional reference to an envelope-encrypted SSH tunnel secret (`ssh_tunnel_credential`).
+    #[serde(default)]
+    pub ssh_tunnel_secret_id: Option<Uuid>,
     /// Creator user ID.
     pub created_by: Option<Uuid>,
     /// Creation timestamp.
@@ -1335,6 +1338,9 @@ pub struct CreateConnectionRequest {
     pub config: serde_json::Value,
     /// Optional encrypted secret reference ID.
     pub secret_id: Option<Uuid>,
+    /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
+    #[serde(default)]
+    pub ssh_tunnel_secret_id: Option<Uuid>,
 }
 
 /// Request body for `PATCH /api/connections/{id}`.
@@ -1356,6 +1362,13 @@ pub struct UpdateConnectionRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub secret_id: Option<Option<Uuid>>,
+    /// Optional updated SSH tunnel secret reference ID (`null` clears; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub ssh_tunnel_secret_id: Option<Option<Uuid>>,
 }
 
 /// Response returned by `DELETE /api/connections/{id}`.
@@ -1382,6 +1395,9 @@ pub struct SinkRecord {
     pub config: serde_json::Value,
     /// Optional encrypted secret reference ID.
     pub secret_id: Option<Uuid>,
+    /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
+    #[serde(default)]
+    pub ssh_tunnel_secret_id: Option<Uuid>,
     /// Creator user ID.
     pub created_by: Option<Uuid>,
     /// Creation timestamp.
@@ -1402,6 +1418,9 @@ pub struct CreateSinkRequest {
     pub config: serde_json::Value,
     /// Optional encrypted secret reference ID.
     pub secret_id: Option<Uuid>,
+    /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
+    #[serde(default)]
+    pub ssh_tunnel_secret_id: Option<Uuid>,
 }
 
 /// Request body for `PATCH /api/sinks/{id}`.
@@ -1430,6 +1449,13 @@ pub struct UpdateSinkRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub secret_id: Option<Option<Uuid>>,
+    /// Optional updated SSH tunnel secret reference ID (`null` clears; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub ssh_tunnel_secret_id: Option<Option<Uuid>>,
 }
 
 /// Response returned by `DELETE /api/sinks/{id}`.
@@ -1454,6 +1480,9 @@ pub struct TestConnectionRequest {
     pub config: serde_json::Value,
     /// Optional encrypted secret reference ID.
     pub secret_id: Option<Uuid>,
+    /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
+    #[serde(default)]
+    pub ssh_tunnel_secret_id: Option<Uuid>,
 }
 
 /// Request body for `POST /api/sinks/test`.
@@ -1471,6 +1500,9 @@ pub struct TestSinkRequest {
     pub config: serde_json::Value,
     /// Optional encrypted secret reference ID.
     pub secret_id: Option<Uuid>,
+    /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
+    #[serde(default)]
+    pub ssh_tunnel_secret_id: Option<Uuid>,
 }
 
 /// Outcome severity for a single connection/sink probe step.
@@ -4541,6 +4573,9 @@ pub struct ProbeJobTargetSpec {
     /// Optional envelope-encrypted secret reference ID (ADR 0008).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_id: Option<Uuid>,
+    /// Optional envelope-encrypted SSH tunnel secret reference ID (ADR 0008).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_tunnel_secret_id: Option<Uuid>,
 }
 
 /// Worker-dispatched connection or sink probe job record returned by `GET /api/probe-jobs/{job_id}`.
@@ -4605,6 +4640,10 @@ pub struct LeasedProbeJob {
     /// Workers unwrap this envelope into zeroizing `SecretBytes` and drop it immediately after use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapped_secret: Option<unbak_keys::WrappedSecret>,
+    /// Optional KEK-wrapped SSH tunnel credential envelope required when SSH tunneling is enabled.
+    /// Workers unwrap this envelope into zeroizing `SecretBytes` and drop it immediately after use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_ssh_tunnel_secret: Option<unbak_keys::WrappedSecret>,
 }
 
 /// Response returned by `POST /api/worker/probes/lease`.

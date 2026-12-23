@@ -37,13 +37,17 @@ use unbak_server::probes::{
     ProbePolicy, finalize_response_with_meta, parse_http_host_port, ssrf_rejection_hint,
     validate_probe_hostname_classified, validate_probe_ip_classified,
 };
-use unbak_server::store::is_valid_object_store_bucket;
+use unbak_server::store::{
+    ParsedSshTunnelConfig, connector_supports_ssh_tunnel, is_allowed_ssh_tunnel_secret_purpose,
+    is_valid_object_store_bucket, parse_ssh_tunnel_config,
+};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::client::ProbeLeaseClient;
 use crate::error::{Result, WorkerError};
 use crate::local_path::{LocalPathError, LocalPathTarget, confine_local_path};
+use crate::ssh::{SshLoopbackForwarder, SshTunnelCredentials, SshTunnelSession};
 
 /// Hard wall-clock timeout for a single worker-side authenticated probe (15 seconds).
 pub const WORKER_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -308,6 +312,95 @@ impl WorkerProbeRuntime {
             })?;
         Ok(PinnedHttpClient { client, host, port })
     }
+
+    fn build_tunneled_http_client(
+        &self,
+        url: &str,
+        forward_addr: SocketAddr,
+    ) -> std::result::Result<(PinnedHttpClient, String), HttpClientBootstrapError> {
+        let mut parsed = reqwest::Url::parse(url).map_err(|_| HttpClientBootstrapError {
+            message: "Invalid ClickHouse HTTP(S) endpoint URL".to_owned(),
+            hint: Some("Provide a valid `http://` or `https://` ClickHouse URL.".to_owned()),
+        })?;
+        let orig_host = parsed
+            .host_str()
+            .ok_or_else(|| HttpClientBootstrapError {
+                message: "Invalid ClickHouse HTTP(S) endpoint URL".to_owned(),
+                hint: Some("Provide a valid `http://` or `https://` ClickHouse URL.".to_owned()),
+            })?
+            .to_owned();
+        let orig_port = parsed.port_or_known_default().unwrap_or(8123);
+        let unbracketed = orig_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&orig_host);
+
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none());
+        for cert in &self.custom_root_certs {
+            let req_cert = reqwest::Certificate::from_der(cert.as_ref()).map_err(|err| {
+                HttpClientBootstrapError {
+                    message: format!(
+                        "invalid custom root certificate: {}",
+                        sanitize_reqwest_error(err)
+                    ),
+                    hint: None,
+                }
+            })?;
+            builder = builder.add_root_certificate(req_cert);
+        }
+
+        if parsed.scheme() == "https" && unbracketed.parse::<IpAddr>().is_err() {
+            builder = builder.resolve(unbracketed, forward_addr);
+            parsed
+                .set_port(Some(forward_addr.port()))
+                .map_err(|()| HttpClientBootstrapError {
+                    message: "Failed to configure SSH tunnel forwarder port".to_owned(),
+                    hint: None,
+                })?;
+        } else {
+            let mut headers = reqwest::header::HeaderMap::new();
+            let host_header = format!("{orig_host}:{orig_port}");
+            if let Ok(val) = reqwest::header::HeaderValue::from_str(&host_header) {
+                headers.insert(reqwest::header::HOST, val);
+            }
+            builder = builder.default_headers(headers);
+            let forward_host = match forward_addr.ip() {
+                IpAddr::V4(v4) => v4.to_string(),
+                IpAddr::V6(v6) => format!("[{v6}]"),
+            };
+            parsed
+                .set_host(Some(&forward_host))
+                .map_err(|_| HttpClientBootstrapError {
+                    message: "Failed to configure SSH tunnel forwarder host".to_owned(),
+                    hint: None,
+                })?;
+            parsed
+                .set_port(Some(forward_addr.port()))
+                .map_err(|()| HttpClientBootstrapError {
+                    message: "Failed to configure SSH tunnel forwarder port".to_owned(),
+                    hint: None,
+                })?;
+        }
+
+        let client = builder.build().map_err(|err| HttpClientBootstrapError {
+            message: format!(
+                "failed to initialize tunneled HTTP client: {}",
+                sanitize_reqwest_error(err)
+            ),
+            hint: None,
+        })?;
+        Ok((
+            PinnedHttpClient {
+                client,
+                host: orig_host,
+                port: orig_port,
+            },
+            parsed.to_string(),
+        ))
+    }
 }
 
 #[derive(Debug)]
@@ -568,19 +661,108 @@ async fn run_worker_stages(
     progress: Option<(&dyn ProbeLeaseClient, &str)>,
 ) -> Vec<ProbeStepResult> {
     let mut steps = lease.job.steps.clone();
-    let creds = match unwrap_lease_credentials(lease, runtime).await {
-        Ok(c) => c,
-        Err(step) => {
-            steps.push(step);
-            steps.push(skipped_stage(read_stage_name(
-                &lease.target.connector_kind,
-                lease.job.target_kind,
-            )));
+    let stage2_name = read_stage_name(&lease.target.connector_kind, lease.job.target_kind);
+
+    let ssh_config = match parse_ssh_tunnel_config(&lease.target.config) {
+        Ok(Some(cfg)) => {
+            if !connector_supports_ssh_tunnel(lease.job.target_kind, &lease.target.connector_kind) {
+                steps.push(ProbeStepResult {
+                    name: "SSH Tunnel".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!(
+                        "SSH tunneling is only supported for `postgres` sources and `clickhouse` sinks (not `{}`)",
+                        lease.target.connector_kind
+                    ),
+                    hint: Some("Disable SSH tunneling for this connector kind.".to_owned()),
+                    latency_ms: Some(0),
+                });
+                steps.push(skipped_stage("TLS & Credentials"));
+                steps.push(skipped_stage(stage2_name));
+                return steps;
+            }
+            Some(cfg)
+        }
+        Ok(None) => None,
+        Err(err) => {
+            steps.push(ProbeStepResult {
+                name: "SSH Tunnel".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: sanitize_error(&err.to_string()),
+                hint: Some(
+                    "Verify Tunnel Host, Tunnel Port, Tunnel User, and SHA256:<base64> Host Key Fingerprint."
+                        .to_owned(),
+                ),
+                latency_ms: Some(0),
+            });
+            steps.push(skipped_stage("TLS & Credentials"));
+            steps.push(skipped_stage(stage2_name));
             return steps;
         }
     };
 
-    let stage1 = execute_stage_one(lease, creds.as_ref(), runtime).await;
+    let ssh_session = if let Some(ref cfg) = ssh_config {
+        match establish_ssh_tunnel(cfg, lease, runtime).await {
+            Ok((session, step)) => {
+                steps.push(step);
+                if let Some((client, worker_id)) = progress {
+                    let _ = client
+                        .report_probe_progress(lease.job.id, worker_id, steps.clone())
+                        .await;
+                }
+                Some(session)
+            }
+            Err(step) => {
+                steps.push(step);
+                steps.push(skipped_stage("TLS & Credentials"));
+                steps.push(skipped_stage(stage2_name));
+                return steps;
+            }
+        }
+    } else {
+        None
+    };
+
+    let creds = match unwrap_lease_credentials(lease, runtime).await {
+        Ok(c) => c,
+        Err(step) => {
+            steps.push(step);
+            steps.push(skipped_stage(stage2_name));
+            if let Some(session) = ssh_session {
+                session.close().await;
+            }
+            return steps;
+        }
+    };
+
+    let forwarder_cancel = CancellationToken::new();
+    let clickhouse_forwarder = if lease.job.target_kind == ProbeJobTargetKind::Sink
+        && lease.target.connector_kind == "clickhouse"
+        && let Some(ref session) = ssh_session
+    {
+        match start_clickhouse_forwarder(&lease.target.config, runtime, session, &forwarder_cancel)
+            .await
+        {
+            Ok(fwd) => Some(fwd),
+            Err(step) => {
+                steps.push(step);
+                steps.push(skipped_stage(stage2_name));
+                drop(creds);
+                session.close().await;
+                return steps;
+            }
+        }
+    } else {
+        None
+    };
+
+    let stage1 = execute_stage_one(
+        lease,
+        creds.as_ref(),
+        runtime,
+        ssh_session.as_ref(),
+        clickhouse_forwarder.as_ref(),
+    )
+    .await;
     let stage1_ok = stage1.step.status == ProbeStepStatus::Pass;
     steps.push(stage1.step);
     if let Some((client, worker_id)) = progress {
@@ -590,18 +772,194 @@ async fn run_worker_stages(
     }
 
     let stage2 = if stage1_ok {
-        execute_stage_two(lease, creds.as_ref(), runtime, stage1.pg_session).await
+        execute_stage_two(
+            lease,
+            creds.as_ref(),
+            runtime,
+            stage1.pg_session,
+            clickhouse_forwarder.as_ref(),
+        )
+        .await
     } else {
-        skipped_stage(read_stage_name(
-            &lease.target.connector_kind,
-            lease.job.target_kind,
-        ))
+        skipped_stage(stage2_name)
     };
     steps.push(stage2);
 
+    // Drop forwarder & cancel token first so all forwarded channels close immediately.
+    drop(clickhouse_forwarder);
+    forwarder_cancel.cancel();
+    if let Some(session) = ssh_session {
+        session.close().await;
+    }
     // `creds` drops here, zeroizing all unwrapped secret bytes before returning.
     drop(creds);
     steps
+}
+
+async fn establish_ssh_tunnel(
+    cfg: &ParsedSshTunnelConfig,
+    lease: &LeasedProbeJob,
+    runtime: &WorkerProbeRuntime,
+) -> std::result::Result<(SshTunnelSession, ProbeStepResult), ProbeStepResult> {
+    let started = Instant::now();
+    let wrapped = match (
+        &lease.wrapped_ssh_tunnel_secret,
+        lease.target.ssh_tunnel_secret_id,
+    ) {
+        (Some(w), _) => w,
+        (None, Some(secret_id)) => {
+            return Err(ProbeStepResult {
+                name: "SSH Tunnel".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: format!(
+                    "SSH tunnel secret `{secret_id}` does not have a KEK-wrapped envelope available for worker unwrapping"
+                ),
+                hint: Some(
+                    "Re-store or rotate this `ssh_tunnel_credential` secret using envelope encryption (ADR 0008)."
+                        .to_owned(),
+                ),
+                latency_ms: Some(elapsed_ms(started)),
+            });
+        }
+        (None, None) => {
+            return Err(ProbeStepResult {
+                name: "SSH Tunnel".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: "SSH tunneling requires an envelope-encrypted `ssh_tunnel_credential` secret"
+                    .to_owned(),
+                hint: Some(
+                    "Attach an `ssh_tunnel_credential` secret containing the bastion private key or password."
+                        .to_owned(),
+                ),
+                latency_ms: Some(elapsed_ms(started)),
+            });
+        }
+    };
+
+    if !is_allowed_ssh_tunnel_secret_purpose(&wrapped.purpose) {
+        return Err(ProbeStepResult {
+            name: "SSH Tunnel".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "Attached SSH tunnel secret purpose is not permitted; expected `ssh_tunnel_credential`"
+                .to_owned(),
+            hint: Some(
+                "Attach a secret created with purpose `ssh_tunnel_credential`.".to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(started)),
+        });
+    }
+
+    let Some(kek) = runtime.kek_provider.as_ref() else {
+        return Err(ProbeStepResult {
+            name: "SSH Tunnel".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "Worker has no KEK provider configured to unwrap SSH tunnel credentials"
+                .to_owned(),
+            hint: Some(
+                "Configure both unbak-worker (--kek-file or UNBAK_KEK_FILE) and unbak-server (UNBAK_KEK_FILE) with the same KEK file."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(started)),
+        });
+    };
+
+    let secret_bytes = unwrap_wrapped_secret(kek, wrapped).await.map_err(|err| {
+        ProbeStepResult {
+            name: "SSH Tunnel".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: format!("Failed to unwrap SSH tunnel credential envelope: {err}"),
+            hint: Some(
+                "Verify that unbak-server and unbak-worker share the same KEK file matching this secret's kek_id."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(started)),
+        }
+    })?;
+
+    let ssh_creds =
+        SshTunnelCredentials::from_secret_bytes(&secret_bytes, cfg.method).map_err(|err| {
+            ProbeStepResult {
+                name: "SSH Tunnel".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: err.message,
+                hint: Some(err.hint),
+                latency_ms: Some(elapsed_ms(started)),
+            }
+        })?;
+    drop(secret_bytes);
+
+    let bastion_addr = resolve_and_validate(&cfg.host, cfg.port, runtime.probe_policy)
+        .await
+        .map_err(|err| ProbeStepResult {
+            name: "SSH Tunnel".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: format!("SSH bastion {}", err.message),
+            hint: Some(err.hint),
+            latency_ms: Some(elapsed_ms(started)),
+        })?;
+
+    let session = SshTunnelSession::connect(cfg, bastion_addr, &ssh_creds)
+        .await
+        .map_err(|err| ProbeStepResult {
+            name: "SSH Tunnel".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: err.message,
+            hint: Some(err.hint),
+            latency_ms: Some(elapsed_ms(started)),
+        })?;
+    drop(ssh_creds);
+
+    let step = ProbeStepResult {
+        name: "SSH Tunnel".to_owned(),
+        status: ProbeStepStatus::Pass,
+        message: format!("Connected to {}:{}", cfg.host, cfg.port),
+        hint: None,
+        latency_ms: Some(elapsed_ms(started)),
+    };
+    Ok((session, step))
+}
+
+async fn start_clickhouse_forwarder(
+    config: &serde_json::Value,
+    runtime: &WorkerProbeRuntime,
+    session: &SshTunnelSession,
+    cancel: &CancellationToken,
+) -> std::result::Result<SshLoopbackForwarder, ProbeStepResult> {
+    let started = Instant::now();
+    let url = clickhouse_url(config);
+    let Some((host, port)) = parse_http_host_port(url) else {
+        return Err(ProbeStepResult {
+            name: "TLS & Credentials".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "Invalid ClickHouse HTTP(S) endpoint URL".to_owned(),
+            hint: Some("Provide a valid `http://` or `https://` ClickHouse URL.".to_owned()),
+            latency_ms: Some(elapsed_ms(started)),
+        });
+    };
+    if let Err(rej) =
+        validate_probe_hostname_classified(&host, runtime.probe_policy.for_tunneled_target())
+    {
+        return Err(ProbeStepResult {
+            name: "TLS & Credentials".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: format!(
+                "Tunneled target `{host}:{port}` is blocked by SSRF policy ({})",
+                rej.reason
+            ),
+            hint: Some(ssrf_rejection_hint(rej.kind)),
+            latency_ms: Some(elapsed_ms(started)),
+        });
+    }
+    session
+        .start_loopback_forwarder(host, port, cancel.clone())
+        .await
+        .map_err(|err| ProbeStepResult {
+            name: "TLS & Credentials".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: err.message,
+            hint: Some(err.hint),
+            latency_ms: Some(elapsed_ms(started)),
+        })
 }
 
 fn read_stage_name(kind: &str, target_kind: ProbeJobTargetKind) -> &'static str {
@@ -722,18 +1080,20 @@ async fn execute_stage_one(
     lease: &LeasedProbeJob,
     creds: Option<&ProbeCredentials>,
     runtime: &WorkerProbeRuntime,
+    ssh_session: Option<&SshTunnelSession>,
+    clickhouse_forwarder: Option<&SshLoopbackForwarder>,
 ) -> StageOneResult {
     let spec = &lease.target;
     match (lease.job.target_kind, spec.connector_kind.as_str()) {
         (ProbeJobTargetKind::Connection, "postgres") => {
-            probe_postgres_auth(&spec.config, creds, runtime).await
+            probe_postgres_auth(&spec.config, creds, runtime, ssh_session).await
         }
         (ProbeJobTargetKind::Connection, "mssql-bak") => StageOneResult {
             step: probe_mssql_bak_stage1(&spec.config, creds, runtime).await,
             pg_session: None,
         },
         (ProbeJobTargetKind::Sink, "clickhouse") => StageOneResult {
-            step: probe_clickhouse_auth(&spec.config, creds, runtime).await,
+            step: probe_clickhouse_auth(&spec.config, creds, runtime, clickhouse_forwarder).await,
             pg_session: None,
         },
         (ProbeJobTargetKind::Sink, "iceberg") => StageOneResult {
@@ -764,6 +1124,7 @@ async fn execute_stage_two(
     creds: Option<&ProbeCredentials>,
     runtime: &WorkerProbeRuntime,
     pg_session: Option<PgStream>,
+    clickhouse_forwarder: Option<&SshLoopbackForwarder>,
 ) -> ProbeStepResult {
     let spec = &lease.target;
     match (lease.job.target_kind, spec.connector_kind.as_str()) {
@@ -778,7 +1139,7 @@ async fn execute_stage_two(
             probe_mssql_bak_stage2(&spec.config, creds, runtime).await
         }
         (ProbeJobTargetKind::Sink, "clickhouse") => {
-            probe_clickhouse_database(&spec.config, creds, runtime).await
+            probe_clickhouse_database(&spec.config, creds, runtime, clickhouse_forwarder).await
         }
         (ProbeJobTargetKind::Sink, "iceberg") => {
             probe_iceberg_warehouse_write(
@@ -918,9 +1279,12 @@ async fn read_bounded_text(mut resp: reqwest::Response, max_bytes: usize) -> Str
 // PostgreSQL Pure-Rust Wire Protocol Probe (TLS + SCRAM-SHA-256 + SELECT 1)
 // ---------------------------------------------------------------------------
 
+trait PgTransport: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> PgTransport for T {}
+
 enum PgStream {
-    Plain(TcpStream),
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Plain(Box<dyn PgTransport>),
+    Tls(Box<tokio_rustls::client::TlsStream<Box<dyn PgTransport>>>),
 }
 
 impl PgStream {
@@ -1041,6 +1405,7 @@ async fn probe_postgres_auth(
     config: &serde_json::Value,
     creds: Option<&ProbeCredentials>,
     runtime: &WorkerProbeRuntime,
+    ssh_session: Option<&SshTunnelSession>,
 ) -> StageOneResult {
     let started = Instant::now();
     let host = config
@@ -1094,41 +1459,76 @@ async fn probe_postgres_auth(
         };
     }
 
-    let addr = match resolve_and_validate(host, port, runtime.probe_policy).await {
-        Ok(a) => a,
-        Err(err) => {
-            return StageOneResult {
-                step: ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: err.message,
-                    hint: Some(err.hint),
-                    latency_ms: Some(elapsed_ms(started)),
-                },
-                pg_session: None,
-            };
-        }
-    };
-
-    let mut tcp = match TcpStream::connect(addr).await {
-        Ok(s) => s,
-        Err(err) => {
+    let mut tcp: Box<dyn PgTransport> = if let Some(session) = ssh_session {
+        if let Err(rej) =
+            validate_probe_hostname_classified(host, runtime.probe_policy.for_tunneled_target())
+        {
             return StageOneResult {
                 step: ProbeStepResult {
                     name: "TLS & Credentials".to_owned(),
                     status: ProbeStepStatus::Fatal,
                     message: format!(
-                        "TCP connection to `{host}:{port}` failed: {}",
-                        sanitize_error(&err.to_string())
+                        "Tunneled target `{host}:{port}` is blocked by SSRF policy ({})",
+                        rej.reason
                     ),
-                    hint: Some(
-                        "Verify the PostgreSQL host, port, and firewall rules from the worker network."
-                            .to_owned(),
-                    ),
+                    hint: Some(ssrf_rejection_hint(rej.kind)),
                     latency_ms: Some(elapsed_ms(started)),
                 },
                 pg_session: None,
             };
+        }
+        match session.open_direct_tcpip(host, port).await {
+            Ok(channel_stream) => Box::new(channel_stream),
+            Err(err) => {
+                return StageOneResult {
+                    step: ProbeStepResult {
+                        name: "TLS & Credentials".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: err.message,
+                        hint: Some(err.hint),
+                        latency_ms: Some(elapsed_ms(started)),
+                    },
+                    pg_session: None,
+                };
+            }
+        }
+    } else {
+        let addr = match resolve_and_validate(host, port, runtime.probe_policy).await {
+            Ok(a) => a,
+            Err(err) => {
+                return StageOneResult {
+                    step: ProbeStepResult {
+                        name: "TLS & Credentials".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: err.message,
+                        hint: Some(err.hint),
+                        latency_ms: Some(elapsed_ms(started)),
+                    },
+                    pg_session: None,
+                };
+            }
+        };
+
+        match TcpStream::connect(addr).await {
+            Ok(s) => Box::new(s),
+            Err(err) => {
+                return StageOneResult {
+                    step: ProbeStepResult {
+                        name: "TLS & Credentials".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: format!(
+                            "TCP connection to `{host}:{port}` failed: {}",
+                            sanitize_error(&err.to_string())
+                        ),
+                        hint: Some(
+                            "Verify the PostgreSQL host, port, and firewall rules from the worker network."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(elapsed_ms(started)),
+                    },
+                    pg_session: None,
+                };
+            }
         }
     };
 
@@ -2288,23 +2688,31 @@ async fn probe_clickhouse_auth(
     config: &serde_json::Value,
     creds: Option<&ProbeCredentials>,
     runtime: &WorkerProbeRuntime,
+    forwarder: Option<&SshLoopbackForwarder>,
 ) -> ProbeStepResult {
     let started = Instant::now();
     let url = clickhouse_url(config);
-    let PinnedHttpClient { client, host, port } = match runtime
-        .bootstrap_http_client(
-            url,
-            "Invalid ClickHouse HTTP(S) endpoint URL",
-            Some("Provide a valid `http://` or `https://` ClickHouse URL."),
-        )
-        .await
-    {
-        Ok(pinned) => pinned,
-        Err(err) => return err.into_fatal_step("TLS & Credentials", started),
+    let (PinnedHttpClient { client, host, port }, request_url) = if let Some(fwd) = forwarder {
+        match runtime.build_tunneled_http_client(url, fwd.local_addr()) {
+            Ok(pair) => pair,
+            Err(err) => return err.into_fatal_step("TLS & Credentials", started),
+        }
+    } else {
+        match runtime
+            .bootstrap_http_client(
+                url,
+                "Invalid ClickHouse HTTP(S) endpoint URL",
+                Some("Provide a valid `http://` or `https://` ClickHouse URL."),
+            )
+            .await
+        {
+            Ok(pinned) => (pinned, url.to_owned()),
+            Err(err) => return err.into_fatal_step("TLS & Credentials", started),
+        }
     };
 
-    let req =
-        apply_clickhouse_auth(client.post(url), config, creds).body("SELECT 1 FORMAT TabSeparated");
+    let req = apply_clickhouse_auth(client.post(&request_url), config, creds)
+        .body("SELECT 1 FORMAT TabSeparated");
 
     match req.send().await {
         Ok(resp) => {
@@ -2371,6 +2779,7 @@ async fn probe_clickhouse_database(
     config: &serde_json::Value,
     creds: Option<&ProbeCredentials>,
     runtime: &WorkerProbeRuntime,
+    forwarder: Option<&SshLoopbackForwarder>,
 ) -> ProbeStepResult {
     let started = Instant::now();
     let url = clickhouse_url(config);
@@ -2381,12 +2790,19 @@ async fn probe_clickhouse_database(
         .filter(|s| !s.is_empty())
         .unwrap_or("default");
 
-    let PinnedHttpClient { client, .. } = match runtime
-        .bootstrap_http_client(url, "Invalid ClickHouse URL", None)
-        .await
-    {
-        Ok(pinned) => pinned,
-        Err(err) => return err.into_fatal_step("Target Database", started),
+    let (PinnedHttpClient { client, .. }, request_url) = if let Some(fwd) = forwarder {
+        match runtime.build_tunneled_http_client(url, fwd.local_addr()) {
+            Ok(pair) => pair,
+            Err(err) => return err.into_fatal_step("Target Database", started),
+        }
+    } else {
+        match runtime
+            .bootstrap_http_client(url, "Invalid ClickHouse URL", None)
+            .await
+        {
+            Ok(pinned) => (pinned, url.to_owned()),
+            Err(err) => return err.into_fatal_step("Target Database", started),
+        }
     };
 
     if database.len() > 128
@@ -2409,7 +2825,7 @@ async fn probe_clickhouse_database(
     let query = format!(
         "SELECT name FROM system.databases WHERE name = '{escaped_db}' FORMAT TabSeparated"
     );
-    let req = apply_clickhouse_auth(client.post(url), config, creds).body(query);
+    let req = apply_clickhouse_auth(client.post(&request_url), config, creds).body(query);
 
     match req.send().await {
         Ok(resp) => {
@@ -3115,8 +3531,10 @@ mod tests {
                 config: json!({"host": "db.example.invalid", "port": 5432, "database": "app"}),
                 object_store_url: None,
                 secret_id: Some(Uuid::new_v4()),
+                ssh_tunnel_secret_id: None,
             },
             wrapped_secret: Some(wrapped),
+            wrapped_ssh_tunnel_secret: None,
         }
     }
 
@@ -3569,8 +3987,10 @@ mod tests {
                 config: json!({}),
                 object_store_url: None,
                 secret_id: None,
+                ssh_tunnel_secret_id: None,
             },
             wrapped_secret: None,
+            wrapped_ssh_tunnel_secret: None,
         }
     }
 

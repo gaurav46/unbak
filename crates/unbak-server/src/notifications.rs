@@ -2355,6 +2355,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -2368,6 +2369,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     object_store_url: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -2681,6 +2683,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -2693,6 +2696,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -2706,6 +2710,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     object_store_url: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await

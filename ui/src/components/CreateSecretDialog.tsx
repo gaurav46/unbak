@@ -52,6 +52,11 @@ const SECRET_PURPOSES = [
     label: 'SMTP relay credential (envelope-encrypted)',
     serverGenerated: false,
   },
+  {
+    value: 'ssh_tunnel_credential',
+    label: 'SSH tunnel credential (private key or password)',
+    serverGenerated: false,
+  },
 ] as const;
 
 export type SecretPurposeValue = (typeof SECRET_PURPOSES)[number]['value'];
@@ -121,7 +126,7 @@ export function CreateSecretDialog({
   const isSubmitting = createKey.isPending || sealing;
   const selectedMeta = availablePurposes.find((p) => p.value === purpose);
   const isServerGenerated = selectedMeta?.serverGenerated ?? false;
-  const isMultiLineCertificate = purpose === 'backup_cert';
+  const isMultiLineSecret = purpose === 'backup_cert' || purpose === 'ssh_tunnel_credential';
 
   const handleClose = () => {
     setName('');
@@ -139,7 +144,9 @@ export function CreateSecretDialog({
     }
     if (!isServerGenerated && !secretValue.trim()) {
       nextFieldErrors.secretValue =
-        'Enter the credential or certificate secret to envelope-encrypt.';
+        purpose === 'ssh_tunnel_credential'
+          ? 'Enter the SSH private key or bastion password to envelope-encrypt.'
+          : 'Enter the credential or certificate secret to envelope-encrypt.';
     }
     if (nextFieldErrors.name || nextFieldErrors.secretValue) {
       setFieldErrors(nextFieldErrors);
@@ -265,6 +272,8 @@ export function CreateSecretDialog({
                   ? 'e.g. pagerduty-hmac-secret'
                   : purpose === 'smtp_credential'
                     ? 'e.g. workspace-smtp-relay-pass'
+                    : purpose === 'ssh_tunnel_credential'
+                      ? 'e.g. prod-bastion-ssh-key'
                     : 'e.g. s3-clinical-backups-cred'
             }
             className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
@@ -342,7 +351,7 @@ export function CreateSecretDialog({
           error={fieldErrors.secretValue}
         >
           {(controlProps) =>
-            isMultiLineCertificate ? (
+            isMultiLineSecret ? (
               <TextArea
                 {...controlProps}
                 rows={5}
@@ -355,7 +364,11 @@ export function CreateSecretDialog({
                     setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
                   }
                 }}
-                placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
+                placeholder={
+                  purpose === 'ssh_tunnel_credential'
+                    ? '-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----\n(or bastion password)'
+                    : '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'
+                }
                 className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
               />
             ) : (

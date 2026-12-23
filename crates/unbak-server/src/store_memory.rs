@@ -110,12 +110,13 @@ use crate::store::{
     SchemaChangeListParams, SecretTargetBinding, WORKER_EVICTION_TTL_SECS,
     WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
     allowed_credential_secret_purposes_for_target, builtin_classification_rule_packs,
-    builtin_transform_presets, compute_schema_drift, extract_secret_target_binding,
-    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
-    is_allowed_credential_secret_purpose, is_allowed_credential_secret_purpose_for_target,
-    is_allowed_smtp_secret_purpose,
-    is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
-    is_server_generated_secret_purpose, policy_definition_references_change,
+    builtin_transform_presets, compute_schema_drift, connector_supports_ssh_tunnel,
+    extract_secret_target_binding, format_schema_drift_warning, has_full_admin_permissions,
+    hash_policy_definition, is_allowed_credential_secret_purpose,
+    is_allowed_credential_secret_purpose_for_target, is_allowed_smtp_secret_purpose,
+    is_allowed_ssh_tunnel_secret_purpose, is_allowed_webhook_secret_purpose,
+    is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_server_generated_secret_purpose,
+    parse_ssh_tunnel_config, policy_definition_references_change,
     reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_error_detail,
     sanitize_text_bounded_bytes, target_endpoint_changed, validate_api_token_request,
     validate_api_token_scopes, validate_connection_config, validate_custom_rule_pack,
@@ -245,6 +246,129 @@ fn record_secret_target_binding(
     }
 }
 
+fn validate_ssh_tunnel_secret_reference(
+    guard: &StoreInner,
+    actor: &AuthUser,
+    secret_id: Uuid,
+    check: CredentialSecretRefCheck<'_>,
+) -> Result<()> {
+    let CredentialSecretRefCheck {
+        target_kind,
+        connector_kind,
+        target_binding,
+        existing_resource,
+        existing_secret_id,
+        target_changed,
+    } = check;
+    if !connector_supports_ssh_tunnel(target_kind, connector_kind) {
+        return Err(ServerError::Validation(format!(
+            "ssh_tunnel_secret_id is only supported for `postgres` connections and `clickhouse` sinks, not `{connector_kind}`"
+        )));
+    }
+    let stored = guard.secrets.get(&secret_id).ok_or_else(|| {
+        ServerError::Validation(
+            "ssh_tunnel_secret_id does not reference an existing key in Keys".to_owned(),
+        )
+    })?;
+    if !is_allowed_ssh_tunnel_secret_purpose(&stored.meta.purpose) {
+        let message = if actor.has_permission(Permission::KeysRead) {
+            format!(
+                "ssh_tunnel_secret_id references a secret with purpose `{}` which is not permitted for SSH tunneling; expected `ssh_tunnel_credential`",
+                stored.meta.purpose
+            )
+        } else {
+            "ssh_tunnel_secret_id references a secret whose purpose is not permitted for SSH tunneling; expected `ssh_tunnel_credential`"
+                .to_owned()
+        };
+        return Err(ServerError::Validation(message));
+    }
+    if actor.has_permission(Permission::KeysManage) {
+        return Ok(());
+    }
+    let Some(expected_binding) = target_binding else {
+        return Err(ServerError::Forbidden(
+            "attaching an ssh_tunnel_secret_id requires a valid, unambiguous connector and bastion target unless holding `keys:manage` permission"
+                .to_owned(),
+        ));
+    };
+    if target_changed && existing_secret_id == Some(secret_id) {
+        return Err(ServerError::Forbidden(
+            "changing a connection or sink target or SSH bastion host, port, or host key fingerprint while retaining an existing ssh_tunnel_secret_id requires `keys:manage` permission or a new secret reference"
+                .to_owned(),
+        ));
+    }
+    if let Some(ref locked_binding) = stored.bound_target
+        && locked_binding != expected_binding
+    {
+        return Err(ServerError::Forbidden(
+            "attaching an ssh_tunnel_secret_id already bound to another bastion or connector target requires `keys:manage` permission"
+                .to_owned(),
+        ));
+    }
+    let bound_to_other_connection = guard.connections.values().any(|conn| {
+        if existing_resource == Some((ProbeJobTargetKind::Connection, conn.id))
+            || conn.ssh_tunnel_secret_id != Some(secret_id)
+        {
+            return false;
+        }
+        let existing_binding = extract_secret_target_binding(
+            ProbeJobTargetKind::Connection,
+            &conn.kind,
+            None,
+            &conn.config,
+        );
+        existing_binding.as_ref() != Some(expected_binding)
+    });
+    let bound_to_other_sink = guard.sinks.values().any(|sink| {
+        if existing_resource == Some((ProbeJobTargetKind::Sink, sink.id))
+            || sink.ssh_tunnel_secret_id != Some(secret_id)
+        {
+            return false;
+        }
+        let existing_binding = extract_secret_target_binding(
+            ProbeJobTargetKind::Sink,
+            &sink.kind,
+            sink.object_store_url.as_deref(),
+            &sink.config,
+        );
+        existing_binding.as_ref() != Some(expected_binding)
+    });
+    if bound_to_other_connection || bound_to_other_sink {
+        return Err(ServerError::Forbidden(
+            "attaching an ssh_tunnel_secret_id already bound to another bastion or connector target requires `keys:manage` permission"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_connector_ssh_tunnel_fields(
+    target_kind: ProbeJobTargetKind,
+    connector_kind: &str,
+    config: &serde_json::Value,
+    ssh_tunnel_secret_id: Option<Uuid>,
+) -> Result<()> {
+    let parsed = parse_ssh_tunnel_config(config).map_err(ServerError::Validation)?;
+    match parsed {
+        Some(_) => {
+            if !connector_supports_ssh_tunnel(target_kind, connector_kind) {
+                return Err(ServerError::Validation(format!(
+                    "SSH tunneling is only supported for `postgres` connections and `clickhouse` sinks, not `{connector_kind}`"
+                )));
+            }
+        }
+        None => {
+            if ssh_tunnel_secret_id.is_some() {
+                return Err(ServerError::Validation(
+                    "ssh_tunnel_secret_id cannot be attached when ssh_tunnel_method is `none`"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 struct CredentialSecretTarget<'a> {
     target_kind: ProbeJobTargetKind,
     connector_kind: &'a str,
@@ -261,59 +385,94 @@ fn validate_and_record_credential_secret_binding(
     guard: &mut StoreInner,
     actor: &AuthUser,
     next_secret_id: Option<Uuid>,
+    next_ssh_tunnel_secret_id: Option<Uuid>,
     target: CredentialSecretTarget<'_>,
     existing: Option<ExistingCredentialTarget<'_>>,
 ) -> Result<()> {
-    let Some(secret_id) = next_secret_id else {
+    if next_secret_id.is_none() && next_ssh_tunnel_secret_id.is_none() {
         return Ok(());
-    };
-    let (existing_resource, existing_secret_id, target_changed) = match existing {
-        Some(prev) => {
-            let (id, kind, url, cfg, secret_id) = match prev {
-                ExistingCredentialTarget::Connection(c) => {
-                    (c.id, c.kind.as_str(), None, &c.config, c.secret_id)
-                }
-                ExistingCredentialTarget::Sink(s) => (
-                    s.id,
-                    s.kind.as_str(),
-                    s.object_store_url.as_deref(),
-                    &s.config,
-                    s.secret_id,
-                ),
-            };
-            let changed = target_endpoint_changed(
-                target.target_kind,
-                kind,
-                url,
-                cfg,
-                target.connector_kind,
-                target.object_store_url,
-                target.config,
-            );
-            (Some((target.target_kind, id)), secret_id, changed)
-        }
-        None => (None, None, false),
-    };
+    }
+    let (existing_resource, existing_secret_id, existing_ssh_tunnel_secret_id, target_changed) =
+        match existing {
+            Some(prev) => {
+                let (id, kind, url, cfg, secret_id, ssh_tunnel_secret_id) = match prev {
+                    ExistingCredentialTarget::Connection(c) => (
+                        c.id,
+                        c.kind.as_str(),
+                        None,
+                        &c.config,
+                        c.secret_id,
+                        c.ssh_tunnel_secret_id,
+                    ),
+                    ExistingCredentialTarget::Sink(s) => (
+                        s.id,
+                        s.kind.as_str(),
+                        s.object_store_url.as_deref(),
+                        &s.config,
+                        s.secret_id,
+                        s.ssh_tunnel_secret_id,
+                    ),
+                };
+                let changed = target_endpoint_changed(
+                    target.target_kind,
+                    kind,
+                    url,
+                    cfg,
+                    target.connector_kind,
+                    target.object_store_url,
+                    target.config,
+                );
+                (
+                    Some((target.target_kind, id)),
+                    secret_id,
+                    ssh_tunnel_secret_id,
+                    changed,
+                )
+            }
+            None => (None, None, None, false),
+        };
     let target_binding = extract_secret_target_binding(
         target.target_kind,
         target.connector_kind,
         target.object_store_url,
         target.config,
     );
-    validate_credential_secret_reference(
-        guard,
-        actor,
-        secret_id,
-        CredentialSecretRefCheck {
-            target_kind: target.target_kind,
-            connector_kind: target.connector_kind,
-            target_binding: target_binding.as_ref(),
-            existing_resource,
-            existing_secret_id,
-            target_changed,
-        },
-    )?;
-    record_secret_target_binding(guard, secret_id, target_binding);
+    if let Some(secret_id) = next_secret_id {
+        validate_credential_secret_reference(
+            guard,
+            actor,
+            secret_id,
+            CredentialSecretRefCheck {
+                target_kind: target.target_kind,
+                connector_kind: target.connector_kind,
+                target_binding: target_binding.as_ref(),
+                existing_resource,
+                existing_secret_id,
+                target_changed,
+            },
+        )?;
+    }
+    if let Some(ssh_secret_id) = next_ssh_tunnel_secret_id {
+        validate_ssh_tunnel_secret_reference(
+            guard,
+            actor,
+            ssh_secret_id,
+            CredentialSecretRefCheck {
+                target_kind: target.target_kind,
+                connector_kind: target.connector_kind,
+                target_binding: target_binding.as_ref(),
+                existing_resource,
+                existing_secret_id: existing_ssh_tunnel_secret_id,
+                target_changed,
+            },
+        )?;
+    }
+    if let Some(secret_id) = next_secret_id {
+        record_secret_target_binding(guard, secret_id, target_binding.clone());
+    }
+    if let Some(ssh_secret_id) = next_ssh_tunnel_secret_id {
+        record_secret_target_binding(guard, ssh_secret_id, target_binding);
+    }
     Ok(())
 }
 
@@ -465,32 +624,38 @@ fn compute_secrets_used_by(
         HashMap::with_capacity(requested_ids.len());
 
     for conn in guard.connections.values() {
-        if let Some(secret_id) = conn.secret_id
-            && requested_ids.contains(&secret_id)
+        for secret_id in [conn.secret_id, conn.ssh_tunnel_secret_id]
+            .into_iter()
+            .flatten()
         {
-            usage_by_secret
-                .entry(secret_id)
-                .or_default()
-                .push(SecretUsageRef {
-                    resource_kind: "connection".to_owned(),
-                    resource_id: conn.id,
-                    resource_name: conn.name.clone(),
-                });
+            if requested_ids.contains(&secret_id) {
+                usage_by_secret
+                    .entry(secret_id)
+                    .or_default()
+                    .push(SecretUsageRef {
+                        resource_kind: "connection".to_owned(),
+                        resource_id: conn.id,
+                        resource_name: conn.name.clone(),
+                    });
+            }
         }
     }
 
     for sink in guard.sinks.values() {
-        if let Some(secret_id) = sink.secret_id
-            && requested_ids.contains(&secret_id)
+        for secret_id in [sink.secret_id, sink.ssh_tunnel_secret_id]
+            .into_iter()
+            .flatten()
         {
-            usage_by_secret
-                .entry(secret_id)
-                .or_default()
-                .push(SecretUsageRef {
-                    resource_kind: "sink".to_owned(),
-                    resource_id: sink.id,
-                    resource_name: sink.name.clone(),
-                });
+            if requested_ids.contains(&secret_id) {
+                usage_by_secret
+                    .entry(secret_id)
+                    .or_default()
+                    .push(SecretUsageRef {
+                        resource_kind: "sink".to_owned(),
+                        resource_id: sink.id,
+                        resource_name: sink.name.clone(),
+                    });
+            }
         }
     }
 
@@ -528,21 +693,28 @@ fn compute_secrets_used_by(
     }
 
     for entry in guard.probe_jobs.values() {
-        if let Some(secret_id) = entry.target.secret_id
-            && matches!(
-                entry.job.status,
-                ProbeJobStatus::Pending | ProbeJobStatus::Leased
-            )
-            && requested_ids.contains(&secret_id)
-        {
-            usage_by_secret
-                .entry(secret_id)
-                .or_default()
-                .push(SecretUsageRef {
-                    resource_kind: "probe_job".to_owned(),
-                    resource_id: entry.job.id,
-                    resource_name: format!("{} ({})", entry.target.connector_kind, entry.job.id),
-                });
+        if matches!(
+            entry.job.status,
+            ProbeJobStatus::Pending | ProbeJobStatus::Leased
+        ) {
+            for secret_id in [entry.target.secret_id, entry.target.ssh_tunnel_secret_id]
+                .into_iter()
+                .flatten()
+            {
+                if requested_ids.contains(&secret_id) {
+                    usage_by_secret
+                        .entry(secret_id)
+                        .or_default()
+                        .push(SecretUsageRef {
+                            resource_kind: "probe_job".to_owned(),
+                            resource_id: entry.job.id,
+                            resource_name: format!(
+                                "{} ({})",
+                                entry.target.connector_kind, entry.job.id
+                            ),
+                        });
+                }
+            }
         }
     }
 
@@ -600,7 +772,9 @@ fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsag
     let mut refs: Vec<SecretUsageRef> = guard
         .connections
         .values()
-        .filter(|conn| conn.secret_id == Some(secret_id))
+        .filter(|conn| {
+            conn.secret_id == Some(secret_id) || conn.ssh_tunnel_secret_id == Some(secret_id)
+        })
         .map(|conn| SecretUsageRef {
             resource_kind: "connection".to_owned(),
             resource_id: conn.id,
@@ -610,7 +784,10 @@ fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsag
             guard
                 .sinks
                 .values()
-                .filter(|sink| sink.secret_id == Some(secret_id))
+                .filter(|sink| {
+                    sink.secret_id == Some(secret_id)
+                        || sink.ssh_tunnel_secret_id == Some(secret_id)
+                })
                 .map(|sink| SecretUsageRef {
                     resource_kind: "sink".to_owned(),
                     resource_id: sink.id,
@@ -650,7 +827,8 @@ fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsag
                 .probe_jobs
                 .values()
                 .filter(|entry| {
-                    entry.target.secret_id == Some(secret_id)
+                    (entry.target.secret_id == Some(secret_id)
+                        || entry.target.ssh_tunnel_secret_id == Some(secret_id))
                         && matches!(
                             entry.job.status,
                             ProbeJobStatus::Pending | ProbeJobStatus::Leased
@@ -3656,10 +3834,29 @@ impl StoreInner {
                 })
         });
 
+        let wrapped_ssh_tunnel_secret = target.ssh_tunnel_secret_id.and_then(|sid| {
+            self.secrets
+                .get(&sid)
+                .filter(|stored| is_allowed_ssh_tunnel_secret_purpose(&stored.meta.purpose))
+                .and_then(|stored| match &stored.material {
+                    StoredSecretMaterial::Envelope(wrapped)
+                        if is_allowed_ssh_tunnel_secret_purpose(
+                            &wrapped.expose_secret().purpose,
+                        ) =>
+                    {
+                        Some(wrapped.expose_secret().clone())
+                    }
+                    StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped { .. } => {
+                        None
+                    }
+                })
+        });
+
         Ok(Some(LeasedProbeJob {
             job,
             target,
             wrapped_secret,
+            wrapped_ssh_tunnel_secret,
         }))
     }
 
@@ -5265,6 +5462,7 @@ impl InMemoryStore {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                     created_by: Some(actor_id),
                     created_at: now,
                     latest_snapshot_id: None,
@@ -5279,6 +5477,7 @@ impl InMemoryStore {
                 kind: "clickhouse".to_owned(),
                 config: json!({}),
                 secret_id: None,
+                ssh_tunnel_secret_id: None,
                 object_store_url: None,
                 created_by: Some(actor_id),
                 created_at: now,
@@ -6443,10 +6642,17 @@ impl MetadataStore for InMemoryStore {
                     req.name
                 )));
             }
+            validate_connector_ssh_tunnel_fields(
+                ProbeJobTargetKind::Connection,
+                &req.kind,
+                &req.config,
+                req.ssh_tunnel_secret_id,
+            )?;
             validate_and_record_credential_secret_binding(
                 guard,
                 actor,
                 req.secret_id,
+                req.ssh_tunnel_secret_id,
                 CredentialSecretTarget {
                     target_kind: ProbeJobTargetKind::Connection,
                     connector_kind: &req.kind,
@@ -6461,6 +6667,7 @@ impl MetadataStore for InMemoryStore {
                 kind: req.kind,
                 config: req.config,
                 secret_id: req.secret_id,
+                ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
                 created_by: Some(actor.id()),
                 created_at: Timestamp::now(),
                 latest_snapshot_id: None,
@@ -6533,6 +6740,16 @@ impl MetadataStore for InMemoryStore {
                 Some(opt) => opt,
                 None => existing.secret_id,
             };
+            let next_ssh_tunnel_secret_id = match req.ssh_tunnel_secret_id {
+                Some(opt) => opt,
+                None => existing.ssh_tunnel_secret_id,
+            };
+            validate_connector_ssh_tunnel_fields(
+                ProbeJobTargetKind::Connection,
+                &next_kind,
+                &next_config,
+                next_ssh_tunnel_secret_id,
+            )?;
             if guard
                 .connections
                 .values()
@@ -6546,6 +6763,7 @@ impl MetadataStore for InMemoryStore {
                 guard,
                 actor,
                 next_secret_id,
+                next_ssh_tunnel_secret_id,
                 CredentialSecretTarget {
                     target_kind: ProbeJobTargetKind::Connection,
                     connector_kind: &next_kind,
@@ -6560,6 +6778,7 @@ impl MetadataStore for InMemoryStore {
                 kind: next_kind,
                 config: next_config,
                 secret_id: next_secret_id,
+                ssh_tunnel_secret_id: next_ssh_tunnel_secret_id,
                 created_by: existing.created_by,
                 created_at: existing.created_at,
                 latest_snapshot_id: None,
@@ -6713,10 +6932,17 @@ impl MetadataStore for InMemoryStore {
                     req.name
                 )));
             }
+            validate_connector_ssh_tunnel_fields(
+                ProbeJobTargetKind::Sink,
+                &req.kind,
+                &req.config,
+                req.ssh_tunnel_secret_id,
+            )?;
             validate_and_record_credential_secret_binding(
                 guard,
                 actor,
                 req.secret_id,
+                req.ssh_tunnel_secret_id,
                 CredentialSecretTarget {
                     target_kind: ProbeJobTargetKind::Sink,
                     connector_kind: &req.kind,
@@ -6732,6 +6958,7 @@ impl MetadataStore for InMemoryStore {
                 object_store_url: req.object_store_url,
                 config: req.config,
                 secret_id: req.secret_id,
+                ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
                 created_by: Some(actor.id()),
                 created_at: Timestamp::now(),
             };
@@ -6806,6 +7033,16 @@ impl MetadataStore for InMemoryStore {
                 Some(opt) => opt,
                 None => existing.secret_id,
             };
+            let next_ssh_tunnel_secret_id = match req.ssh_tunnel_secret_id {
+                Some(opt) => opt,
+                None => existing.ssh_tunnel_secret_id,
+            };
+            validate_connector_ssh_tunnel_fields(
+                ProbeJobTargetKind::Sink,
+                &next_kind,
+                &next_config,
+                next_ssh_tunnel_secret_id,
+            )?;
             if guard
                 .sinks
                 .values()
@@ -6819,6 +7056,7 @@ impl MetadataStore for InMemoryStore {
                 guard,
                 actor,
                 next_secret_id,
+                next_ssh_tunnel_secret_id,
                 CredentialSecretTarget {
                     target_kind: ProbeJobTargetKind::Sink,
                     connector_kind: &next_kind,
@@ -6834,6 +7072,7 @@ impl MetadataStore for InMemoryStore {
                 object_store_url: next_object_store_url,
                 config: next_config,
                 secret_id: next_secret_id,
+                ssh_tunnel_secret_id: next_ssh_tunnel_secret_id,
                 created_by: existing.created_by,
                 created_at: existing.created_at,
             };
@@ -15805,6 +16044,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -15818,6 +16058,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -16029,6 +16270,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -16181,6 +16423,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             ));
             let waker = std::task::Waker::noop();
@@ -17558,6 +17801,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -17570,6 +17814,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -17583,6 +17828,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -17596,6 +17842,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-dev".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -17835,6 +18082,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -17848,6 +18096,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -18808,6 +19057,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -18821,6 +19071,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     object_store_url: Some("s3://bucket/lineage-test".to_owned()),
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -20143,6 +20394,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({"bucket": "synthetic-bucket"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -20465,6 +20717,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({"bucket": "synthetic-bucket"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -20478,6 +20731,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -20696,6 +20950,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({"bucket": "synthetic-bucket"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -20709,6 +20964,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -22112,6 +22368,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -23037,6 +23294,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/idx".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -23049,6 +23307,7 @@ mod tests {
                     kind: "postgres".to_owned(),
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -23061,6 +23320,7 @@ mod tests {
                     kind: "postgres".to_owned(),
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -23340,6 +23600,7 @@ mod tests {
                     kind: "postgres".to_owned(),
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -23451,6 +23712,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/scale-idx".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -23465,6 +23727,7 @@ mod tests {
                     kind: "postgres".to_owned(),
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -23555,6 +23818,7 @@ mod tests {
                         kind: "postgres".to_owned(),
                         config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                         secret_id: None,
+                        ssh_tunnel_secret_id: None,
                     },
                 )
                 .await
@@ -23731,6 +23995,7 @@ mod tests {
                     kind: "postgres".to_owned(),
                     config: json!({"host": "pg-synth.local", "database": "synth"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -23744,6 +24009,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({"host": "ch-synth.local", "database": "synth"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -25191,6 +25457,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({"bucket": "synthetic-bucket"}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -25204,6 +25471,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -25460,6 +25728,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -25847,6 +26116,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -26388,6 +26658,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -26877,6 +27148,7 @@ mod tests {
                     config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
                     object_store_url: None,
                     secret_id: Some(created.id),
+                    ssh_tunnel_secret_id: None,
                 },
                 vec![],
             )
@@ -27043,6 +27315,7 @@ mod tests {
                     kind: "postgres".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -27206,6 +27479,7 @@ mod tests {
                     kind: "postgres".to_owned(),
                     config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
                     secret_id: Some(conn_secret.id),
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -27221,6 +27495,7 @@ mod tests {
                     config: json!({"url": "https://ch.example.com:8443", "database": "lake"}),
                     object_store_url: None,
                     secret_id: Some(sink_secret.id),
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -27256,6 +27531,7 @@ mod tests {
                     config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
                     object_store_url: None,
                     secret_id: Some(conn_secret.id),
+                    ssh_tunnel_secret_id: None,
                 },
                 vec![],
             )
@@ -27272,6 +27548,7 @@ mod tests {
                     config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
                     object_store_url: None,
                     secret_id: Some(conn_secret.id),
+                    ssh_tunnel_secret_id: None,
                 },
                 vec![],
             )
@@ -27288,6 +27565,7 @@ mod tests {
                     config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
                     object_store_url: None,
                     secret_id: Some(conn_secret.id),
+                    ssh_tunnel_secret_id: None,
                 },
                 vec![],
             )
@@ -28315,6 +28593,7 @@ mod tests {
             config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
             object_store_url: None,
             secret_id: None,
+            ssh_tunnel_secret_id: None,
         }
     }
 
@@ -29050,6 +29329,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({"url": "https://127.0.0.1:8443", "database": "default"}),
                     secret_id: Some(ch_secret.id),
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -29067,6 +29347,7 @@ mod tests {
                         "sslmode": "verify-full"
                     }),
                     secret_id: Some(pg_secret.id),
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -29082,6 +29363,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({"url": "http://127.0.0.1:9999", "database": "default"}),
                     secret_id: Some(ch_secret.id),
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -29099,6 +29381,7 @@ mod tests {
                     object_store_url: None,
                     config: Some(json!({"url": "http://127.0.0.1:8443", "database": "default"})),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -29121,6 +29404,7 @@ mod tests {
                         kind: None,
                         config: Some(bad_cfg.clone()),
                         secret_id: None,
+                        ssh_tunnel_secret_id: None,
                     },
                 )
                 .await
@@ -29146,6 +29430,7 @@ mod tests {
                         "sslmode": "VERIFY-FULL"
                     })),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -29168,6 +29453,7 @@ mod tests {
                         "sslmode": "require"
                     })),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -29222,6 +29508,7 @@ mod tests {
                         created_by: None,
                         created_at: now,
                         latest_snapshot_id: None,
+                        ssh_tunnel_secret_id: None,
                     },
                 );
             }
@@ -30280,6 +30567,7 @@ mod tests {
                     kind: "postgres".to_owned(),
                     config: json!({ "host": "localhost", "port": 5432 }),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -30293,6 +30581,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({ "endpoint": "http://localhost:8123", "database": "analytics" }),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -31273,6 +31562,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -31286,6 +31576,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -31483,6 +31774,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -31496,6 +31788,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -31695,6 +31988,7 @@ mod tests {
                     kind: "mssql-bak".to_owned(),
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
@@ -31708,6 +32002,7 @@ mod tests {
                     object_store_url: None,
                     config: json!({}),
                     secret_id: None,
+                    ssh_tunnel_secret_id: None,
                 },
             )
             .await
