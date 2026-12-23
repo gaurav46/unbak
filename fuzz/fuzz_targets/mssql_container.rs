@@ -5,7 +5,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use source_mssql_bak::{
-    BakContainer, ContainerFormat, decompress_mssqlbak_v2, discover_catalog, extract_mqda_pages,
+    BakContainer, ContainerFormat, SliceReader, XpressHuffmanDecoder, discover_catalog,
+    extract_mqda_pages,
 };
 
 /// Cap decompressed output during fuzzing to 4 MiB per iteration to keep fuzzing fast and bounded.
@@ -23,7 +24,25 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         ContainerFormat::MssqlBakV2 { .. } => {
-            if let Ok(mtf) = decompress_mssqlbak_v2(data, FUZZ_MAX_DECOMPRESSED)
+            let mut xpress = XpressHuffmanDecoder::new();
+            let mut zstd = None;
+            let mut comp_scratch = Vec::new();
+            let mut uncomp_scratch = Vec::new();
+            let mut mtf = Vec::new();
+            if container
+                .decompress_chunk_range_from_reader(
+                    &SliceReader(data),
+                    0,
+                    container.chunks.len(),
+                    FUZZ_MAX_DECOMPRESSED,
+                    &mut xpress,
+                    &mut zstd,
+                    &mut comp_scratch,
+                    &mut uncomp_scratch,
+                    &mut mtf,
+                    None,
+                )
+                .is_ok()
                 && let Ok(pages) = extract_mqda_pages(&mtf)
             {
                 let _ = discover_catalog(&pages);

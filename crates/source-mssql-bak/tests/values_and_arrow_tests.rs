@@ -24,11 +24,12 @@ use source_mssql_bak::lob::{
 };
 use source_mssql_bak::page::PAGE_SIZE;
 use source_mssql_bak::page_compression::{
-    CI_FLAG_HAS_DICTIONARY, CI_HEADER_SIZE, CI_TAG, PageCompressionInfo,
+    CI_FLAG_HAS_DICTIONARY, CI_HEADER_SIZE, CI_TAG, PageCompressionInfoRef,
 };
 use source_mssql_bak::record::parse_record;
 use source_mssql_bak::record_cd::{
-    CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, parse_cd_record, parse_cd_record_page,
+    CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, CdRecordScratch, parse_cd_record_into,
+    parse_cd_record_page_into,
 };
 use source_mssql_bak::values::{
     decode_bigint, decode_bit, decode_cp1252_into, decode_date, decode_datetime_us,
@@ -1398,13 +1399,15 @@ fn arrow_builder_decodes_all_24_types_in_cd_and_page_cd_modes() {
         &short,
         &[(&lob_ptr, true), (&nv_long, false), (&uuid_raw, false)],
     );
-    let parsed_cd = parse_cd_record(&cd_raw, &bit_cols, 1, 20, 0).expect("parse cd");
+    let mut row_scratch = CdRecordScratch::new();
+    let parsed_cd = parse_cd_record_into(&cd_raw, &bit_cols, 1, 20, 0, None, &mut row_scratch)
+        .expect("parse cd");
 
     let mut builder = ProjectedBatchBuilder::new(Arc::clone(&schema), &cols).expect("builder");
     let budget = ByteBudget::new(8192).expect("budget");
     builder
-        .append_cd_record_with_lob(
-            &parsed_cd,
+        .append_cd_record_ref_with_lob(
+            parsed_cd,
             Some(&lob_store),
             DEFAULT_MAX_LOB_BYTES,
             Some(&budget),
@@ -1412,12 +1415,23 @@ fn arrow_builder_decodes_all_24_types_in_cd_and_page_cd_modes() {
         .expect("append cd");
 
     let ci_raw = build_empty_dict_ci();
-    let ci = PageCompressionInfo::parse_ci_bytes(&ci_raw, &bit_cols, 1, 20).expect("ci");
-    let parsed_page_cd = parse_cd_record_page(&cd_raw, &bit_cols, 1, 20, 1).expect("page cd");
+    let mut anchor_scratch = CdRecordScratch::new();
+    let ci = PageCompressionInfoRef::parse_ci_bytes_into(
+        &ci_raw,
+        &bit_cols,
+        1,
+        20,
+        None,
+        &mut anchor_scratch,
+    )
+    .expect("ci");
+    let parsed_page_cd =
+        parse_cd_record_page_into(&cd_raw, &bit_cols, 1, 20, 1, None, &mut row_scratch)
+            .expect("page cd");
     builder
-        .append_page_cd_record_with_lob(
-            &parsed_page_cd,
-            &ci,
+        .append_page_cd_record_ref_with_lob(
+            parsed_page_cd,
+            ci,
             Some(&lob_store),
             DEFAULT_MAX_LOB_BYTES,
             Some(&budget),
@@ -1427,11 +1441,12 @@ fn arrow_builder_decodes_all_24_types_in_cd_and_page_cd_modes() {
     let null_descs = vec![0x0u8; cols.len()];
     let null_cd_raw = build_cd_record(0, &null_descs, &[], &[]);
     let parsed_null_page_cd =
-        parse_cd_record_page(&null_cd_raw, &bit_cols, 1, 20, 2).expect("null page cd");
+        parse_cd_record_page_into(&null_cd_raw, &bit_cols, 1, 20, 2, None, &mut row_scratch)
+            .expect("null page cd");
     builder
-        .append_page_cd_record_with_lob(
-            &parsed_null_page_cd,
-            &ci,
+        .append_page_cd_record_ref_with_lob(
+            parsed_null_page_cd,
+            ci,
             Some(&lob_store),
             DEFAULT_MAX_LOB_BYTES,
             None,
@@ -1520,10 +1535,15 @@ fn arrow_builder_error_branches_are_strict_and_typed() {
         b_mis.append_record(&parsed_uncomp),
         Err(BakError::Core(_))
     ));
+    let mut row_scratch = CdRecordScratch::new();
+    let mut anchor_scratch = CdRecordScratch::new();
+    let mut anchor_bit_scratch = CdRecordScratch::new();
+
     let cd_short = build_cd_record(0, &[0x2], &[0x81], &[]);
-    let parsed_cd_short = parse_cd_record(&cd_short, no_bits, 1, 1, 0).expect("cd");
+    let parsed_cd_short =
+        parse_cd_record_into(&cd_short, no_bits, 1, 1, 0, None, &mut row_scratch).expect("cd");
     assert!(matches!(
-        b_mis.append_cd_record(&parsed_cd_short),
+        b_mis.append_cd_record_ref_with_lob(parsed_cd_short, None, DEFAULT_MAX_LOB_BYTES, None),
         Err(BakError::Core(_))
     ));
 
@@ -1565,19 +1585,30 @@ fn arrow_builder_error_branches_are_strict_and_typed() {
     ));
 
     let cd_cplx = build_cd_record(0, &[0xA], &[], &[(&lob_ptr, true)]);
-    let parsed_cd_cplx = parse_cd_record(&cd_cplx, no_bits, 1, 1, 0).expect("cd cplx");
+    let parsed_cd_cplx =
+        parse_cd_record_into(&cd_cplx, no_bits, 1, 1, 0, None, &mut row_scratch).expect("cd cplx");
     assert!(matches!(
-        b_v.append_cd_record(&parsed_cd_cplx),
+        b_v.append_cd_record_ref_with_lob(parsed_cd_cplx, None, DEFAULT_MAX_LOB_BYTES, None),
         Err(BakError::UnsupportedFeature { .. })
     ));
 
     let ci_raw = build_empty_dict_ci();
-    let ci = PageCompressionInfo::parse_ci_bytes(&ci_raw, no_bits, 1, 1).expect("ci");
-    let parsed_page_cplx = parse_cd_record_page(&cd_cplx, no_bits, 1, 1, 0).expect("page cplx");
+    let ci = PageCompressionInfoRef::parse_ci_bytes_into(
+        &ci_raw,
+        no_bits,
+        1,
+        1,
+        None,
+        &mut anchor_scratch,
+    )
+    .expect("ci");
+    let parsed_page_cplx =
+        parse_cd_record_page_into(&cd_cplx, no_bits, 1, 1, 0, None, &mut row_scratch)
+            .expect("page cplx");
     assert!(matches!(
-        b_v.append_page_cd_record_with_lob(
-            &parsed_page_cplx,
-            &ci,
+        b_v.append_page_cd_record_ref_with_lob(
+            parsed_page_cplx,
+            ci,
             None,
             DEFAULT_MAX_LOB_BYTES,
             None
@@ -1587,17 +1618,28 @@ fn arrow_builder_error_branches_are_strict_and_typed() {
 
     // 7. CD Bit value on non-bit builder (CD and PAGE CD)
     let cd_bit = build_cd_record(0, &[0x2], &[], &[]);
-    let parsed_cd_bit = parse_cd_record(&cd_bit, one_bit, 1, 1, 0).expect("cd bit");
+    let parsed_cd_bit =
+        parse_cd_record_into(&cd_bit, one_bit, 1, 1, 0, None, &mut row_scratch).expect("cd bit");
     assert!(matches!(
-        b_v.append_cd_record(&parsed_cd_bit),
+        b_v.append_cd_record_ref_with_lob(parsed_cd_bit, None, DEFAULT_MAX_LOB_BYTES, None),
         Err(BakError::InvalidValue { .. })
     ));
-    let ci_bit = PageCompressionInfo::parse_ci_bytes(&ci_raw, one_bit, 1, 1).expect("ci bit");
-    let parsed_page_bit = parse_cd_record_page(&cd_bit, one_bit, 1, 1, 0).expect("page bit");
+    let ci_bit = PageCompressionInfoRef::parse_ci_bytes_into(
+        &ci_raw,
+        one_bit,
+        1,
+        1,
+        None,
+        &mut anchor_bit_scratch,
+    )
+    .expect("ci bit");
+    let parsed_page_bit =
+        parse_cd_record_page_into(&cd_bit, one_bit, 1, 1, 0, None, &mut row_scratch)
+            .expect("page bit");
     assert!(matches!(
-        b_v.append_page_cd_record_with_lob(
-            &parsed_page_bit,
-            &ci_bit,
+        b_v.append_page_cd_record_ref_with_lob(
+            parsed_page_bit,
+            ci_bit,
             None,
             DEFAULT_MAX_LOB_BYTES,
             None
@@ -1609,14 +1651,19 @@ fn arrow_builder_error_branches_are_strict_and_typed() {
     let bit_col = make_col("b", 1, 104, "bit", LogicalType::Boolean, 1, 0, 4, 1, 0, 0);
     let schema_bit = Arc::new(Schema::new(vec![Field::new("b", DataType::Boolean, true)]));
     let mut b_bit = ProjectedBatchBuilder::new(schema_bit, &[bit_col]).expect("b_bit");
+    let parsed_cd_cplx =
+        parse_cd_record_into(&cd_cplx, no_bits, 1, 1, 0, None, &mut row_scratch).expect("cd cplx");
     assert!(matches!(
-        b_bit.append_cd_record(&parsed_cd_cplx),
+        b_bit.append_cd_record_ref_with_lob(parsed_cd_cplx, None, DEFAULT_MAX_LOB_BYTES, None),
         Err(BakError::InvalidValue { .. })
     ));
+    let parsed_page_cplx =
+        parse_cd_record_page_into(&cd_cplx, no_bits, 1, 1, 0, None, &mut row_scratch)
+            .expect("page cplx");
     assert!(matches!(
-        b_bit.append_page_cd_record_with_lob(
-            &parsed_page_cplx,
-            &ci,
+        b_bit.append_page_cd_record_ref_with_lob(
+            parsed_page_cplx,
+            ci,
             None,
             DEFAULT_MAX_LOB_BYTES,
             None
@@ -1624,17 +1671,21 @@ fn arrow_builder_error_branches_are_strict_and_typed() {
         Err(BakError::InvalidValue { .. })
     ));
     let cd_bit_2b = build_cd_record(0, &[0x3], &[0x01, 0x02], &[]);
-    let parsed_cd_bit_2b = parse_cd_record(&cd_bit_2b, no_bits, 1, 1, 0).expect("cd bit 2b");
+    let parsed_cd_bit_2b =
+        parse_cd_record_into(&cd_bit_2b, no_bits, 1, 1, 0, None, &mut row_scratch)
+            .expect("cd bit 2b");
     assert!(matches!(
-        b_bit.append_cd_record(&parsed_cd_bit_2b),
+        b_bit.append_cd_record_ref_with_lob(parsed_cd_bit_2b, None, DEFAULT_MAX_LOB_BYTES, None),
         Err(BakError::InvalidValue { .. })
     ));
 
     // 9. CD PageSymbol (0xB) without PAGE CI context
     let cd_sym = build_cd_record(0, &[0xB], &[], &[(&[0x80], false)]);
-    let parsed_cd_sym = parse_cd_record_page(&cd_sym, no_bits, 1, 1, 0).expect("cd sym");
+    let parsed_cd_sym =
+        parse_cd_record_page_into(&cd_sym, no_bits, 1, 1, 0, None, &mut row_scratch)
+            .expect("cd sym");
     assert!(matches!(
-        b_v.append_cd_record(&parsed_cd_sym),
+        b_v.append_cd_record_ref_with_lob(parsed_cd_sym, None, DEFAULT_MAX_LOB_BYTES, None),
         Err(BakError::UnsupportedFeature { .. })
     ));
 

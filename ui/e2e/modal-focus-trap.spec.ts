@@ -79,17 +79,26 @@ test.describe('ModalDialog keyboard focus trap and restoration', () => {
     await expect(rotateDialog).toHaveAttribute('aria-modal', 'true');
 
     const targetKekInput = rotateDialog.getByLabel(/target kek id/i);
+    const firstControl = rotateDialog
+      .locator(
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])',
+      )
+      .first();
     const confirmRotateBtn = rotateDialog.getByRole('button', { name: /confirm rotation/i });
 
     await expect(targetKekInput).toBeFocused();
+
+    // Move to first focusable control (e.g. UsageChip link when dependent resources exist).
+    await firstControl.focus();
+    await expect(firstControl).toBeFocused();
 
     // Shift+Tab from first control wraps to Confirm Rotation.
     await page.keyboard.press('Shift+Tab');
     await expect(confirmRotateBtn).toBeFocused();
 
-    // Tab from last control wraps to Target KEK ID.
+    // Tab from last control wraps back to the first control.
     await page.keyboard.press('Tab');
-    await expect(targetKekInput).toBeFocused();
+    await expect(firstControl).toBeFocused();
 
     // Full forward Tab sweep must never escape the dialog.
     for (let i = 0; i < 8; i += 1) {

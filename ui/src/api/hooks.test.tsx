@@ -28,7 +28,6 @@ import {
   usePipelines,
   usePolicyDecision,
   usePolicyPrivacySummary,
-  usePolicyVersions,
   usePolicyVersionSummaries,
   useReviewClassifications,
   useRun,
@@ -877,7 +876,6 @@ describe('scoped policy mutation invalidations', () => {
       qc.setQueryData(['policies', otherPolicyId, 'versions', 1], { export_version: '1' });
       qc.setQueryData(['policies', targetPolicyId, 'versions', 1], { export_version: '1' });
       qc.setQueryData(['policies', targetPolicyId, 'versions', 2], { export_version: '1' });
-      qc.setQueryData(['policies', targetPolicyId, 'versions-list', 'all'], []);
       qc.setQueryData(['policies', targetPolicyId, 'versions-list', 'all', 'summary'], []);
       return qc;
     };
@@ -926,9 +924,6 @@ describe('scoped policy mutation invalidations', () => {
       expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
       expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
       expect(
-        qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all'])?.isInvalidated,
-      ).toBe(true);
-      expect(
         qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all', 'summary'])
           ?.isInvalidated,
       ).toBe(true);
@@ -961,9 +956,6 @@ describe('scoped policy mutation invalidations', () => {
       await result.current.mutateAsync(2);
       expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
       expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
-      expect(
-        qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all'])?.isInvalidated,
-      ).toBe(true);
       expect(
         qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all', 'summary'])
           ?.isInvalidated,
@@ -1002,9 +994,6 @@ describe('scoped policy mutation invalidations', () => {
       });
       expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
       expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
-      expect(
-        qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all'])?.isInvalidated,
-      ).toBe(true);
       expect(
         qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all', 'summary'])
           ?.isInvalidated,
@@ -1555,12 +1544,12 @@ describe('bounded gcTime and keepPreviousData for search hooks', () => {
   });
 });
 
-describe('usePolicyVersionSummaries and usePolicyVersions', () => {
+describe('usePolicyVersionSummaries', () => {
   afterEach(() => {
     setBearerToken(null);
   });
 
-  it('requests include_definition=false for summaries and preserves full definitions for usePolicyVersions', async () => {
+  it('requests include_definition=false and returns metadata-only version summaries', async () => {
     const { accessToken } = issueMockSession('alex.steward');
     setBearerToken(accessToken);
     const policyId = POLICY_CLINICAL;
@@ -1592,13 +1581,6 @@ describe('usePolicyVersionSummaries and usePolicyVersions', () => {
         expect(item.definition_hash).toBeTruthy();
       }
       expect(requestedUrls.some((url) => url.includes('include_definition=false'))).toBe(true);
-
-      const { result: fullResult } = renderHook(() => usePolicyVersions(policyId), { wrapper });
-      await waitFor(() => expect(fullResult.current.isSuccess).toBe(true));
-      expect(fullResult.current.data?.length).toBeGreaterThan(0);
-      for (const item of fullResult.current.data ?? []) {
-        expect(item.definition).toBeDefined();
-      }
     } finally {
       server.events.removeListener('request:start', onRequestStart);
     }
