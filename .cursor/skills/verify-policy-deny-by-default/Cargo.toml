@@ -1,0 +1,18 @@
+[package]
+name = "verify-policy-deny-by-default"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Bounded exhaustive deny-by-default checker for PolicyCompiler and DeidTransform."
+
+[dependencies]
+unbak-core = { path = "../../../crates/unbak-core" }
+unbak-deid = { path = "../../../crates/unbak-deid" }
+unbak-policy = { path = "../../../crates/unbak-policy" }
+unbak-types = { path = "../../../crates/unbak-types" }
+arrow-array = "60.2.0"
+arrow-schema = "60.2.0"
+async-trait = "0.1.92"
+tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
+
+[workspace]

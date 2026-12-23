@@ -38,6 +38,9 @@ const ROWS_PER_BATCH: usize = 1_000;
 const BATCHES_PER_PARTITION: usize = 8;
 const SINK_DELAY: Duration = Duration::from_millis(25);
 const HEARTBEAT_PERIOD: Duration = Duration::from_millis(10);
+const HIGH_BATCH_COUNT: usize = 64;
+const HIGH_BATCH_SOURCE_DELAY: Duration = Duration::from_millis(4);
+const HIGH_BATCH_SINK_DELAY: Duration = Duration::from_millis(4);
 
 struct BenchKeyProvider {
     keys: BTreeMap<String, Vec<u8>>,
@@ -67,6 +70,7 @@ impl KeyProvider for BenchKeyProvider {
 struct BenchSource {
     batch_template: RecordBatch,
     batches_per_partition: usize,
+    per_batch_delay: Duration,
 }
 
 impl BenchSource {
@@ -133,6 +137,14 @@ impl BenchSource {
     }
 
     fn new(rows_per_batch: usize, batches_per_partition: usize) -> Self {
+        Self::with_delay(rows_per_batch, batches_per_partition, Duration::ZERO)
+    }
+
+    fn with_delay(
+        rows_per_batch: usize,
+        batches_per_partition: usize,
+        per_batch_delay: Duration,
+    ) -> Self {
         let ids: Vec<i64> = (0..rows_per_batch)
             .map(|i| i64::try_from(i + 1).expect("i64"))
             .collect();
@@ -171,6 +183,7 @@ impl BenchSource {
         Self {
             batch_template,
             batches_per_partition,
+            per_batch_delay,
         }
     }
 }
@@ -219,10 +232,25 @@ impl Source for BenchSource {
     }
 
     async fn read(&self, _ctx: &Ctx, _part: &Partition) -> unbak_core::Result<SendableBatchStream> {
-        let batches: Vec<unbak_core::Result<RecordBatch>> = (0..self.batches_per_partition)
-            .map(|_| Ok(self.batch_template.clone()))
-            .collect();
-        Ok(Box::pin(futures::stream::iter(batches)))
+        let template = self.batch_template.clone();
+        let total = self.batches_per_partition;
+        let delay = self.per_batch_delay;
+        if delay.is_zero() {
+            let batches: Vec<unbak_core::Result<RecordBatch>> =
+                (0..total).map(|_| Ok(template.clone())).collect();
+            return Ok(Box::pin(futures::stream::iter(batches)));
+        }
+        let stream = futures::stream::unfold(0usize, move |idx| {
+            let template = template.clone();
+            async move {
+                if idx >= total {
+                    return None;
+                }
+                tokio::time::sleep(delay).await;
+                Some((Ok(template), idx + 1))
+            }
+        });
+        Ok(Box::pin(stream))
     }
 
     fn capabilities(&self) -> SourceCaps {
@@ -533,9 +561,9 @@ fn main() {
             worker_threads,
             64 * 1024 * 1024,
             source,
-            Arc::new(vec![transform]),
+            Arc::new(vec![Arc::clone(&transform)]),
             sink,
-            stage,
+            stage.clone(),
             partitions,
         )
         .await
@@ -549,6 +577,38 @@ fn main() {
         let p50_jitter = percentile_ms(&jitters_ms, 0.50);
         let p99_jitter = percentile_ms(&jitters_ms, 0.99);
         let max_jitter = jitters_ms.last().copied().unwrap_or(0.0);
+
+        // 4. High-batch-count benchmark with simulated source latency to measure
+        //    source -> transform -> sink three-stage pipeline overlap.
+        let delayed_source = Arc::new(BenchSource::with_delay(
+            ROWS_PER_BATCH,
+            HIGH_BATCH_COUNT,
+            HIGH_BATCH_SOURCE_DELAY,
+        ));
+        let fast_sink = Arc::new(AsyncDelayedSink::new(HIGH_BATCH_SINK_DELAY));
+        let high_batch_part = make_partitions(1).pop().expect("one partition");
+        let ctx_high_batch = Ctx::new(
+            RunId::new("bench-high-batch-source-latency"),
+            Arc::new(ByteBudget::new(64 * 1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+        let high_batch_transforms = vec![Arc::clone(&transform)];
+
+        let t_high_batch = Instant::now();
+        let high_batch_report = runner
+            .execute_partition(
+                &ctx_high_batch,
+                delayed_source.as_ref(),
+                &high_batch_transforms,
+                fast_sink.as_ref(),
+                &stage,
+                &high_batch_part,
+            )
+            .await
+            .expect("high-batch source-latency execute");
+        let high_batch_wall = t_high_batch.elapsed();
+        let high_batch_rows_per_sec =
+            high_batch_report.stats.rows_out as f64 / high_batch_wall.as_secs_f64();
 
         println!("=== deid_pipeline_overlap benchmark ===");
         println!(
@@ -570,6 +630,15 @@ fn main() {
             pool_wall.as_secs_f64() * 1000.0,
             pool_rows_per_sec,
             jitters_ms.len(),
+        );
+        println!(
+            "high_batch_source_latency (batches={HIGH_BATCH_COUNT}, source_delay_ms={}, \
+             sink_delay_ms={}): rows={}, wall_ms={:.2}, throughput_rows_per_sec={:.1}",
+            HIGH_BATCH_SOURCE_DELAY.as_millis(),
+            HIGH_BATCH_SINK_DELAY.as_millis(),
+            high_batch_report.stats.rows_out,
+            high_batch_wall.as_secs_f64() * 1000.0,
+            high_batch_rows_per_sec,
         );
     });
 }

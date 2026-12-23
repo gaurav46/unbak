@@ -4,7 +4,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, RwLock};
+#[cfg(test)]
+use std::sync::Arc;
+use std::sync::RwLock;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
@@ -13,13 +15,14 @@ use futures::StreamExt;
 use reqwest::header::{CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode, Url};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
     BudgetPermit, CommitInfo, Ctx, Error, MAX_BUDGET_CAPACITY, Partition, PartitionWrite,
     PostCommitSqlOutcome, PostCommitSqlRequest, Result, RunId, SendableBatchStream, Sensitive,
     Sink, StageHandle, TableId, TargetSchema, TypeMapper, WriteMode, Zeroizing,
-    validate_commit_writes,
+    validate_clickhouse_post_commit_sql, validate_commit_writes,
 };
 
 use crate::native::{AppendBoundedOutcome, CachedNativeSchema, PreparedNativeBlock};
@@ -99,6 +102,18 @@ pub struct ClickHouseConfig {
     /// [`Sink::prepare`], [`Sink::commit`], and [`Sink::abort`]. Falls back to
     /// `insert_credentials` when `None`.
     pub commit_credentials: Option<ClickHouseCredentials>,
+    /// Optional least-privilege credentials used exclusively for [`Sink::execute_post_commit_sql`].
+    ///
+    /// When `None` and `insert_credentials` or `commit_credentials` is configured, post-commit SQL
+    /// execution is rejected unless `allow_commit_credentials_for_post_commit_sql` is explicitly
+    /// set to `true`.
+    pub post_commit_credentials: Option<ClickHouseCredentials>,
+    /// Whether ClickHouse post-commit SQL execution is enabled for this sink (default `false`).
+    pub post_commit_sql_enabled: bool,
+    /// Explicit opt-in allowing [`Sink::execute_post_commit_sql`] to fall back to
+    /// `commit_credentials` (or `insert_credentials`) when `post_commit_credentials` is `None`
+    /// (default `false`).
+    pub allow_commit_credentials_for_post_commit_sql: bool,
     /// Maximum encoded Native block size in bytes (enforced alongside `ctx.budget()`).
     pub batch_budget_bytes: usize,
     /// Target byte size for coalescing multiple encoded Native blocks into a single HTTP `INSERT`
@@ -138,6 +153,9 @@ impl ClickHouseConfig {
             database: database.into(),
             insert_credentials: None,
             commit_credentials: None,
+            post_commit_credentials: None,
+            post_commit_sql_enabled: false,
+            allow_commit_credentials_for_post_commit_sql: false,
             batch_budget_bytes: DEFAULT_BATCH_BUDGET_BYTES,
             target_insert_bytes: DEFAULT_TARGET_INSERT_BYTES,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -159,6 +177,28 @@ impl ClickHouseConfig {
     #[must_use]
     pub fn with_commit_credentials(mut self, credentials: ClickHouseCredentials) -> Self {
         self.commit_credentials = Some(credentials);
+        self
+    }
+
+    /// Attach dedicated least-privilege credentials for [`Sink::execute_post_commit_sql`].
+    #[must_use]
+    pub fn with_post_commit_credentials(mut self, credentials: ClickHouseCredentials) -> Self {
+        self.post_commit_credentials = Some(credentials);
+        self
+    }
+
+    /// Enable or disable ClickHouse post-commit SQL execution (default `false`).
+    #[must_use]
+    pub const fn with_post_commit_sql_enabled(mut self, enabled: bool) -> Self {
+        self.post_commit_sql_enabled = enabled;
+        self
+    }
+
+    /// Explicitly allow [`Sink::execute_post_commit_sql`] to reuse `commit_credentials` when
+    /// `post_commit_credentials` is not configured (default `false`).
+    #[must_use]
+    pub const fn with_allow_commit_credentials_for_post_commit_sql(mut self, allow: bool) -> Self {
+        self.allow_commit_credentials_for_post_commit_sql = allow;
         self
     }
 
@@ -210,6 +250,7 @@ impl ClickHouseConfig {
 enum CredentialRole {
     Insert,
     Commit,
+    PostCommit,
 }
 
 fn validate_credentials_headers(creds: &ClickHouseCredentials) -> Result<()> {
@@ -365,6 +406,15 @@ impl PendingPayload {
     }
 }
 
+impl Drop for PendingPayload {
+    fn drop(&mut self) {
+        // Free the heap buffer before releasing the ByteBudget permit so buffered memory is never
+        // left unaccounted for during error, cancellation, or unwind cleanup.
+        self.payload = Vec::new();
+        self.permit = None;
+    }
+}
+
 /// Reject a flush threshold equal to the worker [`ByteBudget`](unbak_core::ByteBudget) capacity.
 ///
 /// With `flush_threshold == budget_capacity` the up-front flush reservation would claim the whole
@@ -483,20 +533,288 @@ impl std::fmt::Debug for EncodingHook {
 enum BlockingEncodeOutcome {
     Appended {
         pending: PendingPayload,
-        cached_schema: Arc<CachedNativeSchema>,
     },
     FlushAndRetry {
         batch: RecordBatch,
         pending: PendingPayload,
-        cached_schema: Arc<CachedNativeSchema>,
     },
     NeedsReservation {
         batch: RecordBatch,
         pending: PendingPayload,
-        cached_schema: Arc<CachedNativeSchema>,
         block_bytes: usize,
         rows: u64,
     },
+}
+
+const ENCODER_WORKER_CHANNEL_CAPACITY: usize = 1;
+
+struct EncoderWorkerState {
+    mode: WriteMode,
+    primary_key: Vec<String>,
+    #[cfg(test)]
+    encoding_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+enum EncoderCommand {
+    AppendBounded {
+        batch: RecordBatch,
+        pending: PendingPayload,
+        limit: usize,
+        flush_threshold: usize,
+        reply_tx: oneshot::Sender<Result<BlockingEncodeOutcome>>,
+    },
+    AppendPrepared {
+        batch: RecordBatch,
+        pending: PendingPayload,
+        block_bytes: usize,
+        rows: u64,
+        reply_tx: oneshot::Sender<Result<PendingPayload>>,
+    },
+}
+
+struct PersistentEncoderWorker {
+    cmd_tx: Option<mpsc::Sender<EncoderCommand>>,
+    join_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl PersistentEncoderWorker {
+    fn spawn(
+        state: EncoderWorkerState,
+        #[cfg(test)] spawn_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        #[cfg(test)]
+        if let Some(hook) = spawn_hook {
+            hook();
+        }
+        let (cmd_tx, cmd_rx) = mpsc::channel(ENCODER_WORKER_CHANNEL_CAPACITY);
+        let join_handle = tokio::task::spawn_blocking(move || {
+            run_native_encoder_worker(&state, cmd_rx);
+        });
+        Self {
+            cmd_tx: Some(cmd_tx),
+            join_handle: Some(join_handle),
+        }
+    }
+
+    async fn append_bounded(
+        &self,
+        batch: RecordBatch,
+        pending: PendingPayload,
+        limit: usize,
+        flush_threshold: usize,
+    ) -> Result<BlockingEncodeOutcome> {
+        let cmd_tx = self.cmd_tx.as_ref().ok_or_else(|| {
+            Error::transient(
+                "sink-clickhouse::write",
+                "native encoder worker channel closed",
+            )
+        })?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let cmd = EncoderCommand::AppendBounded {
+            batch,
+            pending,
+            limit,
+            flush_threshold,
+            reply_tx,
+        };
+        if cmd_tx.send(cmd).await.is_err() {
+            return Err(Error::transient(
+                "sink-clickhouse::write",
+                "native encoder worker channel closed",
+            ));
+        }
+        reply_rx.await.map_err(|_| {
+            Error::transient("sink-clickhouse::write", "native encoder task aborted")
+        })?
+    }
+
+    async fn append_prepared(
+        &self,
+        batch: RecordBatch,
+        pending: PendingPayload,
+        block_bytes: usize,
+        rows: u64,
+    ) -> Result<PendingPayload> {
+        let cmd_tx = self.cmd_tx.as_ref().ok_or_else(|| {
+            Error::transient(
+                "sink-clickhouse::write",
+                "native encoder worker channel closed",
+            )
+        })?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let cmd = EncoderCommand::AppendPrepared {
+            batch,
+            pending,
+            block_bytes,
+            rows,
+            reply_tx,
+        };
+        if cmd_tx.send(cmd).await.is_err() {
+            return Err(Error::transient(
+                "sink-clickhouse::write",
+                "native encoder worker channel closed",
+            ));
+        }
+        reply_rx.await.map_err(|_| {
+            Error::transient("sink-clickhouse::write", "native encoder task aborted")
+        })?
+    }
+
+    async fn shutdown_async(mut self) {
+        drop(self.cmd_tx.take());
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+fn run_native_encoder_worker(
+    state: &EncoderWorkerState,
+    mut cmd_rx: mpsc::Receiver<EncoderCommand>,
+) {
+    let mut schema_cache: Option<CachedNativeSchema> = None;
+
+    while let Some(cmd) = cmd_rx.blocking_recv() {
+        match cmd {
+            EncoderCommand::AppendBounded {
+                batch,
+                pending,
+                limit,
+                flush_threshold,
+                reply_tx,
+            } => {
+                let res = handle_append_bounded(
+                    state,
+                    &mut schema_cache,
+                    batch,
+                    pending,
+                    limit,
+                    flush_threshold,
+                );
+                if reply_tx.send(res).is_err() {
+                    break;
+                }
+            }
+            EncoderCommand::AppendPrepared {
+                batch,
+                pending,
+                block_bytes,
+                rows,
+                reply_tx,
+            } => {
+                let res = handle_append_prepared(
+                    state,
+                    &mut schema_cache,
+                    batch,
+                    pending,
+                    block_bytes,
+                    rows,
+                );
+                if reply_tx.send(res).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn ensure_cached_schema<'a>(
+    schema_cache: &'a mut Option<CachedNativeSchema>,
+    batch: &RecordBatch,
+    state: &EncoderWorkerState,
+) -> Result<&'a CachedNativeSchema> {
+    let needs_prepare = schema_cache
+        .as_ref()
+        .is_none_or(|cached| !cached.matches(batch.schema_ref()));
+    if needs_prepare {
+        *schema_cache = Some(CachedNativeSchema::prepare(
+            batch.schema_ref(),
+            state.mode,
+            &state.primary_key,
+        )?);
+    }
+    schema_cache.as_ref().ok_or_else(|| {
+        Error::bug("ClickHouse native encoder worker missing cached schema after prepare")
+    })
+}
+
+fn handle_append_bounded(
+    state: &EncoderWorkerState,
+    schema_cache: &mut Option<CachedNativeSchema>,
+    batch: RecordBatch,
+    mut pending: PendingPayload,
+    limit: usize,
+    flush_threshold: usize,
+) -> Result<BlockingEncodeOutcome> {
+    let cached_schema = ensure_cached_schema(schema_cache, &batch, state)?;
+    #[cfg(test)]
+    if let Some(hook) = &state.encoding_hook {
+        hook();
+    }
+
+    let bounded = if limit > pending.payload.len() {
+        cached_schema.append_batch_bounded(&batch, &mut pending.payload, limit)?
+    } else {
+        AppendBoundedOutcome::LimitExceeded
+    };
+
+    match bounded {
+        AppendBoundedOutcome::Appended {
+            bytes_written,
+            rows,
+        } => {
+            let block_bytes_u64 = u64::try_from(bytes_written).map_err(|_| {
+                Error::data("sink-clickhouse::write", "encoded block length exceeds u64")
+            })?;
+            pending.rows = pending.rows.checked_add(rows).ok_or_else(|| {
+                Error::data("sink-clickhouse::write", "partition rows_written overflow")
+            })?;
+            pending.bytes = pending.bytes.checked_add(block_bytes_u64).ok_or_else(|| {
+                Error::data("sink-clickhouse::write", "partition bytes_written overflow")
+            })?;
+            Ok(BlockingEncodeOutcome::Appended { pending })
+        }
+        AppendBoundedOutcome::LimitExceeded => {
+            if !pending.is_empty() && limit == flush_threshold {
+                Ok(BlockingEncodeOutcome::FlushAndRetry { batch, pending })
+            } else {
+                let prepared = PreparedNativeBlock::prepare_with_schema(&batch, cached_schema)?;
+                let block_bytes = prepared.encoded_bytes();
+                let rows = prepared.rows();
+                Ok(BlockingEncodeOutcome::NeedsReservation {
+                    batch,
+                    pending,
+                    block_bytes,
+                    rows,
+                })
+            }
+        }
+    }
+}
+
+fn handle_append_prepared(
+    state: &EncoderWorkerState,
+    schema_cache: &mut Option<CachedNativeSchema>,
+    batch: RecordBatch,
+    mut pending: PendingPayload,
+    block_bytes: usize,
+    rows: u64,
+) -> Result<PendingPayload> {
+    let cached_schema = ensure_cached_schema(schema_cache, &batch, state)?;
+    let block_bytes_u64 = u64::try_from(block_bytes)
+        .map_err(|_| Error::data("sink-clickhouse::write", "encoded block length exceeds u64"))?;
+    let prepared =
+        PreparedNativeBlock::from_prepared_parts(&batch, cached_schema, block_bytes, rows)?;
+    prepared.append_to(&mut pending.payload)?;
+    pending.rows = pending
+        .rows
+        .checked_add(rows)
+        .ok_or_else(|| Error::data("sink-clickhouse::write", "partition rows_written overflow"))?;
+    pending.bytes = pending
+        .bytes
+        .checked_add(block_bytes_u64)
+        .ok_or_else(|| Error::data("sink-clickhouse::write", "partition bytes_written overflow"))?;
+    Ok(pending)
 }
 
 #[derive(Debug, Clone)]
@@ -516,6 +834,8 @@ pub struct ClickHouseSink {
     stages: RwLock<HashMap<String, StageMeta>>,
     #[cfg(test)]
     encoding_hook: Option<EncodingHook>,
+    #[cfg(test)]
+    worker_spawn_hook: Option<EncodingHook>,
 }
 
 impl ClickHouseSink {
@@ -598,6 +918,9 @@ impl ClickHouseSink {
         if let Some(creds) = &config.commit_credentials {
             validate_credentials_headers(creds)?;
         }
+        if let Some(creds) = &config.post_commit_credentials {
+            validate_credentials_headers(creds)?;
+        }
 
         let mut client_builder = Client::builder()
             .timeout(config.request_timeout)
@@ -663,6 +986,8 @@ impl ClickHouseSink {
             stages: RwLock::new(HashMap::new()),
             #[cfg(test)]
             encoding_hook: None,
+            #[cfg(test)]
+            worker_spawn_hook: None,
         })
     }
 
@@ -670,6 +995,31 @@ impl ClickHouseSink {
     fn with_encoding_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.encoding_hook = Some(EncodingHook(hook));
         self
+    }
+
+    #[cfg(test)]
+    fn with_worker_spawn_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.worker_spawn_hook = Some(EncodingHook(hook));
+        self
+    }
+
+    fn ensure_encoder_worker<'a>(
+        &self,
+        worker: &'a mut Option<PersistentEncoderWorker>,
+        handle: &StageHandle,
+    ) -> &'a PersistentEncoderWorker {
+        worker.get_or_insert_with(|| {
+            PersistentEncoderWorker::spawn(
+                EncoderWorkerState {
+                    mode: handle.mode,
+                    primary_key: self.lookup_stage_pk(&handle.stage_id),
+                    #[cfg(test)]
+                    encoding_hook: self.encoding_hook.as_ref().map(|h| Arc::clone(&h.0)),
+                },
+                #[cfg(test)]
+                self.worker_spawn_hook.as_ref().map(|h| Arc::clone(&h.0)),
+            )
+        })
     }
 
     /// Borrow the sink's configuration.
@@ -711,14 +1061,38 @@ impl ClickHouseSink {
         Ok(stage)
     }
 
-    fn credentials_for(&self, role: CredentialRole) -> Option<&ClickHouseCredentials> {
+    fn credentials_for(
+        &self,
+        role: CredentialRole,
+        context: &'static str,
+    ) -> Result<Option<&ClickHouseCredentials>> {
         match role {
-            CredentialRole::Insert => self.config.insert_credentials.as_ref(),
-            CredentialRole::Commit => self
+            CredentialRole::Insert => Ok(self.config.insert_credentials.as_ref()),
+            CredentialRole::Commit => Ok(self
                 .config
                 .commit_credentials
                 .as_ref()
-                .or(self.config.insert_credentials.as_ref()),
+                .or(self.config.insert_credentials.as_ref())),
+            CredentialRole::PostCommit => {
+                if let Some(creds) = self.config.post_commit_credentials.as_ref() {
+                    Ok(Some(creds))
+                } else if self.config.allow_commit_credentials_for_post_commit_sql {
+                    Ok(self
+                        .config
+                        .commit_credentials
+                        .as_ref()
+                        .or(self.config.insert_credentials.as_ref()))
+                } else if self.config.commit_credentials.is_some()
+                    || self.config.insert_credentials.is_some()
+                {
+                    Err(Error::data(
+                        context,
+                        "ClickHouse post-commit SQL requires dedicated least-privilege post_commit_credentials (or explicit allow_commit_credentials_for_post_commit_sql opt-in)",
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
         }
     }
 
@@ -728,7 +1102,7 @@ impl ClickHouseSink {
         role: CredentialRole,
         context: &'static str,
     ) -> Result<reqwest::RequestBuilder> {
-        if let Some(creds) = self.credentials_for(role) {
+        if let Some(creds) = self.credentials_for(role, context)? {
             let user_val = HeaderValue::from_str(&creds.username).map_err(|_| {
                 Error::data(context, "ClickHouse username contains invalid header bytes")
             })?;
@@ -897,6 +1271,7 @@ impl ClickHouseSink {
         part: &Partition,
         mut batches: SendableBatchStream,
         in_flight: &mut JoinSet<Result<CompletedFlush>>,
+        worker: &mut Option<PersistentEncoderWorker>,
     ) -> Result<PartitionWrite> {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
@@ -904,7 +1279,6 @@ impl ClickHouseSink {
         validate_ident(&handle.stage_id, "stage_table")?;
 
         let insert_base_url = self.build_insert_base_url(&handle.stage_id)?;
-        let primary_key: Arc<[String]> = Arc::from(self.lookup_stage_pk(&handle.stage_id));
         let part_hex = part.id.to_hex();
         let budget_capacity = ctx.budget().capacity();
         // Flush boundaries depend solely on fixed sink configuration and input blocks (never on
@@ -918,7 +1292,6 @@ impl ClickHouseSink {
 
         let mut totals = WriteTotals::default();
         let mut pending = PendingPayload::default();
-        let mut schema_cache: Option<Arc<CachedNativeSchema>> = None;
 
         loop {
             let next_item = loop {
@@ -948,8 +1321,8 @@ impl ClickHouseSink {
 
                 if pending.is_empty() && flush_threshold < budget_capacity {
                     // Acquire the full flush reservation atomically while holding 0 permits before
-                    // entering `spawn_blocking`, so coalesced batches encode in a single blocking
-                    // call without hold-and-wait across concurrent partitions.
+                    // sending to the blocking worker, so coalesced batches encode in a single
+                    // round trip without hold-and-wait across concurrent partitions.
                     let permit = acquire_cancellable_with_in_flight(
                         ctx,
                         flush_threshold,
@@ -961,116 +1334,23 @@ impl ClickHouseSink {
                 }
 
                 let limit = flush_threshold.min(pending.permit_bytes());
-                let mode = handle.mode;
-                let pk_for_encode = Arc::clone(&primary_key);
-                let cached_for_encode = schema_cache.take();
-                // Move `batch`, `pending.payload`, and `pending.permit` into the blocking task so
-                // cancelling or dropping this future never releases permits while the blocking
-                // thread holds memory.
-                #[cfg(test)]
-                let hook = self.encoding_hook.as_ref().map(|h| Arc::clone(&h.0));
-                let outcome =
-                    tokio::task::spawn_blocking(move || -> Result<BlockingEncodeOutcome> {
-                        let cached_schema = match cached_for_encode {
-                            Some(cached) if cached.matches(batch.schema_ref()) => cached,
-                            _ => Arc::new(CachedNativeSchema::prepare(
-                                batch.schema_ref(),
-                                mode,
-                                &pk_for_encode,
-                            )?),
-                        };
-                        #[cfg(test)]
-                        if let Some(hook) = hook {
-                            hook();
-                        }
-
-                        let bounded = if limit > pending.payload.len() {
-                            cached_schema.append_batch_bounded(
-                                &batch,
-                                &mut pending.payload,
-                                limit,
-                            )?
-                        } else {
-                            AppendBoundedOutcome::LimitExceeded
-                        };
-
-                        match bounded {
-                            AppendBoundedOutcome::Appended {
-                                bytes_written,
-                                rows,
-                            } => {
-                                let block_bytes_u64 =
-                                    u64::try_from(bytes_written).map_err(|_| {
-                                        Error::data(
-                                            "sink-clickhouse::write",
-                                            "encoded block length exceeds u64",
-                                        )
-                                    })?;
-                                pending.rows = pending.rows.checked_add(rows).ok_or_else(|| {
-                                    Error::data(
-                                        "sink-clickhouse::write",
-                                        "partition rows_written overflow",
-                                    )
-                                })?;
-                                pending.bytes = pending
-                                    .bytes
-                                    .checked_add(block_bytes_u64)
-                                    .ok_or_else(|| {
-                                        Error::data(
-                                            "sink-clickhouse::write",
-                                            "partition bytes_written overflow",
-                                        )
-                                    })?;
-                                Ok(BlockingEncodeOutcome::Appended {
-                                    pending,
-                                    cached_schema,
-                                })
-                            }
-                            AppendBoundedOutcome::LimitExceeded => {
-                                if !pending.is_empty() && limit == flush_threshold {
-                                    Ok(BlockingEncodeOutcome::FlushAndRetry {
-                                        batch,
-                                        pending,
-                                        cached_schema,
-                                    })
-                                } else {
-                                    let prepared = PreparedNativeBlock::prepare_with_schema(
-                                        &batch,
-                                        &cached_schema,
-                                    )?;
-                                    let block_bytes = prepared.encoded_bytes();
-                                    let rows = prepared.rows();
-                                    Ok(BlockingEncodeOutcome::NeedsReservation {
-                                        batch,
-                                        pending,
-                                        cached_schema,
-                                        block_bytes,
-                                        rows,
-                                    })
-                                }
-                            }
-                        }
-                    })
-                    .await
-                    .map_err(|_| {
-                        Error::transient("sink-clickhouse::write", "native encoder task aborted")
-                    })??;
+                // Move `batch`, `pending.payload`, and `pending.permit` into the persistent
+                // blocking worker so cancelling or dropping this future never releases permits
+                // while the blocking thread holds memory.
+                let outcome = self
+                    .ensure_encoder_worker(worker, handle)
+                    .append_bounded(batch, pending, limit, flush_threshold)
+                    .await?;
 
                 match outcome {
-                    BlockingEncodeOutcome::Appended {
-                        pending: updated,
-                        cached_schema,
-                    } => {
+                    BlockingEncodeOutcome::Appended { pending: updated } => {
                         pending = updated;
-                        schema_cache = Some(cached_schema);
                     }
                     BlockingEncodeOutcome::FlushAndRetry {
                         batch,
                         pending: updated,
-                        cached_schema,
                     } => {
                         pending = updated;
-                        schema_cache = Some(cached_schema);
                         if ctx.is_cancelled() {
                             return Err(Error::Cancelled);
                         }
@@ -1089,12 +1369,10 @@ impl ClickHouseSink {
                     BlockingEncodeOutcome::NeedsReservation {
                         batch,
                         pending: updated,
-                        cached_schema,
                         block_bytes,
                         rows,
                     } => {
                         pending = updated;
-                        schema_cache = Some(Arc::clone(&cached_schema));
 
                         if ctx.is_cancelled() {
                             return Err(Error::Cancelled);
@@ -1112,13 +1390,6 @@ impl ClickHouseSink {
                                 capacity: budget_capacity,
                             });
                         }
-
-                        let block_bytes_u64 = u64::try_from(block_bytes).map_err(|_| {
-                            Error::data(
-                                "sink-clickhouse::write",
-                                "encoded block length exceeds u64",
-                            )
-                        })?;
 
                         let combined = pending.payload.len().checked_add(block_bytes);
                         let would_exceed = combined.is_none_or(|total| total > flush_threshold);
@@ -1169,36 +1440,10 @@ impl ClickHouseSink {
                             )
                             .await?;
 
-                        pending = tokio::task::spawn_blocking(move || -> Result<PendingPayload> {
-                            let prepared = PreparedNativeBlock::from_prepared_parts(
-                                &batch,
-                                &cached_schema,
-                                block_bytes,
-                                rows,
-                            )?;
-                            prepared.append_to(&mut pending.payload)?;
-                            pending.rows = pending.rows.checked_add(rows).ok_or_else(|| {
-                                Error::data(
-                                    "sink-clickhouse::write",
-                                    "partition rows_written overflow",
-                                )
-                            })?;
-                            pending.bytes =
-                                pending.bytes.checked_add(block_bytes_u64).ok_or_else(|| {
-                                    Error::data(
-                                        "sink-clickhouse::write",
-                                        "partition bytes_written overflow",
-                                    )
-                                })?;
-                            Ok(pending)
-                        })
-                        .await
-                        .map_err(|_| {
-                            Error::transient(
-                                "sink-clickhouse::write",
-                                "native encoder task aborted",
-                            )
-                        })??;
+                        pending = self
+                            .ensure_encoder_worker(worker, handle)
+                            .append_prepared(batch, pending, block_bytes, rows)
+                            .await?;
                     }
                 }
 
@@ -1368,9 +1613,13 @@ impl Sink for ClickHouseSink {
         batches: SendableBatchStream,
     ) -> Result<PartitionWrite> {
         let mut in_flight = JoinSet::new();
+        let mut worker: Option<PersistentEncoderWorker> = None;
         let result = self
-            .write_inner(ctx, handle, part, batches, &mut in_flight)
+            .write_inner(ctx, handle, part, batches, &mut in_flight, &mut worker)
             .await;
+        if let Some(worker) = worker.take() {
+            worker.shutdown_async().await;
+        }
         if result.is_err() {
             in_flight.shutdown().await;
         }
@@ -1472,6 +1721,12 @@ impl Sink for ClickHouseSink {
         request: &PostCommitSqlRequest,
     ) -> Result<PostCommitSqlOutcome> {
         const CONTEXT: &str = "sink-clickhouse::post_commit_sql";
+        if !self.config.post_commit_sql_enabled {
+            return Err(Error::data(
+                CONTEXT,
+                "ClickHouse post-commit SQL execution is disabled for this sink",
+            ));
+        }
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -1482,13 +1737,11 @@ impl Sink for ClickHouseSink {
             ));
         }
 
-        let statements = split_sql_statements(&request.sql);
-        if statements.is_empty() {
-            return Err(Error::data(
-                CONTEXT,
-                "post-commit SQL script contains no executable statements",
-            ));
-        }
+        // Verify credential role separation before validating or dispatching SQL.
+        let _ = self.credentials_for(CredentialRole::PostCommit, CONTEXT)?;
+
+        let statements =
+            validate_clickhouse_post_commit_sql(&request.sql, Some(&self.config.database))?;
 
         let stmt_count = statements.len();
         tracing::info!(
@@ -1503,7 +1756,7 @@ impl Sink for ClickHouseSink {
 
         let run_future = async {
             for stmt in statements {
-                self.execute_ddl(ctx, stmt, CredentialRole::Commit, CONTEXT, true)
+                self.execute_ddl(ctx, stmt, CredentialRole::PostCommit, CONTEXT, true)
                     .await?;
             }
             Ok::<(), Error>(())
@@ -1525,115 +1778,6 @@ impl Sink for ClickHouseSink {
             )),
         }
     }
-}
-
-/// Split a SQL script into non-empty top-level statements separated by `;`, ignoring semicolons
-/// inside single-quoted literals, double-quoted/backtick identifiers, and `--` / `/* */` comments.
-fn split_sql_statements(sql: &str) -> Vec<String> {
-    let mut statements = Vec::new();
-    let mut current = String::new();
-    let mut chars = sql.chars().peekable();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut in_backtick = false;
-    let mut in_line_comment = false;
-    let mut in_block_comment = false;
-
-    while let Some(ch) = chars.next() {
-        if in_line_comment {
-            if ch == '\n' {
-                in_line_comment = false;
-                current.push(ch);
-            }
-            continue;
-        }
-        if in_block_comment {
-            if ch == '*' && chars.peek() == Some(&'/') {
-                let _ = chars.next();
-                in_block_comment = false;
-                current.push(' ');
-            }
-            continue;
-        }
-        if in_single {
-            current.push(ch);
-            if ch == '\\' {
-                if let Some(escaped) = chars.next() {
-                    current.push(escaped);
-                }
-            } else if ch == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    if let Some(doubled) = chars.next() {
-                        current.push(doubled);
-                    }
-                } else {
-                    in_single = false;
-                }
-            }
-            continue;
-        }
-        if in_double {
-            current.push(ch);
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    if let Some(doubled) = chars.next() {
-                        current.push(doubled);
-                    }
-                } else {
-                    in_double = false;
-                }
-            }
-            continue;
-        }
-        if in_backtick {
-            current.push(ch);
-            if ch == '`' {
-                in_backtick = false;
-            }
-            continue;
-        }
-
-        if ch == '-' && chars.peek() == Some(&'-') {
-            let _ = chars.next();
-            in_line_comment = true;
-            continue;
-        }
-        if ch == '/' && chars.peek() == Some(&'*') {
-            let _ = chars.next();
-            in_block_comment = true;
-            continue;
-        }
-        if ch == '\'' {
-            in_single = true;
-            current.push(ch);
-            continue;
-        }
-        if ch == '"' {
-            in_double = true;
-            current.push(ch);
-            continue;
-        }
-        if ch == '`' {
-            in_backtick = true;
-            current.push(ch);
-            continue;
-        }
-        if ch == ';' {
-            let trimmed = current.trim();
-            if !trimmed.is_empty() {
-                statements.push(trimmed.to_owned());
-            }
-            current.clear();
-            continue;
-        }
-        current.push(ch);
-    }
-
-    let trimmed = current.trim();
-    if !trimmed.is_empty() {
-        statements.push(trimmed.to_owned());
-    }
-    statements
 }
 
 async fn execute_insert_request(
@@ -2620,7 +2764,7 @@ INSERT INTO demo_users VALUES ('a;b', 'it''s;fine');
 SYSTEM REFRESH VIEW mv_one;
 SYSTEM REFRESH VIEW mv_two;
 ";
-        let stmts = split_sql_statements(sql);
+        let stmts = unbak_core::split_sql_statements(sql).expect("split");
         assert_eq!(stmts.len(), 3);
         assert_eq!(
             stmts[0],
@@ -2664,17 +2808,20 @@ SYSTEM REFRESH VIEW mv_two;
             }
         });
 
+        let ephemeral_pw = format!(
+            "ch-test-{}",
+            std::hash::BuildHasher::hash_one(
+                &std::collections::hash_map::RandomState::new(),
+                std::time::SystemTime::now()
+            )
+        );
         let cfg = ClickHouseConfig::new(format!("http://{addr}"), "staging_orders")
-            .with_commit_credentials(ClickHouseCredentials::new(
-                "unbak_committer",
-                format!(
-                    "ch-test-{}",
-                    std::hash::BuildHasher::hash_one(
-                        &std::collections::hash_map::RandomState::new(),
-                        std::time::SystemTime::now()
-                    )
-                ),
-            ));
+            .with_commit_credentials(ClickHouseCredentials::new("unbak_committer", &ephemeral_pw))
+            .with_post_commit_credentials(ClickHouseCredentials::new(
+                "unbak_post_commit",
+                &ephemeral_pw,
+            ))
+            .with_post_commit_sql_enabled(true);
         let sink = ClickHouseSink::new(cfg).expect("sink");
         let budget = Arc::new(ByteBudget::new(64 * 1024).expect("budget"));
         let ctx = Ctx::new(
@@ -2688,7 +2835,8 @@ SYSTEM REFRESH VIEW mv_two;
                 &ctx,
                 &PostCommitSqlRequest {
                     script_name: "Refresh Views".to_owned(),
-                    sql: "SYSTEM REFRESH VIEW mv_a;\nSYSTEM REFRESH VIEW mv_b;".to_owned(),
+                    sql: "SYSTEM REFRESH VIEW mv_a;\nSYSTEM REFRESH VIEW staging_orders.mv_b;"
+                        .to_owned(),
                     timeout: Duration::from_secs(5),
                     commit_id: "ch-exchange-1".to_owned(),
                 },
@@ -2701,8 +2849,8 @@ SYSTEM REFRESH VIEW mv_two;
             .execute_post_commit_sql(
                 &ctx,
                 &PostCommitSqlRequest {
-                    script_name: "Bad SQL".to_owned(),
-                    sql: "SELECT FROM broken".to_owned(),
+                    script_name: "Missing View".to_owned(),
+                    sql: "SYSTEM REFRESH VIEW mv_missing".to_owned(),
                     timeout: Duration::from_secs(5),
                     commit_id: "ch-exchange-1".to_owned(),
                 },
@@ -2723,7 +2871,7 @@ SYSTEM REFRESH VIEW mv_two;
                 &cancel_ctx,
                 &PostCommitSqlRequest {
                     script_name: "Cancelled".to_owned(),
-                    sql: "SELECT 1".to_owned(),
+                    sql: "SYSTEM REFRESH VIEW mv_a".to_owned(),
                     timeout: Duration::from_secs(5),
                     commit_id: "ch-exchange-1".to_owned(),
                 },
@@ -2735,8 +2883,578 @@ SYSTEM REFRESH VIEW mv_two;
         server.await.expect("server join");
         let captured = received.lock().expect("lock");
         assert_eq!(captured.len(), 3);
-        assert!(captured[0].0.contains("x-clickhouse-user: unbak_committer"));
+        assert!(
+            captured[0]
+                .0
+                .contains("x-clickhouse-user: unbak_post_commit")
+        );
+        assert!(!captured[0].0.contains("unbak_committer"));
         assert_eq!(captured[0].1, "SYSTEM REFRESH VIEW mv_a");
-        assert_eq!(captured[1].1, "SYSTEM REFRESH VIEW mv_b");
+        assert_eq!(captured[1].1, "SYSTEM REFRESH VIEW staging_orders.mv_b");
+    }
+
+    #[tokio::test]
+    async fn execute_post_commit_sql_rejects_disabled_commit_creds_and_dangerous_sql() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+        use unbak_core::ByteBudget;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            loop {
+                if listener.accept().await.is_ok() {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let budget = Arc::new(ByteBudget::new(64 * 1024).expect("budget"));
+        let ctx = Ctx::new(RunId::new("run-guard"), budget, CancellationToken::new());
+
+        let ephemeral_test_credential = || {
+            format!(
+                "ch-test-{}",
+                std::hash::BuildHasher::hash_one(
+                    &std::collections::hash_map::RandomState::new(),
+                    std::time::SystemTime::now()
+                )
+            )
+        };
+
+        // 1. Default ClickHouseConfig has post_commit_sql_enabled = false and must reject.
+        let default_cfg =
+            ClickHouseConfig::new(format!("http://{addr}"), "analytics").with_commit_credentials(
+                ClickHouseCredentials::new("unbak_committer", ephemeral_test_credential()),
+            );
+        let default_sink = ClickHouseSink::new(default_cfg).expect("default sink");
+        let disabled_err = default_sink
+            .execute_post_commit_sql(
+                &ctx,
+                &PostCommitSqlRequest {
+                    script_name: "Default Disabled".to_owned(),
+                    sql: "SYSTEM REFRESH VIEW analytics.mv_orders;".to_owned(),
+                    timeout: Duration::from_secs(5),
+                    commit_id: "ch-exchange-1".to_owned(),
+                },
+            )
+            .await
+            .expect_err("disabled by default must fail");
+        assert!(disabled_err.to_string().contains("disabled"));
+
+        // 2. Opting into post_commit_sql_enabled without dedicated post_commit_credentials must
+        //    refuse to reuse privileged commit_credentials by default.
+        let commit_only_cfg = ClickHouseConfig::new(format!("http://{addr}"), "analytics")
+            .with_commit_credentials(ClickHouseCredentials::new(
+                "unbak_committer",
+                ephemeral_test_credential(),
+            ))
+            .with_post_commit_sql_enabled(true);
+        let commit_only_sink = ClickHouseSink::new(commit_only_cfg).expect("commit_only sink");
+        let creds_err = commit_only_sink
+            .execute_post_commit_sql(
+                &ctx,
+                &PostCommitSqlRequest {
+                    script_name: "Missing PostCommit Creds".to_owned(),
+                    sql: "SYSTEM REFRESH VIEW analytics.mv_orders;".to_owned(),
+                    timeout: Duration::from_secs(5),
+                    commit_id: "ch-exchange-1".to_owned(),
+                },
+            )
+            .await
+            .expect_err("reusing commit creds without opt-in must fail");
+        assert!(creds_err.to_string().contains("post_commit_credentials"));
+
+        // 3. Even when opted in with dedicated credentials, dangerous DDL, cross-database
+        //    references, and external table functions must be rejected before any HTTP call.
+        let opted_in_cfg = ClickHouseConfig::new(format!("http://{addr}"), "analytics")
+            .with_post_commit_credentials(ClickHouseCredentials::new(
+                "unbak_post_commit",
+                ephemeral_test_credential(),
+            ))
+            .with_post_commit_sql_enabled(true);
+        let opted_in_sink = ClickHouseSink::new(opted_in_cfg).expect("opted_in sink");
+
+        let dangerous_scripts = [
+            "SELECT 'unbak_clickhouse_marker'; DROP TABLE IF EXISTS unbak_nonexistent_marker_tbl; SELECT * FROM url('http://127.0.0.1:1/unbak-marker', 'RawBLOB');",
+            "DROP TABLE IF EXISTS analytics.orders;",
+            "SYSTEM REFRESH VIEW other_db.mv_orders;",
+            "GRANT SELECT ON analytics.* TO bi_readers;",
+            "SELECT * FROM s3('https://example.invalid/data.parquet');",
+            "SELECT * FROM remote('127.0.0.1:9000', 'system', 'tables');",
+            "SELECT * FROM file('/etc/passwd', 'LineAsString');",
+            "SELECT * FROM `url` /* bypass */ ('http://127.0.0.1:1/marker', 'RawBLOB');",
+        ];
+        for sql in dangerous_scripts {
+            let err = opted_in_sink
+                .execute_post_commit_sql(
+                    &ctx,
+                    &PostCommitSqlRequest {
+                        script_name: "Malicious".to_owned(),
+                        sql: sql.to_owned(),
+                        timeout: Duration::from_secs(5),
+                        commit_id: "ch-exchange-1".to_owned(),
+                    },
+                )
+                .await
+                .expect_err(&format!("expected sink rejection for: {sql}"));
+            assert_eq!(err.kind(), unbak_core::ErrorKind::Data);
+        }
+
+        srv.abort();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "zero HTTP requests must be sent to ClickHouse for disabled/unauthorized/malicious post-commit SQL"
+        );
+    }
+
+    #[tokio::test]
+    async fn persistent_worker_spawns_once_across_coalescing_flush_boundaries_and_tight_budgets() {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::thread::ThreadId;
+
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::Schema;
+        use futures::stream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use unbak_core::{ByteBudget, PartitionSpec, Projection, Selection};
+        use unbak_types::LogicalType;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let cancel_clone = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = cancel_clone.cancelled() => break,
+                    accept = listener.accept() => {
+                        let Ok((mut s, _)) = accept else { break };
+                        tokio::spawn(async move {
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            let header_end = loop {
+                                let Ok(n) = s.read(&mut tmp).await else { return };
+                                if n == 0 { return; }
+                                buf.extend_from_slice(&tmp[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break pos;
+                                }
+                            };
+                            let header = std::str::from_utf8(&buf[..header_end]).unwrap();
+                            let content_len: usize = header
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            let body_start = header_end + 4;
+                            while buf.len() < body_start + content_len {
+                                let Ok(n) = s.read(&mut tmp).await else { return };
+                                if n == 0 { break; }
+                                buf.extend_from_slice(&tmp[..n]);
+                            }
+                            let _ = s
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            let _ = s.shutdown().await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).unwrap(),
+            LogicalType::Utf8.to_arrow_field("note", true).unwrap(),
+        ]));
+        let make_batch = |offset: i64, rows: usize| {
+            let ids: Vec<i64> = (0..rows)
+                .map(|i| offset + i64::try_from(i).unwrap())
+                .collect();
+            let notes: Vec<Option<String>> = (0..rows)
+                .map(|i| Some(format!("row-{offset}-{i}-payload")))
+                .collect();
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(StringArray::from(notes)),
+                ],
+            )
+            .unwrap()
+        };
+        let empty_batch = make_batch(0, 0);
+        let batches: Vec<RecordBatch> = (0..6).map(|i| make_batch(i * 32, 32)).collect();
+        let max_single_bytes = batches
+            .iter()
+            .map(|b| {
+                PreparedNativeBlock::prepare(b, WriteMode::Raw, &[])
+                    .unwrap()
+                    .encoded_bytes()
+            })
+            .max()
+            .unwrap();
+
+        let table = TableId::new("default", "worker_reuse");
+        let sel = Selection::new(
+            table.clone(),
+            Projection::new(vec!["id".to_owned(), "note".to_owned()]).unwrap(),
+        );
+        let part = Partition::new(
+            "test",
+            sel,
+            PartitionSpec::Range {
+                ordinal: 0,
+                start_offset: 0,
+                end_offset: 192,
+            },
+            None,
+        );
+        let handle = StageHandle {
+            stage_id: "__unbak_stage_run_worker_reuse".to_owned(),
+            target_table: table,
+            mode: WriteMode::Raw,
+        };
+
+        // 1. Empty stream and stream of 0-row batches spawn 0 blocking workers.
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let spawn_counter = Arc::clone(&spawn_count);
+        let empty_sink = ClickHouseSink::new(
+            ClickHouseConfig::new(format!("http://{addr}"), "default")
+                .with_target_insert_bytes(64 * 1024),
+        )
+        .unwrap()
+        .with_worker_spawn_hook(Arc::new(move || {
+            spawn_counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        let budget = Arc::new(ByteBudget::new(256 * 1024).unwrap());
+        let ctx = Ctx::new(
+            RunId::new("run-empty"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let pw_empty = empty_sink
+            .write(&ctx, &handle, &part, Box::pin(stream::empty()))
+            .await
+            .unwrap();
+        assert_eq!(pw_empty.rows_written, 0);
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
+        assert_eq!(budget.stats().in_use, 0);
+
+        let pw_zero_rows = empty_sink
+            .write(
+                &ctx,
+                &handle,
+                &part,
+                Box::pin(stream::iter(vec![Ok(empty_batch.clone()), Ok(empty_batch)])),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pw_zero_rows.rows_written, 0);
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
+        assert_eq!(budget.stats().in_use, 0);
+
+        // 2. Multi-batch write crossing FlushAndRetry boundaries spawns exactly 1 worker and
+        //    executes all encodes on the same worker thread.
+        let flush_threshold = max_single_bytes * 2 + 32;
+        let flush_spawns = Arc::new(AtomicUsize::new(0));
+        let flush_spawns_clone = Arc::clone(&flush_spawns);
+        let worker_threads = Arc::new(Mutex::new(HashSet::<ThreadId>::new()));
+        let worker_threads_clone = Arc::clone(&worker_threads);
+        let flush_sink = ClickHouseSink::new(
+            ClickHouseConfig::new(format!("http://{addr}"), "default")
+                .with_target_insert_bytes(flush_threshold)
+                .with_max_in_flight_flushes(2),
+        )
+        .unwrap()
+        .with_worker_spawn_hook(Arc::new(move || {
+            flush_spawns_clone.fetch_add(1, Ordering::SeqCst);
+        }))
+        .with_encoding_hook(Arc::new(move || {
+            worker_threads_clone
+                .lock()
+                .unwrap()
+                .insert(std::thread::current().id());
+        }));
+        let pw_flush = flush_sink
+            .write(
+                &ctx,
+                &handle,
+                &part,
+                Box::pin(stream::iter(batches.clone().into_iter().map(Ok))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pw_flush.rows_written, 192);
+        assert_eq!(pw_flush.artifact_ids.len(), 3);
+        assert_eq!(flush_spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(worker_threads.lock().unwrap().len(), 1);
+        assert_eq!(budget.stats().in_use, 0);
+
+        // 3. Tight-budget NeedsReservation -> AppendPrepared path reuses the same single worker.
+        let tight_spawns = Arc::new(AtomicUsize::new(0));
+        let tight_spawns_clone = Arc::clone(&tight_spawns);
+        let tight_threads = Arc::new(Mutex::new(HashSet::<ThreadId>::new()));
+        let tight_threads_clone = Arc::clone(&tight_threads);
+        let tight_sink = ClickHouseSink::new(
+            ClickHouseConfig::new(format!("http://{addr}"), "default")
+                .with_target_insert_bytes(64 * 1024)
+                .with_max_in_flight_flushes(1),
+        )
+        .unwrap()
+        .with_worker_spawn_hook(Arc::new(move || {
+            tight_spawns_clone.fetch_add(1, Ordering::SeqCst);
+        }))
+        .with_encoding_hook(Arc::new(move || {
+            tight_threads_clone
+                .lock()
+                .unwrap()
+                .insert(std::thread::current().id());
+        }));
+        let tight_budget = Arc::new(ByteBudget::new(max_single_bytes * 6 + 4096).unwrap());
+        let tight_ctx = Ctx::new(
+            RunId::new("run-tight"),
+            Arc::clone(&tight_budget),
+            CancellationToken::new(),
+        );
+        let pw_tight = tight_sink
+            .write(
+                &tight_ctx,
+                &handle,
+                &part,
+                Box::pin(stream::iter(batches.clone().into_iter().map(Ok))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pw_tight.rows_written, 192);
+        assert_eq!(tight_spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(tight_threads.lock().unwrap().len(), 1);
+        assert_eq!(tight_budget.stats().in_use, 0);
+
+        // 4. Oversized single-block path (target_insert_bytes = 1) hits NeedsReservation ->
+        //    AppendPrepared on every batch while spawning exactly 1 worker.
+        let oversized_spawns = Arc::new(AtomicUsize::new(0));
+        let oversized_spawns_clone = Arc::clone(&oversized_spawns);
+        let oversized_sink = ClickHouseSink::new(
+            ClickHouseConfig::new(format!("http://{addr}"), "default")
+                .with_target_insert_bytes(1)
+                .with_max_in_flight_flushes(1),
+        )
+        .unwrap()
+        .with_worker_spawn_hook(Arc::new(move || {
+            oversized_spawns_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+        let pw_over = oversized_sink
+            .write(
+                &ctx,
+                &handle,
+                &part,
+                Box::pin(stream::iter(batches.clone().into_iter().take(4).map(Ok))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pw_over.rows_written, 128);
+        assert_eq!(pw_over.artifact_ids.len(), 4);
+        assert_eq!(oversized_spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(budget.stats().in_use, 0);
+
+        // 5. Mid-stream error joins the worker and releases all ByteBudget permits.
+        let err_spawns = Arc::new(AtomicUsize::new(0));
+        let err_spawns_clone = Arc::clone(&err_spawns);
+        let err_sink = ClickHouseSink::new(
+            ClickHouseConfig::new(format!("http://{addr}"), "default")
+                .with_target_insert_bytes(64 * 1024),
+        )
+        .unwrap()
+        .with_worker_spawn_hook(Arc::new(move || {
+            err_spawns_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+        let err_res = err_sink
+            .write(
+                &ctx,
+                &handle,
+                &part,
+                Box::pin(stream::iter(vec![
+                    Ok(batches[0].clone()),
+                    Err(Error::transient("test-stream", "injected stream error")),
+                ])),
+            )
+            .await;
+        assert!(err_res.is_err());
+        assert_eq!(err_spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(budget.stats().in_use, 0);
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn persistent_worker_cancellation_holds_permit_until_worker_drops_payload() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+
+        use arrow_array::{Int64Array, RecordBatch};
+        use arrow_schema::Schema;
+        use futures::stream;
+        use tokio::sync::Notify;
+        use unbak_core::{ByteBudget, PartitionSpec, Projection, Selection};
+        use unbak_types::LogicalType;
+
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).unwrap(),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3, 4]))],
+        )
+        .unwrap();
+
+        let table = TableId::new("default", "cancel_events");
+        let sel = Selection::new(
+            table.clone(),
+            Projection::new(vec!["id".to_owned()]).unwrap(),
+        );
+        let part = Partition::new(
+            "test",
+            sel,
+            PartitionSpec::Range {
+                ordinal: 0,
+                start_offset: 0,
+                end_offset: 4,
+            },
+            None,
+        );
+        let handle = StageHandle {
+            stage_id: "__unbak_stage_run_cancel_events".to_owned(),
+            target_table: table,
+            mode: WriteMode::Raw,
+        };
+
+        // 1. CancellationToken fired while worker is mid-encode: permit remains held until worker
+        //    exits, then Sink::write returns Error::Cancelled with in_use == 0.
+        let encoding_started = Arc::new(Notify::new());
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawns_clone = Arc::clone(&spawns);
+        let hook_started = Arc::clone(&encoding_started);
+        let hook_rx = Arc::clone(&release_rx);
+        let sink = ClickHouseSink::new(
+            ClickHouseConfig::new("http://127.0.0.1:9", "default")
+                .with_target_insert_bytes(16 * 1024),
+        )
+        .unwrap()
+        .with_worker_spawn_hook(Arc::new(move || {
+            spawns_clone.fetch_add(1, Ordering::SeqCst);
+        }))
+        .with_encoding_hook(Arc::new(move || {
+            hook_started.notify_one();
+            let _ = hook_rx.lock().unwrap().recv();
+        }));
+
+        let budget = Arc::new(ByteBudget::new(64 * 1024).unwrap());
+        let cancel = CancellationToken::new();
+        let ctx = Ctx::new(
+            RunId::new("run-cancel-token"),
+            Arc::clone(&budget),
+            cancel.clone(),
+        );
+
+        let cancel_handle = handle.clone();
+        let cancel_part = part.clone();
+        let cancel_batch = batch.clone();
+        let mut write_task = tokio::spawn(async move {
+            sink.write(
+                &ctx,
+                &cancel_handle,
+                &cancel_part,
+                Box::pin(stream::iter(vec![Ok(cancel_batch)])),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), encoding_started.notified())
+            .await
+            .expect("worker must enter encoding hook");
+        assert!(budget.stats().in_use > 0);
+        cancel.cancel();
+        // Permit must still be held while the blocking worker owns PendingPayload.
+        assert!(budget.stats().in_use > 0);
+        release_tx.send(()).unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(5), &mut write_task)
+            .await
+            .expect("write must complete after hook release")
+            .unwrap()
+            .expect_err("cancelled write must fail");
+        assert!(matches!(err, Error::Cancelled));
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(budget.stats().in_use, 0);
+
+        // 2. Dropping the Sink::write future mid-encode: permit stays held while worker is
+        //    blocked, and is released automatically once the worker finishes and drops the reply.
+        let drop_started = Arc::new(Notify::new());
+        let (drop_release_tx, drop_release_rx) = mpsc::channel::<()>();
+        let drop_release_rx = Arc::new(Mutex::new(drop_release_rx));
+        let drop_hook_started = Arc::clone(&drop_started);
+        let drop_hook_rx = Arc::clone(&drop_release_rx);
+        let drop_sink = ClickHouseSink::new(
+            ClickHouseConfig::new("http://127.0.0.1:9", "default")
+                .with_target_insert_bytes(16 * 1024),
+        )
+        .unwrap()
+        .with_encoding_hook(Arc::new(move || {
+            drop_hook_started.notify_one();
+            let _ = drop_hook_rx.lock().unwrap().recv();
+        }));
+        let drop_budget = Arc::new(ByteBudget::new(64 * 1024).unwrap());
+        let drop_ctx = Ctx::new(
+            RunId::new("run-drop-future"),
+            Arc::clone(&drop_budget),
+            CancellationToken::new(),
+        );
+
+        let drop_handle = tokio::spawn(async move {
+            let _ = drop_sink
+                .write(
+                    &drop_ctx,
+                    &handle,
+                    &part,
+                    Box::pin(stream::iter(vec![Ok(batch)])),
+                )
+                .await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), drop_started.notified())
+            .await
+            .expect("worker must enter encoding hook");
+        drop_handle.abort();
+        let _ = drop_handle.await;
+
+        // Even after the async task is aborted and dropped, the blocking worker still owns
+        // PendingPayload so ByteBudget still accounts for its memory.
+        assert!(drop_budget.stats().in_use > 0);
+        drop_release_tx.send(()).unwrap();
+
+        // Acquiring the full budget capacity waits until the worker drops PendingPayload.
+        let full_permit = tokio::time::timeout(
+            Duration::from_secs(5),
+            drop_budget.acquire_cancellable(drop_budget.capacity(), &CancellationToken::new()),
+        )
+        .await
+        .expect("worker must release permit after exiting")
+        .unwrap();
+        drop(full_permit);
+        assert_eq!(drop_budget.stats().in_use, 0);
     }
 }

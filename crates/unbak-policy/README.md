@@ -12,8 +12,11 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `RowRule`, `EntityBinding`, `EnvironmentTag`, `EntityType`, `PolicyState`, `SubsettingConfig`,
   `LookupTableMode` (`full`, `referenced_only`), `CycleBreakEdge`, and `VirtualForeignKey`) and
   re-exports `ClassificationLabel` from `unbak-core`, with deterministic JSON and YAML serialization.
-- Implements bounded semi-structured path parsing (`path.rs`: `JsonPath` and `XPath`) for
-  path-targeted `ColumnRule::JsonMask` and `ColumnRule::XmlMask` rules.
+- Implements bounded semi-structured path parsing (`path.rs`: `JsonPath` and `XPath`, capping
+  recursive descent at `MAX_RECURSIVE_DESCENT_SEGMENTS` (`3`) and rejecting consecutive recursive
+  wildcards — `..*..*` in `JsonPath::parse` and `//*//*` in `XPath::parse`) and shared stateless
+  validation helpers (`semi_structured.rs`, re-exported from `lib.rs` for `unbak-policy` and
+  `unbak-server`) for path-targeted `ColumnRule::JsonMask` and `ColumnRule::XmlMask` rules.
 - Implements a bounded, recursive-descent `RowPredicate` parser and Arrow `RecordBatch` evaluator
   supporting `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`,
   `IN (...)`, `NOT IN (...)`, and ReDoS-safe `RLIKE 'regex'` (finite-automaton `regex` with strict

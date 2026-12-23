@@ -1808,7 +1808,7 @@ mod tests {
             })
             .await
             .expect("create user");
-        let admin = AuthUser { profile };
+        let admin = AuthUser::interactive(profile);
 
         let cred_secret = store
             .create_secret(
@@ -2248,7 +2248,7 @@ mod tests {
             })
             .await
             .expect("create admin");
-        let admin = AuthUser { profile };
+        let admin = AuthUser::interactive(profile);
         let ssh_secret = store
             .create_secret(
                 &admin,
