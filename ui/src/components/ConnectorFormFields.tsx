@@ -18,6 +18,7 @@ import type {
   SinkRecord,
 } from '../api/types';
 import { useProbeJob } from '../api/hooks';
+import type { SecretPurposeValue } from './CreateSecretDialog';
 import { FieldError, FormField, OutlinedButton, Select, TextArea, TextInput } from './FormControls';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
@@ -427,7 +428,7 @@ const CONNECTOR_SECRET_PURPOSE_LABELS: Record<string, string> = {
 
 const ALL_CONNECTOR_SECRET_PURPOSES = Object.keys(CONNECTOR_SECRET_PURPOSE_LABELS);
 
-function allowedConnectorSecretPurposes(
+export function allowedConnectorSecretPurposes(
   targetKind: 'connection' | 'sink',
   connectorKind: string,
 ): readonly string[] {
@@ -438,6 +439,15 @@ function allowedConnectorSecretPurposes(
     return ['connection_credential', 'backup_cert', 'connection_auth'];
   }
   return ['connection_credential', 'connection_auth'];
+}
+
+export function creatableConnectorSecretPurposes(
+  targetKind: 'connection' | 'sink',
+  connectorKind: string,
+): readonly SecretPurposeValue[] {
+  return allowedConnectorSecretPurposes(targetKind, connectorKind).includes('backup_cert')
+    ? ['connection_credential', 'backup_cert']
+    : ['connection_credential'];
 }
 
 function SecretKeyField({
@@ -530,7 +540,10 @@ function SecretKeyField({
           >
             Selected key <span className="font-mono">{selectedKey.name}</span> has purpose{' '}
             <span className="font-mono">{selectedKey.purpose}</span> and cannot be used as a
-            connector credential. Select a Connection credential or Backup / TDE certificate key.
+            connector credential.{' '}
+            {allowedPurposes.includes('backup_cert')
+              ? 'Select a Connection credential or Backup / TDE certificate key.'
+              : 'Select a Connection credential key.'}
           </p>
         ) : (
           <p

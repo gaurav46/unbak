@@ -48,6 +48,7 @@ import {
   SINK_FIELD_ID_SUFFIX,
   SinkStructuredFields,
   connectionToForm,
+  creatableConnectorSecretPurposes,
   emptyConnectionForm,
   emptySinkForm,
   sinkToForm,
@@ -433,6 +434,21 @@ export function ConnectionsSnapshotsScreen({
   const [secretDialogTarget, setSecretDialogTarget] = useState<
     'add-connection' | 'edit-connection' | 'add-sink' | 'edit-sink' | null
   >(null);
+
+  const secretDialogAllowedPurposes = (() => {
+    switch (secretDialogTarget) {
+      case 'add-connection':
+        return creatableConnectorSecretPurposes('connection', connCrud.addForm.kind);
+      case 'edit-connection':
+        return creatableConnectorSecretPurposes('connection', connCrud.editForm.kind);
+      case 'add-sink':
+        return creatableConnectorSecretPurposes('sink', sinkCrud.addForm.kind);
+      case 'edit-sink':
+        return creatableConnectorSecretPurposes('sink', sinkCrud.editForm.kind);
+      case null:
+        return creatableConnectorSecretPurposes('connection', '');
+    }
+  })();
 
   const handleConfirmDelete = () => {
     if (!deleteTarget) return;
@@ -891,7 +907,7 @@ export function ConnectionsSnapshotsScreen({
       <CreateSecretDialog
         open={secretDialogTarget !== null}
         defaultPurpose="connection_credential"
-        allowedPurposes={['connection_credential', 'backup_cert']}
+        allowedPurposes={secretDialogAllowedPurposes}
         title="New Credential Secret"
         onClose={() => setSecretDialogTarget(null)}
         onCreated={(created) => {
