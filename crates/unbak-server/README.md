@@ -95,13 +95,15 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     pipelines via `POST /api/pipelines/{id}/clone` (`pipelines:manage`, emitting `pipeline_created`)
     and pause or resume schedules across multiple pipelines via `POST /api/pipelines/bulk-schedule`
     (`pipelines:manage`, emitting `pipeline_updated`).
-  - `unbak-server` spawns a background Tokio scheduler loop (`DEFAULT_SCHEDULER_TICK_INTERVAL = 15 s`)
-    that evaluates due pipelines via `MetadataStore::evaluate_scheduled_pipelines`, enforces
-    approved-policy governance, schema drift gates (`drift_policy`), and single-active-run overlap
-    protection (`planned`, `running`, `committing`), writes `ML-DSA-65`-signed audit entries for
-    both scheduled starts and skipped ticks (`active_run_overlap`, `policy_not_approved`,
-    `schema_drift_blocked`), broadcasts `run_started` and `pipeline_updated` events, and stops
-    cleanly when `shutdown_token` cancels.
+  - `unbak-server` spawns a background Tokio scheduler loop (`DEFAULT_SCHEDULER_TICK_INTERVAL = 15 s`).
+    On each tick, `run_scheduler_tick` calls `reap_expired_pending_discovery_jobs` to fail unleased
+    `pending` discovery jobs older than `DISCOVERY_JOB_PENDING_TTL_SECS` (`300` seconds) and
+    publishes `discovery_job_updated` warning events. It then evaluates due pipelines via
+    `MetadataStore::evaluate_scheduled_pipelines`, enforces approved-policy governance, schema drift
+    gates (`drift_policy`), and single-active-run overlap protection (`planned`, `running`,
+    `committing`), writes `ML-DSA-65`-signed audit entries for both scheduled starts and skipped
+    ticks (`active_run_overlap`, `policy_not_approved`, `schema_drift_blocked`), broadcasts
+    `run_started` and `pipeline_updated` events, and stops cleanly when `shutdown_token` cancels.
   - **Pipeline failure warning & auto-pause tracking:** pipelines track consecutive terminal run
     failures via `consecutive_failures`, `first_failure_at`, `failure_warning_sent_at`,
     `auto_disabled_at`, and `auto_disable_reason`, governed by configurable thresholds
@@ -276,8 +278,15 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     capping length to `MAX_ERROR_DETAIL_CHARS` = `512`).
 - **Worker-driven asynchronous snapshot discovery queue:** `unbak-server` stays completely
   decoupled from source I/O crates (`source-mssql-bak`, `source-postgres`). Operators enqueue scans
-  via `POST /api/connections/{id}/discover` (`connections:manage`, HTTP `202`) and monitor progress
-  via `GET /api/connections/{id}/discovery-jobs` (`catalog:read`). Workers coordinate via
+  via `POST /api/connections/{id}/discover` (`connections:manage`, HTTP `202`), monitor progress
+  via `GET /api/connections/{id}/discovery-jobs` (`catalog:read`), and cancel active scans via
+  `POST /api/connections/{id}/discovery-jobs/{job_id}/cancel` (`connections:manage`). Cancelling a
+  `pending` or `leased` job transitions it to `DiscoveryJobStatus::Cancelled` (`cancelled`),
+  returns HTTP `200 OK` with the updated job, records a `discovery.cancel` audit entry, and emits a
+  `discovery_job_updated` warning event. Unknown IDs return HTTP `404 Not Found`, and terminal jobs
+  return HTTP `409 Conflict`; cancelling an expired `pending` job reaps it to `failed` first and
+  returns HTTP `409 Conflict`. Unleased `pending` jobs expire to `failed` after
+  `DISCOVERY_JOB_PENDING_TTL_SECS` (`300` seconds). Workers coordinate via
   `POST /api/worker/discovery/lease`, `POST /api/worker/discovery/{job_id}/heartbeat`,
   `POST /api/worker/discovery/{job_id}/complete`, and `POST /api/worker/discovery/{job_id}/fail`
   (`runs:execute`). Active-job deduplication prevents concurrent scans for the same connection,
@@ -299,10 +308,12 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - `PATCH /api/connections/{id}`, `DELETE /api/connections/{id}`, `PATCH /api/sinks/{id}`, and
     `DELETE /api/sinks/{id}` (`connections:manage`) support double-option `null` clearing for
     optional fields (`secret_id`, `object_store_url`), trim stored `name`/`kind`, enforce ADR 0008
-    inline-credential rejection, emit audit entries (`connection.update`, `connection.delete`,
+    inline-credential rejection, and emit audit entries (`connection.update`, `connection.delete`,
     `sink.update`, `sink.delete`) and realtime events (`connection_updated`, `connection_deleted`,
-    `sink_updated`, `sink_deleted`), and block deletion with HTTP `409 Conflict` when referenced by
-    snapshots, pipelines, policies, or active (`pending`/`leased`) discovery jobs.
+    `sink_updated`, `sink_deleted`). Deletion returns HTTP `409 Conflict` when snapshots, pipelines,
+    or policies reference the resource. For `DELETE /api/connections/{id}`, the server also reaps
+    expired `pending` discovery jobs, auto-cancels remaining `pending` discovery jobs to
+    `cancelled`, and returns HTTP `409 Conflict` only for `leased` discovery jobs.
   - `POST /api/connections/test`, `POST /api/connections/{id}/test`, `POST /api/sinks/test`, and
     `POST /api/sinks/{id}/test` (`connections:manage`) run control-plane-only pre-flight validation
     (`preflight_connection_probe_for_user` and `preflight_sink_probe_for_user`: configuration
