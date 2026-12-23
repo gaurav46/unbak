@@ -2598,4 +2598,414 @@ describe('PolicyEditorScreen', () => {
       { timeout: 150 },
     );
   });
+
+  it('sanitizes stale transform_params/preset_id on All Columns single-row and bulk action transitions and shows key picker for fake and date_shift', async () => {
+    const user = userEvent.setup();
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    const savedBodies: Array<{
+      definition: {
+        tables: Array<{
+          schema_name: string;
+          table_name: string;
+          columns: Array<{
+            column: string;
+            action: string;
+            key_name?: string | null;
+            preset_id?: string | null;
+            transform_params?: Record<string, unknown> | null;
+          }>;
+        }>;
+      };
+    }> = [];
+
+    server.use(
+      http.get(`${API_BASE}/policies/${policyId}/export`, () =>
+        HttpResponse.json({
+          export_version: '1',
+          policy: {
+            id: policyId,
+            name: 'Lower-Env Clinical De-ID',
+            description: 'Tokenized, date-shifted clinical subset for test environments',
+            environment: 'lower-env',
+            target_mode: 'raw',
+            connection_id: '00000000-0000-4000-8002-000000000001',
+            sink_id: '00000000-0000-4000-8003-000000000001',
+            latest_version: 3,
+            latest_version_state: 'draft',
+            archived_at: null,
+            archived_by: null,
+            created_by: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-12-21T10:00:00Z',
+          },
+          version: {
+            id: '00000000-0000-4000-8009-000000000003',
+            policy_id: policyId,
+            version: 3,
+            state: 'draft',
+            definition: {
+              tables: [
+                {
+                  schema_name: 'dbo',
+                  table_name: 'Patients',
+                  entity_type: 'patient',
+                  entity_key_column: 'patient_id',
+                  columns: [
+                    {
+                      column: 'patient_id',
+                      action: 'redact',
+                      classification: 'phi.direct',
+                      preset_id: '00000000-0000-0000-0000-000000000303',
+                      transform_params: { mask_char: '#', keep_last: 4 },
+                    },
+                    {
+                      column: 'first_name',
+                      action: 'redact',
+                      classification: 'phi.direct',
+                      preset_id: '00000000-0000-0000-0000-000000000303',
+                      transform_params: { mask_char: '*', keep_last: 2 },
+                    },
+                  ],
+                  rows: [],
+                },
+                {
+                  schema_name: 'dbo',
+                  table_name: 'Encounters',
+                  entity_type: 'patient',
+                  entity_key_column: 'patient_id',
+                  columns: [
+                    {
+                      column: 'patient_id',
+                      action: 'redact',
+                      classification: 'phi.direct',
+                      preset_id: '00000000-0000-0000-0000-000000000303',
+                      transform_params: { mask_char: '#', keep_last: 4 },
+                    },
+                  ],
+                  rows: [],
+                },
+              ],
+            },
+            definition_hash: 'sha256:test-v3',
+            author_id: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-12-21T10:00:00Z',
+            submitted_at: null,
+            finalized_at: null,
+          },
+          approvals: [],
+        }),
+      ),
+      http.post(`${API_BASE}/policies/${policyId}/versions`, async ({ request }) => {
+        const body = (await request.json()) as (typeof savedBodies)[number];
+        savedBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000999',
+            policy_id: policyId,
+            version: 4,
+            state: 'draft',
+            definition: body.definition,
+            definition_hash: 'sha256:test-v4',
+            author_id: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-12-21T12:00:00Z',
+            submitted_at: null,
+            finalized_at: null,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    await within(tableList).findByRole('checkbox', { name: /include table dbo\.Encounters/i });
+
+    // Switch to All Columns mode.
+    await user.click(within(tableList).getByRole('button', { name: /^all columns$/i }));
+    const grid = screen.getByTestId('policy-all-columns-grid');
+    expect(within(grid).getByRole('columnheader', { name: 'Parameters' })).toBeInTheDocument();
+
+    // 1. Single-row change: dbo.Patients.first_name from redact -> fake shows key picker.
+    await user.click(screen.getByLabelText(/included tables only/i));
+    await user.type(screen.getByLabelText(/^filter columns$/i), 'first_name');
+    const firstNameAction = within(grid).getByLabelText('Action for dbo.Patients.first_name');
+    expect(firstNameAction).toHaveValue('redact');
+    expect(
+      within(grid).queryByLabelText('Key name for dbo.Patients.first_name'),
+    ).not.toBeInTheDocument();
+
+    await user.selectOptions(firstNameAction, 'fake');
+    const firstNameKey = within(grid).getByLabelText('Key name for dbo.Patients.first_name');
+    expect(firstNameKey).toBeInTheDocument();
+    await user.type(firstNameKey, 'fake-name-key');
+
+    // 2. Bulk change across dbo.Patients.patient_id and dbo.Encounters.patient_id: redact -> date_shift with shared key.
+    await user.clear(screen.getByLabelText(/^filter columns$/i));
+    await user.type(screen.getByLabelText(/^filter columns$/i), 'patient_id');
+    await user.click(within(grid).getByRole('checkbox', { name: /select all visible columns/i }));
+
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk action/i), 'date_shift');
+    await user.type(within(bulkBar).getByLabelText(/bulk key name/i), 'shared-date-key');
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+
+    expect(within(grid).getByLabelText('Key name for dbo.Patients.patient_id')).toHaveValue(
+      'shared-date-key',
+    );
+    expect(within(grid).getByLabelText('Key name for dbo.Encounters.patient_id')).toHaveValue(
+      'shared-date-key',
+    );
+
+    // Save draft and verify stale redact transform_params and preset_id were stripped everywhere.
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+    expect(await screen.findByText(/saved as draft v4\./i)).toBeInTheDocument();
+
+    expect(savedBodies).toHaveLength(1);
+    const patients = savedBodies[0]!.definition.tables.find(
+      (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
+    );
+    const encounters = savedBodies[0]!.definition.tables.find(
+      (t) => t.schema_name === 'dbo' && t.table_name === 'Encounters',
+    );
+    expect(patients?.columns.find((c) => c.column === 'first_name')).toMatchObject({
+      action: 'fake',
+      key_name: 'fake-name-key',
+      preset_id: null,
+      transform_params: null,
+    });
+    expect(patients?.columns.find((c) => c.column === 'patient_id')).toMatchObject({
+      action: 'date_shift',
+      key_name: 'shared-date-key',
+      preset_id: null,
+      transform_params: null,
+    });
+    expect(encounters?.columns.find((c) => c.column === 'patient_id')).toMatchObject({
+      action: 'date_shift',
+      key_name: 'shared-date-key',
+      preset_id: null,
+      transform_params: null,
+    });
+  });
+
+  it('opens TransformPresetDrawer from All Columns Parameters pill for any table, updates the rule, and restores focus on close', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    await within(tableList).findByRole('checkbox', { name: /include table dbo\.Encounters/i });
+
+    // Switch to All Columns mode while dbo.Patients is still the active table in sidebar.
+    await user.click(within(tableList).getByRole('button', { name: /^all columns$/i }));
+    const grid = screen.getByTestId('policy-all-columns-grid');
+
+    // Filter to a column on dbo.Encounters (not the active sidebar table).
+    await user.type(screen.getByLabelText(/filter by table name/i), 'Encounters');
+    await user.type(screen.getByLabelText(/^filter columns$/i), 'patient_id');
+
+    const paramsButton = within(grid).getByRole('button', {
+      name: /configure parameters for dbo\.Encounters\.patient_id/i,
+    });
+    await user.click(paramsButton);
+    expect(paramsButton).toHaveAttribute('aria-pressed', 'true');
+
+    const drawer = await screen.findByTestId('transform-preset-drawer');
+    expect(within(drawer).getByTestId('transform-preset-column-name')).toHaveTextContent(
+      'patient_id',
+    );
+
+    // Change action inside the drawer and verify the All Columns row updates for dbo.Encounters.
+    await user.selectOptions(within(drawer).getByLabelText(/^action$/i), 'redact');
+    expect(within(grid).getByLabelText('Action for dbo.Encounters.patient_id')).toHaveValue(
+      'redact',
+    );
+
+    // Closing the drawer restores focus to the triggering Parameters pill.
+    await user.click(
+      within(drawer).getByRole('button', { name: /close transform and preset panel/i }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId('transform-preset-drawer')).not.toBeInTheDocument();
+    });
+    expect(paramsButton).toHaveFocus();
+  });
+
+  it('sanitizes stale transform_params and preset_id when applying Recommended Rules over existing columns', async () => {
+    const user = userEvent.setup();
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    const savedBodies: Array<{
+      definition: {
+        tables: Array<{
+          schema_name: string;
+          table_name: string;
+          columns: Array<{
+            column: string;
+            action: string;
+            key_name?: string | null;
+            preset_id?: string | null;
+            transform_params?: Record<string, unknown> | null;
+          }>;
+        }>;
+      };
+    }> = [];
+
+    server.use(
+      http.get(`${API_BASE}/policies/${policyId}/export`, () =>
+        HttpResponse.json({
+          export_version: '1',
+          policy: {
+            id: policyId,
+            name: 'Lower-Env Clinical De-ID',
+            description: 'Tokenized, date-shifted clinical subset for test environments',
+            environment: 'lower-env',
+            target_mode: 'raw',
+            connection_id: '00000000-0000-4000-8002-000000000001',
+            sink_id: '00000000-0000-4000-8003-000000000001',
+            latest_version: 3,
+            latest_version_state: 'draft',
+            archived_at: null,
+            archived_by: null,
+            created_by: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-12-21T10:00:00Z',
+          },
+          version: {
+            id: '00000000-0000-4000-8009-000000000003',
+            policy_id: policyId,
+            version: 3,
+            state: 'draft',
+            definition: {
+              tables: [
+                {
+                  schema_name: 'dbo',
+                  table_name: 'Patients',
+                  entity_type: 'patient',
+                  entity_key_column: 'patient_id',
+                  columns: [
+                    {
+                      column: 'mrn',
+                      action: 'redact',
+                      classification: 'phi.direct',
+                      preset_id: '00000000-0000-0000-0000-000000000303',
+                      transform_params: { mask_char: '#', keep_last: 4 },
+                    },
+                  ],
+                  rows: [],
+                },
+              ],
+            },
+            definition_hash: 'sha256:test-rec-v3',
+            author_id: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-12-21T10:00:00Z',
+            submitted_at: null,
+            finalized_at: null,
+          },
+          approvals: [],
+        }),
+      ),
+      http.post(`${API_BASE}/policies/${policyId}/privacy-summary`, () =>
+        HttpResponse.json({
+          policy_id: policyId,
+          snapshot_id: '00000000-0000-4000-8004-000000000001',
+          environment: 'lower-env',
+          total_columns: 1,
+          at_risk_columns: 1,
+          protected_columns: 0,
+          not_sensitive_columns: 0,
+          at_risk_pct: 100,
+          protected_pct: 0,
+          not_sensitive_pct: 0,
+          total_recommendations: 1,
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              total_columns: 1,
+              at_risk_columns: 1,
+              protected_columns: 0,
+              at_risk_column_names: ['mrn'],
+            },
+          ],
+          recommendation_groups: [
+            {
+              label: 'phi.direct',
+              column_count: 1,
+              recommended_action: 'tokenize',
+              v1_action: 'tokenize',
+              items: [
+                {
+                  schema_name: 'dbo',
+                  table_name: 'Patients',
+                  table_ref: 'dbo.Patients',
+                  column_name: 'mrn',
+                  logical_type: 'utf8',
+                  label: 'phi.direct',
+                  label_source: 'approved',
+                  current_action: 'redact',
+                  recommended_action: 'tokenize',
+                  v1_action: 'tokenize',
+                  rationale: 'Direct PHI identifier.',
+                  confidence_score: 0.99,
+                  detector: 'mrn_pattern',
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+      http.post(`${API_BASE}/policies/${policyId}/versions`, async ({ request }) => {
+        const body = (await request.json()) as (typeof savedBodies)[number];
+        savedBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000999',
+            policy_id: policyId,
+            version: 4,
+            state: 'draft',
+            definition: body.definition,
+            definition_hash: 'sha256:test-rec-v4',
+            author_id: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-12-21T12:00:00Z',
+            submitted_at: null,
+            finalized_at: null,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('casey.admin', 'policies');
+    await screen.findByText('v3');
+
+    // Open Recommended Rules drawer, switch recommendation to fake with a key, and apply.
+    await user.click(await screen.findByTestId('privacy-hub-review-apply-btn'));
+    const drawer = await screen.findByTestId('recommended-rules-drawer');
+    const row = screen.getByTestId('recommendation-row-dbo.Patients.mrn');
+    await user.selectOptions(
+      within(row).getByLabelText('Recommended action for dbo.Patients.mrn'),
+      'fake',
+    );
+    const keySelect = await within(row).findByLabelText('Tokenization key for dbo.Patients.mrn');
+    await waitFor(() => {
+      expect(
+        within(keySelect).getByRole('option', { name: 'patient-token-key' }),
+      ).toBeInTheDocument();
+    });
+    await user.selectOptions(keySelect, 'patient-token-key');
+    await user.click(screen.getByRole('button', { name: /apply 1 rule/i }));
+
+    await waitFor(() => expect(drawer).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+    expect(await screen.findByText(/saved as draft v4\./i)).toBeInTheDocument();
+
+    expect(savedBodies).toHaveLength(1);
+    const savedMrn = savedBodies[0]!.definition.tables[0]?.columns.find((c) => c.column === 'mrn');
+    expect(savedMrn).toMatchObject({
+      action: 'fake',
+      key_name: 'patient-token-key',
+      preset_id: null,
+      transform_params: null,
+    });
+  });
 });
