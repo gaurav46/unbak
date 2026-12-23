@@ -36,6 +36,14 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   pass compact kept-key sets across waves through a memory-bounded, disk-spilling `KeptKeyStore`,
   while tables configured with `TableMode::Truncate` skip `source.plan` and `source.read` entirely,
   preparing the sink with the exact compiled Arrow output schema and committing zero rows.
+- **Post-commit SQL script execution (`post_job.rs`, `runner.rs`):** `execute_post_job_scripts`
+  and `WorkerRunner::run_coordinated_pool_with_post_job_scripts` run enabled `PostJobScriptSpec`
+  scripts sequentially immediately after `Sink::commit` succeeds, observing `ctx.cancel()` and each
+  script's `timeout`, and sanitizing SQL errors via `unbak_core::sanitize_sql_error`. A failing
+  script never rolls back committed sink data: `PostJobFailurePolicy::FailRun` (`fail_run`) marks
+  the script `failed`, skips remaining scripts, and sets `PostJobExecutionSummary::failed = true`
+  while preserving `CommitInfo`, whereas `PostJobFailurePolicy::WarnContinue` (`warn_continue`)
+  records a sanitized warning, marks the script `warned`, and continues to subsequent scripts.
 - **Confined local `mssql-bak` discovery (`--allowed-backup-dir`, fail-closed):** local `mssql-bak`
   discovery fails closed unless `unbak-worker` is started with `--allowed-backup-dir`
   (`WorkerConfig::allowed_backup_dir`). Before reading, the worker rejects traversal (`..`,

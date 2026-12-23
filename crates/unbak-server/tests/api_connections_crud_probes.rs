@@ -1867,9 +1867,7 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
         .into_iter()
         .find(|u| u.username == "crud-admin")
         .expect("admin user");
-    let actor = unbak_server::AuthUser {
-        profile: admin_user,
-    };
+    let actor = unbak_server::AuthUser::interactive(admin_user);
     h.store
         .enqueue_probe_job(
             &actor,

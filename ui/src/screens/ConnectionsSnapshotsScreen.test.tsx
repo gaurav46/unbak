@@ -1856,11 +1856,11 @@ describe('ConnectionsSnapshotsScreen', () => {
     render(
       <QueryClientProvider client={queryClient}>
         <SessionProvider initialSession={issueMockSession('riley.operator')}>
-          <RealtimeConnectionContext.Provider
+          <RealtimeConnectionContext
             value={{ connectionState: 'connected', transportKind: 'direct-ws' }}
           >
             <ConnectionsSnapshotsScreen onInspectSnapshot={() => {}} />
-          </RealtimeConnectionContext.Provider>
+          </RealtimeConnectionContext>
         </SessionProvider>
       </QueryClientProvider>,
     );
@@ -3870,11 +3870,11 @@ describe('ConnectionsSnapshotsScreen', () => {
     render(
       <QueryClientProvider client={queryClient}>
         <SessionProvider initialSession={issueMockSession('riley.operator')}>
-          <RealtimeConnectionContext.Provider
+          <RealtimeConnectionContext
             value={{ connectionState: 'reconnecting', transportKind: 'mock-bus' }}
           >
             <ConnectionsSnapshotsScreen onInspectSnapshot={() => {}} />
-          </RealtimeConnectionContext.Provider>
+          </RealtimeConnectionContext>
         </SessionProvider>
       </QueryClientProvider>,
     );

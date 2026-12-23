@@ -26,7 +26,11 @@ Arrow `RecordBatch`es with five de-identification techniques:
 5. **Semi-Structured Path Masking** (`semi_structured.rs`): `mask_semi_structured_array` and
    `SemiStructuredFormat` (JSON backed by `serde_json` and XML) applying ordered path-targeted
    leaf transforms (`ColumnRule::JsonMask` / `ColumnRule::XmlMask`) with configurable
-   `ParseErrorFallback` handling.
+   `ParseErrorFallback` handling, a per-document traversal step cap of
+   `MAX_PATH_TRAVERSAL_STEPS` (`100_000`, re-exported from `lib.rs`) that aborts with
+   `DeidError::TraversalBudgetExceeded` when exceeded, and XML `ColumnRule::Drop` semantics where
+   dropping the root element emits Arrow `NULL` (`DocumentMaskOutcome::Dropped`) and `text()` drops
+   remove `Text` and `CData` children.
 
 Also enforces compiled `RowRule::ExcludeWhen` row filtering, `RowRule::ConditionalColumn` per-row
 overrides, and automatic dropping of hidden helper columns (`CompiledTablePlan::hidden_columns`).

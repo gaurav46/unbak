@@ -19,7 +19,7 @@ use unbak_policy::{
 use uuid::Uuid;
 
 use crate::audit::AuditEvent;
-use crate::auth::{Argon2Limiter, AuthUser, ZeroizingSecret};
+use crate::auth::{Argon2Limiter, AuthUser, AuthenticatedToken, ZeroizingSecret};
 use crate::error::{Result, ServerError};
 use crate::events::RealtimeEventRouteContext;
 use crate::models::{
@@ -1529,8 +1529,8 @@ pub trait MetadataStore: Send + Sync {
         password: ZeroizingSecret,
     ) -> Result<UserProfile>;
 
-    /// Look up the user associated with a SHA-256 hashed bearer token.
-    async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<UserProfile>;
+    /// Look up the user and token metadata associated with a SHA-256 hashed bearer token.
+    async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<AuthenticatedToken>;
 
     /// List all registered source connections.
     async fn list_connections(&self) -> Result<Vec<Connection>>;
@@ -3022,146 +3022,73 @@ pub fn validate_transform_params(
     effective_label: Option<ClassificationLabel>,
     target_desc: &str,
 ) -> Result<()> {
-    let has_redact = params.mask_char.is_some() || params.keep_last.is_some();
-    let has_tokenize = params.format_preserving.is_some();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ParamGroup {
+        Redact,
+        Tokenize,
+        Fake,
+        DateShift,
+        Generalize,
+        Cast,
+        SemiStructured,
+    }
+
+    let allowed_group = match action {
+        ColumnAction::Keep | ColumnAction::Drop | ColumnAction::Null => None,
+        ColumnAction::Redact => Some(ParamGroup::Redact),
+        ColumnAction::Tokenize => Some(ParamGroup::Tokenize),
+        ColumnAction::Fake => Some(ParamGroup::Fake),
+        ColumnAction::DateShift => Some(ParamGroup::DateShift),
+        ColumnAction::Generalize => Some(ParamGroup::Generalize),
+        ColumnAction::Cast => Some(ParamGroup::Cast),
+        ColumnAction::JsonMask | ColumnAction::XmlMask => Some(ParamGroup::SemiStructured),
+    };
+
     let fake_field = match (params.kind.is_some(), params.link_group.is_some()) {
         (true, true) => Some("kind/link_group"),
         (true, false) => Some("kind"),
         (false, true) => Some("link_group"),
         (false, false) => None,
     };
-    let has_date_shift = params.max_days.is_some() || params.generalize_over_89.is_some();
-    let has_generalize = params.mode.is_some();
-    let has_cast = params.target_type.is_some();
-    let has_semi_structured = params.path_rules.is_some() || params.on_parse_error.is_some();
+    let set_groups: [(ParamGroup, Option<&'static str>); 7] = [
+        (
+            ParamGroup::Redact,
+            (params.mask_char.is_some() || params.keep_last.is_some())
+                .then_some("mask_char/keep_last"),
+        ),
+        (
+            ParamGroup::Tokenize,
+            params
+                .format_preserving
+                .is_some()
+                .then_some("format_preserving"),
+        ),
+        (ParamGroup::Fake, fake_field),
+        (
+            ParamGroup::DateShift,
+            (params.max_days.is_some() || params.generalize_over_89.is_some())
+                .then_some("max_days/generalize_over_89"),
+        ),
+        (
+            ParamGroup::Generalize,
+            params.mode.is_some().then_some("mode"),
+        ),
+        (
+            ParamGroup::Cast,
+            params.target_type.is_some().then_some("target_type"),
+        ),
+        (
+            ParamGroup::SemiStructured,
+            (params.path_rules.is_some() || params.on_parse_error.is_some())
+                .then_some("path_rules/on_parse_error"),
+        ),
+    ];
 
-    let wrong_field = match action {
-        ColumnAction::Keep | ColumnAction::Drop | ColumnAction::Null => {
-            if !params.is_empty() {
-                Some("transform_params")
-            } else {
-                None
-            }
-        }
-        ColumnAction::Redact => {
-            if has_tokenize {
-                Some("format_preserving")
-            } else if fake_field.is_some() {
-                fake_field
-            } else if has_date_shift {
-                Some("max_days/generalize_over_89")
-            } else if has_generalize {
-                Some("mode")
-            } else if has_cast {
-                Some("target_type")
-            } else if has_semi_structured {
-                Some("path_rules/on_parse_error")
-            } else {
-                None
-            }
-        }
-        ColumnAction::Tokenize => {
-            if has_redact {
-                Some("mask_char/keep_last")
-            } else if fake_field.is_some() {
-                fake_field
-            } else if has_date_shift {
-                Some("max_days/generalize_over_89")
-            } else if has_generalize {
-                Some("mode")
-            } else if has_cast {
-                Some("target_type")
-            } else if has_semi_structured {
-                Some("path_rules/on_parse_error")
-            } else {
-                None
-            }
-        }
-        ColumnAction::Fake => {
-            if has_redact {
-                Some("mask_char/keep_last")
-            } else if has_tokenize {
-                Some("format_preserving")
-            } else if has_date_shift {
-                Some("max_days/generalize_over_89")
-            } else if has_generalize {
-                Some("mode")
-            } else if has_cast {
-                Some("target_type")
-            } else if has_semi_structured {
-                Some("path_rules/on_parse_error")
-            } else {
-                None
-            }
-        }
-        ColumnAction::DateShift => {
-            if has_redact {
-                Some("mask_char/keep_last")
-            } else if has_tokenize {
-                Some("format_preserving")
-            } else if fake_field.is_some() {
-                fake_field
-            } else if has_generalize {
-                Some("mode")
-            } else if has_cast {
-                Some("target_type")
-            } else if has_semi_structured {
-                Some("path_rules/on_parse_error")
-            } else {
-                None
-            }
-        }
-        ColumnAction::Generalize => {
-            if has_redact {
-                Some("mask_char/keep_last")
-            } else if has_tokenize {
-                Some("format_preserving")
-            } else if fake_field.is_some() {
-                fake_field
-            } else if has_date_shift {
-                Some("max_days/generalize_over_89")
-            } else if has_cast {
-                Some("target_type")
-            } else if has_semi_structured {
-                Some("path_rules/on_parse_error")
-            } else {
-                None
-            }
-        }
-        ColumnAction::Cast => {
-            if has_redact {
-                Some("mask_char/keep_last")
-            } else if has_tokenize {
-                Some("format_preserving")
-            } else if fake_field.is_some() {
-                fake_field
-            } else if has_date_shift {
-                Some("max_days/generalize_over_89")
-            } else if has_generalize {
-                Some("mode")
-            } else if has_semi_structured {
-                Some("path_rules/on_parse_error")
-            } else {
-                None
-            }
-        }
-        ColumnAction::JsonMask | ColumnAction::XmlMask => {
-            if has_redact {
-                Some("mask_char/keep_last")
-            } else if has_tokenize {
-                Some("format_preserving")
-            } else if fake_field.is_some() {
-                fake_field
-            } else if has_date_shift {
-                Some("max_days/generalize_over_89")
-            } else if has_generalize {
-                Some("mode")
-            } else if has_cast {
-                Some("target_type")
-            } else {
-                None
-            }
-        }
+    let wrong_field = match allowed_group {
+        None => (!params.is_empty()).then_some("transform_params"),
+        Some(allowed) => set_groups
+            .into_iter()
+            .find_map(|(group, field)| if group != allowed { field } else { None }),
     };
 
     if let Some(field) = wrong_field {
@@ -7677,6 +7604,313 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "validation error: lower-env policy forbids `keep` sub-rule in `json_mask` on free_text_possible_phi column `public.events.payload` path_rules[0]"
+        );
+    }
+
+    fn sample_group_params() -> Vec<(ColumnAction, &'static str, crate::models::TransformParams)> {
+        use crate::models::{LogicalTypeParam, ParseErrorFallback, PathRuleParam, TransformParams};
+        use unbak_policy::{FakeKind, GeneralizeMode};
+
+        vec![
+            (
+                ColumnAction::Redact,
+                "mask_char/keep_last",
+                TransformParams {
+                    mask_char: Some("*".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::Redact,
+                "mask_char/keep_last",
+                TransformParams {
+                    keep_last: Some(2),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::Tokenize,
+                "format_preserving",
+                TransformParams {
+                    format_preserving: Some(true),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::Fake,
+                "kind",
+                TransformParams {
+                    kind: Some(FakeKind::FirstName),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::Fake,
+                "link_group",
+                TransformParams {
+                    link_group: Some("person".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::Fake,
+                "kind/link_group",
+                TransformParams {
+                    kind: Some(FakeKind::FirstName),
+                    link_group: Some("person".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::DateShift,
+                "max_days/generalize_over_89",
+                TransformParams {
+                    max_days: Some(30),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::DateShift,
+                "max_days/generalize_over_89",
+                TransformParams {
+                    generalize_over_89: Some(true),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::Generalize,
+                "mode",
+                TransformParams {
+                    mode: Some(GeneralizeMode::YearOnly),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::Cast,
+                "target_type",
+                TransformParams {
+                    target_type: Some(LogicalTypeParam::Utf8),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::JsonMask,
+                "path_rules/on_parse_error",
+                TransformParams {
+                    path_rules: Some(vec![PathRuleParam {
+                        path: "$.field".to_owned(),
+                        action: ColumnAction::Null,
+                        key_name: None,
+                        transform_params: None,
+                    }]),
+                    ..Default::default()
+                },
+            ),
+            (
+                ColumnAction::JsonMask,
+                "path_rules/on_parse_error",
+                TransformParams {
+                    on_parse_error: Some(ParseErrorFallback::Null),
+                    ..Default::default()
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn validate_transform_params_rejects_any_param_for_parameterless_actions() {
+        use crate::models::TransformParams;
+
+        let parameterless = [ColumnAction::Keep, ColumnAction::Drop, ColumnAction::Null];
+        let samples = sample_group_params();
+
+        for action in parameterless {
+            validate_transform_params(
+                action,
+                &TransformParams::default(),
+                None,
+                None,
+                "column `public.t.c`",
+            )
+            .expect("empty params should succeed for parameterless action");
+
+            for (_, _, params) in &samples {
+                let err =
+                    validate_transform_params(action, params, None, None, "column `public.t.c`")
+                        .expect_err("non-empty params should be rejected for parameterless action");
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "validation error: column `public.t.c` sets `transform_params`, which is not valid for action `{}`",
+                        action.as_str()
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_transform_params_rejects_every_cross_action_pair_and_fake_labels() {
+        let parameterized_actions = [
+            ColumnAction::Redact,
+            ColumnAction::Tokenize,
+            ColumnAction::Fake,
+            ColumnAction::DateShift,
+            ColumnAction::Generalize,
+            ColumnAction::Cast,
+            ColumnAction::JsonMask,
+            ColumnAction::XmlMask,
+        ];
+        let samples = sample_group_params();
+
+        let same_group = |a: ColumnAction, b: ColumnAction| {
+            a == b
+                || matches!(
+                    (a, b),
+                    (ColumnAction::JsonMask, ColumnAction::XmlMask)
+                        | (ColumnAction::XmlMask, ColumnAction::JsonMask)
+                )
+        };
+
+        for action in parameterized_actions {
+            for (owner_action, expected_label, params) in &samples {
+                if same_group(action, *owner_action) {
+                    continue;
+                }
+                let err =
+                    validate_transform_params(action, params, None, None, "column `public.t.c`")
+                        .expect_err("cross-action parameter should be rejected");
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "validation error: column `public.t.c` sets `{expected_label}`, which is not valid for action `{}`",
+                        action.as_str()
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_transform_params_preserves_multi_field_precedence_order() {
+        use crate::models::{LogicalTypeParam, ParseErrorFallback, PathRuleParam, TransformParams};
+        use unbak_policy::{FakeKind, GeneralizeMode};
+
+        let all_set = TransformParams {
+            mask_char: Some("*".to_owned()),
+            keep_last: Some(2),
+            format_preserving: Some(true),
+            kind: Some(FakeKind::FirstName),
+            link_group: Some("person".to_owned()),
+            max_days: Some(30),
+            generalize_over_89: Some(true),
+            mode: Some(GeneralizeMode::YearOnly),
+            target_type: Some(LogicalTypeParam::Utf8),
+            path_rules: Some(vec![PathRuleParam {
+                path: "$.field".to_owned(),
+                action: ColumnAction::Null,
+                key_name: None,
+                transform_params: None,
+            }]),
+            on_parse_error: Some(ParseErrorFallback::Null),
+        };
+
+        // For JsonMask, peel off each preceding disallowed group in exact precedence order.
+        let mut params = all_set.clone();
+        let expected_sequence = [
+            "mask_char/keep_last",
+            "format_preserving",
+            "kind/link_group",
+            "kind",
+            "link_group",
+            "max_days/generalize_over_89",
+            "mode",
+            "target_type",
+        ];
+
+        for expected_label in expected_sequence {
+            let err = validate_transform_params(
+                ColumnAction::JsonMask,
+                &params,
+                None,
+                None,
+                "column `public.t.c`",
+            )
+            .expect_err("disallowed parameter should be rejected in precedence order");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "validation error: column `public.t.c` sets `{expected_label}`, which is not valid for action `json_mask`"
+                )
+            );
+
+            match expected_label {
+                "mask_char/keep_last" => {
+                    params.mask_char = None;
+                    params.keep_last = None;
+                }
+                "format_preserving" => {
+                    params.format_preserving = None;
+                }
+                "kind/link_group" => {
+                    params.link_group = None;
+                }
+                "kind" => {
+                    params.kind = None;
+                    params.link_group = Some("person".to_owned());
+                }
+                "link_group" => {
+                    params.link_group = None;
+                }
+                "max_days/generalize_over_89" => {
+                    params.max_days = None;
+                    params.generalize_over_89 = None;
+                }
+                "mode" => {
+                    params.mode = None;
+                }
+                "target_type" => {
+                    params.target_type = None;
+                }
+                other => panic!("unexpected label {other}"),
+            }
+        }
+
+        // Once only semi-structured fields remain, JsonMask succeeds.
+        validate_transform_params(
+            ColumnAction::JsonMask,
+            &params,
+            None,
+            None,
+            "column `public.t.c`",
+        )
+        .expect("json_mask should succeed once only semi-structured fields remain");
+
+        // For Redact, its own group is skipped so Tokenize wins first, and SemiStructured is last.
+        let err = validate_transform_params(
+            ColumnAction::Redact,
+            &all_set,
+            None,
+            None,
+            "column `public.t.c`",
+        )
+        .expect_err("redact should skip its own group and report format_preserving first");
+        assert_eq!(
+            err.to_string(),
+            "validation error: column `public.t.c` sets `format_preserving`, which is not valid for action `redact`"
+        );
+
+        let err = validate_transform_params(
+            ColumnAction::Redact,
+            &params,
+            None,
+            None,
+            "column `public.t.c`",
+        )
+        .expect_err("redact should report path_rules/on_parse_error when only semi-structured fields remain");
+        assert_eq!(
+            err.to_string(),
+            "validation error: column `public.t.c` sets `path_rules/on_parse_error`, which is not valid for action `redact`"
         );
     }
 }

@@ -24,6 +24,7 @@ use subtle::ConstantTimeEq as _;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use unbak_core::{
     PartitionId, PartitionSpec, Projection, SecretBytes, Selection, Sensitive, TableId, Zeroizing,
+    validate_post_commit_sql,
 };
 use unbak_keys::{
     EnvelopeCipher, FileKekProvider, KEK_LEN, KekMaterial, KekProvider, KeyError, MlDsa65Keypair,
@@ -36,9 +37,9 @@ use crate::audit::{
     AuditEvent, GENESIS_PREV_HASH, build_signed_entry, verify_chain_segment_with_pqc_decoded,
 };
 use crate::auth::{
-    Argon2Limiter, AuthUser, ZeroizingSecret, dummy_password_hash_async, enforce_four_eyes,
-    hash_bearer_token, mint_pqc_bearer_token, resolve_effective_permissions, secret_string,
-    token_hashes_equal, verify_pqc_bearer_token_decoded,
+    Argon2Limiter, AuthUser, AuthenticatedToken, ZeroizingSecret, dummy_password_hash_async,
+    enforce_four_eyes, hash_bearer_token, mint_pqc_bearer_token, resolve_effective_permissions,
+    secret_string, token_hashes_equal, verify_pqc_bearer_token_decoded,
 };
 use crate::cron::{CronSchedule, parse_timezone};
 use crate::error::{Result, ServerError};
@@ -658,127 +659,105 @@ fn sort_secret_usage_refs(refs: &mut [SecretUsageRef]) {
     });
 }
 
+fn distinct_policy_definition_key_names(definition: &PolicyDefinition) -> HashSet<&str> {
+    definition
+        .tables
+        .iter()
+        .flat_map(|t| t.columns.iter())
+        .filter_map(|c| c.key_name.as_deref())
+        .collect()
+}
+
 fn policy_versions_referencing_key_name(guard: &StoreInner, key_name: &str) -> Vec<SecretUsageRef> {
-    let mut seen_policies = BTreeSet::new();
-    let mut refs = Vec::new();
-    for ((policy_id, _version), pv) in &guard.policy_versions {
-        if seen_policies.contains(policy_id) {
-            continue;
-        }
-        let references_key = pv.definition.tables.iter().any(|t| {
-            t.columns
-                .iter()
-                .any(|c| c.key_name.as_deref() == Some(key_name))
-        });
-        if references_key && seen_policies.insert(*policy_id) {
+    let Some(policy_counts) = guard.policies_by_key_name.get(key_name) else {
+        return Vec::new();
+    };
+    policy_counts
+        .keys()
+        .map(|policy_id| {
             let name = guard
                 .policies
                 .get(policy_id)
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| policy_id.to_string());
-            refs.push(SecretUsageRef {
+            SecretUsageRef {
                 resource_kind: "policy".to_owned(),
                 resource_id: *policy_id,
                 resource_name: name,
-            });
-        }
-    }
-    refs
+            }
+        })
+        .collect()
 }
 
-fn compute_secrets_used_by(
-    guard: &StoreInner,
-    secrets: &[SecretRef],
-) -> HashMap<Uuid, Vec<SecretUsageRef>> {
+fn compute_secrets_used_by(guard: &StoreInner, secrets: &mut [SecretRef]) {
     if secrets.is_empty() {
-        return HashMap::new();
+        return;
     }
 
-    let mut requested_ids = HashSet::with_capacity(secrets.len());
-    let mut name_to_ids: HashMap<&str, Vec<Uuid>> = HashMap::with_capacity(secrets.len());
-    for secret in secrets {
-        requested_ids.insert(secret.id);
-        name_to_ids
-            .entry(secret.name.as_str())
-            .or_default()
-            .push(secret.id);
-    }
+    let has_non_policy_refs = !guard.connections.is_empty()
+        || !guard.sinks.is_empty()
+        || !guard.notification_channels.is_empty()
+        || (guard.smtp_settings.configured && guard.smtp_settings.secret_id.is_some())
+        || !guard.probe_jobs.is_empty();
 
-    let mut usage_by_secret: HashMap<Uuid, Vec<SecretUsageRef>> =
-        HashMap::with_capacity(requested_ids.len());
+    if has_non_policy_refs {
+        let index_by_id: HashMap<Uuid, usize> = secrets
+            .iter()
+            .enumerate()
+            .map(|(idx, secret)| (secret.id, idx))
+            .collect();
 
-    for conn in guard.connections.values() {
-        for secret_id in [conn.secret_id, conn.ssh_tunnel_secret_id]
-            .into_iter()
-            .flatten()
-        {
-            if requested_ids.contains(&secret_id) {
-                usage_by_secret
-                    .entry(secret_id)
-                    .or_default()
-                    .push(SecretUsageRef {
+        for conn in guard.connections.values() {
+            let tls_secret_id = extract_tls_client_secret_id(&conn.config)
+                .ok()
+                .flatten()
+                .filter(|id| Some(*id) != conn.secret_id && Some(*id) != conn.ssh_tunnel_secret_id);
+            for secret_id in [conn.secret_id, conn.ssh_tunnel_secret_id, tls_secret_id]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(&idx) = index_by_id.get(&secret_id) {
+                    secrets[idx].used_by.push(SecretUsageRef {
                         resource_kind: "connection".to_owned(),
                         resource_id: conn.id,
                         resource_name: conn.name.clone(),
                     });
+                }
             }
         }
-        if let Ok(Some(tls_secret_id)) = extract_tls_client_secret_id(&conn.config)
-            && Some(tls_secret_id) != conn.secret_id
-            && requested_ids.contains(&tls_secret_id)
-        {
-            usage_by_secret
-                .entry(tls_secret_id)
-                .or_default()
-                .push(SecretUsageRef {
-                    resource_kind: "connection".to_owned(),
-                    resource_id: conn.id,
-                    resource_name: conn.name.clone(),
-                });
-        }
-    }
 
-    for sink in guard.sinks.values() {
-        for secret_id in [sink.secret_id, sink.ssh_tunnel_secret_id]
-            .into_iter()
-            .flatten()
-        {
-            if requested_ids.contains(&secret_id) {
-                usage_by_secret
-                    .entry(secret_id)
-                    .or_default()
-                    .push(SecretUsageRef {
+        for sink in guard.sinks.values() {
+            for secret_id in [sink.secret_id, sink.ssh_tunnel_secret_id]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(&idx) = index_by_id.get(&secret_id) {
+                    secrets[idx].used_by.push(SecretUsageRef {
                         resource_kind: "sink".to_owned(),
                         resource_id: sink.id,
                         resource_name: sink.name.clone(),
                     });
+                }
             }
         }
-    }
 
-    for ch in guard.notification_channels.values() {
-        if let Some(secret_id) = ch.secret_id
-            && requested_ids.contains(&secret_id)
-        {
-            usage_by_secret
-                .entry(secret_id)
-                .or_default()
-                .push(SecretUsageRef {
+        for ch in guard.notification_channels.values() {
+            if let Some(secret_id) = ch.secret_id
+                && let Some(&idx) = index_by_id.get(&secret_id)
+            {
+                secrets[idx].used_by.push(SecretUsageRef {
                     resource_kind: "notification_channel".to_owned(),
                     resource_id: ch.id,
                     resource_name: ch.name.clone(),
                 });
+            }
         }
-    }
 
-    if let Some(secret_id) = guard.smtp_settings.secret_id
-        && guard.smtp_settings.configured
-        && requested_ids.contains(&secret_id)
-    {
-        usage_by_secret
-            .entry(secret_id)
-            .or_default()
-            .push(SecretUsageRef {
+        if let Some(secret_id) = guard.smtp_settings.secret_id
+            && guard.smtp_settings.configured
+            && let Some(&idx) = index_by_id.get(&secret_id)
+        {
+            secrets[idx].used_by.push(SecretUsageRef {
                 resource_kind: "smtp_settings".to_owned(),
                 resource_id: Uuid::nil(),
                 resource_name: guard
@@ -787,22 +766,19 @@ fn compute_secrets_used_by(
                     .clone()
                     .unwrap_or_else(|| "Workspace SMTP Relay".to_owned()),
             });
-    }
+        }
 
-    for entry in guard.probe_jobs.values() {
-        if matches!(
-            entry.job.status,
-            ProbeJobStatus::Pending | ProbeJobStatus::Leased
-        ) {
-            for secret_id in [entry.target.secret_id, entry.target.ssh_tunnel_secret_id]
-                .into_iter()
-                .flatten()
-            {
-                if requested_ids.contains(&secret_id) {
-                    usage_by_secret
-                        .entry(secret_id)
-                        .or_default()
-                        .push(SecretUsageRef {
+        for entry in guard.probe_jobs.values() {
+            if matches!(
+                entry.job.status,
+                ProbeJobStatus::Pending | ProbeJobStatus::Leased
+            ) {
+                for secret_id in [entry.target.secret_id, entry.target.ssh_tunnel_secret_id]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(&idx) = index_by_id.get(&secret_id) {
+                        secrets[idx].used_by.push(SecretUsageRef {
                             resource_kind: "probe_job".to_owned(),
                             resource_id: entry.job.id,
                             resource_name: format!(
@@ -810,59 +786,32 @@ fn compute_secrets_used_by(
                                 entry.target.connector_kind, entry.job.id
                             ),
                         });
-                }
-            }
-        }
-    }
-
-    let mut current_policy_id: Option<Uuid> = None;
-    let mut current_policy_name: Option<String> = None;
-    let mut seen_secrets_for_policy: HashSet<Uuid> = HashSet::new();
-    for ((policy_id, _version), pv) in &guard.policy_versions {
-        if current_policy_id != Some(*policy_id) {
-            current_policy_id = Some(*policy_id);
-            current_policy_name = None;
-            seen_secrets_for_policy.clear();
-        }
-        if seen_secrets_for_policy.len() == requested_ids.len() {
-            continue;
-        }
-        for table in &pv.definition.tables {
-            for col in &table.columns {
-                if let Some(key_name) = col.key_name.as_deref()
-                    && let Some(secret_ids) = name_to_ids.get(key_name)
-                {
-                    for &secret_id in secret_ids {
-                        if seen_secrets_for_policy.insert(secret_id) {
-                            let resource_name = current_policy_name
-                                .get_or_insert_with(|| {
-                                    guard
-                                        .policies
-                                        .get(policy_id)
-                                        .map(|p| p.name.clone())
-                                        .unwrap_or_else(|| policy_id.to_string())
-                                })
-                                .clone();
-                            usage_by_secret
-                                .entry(secret_id)
-                                .or_default()
-                                .push(SecretUsageRef {
-                                    resource_kind: "policy".to_owned(),
-                                    resource_id: *policy_id,
-                                    resource_name,
-                                });
-                        }
                     }
                 }
             }
         }
     }
 
-    for refs in usage_by_secret.values_mut() {
-        sort_secret_usage_refs(refs);
+    for secret in secrets.iter_mut() {
+        if let Some(policy_counts) = guard.policies_by_key_name.get(&secret.name) {
+            secret.used_by.reserve(policy_counts.len());
+            for policy_id in policy_counts.keys() {
+                let resource_name = guard
+                    .policies
+                    .get(policy_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| policy_id.to_string());
+                secret.used_by.push(SecretUsageRef {
+                    resource_kind: "policy".to_owned(),
+                    resource_id: *policy_id,
+                    resource_name,
+                });
+            }
+        }
+        if secret.used_by.len() > 1 {
+            sort_secret_usage_refs(&mut secret.used_by);
+        }
     }
-
-    usage_by_secret
 }
 
 fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsageRef> {
@@ -959,6 +908,48 @@ const MIN_LEASE_TTL_SECS: i64 = 5;
 const MAX_LEASE_TTL_SECS: i64 = 3600;
 const DEFAULT_MAX_ATTEMPTS: u32 = DEFAULT_RETRY_MAX_ATTEMPTS;
 const MAX_ADDITIONAL_ATTEMPTS: u32 = 100;
+
+#[derive(Debug, Clone, Copy)]
+struct ResolvedRetryPolicy {
+    max_attempts: u32,
+    initial_delay_secs: u32,
+    max_delay_secs: u32,
+    backoff_multiplier: f64,
+}
+
+fn resolve_retry_policy(
+    max_attempts: Option<u32>,
+    initial_delay_secs: Option<u32>,
+    max_delay_secs: Option<u32>,
+    backoff_multiplier: Option<f64>,
+    existing: Option<&Pipeline>,
+) -> Result<ResolvedRetryPolicy> {
+    let resolved = ResolvedRetryPolicy {
+        max_attempts: max_attempts.unwrap_or_else(|| {
+            existing.map_or(DEFAULT_RETRY_MAX_ATTEMPTS, |p| p.retry_max_attempts)
+        }),
+        initial_delay_secs: initial_delay_secs.unwrap_or_else(|| {
+            existing.map_or(DEFAULT_RETRY_INITIAL_DELAY_SECS, |p| {
+                p.retry_initial_delay_secs
+            })
+        }),
+        max_delay_secs: max_delay_secs.unwrap_or_else(|| {
+            existing.map_or(DEFAULT_RETRY_MAX_DELAY_SECS, |p| p.retry_max_delay_secs)
+        }),
+        backoff_multiplier: backoff_multiplier.unwrap_or_else(|| {
+            existing.map_or(DEFAULT_RETRY_BACKOFF_MULTIPLIER, |p| {
+                p.retry_backoff_multiplier
+            })
+        }),
+    };
+    validate_retry_policy(
+        resolved.max_attempts,
+        resolved.initial_delay_secs,
+        resolved.max_delay_secs,
+        resolved.backoff_multiplier,
+    )?;
+    Ok(resolved)
+}
 
 fn validate_retry_policy(
     retry_max_attempts: u32,
@@ -1321,12 +1312,9 @@ impl StoredPersonalToken {
 enum StoredSecretMaterial {
     /// Genuine ADR 0008 AES-256-GCM envelope produced by [`EnvelopeCipher`] (decryptable under
     /// the configured [`KekProvider`]).
-    Envelope(Sensitive<WrappedSecret>),
+    Envelope(Box<Sensitive<WrappedSecret>>),
     /// Pre-wrapped ciphertext + wrapped DEK uploaded directly by a CLI or external KMS caller.
-    PreWrapped {
-        _ciphertext: Sensitive<Zeroizing<Vec<u8>>>,
-        _wrapped_dek: Sensitive<Zeroizing<Vec<u8>>>,
-    },
+    PreWrapped,
 }
 
 struct StoredSecret {
@@ -2234,6 +2222,7 @@ struct StoreInner {
     policies: BTreeMap<Uuid, Policy>,
     policy_versions: BTreeMap<(Uuid, u32), PolicyVersion>,
     policy_version_targets: HashMap<Uuid, PolicyTargetIndex>,
+    policies_by_key_name: HashMap<String, BTreeMap<Uuid, usize>>,
     approvals: BTreeMap<Uuid, Vec<ApprovalRecord>>,
     pipelines: BTreeMap<Uuid, Pipeline>,
     pipelines_by_policy: BTreeMap<Uuid, BTreeSet<Uuid>>,
@@ -2480,6 +2469,7 @@ impl StoreInner {
             policies: BTreeMap::new(),
             policy_versions: BTreeMap::new(),
             policy_version_targets: HashMap::new(),
+            policies_by_key_name: HashMap::new(),
             approvals: BTreeMap::new(),
             pipelines: BTreeMap::new(),
             pipelines_by_policy: BTreeMap::new(),
@@ -3021,14 +3011,53 @@ impl StoreInner {
         }
     }
 
+    fn index_policy_version_key_names(&mut self, policy_id: Uuid, definition: &PolicyDefinition) {
+        for key_name in distinct_policy_definition_key_names(definition) {
+            let count = self
+                .policies_by_key_name
+                .entry(key_name.to_owned())
+                .or_default()
+                .entry(policy_id)
+                .or_insert(0);
+            *count = count.saturating_add(1);
+        }
+    }
+
+    fn unindex_policy_version_key_names(&mut self, policy_id: Uuid, definition: &PolicyDefinition) {
+        for key_name in distinct_policy_definition_key_names(definition) {
+            if let Some(policy_counts) = self.policies_by_key_name.get_mut(key_name) {
+                if let Some(count) = policy_counts.get_mut(&policy_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        policy_counts.remove(&policy_id);
+                    }
+                }
+                if policy_counts.is_empty() {
+                    self.policies_by_key_name.remove(key_name);
+                }
+            }
+        }
+    }
+
     fn insert_policy_version(&mut self, pv: PolicyVersion) {
         let key = (pv.policy_id, pv.version);
         let pv_id = pv.id;
+        let policy_id = pv.policy_id;
         let target_index = PolicyTargetIndex::from_definition(&pv.definition);
+        self.index_policy_version_key_names(policy_id, &pv.definition);
         if let Some(prev) = self.policy_versions.insert(key, pv) {
             self.policy_version_targets.remove(&prev.id);
+            self.unindex_policy_version_key_names(prev.policy_id, &prev.definition);
         }
         self.policy_version_targets.insert(pv_id, target_index);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn remove_policy_version(&mut self, key: (Uuid, u32)) -> Option<PolicyVersion> {
+        let prev = self.policy_versions.remove(&key)?;
+        self.policy_version_targets.remove(&prev.id);
+        self.unindex_policy_version_key_names(prev.policy_id, &prev.definition);
+        Some(prev)
     }
 
     fn references_change_with_index(
@@ -3931,9 +3960,7 @@ impl StoreInner {
                     {
                         Some(wrapped.expose_secret().clone())
                     }
-                    StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped { .. } => {
-                        None
-                    }
+                    StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped => None,
                 })
         });
 
@@ -3959,7 +3986,7 @@ impl StoreInner {
                                 Some(wrapped.expose_secret().clone())
                             }
                             StoredSecretMaterial::Envelope(_)
-                            | StoredSecretMaterial::PreWrapped { .. } => None,
+                            | StoredSecretMaterial::PreWrapped => None,
                         })
                 })
         } else {
@@ -3978,9 +4005,7 @@ impl StoreInner {
                     {
                         Some(wrapped.expose_secret().clone())
                     }
-                    StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped { .. } => {
-                        None
-                    }
+                    StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped => None,
                 })
         });
 
@@ -5307,7 +5332,7 @@ impl InMemoryStore {
                 id,
                 StoredSecret {
                     meta,
-                    material: StoredSecretMaterial::Envelope(Sensitive::new(wrapped)),
+                    material: StoredSecretMaterial::Envelope(Box::new(Sensitive::new(wrapped))),
                     bound_target: None,
                 },
             );
@@ -5341,7 +5366,7 @@ impl InMemoryStore {
             })?;
             match &stored.material {
                 StoredSecretMaterial::Envelope(w) => w.expose_secret().clone(),
-                StoredSecretMaterial::PreWrapped { .. } => {
+                StoredSecretMaterial::PreWrapped => {
                     return Err(ServerError::Validation(
                         "secret was uploaded pre-wrapped without server-managed envelope metadata"
                             .to_owned(),
@@ -6461,10 +6486,7 @@ impl InMemoryStore {
             .filter(|s| predicate(&s.meta))
             .map(|s| s.meta.clone())
             .collect();
-        let mut usage_by_secret = compute_secrets_used_by(&guard, &secrets);
-        for meta in &mut secrets {
-            meta.used_by = usage_by_secret.remove(&meta.id).unwrap_or_default();
-        }
+        compute_secrets_used_by(&guard, &mut secrets);
         Ok(secrets)
     }
 
@@ -6656,10 +6678,10 @@ impl MetadataStore for InMemoryStore {
         }
     }
 
-    async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<UserProfile> {
+    async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<AuthenticatedToken> {
         self.token_auth_count.fetch_add(1, Ordering::Relaxed);
         let now = Timestamp::now();
-        let (profile, should_touch) = {
+        let (authenticated, should_touch) = {
             let guard = self.read()?;
             let key = TokenHashKey(*token_hash);
             let tok = guard
@@ -6687,7 +6709,13 @@ impl MetadataStore for InMemoryStore {
                 };
                 needs_update.then_some(pid)
             });
-            (profile, should_touch)
+            let authenticated = AuthenticatedToken {
+                profile,
+                personal_token_id: tok.personal_token_id,
+                explicit_scopes: tok.scopes.clone(),
+                expires_at: tok.expires_at,
+            };
+            (authenticated, should_touch)
         };
 
         // Best-effort, non-blocking throttled timestamp update: never block or fail auth.
@@ -6708,7 +6736,7 @@ impl MetadataStore for InMemoryStore {
             }
         }
 
-        Ok(profile)
+        Ok(authenticated)
     }
 
     async fn list_connections(&self) -> Result<Vec<Connection>> {
@@ -7664,21 +7692,22 @@ impl MetadataStore for InMemoryStore {
                 )
                 .await
                 .map_err(map_key_error)?;
-            StoredSecretMaterial::Envelope(Sensitive::new(wrapped))
+            StoredSecretMaterial::Envelope(Box::new(Sensitive::new(wrapped)))
         } else if let (Some(ct_hex), Some(dek_hex)) = (req.ciphertext_hex, req.wrapped_dek_hex) {
-            let ciphertext = hex::decode(ct_hex)
-                .map_err(|_| ServerError::Validation("invalid hex ciphertext".to_owned()))?;
-            let wrapped_dek = hex::decode(dek_hex)
-                .map_err(|_| ServerError::Validation("invalid hex wrapped_dek".to_owned()))?;
+            let ciphertext = Zeroizing::new(
+                hex::decode(ct_hex)
+                    .map_err(|_| ServerError::Validation("invalid hex ciphertext".to_owned()))?,
+            );
+            let wrapped_dek = Zeroizing::new(
+                hex::decode(dek_hex)
+                    .map_err(|_| ServerError::Validation("invalid hex wrapped_dek".to_owned()))?,
+            );
             if ciphertext.is_empty() || wrapped_dek.is_empty() {
                 return Err(ServerError::Validation(
                     "ciphertext_hex and wrapped_dek_hex must be non-empty".to_owned(),
                 ));
             }
-            StoredSecretMaterial::PreWrapped {
-                _ciphertext: Sensitive::new(Zeroizing::new(ciphertext)),
-                _wrapped_dek: Sensitive::new(Zeroizing::new(wrapped_dek)),
-            }
+            StoredSecretMaterial::PreWrapped
         } else {
             let cipher = EnvelopeCipher::new(Arc::new(RequestedKekProvider {
                 inner: Arc::clone(&self.kek_provider),
@@ -7688,7 +7717,7 @@ impl MetadataStore for InMemoryStore {
                 .generate_and_wrap_key(&secret_id_str, &purpose)
                 .await
                 .map_err(map_key_error)?;
-            StoredSecretMaterial::Envelope(Sensitive::new(wrapped))
+            StoredSecretMaterial::Envelope(Box::new(Sensitive::new(wrapped)))
         };
 
         self.audited_write(|guard| {
@@ -7775,121 +7804,147 @@ impl MetadataStore for InMemoryStore {
             ));
         }
 
-        let (existing_name, existing_purpose, existing_kek_id, expected_version, existing_envelope) = {
-            let guard = self.read()?;
-            let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
-                resource: "secret",
-                id: secret_id.to_string(),
-            })?;
-            if let Some(ref candidate_name) = next_name {
-                if guard
-                    .secrets
-                    .values()
-                    .any(|s| s.meta.id != secret_id && s.meta.name == *candidate_name)
-                {
-                    return Err(ServerError::Conflict(format!(
-                        "secret `{candidate_name}` already exists",
-                    )));
-                }
-                if *candidate_name != stored.meta.name {
-                    let policy_refs =
-                        policy_versions_referencing_key_name(&guard, &stored.meta.name);
-                    if !policy_refs.is_empty() {
-                        let names = policy_refs
-                            .into_iter()
-                            .map(|r| format!("policy: {}", r.resource_name))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        return Err(ServerError::Conflict(format!(
-                            "secret `{}` is referenced by {} and cannot be renamed",
-                            stored.meta.name, names
-                        )));
-                    }
-                }
-            }
-            let envelope = match &stored.material {
-                StoredSecretMaterial::Envelope(w) => Some(w.expose_secret().clone()),
-                StoredSecretMaterial::PreWrapped { .. } => None,
-            };
-            (
-                stored.meta.name.clone(),
-                stored.meta.purpose.clone(),
-                stored.meta.kek_id.clone(),
-                stored.meta.version,
-                envelope,
-            )
-        };
-
-        let target_kek_id = requested_kek_id
-            .clone()
-            .unwrap_or_else(|| existing_kek_id.clone());
-
-        let (updated_material, value_updated, kek_changed) = if let Some(envelope) =
-            req.pqc_encrypted_secret.as_ref()
-        {
-            if is_server_generated_secret_purpose(&existing_purpose) {
-                return Err(ServerError::Validation(format!(
-                    "secret purpose `{existing_purpose}` is server-generated and does not accept uploaded secret values; use rotate for KEK re-wrapping or update only the logical name",
-                )));
-            }
-            let challenge = envelope
-                .challenge
-                .as_deref()
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .ok_or_else(|| {
-                    ServerError::Validation(
-                        "pqc_encrypted_secret requires a single-use challenge from POST /api/crypto/pqc-challenge"
-                            .to_owned(),
-                    )
-                })?;
-            let secret_id_str = secret_id.to_string();
-            let aad = format!("keys.update:{secret_id_str}:{existing_purpose}:{challenge}");
-            let decrypted = self
-                .decrypt_pqc_credential(&aad, challenge, envelope)
-                .await?;
-            if decrypted.expose_secret().is_empty() {
-                return Err(ServerError::Validation(
-                    "decrypted secret value must be non-empty".to_owned(),
-                ));
-            }
-            let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
-            let wrapped = cipher
-                .wrap_secret(
-                    &secret_id_str,
-                    &existing_purpose,
-                    decrypted.expose_secret().as_bytes(),
-                )
-                .await
-                .map_err(map_key_error)?;
-            (
-                Some(StoredSecretMaterial::Envelope(Sensitive::new(wrapped))),
-                true,
-                target_kek_id != existing_kek_id,
-            )
-        } else if target_kek_id != existing_kek_id {
-            let rewrapped = if let Some(wrapped) = existing_envelope {
-                let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
-                let next = cipher
-                    .rewrap_dek(&wrapped, Some(&target_kek_id))
-                    .await
-                    .map_err(map_key_error)?;
-                Some(StoredSecretMaterial::Envelope(Sensitive::new(next)))
-            } else {
-                None
-            };
-            (rewrapped, false, true)
-        } else {
-            (None, false, false)
-        };
-
-        let mut fallback_prewrapped_dek = Zeroizing::new(vec![0u8; 48]);
-        if kek_changed && !value_updated && updated_material.is_none() {
-            getrandom::fill(&mut fallback_prewrapped_dek)
-                .map_err(|e| ServerError::Crypto(format!("CSPRNG failed: {e}")))?;
+        struct PreparedSecretCrypto {
+            target_kek_id: String,
+            expected_version: u32,
+            updated_material: Option<StoredSecretMaterial>,
+            value_updated: bool,
+            kek_changed: bool,
         }
 
+        let prepared_crypto = if req.pqc_encrypted_secret.is_some() || requested_kek_id.is_some() {
+            let (existing_purpose, existing_kek_id, expected_version, existing_envelope) = {
+                let guard = self.read()?;
+                let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
+                if let Some(ref candidate_name) = next_name {
+                    if guard
+                        .secrets
+                        .values()
+                        .any(|s| s.meta.id != secret_id && s.meta.name == *candidate_name)
+                    {
+                        return Err(ServerError::Conflict(format!(
+                            "secret `{candidate_name}` already exists",
+                        )));
+                    }
+                    if *candidate_name != stored.meta.name {
+                        let policy_refs =
+                            policy_versions_referencing_key_name(&guard, &stored.meta.name);
+                        if !policy_refs.is_empty() {
+                            let names = policy_refs
+                                .into_iter()
+                                .map(|r| format!("policy: {}", r.resource_name))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            return Err(ServerError::Conflict(format!(
+                                "secret `{}` is referenced by {} and cannot be renamed",
+                                stored.meta.name, names
+                            )));
+                        }
+                    }
+                }
+                let envelope = match &stored.material {
+                    StoredSecretMaterial::Envelope(w) => Some(w.expose_secret().clone()),
+                    StoredSecretMaterial::PreWrapped => None,
+                };
+                (
+                    stored.meta.purpose.clone(),
+                    stored.meta.kek_id.clone(),
+                    stored.meta.version,
+                    envelope,
+                )
+            };
+
+            let target_kek_id = requested_kek_id
+                .clone()
+                .unwrap_or_else(|| existing_kek_id.clone());
+
+            let (updated_material, value_updated, kek_changed) = if let Some(envelope) =
+                req.pqc_encrypted_secret.as_ref()
+            {
+                if is_server_generated_secret_purpose(&existing_purpose) {
+                    return Err(ServerError::Validation(format!(
+                        "secret purpose `{existing_purpose}` is server-generated and does not accept uploaded secret values; use rotate for KEK re-wrapping or update only the logical name",
+                    )));
+                }
+                let challenge = envelope
+                    .challenge
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .ok_or_else(|| {
+                        ServerError::Validation(
+                            "pqc_encrypted_secret requires a single-use challenge from POST /api/crypto/pqc-challenge"
+                                .to_owned(),
+                        )
+                    })?;
+                let secret_id_str = secret_id.to_string();
+                let aad = format!("keys.update:{secret_id_str}:{existing_purpose}:{challenge}");
+                let decrypted = self
+                    .decrypt_pqc_credential(&aad, challenge, envelope)
+                    .await?;
+                if decrypted.expose_secret().is_empty() {
+                    return Err(ServerError::Validation(
+                        "decrypted secret value must be non-empty".to_owned(),
+                    ));
+                }
+                let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+                let wrapped = cipher
+                    .wrap_secret(
+                        &secret_id_str,
+                        &existing_purpose,
+                        decrypted.expose_secret().as_bytes(),
+                    )
+                    .await
+                    .map_err(map_key_error)?;
+                (
+                    Some(StoredSecretMaterial::Envelope(Box::new(Sensitive::new(
+                        wrapped,
+                    )))),
+                    true,
+                    target_kek_id != existing_kek_id,
+                )
+            } else if target_kek_id != existing_kek_id {
+                let rewrapped = if let Some(wrapped) = existing_envelope {
+                    let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+                    let next = cipher
+                        .rewrap_dek(&wrapped, Some(&target_kek_id))
+                        .await
+                        .map_err(map_key_error)?;
+                    Some(StoredSecretMaterial::Envelope(Box::new(Sensitive::new(
+                        next,
+                    ))))
+                } else {
+                    None
+                };
+                (rewrapped, false, true)
+            } else {
+                (None, false, false)
+            };
+
+            Some(PreparedSecretCrypto {
+                target_kek_id,
+                expected_version,
+                updated_material,
+                value_updated,
+                kek_changed,
+            })
+        } else {
+            None
+        };
+
         self.audited_write(|guard| {
+            let current_name = guard
+                .secrets
+                .get(&secret_id)
+                .map(|s| s.meta.name.clone())
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
+
             if let Some(ref candidate_name) = next_name {
                 if guard
                     .secrets
@@ -7900,8 +7955,8 @@ impl MetadataStore for InMemoryStore {
                         "secret `{candidate_name}` already exists",
                     )));
                 }
-                if *candidate_name != existing_name {
-                    let policy_refs = policy_versions_referencing_key_name(guard, &existing_name);
+                if *candidate_name != current_name {
+                    let policy_refs = policy_versions_referencing_key_name(guard, &current_name);
                     if !policy_refs.is_empty() {
                         let names = policy_refs
                             .into_iter()
@@ -7909,40 +7964,40 @@ impl MetadataStore for InMemoryStore {
                             .collect::<Vec<_>>()
                             .join(", ");
                         return Err(ServerError::Conflict(format!(
-                            "secret `{existing_name}` is referenced by {names} and cannot be renamed",
+                            "secret `{current_name}` is referenced by {names} and cannot be renamed",
                         )));
                     }
                 }
             }
+
+            let value_updated = prepared_crypto.as_ref().is_some_and(|p| p.value_updated);
 
             let (updated_meta, previous_name) = {
                 let stored = guard.secrets.get_mut(&secret_id).ok_or(ServerError::NotFound {
                     resource: "secret",
                     id: secret_id.to_string(),
                 })?;
-                if (value_updated || kek_changed) && stored.meta.version != expected_version {
-                    return Err(ServerError::Conflict(format!(
-                        "secret `{}` was concurrently modified (expected version {expected_version}, found {}); retry the update",
-                        stored.meta.name, stored.meta.version
-                    )));
-                }
-                let previous_name = stored.meta.name.clone();
-                if let Some(ref new_name) = next_name {
-                    stored.meta.name = new_name.clone();
-                }
-                if value_updated || kek_changed {
-                    stored.meta.kek_id = target_kek_id.clone();
+                if let Some(crypto) = prepared_crypto
+                    && (crypto.value_updated || crypto.kek_changed)
+                {
+                    if stored.meta.version != crypto.expected_version {
+                        return Err(ServerError::Conflict(format!(
+                            "secret `{}` was concurrently modified (expected version {}, found {}); retry the update",
+                            stored.meta.name, crypto.expected_version, stored.meta.version
+                        )));
+                    }
+                    stored.meta.kek_id = crypto.target_kek_id;
                     stored.meta.version = stored.meta.version.checked_add(1).ok_or_else(|| {
                         ServerError::Internal("secret version overflow".to_owned())
                     })?;
                     stored.meta.rotated_at = Some(Timestamp::now());
-                    if let Some(new_mat) = updated_material {
+                    if let Some(new_mat) = crypto.updated_material {
                         stored.material = new_mat;
-                    } else if let StoredSecretMaterial::PreWrapped { _wrapped_dek, .. } =
-                        &mut stored.material
-                    {
-                        *_wrapped_dek = Sensitive::new(fallback_prewrapped_dek);
                     }
+                }
+                let previous_name = stored.meta.name.clone();
+                if let Some(ref new_name) = next_name {
+                    stored.meta.name = new_name.clone();
                 }
                 (stored.meta.clone(), previous_name)
             };
@@ -8065,7 +8120,7 @@ impl MetadataStore for InMemoryStore {
             })?;
             let envelope = match &stored.material {
                 StoredSecretMaterial::Envelope(w) => Some(w.expose_secret().clone()),
-                StoredSecretMaterial::PreWrapped { .. } => None,
+                StoredSecretMaterial::PreWrapped => None,
             };
             (stored.meta.version, envelope)
         };
@@ -8076,16 +8131,12 @@ impl MetadataStore for InMemoryStore {
                 .rewrap_dek(&wrapped, Some(&new_kek_id))
                 .await
                 .map_err(map_key_error)?;
-            Some(StoredSecretMaterial::Envelope(Sensitive::new(rewrapped)))
+            Some(StoredSecretMaterial::Envelope(Box::new(Sensitive::new(
+                rewrapped,
+            ))))
         } else {
             None
         };
-
-        let mut new_wrapped_dek = Zeroizing::new(vec![0u8; 48]);
-        if rotated_material.is_none() {
-            getrandom::fill(&mut new_wrapped_dek)
-                .map_err(|e| ServerError::Crypto(format!("CSPRNG failed: {e}")))?;
-        }
 
         self.audited_write(|guard| {
             let mut updated = {
@@ -8106,10 +8157,6 @@ impl MetadataStore for InMemoryStore {
                 stored.meta.rotated_at = Some(Timestamp::now());
                 if let Some(new_mat) = rotated_material {
                     stored.material = new_mat;
-                } else if let StoredSecretMaterial::PreWrapped { _wrapped_dek, .. } =
-                    &mut stored.material
-                {
-                    *_wrapped_dek = Sensitive::new(new_wrapped_dek);
                 }
                 stored.meta.clone()
             };
@@ -10980,50 +11027,24 @@ impl MetadataStore for InMemoryStore {
                 "pipeline name must be non-empty".to_owned(),
             ));
         }
-        let retry_max_attempts = req.retry_max_attempts.unwrap_or(DEFAULT_RETRY_MAX_ATTEMPTS);
-        let retry_initial_delay_secs = req
-            .retry_initial_delay_secs
-            .unwrap_or(DEFAULT_RETRY_INITIAL_DELAY_SECS);
-        let retry_max_delay_secs = req
-            .retry_max_delay_secs
-            .unwrap_or(DEFAULT_RETRY_MAX_DELAY_SECS);
-        let retry_backoff_multiplier = req
-            .retry_backoff_multiplier
-            .unwrap_or(DEFAULT_RETRY_BACKOFF_MULTIPLIER);
-        validate_retry_policy(
-            retry_max_attempts,
-            retry_initial_delay_secs,
-            retry_max_delay_secs,
-            retry_backoff_multiplier,
+        let retry_policy = resolve_retry_policy(
+            req.retry_max_attempts,
+            req.retry_initial_delay_secs,
+            req.retry_max_delay_secs,
+            req.retry_backoff_multiplier,
+            None,
         )?;
         let now = Timestamp::now();
-        let incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone.map(Some))?;
-        let (schedule_cron, schedule_timezone, schedule_enabled, next_run_at) = match req
-            .schedule_cron
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw_cron) => {
-                let parsed = CronSchedule::parse(raw_cron)
-                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-                let (tz_name, tz) = match incoming_tz {
-                    Some(Some((name, tz))) => (Some(name), tz),
-                    _ => (None, TimeZone::UTC),
-                };
-                let next = parsed
-                    .next_run_after_in_tz(now, &tz)
-                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-                (
-                    Some(parsed.expression().to_owned()),
-                    tz_name,
-                    true,
-                    Some(next),
-                )
-            }
-            None => (None, None, false, None),
-        };
-        let post_job_scripts = validate_and_normalize_post_job_scripts(&req.post_job_scripts)?;
+        let parsed_incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone.map(Some))?;
+        let parsed_incoming_cron = parse_incoming_schedule_cron(req.schedule_cron.map(Some))?;
+        let resolved_schedule = resolve_pipeline_schedule(
+            None,
+            parsed_incoming_cron,
+            parsed_incoming_tz,
+            ScheduleEnablePolicy::InheritOrOverride(None),
+            false,
+            now,
+        )?;
         let pipeline = self
             .audited_write(|guard| {
                 let policy = guard.validate_pipeline_write_bindings(
@@ -11033,6 +11054,15 @@ impl MetadataStore for InMemoryStore {
                     req.policy_version,
                     req.target_mode,
                 )?;
+                let sink = guard
+                    .sinks
+                    .get(&req.sink_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "sink",
+                        id: req.sink_id.to_string(),
+                    })?;
+                let post_job_scripts =
+                    validate_and_normalize_post_job_scripts(&req.post_job_scripts, sink)?;
                 if guard.pipelines.values().any(|p| p.name == req.name) {
                     return Err(ServerError::Conflict(format!(
                         "pipeline `{}` already exists",
@@ -11048,23 +11078,6 @@ impl MetadataStore for InMemoryStore {
                     }
                 });
 
-                let retry_max_attempts =
-                    req.retry_max_attempts.unwrap_or(DEFAULT_RETRY_MAX_ATTEMPTS);
-                let retry_initial_delay_secs = req
-                    .retry_initial_delay_secs
-                    .unwrap_or(DEFAULT_RETRY_INITIAL_DELAY_SECS);
-                let retry_max_delay_secs = req
-                    .retry_max_delay_secs
-                    .unwrap_or(DEFAULT_RETRY_MAX_DELAY_SECS);
-                let retry_backoff_multiplier = req
-                    .retry_backoff_multiplier
-                    .unwrap_or(DEFAULT_RETRY_BACKOFF_MULTIPLIER);
-                validate_retry_policy(
-                    retry_max_attempts,
-                    retry_initial_delay_secs,
-                    retry_max_delay_secs,
-                    retry_backoff_multiplier,
-                )?;
                 let pipeline = Pipeline {
                     id: Uuid::new_v4(),
                     name: req.name,
@@ -11074,10 +11087,10 @@ impl MetadataStore for InMemoryStore {
                     policy_version: req.policy_version,
                     target_mode: req.target_mode,
                     drift_policy,
-                    schedule_cron,
-                    schedule_timezone,
-                    schedule_enabled,
-                    next_run_at,
+                    schedule_cron: resolved_schedule.cron,
+                    schedule_timezone: resolved_schedule.timezone,
+                    schedule_enabled: resolved_schedule.enabled,
+                    next_run_at: resolved_schedule.next_run_at,
                     last_scheduled_at: None,
                     consecutive_failures: 0,
                     first_failure_at: None,
@@ -11088,10 +11101,10 @@ impl MetadataStore for InMemoryStore {
                     failure_warning_window_hours: DEFAULT_FAILURE_WARNING_WINDOW_HOURS,
                     failure_auto_disable_count: Some(DEFAULT_FAILURE_AUTO_DISABLE_COUNT),
                     failure_auto_disable_window_hours: DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
-                    retry_max_attempts,
-                    retry_initial_delay_secs,
-                    retry_max_delay_secs,
-                    retry_backoff_multiplier,
+                    retry_max_attempts: retry_policy.max_attempts,
+                    retry_initial_delay_secs: retry_policy.initial_delay_secs,
+                    retry_max_delay_secs: retry_policy.max_delay_secs,
+                    retry_backoff_multiplier: retry_policy.backoff_multiplier,
                     post_job_scripts: post_job_scripts.clone(),
                     created_by: actor.id(),
                     created_at: now,
@@ -11172,6 +11185,23 @@ impl MetadataStore for InMemoryStore {
                 policy_version,
                 target_mode,
             )?;
+            if !source.post_job_scripts.is_empty() {
+                let target_sink =
+                    guard
+                        .sinks
+                        .get(&sink_id)
+                        .ok_or_else(|| ServerError::NotFound {
+                            resource: "sink",
+                            id: sink_id.to_string(),
+                        })?;
+                for script in &source.post_job_scripts {
+                    validate_clickhouse_post_job_script_sql(
+                        &script.name,
+                        &script.sql,
+                        target_sink,
+                    )?;
+                }
+            }
             if guard.pipelines.values().any(|p| p.name == trimmed_name) {
                 return Err(ServerError::Conflict(format!(
                     "pipeline `{trimmed_name}` already exists"
@@ -11179,72 +11209,14 @@ impl MetadataStore for InMemoryStore {
             }
 
             // Default schedule_enabled to false on clones unless explicitly enabled.
-            let desired_enabled = req.schedule_enabled.unwrap_or(false);
-            let (effective_tz_name, effective_tz) = match parsed_incoming_tz {
-                Some(None) => (None, TimeZone::UTC),
-                Some(Some((name, tz))) => (Some(name), tz),
-                None => {
-                    let tz = resolve_stored_timezone(source.schedule_timezone.as_deref())?;
-                    (source.schedule_timezone.clone(), tz)
-                }
-            };
-            let (schedule_cron, schedule_timezone, schedule_enabled, next_run_at) =
-                match parsed_incoming_cron {
-                    Some(None) => {
-                        if desired_enabled {
-                            return Err(ServerError::BadRequest(
-                                "cannot enable schedule without a cron expression".to_owned(),
-                            ));
-                        }
-                        (None, None, false, None)
-                    }
-                    Some(Some(parsed)) => {
-                        let next = if desired_enabled {
-                            Some(
-                                parsed
-                                    .next_run_after_in_tz(now, &effective_tz)
-                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?,
-                            )
-                        } else {
-                            None
-                        };
-                        (
-                            Some(parsed.expression().to_owned()),
-                            effective_tz_name,
-                            desired_enabled,
-                            next,
-                        )
-                    }
-                    None => match source.schedule_cron.as_deref() {
-                        Some(existing_cron) => {
-                            let next = if desired_enabled {
-                                let parsed = CronSchedule::parse(existing_cron)
-                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-                                Some(
-                                    parsed
-                                        .next_run_after_in_tz(now, &effective_tz)
-                                        .map_err(|err| ServerError::BadRequest(err.to_string()))?,
-                                )
-                            } else {
-                                None
-                            };
-                            (
-                                Some(existing_cron.to_owned()),
-                                effective_tz_name,
-                                desired_enabled,
-                                next,
-                            )
-                        }
-                        None => {
-                            if desired_enabled {
-                                return Err(ServerError::BadRequest(
-                                    "cannot enable schedule without a cron expression".to_owned(),
-                                ));
-                            }
-                            (None, None, false, None)
-                        }
-                    },
-                };
+            let resolved_schedule = resolve_pipeline_schedule(
+                Some(&source),
+                parsed_incoming_cron,
+                parsed_incoming_tz,
+                ScheduleEnablePolicy::Force(req.schedule_enabled.unwrap_or(false)),
+                true,
+                now,
+            )?;
 
             let pipeline = Pipeline {
                 id: Uuid::new_v4(),
@@ -11255,10 +11227,10 @@ impl MetadataStore for InMemoryStore {
                 policy_version,
                 target_mode,
                 drift_policy,
-                schedule_cron,
-                schedule_timezone,
-                schedule_enabled,
-                next_run_at,
+                schedule_cron: resolved_schedule.cron,
+                schedule_timezone: resolved_schedule.timezone,
+                schedule_enabled: resolved_schedule.enabled,
+                next_run_at: resolved_schedule.next_run_at,
                 last_scheduled_at: None,
                 consecutive_failures: 0,
                 first_failure_at: None,
@@ -11310,10 +11282,6 @@ impl MetadataStore for InMemoryStore {
     ) -> Result<Pipeline> {
         let parsed_incoming_cron = parse_incoming_schedule_cron(req.schedule_cron)?;
         let parsed_incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone)?;
-        let validated_incoming_scripts = match req.post_job_scripts {
-            Some(ref scripts) => Some(validate_and_normalize_post_job_scripts(scripts)?),
-            None => None,
-        };
 
         let now = Timestamp::now();
         let (updated, script_audit_events) = self
@@ -11361,74 +11329,14 @@ impl MetadataStore for InMemoryStore {
                 let next_policy_version = req.policy_version.unwrap_or(existing.policy_version);
                 let next_target_mode = req.target_mode.unwrap_or(existing.target_mode);
                 let next_drift_policy = req.drift_policy.unwrap_or(existing.drift_policy);
-                let tz_updated = parsed_incoming_tz.is_some();
-                let (effective_tz_name, effective_tz) = match parsed_incoming_tz {
-                    Some(None) => (None, TimeZone::UTC),
-                    Some(Some((name, tz))) => (Some(name), tz),
-                    None => {
-                        let tz = resolve_stored_timezone(existing.schedule_timezone.as_deref())?;
-                        (existing.schedule_timezone.clone(), tz)
-                    }
-                };
-                let (
-                    next_schedule_cron,
-                    next_schedule_timezone,
-                    next_schedule_enabled,
-                    next_run_at,
-                ) = match parsed_incoming_cron {
-                    Some(None) => (None, None, false, None),
-                    Some(Some(parsed)) => {
-                        let was_manual = existing.schedule_cron.is_none();
-                        let enabled = if was_manual {
-                            true
-                        } else {
-                            existing.schedule_enabled
-                        };
-                        let next = if enabled {
-                            Some(
-                                parsed
-                                    .next_run_after_in_tz(now, &effective_tz)
-                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?,
-                            )
-                        } else {
-                            None
-                        };
-                        (
-                            Some(parsed.expression().to_owned()),
-                            effective_tz_name,
-                            enabled,
-                            next,
-                        )
-                    }
-                    None => match existing.schedule_cron.as_deref() {
-                        Some(existing_cron) if tz_updated => {
-                            let next = if existing.schedule_enabled {
-                                let parsed = CronSchedule::parse(existing_cron)
-                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-                                Some(
-                                    parsed
-                                        .next_run_after_in_tz(now, &effective_tz)
-                                        .map_err(|err| ServerError::BadRequest(err.to_string()))?,
-                                )
-                            } else {
-                                None
-                            };
-                            (
-                                Some(existing_cron.to_owned()),
-                                effective_tz_name,
-                                existing.schedule_enabled,
-                                next,
-                            )
-                        }
-                        Some(existing_cron) => (
-                            Some(existing_cron.to_owned()),
-                            existing.schedule_timezone.clone(),
-                            existing.schedule_enabled,
-                            existing.next_run_at,
-                        ),
-                        None => (None, None, false, None),
-                    },
-                };
+                let resolved_schedule = resolve_pipeline_schedule(
+                    Some(&existing),
+                    parsed_incoming_cron,
+                    parsed_incoming_tz,
+                    ScheduleEnablePolicy::InheritOrOverride(None),
+                    false,
+                    now,
+                )?;
 
                 guard.validate_pipeline_write_bindings(
                     next_connection_id,
@@ -11437,24 +11345,39 @@ impl MetadataStore for InMemoryStore {
                     next_policy_version,
                     next_target_mode,
                 )?;
+                let target_sink =
+                    guard
+                        .sinks
+                        .get(&next_sink_id)
+                        .ok_or_else(|| ServerError::NotFound {
+                            resource: "sink",
+                            id: next_sink_id.to_string(),
+                        })?;
+                let validated_incoming_scripts = match req.post_job_scripts {
+                    Some(ref scripts) => Some(validate_and_normalize_post_job_scripts(
+                        scripts,
+                        target_sink,
+                    )?),
+                    None => {
+                        if next_sink_id != existing.sink_id {
+                            for script in &existing.post_job_scripts {
+                                validate_clickhouse_post_job_script_sql(
+                                    &script.name,
+                                    &script.sql,
+                                    target_sink,
+                                )?;
+                            }
+                        }
+                        None
+                    }
+                };
 
-                let next_retry_max_attempts = req
-                    .retry_max_attempts
-                    .unwrap_or(existing.retry_max_attempts);
-                let next_retry_initial_delay_secs = req
-                    .retry_initial_delay_secs
-                    .unwrap_or(existing.retry_initial_delay_secs);
-                let next_retry_max_delay_secs = req
-                    .retry_max_delay_secs
-                    .unwrap_or(existing.retry_max_delay_secs);
-                let next_retry_backoff_multiplier = req
-                    .retry_backoff_multiplier
-                    .unwrap_or(existing.retry_backoff_multiplier);
-                validate_retry_policy(
-                    next_retry_max_attempts,
-                    next_retry_initial_delay_secs,
-                    next_retry_max_delay_secs,
-                    next_retry_backoff_multiplier,
+                let retry_policy = resolve_retry_policy(
+                    req.retry_max_attempts,
+                    req.retry_initial_delay_secs,
+                    req.retry_max_delay_secs,
+                    req.retry_backoff_multiplier,
+                    Some(&existing),
                 )?;
                 let next_post_job_scripts = validated_incoming_scripts
                     .clone()
@@ -11470,7 +11393,7 @@ impl MetadataStore for InMemoryStore {
                     Vec::new()
                 };
 
-                let cleared_to_manual = next_schedule_cron.is_none();
+                let cleared_to_manual = resolved_schedule.cron.is_none();
                 let updated = Pipeline {
                     id: existing.id,
                     name: next_name,
@@ -11480,10 +11403,10 @@ impl MetadataStore for InMemoryStore {
                     policy_version: next_policy_version,
                     target_mode: next_target_mode,
                     drift_policy: next_drift_policy,
-                    schedule_cron: next_schedule_cron,
-                    schedule_timezone: next_schedule_timezone,
-                    schedule_enabled: next_schedule_enabled,
-                    next_run_at,
+                    schedule_cron: resolved_schedule.cron,
+                    schedule_timezone: resolved_schedule.timezone,
+                    schedule_enabled: resolved_schedule.enabled,
+                    next_run_at: resolved_schedule.next_run_at,
                     last_scheduled_at: existing.last_scheduled_at,
                     consecutive_failures: existing.consecutive_failures,
                     first_failure_at: existing.first_failure_at,
@@ -11502,10 +11425,10 @@ impl MetadataStore for InMemoryStore {
                     failure_warning_window_hours: existing.failure_warning_window_hours,
                     failure_auto_disable_count: existing.failure_auto_disable_count,
                     failure_auto_disable_window_hours: existing.failure_auto_disable_window_hours,
-                    retry_max_attempts: next_retry_max_attempts,
-                    retry_initial_delay_secs: next_retry_initial_delay_secs,
-                    retry_max_delay_secs: next_retry_max_delay_secs,
-                    retry_backoff_multiplier: next_retry_backoff_multiplier,
+                    retry_max_attempts: retry_policy.max_attempts,
+                    retry_initial_delay_secs: retry_policy.initial_delay_secs,
+                    retry_max_delay_secs: retry_policy.max_delay_secs,
+                    retry_backoff_multiplier: retry_policy.backoff_multiplier,
                     post_job_scripts: next_post_job_scripts,
                     created_by: existing.created_by,
                     created_at: existing.created_at,
@@ -11679,108 +11602,44 @@ impl MetadataStore for InMemoryStore {
                 ));
             }
 
-            let next_retry_max_attempts = req
-                .retry_max_attempts
-                .unwrap_or(pipeline.retry_max_attempts);
-            let next_retry_initial_delay_secs = req
-                .retry_initial_delay_secs
-                .unwrap_or(pipeline.retry_initial_delay_secs);
-            let next_retry_max_delay_secs = req
-                .retry_max_delay_secs
-                .unwrap_or(pipeline.retry_max_delay_secs);
-            let next_retry_backoff_multiplier = req
-                .retry_backoff_multiplier
-                .unwrap_or(pipeline.retry_backoff_multiplier);
-            validate_retry_policy(
-                next_retry_max_attempts,
-                next_retry_initial_delay_secs,
-                next_retry_max_delay_secs,
-                next_retry_backoff_multiplier,
+            let retry_policy = resolve_retry_policy(
+                req.retry_max_attempts,
+                req.retry_initial_delay_secs,
+                req.retry_max_delay_secs,
+                req.retry_backoff_multiplier,
+                Some(pipeline),
             )?;
 
             let was_enabled = pipeline.schedule_enabled;
             let was_auto_disabled = pipeline.auto_disabled_at.is_some();
+            let clearing_cron = matches!(parsed_incoming, Some(None));
 
-            let (effective_tz_name, effective_tz) = match parsed_incoming_tz {
-                Some(None) => (None, TimeZone::UTC),
-                Some(Some((name, tz))) => (Some(name), tz),
-                None => {
-                    let tz = resolve_stored_timezone(pipeline.schedule_timezone.as_deref())?;
-                    (pipeline.schedule_timezone.clone(), tz)
-                }
-            };
+            let resolved_schedule = resolve_pipeline_schedule(
+                Some(pipeline),
+                parsed_incoming,
+                parsed_incoming_tz,
+                ScheduleEnablePolicy::InheritOrOverride(req.schedule_enabled),
+                true,
+                now,
+            )?;
 
-            match parsed_incoming {
-                Some(None) => {
-                    if req.schedule_enabled == Some(true) {
-                        return Err(ServerError::BadRequest(
-                            "cannot enable schedule without a cron expression".to_owned(),
-                        ));
-                    }
-                    pipeline.schedule_cron = None;
-                    pipeline.schedule_timezone = None;
-                    pipeline.schedule_enabled = false;
-                    pipeline.next_run_at = None;
-                    pipeline.auto_disabled_at = None;
-                    pipeline.auto_disable_reason = None;
-                }
-                Some(Some(parsed)) => {
-                    let was_manual = pipeline.schedule_cron.is_none();
-                    let enabled = req.schedule_enabled.unwrap_or(if was_manual {
-                        true
-                    } else {
-                        pipeline.schedule_enabled
-                    });
-                    let next_run_at = if enabled {
-                        Some(
-                            parsed
-                                .next_run_after_in_tz(now, &effective_tz)
-                                .map_err(|err| ServerError::BadRequest(err.to_string()))?,
-                        )
-                    } else {
-                        None
-                    };
-                    pipeline.schedule_cron = Some(parsed.expression().to_owned());
-                    pipeline.schedule_timezone = effective_tz_name;
-                    pipeline.schedule_enabled = enabled;
-                    pipeline.next_run_at = next_run_at;
-                }
-                None => {
-                    let enabled = req.schedule_enabled.unwrap_or(pipeline.schedule_enabled);
-                    if enabled {
-                        let existing = pipeline.schedule_cron.as_deref().ok_or_else(|| {
-                            ServerError::BadRequest(
-                                "cannot enable schedule without a cron expression".to_owned(),
-                            )
-                        })?;
-                        let parsed = CronSchedule::parse(existing)
-                            .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-                        let next_run_at = parsed
-                            .next_run_after_in_tz(now, &effective_tz)
-                            .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-                        pipeline.schedule_timezone = effective_tz_name;
-                        pipeline.schedule_enabled = true;
-                        pipeline.next_run_at = Some(next_run_at);
-                    } else {
-                        if pipeline.schedule_cron.is_some() {
-                            pipeline.schedule_timezone = effective_tz_name;
-                        } else {
-                            pipeline.schedule_timezone = None;
-                        }
-                        pipeline.schedule_enabled = false;
-                        pipeline.next_run_at = None;
-                    }
-                }
+            pipeline.schedule_cron = resolved_schedule.cron;
+            pipeline.schedule_timezone = resolved_schedule.timezone;
+            pipeline.schedule_enabled = resolved_schedule.enabled;
+            pipeline.next_run_at = resolved_schedule.next_run_at;
+            if clearing_cron {
+                pipeline.auto_disabled_at = None;
+                pipeline.auto_disable_reason = None;
             }
 
             pipeline.failure_warning_count = next_warn_count;
             pipeline.failure_warning_window_hours = next_warn_window_hours;
             pipeline.failure_auto_disable_count = next_auto_disable_count;
             pipeline.failure_auto_disable_window_hours = next_auto_disable_window_hours;
-            pipeline.retry_max_attempts = next_retry_max_attempts;
-            pipeline.retry_initial_delay_secs = next_retry_initial_delay_secs;
-            pipeline.retry_max_delay_secs = next_retry_max_delay_secs;
-            pipeline.retry_backoff_multiplier = next_retry_backoff_multiplier;
+            pipeline.retry_max_attempts = retry_policy.max_attempts;
+            pipeline.retry_initial_delay_secs = retry_policy.initial_delay_secs;
+            pipeline.retry_max_delay_secs = retry_policy.max_delay_secs;
+            pipeline.retry_backoff_multiplier = retry_policy.backoff_multiplier;
 
             if pipeline.schedule_enabled && (!was_enabled || was_auto_disabled) {
                 pipeline.consecutive_failures = 0;
@@ -11906,14 +11765,11 @@ impl MetadataStore for InMemoryStore {
                     let Some(existing_cron) = pipeline.schedule_cron.as_deref() else {
                         continue;
                     };
-                    let tz_res = match pipeline.schedule_timezone.as_deref() {
-                        Some(name) => parse_timezone(name),
-                        None => Ok(TimeZone::UTC),
-                    };
-                    match tz_res.and_then(|tz| {
-                        CronSchedule::parse(existing_cron)
-                            .and_then(|parsed| parsed.next_run_after_in_tz(now, &tz))
-                    }) {
+                    match compute_next_run_in_tz(
+                        existing_cron,
+                        pipeline.schedule_timezone.as_deref(),
+                        now,
+                    ) {
                         Ok(next_run_at) => {
                             pipeline.schedule_enabled = true;
                             pipeline.next_run_at = Some(next_run_at);
@@ -14244,6 +14100,7 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         req: CreateApiTokenRequest,
     ) -> Result<CreateApiTokenResponse> {
+        actor.require_interactive_session()?;
         let (name, ttl_hours) = validate_api_token_request(&req.name, req.expires_in_days)?;
         let user_id = actor.id();
 
@@ -14415,6 +14272,7 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         token_id: Uuid,
     ) -> Result<RevokeApiTokenResponse> {
+        actor.require_interactive_session()?;
         let user_id = actor.id();
         self.audited_write_optional(|guard| {
             let (owner_id, existing_revoked, name, token_hash, expires_at) =
@@ -15841,7 +15699,7 @@ impl MetadataStore for InMemoryStore {
             }
             match &stored.material {
                 StoredSecretMaterial::Envelope(w) => w.expose_secret().clone(),
-                StoredSecretMaterial::PreWrapped { .. } => {
+                StoredSecretMaterial::PreWrapped => {
                     return Err(ServerError::Validation(
                         "secret was uploaded pre-wrapped without server-managed envelope metadata"
                             .to_owned(),
@@ -16020,6 +15878,112 @@ fn parse_incoming_schedule_cron(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ScheduleEnablePolicy {
+    Force(bool),
+    InheritOrOverride(Option<bool>),
+}
+
+struct ResolvedSchedule {
+    cron: Option<String>,
+    timezone: Option<String>,
+    enabled: bool,
+    next_run_at: Option<Timestamp>,
+}
+
+fn resolve_pipeline_schedule(
+    existing: Option<&Pipeline>,
+    parsed_incoming_cron: Option<Option<CronSchedule>>,
+    parsed_incoming_tz: Option<Option<(String, TimeZone)>>,
+    enable_policy: ScheduleEnablePolicy,
+    recompute_unchanged_active: bool,
+    now: Timestamp,
+) -> Result<ResolvedSchedule> {
+    let tz_updated = parsed_incoming_tz.is_some();
+    let existing_tz = existing.and_then(|p| p.schedule_timezone.as_deref());
+    let existing_cron = existing.and_then(|p| p.schedule_cron.as_deref());
+    let existing_enabled = existing.is_some_and(|p| p.schedule_enabled);
+    let (effective_tz_name, effective_tz) =
+        resolve_effective_timezone(parsed_incoming_tz, existing_tz)?;
+
+    let (cron, timezone, enabled, next_run_at) = match parsed_incoming_cron {
+        Some(None) => {
+            if matches!(
+                enable_policy,
+                ScheduleEnablePolicy::Force(true)
+                    | ScheduleEnablePolicy::InheritOrOverride(Some(true))
+            ) {
+                return Err(ServerError::BadRequest(
+                    "cannot enable schedule without a cron expression".to_owned(),
+                ));
+            }
+            (None, None, false, None)
+        }
+        Some(Some(parsed)) => {
+            let enabled = match enable_policy {
+                ScheduleEnablePolicy::Force(desired) => desired,
+                ScheduleEnablePolicy::InheritOrOverride(opt) => {
+                    opt.unwrap_or(existing_cron.is_none() || existing_enabled)
+                }
+            };
+            let next = if enabled {
+                Some(
+                    parsed
+                        .next_run_after_in_tz(now, &effective_tz)
+                        .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                )
+            } else {
+                None
+            };
+            (
+                Some(parsed.expression().to_owned()),
+                effective_tz_name,
+                enabled,
+                next,
+            )
+        }
+        None => {
+            let enabled = match enable_policy {
+                ScheduleEnablePolicy::Force(desired) => desired,
+                ScheduleEnablePolicy::InheritOrOverride(opt) => opt.unwrap_or(existing_enabled),
+            };
+            match existing_cron {
+                Some(cron_expr) => {
+                    let next = if !recompute_unchanged_active && !tz_updated {
+                        existing.and_then(|p| p.next_run_at)
+                    } else if enabled {
+                        let parsed = CronSchedule::parse(cron_expr)
+                            .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                        Some(
+                            parsed
+                                .next_run_after_in_tz(now, &effective_tz)
+                                .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                        )
+                    } else {
+                        None
+                    };
+                    (Some(cron_expr.to_owned()), effective_tz_name, enabled, next)
+                }
+                None => {
+                    if enabled {
+                        return Err(ServerError::BadRequest(
+                            "cannot enable schedule without a cron expression".to_owned(),
+                        ));
+                    }
+                    (None, None, false, None)
+                }
+            }
+        }
+    };
+
+    Ok(ResolvedSchedule {
+        cron,
+        timezone,
+        enabled,
+        next_run_at,
+    })
+}
+
 fn format_auto_disable_reason(
     consecutive_failures: u32,
     window_hours: u32,
@@ -16078,6 +16042,33 @@ fn resolve_stored_timezone(schedule_timezone: Option<&str>) -> Result<TimeZone> 
         Some(name) => parse_timezone(name).map_err(|err| ServerError::BadRequest(err.to_string())),
         None => Ok(TimeZone::UTC),
     }
+}
+
+fn resolve_effective_timezone(
+    parsed_incoming_tz: Option<Option<(String, TimeZone)>>,
+    existing_timezone: Option<&str>,
+) -> Result<(Option<String>, TimeZone)> {
+    match parsed_incoming_tz {
+        Some(None) => Ok((None, TimeZone::UTC)),
+        Some(Some((name, tz))) => Ok((Some(name), tz)),
+        None => {
+            let tz = resolve_stored_timezone(existing_timezone)?;
+            Ok((existing_timezone.map(str::to_owned), tz))
+        }
+    }
+}
+
+fn compute_next_run_in_tz(
+    cron_expr: &str,
+    schedule_timezone: Option<&str>,
+    now: Timestamp,
+) -> std::result::Result<Timestamp, crate::cron::CronError> {
+    let tz = match schedule_timezone {
+        Some(name) => parse_timezone(name)?,
+        None => TimeZone::UTC,
+    };
+    let parsed = CronSchedule::parse(cron_expr)?;
+    parsed.next_run_after_in_tz(now, &tz)
 }
 
 fn validate_policy_bindings(
@@ -16245,8 +16236,31 @@ impl InMemoryStore {
     }
 }
 
+fn validate_clickhouse_post_job_script_sql(
+    script_name: &str,
+    sql: &str,
+    sink: &SinkRecord,
+) -> Result<()> {
+    if !sink.kind.eq_ignore_ascii_case("clickhouse") {
+        return Ok(());
+    }
+    let allowed_database = sink
+        .config
+        .get("database")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|db| !db.is_empty());
+    unbak_core::validate_clickhouse_post_commit_sql(sql, allowed_database).map_err(|err| {
+        ServerError::Validation(format!(
+            "post-job script `{script_name}` SQL rejected for ClickHouse sink: {err}"
+        ))
+    })?;
+    Ok(())
+}
+
 fn validate_and_normalize_post_job_scripts(
     inputs: &[PostJobScriptInput],
+    sink: &SinkRecord,
 ) -> Result<Vec<PostJobScript>> {
     if inputs.len() > MAX_POST_JOB_SCRIPTS_PER_PIPELINE {
         return Err(ServerError::Validation(format!(
@@ -16283,11 +16297,17 @@ fn validate_and_normalize_post_job_scripts(
                 "post-job script `{name}` SQL exceeds maximum size of {MAX_POST_JOB_SCRIPT_SQL_BYTES} bytes"
             )));
         }
+        if let Err(err) = validate_post_commit_sql(&input.sql) {
+            return Err(ServerError::Validation(format!(
+                "post-job script `{name}` rejected: {err}"
+            )));
+        }
         if input.timeout_secs == 0 || input.timeout_secs > MAX_POST_JOB_SCRIPT_TIMEOUT_SECS {
             return Err(ServerError::Validation(format!(
                 "post-job script `{name}` timeout_secs must be in 1..={MAX_POST_JOB_SCRIPT_TIMEOUT_SECS}"
             )));
         }
+        validate_clickhouse_post_job_script_sql(name, &input.sql, sink)?;
         let id = input.id.unwrap_or_else(Uuid::new_v4);
         if !seen_ids.insert(id) {
             return Err(ServerError::Validation(format!(
@@ -16463,7 +16483,7 @@ mod tests {
             })
             .await
             .expect("create user");
-        AuthUser { profile }
+        AuthUser::interactive(profile)
     }
 
     #[tokio::test]
@@ -18771,7 +18791,7 @@ mod tests {
             })
             .await
             .expect("create user");
-        AuthUser { profile }
+        AuthUser::interactive(profile)
     }
 
     #[tokio::test]
@@ -18802,12 +18822,15 @@ mod tests {
             .await
             .expect("store token");
 
-        let profile = store
+        let authed = store
             .authenticate_token(&valid_hash)
             .await
             .expect("valid token should authenticate");
-        assert_eq!(profile.id, user.id());
-        assert_eq!(profile.active_sessions, 1);
+        assert_eq!(authed.profile.id, user.id());
+        assert_eq!(authed.profile.active_sessions, 1);
+        assert!(authed.personal_token_id.is_none());
+        assert!(authed.explicit_scopes.is_none());
+        assert_eq!(authed.expires_at, expires);
 
         let err = store
             .authenticate_token(&near_miss)
@@ -18867,6 +18890,7 @@ mod tests {
                 .authenticate_token(&h_other)
                 .await
                 .expect("other token unaffected")
+                .profile
                 .id,
             other.id()
         );
@@ -18951,7 +18975,7 @@ mod tests {
             .authenticate_token(&dup_hash)
             .await
             .expect("replacement authenticates as u2");
-        assert_eq!(authed.id, u2.id());
+        assert_eq!(authed.profile.id, u2.id());
         assert_eq!(
             store.get_user(u1.id()).await.expect("u1").active_sessions,
             0
@@ -19105,11 +19129,11 @@ mod tests {
         // Measure before pruning (5,000 expired tokens still resident in maps).
         let t_auth_before = Instant::now();
         for _ in 0..100 {
-            let p = store
+            let authed = store
                 .authenticate_token(&active_hash)
                 .await
                 .expect("auth before prune");
-            assert_eq!(p.id, active_user.id());
+            assert_eq!(authed.profile.id, active_user.id());
         }
         let auth_before_elapsed = t_auth_before.elapsed();
 
@@ -19136,11 +19160,11 @@ mod tests {
         // Measure after pruning.
         let t_auth_after = Instant::now();
         for _ in 0..100 {
-            let p = store
+            let authed = store
                 .authenticate_token(&active_hash)
                 .await
                 .expect("auth after prune");
-            assert_eq!(p.id, active_user.id());
+            assert_eq!(authed.profile.id, active_user.id());
         }
         let auth_after_elapsed = t_auth_after.elapsed();
 
@@ -19920,7 +19944,7 @@ mod tests {
             })
             .await
             .expect("admin user");
-        let auth = AuthUser { profile: admin };
+        let auth = AuthUser::interactive(admin);
 
         let pqc_keys = store.pqc_public_keys().await.expect("pqc keys");
         let challenge = store.issue_pqc_challenge().await.expect("pqc challenge");
@@ -27673,7 +27697,7 @@ mod tests {
                     archived_by: None,
                 },
             );
-            guard.policy_versions.insert((policy_id, 1), pv);
+            guard.insert_policy_version(pv);
         }
         let rename_err = store
             .update_secret(
@@ -27704,7 +27728,7 @@ mod tests {
         // Remove policy reference and verify deletion succeeds.
         {
             let mut guard = store.write().expect("write lock");
-            guard.policy_versions.remove(&(policy_id, 1));
+            guard.remove_policy_version((policy_id, 1));
         }
         let deleted = store
             .delete_secret(&admin, created.id)
@@ -28138,23 +28162,20 @@ mod tests {
         let orphan_policy_id = Uuid::new_v4();
         {
             let mut guard = store.write().expect("write lock");
-            guard.policy_versions.insert(
-                (orphan_policy_id, 1),
-                PolicyVersion {
-                    id: Uuid::new_v4(),
-                    policy_id: orphan_policy_id,
-                    version: 1,
-                    state: PolicyVersionState::Draft,
-                    author_id: admin.id(),
-                    author_display_name: None,
-                    author_username: None,
-                    definition: make_def(Some(&tok_secret.name)),
-                    definition_hash: "orphan-hash".to_owned(),
-                    created_at: Timestamp::now(),
-                    submitted_at: None,
-                    finalized_at: None,
-                },
-            );
+            guard.insert_policy_version(PolicyVersion {
+                id: Uuid::new_v4(),
+                policy_id: orphan_policy_id,
+                version: 1,
+                state: PolicyVersionState::Draft,
+                author_id: admin.id(),
+                author_display_name: None,
+                author_username: None,
+                definition: make_def(Some(&tok_secret.name)),
+                definition_hash: "orphan-hash".to_owned(),
+                created_at: Timestamp::now(),
+                submitted_at: None,
+                finalized_at: None,
+            });
         }
 
         // Verify list_secrets matches compute_secret_used_by for every secret.
@@ -28279,6 +28300,7 @@ mod tests {
         let admin = mk_fast_user(&store, "perf-admin", vec![Role::Admin]).await;
 
         let mut secret_names = Vec::with_capacity(50);
+        let mut cred_secret_ids = Vec::new();
         for i in 0..50 {
             let purpose = if i % 5 == 0 {
                 "connection_auth"
@@ -28304,12 +28326,33 @@ mod tests {
                 )
                 .await
                 .expect("create secret");
+            if purpose == "connection_auth" {
+                cred_secret_ids.push(s.id);
+            }
             secret_names.push(s.name);
         }
 
-        // Seed 200 historical policy versions (20 policies x 10 versions, 5 tables x 8 columns each).
+        // Seed 200 connections and 200 historical policy versions (20 policies x 10 versions, 5 tables x 8 columns each).
         {
             let mut guard = store.write().expect("write lock");
+            for c_idx in 0..200usize {
+                let conn_id = Uuid::new_v4();
+                guard.connections.insert(
+                    conn_id,
+                    Connection {
+                        id: conn_id,
+                        name: format!("Scale Connection {c_idx:03}"),
+                        kind: "postgres".to_owned(),
+                        config: json!({}),
+                        secret_id: Some(cred_secret_ids[c_idx % cred_secret_ids.len()]),
+                        ssh_tunnel_secret_id: None,
+                        created_by: Some(admin.id()),
+                        created_at: Timestamp::now(),
+                        latest_snapshot_id: None,
+                        is_sample: false,
+                    },
+                );
+            }
             for p_idx in 0..20usize {
                 let policy_id = Uuid::new_v4();
                 guard.policies.insert(
@@ -28359,26 +28402,23 @@ mod tests {
                             }
                         })
                         .collect();
-                    guard.policy_versions.insert(
-                        (policy_id, version),
-                        PolicyVersion {
-                            id: Uuid::new_v4(),
-                            policy_id,
-                            version,
-                            state: PolicyVersionState::Approved,
-                            author_id: admin.id(),
-                            author_display_name: None,
-                            author_username: None,
-                            definition: PolicyDefinition {
-                                subsetting: None,
-                                tables,
-                            },
-                            definition_hash: format!("hash-{p_idx}-{version}"),
-                            created_at: Timestamp::now(),
-                            submitted_at: Some(Timestamp::now()),
-                            finalized_at: Some(Timestamp::now()),
+                    guard.insert_policy_version(PolicyVersion {
+                        id: Uuid::new_v4(),
+                        policy_id,
+                        version,
+                        state: PolicyVersionState::Approved,
+                        author_id: admin.id(),
+                        author_display_name: None,
+                        author_username: None,
+                        definition: PolicyDefinition {
+                            subsetting: None,
+                            tables,
                         },
-                    );
+                        definition_hash: format!("hash-{p_idx}-{version}"),
+                        created_at: Timestamp::now(),
+                        submitted_at: Some(Timestamp::now()),
+                        finalized_at: Some(Timestamp::now()),
+                    });
                 }
             }
         }
@@ -28443,6 +28483,607 @@ mod tests {
         assert!(
             lookup_elapsed < single_pass_elapsed,
             "expected O(1) get_secret_metadata ({lookup_elapsed:?}) to be faster than list_secrets ({single_pass_elapsed:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn policies_by_key_name_index_tracks_replacement_removal_and_rename_only_updates() {
+        use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule, TableMode};
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "idx-admin", vec![Role::Admin]).await;
+
+        let key_alpha = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "key-alpha".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create key-alpha");
+        let key_beta = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "key-beta".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create key-beta");
+        let key_gamma = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "key-gamma".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create key-gamma");
+
+        let make_pv = |policy_id: Uuid, version: u32, key_names: &[&str]| PolicyVersion {
+            id: Uuid::new_v4(),
+            policy_id,
+            version,
+            state: PolicyVersionState::Approved,
+            author_id: admin.id(),
+            author_display_name: None,
+            author_username: None,
+            definition: PolicyDefinition {
+                subsetting: None,
+                tables: vec![PolicyTableRule {
+                    mode: TableMode::DeIdentify,
+                    schema_name: "dbo".to_owned(),
+                    table_name: "records".to_owned(),
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: key_names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, kn)| PolicyColumnRule {
+                            column: format!("col_{i}"),
+                            classification: Some(ClassificationLabel::PhiDirect),
+                            action: ColumnAction::Tokenize,
+                            entity_type: Some("patient".to_owned()),
+                            key_name: Some((*kn).to_owned()),
+                            transform_params: None,
+                            preset_id: None,
+                        })
+                        .collect(),
+                    rows: Vec::new(),
+                }],
+            },
+            definition_hash: format!("hash-{policy_id}-{version}"),
+            created_at: Timestamp::now(),
+            submitted_at: Some(Timestamp::now()),
+            finalized_at: Some(Timestamp::now()),
+        };
+
+        let policy_id = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.policies.insert(
+                policy_id,
+                Policy {
+                    id: policy_id,
+                    name: "Index Policy".to_owned(),
+                    description: String::new(),
+                    connection_id: Uuid::new_v4(),
+                    sink_id: Uuid::new_v4(),
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                    created_by: admin.id(),
+                    created_at: Timestamp::now(),
+                    latest_version: 2,
+                    latest_version_state: Some(PolicyVersionState::Approved),
+                    latest_approved_version: Some(2),
+                    archived_at: None,
+                    archived_by: None,
+                },
+            );
+            // v1 references key-alpha across three columns -> deduplicated to count 1.
+            guard.insert_policy_version(make_pv(
+                policy_id,
+                1,
+                &["key-alpha", "key-alpha", "key-alpha"],
+            ));
+            assert_eq!(
+                guard
+                    .policies_by_key_name
+                    .get("key-alpha")
+                    .and_then(|m| m.get(&policy_id)),
+                Some(&1),
+                "duplicate key_name columns within a single version must count once"
+            );
+
+            // v2 also references key-alpha -> count becomes 2.
+            guard.insert_policy_version(make_pv(policy_id, 2, &["key-alpha"]));
+            assert_eq!(
+                guard
+                    .policies_by_key_name
+                    .get("key-alpha")
+                    .and_then(|m| m.get(&policy_id)),
+                Some(&2)
+            );
+
+            // Replacing v1 with key-beta decrements key-alpha to 1 and adds key-beta with count 1.
+            guard.insert_policy_version(make_pv(policy_id, 1, &["key-beta"]));
+            assert_eq!(
+                guard
+                    .policies_by_key_name
+                    .get("key-alpha")
+                    .and_then(|m| m.get(&policy_id)),
+                Some(&1)
+            );
+            assert_eq!(
+                guard
+                    .policies_by_key_name
+                    .get("key-beta")
+                    .and_then(|m| m.get(&policy_id)),
+                Some(&1)
+            );
+
+            // Removing v2 drops key-alpha count to 0 and removes the empty map entry completely.
+            assert!(guard.remove_policy_version((policy_id, 2)).is_some());
+            assert!(
+                !guard.policies_by_key_name.contains_key("key-alpha"),
+                "zero-count key_name entry must be removed from policies_by_key_name"
+            );
+            assert_eq!(
+                guard
+                    .policies_by_key_name
+                    .get("key-beta")
+                    .and_then(|m| m.get(&policy_id)),
+                Some(&1)
+            );
+        }
+
+        // Rename-only update on unknown secret returns NotFound.
+        let not_found_err = store
+            .update_secret(
+                &admin,
+                Uuid::new_v4(),
+                UpdateSecretRequest {
+                    name: Some("missing-key".to_owned()),
+                    kek_id: None,
+                    pqc_encrypted_secret: None,
+                    reason: "rename missing".to_owned(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            not_found_err,
+            ServerError::NotFound {
+                resource: "secret",
+                ..
+            }
+        ));
+
+        // Rename-only update to an existing name returns Conflict.
+        let dup_err = store
+            .update_secret(
+                &admin,
+                key_alpha.id,
+                UpdateSecretRequest {
+                    name: Some(key_gamma.name.clone()),
+                    kek_id: None,
+                    pqc_encrypted_secret: None,
+                    reason: "duplicate name".to_owned(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(dup_err, ServerError::Conflict(ref msg) if msg.contains("already exists"))
+        );
+
+        // Rename-only update on key-beta (still referenced by v1) returns Conflict.
+        let blocked_err = store
+            .update_secret(
+                &admin,
+                key_beta.id,
+                UpdateSecretRequest {
+                    name: Some("key-beta-renamed".to_owned()),
+                    kek_id: None,
+                    pqc_encrypted_secret: None,
+                    reason: "rename referenced".to_owned(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(blocked_err, ServerError::Conflict(ref msg) if msg.contains("Index Policy"))
+        );
+
+        // No-op rename on referenced key-beta succeeds without bumping version.
+        let noop_beta = store
+            .update_secret(
+                &admin,
+                key_beta.id,
+                UpdateSecretRequest {
+                    name: Some(key_beta.name.clone()),
+                    kek_id: None,
+                    pqc_encrypted_secret: None,
+                    reason: "same name".to_owned(),
+                },
+            )
+            .await
+            .expect("no-op rename on referenced key");
+        assert_eq!(noop_beta.version, key_beta.version);
+        assert_eq!(noop_beta.used_by.len(), 1);
+        assert_eq!(noop_beta.used_by[0].resource_name, "Index Policy");
+
+        // Rename-only update on unreferenced key-alpha succeeds without bumping version.
+        let renamed_alpha = store
+            .update_secret(
+                &admin,
+                key_alpha.id,
+                UpdateSecretRequest {
+                    name: Some("key-alpha-renamed".to_owned()),
+                    kek_id: None,
+                    pqc_encrypted_secret: None,
+                    reason: "rename unreferenced".to_owned(),
+                },
+            )
+            .await
+            .expect("rename unreferenced key-alpha");
+        assert_eq!(renamed_alpha.name, "key-alpha-renamed");
+        assert_eq!(renamed_alpha.version, key_alpha.version);
+        assert_eq!(renamed_alpha.kek_id, key_alpha.kek_id);
+        assert!(renamed_alpha.used_by.is_empty());
+
+        // Removing v1 clears key-beta from the index so it can now be deleted.
+        {
+            let mut guard = store.write().expect("write lock");
+            assert!(guard.remove_policy_version((policy_id, 1)).is_some());
+            assert!(!guard.policies_by_key_name.contains_key("key-beta"));
+        }
+        let deleted_beta = store
+            .delete_secret(&admin, key_beta.id)
+            .await
+            .expect("delete key-beta after v1 removal");
+        assert!(deleted_beta.deleted);
+    }
+
+    #[tokio::test]
+    async fn indexed_secret_usage_outperforms_full_policy_version_scan_across_mutations() {
+        use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule, TableMode};
+        use std::time::Instant;
+
+        fn full_scan_policy_refs(guard: &StoreInner, key_name: &str) -> Vec<SecretUsageRef> {
+            let mut seen_policies = BTreeSet::new();
+            let mut refs = Vec::new();
+            for ((policy_id, _version), pv) in &guard.policy_versions {
+                if seen_policies.contains(policy_id) {
+                    continue;
+                }
+                let references_key = pv.definition.tables.iter().any(|t| {
+                    t.columns
+                        .iter()
+                        .any(|c| c.key_name.as_deref() == Some(key_name))
+                });
+                if references_key && seen_policies.insert(*policy_id) {
+                    let name = guard
+                        .policies
+                        .get(policy_id)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| policy_id.to_string());
+                    refs.push(SecretUsageRef {
+                        resource_kind: "policy".to_owned(),
+                        resource_id: *policy_id,
+                        resource_name: name,
+                    });
+                }
+            }
+            refs
+        }
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "bench-admin", vec![Role::Admin]).await;
+
+        let mut referenced_keys = Vec::with_capacity(20);
+        for i in 0..20usize {
+            let created = store
+                .create_secret(
+                    &admin,
+                    CreateSecretRequest {
+                        name: format!("bench-ref-key-{i:02}"),
+                        purpose: "tokenization".to_owned(),
+                        kek_id: Some("default".to_owned()),
+                        ciphertext_hex: None,
+                        wrapped_dek_hex: None,
+                        pqc_encrypted_secret: None,
+                    },
+                )
+                .await
+                .expect("create referenced key");
+            referenced_keys.push(created);
+        }
+
+        let rename_target = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "bench-rename-key".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create rename target");
+
+        let rotate_target = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "bench-rotate-key".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create rotate target");
+
+        const ITERS: usize = 10;
+        let mut delete_targets = Vec::with_capacity(ITERS);
+        for i in 0..ITERS {
+            let created = store
+                .create_secret(
+                    &admin,
+                    CreateSecretRequest {
+                        name: format!("bench-delete-key-{i:02}"),
+                        purpose: "tokenization".to_owned(),
+                        kek_id: Some("default".to_owned()),
+                        ciphertext_hex: None,
+                        wrapped_dek_hex: None,
+                        pqc_encrypted_secret: None,
+                    },
+                )
+                .await
+                .expect("create delete target");
+            delete_targets.push(created);
+        }
+
+        // Seed 300 historical policy versions (30 policies x 10 versions, 5 tables x 8 columns each).
+        {
+            let mut guard = store.write().expect("write lock");
+            for p_idx in 0..30usize {
+                let policy_id = Uuid::new_v4();
+                guard.policies.insert(
+                    policy_id,
+                    Policy {
+                        id: policy_id,
+                        name: format!("Bench Policy {p_idx:02}"),
+                        description: String::new(),
+                        connection_id: Uuid::new_v4(),
+                        sink_id: Uuid::new_v4(),
+                        environment: PolicyEnvironment::ProdAnalytics,
+                        target_mode: TargetMode::Lake,
+                        created_by: admin.id(),
+                        created_at: Timestamp::now(),
+                        latest_version: 10,
+                        latest_version_state: Some(PolicyVersionState::Approved),
+                        latest_approved_version: Some(10),
+                        archived_at: None,
+                        archived_by: None,
+                    },
+                );
+                for version in 1..=10u32 {
+                    let tables = (0..5usize)
+                        .map(|t_idx| {
+                            let columns = (0..8usize)
+                                .map(|c_idx| {
+                                    let key_idx = (p_idx + t_idx + c_idx) % referenced_keys.len();
+                                    PolicyColumnRule {
+                                        column: format!("col_{c_idx}"),
+                                        classification: Some(ClassificationLabel::PhiDirect),
+                                        action: ColumnAction::Tokenize,
+                                        entity_type: Some("patient".to_owned()),
+                                        key_name: Some(referenced_keys[key_idx].name.clone()),
+                                        transform_params: None,
+                                        preset_id: None,
+                                    }
+                                })
+                                .collect();
+                            PolicyTableRule {
+                                mode: TableMode::DeIdentify,
+                                schema_name: "dbo".to_owned(),
+                                table_name: format!("table_{t_idx}"),
+                                entity_type: None,
+                                entity_key_column: None,
+                                columns,
+                                rows: Vec::new(),
+                            }
+                        })
+                        .collect();
+                    guard.insert_policy_version(PolicyVersion {
+                        id: Uuid::new_v4(),
+                        policy_id,
+                        version,
+                        state: PolicyVersionState::Approved,
+                        author_id: admin.id(),
+                        author_display_name: None,
+                        author_username: None,
+                        definition: PolicyDefinition {
+                            subsetting: None,
+                            tables,
+                        },
+                        definition_hash: format!("bench-hash-{p_idx}-{version}"),
+                        created_at: Timestamp::now(),
+                        submitted_at: Some(Timestamp::now()),
+                        finalized_at: Some(Timestamp::now()),
+                    });
+                }
+            }
+        }
+
+        // Verify exact parity between indexed lookup and full policy-version scan.
+        {
+            let guard = store.read().expect("read lock");
+            for key in &referenced_keys {
+                assert_eq!(
+                    policy_versions_referencing_key_name(&guard, &key.name),
+                    full_scan_policy_refs(&guard, &key.name),
+                    "indexed policy refs must match full scan for {}",
+                    key.name
+                );
+            }
+            assert!(policy_versions_referencing_key_name(&guard, &rename_target.name).is_empty());
+            assert!(full_scan_policy_refs(&guard, &rename_target.name).is_empty());
+        }
+
+        // Baseline: full policy-version scan across 300 versions for list (1 scan per key),
+        // rename (3 scans before optimization), delete (1 scan), and rotate (1 scan).
+        let baseline_list_start = Instant::now();
+        for _ in 0..ITERS {
+            let guard = store.read().expect("read lock");
+            for stored in guard.secrets.values() {
+                let _ = full_scan_policy_refs(&guard, &stored.meta.name);
+            }
+        }
+        let baseline_list_elapsed = baseline_list_start.elapsed();
+
+        let baseline_update_start = Instant::now();
+        for _ in 0..ITERS {
+            let guard = store.read().expect("read lock");
+            for _ in 0..3 {
+                let _ = full_scan_policy_refs(&guard, &rename_target.name);
+            }
+        }
+        let baseline_update_elapsed = baseline_update_start.elapsed();
+
+        let baseline_delete_start = Instant::now();
+        for item in &delete_targets {
+            let guard = store.read().expect("read lock");
+            let _ = full_scan_policy_refs(&guard, &item.name);
+        }
+        let baseline_delete_elapsed = baseline_delete_start.elapsed();
+
+        let baseline_rotate_start = Instant::now();
+        for _ in 0..ITERS {
+            let guard = store.read().expect("read lock");
+            let _ = full_scan_policy_refs(&guard, &rotate_target.name);
+        }
+        let baseline_rotate_elapsed = baseline_rotate_start.elapsed();
+
+        // Indexed paths: measure real `list_secrets` (read lock only, no audit signing) and
+        // measure the lock-held usage checks performed by `update_secret`, `delete_secret`, and
+        // `rotate_secret` apples-to-apples without debug ML-DSA-65 audit signing overhead.
+        let indexed_list_start = Instant::now();
+        for _ in 0..ITERS {
+            let listed = store.list_secrets().await.expect("list_secrets");
+            assert!(!listed.is_empty());
+        }
+        let indexed_list_elapsed = indexed_list_start.elapsed();
+
+        let indexed_update_start = Instant::now();
+        for _ in 0..ITERS {
+            let guard = store.read().expect("read lock");
+            let refs = policy_versions_referencing_key_name(&guard, &rename_target.name);
+            assert!(refs.is_empty());
+            let used = compute_secret_used_by(&guard, rename_target.id);
+            assert!(used.is_empty());
+        }
+        let indexed_update_elapsed = indexed_update_start.elapsed();
+
+        let indexed_delete_start = Instant::now();
+        for item in &delete_targets {
+            let guard = store.read().expect("read lock");
+            let used = compute_secret_used_by(&guard, item.id);
+            assert!(used.is_empty());
+        }
+        let indexed_delete_elapsed = indexed_delete_start.elapsed();
+
+        let indexed_rotate_start = Instant::now();
+        for _ in 0..ITERS {
+            let guard = store.read().expect("read lock");
+            let used = compute_secret_used_by(&guard, rotate_target.id);
+            assert!(used.is_empty());
+        }
+        let indexed_rotate_elapsed = indexed_rotate_start.elapsed();
+
+        // Exercise the real mutation methods end-to-end against the 300-version store.
+        let updated = store
+            .update_secret(
+                &admin,
+                rename_target.id,
+                UpdateSecretRequest {
+                    name: Some("bench-rename-key-next".to_owned()),
+                    kek_id: None,
+                    pqc_encrypted_secret: None,
+                    reason: "benchmark rename".to_owned(),
+                },
+            )
+            .await
+            .expect("update_secret rename");
+        assert_eq!(updated.name, "bench-rename-key-next");
+        assert!(updated.used_by.is_empty());
+
+        let deleted = store
+            .delete_secret(&admin, delete_targets[0].id)
+            .await
+            .expect("delete_secret");
+        assert!(deleted.deleted);
+
+        let rotated = store
+            .rotate_secret(
+                &admin,
+                rotate_target.id,
+                RotateSecretRequest {
+                    kek_id: "kek-v2".to_owned(),
+                    reason: "benchmark rotate".to_owned(),
+                },
+            )
+            .await
+            .expect("rotate_secret");
+        assert_eq!(rotated.kek_id, "kek-v2");
+        assert!(rotated.used_by.is_empty());
+
+        eprintln!(
+            "300 policy versions ({ITERS} iters): \
+             list baseline={baseline_list_elapsed:?} vs indexed={indexed_list_elapsed:?}; \
+             update baseline={baseline_update_elapsed:?} vs indexed={indexed_update_elapsed:?}; \
+             delete baseline={baseline_delete_elapsed:?} vs indexed={indexed_delete_elapsed:?}; \
+             rotate baseline={baseline_rotate_elapsed:?} vs indexed={indexed_rotate_elapsed:?}"
+        );
+
+        assert!(
+            indexed_list_elapsed < baseline_list_elapsed,
+            "expected indexed list_secrets ({indexed_list_elapsed:?}) < full scan ({baseline_list_elapsed:?})"
+        );
+        assert!(
+            indexed_update_elapsed < baseline_update_elapsed,
+            "expected indexed update_secret usage check ({indexed_update_elapsed:?}) < full scan ({baseline_update_elapsed:?})"
+        );
+        assert!(
+            indexed_delete_elapsed < baseline_delete_elapsed,
+            "expected indexed delete_secret usage check ({indexed_delete_elapsed:?}) < full scan ({baseline_delete_elapsed:?})"
+        );
+        assert!(
+            indexed_rotate_elapsed < baseline_rotate_elapsed,
+            "expected indexed rotate_secret usage check ({indexed_rotate_elapsed:?}) < full scan ({baseline_rotate_elapsed:?})"
         );
     }
 
@@ -30665,7 +31306,7 @@ mod tests {
             })
             .await
             .expect("bootstrap admin");
-        let admin_auth = AuthUser { profile: admin };
+        let admin_auth = AuthUser::interactive(admin);
 
         // Single-admin bootstrap has no active Approver.
         let r0 = store.governance_readiness().await.expect("readiness 0");
@@ -31106,8 +31747,8 @@ mod tests {
                         },
                         PostJobScriptInput {
                             id: None,
-                            name: "Grant read roles".to_owned(),
-                            sql: "GRANT SELECT ON analytics.* TO bi_readers;".to_owned(),
+                            name: "Optimize orders table".to_owned(),
+                            sql: "OPTIMIZE TABLE analytics.orders FINAL;".to_owned(),
                             enabled: false,
                             timeout_secs: 60,
                             on_failure: PostJobFailurePolicy::WarnContinue,
@@ -31319,6 +31960,205 @@ mod tests {
                 "audit metadata must not leak SQL bodies or credentials: {serialized}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn clickhouse_post_job_scripts_reject_dangerous_sql_on_create_and_update() {
+        let store = InMemoryStore::new();
+        let operator = mk_fast_user(&store, "op-ch-sqli", vec![Role::Operator]).await;
+        let steward = mk_fast_user(&store, "steward-ch-sqli", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "approver-ch-sqli", vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &operator,
+                CreateConnectionRequest {
+                    name: "ch-sqli-src".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({ "host": "localhost", "port": 5432 }),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let ch_sink = store
+            .create_sink(
+                &operator,
+                CreateSinkRequest {
+                    name: "ch-sqli-sink".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({ "endpoint": "http://localhost:8123", "database": "analytics" }),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create clickhouse sink");
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "ch-sqli-policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: ch_sink.id,
+                    description: "ch sqli guard test policy".to_owned(),
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("create policy");
+        let pv = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_single_col_policy_def(
+                        "public",
+                        "orders",
+                        "id",
+                        Some(ClassificationLabel::Public),
+                        ColumnAction::Keep,
+                    ),
+                },
+            )
+            .await
+            .expect("create policy version");
+        store
+            .submit_policy_version(&steward, policy.id, pv.version)
+            .await
+            .expect("submit policy version");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "ok".to_owned(),
+                },
+            )
+            .await
+            .expect("approve policy version");
+
+        // 1. Dangerous scripts must be rejected on create_pipeline with Validation (HTTP 422).
+        let dangerous_scripts = [
+            "SELECT 'unbak_clickhouse_marker'; DROP TABLE IF EXISTS unbak_nonexistent_marker_tbl; SELECT * FROM url('http://127.0.0.1:1/unbak-marker', 'RawBLOB');",
+            "DROP TABLE IF EXISTS analytics.orders;",
+            "SYSTEM REFRESH VIEW other_db.mv_orders;",
+            "GRANT SELECT ON analytics.* TO bi_readers;",
+            "SELECT * FROM s3('https://example.invalid/data.parquet');",
+            "SELECT * FROM remote('127.0.0.1:9000', 'system', 'tables');",
+            "SELECT * FROM file('/etc/passwd', 'LineAsString');",
+            "/* bypass */ SELECT * FROM `url` ('http://127.0.0.1:1/marker', 'RawBLOB');",
+        ];
+        for (idx, sql) in dangerous_scripts.iter().enumerate() {
+            let err = store
+                .create_pipeline(
+                    &operator,
+                    CreatePipelineRequest {
+                        name: format!("ch-sqli-bad-{idx}"),
+                        connection_id: conn.id,
+                        sink_id: ch_sink.id,
+                        policy_id: policy.id,
+                        policy_version: pv.version,
+                        target_mode: TargetMode::Raw,
+                        drift_policy: Some(DriftPolicy::Warn),
+                        schedule_cron: None,
+                        schedule_timezone: None,
+                        retry_max_attempts: None,
+                        retry_initial_delay_secs: None,
+                        retry_max_delay_secs: None,
+                        retry_backoff_multiplier: None,
+                        post_job_scripts: vec![PostJobScriptInput {
+                            id: None,
+                            name: "Bad Script".to_owned(),
+                            sql: (*sql).to_owned(),
+                            enabled: true,
+                            timeout_secs: 60,
+                            on_failure: PostJobFailurePolicy::FailRun,
+                        }],
+                    },
+                )
+                .await
+                .expect_err(&format!("expected create_pipeline rejection for: {sql}"));
+            assert!(
+                matches!(err, ServerError::Validation(_)),
+                "expected Validation (HTTP 422) for `{sql}`, got: {err:?}"
+            );
+            assert_eq!(
+                err.status_code(),
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+
+        // 2. Pipelines without post_job_scripts remain unaffected.
+        let pipeline = store
+            .create_pipeline(
+                &operator,
+                CreatePipelineRequest {
+                    name: "ch-sqli-clean".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: ch_sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    post_job_scripts: Vec::new(),
+                },
+            )
+            .await
+            .expect("create clean pipeline without post-job scripts");
+
+        // 3. Dangerous scripts must also be rejected on update_pipeline (PATCH /api/pipelines/{id}),
+        //    even when marked enabled = false.
+        let patch_err = store
+            .update_pipeline(
+                &operator,
+                pipeline.id,
+                UpdatePipelineRequest {
+                    post_job_scripts: Some(vec![PostJobScriptInput {
+                        id: None,
+                        name: "Disabled Evil".to_owned(),
+                        sql: "DROP TABLE IF EXISTS analytics.orders;".to_owned(),
+                        enabled: false,
+                        timeout_secs: 60,
+                        on_failure: PostJobFailurePolicy::FailRun,
+                    }]),
+                    ..UpdatePipelineRequest::default()
+                },
+            )
+            .await
+            .expect_err("PATCH with dangerous disabled script must fail");
+        assert!(matches!(patch_err, ServerError::Validation(_)));
+
+        // 4. Valid allowlisted ClickHouse maintenance SQL succeeds on update_pipeline.
+        let updated = store
+            .update_pipeline(
+                &operator,
+                pipeline.id,
+                UpdatePipelineRequest {
+                    post_job_scripts: Some(vec![PostJobScriptInput {
+                        id: None,
+                        name: "Refresh Views".to_owned(),
+                        sql: "SYSTEM REFRESH VIEW analytics.mv_orders; OPTIMIZE TABLE analytics.orders FINAL;".to_owned(),
+                        enabled: true,
+                        timeout_secs: 60,
+                        on_failure: PostJobFailurePolicy::FailRun,
+                    }]),
+                    ..UpdatePipelineRequest::default()
+                },
+            )
+            .await
+            .expect("PATCH with allowlisted ClickHouse SQL succeeds");
+        assert_eq!(updated.post_job_scripts.len(), 1);
     }
 
     #[test]
@@ -32673,5 +33513,75 @@ mod tests {
                     .max(std::time::Duration::from_millis(5)),
             "expected 50x policy column growth not to cause linear slowdown: small={small_elapsed:?}, large={large_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn validate_and_normalize_post_job_scripts_rejects_dot_commands_and_unsafe_sql() {
+        let iceberg_sink = SinkRecord {
+            id: Uuid::new_v4(),
+            name: "duckdb-test-sink".to_owned(),
+            kind: "iceberg".to_owned(),
+            object_store_url: Some("file:///tmp/synthetic-warehouse".to_owned()),
+            config: json!({}),
+            secret_id: None,
+            ssh_tunnel_secret_id: None,
+            created_by: None,
+            created_at: Timestamp::now(),
+            is_sample: false,
+        };
+        let disallowed = [
+            ".shell touch /tmp/pwn\nSELECT 1;",
+            "  .system whoami",
+            "\t.read /etc/passwd",
+            "COPY (SELECT 1) TO '/tmp/leak.csv';",
+            "INSTALL httpfs;",
+            "LOAD httpfs;",
+            "SET enable_external_access = true;",
+            "PRAGMA database_list;",
+            "ATTACH '/tmp/evil.db' AS evil;",
+            "EXPORT DATABASE '/tmp/dump';",
+        ];
+
+        for sql in disallowed {
+            let err = validate_and_normalize_post_job_scripts(
+                &[PostJobScriptInput {
+                    id: None,
+                    name: "unsafe-script".to_owned(),
+                    sql: sql.to_owned(),
+                    enabled: true,
+                    timeout_secs: 30,
+                    on_failure: PostJobFailurePolicy::FailRun,
+                }],
+                &iceberg_sink,
+            )
+            .expect_err("unsafe post-job script must fail validation");
+            assert!(
+                matches!(err, ServerError::Validation(_)),
+                "expected ServerError::Validation for `{sql}`, got: {err:?}"
+            );
+        }
+
+        let allowed = [
+            "SELECT count(*) FROM dbo_orders;",
+            "WITH totals AS (SELECT count(*) AS n FROM dbo_orders) SELECT * FROM totals;",
+            "DESCRIBE dbo_orders;",
+            "EXPLAIN SELECT count(*) FROM dbo_orders;",
+        ];
+        for sql in allowed {
+            let normalized = validate_and_normalize_post_job_scripts(
+                &[PostJobScriptInput {
+                    id: None,
+                    name: "safe-script".to_owned(),
+                    sql: sql.to_owned(),
+                    enabled: true,
+                    timeout_secs: 30,
+                    on_failure: PostJobFailurePolicy::FailRun,
+                }],
+                &iceberg_sink,
+            )
+            .expect("safe post-job script must pass validation");
+            assert_eq!(normalized.len(), 1);
+            assert_eq!(normalized[0].sql, sql);
+        }
     }
 }
