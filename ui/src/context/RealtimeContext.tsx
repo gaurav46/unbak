@@ -8,7 +8,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import { getBearerToken } from '../api/client';
 import type { RealtimeEvent } from '../api/types';
 import { RealtimeClient, type RealtimeClientOptions } from '../lib/realtime/client';
@@ -97,13 +97,6 @@ export const RealtimeConnectionContext = createContext<RealtimeConnectionContext
 export const RealtimeFeedContext = createContext<RealtimeFeedContextValue | null>(null);
 export const RealtimeToastsContext = createContext<RealtimeToastsContextValue | null>(null);
 export const RealtimeActionsContext = createContext<RealtimeActionsContextValue | null>(null);
-
-/** Invalidate the exact React Query caches affected by a server-pushed {@link RealtimeEvent}. */
-export function applyRealtimeEventToCache(queryClient: QueryClient, event: RealtimeEvent): void {
-  for (const target of resolveRealtimeInvalidations(event)) {
-    void queryClient.invalidateQueries(target.filter);
-  }
-}
 
 interface RealtimeProviderProps {
   children: ReactNode;

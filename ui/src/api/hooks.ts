@@ -33,7 +33,6 @@ import type {
   CreateTransformPresetRequest,
   CreateUserRequest,
   PipelineScheduleStatus,
-  Policy,
   PolicyDefinition,
   PolicyExport,
   PolicyPreviewRequest,
@@ -794,25 +793,6 @@ export function usePolicyPrivacySummary(
 
 export type { ApprovalQueueEntry };
 
-/**
- * Resolve the default baseline version for an approval queue diff.
- * Prefers `policy.latest_approved_version` when it exists and is strictly less than
- * `policy.latest_version`; otherwise falls back to `latest_version - 1` (or `null` for v1).
- */
-export function resolveApprovalBaselineVersion(policy: Policy): {
-  version: number | null;
-  isApproved: boolean;
-} {
-  const approved = policy.latest_approved_version;
-  if (approved != null && approved > 0 && approved < policy.latest_version) {
-    return { version: approved, isApproved: true };
-  }
-  if (policy.latest_version > 1) {
-    return { version: policy.latest_version - 1, isApproved: false };
-  }
-  return { version: null, isApproved: false };
-}
-
 export interface UseApprovalQueueOptions {
   showAll?: boolean;
   includePolicyIds?: ReadonlySet<string>;
@@ -1070,7 +1050,10 @@ export function isRunActive(run: Pick<Run, 'status'>): boolean {
 
 let runPollIntervalMs = 2000;
 
-/** Tests shorten the poll interval instead of waiting on real time. */
+/**
+ * Tests shorten the poll interval instead of waiting on real time.
+ * @testOnly
+ */
 export function setRunPollIntervalMs(ms: number): void {
   runPollIntervalMs = ms;
 }
@@ -1221,7 +1204,7 @@ export function useDownloadRunLogs() {
 // Post-Quantum Cryptography, Users, Roles, Permissions & Audit Log
 // ---------------------------------------------------------------------------------------------
 
-export { usePqcKeys, type UsePqcKeysOptions } from './pqcKeys';
+export { usePqcKeys } from './pqcKeys';
 
 export function useRotatePqcKeys() {
   const queryClient = useQueryClient();

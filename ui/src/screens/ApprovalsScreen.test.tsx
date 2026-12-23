@@ -3,7 +3,6 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
-import { resolveApprovalBaselineVersion } from '../api/hooks';
 import type { Policy } from '../api/types';
 import { POLICY_CLINICAL } from '../mocks/data';
 import { server } from '../mocks/server';
@@ -912,42 +911,6 @@ describe('ApprovalsScreen', () => {
     ).toBeInTheDocument();
     expect(within(card).getByRole('table')).toBeInTheDocument();
     expect(within(card).getByText(/generalize/i)).toBeInTheDocument();
-  });
-
-  it('resolves approval baseline with fallback when latest_approved_version is omitted', () => {
-    const base: Policy = {
-      id: POLICY_CLINICAL,
-      name: 'Test',
-      description: '',
-      environment: 'lower-env',
-      target_mode: 'raw',
-      connection_id: 'c1',
-      sink_id: 's1',
-      latest_version: 3,
-      latest_version_state: 'in_review',
-      created_by: 'u1',
-      created_at: '2026-11-10T09:00:00Z',
-    };
-    expect(resolveApprovalBaselineVersion({ ...base, latest_approved_version: 1 })).toEqual({
-      version: 1,
-      isApproved: true,
-    });
-    expect(resolveApprovalBaselineVersion({ ...base, latest_approved_version: undefined })).toEqual(
-      {
-        version: 2,
-        isApproved: false,
-      },
-    );
-    expect(resolveApprovalBaselineVersion({ ...base, latest_approved_version: null })).toEqual({
-      version: 2,
-      isApproved: false,
-    });
-    expect(
-      resolveApprovalBaselineVersion({ ...base, latest_version: 1, latest_approved_version: null }),
-    ).toEqual({
-      version: null,
-      isApproved: false,
-    });
   });
 
   it('switches to Full policy tab and opens ColumnPreviewDrawer from both tabs with focus restoration', async () => {
