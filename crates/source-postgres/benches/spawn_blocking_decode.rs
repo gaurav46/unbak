@@ -146,16 +146,15 @@ fn streaming_partition(meta: &TableMeta) -> Partition {
     )
 }
 
-async fn run_benchmark() {
+async fn run_benchmark_case(chunk_bytes: usize) {
     const PARTITIONS: usize = 4;
     const ROWS_PER_PARTITION: usize = 8_192;
     const PAYLOAD_BYTES: usize = 1024;
-    const CHUNK_BYTES: usize = 512 * 1024;
     const BUDGET_BYTES: usize = 8 * 1024 * 1024;
 
     let (meta, wire) = synthetic_table_and_wire(ROWS_PER_PARTITION, PAYLOAD_BYTES);
     let wire_len = wire.len();
-    let backend = Arc::new(RawChunkBackend::new(meta.clone(), wire, CHUNK_BYTES));
+    let backend = Arc::new(RawChunkBackend::new(meta.clone(), wire, chunk_bytes));
     let source = Arc::new(PostgresSource::new(backend).with_config(PostgresConfig {
         target_partitions: 1,
         target_batch_bytes: 512 * 1024,
@@ -165,7 +164,7 @@ async fn run_benchmark() {
 
     let budget = Arc::new(ByteBudget::new(BUDGET_BYTES).expect("budget"));
     let ctx = Ctx::new(
-        RunId::new("pg-bench-spawn-blocking"),
+        RunId::new(format!("pg-bench-spawn-blocking-{chunk_bytes}")),
         Arc::clone(&budget),
         CancellationToken::new(),
     );
@@ -218,9 +217,10 @@ async fn run_benchmark() {
     let stats = budget.stats();
 
     println!(
-        "[pgcopy-spawn-blocking-bench] partitions={PARTITIONS} total_mib={total_mib:.2} \
-         elapsed={elapsed:?} throughput={throughput:.1} MiB/s | timer_ticks={} \
-         max_poll_lag={max_lag:?} p99_poll_lag={p99_lag:?} | peak_budget={} in_use={}",
+        "[pgcopy-spawn-blocking-bench] chunk_bytes={chunk_bytes} partitions={PARTITIONS} \
+         total_mib={total_mib:.2} elapsed={elapsed:?} throughput={throughput:.1} MiB/s | \
+         timer_ticks={} max_poll_lag={max_lag:?} p99_poll_lag={p99_lag:?} | \
+         peak_budget={} in_use={}",
         lags.len(),
         stats.peak_in_use,
         stats.in_use
@@ -229,6 +229,12 @@ async fn run_benchmark() {
     assert_eq!(total_rows, PARTITIONS * ROWS_PER_PARTITION);
     assert!(stats.peak_in_use <= BUDGET_BYTES);
     assert_eq!(stats.in_use, 0);
+}
+
+async fn run_benchmark() {
+    for chunk_bytes in [512 * 1024, 64 * 1024, 16 * 1024] {
+        run_benchmark_case(chunk_bytes).await;
+    }
 }
 
 fn main() {

@@ -16,10 +16,7 @@
 use crate::error::{BakError, BakResult};
 use crate::page::{PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageType};
 use crate::record::VarColumnSlice;
-use crate::record_cd::{
-    CdColumnValue, CdRecordScratch, ParsedCdRecord, ParsedCdRecordRef, parse_cd_record,
-    parse_cd_record_into, parse_cd_record_page,
-};
+use crate::record_cd::{CdColumnValue, CdRecordScratch, ParsedCdRecordRef, parse_cd_record_into};
 
 /// `PageHeader::flag_bits` bit 14 (`0x4000`): marks a `PAGE`-compressed data page whose slot 0
 /// holds the Compression Information (`CI`) structure.
@@ -212,20 +209,6 @@ pub struct PageCompressionInfoRef<'a, 's> {
     dictionary: Option<PageDictionary<'a>>,
 }
 
-/// Parsed SQL Server `PAGE` Compression Information (`CI`) structure stored at slot 0 of a
-/// `PAGE`-compressed data page.
-///
-/// For per-page hot loops, prefer [`Self::parse_into`] or [`Self::parse_ci_bytes_into`] with a
-/// reusable [`CdRecordScratch`] to avoid per-page anchor `Vec<u16>` allocations.
-#[derive(Debug, Clone)]
-pub struct PageCompressionInfo<'a> {
-    file_id: i16,
-    page_id: i32,
-    page_mod_count: u16,
-    anchor: Option<ParsedCdRecord<'a>>,
-    dictionary: Option<PageDictionary<'a>>,
-}
-
 struct ParsedCiParts<'a> {
     page_mod_count: u16,
     anchor_slice: Option<&'a [u8]>,
@@ -373,17 +356,7 @@ fn extract_page_ci_slot0<'a>(page: &Page<'a>) -> BakResult<(&'a [u8], i16, i32)>
     Ok((slot0, hdr.file_id, hdr.page_id))
 }
 
-impl<'a> PageCompressionInfo<'a> {
-    /// Parse the `CI` structure from slot 0 of a `PAGE`-compressed [`Page`].
-    ///
-    /// # Errors
-    /// Returns [`BakError::InvalidPage`] if `page` is not marked `PAGE`-compressed, slot 0 is
-    /// missing, or the CI header / Anchor Record / Page Dictionary is malformed.
-    pub fn parse(page: &Page<'a>, bit_columns: &'a [bool]) -> BakResult<Self> {
-        let (slot0, file_id, page_id) = extract_page_ci_slot0(page)?;
-        Self::parse_ci_bytes(slot0, bit_columns, file_id, page_id)
-    }
-
+impl<'a, 's> PageCompressionInfoRef<'a, 's> {
     /// Parse the `CI` structure from slot 0 of a `PAGE`-compressed [`Page`], storing Anchor Record
     /// column offsets in a caller-owned `anchor_scratch` buffer and optionally bounding Anchor
     /// Record nibble decoding to `max_col_idx`.
@@ -392,12 +365,12 @@ impl<'a> PageCompressionInfo<'a> {
     /// Returns [`BakError::InvalidPage`] or [`BakError::InvalidRecord`] if `page` is not marked
     /// `PAGE`-compressed, slot 0 is missing, or the CI header / Anchor Record / Page Dictionary is
     /// malformed.
-    pub fn parse_into<'s>(
+    pub fn parse_into(
         page: &Page<'a>,
         bit_columns: &'a [bool],
         max_col_idx: Option<usize>,
         anchor_scratch: &'s mut CdRecordScratch,
-    ) -> BakResult<PageCompressionInfoRef<'a, 's>> {
+    ) -> BakResult<Self> {
         let (slot0, file_id, page_id) = extract_page_ci_slot0(page)?;
         Self::parse_ci_bytes_into(
             slot0,
@@ -409,41 +382,6 @@ impl<'a> PageCompressionInfo<'a> {
         )
     }
 
-    /// Parse a raw Compression Information (`CI`) byte slice directly (useful for unit tests and
-    /// fuzzing).
-    ///
-    /// # Errors
-    /// Returns [`BakError::InvalidPage`] or [`BakError::InvalidRecord`] if the CI header, anchor
-    /// record, or dictionary is truncated, overlapping, or malformed.
-    pub fn parse_ci_bytes(
-        ci_slice: &'a [u8],
-        bit_columns: &'a [bool],
-        file_id: i16,
-        page_id: i32,
-    ) -> BakResult<Self> {
-        let parts = parse_ci_parts(ci_slice, file_id, page_id)?;
-        let anchor = if let Some(anchor_slice) = parts.anchor_slice {
-            // Parse anchor with `allow_page_symbols = false` so recursive 0xB is forbidden!
-            Some(parse_cd_record(
-                anchor_slice,
-                bit_columns,
-                file_id,
-                page_id,
-                0,
-            )?)
-        } else {
-            None
-        };
-
-        Ok(Self {
-            file_id,
-            page_id,
-            page_mod_count: parts.page_mod_count,
-            anchor,
-            dictionary: parts.dictionary,
-        })
-    }
-
     /// Parse a raw Compression Information (`CI`) byte slice into a borrowed
     /// [`PageCompressionInfoRef`], storing Anchor Record column offsets in `anchor_scratch` and
     /// optionally bounding Anchor Record nibble decoding to `max_col_idx`.
@@ -451,14 +389,14 @@ impl<'a> PageCompressionInfo<'a> {
     /// # Errors
     /// Returns [`BakError::InvalidPage`] or [`BakError::InvalidRecord`] if the CI header, anchor
     /// record, or dictionary is truncated, overlapping, or malformed.
-    pub fn parse_ci_bytes_into<'s>(
+    pub fn parse_ci_bytes_into(
         ci_slice: &'a [u8],
         bit_columns: &'a [bool],
         file_id: i16,
         page_id: i32,
         max_col_idx: Option<usize>,
         anchor_scratch: &'s mut CdRecordScratch,
-    ) -> BakResult<PageCompressionInfoRef<'a, 's>> {
+    ) -> BakResult<Self> {
         let parts = parse_ci_parts(ci_slice, file_id, page_id)?;
         let anchor = if let Some(anchor_slice) = parts.anchor_slice {
             // Parse anchor with `allow_page_symbols = false` so recursive 0xB is forbidden!
@@ -475,7 +413,7 @@ impl<'a> PageCompressionInfo<'a> {
             None
         };
 
-        Ok(PageCompressionInfoRef {
+        Ok(Self {
             file_id,
             page_id,
             page_mod_count: parts.page_mod_count,
@@ -484,65 +422,6 @@ impl<'a> PageCompressionInfo<'a> {
         })
     }
 
-    /// Borrow this CI structure as a zero-copy [`PageCompressionInfoRef`].
-    #[must_use]
-    #[inline]
-    pub fn as_ref(&self) -> PageCompressionInfoRef<'a, '_> {
-        PageCompressionInfoRef {
-            file_id: self.file_id,
-            page_id: self.page_id,
-            page_mod_count: self.page_mod_count,
-            anchor: self.anchor.as_ref().map(ParsedCdRecord::as_ref),
-            dictionary: self.dictionary,
-        }
-    }
-
-    /// Page modification counter from the CI header (`page_mod_count`).
-    #[must_use]
-    pub const fn page_mod_count(&self) -> u16 {
-        self.page_mod_count
-    }
-
-    /// Borrow the parsed Anchor Record, if present.
-    #[must_use]
-    pub fn anchor(&self) -> Option<&ParsedCdRecord<'a>> {
-        self.anchor.as_ref()
-    }
-
-    /// Borrow the parsed Page Dictionary, if present.
-    #[must_use]
-    pub fn dictionary(&self) -> Option<&PageDictionary<'a>> {
-        self.dictionary.as_ref()
-    }
-
-    /// Borrow the raw CD byte slice of column `col_idx` from the Anchor Record (for prefix
-    /// matching).
-    ///
-    /// # Errors
-    /// Returns [`BakError::InvalidPage`] if no anchor record is present or the anchor column is
-    /// complex/non-byte-sliceable.
-    pub fn anchor_column_bytes(&self, col_idx: usize) -> BakResult<&'a [u8]> {
-        self.as_ref().anchor_column_bytes(col_idx)
-    }
-
-    /// Resolve a `0xB` (`PageSymbol`) token for column `col_idx` into `out`, returning the
-    /// reconstructed logical CD wire bytes.
-    ///
-    /// # Errors
-    /// Returns [`BakError::InvalidPage`] or [`BakError::DecompressionBomb`] if the symbol token is
-    /// malformed, references a missing dictionary/anchor entry, or exceeds
-    /// [`MAX_PAGE_EXPANDED_COLUMN_BYTES`].
-    pub fn resolve_symbol<'out>(
-        &self,
-        col_idx: usize,
-        symbol_token: &[u8],
-        out: &'out mut Vec<u8>,
-    ) -> BakResult<&'out [u8]> {
-        self.as_ref().resolve_symbol(col_idx, symbol_token, out)
-    }
-}
-
-impl<'a, 's> PageCompressionInfoRef<'a, 's> {
     /// Page modification counter from the CI header (`page_mod_count`).
     #[must_use]
     pub const fn page_mod_count(&self) -> u16 {
@@ -755,22 +634,6 @@ pub enum ResolvedPageColumn<'a> {
     Complex(VarColumnSlice<'a>),
 }
 
-/// Resolve a single projected column `col_idx` of a `PAGE`-compressed CD `record` against `ci`,
-/// writing any prefix-expanded or dictionary-resolved payload into `scratch`.
-///
-/// Unselected columns are never touched or expanded (ADR 0006).
-///
-/// # Errors
-/// Returns [`BakError`] if the CD record or `0xB` page symbol is malformed.
-pub fn resolve_page_cd_column<'a>(
-    record: &ParsedCdRecord<'a>,
-    ci: &PageCompressionInfo<'a>,
-    col_idx: usize,
-    scratch: &'a mut Vec<u8>,
-) -> BakResult<ResolvedPageColumn<'a>> {
-    resolve_page_cd_column_ref(record.as_ref(), ci.as_ref(), col_idx, scratch)
-}
-
 /// Resolve a single projected column `col_idx` of a borrowed `PAGE`-compressed CD `record`
 /// against a borrowed [`PageCompressionInfoRef`], writing any prefix-expanded or
 /// dictionary-resolved payload into `scratch`.
@@ -802,23 +665,6 @@ pub fn resolve_page_cd_column_ref<'a>(
             Ok(ResolvedPageColumn::Bytes(expanded))
         }
     }
-}
-
-/// Convenience helper: parse a `PAGE`-compressed data slot (`slot >= 1`) on `page`.
-///
-/// # Errors
-/// Returns [`BakError`] if the slot is out of bounds or not a valid CD record.
-pub fn parse_page_data_slot<'a>(
-    page: &Page<'a>,
-    slot: u16,
-    bit_columns: &'a [bool],
-) -> BakResult<Option<ParsedCdRecord<'a>>> {
-    let hdr = page.header();
-    let Some(slice) = page.record_slice(slot)? else {
-        return Ok(None);
-    };
-    let rec = parse_cd_record_page(slice, bit_columns, hdr.file_id, hdr.page_id, slot)?;
-    Ok(Some(rec))
 }
 
 /// Build a valid Compression Information (`CI`) byte payload from an optional Anchor CD record
@@ -919,7 +765,9 @@ mod tests {
     use super::*;
     use crate::arrow_builder::ProjectedBatchBuilder;
     use crate::catalog::PhysicalColumn;
-    use crate::record_cd::{CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, decode_cd_int};
+    use crate::record_cd::{
+        CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, decode_cd_int, parse_cd_record_page_into,
+    };
 
     fn pack_nibbles(nibbles: &[u8]) -> Vec<u8> {
         let mut out = vec![0u8; nibbles.len().div_ceil(2)];
@@ -1097,38 +945,50 @@ mod tests {
         assert!(is_page_compressed(&page));
 
         let bit_mask = [false; 4];
-        let ci = PageCompressionInfo::parse(&page, &bit_mask).expect("parse CI");
+        let mut anchor_scratch = CdRecordScratch::new();
+        let ci = PageCompressionInfoRef::parse_into(&page, &bit_mask, None, &mut anchor_scratch)
+            .expect("parse CI");
         assert_eq!(ci.page_mod_count(), 7);
         assert_eq!(ci.dictionary().expect("dict").len(), 3);
 
         // Direct column-level verification on Row 1.
-        let r1 = parse_page_data_slot(&page, 1, &bit_mask)
-            .expect("slot 1")
-            .expect("present");
+        let mut row_scratch = CdRecordScratch::new();
+        let hdr = page.header();
+        let r1_slice = page.record_slice(1).expect("slot 1").expect("present");
+        let r1 = parse_cd_record_page_into(
+            r1_slice,
+            &bit_mask,
+            hdr.file_id,
+            hdr.page_id,
+            1,
+            None,
+            &mut row_scratch,
+        )
+        .expect("parse slot 1");
         let mut scratch = Vec::new();
         let ResolvedPageColumn::Bytes(id_b) =
-            resolve_page_cd_column(&r1, &ci, 0, &mut scratch).expect("c0")
+            resolve_page_cd_column_ref(r1, ci, 0, &mut scratch).expect("c0")
         else {
             panic!("expected bytes");
         };
         assert_eq!(decode_cd_int(id_b, "id").expect("int"), 1001);
 
         let ResolvedPageColumn::Bytes(mrn_b) =
-            resolve_page_cd_column(&r1, &ci, 1, &mut scratch).expect("c1")
+            resolve_page_cd_column_ref(r1, ci, 1, &mut scratch).expect("c1")
         else {
             panic!("expected bytes");
         };
         assert_eq!(mrn_b, b"SYNTH-MRN-2026-0042");
 
         let ResolvedPageColumn::Bytes(dept_b) =
-            resolve_page_cd_column(&r1, &ci, 2, &mut scratch).expect("c2")
+            resolve_page_cd_column_ref(r1, ci, 2, &mut scratch).expect("c2")
         else {
             panic!("expected bytes");
         };
         assert_eq!(dept_b, b"CARDIOLOGY");
 
         let ResolvedPageColumn::Bytes(note_b) =
-            resolve_page_cd_column(&r1, &ci, 3, &mut scratch).expect("c3")
+            resolve_page_cd_column_ref(r1, ci, 3, &mut scratch).expect("c3")
         else {
             panic!("expected bytes");
         };
@@ -1206,11 +1066,19 @@ mod tests {
 
         let mut builder = ProjectedBatchBuilder::new(schema, &cols).expect("builder");
         for slot in 1..=2u16 {
-            let rec = parse_page_data_slot(&page, slot, &bit_mask)
-                .expect("slot")
-                .expect("present");
+            let slice = page.record_slice(slot).expect("slot").expect("present");
+            let rec = parse_cd_record_page_into(
+                slice,
+                &bit_mask,
+                hdr.file_id,
+                hdr.page_id,
+                slot,
+                None,
+                &mut row_scratch,
+            )
+            .expect("parse slot");
             builder
-                .append_page_cd_record_with_lob(&rec, &ci, None, 1024, None)
+                .append_page_cd_record_ref_with_lob(rec, ci, None, 1024, None)
                 .expect("append page cd");
         }
         let batch = builder.finish_batch().expect("finish batch");
@@ -1248,9 +1116,17 @@ mod tests {
 
     #[test]
     fn rejects_corrupt_ci_out_of_bounds_dict_and_prefix_overflow() {
+        let mut anchor_scratch = CdRecordScratch::new();
         // 1. Bad CI tag rejected.
         assert!(matches!(
-            PageCompressionInfo::parse_ci_bytes(&[0x05; 16], &[], 1, 1),
+            PageCompressionInfoRef::parse_ci_bytes_into(
+                &[0x05; 16],
+                &[],
+                1,
+                1,
+                None,
+                &mut anchor_scratch
+            ),
             Err(BakError::InvalidPage { .. })
         ));
 
@@ -1268,7 +1144,15 @@ mod tests {
         // 3. Prefix length exceeding anchor length & out-of-range dict index fail closed.
         let anchor_cd = craft_cd_record(&[0x4], b"ABC", &[]);
         let ci_bytes = build_ci_bytes(Some(&anchor_cd), &[b"DICT0"], 1).expect("ci");
-        let ci = PageCompressionInfo::parse_ci_bytes(&ci_bytes, &[false], 1, 1).expect("parse");
+        let ci = PageCompressionInfoRef::parse_ci_bytes_into(
+            &ci_bytes,
+            &[false],
+            1,
+            1,
+            None,
+            &mut anchor_scratch,
+        )
+        .expect("parse");
 
         let mut scratch = Vec::new();
         // Prefix length 99 > anchor len 3
@@ -1289,7 +1173,14 @@ mod tests {
         let rec_anchor = craft_cd_record(&[0xb], &[], &[&[PAGE_SYM_COMPACT_DICT_BIT]]);
         let bad_ci = build_ci_bytes(Some(&rec_anchor), &[b"X"], 1).expect("ci");
         assert!(matches!(
-            PageCompressionInfo::parse_ci_bytes(&bad_ci, &[false], 1, 1),
+            PageCompressionInfoRef::parse_ci_bytes_into(
+                &bad_ci,
+                &[false],
+                1,
+                1,
+                None,
+                &mut anchor_scratch
+            ),
             Err(BakError::UnsupportedFeature { .. })
         ));
 
@@ -1298,7 +1189,14 @@ mod tests {
         // Point dict_offset right inside the anchor region (`anchor_offset = 13`).
         overlap_ci[9..11].copy_from_slice(&14u16.to_le_bytes());
         assert!(matches!(
-            PageCompressionInfo::parse_ci_bytes(&overlap_ci, &[false], 1, 1),
+            PageCompressionInfoRef::parse_ci_bytes_into(
+                &overlap_ci,
+                &[false],
+                1,
+                1,
+                None,
+                &mut anchor_scratch
+            ),
             Err(BakError::InvalidPage {
                 detail: "CI anchor and dictionary regions overlap",
                 ..

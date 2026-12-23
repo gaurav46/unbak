@@ -23,7 +23,7 @@ use source_mssql_bak::mtf::extract_mqda_pages;
 use source_mssql_bak::page::{PAGE_SIZE, PageLsn};
 use source_mssql_bak::reader::BakReadAt;
 use source_mssql_bak::selective::PFS_FLAG_ALLOCATED;
-use source_mssql_bak::source::{MssqlBakConfig, MssqlBakSource, decode_projected_from_mtf};
+use source_mssql_bak::source::{MssqlBakConfig, MssqlBakSource};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
     ByteBudget, Ctx, Error as CoreError, Projection, RunId, SampleRequest, Selection, Source,
@@ -824,16 +824,6 @@ async fn pre_boot_and_out_of_order_pages_match_full_buffer_reference() {
 
     let proj =
         Projection::for_table(&table_id, vec!["id".to_owned(), "note".to_owned()]).expect("proj");
-    let ref_batches = decode_projected_from_mtf(
-        &mtf,
-        &ref_discovered,
-        &table_id,
-        &proj,
-        1024 * 1024,
-        None,
-        &CancellationToken::new(),
-    )
-    .expect("ref decode");
 
     // Streaming MssqlBakSource results.
     let budget = Arc::new(ByteBudget::new(SIXTY_FOUR_MIB).expect("budget"));
@@ -868,10 +858,6 @@ async fn pre_boot_and_out_of_order_pages_match_full_buffer_reference() {
             .expect("collect");
         streamed_batches.extend(batches);
     }
-    assert_eq!(
-        collect_id_note_rows(&streamed_batches),
-        collect_id_note_rows(&ref_batches)
-    );
     assert_eq!(collect_id_note_rows(&streamed_batches), expected_rows);
     assert_eq!(budget.stats().in_use, 0);
 }

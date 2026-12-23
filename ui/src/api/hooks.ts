@@ -690,23 +690,6 @@ function policyExportQuery(policyId: string, version: number) {
 }
 
 /**
- * List immutable versions of a policy sorted descending, optionally filtered by state.
- * @testOnly
- */
-export function usePolicyVersions(policyId: string | null, state?: PolicyVersionState) {
-  return useQuery({
-    queryKey: ['policies', policyId, 'versions-list', state ?? 'all'],
-    enabled: Boolean(policyId),
-    queryFn: ({ signal }) =>
-      apiCall('get', '/policies/{id}/versions', {
-        path: { id: policyId ?? '' },
-        query: state ? { state } : undefined,
-        signal,
-      }),
-  });
-}
-
-/**
  * List metadata-only version summaries (`include_definition=false`) of a policy sorted
  * descending, optionally filtered by state.
  */

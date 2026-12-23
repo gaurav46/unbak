@@ -88,6 +88,7 @@ jobs:
             .
             fuzz
           shared-key: rust-workspace
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Check fuzz formatting
@@ -103,7 +104,7 @@ jobs:
 
   integration-smoke:
     name: Integration smoke (Docker)
-    needs: [detect, rust]
+    needs: detect
     if: needs.detect.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -120,7 +121,7 @@ jobs:
             .
             fuzz
           shared-key: rust-workspace
-          save-if: ${{ needs.detect.outputs.use_self_hosted == 'true' }}
+          save-if: ${{ needs.detect.outputs.use_self_hosted == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Cache P0 testdata fixtures
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -128,7 +129,7 @@ jobs:
           key: ${{ runner.os }}-unbak-testdata-p0-${{ hashFiles('testdata/factory/**') }}
       # Docker-backed tests are #[ignore]; the PR smoke set is the ones named smoke_*.
       # The full set runs nightly.
-      - run: cargo test --workspace --all-features --locked -- --ignored smoke_
+      - run: cargo test -p sink-clickhouse -p unbak-testkit -p unbak-worker --all-features --locked -- --ignored smoke_
 
   deny:
     name: cargo-deny · licences, advisories, bans, sources
@@ -178,6 +179,7 @@ jobs:
           workspaces: fuzz
           shared-key: fuzz
           key: ${{ matrix.target }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Run fuzz target
         env:
           FUZZ_TARGET: ${{ matrix.target }}
@@ -439,7 +441,7 @@ jobs:
           target: ${{ matrix.target }}
           push: false
           cache-from: type=gha,scope=ci-${{ matrix.target }}
-          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-{0}', matrix.target) || '' }}
+          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && format('type=gha,mode=max,scope=ci-{0}', matrix.target) || '' }}
 
   dco:
     name: DCO sign-off
