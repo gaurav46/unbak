@@ -1274,7 +1274,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             pending={signingOutOthers}
             onConfirm={handleLogoutOtherSessions}
             fallbackFocusRef={sessionsHeadingRef}
-            triggerClassName="inline-flex h-9 items-center justify-center rounded-full border border-rose-600 bg-rose-50/70 dark:bg-rose-950/30 px-4 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-100/80 dark:hover:bg-rose-950/60 transition-colors whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
+            triggerClassName="inline-flex h-9 items-center justify-center rounded-full border border-rose-600 bg-rose-50/70 px-4 text-xs font-semibold text-rose-700 hover:bg-rose-100/80 transition-colors whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
           />
         </div>
 
