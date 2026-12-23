@@ -804,13 +804,14 @@ function ApprovalCard({
               />
             ) : (
               <PolicyDiffTable
+                key={`${version.id}:${baselineMode}:${activeBaseline?.version.id ?? 'initial'}`}
                 entries={diff}
                 ariaLabel={
                   activeBaseline
                     ? `${policy.name} diff v${activeBaseline.version.version} to v${version.version}`
                     : `${policy.name} policy diff v${version.version}`
                 }
-                keyPrefix={version.id}
+                keyPrefix={`${version.id}:${baselineMode}:${activeBaseline?.version.id ?? 'initial'}`}
                 emptyMessage="No changes."
                 renderPreviewAction={canPreview ? renderDiffPreviewAction : undefined}
                 activePreviewKey={canPreview ? activePreviewKey : null}

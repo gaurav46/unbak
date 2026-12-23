@@ -202,12 +202,14 @@ export function PreSubmitDiffDialog({
           </div>
 
           <PolicyDiffTable
+            key={`${candidate.id}:${baselineInfo.version ?? 'initial'}`}
             entries={diffEntries}
             ariaLabel={
               baselineInfo.version !== null
                 ? `Pre-submit diff v${baselineInfo.version} to v${candidate.version}`
                 : `Pre-submit diff for initial version v${candidate.version}`
             }
+            keyPrefix={`${candidate.id}:${baselineInfo.version ?? 'initial'}`}
             beforeLabel={baselineInfo.version !== null ? `v${baselineInfo.version}` : 'Before'}
             afterLabel={`v${candidate.version}`}
             emptyMessage={
