@@ -4185,6 +4185,128 @@ describe('ConnectionsSnapshotsScreen', () => {
         within(onboarding).queryByRole('button', { name: /remove sample data/i }),
       ).not.toBeInTheDocument();
       expect(within(onboarding).getByText(/load or remove sample data/i)).toBeInTheDocument();
+
+  it('conditionally renders PostgreSQL CA PEM input and optional mTLS disclosure for verify-ca/verify-full with PEM validation and PEM summary', async () => {
+    const user = userEvent.setup();
+    const validCaPem = '-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----';
+    const tlsSecretId = '00000000-0000-4000-8013-000000000777';
+    const capturedPayloads: Array<Record<string, unknown>> = [];
+
+    server.use(
+      http.get(`${API_BASE}/keys`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8013-000000000001',
+            name: 'pg-claims-readonly',
+            purpose: 'connection_credential',
+            kek_id: 'kek-primary-2026',
+            algorithm: 'AES-256-GCM',
+            version: 1,
+            created_by: '00000000-0000-4000-8001-000000000005',
+            created_at: '2026-11-02T09:45:00Z',
+            rotated_at: null,
+            used_by: [],
+          },
+          {
+            id: tlsSecretId,
+            name: 'pg-claims-mtls-client',
+            purpose: 'tls_client_cert',
+            kek_id: 'kek-primary-2026',
+            algorithm: 'AES-256-GCM',
+            version: 1,
+            created_by: '00000000-0000-4000-8001-000000000005',
+            created_at: '2026-11-02T09:46:00Z',
+            rotated_at: null,
+            used_by: [],
+          },
+        ]),
+      ),
+      http.post(`${API_BASE}/connections`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedPayloads.push(body);
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8002-000000000777',
+            name: String(body.name),
+            kind: String(body.kind),
+            config: body.config,
+            secret_id: body.secret_id ?? null,
+            created_by: '00000000-0000-4000-8001-000000000005',
+            created_at: '2026-12-20T09:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /source connections/i });
+
+    await user.click(screen.getByRole('button', { name: /add source/i }));
+    const addForm = screen.getByRole('form', { name: /register source connection/i });
+
+    await user.type(within(addForm).getByLabelText(/connection name/i), 'prod-claims-pg');
+    await user.selectOptions(within(addForm).getByLabelText(/source kind/i), 'postgres');
+    await user.type(within(addForm).getByLabelText(/^host$/i), 'pg.synthetic.example');
+    await user.type(within(addForm).getByLabelText(/^database$/i), 'claims');
+
+    // Hidden by default on sslmode=require.
+    expect(within(addForm).queryByLabelText(/ca certificate \(pem\)/i)).not.toBeInTheDocument();
+
+    // Selecting verify-full reveals the conditional TLS panel.
+    await user.selectOptions(within(addForm).getByLabelText(/ssl mode/i), 'verify-full');
+    const caTextarea = within(addForm).getByLabelText(/ca certificate \(pem\)/i);
+    expect(caTextarea).toBeInTheDocument();
+    expect(within(addForm).getByText(/required for verify-full/i)).toBeInTheDocument();
+
+    // Submitting with empty CA PEM shows inline validation error.
+    await user.click(within(addForm).getByRole('button', { name: /save source connection/i }));
+    expect(
+      within(addForm).getByText(/ca certificate \(pem\) is required when ssl mode is verify-full/i),
+    ).toBeInTheDocument();
+
+    // Rejects PRIVATE KEY blocks (ADR 0008).
+    await user.type(caTextarea, '-----BEGIN PRIVATE KEY-----\nMAMCAQE=\n-----END PRIVATE KEY-----');
+    await user.click(within(addForm).getByRole('button', { name: /save source connection/i }));
+    expect(
+      within(addForm).getByText(/ca certificate must not contain a private key/i),
+    ).toBeInTheDocument();
+
+    // Switching back to require hides the panel and clears the validation error.
+    await user.selectOptions(within(addForm).getByLabelText(/ssl mode/i), 'require');
+    expect(within(addForm).queryByLabelText(/ca certificate \(pem\)/i)).not.toBeInTheDocument();
+    expect(
+      within(addForm).queryByText(/ca certificate must not contain a private key/i),
+    ).not.toBeInTheDocument();
+
+    // Switch to verify-ca, enter valid PEM, expand mTLS disclosure, select tls_client_cert secret, and save.
+    await user.selectOptions(within(addForm).getByLabelText(/ssl mode/i), 'verify-ca');
+    const caTextarea2 = within(addForm).getByLabelText(/ca certificate \(pem\)/i);
+    await user.clear(caTextarea2);
+    await user.type(caTextarea2, validCaPem);
+
+    const mtlsToggle = within(addForm).getByRole('button', {
+      name: /client authentication \(mtls, optional\)/i,
+    });
+    expect(mtlsToggle).toHaveAttribute('aria-expanded', 'false');
+    await user.click(mtlsToggle);
+    expect(mtlsToggle).toHaveAttribute('aria-expanded', 'true');
+
+    const tlsSecretSelect = within(addForm).getByLabelText(/tls client certificate secret/i);
+    await user.selectOptions(tlsSecretSelect, tlsSecretId);
+
+    await user.click(within(addForm).getByRole('button', { name: /save source connection/i }));
+
+    await waitFor(() => {
+      expect(capturedPayloads).toHaveLength(1);
+    });
+    expect(capturedPayloads[0]?.config).toEqual({
+      host: 'pg.synthetic.example',
+      port: 5432,
+      database: 'claims',
+      sslmode: 'verify-ca',
+      ca_certificate: validCaPem,
+      tls_client_secret_id: tlsSecretId,
     });
   });
 });

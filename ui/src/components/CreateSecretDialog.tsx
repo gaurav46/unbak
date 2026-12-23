@@ -55,6 +55,8 @@ const SECRET_PURPOSES = [
   {
     value: 'ssh_tunnel_credential',
     label: 'SSH tunnel credential (private key or password)',
+    value: 'tls_client_cert',
+    label: 'TLS client certificate (mTLS, envelope-encrypted)',
     serverGenerated: false,
   },
 ] as const;
@@ -126,7 +128,7 @@ export function CreateSecretDialog({
   const isSubmitting = createKey.isPending || sealing;
   const selectedMeta = availablePurposes.find((p) => p.value === purpose);
   const isServerGenerated = selectedMeta?.serverGenerated ?? false;
-  const isMultiLineSecret = purpose === 'backup_cert' || purpose === 'ssh_tunnel_credential';
+  const isMultiLineSecret = purpose === 'backup_cert' || purpose === 'ssh_tunnel_credential' || purpose === 'tls_client_cert';
 
   const handleClose = () => {
     setName('');
@@ -274,7 +276,9 @@ export function CreateSecretDialog({
                     ? 'e.g. workspace-smtp-relay-pass'
                     : purpose === 'ssh_tunnel_credential'
                       ? 'e.g. prod-bastion-ssh-key'
-                      : 'e.g. s3-clinical-backups-cred'
+                      : purpose === 'tls_client_cert'
+                        ? 'e.g. pg-claims-mtls-client'
+                        : 'e.g. s3-clinical-backups-cred'
             }
             className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
           />
@@ -366,7 +370,9 @@ export function CreateSecretDialog({
                 }}
                 placeholder={
                   purpose === 'ssh_tunnel_credential'
-                    ? '-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----\n(or bastion password)'
+                    ? '-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----\n(or bastion SSH password)'
+                    : purpose === 'tls_client_cert'
+                      ? '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----'
                     : '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'
                 }
                 className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs font-mono"

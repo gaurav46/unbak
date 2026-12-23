@@ -2774,6 +2774,7 @@ fn build_schemas() -> Value {
                 "target": ref_schema("ProbeJobTargetSpec"),
                 "wrapped_secret": { "type": ["object", "null"], "additionalProperties": true },
                 "wrapped_ssh_tunnel_secret": { "type": ["object", "null"], "additionalProperties": true }
+                "wrapped_tls_secret": { "type": ["object", "null"], "additionalProperties": true }
             }
         }),
     );

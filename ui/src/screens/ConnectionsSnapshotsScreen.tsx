@@ -485,6 +485,8 @@ export function ConnectionsSnapshotsScreen({
     | 'edit-connection'
     | 'add-connection-ssh'
     | 'edit-connection-ssh'
+    | 'add-connection-tls'
+    | 'edit-connection-tls'
     | 'add-sink'
     | 'edit-sink'
     | 'add-sink-ssh'
@@ -498,12 +500,18 @@ export function ConnectionsSnapshotsScreen({
     secretDialogTarget === 'add-sink-ssh' ||
     secretDialogTarget === 'edit-sink-ssh';
 
+  const isTlsSecretDialog =
+    secretDialogTarget === 'add-connection-tls' || secretDialogTarget === 'edit-connection-tls';
+
   const secretDialogAllowedPurposes = (() => {
     switch (secretDialogTarget) {
       case 'add-connection':
         return creatableConnectorSecretPurposes('connection', connCrud.addForm.kind);
       case 'edit-connection':
         return creatableConnectorSecretPurposes('connection', connCrud.editForm.kind);
+      case 'add-connection-tls':
+      case 'edit-connection-tls':
+        return ['tls_client_cert'] as const;
       case 'add-sink':
         return creatableConnectorSecretPurposes('sink', sinkCrud.addForm.kind);
       case 'edit-sink':
@@ -886,6 +894,7 @@ export function ConnectionsSnapshotsScreen({
           crud={connCrud}
           selectedItemId={selectedConnectionId}
           renderFields={({
+            mode,
             idPrefix,
             value,
             onChange,
@@ -903,6 +912,9 @@ export function ConnectionsSnapshotsScreen({
               keys={connectorKeys}
               onCreateSecret={onCreateSecret}
               onCreateSshTunnelSecret={onCreateSshTunnelSecret}
+              onCreateTlsSecret={() =>
+                setSecretDialogTarget(mode === 'add' ? 'add-connection-tls' : 'edit-connection-tls')
+              }
             />
           )}
           onRequestDelete={(conn) => {
@@ -1073,9 +1085,21 @@ export function ConnectionsSnapshotsScreen({
 
       <CreateSecretDialog
         open={secretDialogTarget !== null}
-        defaultPurpose={isSshSecretDialog ? 'ssh_tunnel_credential' : 'connection_credential'}
+        defaultPurpose={
+          isSshSecretDialog
+            ? 'ssh_tunnel_credential'
+            : isTlsSecretDialog
+              ? 'tls_client_cert'
+              : 'connection_credential'
+        }
         allowedPurposes={secretDialogAllowedPurposes}
-        title={isSshSecretDialog ? 'New SSH Tunnel Secret' : 'New Credential Secret'}
+        title={
+          isSshSecretDialog
+            ? 'New SSH Tunnel Secret'
+            : isTlsSecretDialog
+              ? 'New TLS Client Certificate Secret'
+              : 'New Credential Secret'
+        }
         onClose={() => setSecretDialogTarget(null)}
         onCreated={(created) => {
           if (secretDialogTarget === 'add-connection') {
@@ -1086,6 +1110,10 @@ export function ConnectionsSnapshotsScreen({
             connCrud.setAddSshTunnelSecretId(created.id);
           } else if (secretDialogTarget === 'edit-connection-ssh') {
             connCrud.setEditSshTunnelSecretId(created.id);
+          } else if (secretDialogTarget === 'add-connection-tls') {
+            connCrud.handleAddFormChange({ ...connCrud.addForm, tlsClientSecretId: created.id });
+          } else if (secretDialogTarget === 'edit-connection-tls') {
+            connCrud.handleEditFormChange({ ...connCrud.editForm, tlsClientSecretId: created.id });
           } else if (secretDialogTarget === 'add-sink') {
             sinkCrud.setAddSecretId(created.id);
           } else if (secretDialogTarget === 'edit-sink') {

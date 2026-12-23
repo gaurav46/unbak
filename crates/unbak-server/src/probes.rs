@@ -22,9 +22,11 @@ use crate::models::{
 };
 use crate::store::{
     MetadataStore, allowed_credential_secret_purposes_for_target, connector_supports_ssh_tunnel,
-    is_allowed_credential_secret_purpose_for_target, is_allowed_ssh_tunnel_secret_purpose,
+    extract_tls_client_secret_id, is_allowed_credential_secret_purpose_for_target,
+    is_allowed_ssh_tunnel_secret_purpose, is_allowed_tls_client_secret_purpose,
     parse_ssh_tunnel_config, reject_credential_keys_in_config,
     validate_connection_config as validate_store_connection_config, validate_object_store_url,
+    validate_pem_ca_certificate,
 };
 
 /// Network policy governing control-plane pre-flight hostname checks and probe targets (SSRF and
@@ -103,6 +105,7 @@ struct PreflightInput<'a> {
     config: &'a serde_json::Value,
     secret_id: Option<Uuid>,
     ssh_tunnel_secret_id: Option<Uuid>,
+    tls_client_secret_id: Option<Uuid>,
     policy: ProbePolicy,
     can_read_keys: bool,
     config_step: ProbeStepResult,
@@ -120,6 +123,7 @@ async fn run_preflight_probe(
         config,
         secret_id,
         ssh_tunnel_secret_id,
+        tls_client_secret_id,
         policy,
         can_read_keys,
         mut config_step,
@@ -127,7 +131,7 @@ async fn run_preflight_probe(
         target,
     } = input;
 
-    let mut steps = Vec::with_capacity(4 + usize::from(discovery_step.is_some()));
+    let mut steps = Vec::with_capacity(4 + usize::from(discovery_step.is_some()) + usize::from(tls_client_secret_id.is_some()));
     config_step.name = "Configuration".to_owned();
     let mut config_fatal = config_step.status == ProbeStepStatus::Fatal;
     steps.push(config_step);
@@ -192,8 +196,17 @@ async fn run_preflight_probe(
 
     let secret_step =
         check_secret_reference(store, secret_id, target_kind, kind, can_read_keys).await;
-    let secret_fatal = secret_step.status == ProbeStepStatus::Fatal;
+    let mut secret_fatal = secret_step.status == ProbeStepStatus::Fatal;
     steps.push(secret_step);
+
+    if let Some(tls_sid) = tls_client_secret_id {
+        let tls_secret_step =
+            check_tls_client_secret_reference(store, tls_sid, can_read_keys).await;
+        if tls_secret_step.status == ProbeStepStatus::Fatal {
+            secret_fatal = true;
+        }
+        steps.push(tls_secret_step);
+    }
 
     if let Some(step) = discovery_step {
         steps.push(step);
@@ -282,6 +295,11 @@ pub async fn preflight_connection_probe_for_user(
 ) -> PreflightOutcome {
     let (config_step, discovery_step, target) =
         validate_connection_config(&req.kind, &req.config, store.allowed_backup_dir());
+    let tls_client_secret_id = if req.kind.trim().eq_ignore_ascii_case("postgres") {
+        extract_tls_client_secret_id(&req.config).ok().flatten()
+    } else {
+        None
+    };
     run_preflight_probe(
         store,
         PreflightInput {
@@ -290,6 +308,7 @@ pub async fn preflight_connection_probe_for_user(
             config: &req.config,
             secret_id: req.secret_id,
             ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
+            tls_client_secret_id,
             policy,
             can_read_keys,
             config_step,
@@ -323,6 +342,7 @@ pub async fn preflight_sink_probe_for_user(
             config: &req.config,
             secret_id: req.secret_id,
             ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
+            tls_client_secret_id: None,
             policy,
             can_read_keys,
             config_step,
@@ -667,6 +687,85 @@ fn validate_connection_config(
                     );
                 }
             };
+            let sslmode = obj
+                .get("sslmode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| "prefer".to_owned());
+            let requires_ca = sslmode == "verify-ca" || sslmode == "verify-full";
+            match obj.get("ca_certificate") {
+                Some(val) if !val.is_null() => {
+                    let Some(pem) = val.as_str() else {
+                        return (
+                            ProbeStepResult {
+                                name: "Configuration valid".to_owned(),
+                                status: ProbeStepStatus::Fatal,
+                                message: "PostgreSQL `ca_certificate` must be a PEM string"
+                                    .to_owned(),
+                                hint: Some(
+                                    "Paste one or more PEM-encoded `-----BEGIN CERTIFICATE-----` blocks."
+                                        .to_owned(),
+                                ),
+                                latency_ms: Some(0),
+                            },
+                            None,
+                            None,
+                        );
+                    };
+                    if let Err(err) = validate_pem_ca_certificate(pem) {
+                        return (
+                            ProbeStepResult {
+                                name: "Configuration valid".to_owned(),
+                                status: ProbeStepStatus::Fatal,
+                                message: err.to_string(),
+                                hint: Some(
+                                    "Paste the public PEM CA certificate chain (`-----BEGIN CERTIFICATE-----`), never a private key."
+                                        .to_owned(),
+                                ),
+                                latency_ms: Some(0),
+                            },
+                            None,
+                            None,
+                        );
+                    }
+                }
+                _ if requires_ca => {
+                    return (
+                        ProbeStepResult {
+                            name: "Configuration valid".to_owned(),
+                            status: ProbeStepStatus::Fatal,
+                            message: format!(
+                                "PostgreSQL `sslmode={sslmode}` requires a non-empty PEM `ca_certificate`"
+                            ),
+                            hint: Some(
+                                "Paste the server's CA certificate PEM bundle in the CA Certificate field, or switch SSL Mode to `require`."
+                                    .to_owned(),
+                            ),
+                            latency_ms: Some(0),
+                        },
+                        None,
+                        None,
+                    );
+                }
+                _ => {}
+            }
+            if let Err(err) = extract_tls_client_secret_id(config) {
+                return (
+                    ProbeStepResult {
+                        name: "Configuration valid".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: err.to_string(),
+                        hint: Some(
+                            "Select an existing `tls_client_cert` secret or enter its valid UUID."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(0),
+                    },
+                    None,
+                    None,
+                );
+            }
             (
                 ProbeStepResult {
                     name: "Configuration valid".to_owned(),
@@ -1189,6 +1288,74 @@ async fn check_ssh_tunnel_secret_reference(
             ),
             latency_ms: Some(elapsed_ms(step_start)),
         }),
+    }
+}
+
+async fn check_tls_client_secret_reference(
+    store: &dyn MetadataStore,
+    tls_secret_id: Uuid,
+    can_read_keys: bool,
+) -> ProbeStepResult {
+    let step_start = Instant::now();
+    match store.get_secret_metadata(tls_secret_id).await {
+        Ok(Some(found)) => {
+            if !is_allowed_tls_client_secret_purpose(&found.purpose) {
+                let message = if can_read_keys {
+                    format!(
+                        "mTLS secret `{}` (v{}) has purpose `{}` which is not permitted for TLS client authentication; expected `tls_client_cert`",
+                        found.name, found.version, found.purpose
+                    )
+                } else {
+                    "Referenced mTLS secret does not have purpose `tls_client_cert`".to_owned()
+                };
+                return ProbeStepResult {
+                    name: "TLS Client Certificate".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message,
+                    hint: Some(
+                        "Attach a secret with purpose `tls_client_cert` containing the client PEM certificate and private key."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(step_start)),
+                };
+            }
+            let message = if can_read_keys {
+                format!(
+                    "Envelope-encrypted mTLS secret `{}` (v{}) verified",
+                    found.name, found.version
+                )
+            } else {
+                "Envelope-encrypted mTLS client certificate secret verified".to_owned()
+            };
+            ProbeStepResult {
+                name: "TLS Client Certificate".to_owned(),
+                status: ProbeStepStatus::Pass,
+                message,
+                hint: None,
+                latency_ms: Some(elapsed_ms(step_start)),
+            }
+        }
+        Ok(None) => ProbeStepResult {
+            name: "TLS Client Certificate".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "mTLS client certificate secret reference was not found in Keys".to_owned(),
+            hint: Some(
+                "Select an existing `tls_client_cert` secret or create one in Keys & Secrets."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(step_start)),
+        },
+        Err(_) => ProbeStepResult {
+            name: "TLS Client Certificate".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "Unable to query metadata key store to verify mTLS secret reference"
+                .to_owned(),
+            hint: Some(
+                "Retry the test or inspect control-plane server logs for metadata store errors."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(step_start)),
+        },
     }
 }
 

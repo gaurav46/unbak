@@ -4759,6 +4759,11 @@ pub struct LeasedProbeJob {
     /// Workers unwrap this envelope into zeroizing `SecretBytes` and drop it immediately after use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapped_ssh_tunnel_secret: Option<unbak_keys::WrappedSecret>,
+    /// Optional KEK-wrapped TLS client certificate and private key payload (`tls_client_cert`
+    /// purpose) for PostgreSQL mTLS probes. Workers unwrap into zeroizing `SecretBytes` and drop
+    /// immediately after building the per-probe TLS client configuration (ADR 0008).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_tls_secret: Option<unbak_keys::WrappedSecret>,
 }
 
 /// Response returned by `POST /api/worker/probes/lease`.

@@ -1096,6 +1096,21 @@ function findForbiddenCredentialKey(value: unknown, path = ''): string | null {
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       const next = path ? `${path}.${k}` : k;
       const normalized = k.toLowerCase().replace(/-/g, '_');
+      if (
+        path === '' &&
+        normalized === 'tls_client_secret_id' &&
+        (v === null || (typeof v === 'string' && UUID_RE.test(v.trim())))
+      ) {
+        continue;
+      }
+      if (
+        path === '' &&
+        normalized === 'ca_certificate' &&
+        typeof v === 'string' &&
+        /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(v)
+      ) {
+        return next;
+      }
       if (FORBIDDEN_CREDENTIAL_TOKENS.some((tok) => normalized.includes(tok))) {
         return next;
       }
@@ -1128,6 +1143,7 @@ const ALLOWED_CREDENTIAL_SECRET_PURPOSES = new Set([
   'backup_cert',
   'connection_auth',
   'ssh_tunnel_credential',
+  'tls_client_cert',
 ]);
 
 function allowedCredentialPurposesForTarget(
@@ -1406,6 +1422,9 @@ function runMockConnectionProbe(
     const host = typeof cfg.host === 'string' ? cfg.host.trim() : '';
     const database = typeof cfg.database === 'string' ? cfg.database.trim() : '';
     const port = cfg.port === undefined || cfg.port === null ? 5432 : Number(cfg.port);
+    const sslmode = typeof cfg.sslmode === 'string' ? cfg.sslmode.trim().toLowerCase() : 'require';
+    const caCert = typeof cfg.ca_certificate === 'string' ? cfg.ca_certificate.trim() : '';
+    const requiresCa = sslmode === 'verify-ca' || sslmode === 'verify-full';
     if (!host || !database) {
       steps.push({
         name: 'Configuration valid',
@@ -1420,6 +1439,19 @@ function runMockConnectionProbe(
         status: 'fatal',
         message: 'PostgreSQL `port` must be an integer between 1 and 65535',
         hint: 'Use 5432 or your custom PostgreSQL port.',
+        latency_ms: 1,
+      });
+    } else if (
+      requiresCa &&
+      (!caCert ||
+        !caCert.includes('-----BEGIN CERTIFICATE-----') ||
+        !caCert.includes('-----END CERTIFICATE-----'))
+    ) {
+      steps.push({
+        name: 'Configuration valid',
+        status: 'fatal',
+        message: `PostgreSQL \`ca_certificate\` PEM is required for sslmode \`${sslmode}\``,
+        hint: 'Paste one or more PEM-encoded CA certificates (-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----).',
         latency_ms: 1,
       });
     } else {
