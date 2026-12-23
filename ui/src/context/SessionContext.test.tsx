@@ -3,21 +3,43 @@ import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { apiCall, hasBearerToken, setBearerToken } from '../api/client';
-import { MOCK_PASSWORD } from '../mocks/data';
+import { clearAllPolicyDrafts, loadPolicyDraft, savePolicyDraft } from '../lib/policyDraftStorage';
+import { MOCK_PASSWORD, MOCK_USERS } from '../mocks/data';
 import { SessionProvider, useCurrentUser, useSession } from './SessionContext';
 
 function SessionConsumer() {
-  const { user, hasAnyRole, login, logout, sessionEndedReason } = useSession();
+  const {
+    user,
+    hasAnyRole,
+    login,
+    logout,
+    revokeSession,
+    sessionEndedReason,
+    sessionEndKind,
+    lastSignedInUserId,
+    lastSignedInUsername,
+  } = useSession();
   return (
     <div>
       <span data-testid="username">{user?.username ?? 'none'}</span>
       <span data-testid="can-approve">{String(hasAnyRole('approver'))}</span>
       <span data-testid="reason">{sessionEndedReason ?? ''}</span>
+      <span data-testid="end-kind">{sessionEndKind ?? ''}</span>
+      <span data-testid="last-user-id">{lastSignedInUserId ?? ''}</span>
+      <span data-testid="last-username">
+        {lastSignedInUsername ? `last:${lastSignedInUsername}` : ''}
+      </span>
       <button type="button" onClick={() => void login('morgan.approver', MOCK_PASSWORD)}>
         Log in
       </button>
+      <button type="button" onClick={() => void login('alex.steward', MOCK_PASSWORD)}>
+        Switch to steward
+      </button>
       <button type="button" onClick={logout}>
         Log out
+      </button>
+      <button type="button" onClick={() => revokeSession('Session revoked by admin.')}>
+        Revoke
       </button>
     </div>
   );
@@ -34,7 +56,10 @@ function renderWithProvider(queryClient = new QueryClient()) {
 }
 
 describe('SessionContext', () => {
-  afterEach(() => setBearerToken(null));
+  afterEach(() => {
+    setBearerToken(null);
+    clearAllPolicyDrafts();
+  });
 
   it('throws a clear error when useSession is called outside SessionProvider', () => {
     const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -101,5 +126,52 @@ describe('SessionContext', () => {
 
     expect(screen.getByTestId('username')).toHaveTextContent('none');
     expect(screen.getByTestId('reason')).toHaveTextContent(/expired or was revoked/i);
+    expect(screen.getByTestId('end-kind')).toHaveTextContent('involuntary');
+    expect(screen.getByTestId('last-username')).toHaveTextContent('last:morgan.approver');
+  });
+
+  it('clears all policy drafts on voluntary logout but preserves them on involuntary expiry/revocation until a different user signs in', async () => {
+    const user = userEvent.setup();
+    const morgan = MOCK_USERS.find((u) => u.username === 'morgan.approver')!;
+    const policyId = 'pol-expiry-test';
+    const sampleDraft = {
+      policyId,
+      policyName: 'Lower-Env Clinical De-ID',
+      baseVersionId: 'ver-3',
+      baseVersionNumber: 3,
+      draft: { tables: [] },
+      updatedAt: '2026-12-22T10:00:00Z',
+    };
+
+    renderWithProvider();
+    await user.click(screen.getByRole('button', { name: /^log in$/i }));
+    await screen.findByText('morgan.approver');
+
+    savePolicyDraft(morgan.id, sampleDraft);
+    expect(loadPolicyDraft(morgan.id, policyId)).toEqual(sampleDraft);
+
+    // Involuntary revocation keeps morgan's draft and tracks last signed-in user.
+    await user.click(screen.getByRole('button', { name: /^revoke$/i }));
+    expect(screen.getByTestId('username')).toHaveTextContent('none');
+    expect(screen.getByTestId('end-kind')).toHaveTextContent('involuntary');
+    expect(screen.getByTestId('last-user-id')).toHaveTextContent(morgan.id);
+    expect(screen.getByTestId('last-username')).toHaveTextContent('last:morgan.approver');
+    expect(loadPolicyDraft(morgan.id, policyId)).toEqual(sampleDraft);
+
+    // Signing in as a different user clears morgan's draft via clearOtherUserPolicyDrafts.
+    await user.click(screen.getByRole('button', { name: /switch to steward/i }));
+    await screen.findByText('alex.steward');
+    expect(loadPolicyDraft(morgan.id, policyId)).toBeNull();
+    expect(screen.getByTestId('end-kind')).toHaveTextContent('');
+
+    // Voluntary logout clears all policy drafts and sets sessionEndKind to voluntary.
+    const alex = MOCK_USERS.find((u) => u.username === 'alex.steward')!;
+    savePolicyDraft(alex.id, sampleDraft);
+    expect(loadPolicyDraft(alex.id, policyId)).toEqual(sampleDraft);
+
+    await user.click(screen.getByRole('button', { name: /log out/i }));
+    expect(screen.getByTestId('end-kind')).toHaveTextContent('voluntary');
+    expect(screen.getByTestId('last-user-id')).toHaveTextContent('');
+    expect(loadPolicyDraft(alex.id, policyId)).toBeNull();
   });
 });

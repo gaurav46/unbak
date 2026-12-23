@@ -677,7 +677,10 @@ function policyExportQuery(policyId: string, version: number) {
   };
 }
 
-/** List immutable versions of a policy sorted descending, optionally filtered by state. */
+/**
+ * List immutable versions of a policy sorted descending, optionally filtered by state.
+ * @testOnly
+ */
 export function usePolicyVersions(policyId: string | null, state?: PolicyVersionState) {
   return useQuery({
     queryKey: ['policies', policyId, 'versions-list', state ?? 'all'],
@@ -686,6 +689,23 @@ export function usePolicyVersions(policyId: string | null, state?: PolicyVersion
       apiCall('get', '/policies/{id}/versions', {
         path: { id: policyId ?? '' },
         query: state ? { state } : undefined,
+        signal,
+      }),
+  });
+}
+
+/**
+ * List metadata-only version summaries (`include_definition=false`) of a policy sorted
+ * descending, optionally filtered by state.
+ */
+export function usePolicyVersionSummaries(policyId: string | null, state?: PolicyVersionState) {
+  return useQuery({
+    queryKey: ['policies', policyId, 'versions-list', state ?? 'all', 'summary'],
+    enabled: Boolean(policyId),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/policies/{id}/versions', {
+        path: { id: policyId ?? '' },
+        query: state ? { state, include_definition: false } : { include_definition: false },
         signal,
       }),
   });

@@ -1,6 +1,6 @@
 import { useId, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, GitCompare, History, RotateCcw, Send, X } from 'lucide-react';
-import { usePolicyVersions } from '../api/hooks';
+import { usePolicyVersion, usePolicyVersionSummaries } from '../api/hooks';
 import type { Policy, PolicyVersion, PolicyVersionState } from '../api/types';
 import { useCurrentUser } from '../context/SessionContext';
 import { formatShortHash, formatTimestamp } from '../lib/format';
@@ -77,7 +77,7 @@ function PolicyVersionHistoryDrawerContent({
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const currentUser = useCurrentUser();
 
-  const versionsQuery = usePolicyVersions(policy.id);
+  const versionsQuery = usePolicyVersionSummaries(policy.id);
   const allVersions = useMemo(() => versionsQuery.data ?? [], [versionsQuery.data]);
 
   const [activeFilter, setActiveFilter] = useState<HistoryFilter>('all');
@@ -108,25 +108,45 @@ function PolicyVersionHistoryDrawerContent({
     return defaultSelected;
   }, [filteredVersions, selectedVersionNumber, defaultSelected]);
 
-  const latestVersionObj = useMemo(
-    () => latest ?? allVersions.find((v) => v.version === policy.latest_version) ?? null,
-    [latest, allVersions, policy.latest_version],
+  const latestVersionSummary = useMemo(
+    () => allVersions.find((v) => v.version === policy.latest_version) ?? null,
+    [allVersions, policy.latest_version],
   );
+  const latestVersionNumber = latest?.version ?? latestVersionSummary?.version ?? null;
 
   const canCompareToLatest =
     selectedVersion !== null &&
-    latestVersionObj !== null &&
-    selectedVersion.version !== latestVersionObj.version;
+    latestVersionNumber !== null &&
+    selectedVersion.version !== latestVersionNumber;
+
+  const selectedVersionQuery = usePolicyVersion(
+    policy.id,
+    canCompareToLatest && selectedVersion ? selectedVersion.version : null,
+  );
+  const latestVersionFallbackQuery = usePolicyVersion(
+    policy.id,
+    canCompareToLatest && !latest && latestVersionNumber !== null ? latestVersionNumber : null,
+  );
+  const selectedVersionFull = selectedVersionQuery.data?.version ?? null;
+  const latestVersionFull = latest ?? latestVersionFallbackQuery.data?.version ?? null;
+
+  const isLoadingDiff =
+    canCompareToLatest &&
+    ((selectedVersionQuery.isLoading && !selectedVersionFull) ||
+      (!latest && latestVersionFallbackQuery.isLoading));
+  const diffError = canCompareToLatest
+    ? (selectedVersionQuery.error ?? (!latest ? latestVersionFallbackQuery.error : null))
+    : null;
 
   const diffEntries = useMemo(
     () =>
-      canCompareToLatest
-        ? diffPolicyDefinitions(selectedVersion.definition, latestVersionObj.definition)
+      canCompareToLatest && selectedVersionFull && latestVersionFull
+        ? diffPolicyDefinitions(selectedVersionFull.definition, latestVersionFull.definition)
         : [],
-    [canCompareToLatest, selectedVersion, latestVersionObj],
+    [canCompareToLatest, selectedVersionFull, latestVersionFull],
   );
 
-  const canRestoreSelected = canAuthor && canCompareToLatest && selectedVersion !== null;
+  const canRestoreSelected = canAuthor && canCompareToLatest && selectedVersionFull !== null;
 
   const versionCountLabel = versionsQuery.data
     ? `${allVersions.length} ${allVersions.length === 1 ? 'version' : 'versions'}`
@@ -214,7 +234,7 @@ function PolicyVersionHistoryDrawerContent({
             <div className="space-y-2.5" data-testid="version-history-list">
               {filteredVersions.map((v) => {
                 const isSelected = selectedVersion?.version === v.version;
-                const isLatest = latestVersionObj?.version === v.version;
+                const isLatest = latestVersionNumber === v.version;
                 const authorName = formatActorName(
                   {
                     id: v.author_id,
@@ -267,26 +287,44 @@ function PolicyVersionHistoryDrawerContent({
               })}
             </div>
 
-            {selectedVersion && latestVersionObj && (
+            {selectedVersion && latestVersionNumber !== null && (
               <div className="space-y-2 pt-1" data-testid="version-history-diff-section">
                 <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-700">
                   <GitCompare className="h-3.5 w-3.5 text-primary shrink-0" aria-hidden="true" />
                   {canCompareToLatest
-                    ? `Diff v${selectedVersion.version} → v${latestVersionObj.version} (Latest)`
+                    ? `Diff v${selectedVersion.version} → v${latestVersionNumber} (Latest)`
                     : `Version v${selectedVersion.version} (Latest)`}
                 </div>
                 {canCompareToLatest ? (
-                  <PolicyDiffTable
-                    entries={diffEntries}
-                    ariaLabel={`Diff v${selectedVersion.version} to v${latestVersionObj.version}`}
-                    emptyMessage={`No rule differences between v${selectedVersion.version} and v${latestVersionObj.version}.`}
-                    compact
-                    testId="version-history-diff-table"
-                  />
+                  isLoadingDiff ? (
+                    <LoadingStatus as="p" className="text-xs text-slate-600">
+                      Loading version diff…
+                    </LoadingStatus>
+                  ) : diffError ? (
+                    <QueryErrorBanner
+                      error={diffError}
+                      title="Unable to load version diff."
+                      onRetry={() => {
+                        void selectedVersionQuery.refetch();
+                        if (!latest) void latestVersionFallbackQuery.refetch();
+                      }}
+                      isRetrying={
+                        selectedVersionQuery.isFetching || latestVersionFallbackQuery.isFetching
+                      }
+                    />
+                  ) : (
+                    <PolicyDiffTable
+                      entries={diffEntries}
+                      ariaLabel={`Diff v${selectedVersion.version} to v${latestVersionNumber}`}
+                      emptyMessage={`No rule differences between v${selectedVersion.version} and v${latestVersionNumber}.`}
+                      compact
+                      testId="version-history-diff-table"
+                    />
+                  )
                 ) : (
                   <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-600">
-                    v{latestVersionObj.version} is the latest saved version. Select an earlier
-                    version to compare changes or restore it as a draft.
+                    v{latestVersionNumber} is the latest saved version. Select an earlier version to
+                    compare changes or restore it as a draft.
                   </p>
                 )}
               </div>
@@ -323,8 +361,8 @@ function PolicyVersionHistoryDrawerContent({
             <ActionButton
               disabled={!canRestoreSelected}
               onClick={() => {
-                if (selectedVersion) {
-                  onRestoreVersion(selectedVersion);
+                if (selectedVersionFull) {
+                  onRestoreVersion(selectedVersionFull);
                   onClose();
                 }
               }}

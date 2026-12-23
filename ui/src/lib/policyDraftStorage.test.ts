@@ -1,17 +1,24 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   clearAllPolicyDrafts,
   clearOtherUserPolicyDrafts,
   clearPolicyDraft,
+  getUserPolicyDraftSummary,
   loadPolicyDraft,
   POLICY_DRAFT_STORAGE_PREFIX,
   savePolicyDraft,
+  subscribePolicyDrafts,
   type PolicyDraftState,
 } from './policyDraftStorage';
 
-function sampleDraft(policyId: string, baseVersionNumber = 3): PolicyDraftState {
+function sampleDraft(
+  policyId: string,
+  baseVersionNumber = 3,
+  policyName?: string,
+): PolicyDraftState {
   return {
     policyId,
+    ...(policyName ? { policyName } : {}),
     baseVersionId: `ver-${baseVersionNumber}`,
     baseVersionNumber,
     draft: {
@@ -73,5 +80,33 @@ describe('policyDraftStorage', () => {
     clearAllPolicyDrafts();
     expect(loadPolicyDraft('user-a', 'pol-1')).toBeNull();
     expect(window.sessionStorage.getItem('unrelated-key')).toBe('keep-me');
+  });
+
+  it('summarizes persisted drafts and notifies subscribers on mutations', () => {
+    const listener = vi.fn();
+    const unsubscribe = subscribePolicyDrafts(listener);
+    try {
+      expect(getUserPolicyDraftSummary(null)).toBe('');
+      expect(getUserPolicyDraftSummary('user-a')).toBe('');
+
+      savePolicyDraft('user-a', sampleDraft('pol-1', 3, 'Lower-Env Clinical De-ID'));
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(getUserPolicyDraftSummary('user-a')).toBe('named:Lower-Env Clinical De-ID');
+
+      // Adding a second draft falls back to the generic unnamed/multiple summary.
+      savePolicyDraft('user-a', sampleDraft('pol-2', 1, 'Claims De-ID'));
+      expect(listener).toHaveBeenCalledTimes(2);
+      expect(getUserPolicyDraftSummary('user-a')).toBe('unnamed');
+
+      clearPolicyDraft('user-a', 'pol-2');
+      expect(listener).toHaveBeenCalledTimes(3);
+      expect(getUserPolicyDraftSummary('user-a')).toBe('named:Lower-Env Clinical De-ID');
+
+      clearAllPolicyDrafts('user-a');
+      expect(listener).toHaveBeenCalledTimes(4);
+      expect(getUserPolicyDraftSummary('user-a')).toBe('');
+    } finally {
+      unsubscribe();
+    }
   });
 });

@@ -212,4 +212,36 @@ describe('UnsavedChangesDialog', () => {
     await user.click(discardBtn);
     expect(onDiscard).toHaveBeenCalledTimes(1);
   });
+
+  it('supports custom discardLabel and saveLabel actions', async () => {
+    const user = userEvent.setup();
+    const onDiscard = vi.fn();
+    const onSaveAndContinue = vi.fn();
+
+    render(
+      <UnsavedChangesDialog
+        open
+        title="Uncopied personal API token"
+        description="You have not copied worker-prod yet."
+        discardLabel="Leave without copying"
+        saveLabel="Copy token & continue"
+        saving={false}
+        saveError={null}
+        onStay={vi.fn()}
+        onDiscard={onDiscard}
+        onSaveAndContinue={onSaveAndContinue}
+      />,
+    );
+
+    const discardBtn = screen.getByRole('button', { name: /^leave without copying$/i });
+    const saveBtn = screen.getByRole('button', { name: /^copy token & continue$/i });
+    expect(discardBtn).toBeVisible();
+    expect(saveBtn).toBeVisible();
+
+    await user.click(discardBtn);
+    expect(onDiscard).toHaveBeenCalledTimes(1);
+
+    await user.click(saveBtn);
+    expect(onSaveAndContinue).toHaveBeenCalledTimes(1);
+  });
 });

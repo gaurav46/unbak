@@ -325,9 +325,9 @@ describe('Schema drift ledger UI', () => {
     await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
 
     // Lower-env defaults to block_breaking; leave default selected and submit.
-    expect(within(form).getByLabelText(/schema drift policy/i)).toHaveTextContent(
-      /environment default \(block_breaking\)/i,
-    );
+    const driftSelect = within(form).getByLabelText(/schema-drift gate/i);
+    expect(driftSelect).toHaveTextContent(/environment default \(block breaking\)/i);
+    expect(driftSelect).not.toHaveTextContent(/block_breaking|block_all/i);
     await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
 
     const heading = await screen.findByRole('heading', { name: 'gated-clinical-pipeline' });

@@ -829,7 +829,7 @@ fn build_paths() -> Value {
             "get": op(
                 "listPolicyVersions",
                 "policies",
-                "List immutable versions of a policy sorted by version descending, optionally filtered by lifecycle state",
+                "List immutable versions of a policy sorted by version descending, optionally filtered by lifecycle state (pass include_definition=false for metadata-only summaries)",
                 true,
                 json!([
                     id_param.clone(),
@@ -839,11 +839,18 @@ fn build_paths() -> Value {
                         "required": false,
                         "description": "Optional lifecycle state filter",
                         "schema": ref_schema("PolicyVersionState")
+                    },
+                    {
+                        "name": "include_definition",
+                        "in": "query",
+                        "required": false,
+                        "description": "Include full PolicyDefinition rule trees on each item (defaults to true; set to false for metadata-only summaries)",
+                        "schema": { "type": "boolean", "default": true }
                     }
                 ]),
                 None,
                 "200",
-                json!({ "type": "array", "items": ref_schema("PolicyVersion") })
+                json!({ "type": "array", "items": ref_schema("PolicyVersionSummary") })
             ),
             "post": op("createPolicyVersion", "policies", "Draft a new immutable policy version (policies:author)", true, json!([id_param.clone()]), Some(req_body("CreatePolicyVersionRequest")), "201", ref_schema("PolicyVersion"))
         }),
@@ -3148,6 +3155,27 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "PolicyVersionSummary",
+        json!({
+            "type": "object",
+            "required": ["id", "policy_id", "version", "state", "author_id", "definition_hash", "created_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "policy_id": { "type": "string", "format": "uuid" },
+                "version": { "type": "integer", "minimum": 1 },
+                "state": ref_schema("PolicyVersionState"),
+                "author_id": { "type": "string", "format": "uuid" },
+                "author_display_name": { "type": ["string", "null"] },
+                "author_username": { "type": ["string", "null"] },
+                "definition": ref_schema("PolicyDefinition"),
+                "definition_hash": { "type": "string" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "submitted_at": { "type": ["string", "null"], "format": "date-time" },
+                "finalized_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
         "CreatePolicyVersionRequest",
         json!({
             "type": "object",
@@ -3604,6 +3632,7 @@ fn build_schemas() -> Value {
                 "policy_id": { "type": "string", "format": "uuid" },
                 "policy_version": { "type": "integer", "minimum": 1 },
                 "target_mode": ref_schema("TargetMode"),
+                "drift_policy": ref_schema("DriftPolicy"),
                 "schedule_cron": { "type": ["string", "null"] },
                 "schedule_timezone": { "type": ["string", "null"] }
             }

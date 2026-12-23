@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type SubmitEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type SubmitEvent,
+} from 'react';
 import {
   AlertTriangle,
   ChevronRight,
@@ -21,7 +28,9 @@ import {
 import { SecureContextBanner } from '../components/SecureContextBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
+import { getUserPolicyDraftSummary, subscribePolicyDrafts } from '../lib/policyDraftStorage';
 import { isWebCryptoAvailable, shortFingerprint } from '../lib/pqcCommon';
+import { getScreenMeta, type ScreenId } from '../lib/screenMeta';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { MOCK_LOGIN_HINT } from '../mocks/loginHint';
 
@@ -37,17 +46,48 @@ function offlineKeyErrorDetail(error: unknown): string {
   return errorMessage(error, OFFLINE_KEY_FETCH_MESSAGE);
 }
 
-export function LoginScreen() {
+export interface LoginScreenProps {
+  /** Preserved destination screen to return to when the expired user signs back in. */
+  preservedScreen?: ScreenId | null;
+}
+
+export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
   useDocumentTitle('Sign in');
-  const { login, sessionEndedReason } = useSession();
+  const { login, sessionEndedReason, sessionEndKind, lastSignedInUserId, lastSignedInUsername } =
+    useSession();
   const pqcKeysQuery = usePqcKeys({ refetchOnWindowFocus: true, retry: false });
-  const [username, setUsername] = useState('');
+  const isInvoluntaryExpiry = sessionEndKind === 'involuntary' && sessionEndedReason !== null;
+  const expiredUsername = isInvoluntaryExpiry ? (lastSignedInUsername ?? '') : '';
+  const [username, setUsername] = useState(expiredUsername);
   const [password, setPassword] = useState('');
   const [pending, setPending] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<{ username?: string; password?: string }>({});
   const [error, setError] = useState<string | null>(null);
   const [retryingError, setRetryingError] = useState<unknown>(null);
   const [securityDetailsOpen, setSecurityDetailsOpen] = useState(false);
+  const passwordInputRef = useRef<HTMLInputElement | null>(null);
+
+  const getDraftSnapshot = useCallback(
+    () => (isInvoluntaryExpiry ? getUserPolicyDraftSummary(lastSignedInUserId) : ''),
+    [isInvoluntaryExpiry, lastSignedInUserId],
+  );
+  const preservedDraftSummary = useSyncExternalStore(
+    subscribePolicyDrafts,
+    getDraftSnapshot,
+    () => '',
+  );
+  const preservedScreenLabel =
+    isInvoluntaryExpiry && preservedScreen ? getScreenMeta(preservedScreen).label : null;
+  const preservedDraftName = preservedDraftSummary.startsWith('named:')
+    ? preservedDraftSummary.slice('named:'.length)
+    : null;
+  const hasPreservedDrafts = preservedDraftSummary.length > 0;
+
+  useEffect(() => {
+    if (expiredUsername) {
+      passwordInputRef.current?.focus();
+    }
+  }, [expiredUsername]);
 
   const webCryptoAvailable = isWebCryptoAvailable();
   const kemKey = pqcKeysQuery.data?.credential_kem;
@@ -218,12 +258,29 @@ export function LoginScreen() {
         )}
 
         {sessionEndedReason && (
-          <div
+          <section
             role="status"
-            className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+            aria-live="polite"
+            className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs leading-relaxed text-amber-900"
           >
-            {sessionEndedReason}
-          </div>
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+            <div className="min-w-0 space-y-1">
+              <h2 className="font-semibold text-amber-950">Session expired</h2>
+              <p className="text-amber-900">{sessionEndedReason}</p>
+              {preservedScreenLabel && (
+                <p className="text-amber-900">
+                  {expiredUsername
+                    ? `Sign in as ${expiredUsername} to return to ${preservedScreenLabel}.`
+                    : `Sign in with the same account to return to ${preservedScreenLabel}.`}{' '}
+                  {preservedDraftName
+                    ? `Your unsaved draft for ${preservedDraftName} is preserved in this tab.`
+                    : hasPreservedDrafts
+                      ? 'Your unsaved policy drafts are preserved in this tab.'
+                      : 'Any unsaved policy drafts stay saved when signing back in with the same account.'}
+                </p>
+              )}
+            </div>
+          </section>
         )}
 
         <form
@@ -254,6 +311,7 @@ export function LoginScreen() {
             {(controlProps) => (
               <TextInput
                 {...controlProps}
+                ref={passwordInputRef}
                 type="password"
                 autoComplete="current-password"
                 required
