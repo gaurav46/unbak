@@ -104,9 +104,15 @@ export function formatRunThroughput(
   return formatThroughputValues(run.rows_out, run.bytes_written, elapsed);
 }
 
+interface TableRollupRunContext {
+  runStatus?: Run['status'];
+  runFinishedAt?: string | null;
+}
+
 export function buildTableRollups(
   partitions: readonly RunPartition[],
   nowMs?: number,
+  runContext?: TableRollupRunContext,
 ): TableRollup[] {
   const groups = new Map<string, RunPartition[]>();
   for (const part of partitions) {
@@ -119,6 +125,10 @@ export function buildTableRollups(
     }
   }
 
+  const isRunAborted = runContext?.runStatus === 'aborted';
+  const runFinishedAt = runContext?.runFinishedAt ?? null;
+  const runFinishedMs = parseTimestampMs(runFinishedAt);
+
   const rollups: TableRollup[] = [];
   for (const [tableKey, groupParts] of groups) {
     const first = groupParts[0];
@@ -128,6 +138,7 @@ export function buildTableRollups(
     let failedPartitions = 0;
     let leasedPartitions = 0;
     let pendingPartitions = 0;
+    let retryingPartitions = 0;
     let rowsIn = 0;
     let rowsOut = 0;
     let bytesWritten = 0;
@@ -140,7 +151,10 @@ export function buildTableRollups(
       if (part.status === 'completed') completedPartitions += 1;
       else if (part.status === 'failed') failedPartitions += 1;
       else if (part.status === 'leased') leasedPartitions += 1;
-      else pendingPartitions += 1;
+      else {
+        pendingPartitions += 1;
+        if (part.next_attempt_at) retryingPartitions += 1;
+      }
 
       if (part.write_manifest) {
         rowsIn += part.write_manifest.rows_in;
@@ -165,7 +179,9 @@ export function buildTableRollups(
     const status: TableRollupStatus =
       failedPartitions > 0
         ? 'failed'
-        : leasedPartitions > 0 || (completedPartitions > 0 && pendingPartitions > 0)
+        : leasedPartitions > 0 ||
+            (!isRunAborted && retryingPartitions > 0) ||
+            (completedPartitions > 0 && pendingPartitions > 0)
           ? 'running'
           : totalPartitions > 0 && completedPartitions === totalPartitions
             ? 'completed'
@@ -174,6 +190,14 @@ export function buildTableRollups(
     const allTerminal =
       totalPartitions > 0 && completedPartitions + failedPartitions === totalPartitions;
 
+    const effectiveEndAt: string | null = allTerminal
+      ? latestFinishedAt
+      : runFinishedMs !== null
+        ? latestFinishMs !== null && latestFinishMs > runFinishedMs
+          ? latestFinishedAt
+          : runFinishedAt
+        : null;
+
     let elapsedSeconds: number | null = null;
     if (earliestStartedAt !== null) {
       if (allTerminal) {
@@ -181,6 +205,8 @@ export function buildTableRollups(
           latestFinishedAt !== null
             ? computeElapsedSeconds(earliestStartedAt, latestFinishedAt, nowMs)
             : null;
+      } else if (effectiveEndAt !== null) {
+        elapsedSeconds = computeElapsedSeconds(earliestStartedAt, effectiveEndAt, nowMs);
       } else {
         elapsedSeconds = computeElapsedSeconds(earliestStartedAt, null, nowMs);
       }
@@ -203,7 +229,7 @@ export function buildTableRollups(
       rowsOut,
       bytesWritten,
       earliestStartedAt,
-      latestFinishedAt: allTerminal ? latestFinishedAt : null,
+      latestFinishedAt: allTerminal ? latestFinishedAt : effectiveEndAt,
       elapsedSeconds,
       rowsPerSec: throughput.rowsPerSec,
       mbPerSec: throughput.mbPerSec,

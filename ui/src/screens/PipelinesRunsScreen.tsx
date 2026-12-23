@@ -3685,7 +3685,7 @@ function CreatePipelineForm({
 }
 
 const PARTITION_TABLE_GRID_COLS =
-  'grid-cols-[minmax(160px,1.2fr)_minmax(130px,1fr)_84px_minmax(110px,0.9fr)_minmax(170px,1.5fr)_92px_96px]';
+  'grid-cols-[minmax(160px,1.2fr)_minmax(180px,1.2fr)_84px_92px_minmax(110px,0.9fr)_minmax(170px,1.5fr)_92px_108px]';
 const COMPLIANCE_TABLE_GRID_COLS =
   'grid-cols-[minmax(160px,1.2fr)_minmax(160px,1.2fr)_minmax(120px,0.9fr)_minmax(140px,1fr)]';
 const PARTITION_ROW_ESTIMATE_PX = 44;
@@ -3697,6 +3697,9 @@ interface RunPartitionRowProps {
   rowIndex: number;
   start: number;
   size: number;
+  runFinishedAt: string | null | undefined;
+  nowMs: number;
+  countdownNowMs: number;
   canRetryStatus: boolean;
   canExecute: boolean;
   hasActiveStage: boolean;
@@ -3712,6 +3715,9 @@ const RunPartitionRow = memo(function RunPartitionRow({
   rowIndex,
   start,
   size,
+  runFinishedAt,
+  nowMs,
+  countdownNowMs,
   canRetryStatus,
   canExecute,
   hasActiveStage,
@@ -3722,7 +3728,9 @@ const RunPartitionRow = memo(function RunPartitionRow({
   measureRef,
 }: RunPartitionRowProps) {
   const isFailed = p.status === 'failed';
-  const canRetryRow = isFailed && canRetryStatus;
+  const isRetrying = p.status === 'pending' && Boolean(p.next_attempt_at);
+  const canRetryRow = (isFailed || isRetrying) && canRetryStatus;
+  const partElapsed = computeElapsedSeconds(p.started_at, p.finished_at ?? runFinishedAt, nowMs);
 
   return (
     <div
@@ -3739,7 +3747,7 @@ const RunPartitionRow = memo(function RunPartitionRow({
         transform: `translateY(${start}px)`,
       }}
       className={`grid ${PARTITION_TABLE_GRID_COLS} items-center border-b border-slate-100 ${
-        isFailed ? 'bg-rose-50/70' : 'bg-white'
+        isFailed ? 'bg-rose-50/70' : isRetrying ? 'bg-amber-50/60' : 'bg-white'
       }`}
     >
       <div role="cell" aria-colindex={1} className="px-3 py-2 font-mono truncate">
@@ -3750,36 +3758,51 @@ const RunPartitionRow = memo(function RunPartitionRow({
           className={
             isFailed
               ? 'inline-flex items-center rounded-lg bg-rose-100 px-2 py-0.5 font-semibold text-rose-900'
-              : p.status === 'completed'
-                ? 'inline-flex items-center rounded-lg bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900'
-                : undefined
+              : isRetrying
+                ? 'inline-flex items-center rounded-lg bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 tabular-nums'
+                : p.status === 'completed'
+                  ? 'inline-flex items-center rounded-lg bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900'
+                  : p.status === 'leased'
+                    ? 'inline-flex items-center rounded-lg bg-indigo-100 px-2 py-0.5 font-semibold text-indigo-900'
+                    : undefined
           }
         >
-          {p.status}
+          {isRetrying && p.next_attempt_at
+            ? `retrying · ${formatRetryCountdown(p.next_attempt_at, countdownNowMs)}`
+            : p.status}
           {p.error_kind ? ` (${p.error_kind})` : ''}
         </span>
       </div>
       <div role="cell" aria-colindex={3} className="px-3 py-2 tabular-nums">
         {p.attempts}/{p.max_attempts}
       </div>
-      <div role="cell" aria-colindex={4} className="px-3 py-2 font-mono truncate">
+      <div
+        role="cell"
+        aria-colindex={4}
+        className="px-3 py-2 text-right tabular-nums whitespace-nowrap"
+      >
+        {formatElapsedDuration(partElapsed)}
+      </div>
+      <div role="cell" aria-colindex={5} className="px-3 py-2 font-mono truncate">
         {p.lease_owner ?? '—'}
       </div>
       <div
         role="cell"
-        aria-colindex={5}
+        aria-colindex={6}
         className={
           p.error_detail
-            ? 'px-3 py-2 font-mono text-rose-800 break-words'
+            ? isRetrying
+              ? 'px-3 py-2 font-mono text-amber-900 break-words'
+              : 'px-3 py-2 font-mono text-rose-800 break-words'
             : 'px-3 py-2 text-slate-500'
         }
       >
         {p.error_detail ?? '—'}
       </div>
-      <div role="cell" aria-colindex={6} className="px-3 py-2 text-right tabular-nums">
+      <div role="cell" aria-colindex={7} className="px-3 py-2 text-right tabular-nums">
         {p.write_manifest ? formatNumber(p.write_manifest.rows_out) : '—'}
       </div>
-      <div role="cell" aria-colindex={7} className="px-3 py-2 text-right whitespace-nowrap">
+      <div role="cell" aria-colindex={8} className="px-3 py-2 text-right whitespace-nowrap">
         {canRetryRow ? (
           <ActionButton
             tone="outlined-primary"
@@ -3788,10 +3811,14 @@ const RunPartitionRow = memo(function RunPartitionRow({
             pending={isRetryPending && isRetryingThisPartition}
             pendingLabel="Retrying…"
             onClick={() => onRetryPartition(p.partition_id)}
-            aria-label={`Retry partition ${p.partition_id}`}
+            aria-label={
+              isRetrying
+                ? `Retry partition ${p.partition_id} now`
+                : `Retry partition ${p.partition_id}`
+            }
             className="rounded-full px-2.5 py-1 text-xs font-semibold"
           >
-            Retry
+            {isRetrying ? 'Retry Now' : 'Retry'}
           </ActionButton>
         ) : (
           <span className="text-slate-400">—</span>
@@ -3804,6 +3831,9 @@ const RunPartitionRow = memo(function RunPartitionRow({
 interface RunPartitionsTableProps {
   partitions: readonly RunPartition[];
   runStatus: RunStatus;
+  runFinishedAt: string | null | undefined;
+  nowMs: number;
+  countdownNowMs: number;
   canExecute: boolean;
   hasActiveStage: boolean;
   isRetryPending: boolean;
@@ -3815,6 +3845,9 @@ interface RunPartitionsTableProps {
 const RunPartitionsTable = memo(function RunPartitionsTable({
   partitions,
   runStatus,
+  runFinishedAt,
+  nowMs,
+  countdownNowMs,
   canExecute,
   hasActiveStage,
   isRetryPending,
@@ -3831,7 +3864,7 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
     getScrollElement: () => scrollContainerRef.current,
     estimateSize: () => PARTITION_ROW_ESTIMATE_PX,
     overscan: 6,
-    initialRect: { width: 920, height: 360 },
+    initialRect: { width: 1000, height: 360 },
     measureElement: (element) => {
       const height = element.getBoundingClientRect().height;
       return height > 0 ? height : PARTITION_ROW_ESTIMATE_PX;
@@ -3854,8 +3887,8 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
         role="table"
         aria-label="Run partitions"
         aria-rowcount={partitions.length + 1}
-        aria-colcount={7}
-        className="min-w-[840px] text-left text-xs"
+        aria-colcount={8}
+        className="min-w-[1000px] text-left text-xs"
       >
         <div role="rowgroup" className="sticky top-0 z-10">
           <div
@@ -3872,16 +3905,19 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
             <div role="columnheader" aria-colindex={3} className="px-3 py-2">
               Attempts
             </div>
-            <div role="columnheader" aria-colindex={4} className="px-3 py-2">
-              Lease owner
+            <div role="columnheader" aria-colindex={4} className="px-3 py-2 text-right">
+              Duration
             </div>
             <div role="columnheader" aria-colindex={5} className="px-3 py-2">
+              Lease owner
+            </div>
+            <div role="columnheader" aria-colindex={6} className="px-3 py-2">
               Error detail
             </div>
-            <div role="columnheader" aria-colindex={6} className="px-3 py-2 text-right">
+            <div role="columnheader" aria-colindex={7} className="px-3 py-2 text-right">
               Rows out
             </div>
-            <div role="columnheader" aria-colindex={7} className="px-3 py-2 text-right">
+            <div role="columnheader" aria-colindex={8} className="px-3 py-2 text-right">
               Actions
             </div>
           </div>
@@ -3897,6 +3933,9 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
                 rowIndex={virtualRow.index}
                 start={virtualRow.start}
                 size={virtualRow.size}
+                runFinishedAt={runFinishedAt}
+                nowMs={nowMs}
+                countdownNowMs={countdownNowMs}
                 canRetryStatus={canRetryStatus}
                 canExecute={canExecute}
                 hasActiveStage={hasActiveStage}
@@ -4342,7 +4381,7 @@ function RunDetail({
     window.print();
   }, []);
   const hasRetryingPartitions = Boolean(
-    run?.partitions.some((p) => p.status === 'pending' && Boolean(p.next_attempt_at)),
+    runActive && run?.partitions.some((p) => p.status === 'pending' && Boolean(p.next_attempt_at)),
   );
   const [countdownNowMs, setCountdownNowMs] = useState(() => Date.now());
 
@@ -4390,7 +4429,10 @@ function RunDetail({
       : undefined;
   const total = run.partitions.length;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-  const tableRollups = buildTableRollups(run.partitions, nowMs);
+  const tableRollups = buildTableRollups(run.partitions, nowMs, {
+    runStatus: run.status,
+    runFinishedAt: run.finished_at,
+  });
   const partitionsViewMode: 'tables' | 'flat' =
     partitionsViewOverride ?? (total >= 100 ? 'flat' : 'tables');
   const runElapsedSeconds = computeElapsedSeconds(run.started_at, run.finished_at, nowMs);
@@ -4735,6 +4777,9 @@ function RunDetail({
                   <RunPartitionsTable
                     partitions={run.partitions}
                     runStatus={run.status}
+                    runFinishedAt={run.finished_at}
+                    nowMs={nowMs}
+                    countdownNowMs={countdownNowMs}
                     canExecute={canExecute}
                     hasActiveStage={hasActiveStage}
                     isRetryPending={isRetryFailedPending}
@@ -4964,7 +5009,7 @@ function RunDetail({
                                                     run.status === 'running');
                                                 const partElapsed = computeElapsedSeconds(
                                                   p.started_at,
-                                                  p.finished_at,
+                                                  p.finished_at ?? run.finished_at,
                                                   nowMs,
                                                 );
                                                 return (
