@@ -468,6 +468,7 @@ cargo bench -p unbak-server --bench list_runs_latency
 cargo bench -p unbak-server --bench lease_partition_contention
 cargo bench -p unbak-server --bench run_logs_contention
 cargo bench -p unbak-server --bench complete_partition_contention
+cargo bench -p unbak-server --bench active_runs_latency
 cargo bench -p unbak-worker --bench deid_pipeline_overlap
 cargo bench -p unbak-worker --bench kept_key_store_spilled_reads
 cargo bench -p unbak-worker --bench subset_hot_path
