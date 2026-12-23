@@ -1126,11 +1126,12 @@ async fn list_connections_and_get_connection_populate_latest_snapshot_id() {
     let store = Arc::new(InMemoryStore::new());
     let app = build_router(AppState::new(store.clone()));
 
+    let operator_pass = format!("latest-snap-{}", Uuid::new_v4());
     let operator_tok = create_and_login(
         &app,
         &store,
         "operator.latest.snap",
-        "SyntheticPass!1234",
+        &operator_pass,
         vec![Role::Operator],
     )
     .await;
