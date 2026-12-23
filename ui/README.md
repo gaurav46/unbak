@@ -19,6 +19,8 @@ Before sign-in, `App.tsx` renders **`LoginScreen`** (`src/screens/LoginScreen.ts
 9. **Security & Audit** (`src/screens/SecurityAuditScreen.tsx`, `audit:read` / `keys:manage` / `notifications:manage`): inspect active & retired FIPS 203 `ML-KEM-768` and FIPS 204 `ML-DSA-65` keys, rotate PQC keys (`keys:manage`), filter (including actor/resource filters) and sort (`asc` oldest first or `desc` newest first) the audit log with an expandable event detail drawer and export (`audit:read`), configure outbound **Alert Channels & Webhooks** with scoped webhook routing, inspect deliveries, and trigger manual delivery retry (`notifications:manage`), and run **independent client-side ML-DSA-65 verification** directly in the browser (`@noble/post-quantum`, offloaded by `src/lib/pqcVerifyClient.ts` to the `src/lib/pqcVerify.worker.ts` Web Worker with a chunked fallback when Web Workers are unavailable) alongside server-side chain verification (`GET /api/audit/verify`).
 10. **Account** (`src/screens/AccountScreen.tsx`, labeled **Account Settings**): inspect personal profile and effective permissions, and mint, reveal once, or revoke up to 25 active personal `ML-DSA-65` API tokens (`GET/POST /api/auth/tokens`, `DELETE /api/auth/tokens/{id}`, preset lifetimes `7–365` days) for workers and automation; the header account menu also provides self-service `ML-KEM-768` password change (`POST /api/auth/change-password`) and server-side logout (`POST /api/auth/logout`).
 
+When `GET /api/system/status` (queried via `useSystemStatus` in `src/api/hooks.ts`) reports ephemeral in-memory storage (`ephemeral: true`), the console surfaces three storage-mode notices: `AppShell` (`src/components/AppShell.tsx`) renders a dismissible top banner (`ephemeral-storage-banner`) and a navigation-rail indicator (`rail-storage-mode-indicator`), and `ConnectionsSnapshotsScreen` (`src/screens/ConnectionsSnapshotsScreen.tsx`) renders a Getting Started notice (`getting-started-ephemeral-note`). When `ignored_database_url` is `true`, these notices also indicate that `DATABASE_URL` is configured and ignored in the active build.
+
 ## Real-Time Updates (`SharedWorker` WebSocket & Live Notifications)
 
 All 10 authenticated screens stay automatically synchronized across concurrent users and open browser tabs ([ADR 0013](../docs/adr/0013-realtime-websockets-sharedworker.md)):
@@ -44,9 +46,10 @@ The console uses a Material 3 colour scheme seeded from teal, with Light (the de
 - `unbak.realtime.persistToasts` (`src/context/RealtimeContext.tsx`): Live Activity **Keep toasts open** preference for toast notifications.
 - `unbak.onboardingDismissed.v1:<userId>` (`src/lib/onboarding.ts`): per-user dismissal flag for the Getting Started checklist.
 
-`sessionStorage` stores only per-user unsaved policy rule drafts (never unmasked sample values):
+`sessionStorage` stores only per-tab non-sensitive UI state and unsaved policy rule drafts (never credentials, bearer tokens, or unmasked sample values):
 
 - `unbak.policyDraft.v1:<userId>:<policyId>` (`src/lib/policyDraftStorage.ts`): unsaved Policy Editor draft definitions, cleared on sign-out or user switch (`src/App.tsx`).
+- `unbak.ui.ephemeralStorageBannerDismissed` (`src/components/AppShell.tsx`): per-tab dismissal flag for the ephemeral-storage banner (`ephemeral-storage-banner`), stored in `sessionStorage` rather than `localStorage` so the warning reappears in new tabs and browser sessions.
 
 Bearer tokens (`src/api/client.ts`) remain in memory only and are never written to `localStorage` or `sessionStorage`.
 
@@ -65,7 +68,7 @@ The UI talks to `unbak-server`'s control-plane API, served unversioned under `/a
   Never edit `src/api/generated/schema.ts` by hand. `src/api/contract.test.ts` fails if `src/api/openapi.json` differs from `docs/api/openapi.json`.
 - `API_BASE` in `src/api/client.ts` is the only place the `/api` prefix appears (a test enforces it), including `buildWsUrl('/events/ws')`.
 - Every REST call goes through `apiCall(method, route, …)`. The route, method, path/query parameters, request body and response are typed from the generated schema, so calling an endpoint the server does not serve does not compile. The MSW handlers in `src/mocks/handlers.ts` are registered the same way and execute real `@noble/post-quantum` ML-KEM-768 decapsulation and ML-DSA-65 signing in mock mode.
-- `useRuns` calls `GET /api/runs` directly, `usePolicyVersions` calls `GET /api/policies/{id}/versions` directly, and `useApprovalQueue` calls `GET /api/approvals/queue` directly (`src/api/hooks.ts`). Where the server has no single composite endpoint for a view, the UI composes existing ones: snapshots per connection and bulk review as one review call per suggestion.
+- `useSystemStatus` calls `GET /api/system/status` directly, `useRuns` calls `GET /api/runs` directly, `usePolicyVersions` calls `GET /api/policies/{id}/versions` directly, and `useApprovalQueue` calls `GET /api/approvals/queue` directly (`src/api/hooks.ts`). Where the server has no single composite endpoint for a view, the UI composes existing ones: snapshots per connection and bulk review as one review call per suggestion.
 
 ## Sign-in & Post-Quantum Transport
 

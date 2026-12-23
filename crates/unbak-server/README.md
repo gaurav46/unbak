@@ -365,5 +365,16 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `ALLOWED_WEBHOOK_SECRET_PURPOSES` (`webhook_signing`). Attaching or changing a signing secret,
     or changing the destination URL of a signed notification channel, additionally requires
     `keys:manage` (returning HTTP `403 Forbidden` otherwise).
+- **Health, runtime system status & startup storage warnings:**
+  - `GET /healthz` (unauthenticated) returns `HealthResponse` (`status`, `version`, and
+    `storage_mode: "in_memory"`), intentionally omitting environment flags so unauthenticated
+    health probes do not disclose server configuration.
+  - `GET /api/system/status` requires `AuthUser` (returning HTTP `401 Unauthorized` when
+    unauthenticated and accessible to any authenticated role including `viewer`) and returns
+    `SystemStatusResponse` (`storage_mode`, `ephemeral`, `ignored_database_url`).
+  - On startup, `log_in_memory_storage_warnings` emits a `WARN` log noting that `unbak-server` is
+    running with ephemeral `InMemoryStore` (state resets on restart), plus a second `WARN` listing
+    `ignored_env_vars` whenever `DATABASE_URL` or `UNBAK_DB_MAX_CONNECTIONS` is set to a non-empty
+    value.
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
   `ui/` generates TypeScript types directly from the server contract.
