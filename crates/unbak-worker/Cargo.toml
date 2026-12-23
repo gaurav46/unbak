@@ -52,6 +52,7 @@ axum.workspace = true
 sink-clickhouse.workspace = true
 source-postgres.workspace = true
 unbak-deid.workspace = true
+unbak-server = { workspace = true, features = ["test-support"] }
 unbak-testkit.workspace = true
 unbak-types.workspace = true
 

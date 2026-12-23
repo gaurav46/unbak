@@ -5681,6 +5681,7 @@ impl InMemoryStore {
     ///
     /// # Errors
     /// Returns [`ServerError::Internal`] if the store lock is poisoned.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn seed_historical_run_for_bench(&self, run: Run) -> Result<()> {
         let mut guard = self.write()?;

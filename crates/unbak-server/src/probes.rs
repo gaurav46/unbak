@@ -65,6 +65,7 @@ impl ProbePolicy {
     /// Explicit test-only policy allowing loopback targets (for ephemeral `127.0.0.1` listeners
     /// in integration tests) while keeping link-local, cloud metadata, and RFC 1918 networks
     /// blocked.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn allow_loopback_for_tests() -> Self {
         Self {
