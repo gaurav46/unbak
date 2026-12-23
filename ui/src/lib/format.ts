@@ -7,8 +7,10 @@ export function formatBytes(bytes: number): string {
   return `${value >= 100 || exp === 0 ? value.toFixed(0) : value.toFixed(1)} ${unit}`;
 }
 
+const US_NUMBER_FORMATTER = new Intl.NumberFormat('en-US');
+
 export function formatNumber(value: number): string {
-  return new Intl.NumberFormat('en-US').format(value);
+  return US_NUMBER_FORMATTER.format(value);
 }
 
 export function formatPercent(ratio: number): string {

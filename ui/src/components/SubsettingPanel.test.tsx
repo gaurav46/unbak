@@ -105,8 +105,9 @@ describe('SubsettingPanel', () => {
     await user.click(toggle);
     expect(onChange).toHaveBeenCalledTimes(1);
     const created = onChange.mock.calls[0]?.[0] as PolicySubsettingConfig;
-    expect(created.target_table).toBe('Patients');
-    expect(created.sample_percent).toBe(10);
+    expect(created.targets).toHaveLength(1);
+    expect(created.targets[0]?.target_table).toBe('Patients');
+    expect(created.targets[0]?.sample_percent).toBe(10);
 
     rerender(
       <SubsettingPanel
@@ -118,10 +119,10 @@ describe('SubsettingPanel', () => {
       />,
     );
 
-    const targetSelect = screen.getByRole('combobox', { name: 'Target root table' });
+    const targetSelect = screen.getByRole('combobox', { name: 'Target table' });
     expect(targetSelect).not.toHaveAttribute('aria-label');
 
-    const sampleInput = screen.getByRole('spinbutton', { name: 'Sample percentage (1–100%)' });
+    const sampleInput = screen.getByRole('spinbutton', { name: 'Sample %' });
     expect(sampleInput).not.toHaveAttribute('aria-label');
 
     const seedInput = screen.getByRole('textbox', { name: 'Deterministic seed ref' });
@@ -131,7 +132,7 @@ describe('SubsettingPanel', () => {
     expect(lookupSelect).not.toHaveAttribute('aria-label');
 
     const predicateInput = screen.getByRole('textbox', {
-      name: 'Optional root filter predicate (applied before sampling)',
+      name: 'Optional WHERE predicate',
     });
     expect(predicateInput).not.toHaveAttribute('aria-label');
 
@@ -207,10 +208,14 @@ describe('SubsettingPanel', () => {
 
     function StatefulSubsettingHarness() {
       const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
-        target_schema: 'dbo',
-        target_table: 'Orders',
-        sample_percent: 10,
-        root_predicate: null,
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'Orders',
+            sample_percent: 10,
+            root_predicate: null,
+          },
+        ],
         seed_ref: 'lower-env-seed-v1',
         lookup_mode: 'full',
         cycle_break_edges: [],
@@ -244,7 +249,7 @@ describe('SubsettingPanel', () => {
 
     expect(within(previewRegion).queryByRole('alert')).not.toBeInTheDocument();
     expect(document.activeElement).not.toBe(document.body);
-    expect(screen.getByLabelText('Target root table')).toHaveFocus();
+    expect(screen.getByLabelText('Target table')).toHaveFocus();
   });
 
   it('restores keyboard focus when removing cycle-breaking edge chips via Enter', async () => {
@@ -308,10 +313,14 @@ describe('SubsettingPanel', () => {
 
     function StatefulChipHarness() {
       const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
-        target_schema: 'dbo',
-        target_table: 'Orders',
-        sample_percent: 10,
-        root_predicate: null,
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'Orders',
+            sample_percent: 10,
+            root_predicate: null,
+          },
+        ],
         seed_ref: 'lower-env-seed-v1',
         lookup_mode: 'full',
         cycle_break_edges: [
@@ -372,13 +381,17 @@ describe('SubsettingPanel', () => {
       { schema_name: 'dbo', table_name: 'AuditLogs', mode: 'truncate' },
     ];
     const initialSubsetting: PolicySubsettingConfig = {
-      target_schema: 'dbo',
-      target_table: 'Patients',
-      get sample_percent() {
-        renderReads += 1;
-        return 10;
-      },
-      root_predicate: null,
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'Patients',
+          get sample_percent() {
+            renderReads += 1;
+            return 10;
+          },
+          root_predicate: null,
+        },
+      ],
       seed_ref: 'lower-env-seed-v1',
       lookup_mode: 'full',
       cycle_break_edges: [],
@@ -434,7 +447,7 @@ describe('SubsettingPanel', () => {
     expect(renderReads).toBeGreaterThan(0);
     expect(previewSpy).toHaveBeenCalledTimes(1);
 
-    const targetSelect = screen.getByRole('combobox', { name: 'Target root table' });
+    const targetSelect = screen.getByRole('combobox', { name: 'Target table' });
     const optionTexts = within(targetSelect)
       .getAllByRole('option')
       .map((opt) => opt.textContent);
@@ -450,10 +463,14 @@ describe('SubsettingPanel', () => {
 
     function PredicateHarness() {
       const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
-        target_schema: 'dbo',
-        target_table: 'Patients',
-        sample_percent: 10,
-        root_predicate: null,
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'Patients',
+            sample_percent: 10,
+            root_predicate: null,
+          },
+        ],
         seed_ref: 'lower-env-seed-v1',
         lookup_mode: 'full',
         cycle_break_edges: [],
@@ -473,23 +490,25 @@ describe('SubsettingPanel', () => {
     render(<PredicateHarness />);
 
     const predicateInput = screen.getByRole('textbox', {
-      name: 'Optional root filter predicate (applied before sampling)',
+      name: 'Optional WHERE predicate',
     });
 
     await user.type(predicateInput, "  region_code = 'US' AND active = 1  ");
     expect(predicateInput).toHaveValue("  region_code = 'US' AND active = 1  ");
-    expect(latestRef.current?.root_predicate).toBe("  region_code = 'US' AND active = 1  ");
+    expect(latestRef.current?.targets[0]?.root_predicate).toBe(
+      "  region_code = 'US' AND active = 1  ",
+    );
 
     await user.tab();
     expect(predicateInput).toHaveValue("region_code = 'US' AND active = 1");
-    expect(latestRef.current?.root_predicate).toBe("region_code = 'US' AND active = 1");
+    expect(latestRef.current?.targets[0]?.root_predicate).toBe("region_code = 'US' AND active = 1");
 
     await user.clear(predicateInput);
     await user.type(predicateInput, '   ');
     expect(predicateInput).toHaveValue('   ');
     await user.tab();
     expect(predicateInput).toHaveValue('');
-    expect(latestRef.current?.root_predicate).toBeNull();
+    expect(latestRef.current?.targets[0]?.root_predicate).toBeNull();
   });
 
   it('allows clearing and retyping sample_percent, clamps out-of-range values on blur, restores on empty blur, and syncs external updates', async () => {
@@ -498,17 +517,26 @@ describe('SubsettingPanel', () => {
 
     function SamplePercentHarness({ externalPercent }: { externalPercent?: number }) {
       const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
-        target_schema: 'dbo',
-        target_table: 'Patients',
-        sample_percent: 10,
-        root_predicate: null,
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'Patients',
+            sample_percent: 10,
+            root_predicate: null,
+          },
+        ],
         seed_ref: 'lower-env-seed-v1',
         lookup_mode: 'full',
         cycle_break_edges: [],
       });
       const displayed =
         externalPercent !== undefined && subsetting
-          ? { ...subsetting, sample_percent: externalPercent }
+          ? {
+              ...subsetting,
+              targets: subsetting.targets.map((t, i) =>
+                i === 0 ? { ...t, sample_percent: externalPercent } : t,
+              ),
+            }
           : subsetting;
       latestRef.current = displayed;
       return (
@@ -524,41 +552,41 @@ describe('SubsettingPanel', () => {
 
     const { rerender } = render(<SamplePercentHarness />);
 
-    const sampleInput = screen.getByRole('spinbutton', { name: 'Sample percentage (1–100%)' });
+    const sampleInput = screen.getByRole('spinbutton', { name: 'Sample %' });
     expect(sampleInput).toHaveValue(10);
 
     // Clear completely with Backspace and type 25.
     await user.click(sampleInput);
     await user.keyboard('{Backspace}{Backspace}');
     expect(sampleInput).toHaveValue(null);
-    expect(latestRef.current?.sample_percent).toBe(1);
+    expect(latestRef.current?.targets[0]?.sample_percent).toBe(1);
 
     await user.keyboard('25');
     expect(sampleInput).toHaveValue(25);
-    expect(latestRef.current?.sample_percent).toBe(25);
+    expect(latestRef.current?.targets[0]?.sample_percent).toBe(25);
 
     // Clear and blur restores last valid value (25).
     await user.clear(sampleInput);
     expect(sampleInput).toHaveValue(null);
     await user.tab();
     expect(sampleInput).toHaveValue(25);
-    expect(latestRef.current?.sample_percent).toBe(25);
+    expect(latestRef.current?.targets[0]?.sample_percent).toBe(25);
 
     // Out-of-range values clamp on blur: 150 -> 100, 0 -> 1.
     await user.clear(sampleInput);
     await user.type(sampleInput, '150');
     expect(sampleInput).toHaveValue(150);
-    expect(latestRef.current?.sample_percent).toBe(15);
+    expect(latestRef.current?.targets[0]?.sample_percent).toBe(15);
     await user.tab();
     expect(sampleInput).toHaveValue(100);
-    expect(latestRef.current?.sample_percent).toBe(100);
+    expect(latestRef.current?.targets[0]?.sample_percent).toBe(100);
 
     await user.clear(sampleInput);
     await user.type(sampleInput, '0');
-    expect(latestRef.current?.sample_percent).toBe(100);
+    expect(latestRef.current?.targets[0]?.sample_percent).toBe(100);
     await user.tab();
     expect(sampleInput).toHaveValue(1);
-    expect(latestRef.current?.sample_percent).toBe(1);
+    expect(latestRef.current?.targets[0]?.sample_percent).toBe(1);
 
     // External prop update syncs the displayed draft string.
     rerender(<SamplePercentHarness externalPercent={42} />);
@@ -568,10 +596,14 @@ describe('SubsettingPanel', () => {
   it('shows an explicit invalid-target option and inline error when the root table is removed or truncated', async () => {
     const user = userEvent.setup();
     const initialSubsetting: PolicySubsettingConfig = {
-      target_schema: 'dbo',
-      target_table: 'Patients',
-      sample_percent: 25,
-      root_predicate: "region_code = 'US' AND active = 1",
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'Patients',
+          sample_percent: 25,
+          root_predicate: "region_code = 'US' AND active = 1",
+        },
+      ],
       seed_ref: 'lower-env-seed-v1',
       lookup_mode: 'full',
       cycle_break_edges: [],
@@ -596,7 +628,7 @@ describe('SubsettingPanel', () => {
     const removedTables = TABLES.filter((t) => t.table_name !== 'Patients');
     const { rerender } = render(<InvalidTargetHarness tables={removedTables} />);
 
-    const targetSelect = screen.getByRole('combobox', { name: 'Target root table' });
+    const targetSelect = screen.getByRole('combobox', { name: 'Target table' });
     expect(targetSelect).toHaveAttribute('aria-invalid', 'true');
     expect(targetSelect).toHaveValue('dbo.Patients');
     expect(targetSelect).toHaveAccessibleDescription(
@@ -772,10 +804,14 @@ describe('SubsettingPanel', () => {
 
     function VirtualFkHarness({ editable }: { editable: boolean }) {
       const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
-        target_schema: 'dbo',
-        target_table: 'customers',
-        sample_percent: 10,
-        root_predicate: null,
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'customers',
+            sample_percent: 10,
+            root_predicate: null,
+          },
+        ],
         seed_ref: 'lower-env-seed-v1',
         lookup_mode: 'referenced_only',
         cycle_break_edges: [],
@@ -868,10 +904,14 @@ describe('SubsettingPanel', () => {
   it('highlights orphaned virtual foreign key rows, renders one-click removal chips in the preview alert, and supports inline repair via invalid table selects', async () => {
     const user = userEvent.setup();
     const initialSubsetting: PolicySubsettingConfig = {
-      target_schema: 'dbo',
-      target_table: 'Patients',
-      sample_percent: 10,
-      root_predicate: null,
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'Patients',
+          sample_percent: 10,
+          root_predicate: null,
+        },
+      ],
       seed_ref: 'lower-env-seed-v1',
       lookup_mode: 'full',
       cycle_break_edges: [],
@@ -973,10 +1013,14 @@ describe('SubsettingPanel', () => {
 
     function OneClickRemoveHarness() {
       const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
-        target_schema: 'dbo',
-        target_table: 'Patients',
-        sample_percent: 10,
-        root_predicate: null,
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'Patients',
+            sample_percent: 10,
+            root_predicate: null,
+          },
+        ],
         seed_ref: 'lower-env-seed-v1',
         lookup_mode: 'full',
         cycle_break_edges: [],
@@ -1016,7 +1060,7 @@ describe('SubsettingPanel', () => {
     expect(screen.queryByTestId('virtual-fk-row-vfk_claims_patients')).not.toBeInTheDocument();
     expect(within(previewRegion).queryByRole('alert')).not.toBeInTheDocument();
     expect(document.activeElement).not.toBe(document.body);
-    expect(screen.getByLabelText('Target root table')).toHaveFocus();
+    expect(screen.getByLabelText('Target table')).toHaveFocus();
   });
 
   it('closes and resets vfkDraft when subsetting is toggled off and back on, and guards against out-of-bounds editingIndex on Save', async () => {
@@ -1028,10 +1072,14 @@ describe('SubsettingPanel', () => {
       externalSubsetting?: PolicySubsettingConfig | null;
     }) {
       const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
-        target_schema: 'dbo',
-        target_table: 'Patients',
-        sample_percent: 10,
-        root_predicate: null,
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'Patients',
+            sample_percent: 10,
+            root_predicate: null,
+          },
+        ],
         seed_ref: 'lower-env-seed-v1',
         lookup_mode: 'full',
         cycle_break_edges: [],
@@ -1078,10 +1126,14 @@ describe('SubsettingPanel', () => {
     rerender(
       <ToggleAndStaleEditHarness
         externalSubsetting={{
-          target_schema: 'dbo',
-          target_table: 'Patients',
-          sample_percent: 10,
-          root_predicate: null,
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
           seed_ref: 'lower-env-seed-v1',
           lookup_mode: 'full',
           cycle_break_edges: [],
@@ -1108,10 +1160,14 @@ describe('SubsettingPanel', () => {
     rerender(
       <ToggleAndStaleEditHarness
         externalSubsetting={{
-          target_schema: 'dbo',
-          target_table: 'Patients',
-          sample_percent: 10,
-          root_predicate: null,
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
           seed_ref: 'lower-env-seed-v1',
           lookup_mode: 'full',
           cycle_break_edges: [],
@@ -1217,10 +1273,14 @@ describe('SubsettingPanel', () => {
 
     function VfkFocusHarness() {
       const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
-        target_schema: 'dbo',
-        target_table: 'customers',
-        sample_percent: 10,
-        root_predicate: null,
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'customers',
+            sample_percent: 10,
+            root_predicate: null,
+          },
+        ],
         seed_ref: 'lower-env-seed-v1',
         lookup_mode: 'referenced_only',
         cycle_break_edges: [],
@@ -1394,10 +1454,14 @@ describe('SubsettingPanel', () => {
           tables={TABLES}
           catalogTables={CATALOG}
           subsetting={{
-            target_schema: 'dbo',
-            target_table: 'Patients',
-            sample_percent: 10,
-            root_predicate: "region_code = 'US'",
+            targets: [
+              {
+                target_schema: 'dbo',
+                target_table: 'Patients',
+                sample_percent: 10,
+                root_predicate: "region_code = 'US'",
+              },
+            ],
             seed_ref: 'lower-env-seed-v1',
             lookup_mode: 'full',
             cycle_break_edges: [],
@@ -1481,10 +1545,14 @@ describe('SubsettingPanel', () => {
           tables={TABLES}
           catalogTables={CATALOG}
           subsetting={{
-            target_schema: 'dbo',
-            target_table: 'Patients',
-            sample_percent: 10,
-            root_predicate: null,
+            targets: [
+              {
+                target_schema: 'dbo',
+                target_table: 'Patients',
+                sample_percent: 10,
+                root_predicate: null,
+              },
+            ],
             seed_ref: 'lower-env-seed-v1',
             lookup_mode: 'full',
             cycle_break_edges: [],
@@ -1635,10 +1703,14 @@ describe('SubsettingPanel', () => {
           tables={TABLES}
           catalogTables={CATALOG}
           subsetting={{
-            target_schema: 'dbo',
-            target_table: 'Patients',
-            sample_percent: 10,
-            root_predicate: null,
+            targets: [
+              {
+                target_schema: 'dbo',
+                target_table: 'Patients',
+                sample_percent: 10,
+                root_predicate: null,
+              },
+            ],
             seed_ref: 'lower-env-seed-v1',
             lookup_mode: 'full',
             cycle_break_edges: [],
@@ -1722,10 +1794,14 @@ describe('SubsettingPanel', () => {
     });
 
     const baseSubsetting: PolicySubsettingConfig = {
-      target_schema: 'dbo',
-      target_table: 'Patients',
-      sample_percent: 10,
-      root_predicate: null,
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'Patients',
+          sample_percent: 10,
+          root_predicate: null,
+        },
+      ],
       seed_ref: 'lower-env-seed-v1',
       lookup_mode: 'full',
       cycle_break_edges: [],
@@ -1757,7 +1833,17 @@ describe('SubsettingPanel', () => {
           snapshotId="00000000-0000-4000-8003-000000000001"
           tables={TABLES}
           catalogTables={CATALOG}
-          subsetting={{ ...baseSubsetting, sample_percent: 25 }}
+          subsetting={{
+            ...baseSubsetting,
+            targets: [
+              {
+                target_schema: 'dbo',
+                target_table: 'Patients',
+                sample_percent: 25,
+                root_predicate: null,
+              },
+            ],
+          }}
           editable={true}
           onChange={vi.fn()}
         />
@@ -1789,10 +1875,14 @@ describe('SubsettingPanel', () => {
         tables={TABLES}
         catalogTables={CATALOG}
         subsetting={{
-          target_schema: 'dbo',
-          target_table: 'Patients',
-          sample_percent: 10,
-          root_predicate: null,
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
           seed_ref: 'lower-env-seed-v1',
           lookup_mode: 'full',
           cycle_break_edges: [],
@@ -1843,5 +1933,91 @@ describe('SubsettingPanel', () => {
 
     await user.click(tableSortBtn);
     expect(headerByName(/^Table$/i)).toHaveAttribute('aria-sort', 'descending');
+  });
+
+  it('renders a Preserved badge and excludes preserve_destination tables from eligible subsetting targets', () => {
+    const tablesWithPreserved: PolicyTableRule[] = TABLES.map((t) =>
+      t.table_name === 'AuditLogs' ? { ...t, mode: 'preserve_destination' } : t,
+    );
+    const subsetting: PolicySubsettingConfig = {
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'Patients',
+          sample_percent: 10,
+          root_predicate: null,
+        },
+      ],
+      seed_ref: 'seed-preserve',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    };
+
+    render(
+      <SubsettingPanel
+        tables={tablesWithPreserved}
+        catalogTables={CATALOG}
+        subsetting={subsetting}
+        editable
+        onChange={vi.fn()}
+      />,
+    );
+
+    const targetSelect = screen.getByLabelText(/^target table$/i);
+    expect(within(targetSelect).queryByRole('option', { name: 'dbo.AuditLogs' })).toBeNull();
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+    expect(within(preview).getByText('Preserved')).toBeInTheDocument();
+  });
+
+  it('supports adding a related child target, shows union badges, and allows removing it', async () => {
+    const user = userEvent.setup();
+
+    function MultiTargetHarness() {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'Patients',
+            sample_percent: 10,
+            root_predicate: null,
+          },
+        ],
+        seed_ref: 'multi-seed-v1',
+        lookup_mode: 'full',
+        cycle_break_edges: [],
+      });
+      return (
+        <SubsettingPanel
+          tables={TABLES}
+          catalogTables={CATALOG}
+          subsetting={subsetting}
+          editable={true}
+          onChange={setSubsetting}
+        />
+      );
+    }
+
+    render(<MultiTargetHarness />);
+
+    expect(screen.getByTestId('policy-subsetting-panel')).toHaveTextContent('1 target · 2 waves');
+    const addTargetBtn = screen.getByRole('button', { name: 'Add target table' });
+    await user.click(addTargetBtn);
+
+    // Second eligible table (dbo.Encounters) is added automatically and shows Union with dbo.Patients.
+    expect(screen.getByTestId('policy-subsetting-panel')).toHaveTextContent('2 targets · 2 waves');
+    const row1 = screen.getByTestId('subset-target-row-1');
+    expect(within(row1).getByTestId('subset-target-union-badge-1')).toHaveTextContent(
+      'Union with dbo.Patients',
+    );
+    const preview = screen.getByTestId('fk-cascade-preview');
+    expect(preview).toHaveTextContent('Root (10%)');
+    expect(preview).toHaveTextContent('Root + Downstream (Union)');
+
+    // Remove the second target and verify we return to 1 target.
+    await user.click(screen.getByRole('button', { name: 'Remove target dbo.Encounters' }));
+    expect(screen.queryByTestId('subset-target-row-1')).not.toBeInTheDocument();
+    expect(screen.getByTestId('policy-subsetting-panel')).toHaveTextContent('1 target · 2 waves');
+    expect(preview).toHaveTextContent('Downstream FK');
   });
 });

@@ -81,9 +81,13 @@ describe('buildSubsetGraphPreview', () => {
 
   it('computes topological waves for full and referenced_only lookup modes', () => {
     const subFull: PolicySubsettingConfig = {
-      target_schema: 'dbo',
-      target_table: 'customers',
-      sample_percent: 10,
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'customers',
+          sample_percent: 10,
+        },
+      ],
       seed_ref: 'seed-1',
       lookup_mode: 'full',
       cycle_break_edges: [],
@@ -134,9 +138,13 @@ describe('buildSubsetGraphPreview', () => {
     const cyclicTables = [makeTableRule('dbo', 'alpha'), makeTableRule('dbo', 'beta')];
 
     const unresolved = buildSubsetGraphPreview(cyclicTables, cyclicCatalog, {
-      target_schema: 'dbo',
-      target_table: 'alpha',
-      sample_percent: 20,
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'alpha',
+          sample_percent: 20,
+        },
+      ],
       seed_ref: 'seed-1',
       lookup_mode: 'full',
       cycle_break_edges: [],
@@ -146,9 +154,13 @@ describe('buildSubsetGraphPreview', () => {
     expect(unresolved.cycleEdgeCandidates.length).toBe(2);
 
     const resolved = buildSubsetGraphPreview(cyclicTables, cyclicCatalog, {
-      target_schema: 'dbo',
-      target_table: 'alpha',
-      sample_percent: 20,
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'alpha',
+          sample_percent: 20,
+        },
+      ],
       seed_ref: 'seed-1',
       lookup_mode: 'full',
       cycle_break_edges: [
@@ -218,9 +230,13 @@ describe('buildSubsetGraphPreview', () => {
     expect(encodeSubsettingTablesKey(editedTables)).toBe(key);
 
     const preview = buildSubsetGraphPreview(decoded.slice(0, 3), catalog, {
-      target_schema: 'dbo',
-      target_table: 'customers',
-      sample_percent: 15,
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'customers',
+          sample_percent: 15,
+        },
+      ],
       seed_ref: 'seed-narrow',
       lookup_mode: 'full',
       cycle_break_edges: [],
@@ -258,9 +274,13 @@ describe('buildSubsetGraphPreview', () => {
     ];
 
     const preview = buildSubsetGraphPreview(multiFkTables, multiFkCatalog, {
-      target_schema: 'dbo',
-      target_table: 'users',
-      sample_percent: 10,
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'users',
+          sample_percent: 10,
+        },
+      ],
       seed_ref: 'seed-multi-fk',
       lookup_mode: 'full',
       cycle_break_edges: [],
@@ -299,9 +319,13 @@ describe('buildSubsetGraphPreview', () => {
 
     const startMs = performance.now();
     const preview = buildSubsetGraphPreview(chainTables, chainCatalog, {
-      target_schema: 'dbo',
-      target_table: 'chain_0000',
-      sample_percent: 10,
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'chain_0000',
+          sample_percent: 10,
+        },
+      ],
       seed_ref: 'seed-deep-chain',
       lookup_mode: 'full',
       cycle_break_edges: [],
@@ -374,9 +398,13 @@ describe('buildSubsetGraphPreview', () => {
     lookupTables.push({ schema_name: 'dbo', table_name: 'root_orders', mode: 'de_identify' });
 
     const preview = buildSubsetGraphPreview(lookupTables, lookupCatalog, {
-      target_schema: 'dbo',
-      target_table: 'root_orders',
-      sample_percent: 5,
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'root_orders',
+          sample_percent: 5,
+        },
+      ],
       seed_ref: 'seed-lookup-chain',
       lookup_mode: 'referenced_only',
       cycle_break_edges: [],
@@ -409,9 +437,13 @@ describe('buildSubsetGraphPreview', () => {
     ];
 
     const preview = buildSubsetGraphPreview(bakTables, bakCatalog, {
-      target_schema: 'dbo',
-      target_table: 'customers',
-      sample_percent: 10,
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'customers',
+          sample_percent: 10,
+        },
+      ],
       seed_ref: 'lower-env-seed-v1',
       lookup_mode: 'referenced_only',
       cycle_break_edges: [],
@@ -477,9 +509,13 @@ describe('buildSubsetGraphPreview', () => {
     const mixedTables = [makeTableRule('dbo', 'customers'), makeTableRule('dbo', 'orders')];
 
     const preview = buildSubsetGraphPreview(mixedTables, mixedCatalog, {
-      target_schema: 'dbo',
-      target_table: 'customers',
-      sample_percent: 10,
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'customers',
+          sample_percent: 10,
+        },
+      ],
       seed_ref: 'seed-1',
       lookup_mode: 'full',
       cycle_break_edges: [],
@@ -514,9 +550,13 @@ describe('buildSubsetGraphPreview', () => {
     const partialTables = [makeTableRule('dbo', 'customers'), makeTableRule('dbo', 'orders')];
 
     const missingChild = buildSubsetGraphPreview(partialTables, catalog, {
-      target_schema: 'dbo',
-      target_table: 'customers',
-      sample_percent: 10,
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'customers',
+          sample_percent: 10,
+        },
+      ],
       seed_ref: 'seed-1',
       lookup_mode: 'full',
       cycle_break_edges: [],
@@ -547,9 +587,13 @@ describe('buildSubsetGraphPreview', () => {
     expect(missingChild.waves).toEqual([]);
 
     const missingBothAndMultiple = buildSubsetGraphPreview(partialTables, catalog, {
-      target_schema: 'dbo',
-      target_table: 'customers',
-      sample_percent: 10,
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'customers',
+          sample_percent: 10,
+        },
+      ],
       seed_ref: 'seed-1',
       lookup_mode: 'full',
       cycle_break_edges: [],
@@ -596,9 +640,13 @@ describe('buildSubsetGraphPreview', () => {
 
   it('does not treat virtual foreign keys referencing truncated allow-listed tables as orphans', () => {
     const preview = buildSubsetGraphPreview(tables, catalog, {
-      target_schema: 'dbo',
-      target_table: 'customers',
-      sample_percent: 10,
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'customers',
+          sample_percent: 10,
+        },
+      ],
       seed_ref: 'seed-1',
       lookup_mode: 'full',
       cycle_break_edges: [],
@@ -617,5 +665,89 @@ describe('buildSubsetGraphPreview', () => {
     expect(preview.valid).toBe(true);
     expect(preview.error).toBeNull();
     expect(preview.orphanedVirtualFks).toEqual([]);
+  });
+
+  it('assigns preserve_destination role, round-trips key encoding, excludes from FK graph, and rejects as target', () => {
+    const summaries: SubsetTableSummary[] = [
+      { schema_name: 'dbo', table_name: 'customers', mode: 'de_identify' },
+      { schema_name: 'dbo', table_name: 'orders', mode: 'de_identify' },
+      { schema_name: 'dbo', table_name: 'audit_logs', mode: 'preserve_destination' },
+    ];
+    const encoded = encodeSubsettingTablesKey(summaries);
+    expect(decodeSubsettingTablesKey(encoded)).toEqual(summaries);
+
+    const preview = buildSubsetGraphPreview(summaries, catalog, {
+      targets: [{ target_schema: 'dbo', target_table: 'customers', sample_percent: 10 }],
+      seed_ref: 'seed-preserve',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    });
+    expect(preview.valid).toBe(true);
+    const auditStep = preview.waves[0]?.steps.find((s) => s.table === 'dbo.audit_logs');
+    expect(auditStep).toMatchObject({
+      table: 'dbo.audit_logs',
+      mode: 'preserve_destination',
+      role: 'preserve_destination',
+    });
+
+    const badRoot = buildSubsetGraphPreview(summaries, catalog, {
+      targets: [{ target_schema: 'dbo', target_table: 'audit_logs', sample_percent: 10 }],
+      seed_ref: 'seed-preserve',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    });
+    expect(badRoot.valid).toBe(false);
+    expect(badRoot.error).toContain('Preserve destination');
+  });
+
+  it('schedules related parent and child targets with union metadata and cascades to grandchildren', () => {
+    const preview = buildSubsetGraphPreview(tables, catalog, {
+      targets: [
+        { target_schema: 'dbo', target_table: 'customers', sample_percent: 10 },
+        { target_schema: 'dbo', target_table: 'orders', sample_percent: 50 },
+      ],
+      seed_ref: 'seed-union',
+      lookup_mode: 'referenced_only',
+      cycle_break_edges: [],
+    });
+
+    expect(preview.valid).toBe(true);
+    expect(preview.waves).toHaveLength(4);
+    const wave0Customers = preview.waves[0]?.steps.find((s) => s.table === 'dbo.customers');
+    expect(wave0Customers?.role).toBe('root');
+    expect(wave0Customers?.samplePercent).toBe(10);
+    expect(wave0Customers?.isUnionTarget).toBe(false);
+
+    const wave1Orders = preview.waves[1]?.steps.find((s) => s.table === 'dbo.orders');
+    expect(wave1Orders?.role).toBe('root');
+    expect(wave1Orders?.samplePercent).toBe(50);
+    expect(wave1Orders?.isUnionTarget).toBe(true);
+    expect(wave1Orders?.unionParentTables).toEqual(['dbo.customers']);
+
+    const wave2Items = preview.waves[2]?.steps.find((s) => s.table === 'dbo.order_items');
+    expect(wave2Items?.role).toBe('downstream');
+  });
+
+  it('rejects empty or duplicate target tables', () => {
+    const empty = buildSubsetGraphPreview(tables, catalog, {
+      targets: [],
+      seed_ref: 'seed-empty',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    });
+    expect(empty.valid).toBe(false);
+    expect(empty.error).toContain('at least one target');
+
+    const dup = buildSubsetGraphPreview(tables, catalog, {
+      targets: [
+        { target_schema: 'dbo', target_table: 'customers', sample_percent: 10 },
+        { target_schema: 'dbo', target_table: 'customers', sample_percent: 25 },
+      ],
+      seed_ref: 'seed-dup',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    });
+    expect(dup.valid).toBe(false);
+    expect(dup.error).toContain('Duplicate target table "dbo.customers"');
   });
 });

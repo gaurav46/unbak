@@ -29,8 +29,9 @@ use sha2::{Digest, Sha256};
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
-    BudgetPermit, ByteBudget, CommitInfo, Ctx, Error, Partition, PartitionWrite, Selection, Sink,
-    Source, StageHandle, TableId, TargetSchema, Transform, WriteMode,
+    BudgetPermit, ByteBudget, CommitInfo, Ctx, DestinationNamingConfig, Error, Partition,
+    PartitionWrite, Selection, Sink, Source, StageHandle, TableId, TargetSchema, Transform,
+    WriteMode, validate_destination_naming_config,
 };
 use unbak_policy::{
     CompiledPolicyPlan, CompiledTablePlan, ForeignKeyFilter, KeySetExport, KeySetId, RowPredicate,
@@ -1962,6 +1963,7 @@ pub struct RootSampleTransform {
     base_hasher: Sha256,
     key_columns: Vec<String>,
     root_predicate: Option<RowPredicate>,
+    parent_filters: Vec<ForeignKeyFilter>,
     exclude_predicates: Vec<RowPredicate>,
     emit_key_sets: Vec<KeySetExport>,
     key_store: Arc<KeptKeyStore>,
@@ -1992,10 +1994,19 @@ impl RootSampleTransform {
             base_hasher,
             key_columns,
             root_predicate,
+            parent_filters: Vec::new(),
             exclude_predicates,
             emit_key_sets,
             key_store,
         }
+    }
+
+    /// Attach parent foreign-key filters for a related target table so rows matching either this
+    /// target's own root rule or all `parent_filters` are retained (union semantics).
+    #[must_use]
+    pub fn with_parent_filters(mut self, parent_filters: Vec<ForeignKeyFilter>) -> Self {
+        self.parent_filters = parent_filters;
+        self
     }
 
     fn row_in_sample(&self, key_bytes: &[u8]) -> bool {
@@ -2026,7 +2037,8 @@ impl Transform for RootSampleTransform {
             return Ok(batch);
         }
         let n = batch.num_rows();
-        let mut keep = evaluate_exclusions(&batch, &self.exclude_predicates)?;
+        let not_excluded = evaluate_exclusions(&batch, &self.exclude_predicates)?;
+        let mut keep = not_excluded.clone();
 
         if let Some(ref pred) = self.root_predicate {
             let pred_mask = pred
@@ -2054,6 +2066,65 @@ impl Transform for RootSampleTransform {
                 }
                 if !self.row_in_sample(&key_buf) {
                     *slot = false;
+                }
+            }
+        }
+
+        // Union semantics for related target tables: keep rows that either passed this target's
+        // own root rule OR match ALL incoming parent FK filters (and are not excluded).
+        if !self.parent_filters.is_empty() {
+            let mut parent_keep: Vec<bool> = not_excluded
+                .iter()
+                .zip(keep.iter())
+                .map(|(&allowed, &already_kept)| allowed && !already_kept)
+                .collect();
+
+            if parent_keep.iter().any(|&b| b) {
+                let schema = batch.schema();
+                let mut key_buf = Vec::new();
+                let mut query_rows: Vec<usize> = Vec::new();
+                let mut query_digests: Vec<Option<KeyDigest>> = Vec::new();
+
+                for filter in &self.parent_filters {
+                    let indices = resolve_col_indices(&schema, &filter.local_columns)?;
+                    let encoder = BatchKeyEncoder::try_new(&batch, &indices)?;
+                    query_rows.clear();
+                    query_digests.clear();
+
+                    for (row_idx, slot) in parent_keep.iter_mut().enumerate() {
+                        if !*slot {
+                            continue;
+                        }
+                        if encoder.encode_row_into(row_idx, &mut key_buf)? {
+                            query_rows.push(row_idx);
+                            query_digests.push(Some(self.key_store.hash_key(&key_buf)));
+                        } else {
+                            *slot = false;
+                        }
+                    }
+
+                    if query_rows.is_empty() {
+                        break;
+                    }
+
+                    let matches = self
+                        .key_store
+                        .contains_digests(&filter.referenced_key_set, &query_digests)?;
+                    let mut any_remaining = false;
+                    for (&row_idx, matched) in query_rows.iter().zip(matches) {
+                        if matched {
+                            any_remaining = true;
+                        } else {
+                            parent_keep[row_idx] = false;
+                        }
+                    }
+                    if !any_remaining {
+                        break;
+                    }
+                }
+
+                for (slot, matched_parent) in keep.iter_mut().zip(parent_keep) {
+                    *slot |= matched_parent;
                 }
             }
         }
@@ -2230,15 +2301,17 @@ impl Transform for ForeignKeyFilterTransform {
 /// Execution report for one table within a multi-table [`CompiledPolicyPlan`] run.
 #[derive(Debug, Clone)]
 pub struct TableExecutionReport {
-    /// Table identifier.
+    /// Source table identifier.
     pub table: TableId,
-    /// Execution mode (`DeIdentify` or `Truncate`).
+    /// Resolved destination `(namespace, table)` identifier reported by the sink stage handle.
+    pub destination_table: TableId,
+    /// Execution mode (`DeIdentify`, `Truncate`, or `PreserveDestination`).
     pub mode: TableMode,
     /// Wave index in which this table executed.
     pub wave_index: usize,
-    /// Sink commit metadata.
+    /// Sink commit metadata (zeroed for `PreserveDestination` tables, which skip sink commits).
     pub commit_info: CommitInfo,
-    /// Per-partition execution reports (empty for `Truncate` tables).
+    /// Per-partition execution reports (empty for `Truncate` and `PreserveDestination` tables).
     pub partition_reports: Vec<PartitionExecutionReport>,
 }
 
@@ -2260,6 +2333,9 @@ enum ValidatedWaveStep {
         table: TableId,
         target_schema: TargetSchema,
     },
+    PreserveDestination {
+        table: TableId,
+    },
     DeIdentify {
         table: TableId,
         selection: Selection,
@@ -2279,6 +2355,7 @@ struct PreparedDeIdentifyTable {
 
 enum PrepareStepOutcome {
     Truncated(TableExecutionReport),
+    Preserved(TableExecutionReport),
     DeIdentify {
         step_idx: usize,
         prepared: PreparedDeIdentifyTable,
@@ -2300,7 +2377,11 @@ fn validate_wave_steps(
     wave: &unbak_policy::ExecutionWave,
     table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
     key_store: &Arc<KeptKeyStore>,
+    destination_naming: Option<&DestinationNamingConfig>,
 ) -> Result<Vec<ValidatedWaveStep>> {
+    if let Some(naming) = destination_naming {
+        validate_destination_naming_config(naming).map_err(WorkerError::Core)?;
+    }
     let mut validated = Vec::with_capacity(wave.tables.len());
     for step in &wave.tables {
         let table_plan = plan.tables.get(&step.table).ok_or_else(|| {
@@ -2316,12 +2397,19 @@ fn validate_wave_steps(
             table: step.table.clone(),
             arrow_schema: output_schema,
             primary_key: Vec::new(),
+            destination_naming: destination_naming.cloned(),
         };
 
         if step.mode == TableMode::Truncate {
             validated.push(ValidatedWaveStep::Truncate {
                 table: step.table.clone(),
                 target_schema,
+            });
+            continue;
+        }
+        if step.mode == TableMode::PreserveDestination {
+            validated.push(ValidatedWaveStep::PreserveDestination {
+                table: step.table.clone(),
             });
             continue;
         }
@@ -2333,17 +2421,21 @@ fn validate_wave_steps(
                 seed_ref,
                 key_columns,
                 root_predicate,
+                parent_filters,
             } => {
-                chain.push(Arc::new(RootSampleTransform::new(
-                    step.table.clone(),
-                    *sample_percent,
-                    seed_ref.clone(),
-                    key_columns.clone(),
-                    root_predicate.clone(),
-                    table_plan.exclude_predicates.clone(),
-                    step.emit_key_sets.clone(),
-                    Arc::clone(key_store),
-                )));
+                chain.push(Arc::new(
+                    RootSampleTransform::new(
+                        step.table.clone(),
+                        *sample_percent,
+                        seed_ref.clone(),
+                        key_columns.clone(),
+                        root_predicate.clone(),
+                        table_plan.exclude_predicates.clone(),
+                        step.emit_key_sets.clone(),
+                        Arc::clone(key_store),
+                    )
+                    .with_parent_filters(parent_filters.clone()),
+                ));
             }
             SubsetTableRole::Downstream { parent_filters } => {
                 chain.push(Arc::new(ForeignKeyFilterTransform::new(
@@ -2363,7 +2455,9 @@ fn validate_wave_steps(
                     Arc::clone(key_store),
                 )));
             }
-            SubsetTableRole::Full | SubsetTableRole::Truncate => {}
+            SubsetTableRole::Full
+            | SubsetTableRole::Truncate
+            | SubsetTableRole::PreserveDestination => {}
         }
 
         if let Some(extra) = table_transforms.get(&step.table) {
@@ -2531,6 +2625,7 @@ async fn prepare_wave_steps(
                         target_schema,
                     } => {
                         let stage = sink.prepare(&task_ctx, &target_schema, write_mode).await?;
+                        let destination_table = stage.target_table.clone();
                         record_uncommitted_stage(&uncommitted_stages, &table, &stage)?;
                         if task_ctx.is_cancelled() {
                             return Err(WorkerError::Core(Error::Cancelled));
@@ -2539,9 +2634,25 @@ async fn prepare_wave_steps(
                         remove_uncommitted_stage(&uncommitted_stages, &table)?;
                         outcomes.push(PrepareStepOutcome::Truncated(TableExecutionReport {
                             table,
+                            destination_table,
                             mode: TableMode::Truncate,
                             wave_index,
                             commit_info,
+                            partition_reports: Vec::new(),
+                        }));
+                    }
+                    ValidatedWaveStep::PreserveDestination { table } => {
+                        outcomes.push(PrepareStepOutcome::Preserved(TableExecutionReport {
+                            destination_table: table.clone(),
+                            table,
+                            mode: TableMode::PreserveDestination,
+                            wave_index,
+                            commit_info: CommitInfo {
+                                commit_id: String::new(),
+                                partitions_committed: 0,
+                                total_rows: 0,
+                                total_bytes: 0,
+                            },
                             partition_reports: Vec::new(),
                         }));
                     }
@@ -2589,7 +2700,8 @@ async fn prepare_wave_steps(
         |outcomes| {
             for outcome in outcomes {
                 match outcome {
-                    PrepareStepOutcome::Truncated(report) => truncated_reports.push(report),
+                    PrepareStepOutcome::Truncated(report)
+                    | PrepareStepOutcome::Preserved(report) => truncated_reports.push(report),
                     PrepareStepOutcome::DeIdentify { step_idx, prepared } => {
                         prepared_indexed.push((step_idx, prepared));
                     }
@@ -2784,10 +2896,12 @@ async fn commit_wave_tables(
             while let Some((table, stage, writes, partition_reports)) =
                 pop_wave_queue_item(task_ctx.cancel(), &queue, "wave commit queue lock poisoned")?
             {
+                let destination_table = stage.target_table.clone();
                 let commit_info = sink.commit(&task_ctx, stage, writes).await?;
                 remove_uncommitted_stage(&uncommitted_stages, &table)?;
                 committed.push(TableExecutionReport {
                     table,
+                    destination_table,
                     mode: TableMode::DeIdentify,
                     wave_index,
                     commit_info,
@@ -2868,6 +2982,9 @@ impl WorkerRunner {
     ///
     /// - Tables in [`TableMode::Truncate`] skip `source.plan` and `source.read` entirely,
     ///   preparing the sink with the exact compiled Arrow output schema and committing zero rows.
+    /// - Tables in [`TableMode::PreserveDestination`] skip `source.plan`, `source.read`,
+    ///   `sink.prepare`, `sink.write`, and `sink.commit` entirely, leaving existing destination
+    ///   rows untouched and emitting a zero-row [`TableExecutionReport`].
     /// - Independent tables within each [`unbak_policy::ExecutionWave`] overlap planning, sink
     ///   preparation, truncate commits, partition execution, table commits, and key-set sealing
     ///   across a shared bounded pool of `worker_count` workers while preserving deterministic
@@ -2925,10 +3042,50 @@ impl WorkerRunner {
         table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
         post_job_scripts: &[PostJobScriptSpec],
     ) -> Result<MultiTableExecutionReport> {
+        Self::run_policy_plan_with_naming(
+            ctx,
+            worker_count,
+            per_worker_budget_bytes,
+            kept_key_memory_budget_bytes,
+            source,
+            sink,
+            plan,
+            write_mode,
+            table_transforms,
+            post_job_scripts,
+            None,
+        )
+        .await
+    }
+
+    /// Execute a compiled multi-table [`CompiledPolicyPlan`] in topological wave order, applying
+    /// an optional per-pipeline [`DestinationNamingConfig`] to every [`TargetSchema`] before
+    /// `sink.prepare`, and running enabled `post_job_scripts` after all wave commits succeed.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError`] on configuration, naming validation, source, transform, spill,
+    /// cancellation, or sink commit failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_policy_plan_with_naming(
+        ctx: &Ctx,
+        worker_count: usize,
+        per_worker_budget_bytes: usize,
+        kept_key_memory_budget_bytes: usize,
+        source: Arc<dyn Source>,
+        sink: Arc<dyn Sink>,
+        plan: &CompiledPolicyPlan,
+        write_mode: WriteMode,
+        table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
+        post_job_scripts: &[PostJobScriptSpec],
+        destination_naming: Option<&DestinationNamingConfig>,
+    ) -> Result<MultiTableExecutionReport> {
         if worker_count == 0 {
             return Err(WorkerError::InvalidConfig(
                 "worker_count must be >= 1".to_owned(),
             ));
+        }
+        if let Some(naming) = destination_naming {
+            validate_destination_naming_config(naming).map_err(WorkerError::Core)?;
         }
 
         let key_store = Arc::new(KeptKeyStore::in_temp_dir(kept_key_memory_budget_bytes)?);
@@ -2942,7 +3099,8 @@ impl WorkerRunner {
 
             let wave_tables: Vec<TableId> =
                 wave.tables.iter().map(|step| step.table.clone()).collect();
-            let validated_steps = validate_wave_steps(plan, wave, table_transforms, &key_store)?;
+            let validated_steps =
+                validate_wave_steps(plan, wave, table_transforms, &key_store, destination_naming)?;
 
             let wave_cancel = ctx.cancel().child_token();
             let wave_ctx = Ctx::new(

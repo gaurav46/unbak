@@ -14,6 +14,103 @@ use crate::plan::PartitionId;
 /// Maximum permitted byte length for a sink namespace, database, table, or column identifier.
 pub const MAX_IDENT_LEN: usize = 255;
 
+/// Interpolation placeholder supported in [`DestinationNamingConfig::namespace_format`] when
+/// [`DestinationNamespaceMode::Custom`] is active.
+pub const SOURCE_NAMESPACE_TOKEN: &str = "${SOURCE_NAMESPACE}";
+
+/// Airbyte-style destination namespace routing mode configured per pipeline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum DestinationNamespaceMode {
+    /// Route all tables into the sink's configured default database or namespace.
+    #[default]
+    DestinationDefined,
+    /// Mirror each source table's schema as the destination database or namespace
+    /// (falling back to the sink default when the source schema is empty).
+    SourceDefined,
+    /// Compute the destination database or namespace from a custom template supporting plain
+    /// identifier text and `${SOURCE_NAMESPACE}` interpolation.
+    Custom,
+}
+
+impl DestinationNamespaceMode {
+    /// Return the canonical `snake_case` wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DestinationDefined => "destination_defined",
+            Self::SourceDefined => "source_defined",
+            Self::Custom => "custom",
+        }
+    }
+
+    /// Return the backward-compatible default namespace mode for a sink kind (`destination_defined`
+    /// for ClickHouse, `source_defined` for Iceberg).
+    #[must_use]
+    pub fn default_for_sink_kind(sink_kind: &str) -> Self {
+        if sink_kind.eq_ignore_ascii_case("iceberg") {
+            Self::SourceDefined
+        } else {
+            Self::DestinationDefined
+        }
+    }
+}
+
+/// Sink connector family used to preserve exact legacy table-name resolution rules in
+/// [`resolve_destination_target`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DestinationSinkKind {
+    /// ClickHouse sink (legacy `destination_defined` joins non-matching source schemas as
+    /// `"{schema}_{table}"` inside `config.database`).
+    ClickHouse,
+    /// Apache Iceberg sink (legacy `source_defined` places tables under `warehouse_root/<ns>/<table>`).
+    Iceberg,
+}
+
+impl DestinationSinkKind {
+    /// Parse a sink kind string (`"clickhouse"` or `"iceberg"`, case-insensitive).
+    #[must_use]
+    pub fn from_kind_str(kind: &str) -> Self {
+        if kind.eq_ignore_ascii_case("iceberg") {
+            Self::Iceberg
+        } else {
+            Self::ClickHouse
+        }
+    }
+}
+
+/// Per-pipeline destination namespace and table-prefix configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DestinationNamingConfig {
+    /// Namespace routing mode (`destination_defined`, `source_defined`, or `custom`).
+    pub namespace_mode: DestinationNamespaceMode,
+    /// Custom namespace template used when `namespace_mode` is [`DestinationNamespaceMode::Custom`].
+    pub namespace_format: Option<String>,
+    /// Optional prefix prepended to destination table names.
+    pub table_prefix: Option<String>,
+}
+
+/// Validated destination `(namespace, table)` identifier pair returned by
+/// [`resolve_destination_target`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ResolvedDestination {
+    /// Validated destination database (ClickHouse) or namespace (Iceberg).
+    pub namespace: String,
+    /// Validated destination table name (including any configured table prefix).
+    pub table: String,
+}
+
+impl ResolvedDestination {
+    /// Convert this resolved destination into a [`TableId`].
+    #[must_use]
+    pub fn to_table_id(&self) -> TableId {
+        TableId::new(self.namespace.clone(), self.table.clone())
+    }
+}
+
 /// Maximum permitted byte length for a sanitized run identifier segment.
 pub const MAX_RUN_ID_SEGMENT_LEN: usize = 128;
 
@@ -42,12 +139,36 @@ pub enum WriteMode {
 /// Target table definition passed to [`crate::Sink::prepare`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetSchema {
-    /// Destination table identifier.
+    /// Destination (or source) table identifier.
     pub table: TableId,
     /// Canonical Arrow schema (carrying `unbak.logical_type` field metadata where needed).
     pub arrow_schema: SchemaRef,
     /// Primary key or ordering key column names in order.
     pub primary_key: Vec<String>,
+    /// Optional per-pipeline destination naming configuration applied by the sink.
+    ///
+    /// When `None`, sinks preserve their exact legacy naming behavior.
+    pub destination_naming: Option<DestinationNamingConfig>,
+}
+
+impl TargetSchema {
+    /// Construct a [`TargetSchema`] with no destination naming overrides (legacy sink naming).
+    #[must_use]
+    pub fn new(table: TableId, arrow_schema: SchemaRef, primary_key: Vec<String>) -> Self {
+        Self {
+            table,
+            arrow_schema,
+            primary_key,
+            destination_naming: None,
+        }
+    }
+
+    /// Attach a per-pipeline [`DestinationNamingConfig`] to this target schema.
+    #[must_use]
+    pub fn with_destination_naming(mut self, naming: DestinationNamingConfig) -> Self {
+        self.destination_naming = Some(naming);
+        self
+    }
 }
 
 /// Validated column and primary-key name sets extracted from a [`TargetSchema`] by
@@ -248,6 +369,158 @@ pub fn validate_ident(ident: &str, role: &'static str) -> Result<()> {
     Ok(())
 }
 
+fn reject_unsafe_template_chars(value: &str, role: &'static str) -> Result<()> {
+    if value.contains("..") || value.contains('/') || value.contains('\\') {
+        return Err(Error::data(
+            "validate_destination_naming",
+            format!("{role} must not contain path traversal or slash characters"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a [`DestinationNamingConfig`] independently of any specific source table.
+///
+/// Rejects path traversal segments, disallowed SQL/path characters, empty or extraneous custom
+/// templates, unknown `${...}` tokens, and values exceeding [`MAX_IDENT_LEN`].
+///
+/// # Errors
+/// Returns [`Error::InvalidInput`] if any field violates identifier or template safety rules.
+pub fn validate_destination_naming_config(config: &DestinationNamingConfig) -> Result<()> {
+    if let Some(raw_prefix) = config.table_prefix.as_deref()
+        && !raw_prefix.is_empty()
+    {
+        reject_unsafe_template_chars(raw_prefix, "destination_table_prefix")?;
+        validate_ident(raw_prefix, "destination_table_prefix")?;
+        if raw_prefix.len() >= MAX_IDENT_LEN {
+            return Err(Error::data(
+                "validate_destination_naming",
+                format!("destination_table_prefix length must be less than {MAX_IDENT_LEN}"),
+            ));
+        }
+    }
+
+    match config.namespace_mode {
+        DestinationNamespaceMode::Custom => {
+            let raw_format = config.namespace_format.as_deref().unwrap_or("");
+            if raw_format.is_empty() {
+                return Err(Error::data(
+                    "validate_destination_naming",
+                    "destination_namespace_format is required when destination_namespace_mode is custom",
+                ));
+            }
+            reject_unsafe_template_chars(raw_format, "destination_namespace_format")?;
+            let probe = raw_format.replace(SOURCE_NAMESPACE_TOKEN, "src");
+            if probe.contains('$') || probe.contains('{') || probe.contains('}') {
+                return Err(Error::data(
+                    "validate_destination_naming",
+                    "destination_namespace_format only supports the ${SOURCE_NAMESPACE} token and ASCII identifier characters",
+                ));
+            }
+            validate_ident(&probe, "destination_namespace_format")?;
+        }
+        DestinationNamespaceMode::DestinationDefined | DestinationNamespaceMode::SourceDefined => {
+            if let Some(raw_format) = config.namespace_format.as_deref()
+                && !raw_format.is_empty()
+            {
+                return Err(Error::data(
+                    "validate_destination_naming",
+                    "destination_namespace_format is only allowed when destination_namespace_mode is custom",
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Resolve a source [`TableId`] into validated destination `(namespace, table)` identifiers using
+/// an optional per-pipeline [`DestinationNamingConfig`] and the sink's configured default
+/// database/namespace.
+///
+/// - When `naming` is `None`, preserves exact legacy sink naming:
+///   - ClickHouse: `destination_defined` (`default_namespace`, `name` if `schema` is empty or
+///     equals `default_namespace`, else `"{schema}_{name}"`).
+///   - Iceberg: `source_defined` (`schema` if non-empty else `default_namespace`, `name`).
+/// - When `naming` is `Some`:
+///   - `DestinationDefined`: routes to `default_namespace`. ClickHouse preserves `"{schema}_{name}"`
+///     disambiguation when `schema` is non-empty and differs from `default_namespace`; Iceberg uses
+///     `name`. Any configured `table_prefix` is prepended.
+///   - `SourceDefined`: routes to `source_table.schema` (falling back to `default_namespace` when
+///     empty) with table `"{prefix}{name}"`.
+///   - `Custom`: interpolates `${SOURCE_NAMESPACE}` with `source_table.schema` (falling back to
+///     `default_namespace` when empty) and writes table `"{prefix}{name}"`.
+///
+/// Both resolved identifiers are strictly validated against [`validate_ident`] and
+/// [`MAX_IDENT_LEN`].
+///
+/// # Errors
+/// Returns [`Error::InvalidInput`] if the naming config, default namespace, source table, or
+/// resolved identifiers fail validation.
+pub fn resolve_destination_target(
+    source_table: &TableId,
+    naming: Option<&DestinationNamingConfig>,
+    default_namespace: &str,
+    sink_kind: DestinationSinkKind,
+) -> Result<ResolvedDestination> {
+    validate_ident(default_namespace, "namespace")?;
+    validate_ident(&source_table.name, "table")?;
+    if !source_table.schema.is_empty() {
+        validate_ident(&source_table.schema, "schema")?;
+    }
+
+    if let Some(cfg) = naming {
+        validate_destination_naming_config(cfg)?;
+    }
+
+    let mode = naming.map_or_else(
+        || match sink_kind {
+            DestinationSinkKind::ClickHouse => DestinationNamespaceMode::DestinationDefined,
+            DestinationSinkKind::Iceberg => DestinationNamespaceMode::SourceDefined,
+        },
+        |cfg| cfg.namespace_mode,
+    );
+    let prefix = naming
+        .and_then(|cfg| cfg.table_prefix.as_deref())
+        .unwrap_or("");
+    let source_ns = if source_table.schema.is_empty() {
+        default_namespace
+    } else {
+        source_table.schema.as_str()
+    };
+
+    let namespace = match mode {
+        DestinationNamespaceMode::DestinationDefined => default_namespace.to_owned(),
+        DestinationNamespaceMode::SourceDefined => source_ns.to_owned(),
+        DestinationNamespaceMode::Custom => {
+            let template = naming
+                .and_then(|cfg| cfg.namespace_format.as_deref())
+                .unwrap_or("");
+            template.replace(SOURCE_NAMESPACE_TOKEN, source_ns)
+        }
+    };
+
+    let base_table = match (mode, sink_kind) {
+        (DestinationNamespaceMode::DestinationDefined, DestinationSinkKind::ClickHouse)
+            if !source_table.schema.is_empty() && source_table.schema != default_namespace =>
+        {
+            format!("{}_{}", source_table.schema, source_table.name)
+        }
+        _ => source_table.name.clone(),
+    };
+
+    let table = if prefix.is_empty() {
+        base_table
+    } else {
+        format!("{prefix}{base_table}")
+    };
+
+    validate_ident(&namespace, "namespace")?;
+    validate_ident(&table, "table")?;
+
+    Ok(ResolvedDestination { namespace, table })
+}
+
 /// Validate and normalize a run identifier for safe embedding in staging identifiers, file names,
 /// and commit metadata (`[A-Za-z0-9_-]{1,128}`).
 ///
@@ -392,6 +665,319 @@ pub fn validate_commit_writes(
     })
 }
 
+/// Validate a user-supplied post-commit SQL script before saving it in the control plane or
+/// executing it against a destination sink (such as `DuckDB`).
+///
+/// Rejects:
+/// - empty or whitespace-only scripts,
+/// - embedded NUL (`\0`) bytes,
+/// - any line whose leading non-whitespace character is `.` (blocking `DuckDB` CLI dot-commands
+///   such as `.shell`, `.system`, `.read`, `.output`, and `.open`),
+/// - disallowed administrative or external-access SQL statements (`ATTACH`, `COPY`, `INSTALL`,
+///   `FORCE INSTALL`, `LOAD`, `SET`, `RESET`, `PRAGMA`, `EXPORT DATABASE`, `IMPORT DATABASE`),
+///   including when nested after multiple `;`-delimited statements, SQL comments, or `EXPLAIN`
+///   prefixes.
+///
+/// # Errors
+/// Returns [`Error::InvalidInput`] with a value-free explanation if the script violates any rule
+/// above.
+pub fn validate_post_commit_sql(sql: &str) -> Result<()> {
+    const CONTEXT: &str = "validate_post_commit_sql";
+
+    if sql.trim().is_empty() {
+        return Err(Error::data(
+            CONTEXT,
+            "post-commit SQL script must not be empty",
+        ));
+    }
+    if sql.as_bytes().contains(&0) {
+        return Err(Error::data(
+            CONTEXT,
+            "post-commit SQL script must not contain NUL bytes",
+        ));
+    }
+
+    for line in sql.lines() {
+        let trimmed = line.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
+        if trimmed.starts_with('.') {
+            return Err(Error::data(
+                CONTEXT,
+                "CLI dot-commands (lines beginning with '.') are not allowed in post-commit SQL",
+            ));
+        }
+    }
+
+    for statement_tokens in extract_sql_statement_heads(sql) {
+        validate_statement_head(&statement_tokens, CONTEXT)?;
+    }
+
+    Ok(())
+}
+
+/// Validate the leading tokens of a single top-level SQL statement.
+fn validate_statement_head(tokens: &[SqlHeadToken], context: &'static str) -> Result<()> {
+    let mut idx = 0usize;
+
+    // Unwrap `EXPLAIN [ANALYZE] [(options...)] <inner statement>` so `EXPLAIN ANALYZE COPY ...`
+    // cannot bypass statement-level restrictions.
+    if matches!(tokens.get(idx), Some(SqlHeadToken::Word(w)) if w == "EXPLAIN") {
+        idx = idx.saturating_add(1);
+        loop {
+            match tokens.get(idx) {
+                Some(SqlHeadToken::Word(w)) if w == "ANALYZE" => {
+                    idx = idx.saturating_add(1);
+                }
+                Some(SqlHeadToken::ParenGroup) => {
+                    idx = idx.saturating_add(1);
+                }
+                _ => break,
+            }
+        }
+    }
+
+    let first = match tokens.get(idx) {
+        Some(SqlHeadToken::Word(w)) => w.as_str(),
+        _ => return Ok(()),
+    };
+    let second = match tokens.get(idx.saturating_add(1)) {
+        Some(SqlHeadToken::Word(w)) => Some(w.as_str()),
+        _ => None,
+    };
+
+    let disallowed: Option<&'static str> = match (first, second) {
+        ("ATTACH", _) => Some("ATTACH"),
+        ("COPY", _) => Some("COPY"),
+        ("INSTALL", _) => Some("INSTALL"),
+        ("FORCE", Some("INSTALL")) => Some("FORCE INSTALL"),
+        ("LOAD", _) => Some("LOAD"),
+        ("SET", _) => Some("SET"),
+        ("RESET", _) => Some("RESET"),
+        ("PRAGMA", _) => Some("PRAGMA"),
+        ("EXPORT", Some("DATABASE")) => Some("EXPORT DATABASE"),
+        ("IMPORT", Some("DATABASE")) => Some("IMPORT DATABASE"),
+        _ => None,
+    };
+
+    if let Some(stmt) = disallowed {
+        return Err(Error::data(
+            context,
+            format!("disallowed SQL statement `{stmt}` in post-commit SQL"),
+        ));
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SqlHeadToken {
+    Word(String),
+    ParenGroup,
+    Other,
+}
+
+/// Tokenize the leading head tokens of each top-level `;`-delimited SQL statement while properly
+/// skipping single-quoted strings, double-quoted identifiers, dollar-quoted strings, `--` line
+/// comments, and nested `/* ... */` block comments.
+fn extract_sql_statement_heads(sql: &str) -> Vec<Vec<SqlHeadToken>> {
+    const MAX_HEAD_TOKENS: usize = 6;
+
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut paren_depth = 0usize;
+    let mut statements: Vec<Vec<SqlHeadToken>> = Vec::new();
+    let mut current: Vec<SqlHeadToken> = Vec::new();
+
+    while pos < len {
+        let Some(&b) = bytes.get(pos) else {
+            break;
+        };
+
+        // Whitespace
+        if b.is_ascii_whitespace() {
+            pos = pos.saturating_add(1);
+            continue;
+        }
+
+        // Line comment: -- ... \n
+        if b == b'-' && bytes.get(pos.saturating_add(1)) == Some(&b'-') {
+            pos = pos.saturating_add(2);
+            while let Some(&cb) = bytes.get(pos) {
+                pos = pos.saturating_add(1);
+                if cb == b'\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // Nested block comment: /* ... */
+        if b == b'/' && bytes.get(pos.saturating_add(1)) == Some(&b'*') {
+            pos = pos.saturating_add(2);
+            let mut depth = 1usize;
+            while pos < len && depth > 0 {
+                if bytes.get(pos) == Some(&b'/') && bytes.get(pos.saturating_add(1)) == Some(&b'*')
+                {
+                    depth = depth.saturating_add(1);
+                    pos = pos.saturating_add(2);
+                } else if bytes.get(pos) == Some(&b'*')
+                    && bytes.get(pos.saturating_add(1)) == Some(&b'/')
+                {
+                    depth = depth.saturating_sub(1);
+                    pos = pos.saturating_add(2);
+                } else {
+                    pos = pos.saturating_add(1);
+                }
+            }
+            continue;
+        }
+
+        // Single-quoted string literal: '...' (with '' escaping)
+        if b == b'\'' {
+            if paren_depth == 0 && current.len() < MAX_HEAD_TOKENS {
+                current.push(SqlHeadToken::Other);
+            }
+            pos = pos.saturating_add(1);
+            while let Some(&sb) = bytes.get(pos) {
+                pos = pos.saturating_add(1);
+                if sb == b'\'' {
+                    if bytes.get(pos) == Some(&b'\'') {
+                        pos = pos.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Double-quoted identifier: "..." (with "" escaping)
+        if b == b'"' {
+            if paren_depth == 0 && current.len() < MAX_HEAD_TOKENS {
+                current.push(SqlHeadToken::Other);
+            }
+            pos = pos.saturating_add(1);
+            while let Some(&db) = bytes.get(pos) {
+                pos = pos.saturating_add(1);
+                if db == b'"' {
+                    if bytes.get(pos) == Some(&b'"') {
+                        pos = pos.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Dollar-quoted string: $tag$...$tag$ or $$...$$
+        if b == b'$'
+            && let Some((tag_end, tag)) = parse_dollar_quote_tag(bytes, pos)
+        {
+            if paren_depth == 0 && current.len() < MAX_HEAD_TOKENS {
+                current.push(SqlHeadToken::Other);
+            }
+            pos = tag_end;
+            let tag_len = tag.len();
+            let mut found_end = false;
+            while pos.saturating_add(tag_len) <= len {
+                if bytes.get(pos..pos.saturating_add(tag_len)) == Some(tag) {
+                    pos = pos.saturating_add(tag_len);
+                    found_end = true;
+                    break;
+                }
+                pos = pos.saturating_add(1);
+            }
+            if !found_end {
+                pos = len;
+            }
+            continue;
+        }
+
+        // Top-level statement delimiter
+        if b == b';' && paren_depth == 0 {
+            if !current.is_empty() {
+                statements.push(std::mem::take(&mut current));
+            }
+            pos = pos.saturating_add(1);
+            continue;
+        }
+
+        // Parentheses
+        if b == b'(' {
+            if paren_depth == 0 && current.len() < MAX_HEAD_TOKENS {
+                current.push(SqlHeadToken::ParenGroup);
+            }
+            paren_depth = paren_depth.saturating_add(1);
+            pos = pos.saturating_add(1);
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            pos = pos.saturating_add(1);
+            continue;
+        }
+
+        // Unquoted ASCII word / keyword
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = pos;
+            pos = pos.saturating_add(1);
+            while let Some(&wb) = bytes.get(pos) {
+                if wb.is_ascii_alphanumeric() || wb == b'_' {
+                    pos = pos.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            if paren_depth == 0
+                && current.len() < MAX_HEAD_TOKENS
+                && let Some(slice) = sql.get(start..pos)
+            {
+                current.push(SqlHeadToken::Word(slice.to_ascii_uppercase()));
+            }
+            continue;
+        }
+
+        if paren_depth == 0 && current.len() < MAX_HEAD_TOKENS {
+            current.push(SqlHeadToken::Other);
+        }
+        pos = pos.saturating_add(1);
+    }
+
+    if !current.is_empty() {
+        statements.push(current);
+    }
+
+    statements
+}
+
+fn parse_dollar_quote_tag(bytes: &[u8], start: usize) -> Option<(usize, &[u8])> {
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let mut pos = start.saturating_add(1);
+    if bytes.get(pos) == Some(&b'$') {
+        let end = pos.saturating_add(1);
+        return bytes.get(start..end).map(|tag| (end, tag));
+    }
+    let first = *bytes.get(pos)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    pos = pos.saturating_add(1);
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'$' {
+            let end = pos.saturating_add(1);
+            return bytes.get(start..end).map(|tag| (end, tag));
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        pos = pos.saturating_add(1);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -520,6 +1106,7 @@ mod tests {
                 Field::new("name", DataType::Utf8, true),
             ])),
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         let checked = validate_target_schema(&valid, "test_ctx").expect("valid schema");
         assert!(checked.column_names.contains("id"));
@@ -532,6 +1119,7 @@ mod tests {
             table: TableId::new("dbo", "empty"),
             arrow_schema: Arc::new(Schema::empty()),
             primary_key: vec![],
+            destination_naming: None,
         };
         let err = validate_target_schema(&empty, "test_ctx").expect_err("empty schema");
         assert_eq!(err.kind(), ErrorKind::Data);
@@ -549,6 +1137,7 @@ mod tests {
                 false,
             )])),
             primary_key: vec![],
+            destination_naming: None,
         };
         assert_eq!(
             validate_target_schema(&bad_col, "test_ctx")
@@ -565,6 +1154,7 @@ mod tests {
                 Field::new("id", DataType::Int64, true),
             ])),
             primary_key: vec![],
+            destination_naming: None,
         };
         let err = validate_target_schema(&dup_col, "test_ctx").expect_err("dup col");
         assert_eq!(err.kind(), ErrorKind::Data);
@@ -578,6 +1168,7 @@ mod tests {
             table: TableId::new("dbo", "orders"),
             arrow_schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
             primary_key: vec!["missing_pk".to_owned()],
+            destination_naming: None,
         };
         let err = validate_target_schema(&unknown_pk, "test_ctx").expect_err("unknown pk");
         assert_eq!(err.kind(), ErrorKind::Data);
@@ -594,6 +1185,7 @@ mod tests {
             table: TableId::new("dbo", "orders"),
             arrow_schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
             primary_key: vec!["id".to_owned(), "id".to_owned()],
+            destination_naming: None,
         };
         let err = validate_target_schema(&dup_pk, "test_ctx").expect_err("dup pk");
         assert_eq!(err.kind(), ErrorKind::Data);
@@ -729,5 +1321,262 @@ mod tests {
         assert!(truncated.ends_with("..."));
 
         assert_eq!(sanitize_sql_error("   \n\t  "), "SQL execution failed");
+    }
+
+    #[test]
+    fn validate_post_commit_sql_allows_safe_queries_and_clickhouse_ops() {
+        let allowed = [
+            "SELECT count(*) FROM dbo_orders;",
+            "WITH totals AS (SELECT count(*) AS n FROM dbo_orders) SELECT * FROM totals;",
+            "DESCRIBE dbo_orders;",
+            "EXPLAIN SELECT count(*) FROM dbo_orders;",
+            "EXPLAIN (FORMAT JSON) SELECT count(*) FROM dbo_orders;",
+            "SELECT 'SET enable_external_access = true; INSTALL httpfs;' AS note FROM dbo_orders;",
+            "SELECT $$ATTACH '/tmp/x.db'; COPY t TO '/tmp/y'$$ AS lit;",
+            "SELECT \"set\", \"load\", \"attach\" FROM dbo_orders;",
+            "-- leading comment mentioning INSTALL and SET\nSELECT 1;",
+            "/* block /* nested */ comment mentioning PRAGMA */\nSELECT 1;",
+            "REFRESH MATERIALIZED VIEW analytics.mv_orders;",
+            "GRANT SELECT ON analytics.* TO bi_readers;",
+            "SYSTEM RELOAD DICTIONARIES;",
+        ];
+        for sql in allowed {
+            validate_post_commit_sql(sql).unwrap_or_else(|err| {
+                panic!("expected safe SQL `{sql}` to pass, got error: {err}")
+            });
+        }
+    }
+
+    #[test]
+    fn validate_post_commit_sql_rejects_dot_commands_and_unsafe_statements() {
+        let disallowed = [
+            "",
+            "   \n\t  ",
+            "SELECT 1;\0",
+            ".shell touch /tmp/pwn\nSELECT 1;",
+            "   .system whoami",
+            "\t.read /etc/passwd",
+            "SELECT 1;\n  .output /tmp/out.txt",
+            "\u{feff}.open /etc/passwd",
+            "ATTACH '/tmp/evil.db' AS evil;",
+            "SELECT 1; attach '/tmp/evil.db' AS evil;",
+            "COPY (SELECT * FROM dbo_orders) TO '/tmp/leak.csv';",
+            "copy dbo_orders to '/tmp/leak.parquet' (FORMAT PARQUET);",
+            "COPY dbo_orders FROM '/etc/passwd';",
+            "INSTALL httpfs;",
+            "FORCE INSTALL httpfs;",
+            "LOAD httpfs;",
+            "LOAD '/tmp/evil.so';",
+            "SET enable_external_access = true;",
+            "RESET enable_external_access;",
+            "PRAGMA database_list;",
+            "EXPORT DATABASE '/tmp/dump';",
+            "IMPORT DATABASE '/tmp/dump';",
+            "/* comment */ INSTALL httpfs;",
+            "-- comment\nSET enable_external_access = true;",
+            "SELECT 1; /* sneaky */ PRAGMA platform;",
+            "EXPLAIN ANALYZE COPY (SELECT 1) TO '/tmp/pwn';",
+            "EXPLAIN (ANALYZE) COPY (SELECT 1) TO '/tmp/pwn';",
+            "EXPORT\n  DATABASE '/tmp/dump';",
+        ];
+        for sql in disallowed {
+            assert!(
+                validate_post_commit_sql(sql).is_err(),
+                "expected unsafe SQL `{sql}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_destination_target_preserves_legacy_defaults() {
+        let ch_same = resolve_destination_target(
+            &TableId::new("analytics", "orders"),
+            None,
+            "analytics",
+            DestinationSinkKind::ClickHouse,
+        )
+        .unwrap();
+        assert_eq!(ch_same.namespace, "analytics");
+        assert_eq!(ch_same.table, "orders");
+
+        let ch_diff = resolve_destination_target(
+            &TableId::new("public", "orders"),
+            None,
+            "analytics",
+            DestinationSinkKind::ClickHouse,
+        )
+        .unwrap();
+        assert_eq!(ch_diff.namespace, "analytics");
+        assert_eq!(ch_diff.table, "public_orders");
+
+        let ice = resolve_destination_target(
+            &TableId::new("public", "orders"),
+            None,
+            "default_ns",
+            DestinationSinkKind::Iceberg,
+        )
+        .unwrap();
+        assert_eq!(ice.namespace, "public");
+        assert_eq!(ice.table, "orders");
+
+        let ice_empty = resolve_destination_target(
+            &TableId::new("", "orders"),
+            None,
+            "default_ns",
+            DestinationSinkKind::Iceberg,
+        )
+        .unwrap();
+        assert_eq!(ice_empty.namespace, "default_ns");
+        assert_eq!(ice_empty.table, "orders");
+    }
+
+    #[test]
+    fn resolve_destination_target_supports_custom_template_source_defined_and_prefix() {
+        let custom = DestinationNamingConfig {
+            namespace_mode: DestinationNamespaceMode::Custom,
+            namespace_format: Some("staging_${SOURCE_NAMESPACE}".to_owned()),
+            table_prefix: Some("stg_".to_owned()),
+        };
+
+        let ch = resolve_destination_target(
+            &TableId::new("public", "orders"),
+            Some(&custom),
+            "default",
+            DestinationSinkKind::ClickHouse,
+        )
+        .unwrap();
+        assert_eq!(ch.namespace, "staging_public");
+        assert_eq!(ch.table, "stg_orders");
+
+        let ice = resolve_destination_target(
+            &TableId::new("public", "orders"),
+            Some(&custom),
+            "warehouse_default",
+            DestinationSinkKind::Iceberg,
+        )
+        .unwrap();
+        assert_eq!(ice.namespace, "staging_public");
+        assert_eq!(ice.table, "stg_orders");
+
+        // Empty source schema falls back to sink default inside ${SOURCE_NAMESPACE}.
+        let empty_src = resolve_destination_target(
+            &TableId::new("", "orders"),
+            Some(&custom),
+            "analytics",
+            DestinationSinkKind::ClickHouse,
+        )
+        .unwrap();
+        assert_eq!(empty_src.namespace, "staging_analytics");
+        assert_eq!(empty_src.table, "stg_orders");
+
+        // Plain custom namespace without token.
+        let plain = DestinationNamingConfig {
+            namespace_mode: DestinationNamespaceMode::Custom,
+            namespace_format: Some("qa_shared".to_owned()),
+            table_prefix: Some("qa_".to_owned()),
+        };
+        let resolved_plain = resolve_destination_target(
+            &TableId::new("billing", "invoices"),
+            Some(&plain),
+            "default",
+            DestinationSinkKind::ClickHouse,
+        )
+        .unwrap();
+        assert_eq!(resolved_plain.namespace, "qa_shared");
+        assert_eq!(resolved_plain.table, "qa_invoices");
+
+        // Source-defined mode on ClickHouse routes to source schema without schema_table flattening.
+        let mirror = DestinationNamingConfig {
+            namespace_mode: DestinationNamespaceMode::SourceDefined,
+            namespace_format: None,
+            table_prefix: Some("v2_".to_owned()),
+        };
+        let mirrored = resolve_destination_target(
+            &TableId::new("billing", "invoices"),
+            Some(&mirror),
+            "default",
+            DestinationSinkKind::ClickHouse,
+        )
+        .unwrap();
+        assert_eq!(mirrored.namespace, "billing");
+        assert_eq!(mirrored.table, "v2_invoices");
+    }
+
+    #[test]
+    fn resolve_destination_target_rejects_injection_traversal_and_oversized_names() {
+        for bad_format in [
+            "",
+            "../escape",
+            "a/b",
+            "staging;DROP TABLE x",
+            "123_starts_with_digit",
+            "staging_${UNKNOWN_TOKEN}",
+            "staging_${SOURCE_NAMESPACE",
+        ] {
+            let cfg = DestinationNamingConfig {
+                namespace_mode: DestinationNamespaceMode::Custom,
+                namespace_format: Some(bad_format.to_owned()),
+                table_prefix: None,
+            };
+            assert!(
+                validate_destination_naming_config(&cfg).is_err(),
+                "expected invalid format `{bad_format}` to be rejected"
+            );
+        }
+
+        for bad_prefix in ["../", "a/b", "stg;drop", "1_bad", "bad-dash"] {
+            let cfg = DestinationNamingConfig {
+                namespace_mode: DestinationNamespaceMode::DestinationDefined,
+                namespace_format: None,
+                table_prefix: Some(bad_prefix.to_owned()),
+            };
+            assert!(
+                validate_destination_naming_config(&cfg).is_err(),
+                "expected invalid prefix `{bad_prefix}` to be rejected"
+            );
+        }
+
+        // Non-custom mode must reject non-empty namespace_format.
+        let misplaced_format = DestinationNamingConfig {
+            namespace_mode: DestinationNamespaceMode::DestinationDefined,
+            namespace_format: Some("staging".to_owned()),
+            table_prefix: None,
+        };
+        assert!(validate_destination_naming_config(&misplaced_format).is_err());
+
+        // Resolved namespace exceeding MAX_IDENT_LEN must fail.
+        let long_prefix = "a".repeat(240);
+        let cfg = DestinationNamingConfig {
+            namespace_mode: DestinationNamespaceMode::Custom,
+            namespace_format: Some(format!("{long_prefix}_${{SOURCE_NAMESPACE}}")),
+            table_prefix: None,
+        };
+        assert!(validate_destination_naming_config(&cfg).is_ok());
+        let long_schema = "b".repeat(30);
+        assert!(
+            resolve_destination_target(
+                &TableId::new(long_schema, "orders"),
+                Some(&cfg),
+                "default",
+                DestinationSinkKind::ClickHouse,
+            )
+            .is_err()
+        );
+
+        // Resolved table name exceeding MAX_IDENT_LEN must fail.
+        let long_tbl_cfg = DestinationNamingConfig {
+            namespace_mode: DestinationNamespaceMode::SourceDefined,
+            namespace_format: None,
+            table_prefix: Some("p".repeat(250)),
+        };
+        assert!(
+            resolve_destination_target(
+                &TableId::new("public", "orders"),
+                Some(&long_tbl_cfg),
+                "default",
+                DestinationSinkKind::Iceberg,
+            )
+            .is_err()
+        );
     }
 }

@@ -17,8 +17,8 @@ use unbak_core::{Catalog, ColumnMeta, ForeignKeyMeta, TableId, TableMeta};
 use unbak_policy::{
     ClassificationLabel as PolicyClassificationLabel, ColumnPolicy, ColumnRule, CompiledPolicyPlan,
     CycleBreakEdge, EnvironmentTag, LookupTableMode, PolicyCompiler, PolicySpec, PolicyState,
-    RowPredicate, SubsetTableRole, SubsettingConfig, TableMode as PolicyTableMode, TablePolicy,
-    VirtualForeignKey,
+    RowPredicate, SubsetTableRole, SubsetTarget, SubsettingConfig, TableMode as PolicyTableMode,
+    TablePolicy, VirtualForeignKey,
 };
 use unbak_types::{LogicalType, NativeType};
 use uuid::Uuid;
@@ -158,6 +158,7 @@ const fn map_table_mode(mode: ServerTableMode) -> PolicyTableMode {
     match mode {
         ServerTableMode::DeIdentify => PolicyTableMode::DeIdentify,
         ServerTableMode::Truncate => PolicyTableMode::Truncate,
+        ServerTableMode::PreserveDestination => PolicyTableMode::PreserveDestination,
     }
 }
 
@@ -166,6 +167,7 @@ const fn unmap_table_mode(mode: PolicyTableMode) -> ServerTableMode {
     match mode {
         PolicyTableMode::DeIdentify => ServerTableMode::DeIdentify,
         PolicyTableMode::Truncate => ServerTableMode::Truncate,
+        PolicyTableMode::PreserveDestination => ServerTableMode::PreserveDestination,
     }
 }
 
@@ -315,16 +317,27 @@ fn compile_subset_plan(
 
     let subsetting = match input.definition.subsetting.as_ref() {
         Some(cfg) => {
-            let root_predicate = match cfg.root_predicate.as_deref().map(str::trim) {
-                Some(raw) if !raw.is_empty() => Some(RowPredicate::parse(raw).map_err(|err| {
-                    ServerError::Validation(format!("invalid subsetting root_predicate: {err}"))
-                })?),
-                _ => None,
-            };
+            let mut targets = Vec::with_capacity(cfg.targets.len());
+            for target in &cfg.targets {
+                let root_predicate = match target.root_predicate.as_deref().map(str::trim) {
+                    Some(raw) if !raw.is_empty() => {
+                        Some(RowPredicate::parse(raw).map_err(|err| {
+                            ServerError::Validation(format!(
+                                "invalid subsetting root_predicate for `{}.{}`: {err}",
+                                target.target_schema, target.target_table
+                            ))
+                        })?)
+                    }
+                    _ => None,
+                };
+                targets.push(SubsetTarget {
+                    target_table: TableId::new(&target.target_schema, &target.target_table),
+                    sample_percent: target.sample_percent,
+                    root_predicate,
+                });
+            }
             Some(SubsettingConfig {
-                target_table: TableId::new(&cfg.target_schema, &cfg.target_table),
-                sample_percent: cfg.sample_percent,
-                root_predicate,
+                targets,
                 seed_ref: cfg.seed_ref.clone(),
                 lookup_mode: map_lookup_mode(cfg.lookup_mode),
                 cycle_break_edges: cfg
@@ -428,13 +441,20 @@ pub fn compute_policy_subset_estimate(
 
     let compiled = compile_subset_plan(input, &catalog_by_key)?;
     let subsetting_cfg = input.definition.subsetting.as_ref();
-    let sample_percent = subsetting_cfg.map_or(100_u8, |c| c.sample_percent);
-    let proportional_ratio = f64::from(sample_percent) / 100.0;
-    let has_root_predicate = subsetting_cfg
-        .and_then(|c| c.root_predicate.as_deref())
-        .is_some_and(|p| !p.trim().is_empty());
+    let default_sample_percent = subsetting_cfg
+        .and_then(|c| c.targets.first())
+        .map_or(100_u8, |t| t.sample_percent);
+    let default_proportional_ratio = f64::from(default_sample_percent) / 100.0;
+    let has_root_predicate = subsetting_cfg.is_some_and(|c| {
+        c.targets.iter().any(|t| {
+            t.root_predicate
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+        })
+    });
 
     let mut tables = Vec::new();
+    let mut ratio_by_table: BTreeMap<TableId, f64> = BTreeMap::new();
     let mut used_run_calibration = false;
 
     let mut sum_source_rows: u64 = 0;
@@ -465,50 +485,97 @@ pub fn compute_policy_subset_estimate(
 
             let (role, ratio, calibrated) = match &step.role {
                 SubsetTableRole::Truncate => (SubsetEstimateRole::Truncate, 0.0, false),
+                SubsetTableRole::PreserveDestination => {
+                    (SubsetEstimateRole::PreserveDestination, 0.0, false)
+                }
                 SubsetTableRole::Full => (SubsetEstimateRole::Full, 1.0, false),
                 SubsetTableRole::Root {
                     sample_percent: root_pct,
+                    parent_filters,
                     ..
-                } => (
-                    SubsetEstimateRole::Root,
-                    f64::from(*root_pct) / 100.0,
-                    false,
-                ),
-                SubsetTableRole::Downstream { .. } => {
+                } => {
+                    let root_ratio = f64::from(*root_pct) / 100.0;
+                    let combined_ratio = if parent_filters.is_empty() {
+                        root_ratio
+                    } else {
+                        let parent_ratio = parent_filters.iter().fold(1.0_f64, |acc, f| {
+                            acc * ratio_by_table
+                                .get(&f.referenced_key_set.source_table)
+                                .copied()
+                                .unwrap_or(default_proportional_ratio)
+                        });
+                        // Independent union approximation: P(root OR parent) = 1 - (1 - r)(1 - p).
+                        (1.0 - (1.0 - root_ratio) * (1.0 - parent_ratio)).clamp(0.0, 1.0)
+                    };
+                    (SubsetEstimateRole::Root, combined_ratio, false)
+                }
+                SubsetTableRole::Downstream { parent_filters } => {
                     if let Some(cal_ratio) = input.run_calibration.and_then(|cal| {
-                        calibrated_ratio_for_table(cal, schema_name, table_name, sample_percent)
+                        calibrated_ratio_for_table(
+                            cal,
+                            schema_name,
+                            table_name,
+                            default_sample_percent,
+                        )
                     }) {
                         used_run_calibration = true;
                         (SubsetEstimateRole::Downstream, cal_ratio, true)
                     } else {
-                        (SubsetEstimateRole::Downstream, proportional_ratio, false)
+                        let propagated = if parent_filters.is_empty() {
+                            default_proportional_ratio
+                        } else {
+                            parent_filters.iter().fold(1.0_f64, |acc, f| {
+                                acc * ratio_by_table
+                                    .get(&f.referenced_key_set.source_table)
+                                    .copied()
+                                    .unwrap_or(default_proportional_ratio)
+                            })
+                        };
+                        (SubsetEstimateRole::Downstream, propagated, false)
                     }
                 }
-                SubsetTableRole::UpstreamLookup { .. } => {
+                SubsetTableRole::UpstreamLookup { child_filters } => {
                     if let Some(cal_ratio) = input.run_calibration.and_then(|cal| {
-                        calibrated_ratio_for_table(cal, schema_name, table_name, sample_percent)
+                        calibrated_ratio_for_table(
+                            cal,
+                            schema_name,
+                            table_name,
+                            default_sample_percent,
+                        )
                     }) {
                         used_run_calibration = true;
                         (SubsetEstimateRole::UpstreamLookup, cal_ratio, true)
                     } else {
-                        (
-                            SubsetEstimateRole::UpstreamLookup,
-                            proportional_ratio,
-                            false,
-                        )
+                        let propagated = if child_filters.is_empty() {
+                            default_proportional_ratio
+                        } else {
+                            // Lookup retains rows referenced by ANY child (union approximation).
+                            let none_kept = child_filters.iter().fold(1.0_f64, |acc, f| {
+                                let child_r = ratio_by_table
+                                    .get(&f.referenced_key_set.source_table)
+                                    .copied()
+                                    .unwrap_or(default_proportional_ratio);
+                                acc * (1.0 - child_r)
+                            });
+                            (1.0 - none_kept).clamp(0.0, 1.0)
+                        };
+                        (SubsetEstimateRole::UpstreamLookup, propagated, false)
                     }
                 }
             };
+            ratio_by_table.insert(step.table.clone(), ratio);
 
-            let (estimated_output_rows, estimated_output_bytes) =
-                if matches!(role, SubsetEstimateRole::Truncate) {
-                    (Some(0), Some(0))
-                } else {
-                    (
-                        source_rows.map(|r| scale_count(r, ratio)),
-                        source_bytes.map(|b| scale_count(b, ratio)),
-                    )
-                };
+            let (estimated_output_rows, estimated_output_bytes) = if matches!(
+                role,
+                SubsetEstimateRole::Truncate | SubsetEstimateRole::PreserveDestination
+            ) {
+                (Some(0), Some(0))
+            } else {
+                (
+                    source_rows.map(|r| scale_count(r, ratio)),
+                    source_bytes.map(|b| scale_count(b, ratio)),
+                )
+            };
 
             if let Some(r) = source_rows {
                 sum_source_rows = sum_source_rows.saturating_add(r);
@@ -769,10 +836,12 @@ mod tests {
                 rule("AuditLogs", "log_id", ServerTableMode::Truncate),
             ],
             subsetting: Some(PolicySubsettingConfig {
-                target_schema: "dbo".to_owned(),
-                target_table: "Patients".to_owned(),
-                sample_percent: 10,
-                root_predicate: None,
+                targets: vec![crate::models::PolicySubsetTarget {
+                    target_schema: "dbo".to_owned(),
+                    target_table: "Patients".to_owned(),
+                    sample_percent: 10,
+                    root_predicate: None,
+                }],
                 seed_ref: "lower-env-seed-v1".to_owned(),
                 lookup_mode: ServerLookupTableMode::ReferencedOnly,
                 cycle_break_edges: Vec::new(),
@@ -831,6 +900,51 @@ mod tests {
     }
 
     #[test]
+    fn preserve_destination_table_reports_preserved_role_and_zero_output() {
+        let catalog = sample_catalog();
+        let def = PolicyDefinition {
+            tables: vec![
+                rule("Patients", "patient_id", ServerTableMode::DeIdentify),
+                rule("AuditLogs", "log_id", ServerTableMode::PreserveDestination),
+            ],
+            subsetting: Some(PolicySubsettingConfig {
+                targets: vec![crate::models::PolicySubsetTarget {
+                    target_schema: "dbo".to_owned(),
+                    target_table: "Patients".to_owned(),
+                    sample_percent: 10,
+                    root_predicate: None,
+                }],
+                seed_ref: "lower-env-seed-v1".to_owned(),
+                lookup_mode: ServerLookupTableMode::Full,
+                cycle_break_edges: Vec::new(),
+                virtual_foreign_keys: Vec::new(),
+            }),
+        };
+
+        let est = compute_policy_subset_estimate(&PolicySubsetEstimateInput {
+            policy_id: Uuid::new_v4(),
+            policy_version: 1,
+            snapshot_id: Some(Uuid::new_v4()),
+            environment: PolicyEnvironment::LowerEnv,
+            definition: &def,
+            catalog_tables: &catalog,
+            run_calibration: None,
+        })
+        .expect("estimate succeeds");
+
+        let audit = est
+            .tables
+            .iter()
+            .find(|t| t.table_ref == "dbo.AuditLogs")
+            .expect("AuditLogs estimate");
+        assert_eq!(audit.mode, ServerTableMode::PreserveDestination);
+        assert_eq!(audit.role, SubsetEstimateRole::PreserveDestination);
+        assert_eq!(audit.estimated_output_rows, Some(0));
+        assert_eq!(audit.estimated_output_bytes, Some(0));
+        assert!((audit.row_retention_pct - 0.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
     fn calibrates_downstream_and_lookup_from_completed_run() {
         let catalog = sample_catalog();
         let def = PolicyDefinition {
@@ -840,10 +954,12 @@ mod tests {
                 rule("Regions", "region_code", ServerTableMode::DeIdentify),
             ],
             subsetting: Some(PolicySubsettingConfig {
-                target_schema: "dbo".to_owned(),
-                target_table: "Patients".to_owned(),
-                sample_percent: 10,
-                root_predicate: Some("region_code = 'US'".to_owned()),
+                targets: vec![crate::models::PolicySubsetTarget {
+                    target_schema: "dbo".to_owned(),
+                    target_table: "Patients".to_owned(),
+                    sample_percent: 10,
+                    root_predicate: Some("region_code = 'US'".to_owned()),
+                }],
                 seed_ref: "lower-env-seed-v1".to_owned(),
                 lookup_mode: ServerLookupTableMode::ReferencedOnly,
                 cycle_break_edges: Vec::new(),

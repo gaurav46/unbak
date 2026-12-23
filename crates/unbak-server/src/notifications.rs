@@ -1647,9 +1647,7 @@ mod tests {
             })
             .await
             .expect("create admin");
-        let admin = AuthUser {
-            profile: admin_profile,
-        };
+        let admin = AuthUser::interactive(admin_profile);
         let secret_ref = store
             .create_secret(
                 &admin,
@@ -2202,7 +2200,7 @@ mod tests {
             })
             .await
             .expect("admin");
-        let auth_admin = AuthUser { profile: admin };
+        let auth_admin = AuthUser::interactive(admin);
 
         let prod_ch = store
             .create_notification_channel(
@@ -2344,8 +2342,8 @@ mod tests {
             })
             .await
             .expect("approver");
-        let auth_steward = AuthUser { profile: steward };
-        let auth_approver = AuthUser { profile: approver };
+        let auth_steward = AuthUser::interactive(steward);
+        let auth_approver = AuthUser::interactive(approver);
 
         let conn = store
             .create_connection(
@@ -2444,6 +2442,8 @@ mod tests {
                     policy_version: pv.version,
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: Vec::new(),
@@ -2451,6 +2451,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -2466,6 +2469,8 @@ mod tests {
                     policy_version: pv.version,
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: Vec::new(),
@@ -2473,6 +2478,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -2672,8 +2680,8 @@ mod tests {
             })
             .await
             .expect("approver");
-        let auth_steward = AuthUser { profile: steward };
-        let auth_approver = AuthUser { profile: approver };
+        let auth_steward = AuthUser::interactive(steward);
+        let auth_approver = AuthUser::interactive(approver);
 
         let conn_a = store
             .create_connection(
@@ -2779,6 +2787,8 @@ mod tests {
                     policy_version: pv_a1,
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: Vec::new(),
@@ -2786,6 +2796,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -2842,9 +2855,14 @@ mod tests {
                     policy_version: None,
                     target_mode: None,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedule_enabled: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -2877,6 +2895,8 @@ mod tests {
                     policy_version: Some(pv_a2),
                     target_mode: None,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: None,
@@ -2931,6 +2951,8 @@ mod tests {
                     policy_version: Some(pv_b),
                     target_mode: None,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: None,
@@ -3987,9 +4009,7 @@ mod tests {
             })
             .await
             .expect("operator");
-        let operator = AuthUser {
-            profile: operator_profile,
-        };
+        let operator = AuthUser::interactive(operator_profile);
         assert!(
             store
                 .update_smtp_settings(

@@ -3,7 +3,7 @@
 //! Served live at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so `ui/`
 //! generates TypeScript types directly from the server contract.
 
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use axum::body::Bytes;
 use serde_json::{Value, json};
@@ -49,7 +49,7 @@ pub fn openapi_json_pretty() -> serde_json::Result<String> {
 }
 
 /// Return the compact OpenAPI 3.1.0 specification as pre-serialized JSON bytes cached in a
-/// process-wide [`OnceLock`].
+/// process-wide [`LazyLock`].
 ///
 /// Subsequent calls return an O(1) reference-counted clone of the shared [`axum::body::Bytes`]
 /// buffer without rebuilding or re-serializing the specification tree.
@@ -57,14 +57,12 @@ pub fn openapi_json_pretty() -> serde_json::Result<String> {
 /// # Errors
 /// Returns an error string only if JSON serialization of the static OpenAPI specification fails.
 pub fn openapi_json_bytes() -> std::result::Result<Bytes, String> {
-    static OPENAPI_JSON_BYTES: OnceLock<std::result::Result<Bytes, String>> = OnceLock::new();
-    OPENAPI_JSON_BYTES
-        .get_or_init(|| {
-            serde_json::to_vec(&build_openapi_spec())
-                .map(Bytes::from)
-                .map_err(|err| err.to_string())
-        })
-        .clone()
+    static OPENAPI_JSON_BYTES: LazyLock<std::result::Result<Bytes, String>> = LazyLock::new(|| {
+        serde_json::to_vec(&build_openapi_spec())
+            .map(Bytes::from)
+            .map_err(|err| err.to_string())
+    });
+    OPENAPI_JSON_BYTES.clone()
 }
 
 fn ref_schema(name: &str) -> Value {
@@ -403,6 +401,18 @@ fn build_paths() -> Value {
     add(
         "/api/auth/logout",
         json!({ "post": op("logout", "auth", "Revoke the caller's current bearer token hash and record an auth.logout audit event", true, json!([]), None, "200", ref_schema("LogoutResponse")) }),
+    );
+    add(
+        "/api/auth/logout-all",
+        json!({ "post": op("logoutOtherSessions", "auth", "Revoke all active interactive sessions owned by the caller except the current bearer token while preserving personal API tokens, and record an auth.sessions_revoked_other audit event", true, json!([]), None, "200", ref_schema("LogoutOtherSessionsResponse")) }),
+    );
+    add(
+        "/api/auth/sessions",
+        json!({ "get": op("listSessions", "auth", "List active interactive sessions owned by the authenticated user (excluding personal API tokens; raw tokens and hashes are never returned)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("ActiveSessionSummary") })) }),
+    );
+    add(
+        "/api/auth/sessions/{id}",
+        json!({ "delete": op("revokeSession", "auth", "Revoke a single active interactive session owned by the authenticated user without affecting other sessions or personal API tokens, and record an auth.session_revoked audit event", true, json!([id_param.clone()]), None, "200", ref_schema("RevokeSessionResponse")) }),
     );
     add(
         "/api/auth/tokens",
@@ -1788,6 +1798,123 @@ fn build_paths() -> Value {
     Value::Object(paths)
 }
 
+fn insert_properties(
+    props: &mut serde_json::Map<String, Value>,
+    entries: impl IntoIterator<Item = (&'static str, Value)>,
+) {
+    for (name, schema) in entries {
+        props.insert(name.to_owned(), schema);
+    }
+}
+
+fn insert_pipeline_schedule_properties(props: &mut serde_json::Map<String, Value>) {
+    insert_properties(
+        props,
+        [
+            ("schedule_cron", json!({ "type": ["string", "null"] })),
+            ("schedule_timezone", json!({ "type": ["string", "null"] })),
+        ],
+    );
+}
+
+fn insert_pipeline_core_properties(props: &mut serde_json::Map<String, Value>) {
+    insert_properties(
+        props,
+        [
+            ("name", json!({ "type": "string" })),
+            (
+                "connection_id",
+                json!({ "type": "string", "format": "uuid" }),
+            ),
+            ("sink_id", json!({ "type": "string", "format": "uuid" })),
+            ("policy_id", json!({ "type": "string", "format": "uuid" })),
+            ("policy_version", json!({ "type": "integer", "minimum": 1 })),
+            ("target_mode", ref_schema("TargetMode")),
+            ("drift_policy", ref_schema("DriftPolicy")),
+            (
+                "pre_run_freshness_check_enabled",
+                json!({ "type": "boolean" }),
+            ),
+            (
+                "pre_run_freshness_limit_secs",
+                json!({ "type": "integer", "minimum": 60, "maximum": 86400 }),
+            ),
+            (
+                "destination_namespace_mode",
+                ref_schema("DestinationNamespaceMode"),
+            ),
+            (
+                "destination_namespace_format",
+                json!({ "type": ["string", "null"] }),
+            ),
+            (
+                "destination_table_prefix",
+                json!({ "type": ["string", "null"] }),
+            ),
+        ],
+    );
+    insert_pipeline_schedule_properties(props);
+}
+
+fn insert_pipeline_failure_threshold_properties(props: &mut serde_json::Map<String, Value>) {
+    insert_properties(
+        props,
+        [
+            (
+                "failure_warning_count",
+                json!({ "type": ["integer", "null"], "minimum": 1 }),
+            ),
+            (
+                "failure_warning_window_hours",
+                json!({ "type": "integer", "minimum": 1 }),
+            ),
+            (
+                "failure_auto_disable_count",
+                json!({ "type": ["integer", "null"], "minimum": 1 }),
+            ),
+            (
+                "failure_auto_disable_window_hours",
+                json!({ "type": "integer", "minimum": 1 }),
+            ),
+        ],
+    );
+}
+
+fn insert_pipeline_retry_properties(props: &mut serde_json::Map<String, Value>) {
+    insert_properties(
+        props,
+        [
+            (
+                "retry_max_attempts",
+                json!({ "type": "integer", "minimum": 1, "maximum": 20 }),
+            ),
+            (
+                "retry_initial_delay_secs",
+                json!({ "type": "integer", "minimum": 1, "maximum": 3600 }),
+            ),
+            (
+                "retry_max_delay_secs",
+                json!({ "type": "integer", "minimum": 1, "maximum": 86400 }),
+            ),
+            (
+                "retry_backoff_multiplier",
+                json!({ "type": "number", "minimum": 1.0, "maximum": 10.0 }),
+            ),
+        ],
+    );
+}
+
+fn pipeline_mutation_properties() -> Value {
+    let mut props = serde_json::Map::new();
+    insert_pipeline_core_properties(&mut props);
+    props.insert(
+        "post_job_scripts".to_owned(),
+        json!({ "type": "array", "items": ref_schema("PostJobScriptInput") }),
+    );
+    insert_pipeline_retry_properties(&mut props);
+    Value::Object(props)
+}
+
 fn build_schemas() -> Value {
     let mut schemas = serde_json::Map::new();
     let mut add = |name: &str, schema: Value| {
@@ -2282,6 +2409,43 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "ActiveSessionSummary",
+        json!({
+            "type": "object",
+            "required": ["id", "device", "client_ip", "created_at", "last_seen_at", "expires_at", "is_current"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "device": { "type": "string", "description": "Sanitized browser/device summary derived from the User-Agent header" },
+                "client_ip": { "type": ["string", "null"], "description": "Sanitized client IP address recorded at sign-in, if available" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "last_seen_at": { "type": "string", "format": "date-time" },
+                "expires_at": { "type": "string", "format": "date-time" },
+                "is_current": { "type": "boolean", "description": "True when this session corresponds to the caller's current bearer token" }
+            }
+        }),
+    );
+    add(
+        "RevokeSessionResponse",
+        json!({
+            "type": "object",
+            "required": ["id", "revoked"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "revoked": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "LogoutOtherSessionsResponse",
+        json!({
+            "type": "object",
+            "required": ["revoked_count"],
+            "properties": {
+                "revoked_count": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
         "SecretUsageRef",
         json!({
             "type": "object",
@@ -2678,7 +2842,8 @@ fn build_schemas() -> Value {
                 "job": ref_schema("ProbeJob"),
                 "target": ref_schema("ProbeJobTargetSpec"),
                 "wrapped_secret": { "type": ["object", "null"], "additionalProperties": true },
-                "wrapped_ssh_tunnel_secret": { "type": ["object", "null"], "additionalProperties": true }
+                "wrapped_ssh_tunnel_secret": { "type": ["object", "null"], "additionalProperties": true },
+                "wrapped_tls_secret": { "type": ["object", "null"], "additionalProperties": true }
             }
         }),
     );
@@ -3302,7 +3467,7 @@ fn build_schemas() -> Value {
     );
     add(
         "TableMode",
-        json!({ "type": "string", "enum": ["de_identify", "truncate"] }),
+        json!({ "type": "string", "enum": ["de_identify", "truncate", "preserve_destination"] }),
     );
     add(
         "LookupTableMode",
@@ -3345,15 +3510,29 @@ fn build_schemas() -> Value {
         }),
     );
     add(
-        "PolicySubsettingConfig",
+        "PolicySubsetTarget",
         json!({
             "type": "object",
-            "required": ["target_schema", "target_table", "sample_percent", "seed_ref"],
+            "required": ["target_schema", "target_table", "sample_percent"],
             "properties": {
                 "target_schema": { "type": "string" },
                 "target_table": { "type": "string" },
                 "sample_percent": { "type": "integer", "minimum": 1, "maximum": 100 },
-                "root_predicate": { "type": ["string", "null"] },
+                "root_predicate": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "PolicySubsettingConfig",
+        json!({
+            "type": "object",
+            "required": ["targets", "seed_ref"],
+            "properties": {
+                "targets": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": ref_schema("PolicySubsetTarget")
+                },
                 "seed_ref": { "type": "string" },
                 "lookup_mode": ref_schema("LookupTableMode"),
                 "cycle_break_edges": { "type": "array", "items": ref_schema("PolicyCycleBreakEdge") },
@@ -3671,7 +3850,7 @@ fn build_schemas() -> Value {
     );
     add(
         "SubsetEstimateRole",
-        json!({ "type": "string", "enum": ["root", "downstream", "upstream_lookup", "full", "truncate"] }),
+        json!({ "type": "string", "enum": ["root", "downstream", "upstream_lookup", "full", "truncate", "preserve_destination"] }),
     );
     add(
         "PolicySubsetEstimateRequest",
@@ -4036,6 +4215,93 @@ fn build_schemas() -> Value {
             }
         }),
     );
+    let mut pipeline_props = serde_json::Map::new();
+    insert_pipeline_core_properties(&mut pipeline_props);
+    insert_pipeline_failure_threshold_properties(&mut pipeline_props);
+    insert_pipeline_retry_properties(&mut pipeline_props);
+    insert_properties(
+        &mut pipeline_props,
+        [
+            (
+                "pending_freshness_discovery_job_id",
+                json!({ "type": ["string", "null"], "format": "uuid" }),
+            ),
+            (
+                "pending_freshness_scheduled_for",
+                json!({ "type": ["string", "null"], "format": "date-time" }),
+            ),
+            (
+                "pending_freshness_snapshot_at",
+                json!({ "type": ["string", "null"], "format": "date-time" }),
+            ),
+        ],
+    );
+    insert_properties(
+        &mut pipeline_props,
+        [
+            ("id", json!({ "type": "string", "format": "uuid" })),
+            ("schedule_enabled", json!({ "type": "boolean" })),
+            (
+                "next_run_at",
+                json!({ "type": ["string", "null"], "format": "date-time" }),
+            ),
+            (
+                "last_scheduled_at",
+                json!({ "type": ["string", "null"], "format": "date-time" }),
+            ),
+            (
+                "consecutive_failures",
+                json!({ "type": "integer", "minimum": 0 }),
+            ),
+            (
+                "first_failure_at",
+                json!({ "type": ["string", "null"], "format": "date-time" }),
+            ),
+            (
+                "failure_warning_sent_at",
+                json!({ "type": ["string", "null"], "format": "date-time" }),
+            ),
+            (
+                "auto_disabled_at",
+                json!({ "type": ["string", "null"], "format": "date-time" }),
+            ),
+            ("auto_disable_reason", json!({ "type": ["string", "null"] })),
+            (
+                "post_job_scripts",
+                json!({ "type": "array", "items": ref_schema("PostJobScript") }),
+            ),
+            ("created_by", json!({ "type": "string", "format": "uuid" })),
+            (
+                "created_at",
+                json!({ "type": "string", "format": "date-time" }),
+            ),
+        ],
+    );
+    add(
+        "DestinationNamespaceMode",
+        json!({
+            "type": "string",
+            "enum": ["destination_defined", "source_defined", "custom"]
+        }),
+    );
+    add(
+        "RunDestinationTarget",
+        json!({
+            "type": "object",
+            "required": [
+                "source_schema",
+                "source_table",
+                "destination_namespace",
+                "destination_table"
+            ],
+            "properties": {
+                "source_schema": { "type": "string" },
+                "source_table": { "type": "string" },
+                "destination_namespace": { "type": "string" },
+                "destination_table": { "type": "string" }
+            }
+        }),
+    );
     add(
         "Pipeline",
         json!({
@@ -4049,6 +4315,8 @@ fn build_schemas() -> Value {
                 "policy_version",
                 "target_mode",
                 "drift_policy",
+                "pre_run_freshness_check_enabled",
+                "pre_run_freshness_limit_secs",
                 "schedule_enabled",
                 "consecutive_failures",
                 "failure_warning_window_hours",
@@ -4058,40 +4326,11 @@ fn build_schemas() -> Value {
                 "retry_initial_delay_secs",
                 "retry_max_delay_secs",
                 "retry_backoff_multiplier",
+                "destination_namespace_mode",
                 "created_by",
                 "created_at"
             ],
-            "properties": {
-                "id": { "type": "string", "format": "uuid" },
-                "name": { "type": "string" },
-                "connection_id": { "type": "string", "format": "uuid" },
-                "sink_id": { "type": "string", "format": "uuid" },
-                "policy_id": { "type": "string", "format": "uuid" },
-                "policy_version": { "type": "integer", "minimum": 1 },
-                "target_mode": ref_schema("TargetMode"),
-                "drift_policy": ref_schema("DriftPolicy"),
-                "schedule_cron": { "type": ["string", "null"] },
-                "schedule_timezone": { "type": ["string", "null"] },
-                "schedule_enabled": { "type": "boolean" },
-                "next_run_at": { "type": ["string", "null"], "format": "date-time" },
-                "last_scheduled_at": { "type": ["string", "null"], "format": "date-time" },
-                "consecutive_failures": { "type": "integer", "minimum": 0 },
-                "first_failure_at": { "type": ["string", "null"], "format": "date-time" },
-                "failure_warning_sent_at": { "type": ["string", "null"], "format": "date-time" },
-                "auto_disabled_at": { "type": ["string", "null"], "format": "date-time" },
-                "auto_disable_reason": { "type": ["string", "null"] },
-                "failure_warning_count": { "type": ["integer", "null"], "minimum": 1 },
-                "failure_warning_window_hours": { "type": "integer", "minimum": 1 },
-                "failure_auto_disable_count": { "type": ["integer", "null"], "minimum": 1 },
-                "failure_auto_disable_window_hours": { "type": "integer", "minimum": 1 },
-                "post_job_scripts": { "type": "array", "items": ref_schema("PostJobScript") },
-                "retry_max_attempts": { "type": "integer", "minimum": 1, "maximum": 20 },
-                "retry_initial_delay_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
-                "retry_max_delay_secs": { "type": "integer", "minimum": 1, "maximum": 86400 },
-                "retry_backoff_multiplier": { "type": "number", "minimum": 1.0, "maximum": 10.0 },
-                "created_by": { "type": "string", "format": "uuid" },
-                "created_at": { "type": "string", "format": "date-time" }
-            }
+            "properties": Value::Object(pipeline_props)
         }),
     );
     add(
@@ -4099,44 +4338,14 @@ fn build_schemas() -> Value {
         json!({
             "type": "object",
             "required": ["name", "connection_id", "sink_id", "policy_id", "policy_version", "target_mode"],
-            "properties": {
-                "name": { "type": "string" },
-                "connection_id": { "type": "string", "format": "uuid" },
-                "sink_id": { "type": "string", "format": "uuid" },
-                "policy_id": { "type": "string", "format": "uuid" },
-                "policy_version": { "type": "integer", "minimum": 1 },
-                "target_mode": ref_schema("TargetMode"),
-                "drift_policy": ref_schema("DriftPolicy"),
-                "schedule_cron": { "type": ["string", "null"] },
-                "schedule_timezone": { "type": ["string", "null"] },
-                "post_job_scripts": { "type": "array", "items": ref_schema("PostJobScriptInput") },
-                "retry_max_attempts": { "type": "integer", "minimum": 1, "maximum": 20 },
-                "retry_initial_delay_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
-                "retry_max_delay_secs": { "type": "integer", "minimum": 1, "maximum": 86400 },
-                "retry_backoff_multiplier": { "type": "number", "minimum": 1.0, "maximum": 10.0 }
-            }
+            "properties": pipeline_mutation_properties()
         }),
     );
     add(
         "UpdatePipelineRequest",
         json!({
             "type": "object",
-            "properties": {
-                "name": { "type": "string" },
-                "connection_id": { "type": "string", "format": "uuid" },
-                "sink_id": { "type": "string", "format": "uuid" },
-                "policy_id": { "type": "string", "format": "uuid" },
-                "policy_version": { "type": "integer", "minimum": 1 },
-                "target_mode": ref_schema("TargetMode"),
-                "drift_policy": ref_schema("DriftPolicy"),
-                "schedule_cron": { "type": ["string", "null"] },
-                "schedule_timezone": { "type": ["string", "null"] },
-                "post_job_scripts": { "type": "array", "items": ref_schema("PostJobScriptInput") },
-                "retry_max_attempts": { "type": "integer", "minimum": 1, "maximum": 20 },
-                "retry_initial_delay_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
-                "retry_max_delay_secs": { "type": "integer", "minimum": 1, "maximum": 86400 },
-                "retry_backoff_multiplier": { "type": "number", "minimum": 1.0, "maximum": 10.0 }
-            }
+            "properties": pipeline_mutation_properties()
         }),
     );
     add(
@@ -4150,46 +4359,32 @@ fn build_schemas() -> Value {
             }
         }),
     );
+    let mut update_pipeline_schedule_props = serde_json::Map::new();
+    insert_pipeline_schedule_properties(&mut update_pipeline_schedule_props);
+    update_pipeline_schedule_props
+        .insert("schedule_enabled".to_owned(), json!({ "type": "boolean" }));
+    insert_pipeline_failure_threshold_properties(&mut update_pipeline_schedule_props);
+    insert_pipeline_retry_properties(&mut update_pipeline_schedule_props);
     add(
         "UpdatePipelineScheduleRequest",
         json!({
             "type": "object",
-            "properties": {
-                "schedule_cron": { "type": ["string", "null"] },
-                "schedule_timezone": { "type": ["string", "null"] },
-                "schedule_enabled": { "type": "boolean" },
-                "failure_warning_count": { "type": ["integer", "null"], "minimum": 1 },
-                "failure_warning_window_hours": { "type": "integer", "minimum": 1 },
-                "failure_auto_disable_count": { "type": ["integer", "null"], "minimum": 1 },
-                "failure_auto_disable_window_hours": { "type": "integer", "minimum": 1 },
-                "retry_max_attempts": { "type": "integer", "minimum": 1, "maximum": 20 },
-                "retry_initial_delay_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
-                "retry_max_delay_secs": { "type": "integer", "minimum": 1, "maximum": 86400 },
-                "retry_backoff_multiplier": { "type": "number", "minimum": 1.0, "maximum": 10.0 }
-            }
+            "properties": Value::Object(update_pipeline_schedule_props)
         }),
     );
     add(
         "PipelineScheduleStatus",
         json!({ "type": "string", "enum": ["active", "paused", "manual"] }),
     );
+    let mut clone_pipeline_props = serde_json::Map::new();
+    insert_pipeline_core_properties(&mut clone_pipeline_props);
+    clone_pipeline_props.insert("schedule_enabled".to_owned(), json!({ "type": "boolean" }));
     add(
         "ClonePipelineRequest",
         json!({
             "type": "object",
             "required": ["name"],
-            "properties": {
-                "name": { "type": "string" },
-                "connection_id": { "type": "string", "format": "uuid" },
-                "sink_id": { "type": "string", "format": "uuid" },
-                "policy_id": { "type": "string", "format": "uuid" },
-                "policy_version": { "type": "integer", "minimum": 1 },
-                "target_mode": ref_schema("TargetMode"),
-                "drift_policy": ref_schema("DriftPolicy"),
-                "schedule_cron": { "type": ["string", "null"] },
-                "schedule_timezone": { "type": ["string", "null"] },
-                "schedule_enabled": { "type": "boolean" }
-            }
+            "properties": Value::Object(clone_pipeline_props)
         }),
     );
     add(
@@ -4327,7 +4522,7 @@ fn build_schemas() -> Value {
         "Run",
         json!({
             "type": "object",
-            "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions_total", "partitions_completed", "data_committed", "post_job_results", "partitions"],
+            "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions_total", "partitions_completed", "data_committed", "post_job_results", "destination_targets", "partitions"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "pipeline_id": { "type": ["string", "null"], "format": "uuid" },
@@ -4349,6 +4544,10 @@ fn build_schemas() -> Value {
                 "partitions_completed": { "type": "integer", "minimum": 0 },
                 "data_committed": { "type": "boolean" },
                 "post_job_results": { "type": "array", "items": ref_schema("PostJobScriptExecution") },
+                "destination_namespace_mode": { "anyOf": [ref_schema("DestinationNamespaceMode"), { "type": "null" }] },
+                "destination_namespace_format": { "type": ["string", "null"] },
+                "destination_table_prefix": { "type": ["string", "null"] },
+                "destination_targets": { "type": "array", "items": ref_schema("RunDestinationTarget") },
                 "partitions": { "type": "array", "items": ref_schema("RunPartition") }
             }
         }),
@@ -5027,6 +5226,13 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "DiscoveryJobTrigger",
+        json!({
+            "type": "string",
+            "enum": ["manual", "scheduler"]
+        }),
+    );
+    add(
         "DiscoveryJob",
         json!({
             "type": "object",
@@ -5034,6 +5240,7 @@ fn build_schemas() -> Value {
                 "id",
                 "connection_id",
                 "status",
+                "trigger_source",
                 "tables_discovered",
                 "suggestions_registered",
                 "created_at"
@@ -5042,6 +5249,7 @@ fn build_schemas() -> Value {
                 "id": { "type": "string", "format": "uuid" },
                 "connection_id": { "type": "string", "format": "uuid" },
                 "status": ref_schema("DiscoveryJobStatus"),
+                "trigger_source": ref_schema("DiscoveryJobTrigger"),
                 "requested_by": { "type": ["string", "null"], "format": "uuid" },
                 "lease_owner": { "type": ["string", "null"] },
                 "lease_expires_at": { "type": ["string", "null"], "format": "date-time" },
