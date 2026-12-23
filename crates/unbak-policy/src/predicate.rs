@@ -4,7 +4,7 @@
 //! `IN (...)`, `NOT IN (...)`, and ReDoS-safe `RLIKE 'regex'` (using finite automata with strict
 //! compiled size limits).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
 use arrow_array::builder::BooleanBuilder;
@@ -93,6 +93,146 @@ impl CompiledRegex {
     }
 }
 
+/// Precompiled typed lookup representation for `IN` / `NOT IN` literal lists.
+#[derive(Debug, Clone)]
+enum CompiledInLookup {
+    /// Empty list (only reachable via direct AST construction; parser requires non-empty lists).
+    Empty,
+    /// All literals are [`Literal::String`].
+    Strings(HashSet<String>),
+    /// All literals are [`Literal::Bool`].
+    Bools { has_false: bool, has_true: bool },
+    /// All literals are numeric ([`Literal::Int`] and/or [`Literal::Float`]).
+    Numeric {
+        /// Exact `i64` values from [`Literal::Int`] entries.
+        ints: HashSet<i64>,
+        /// Canonicalized non-NaN `f64::to_bits()` from [`Literal::Float`] entries only.
+        /// Kept separate from `all_float_bits` so integer columns preserve exact `i64`
+        /// equality for integer literals without `i64 -> f64` precision loss.
+        float_only_bits: HashSet<u64>,
+        /// Canonicalized non-NaN `f64::to_bits()` from both [`Literal::Float`] and
+        /// `Literal::Int(i) as f64` entries for `Float32` / `Float64` columns.
+        all_float_bits: HashSet<u64>,
+    },
+    /// List contains literals from incompatible type categories (for example string + int).
+    MixedIncompatible,
+}
+
+/// Canonicalize an IEEE 754 `f64` to its lookup bit pattern:
+/// - `NaN` returns `None` (never matches under IEEE 754 equality).
+/// - `-0.0` and `+0.0` both canonicalize to `0.0_f64.to_bits()`.
+#[inline]
+#[allow(clippy::float_cmp)]
+fn canonical_f64_bits(v: f64) -> Option<u64> {
+    if v.is_nan() {
+        None
+    } else if v == 0.0 {
+        Some(0.0_f64.to_bits())
+    } else {
+        Some(v.to_bits())
+    }
+}
+
+/// Compiled `IN` / `NOT IN` literal list pairing the original ordered literals (for SQL pushdown)
+/// with a prebuilt typed lookup structure (for single-pass Arrow evaluation).
+#[derive(Debug, Clone)]
+pub struct CompiledInList {
+    values: Vec<Literal>,
+    lookup: Box<CompiledInLookup>,
+}
+
+impl CompiledInList {
+    /// Compile a list of scalar literals into a reusable typed lookup structure.
+    #[must_use]
+    pub fn new(values: Vec<Literal>) -> Self {
+        let lookup = Box::new(Self::build_lookup(&values));
+        Self { values, lookup }
+    }
+
+    fn build_lookup(values: &[Literal]) -> CompiledInLookup {
+        let Some(first) = values.first() else {
+            return CompiledInLookup::Empty;
+        };
+
+        match first {
+            Literal::String(_) => {
+                let mut set = HashSet::with_capacity(values.len());
+                for lit in values {
+                    if let Literal::String(s) = lit {
+                        set.insert(s.clone());
+                    } else {
+                        return CompiledInLookup::MixedIncompatible;
+                    }
+                }
+                CompiledInLookup::Strings(set)
+            }
+            Literal::Bool(_) => {
+                let mut has_false = false;
+                let mut has_true = false;
+                for lit in values {
+                    match lit {
+                        Literal::Bool(false) => has_false = true,
+                        Literal::Bool(true) => has_true = true,
+                        _ => return CompiledInLookup::MixedIncompatible,
+                    }
+                }
+                CompiledInLookup::Bools {
+                    has_false,
+                    has_true,
+                }
+            }
+            Literal::Int(_) | Literal::Float(_) => {
+                let mut ints = HashSet::new();
+                let mut float_only_bits = HashSet::new();
+                let mut all_float_bits = HashSet::with_capacity(values.len());
+                for lit in values {
+                    match *lit {
+                        Literal::Int(i) => {
+                            ints.insert(i);
+                            #[allow(clippy::cast_precision_loss)]
+                            if let Some(bits) = canonical_f64_bits(i as f64) {
+                                all_float_bits.insert(bits);
+                            }
+                        }
+                        Literal::Float(f) => {
+                            if let Some(bits) = canonical_f64_bits(f) {
+                                float_only_bits.insert(bits);
+                                all_float_bits.insert(bits);
+                            }
+                        }
+                        Literal::String(_) | Literal::Bool(_) => {
+                            return CompiledInLookup::MixedIncompatible;
+                        }
+                    }
+                }
+                CompiledInLookup::Numeric {
+                    ints,
+                    float_only_bits,
+                    all_float_bits,
+                }
+            }
+        }
+    }
+
+    /// Original ordered slice of candidate literals.
+    #[must_use]
+    pub fn values(&self) -> &[Literal] {
+        &self.values
+    }
+
+    /// Number of candidate literals in the original list.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Returns `true` if the candidate literal list is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+}
+
 /// Abstract syntax tree of a parsed row predicate.
 #[derive(Debug, Clone)]
 pub enum PredicateExpr {
@@ -122,8 +262,8 @@ pub enum PredicateExpr {
     InList {
         /// Target column name.
         column: String,
-        /// Non-empty list of candidate literals.
-        values: Vec<Literal>,
+        /// Precompiled non-empty list of candidate literals.
+        values: CompiledInList,
         /// `true` for `NOT IN`, `false` for `IN`.
         negated: bool,
     },
@@ -694,7 +834,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_in_list(&mut self) -> Result<Vec<Literal>> {
+    fn parse_in_list(&mut self) -> Result<CompiledInList> {
         if !matches!(self.next(), Some(Token::LParen)) {
             return Err(PolicyError::InvalidPredicate {
                 reason: "expected `(` after `IN`".to_owned(),
@@ -713,7 +853,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok(values)
+        Ok(CompiledInList::new(values))
     }
 
     fn parse_literal(&mut self) -> Result<Literal> {
@@ -792,35 +932,253 @@ fn eval_rlike(batch: &RecordBatch, column: &str, regex: &CompiledRegex) -> Resul
     Ok(builder.finish())
 }
 
+#[allow(clippy::too_many_lines)]
 fn eval_in_list(
     batch: &RecordBatch,
     column: &str,
-    values: &[Literal],
+    list: &CompiledInList,
     negated: bool,
 ) -> Result<BooleanArray> {
     let arr = lookup_column(batch, column)?;
     let n = arr.len();
-    let mut acc: Vec<Option<bool>> = vec![Some(false); n];
+    let mut builder = BooleanBuilder::with_capacity(n);
 
-    for lit in values {
-        let eq = eval_compare(batch, column, CompareOp::Eq, lit)?;
-        for (i, slot) in acc.iter_mut().enumerate() {
-            if eq.is_null(i) {
-                *slot = None;
-            } else if eq.value(i) {
-                *slot = Some(true);
+    match arr.data_type() {
+        DataType::Utf8 => {
+            let set = expect_str_lookup(column, &list.lookup)?;
+            let typed = downcast::<StringArray>(arr, column)?;
+            for i in 0..n {
+                if typed.is_null(i) {
+                    builder.append_null();
+                } else {
+                    let matched = set.is_some_and(|s| s.contains(typed.value(i)));
+                    builder.append_value(if negated { !matched } else { matched });
+                }
             }
         }
-    }
-
-    let mut builder = BooleanBuilder::with_capacity(n);
-    for slot in acc {
-        match slot {
-            None => builder.append_null(),
-            Some(matched) => builder.append_value(if negated { !matched } else { matched }),
+        DataType::LargeUtf8 => {
+            let set = expect_str_lookup(column, &list.lookup)?;
+            let typed = downcast::<LargeStringArray>(arr, column)?;
+            for i in 0..n {
+                if typed.is_null(i) {
+                    builder.append_null();
+                } else {
+                    let matched = set.is_some_and(|s| s.contains(typed.value(i)));
+                    builder.append_value(if negated { !matched } else { matched });
+                }
+            }
+        }
+        DataType::Boolean => {
+            let (has_false, has_true) = expect_bool_lookup(column, &list.lookup)?;
+            let typed = downcast::<BooleanArray>(arr, column)?;
+            for i in 0..n {
+                if typed.is_null(i) {
+                    builder.append_null();
+                } else {
+                    let matched = if typed.value(i) { has_true } else { has_false };
+                    builder.append_value(if negated { !matched } else { matched });
+                }
+            }
+        }
+        DataType::Int8 => {
+            let typed = downcast::<Int8Array>(arr, column)?;
+            eval_int_in_list(column, &list.lookup, negated, n, &mut builder, |i| {
+                (!typed.is_null(i)).then(|| i64::from(typed.value(i)))
+            })?;
+        }
+        DataType::Int16 => {
+            let typed = downcast::<Int16Array>(arr, column)?;
+            eval_int_in_list(column, &list.lookup, negated, n, &mut builder, |i| {
+                (!typed.is_null(i)).then(|| i64::from(typed.value(i)))
+            })?;
+        }
+        DataType::Int32 => {
+            let typed = downcast::<Int32Array>(arr, column)?;
+            eval_int_in_list(column, &list.lookup, negated, n, &mut builder, |i| {
+                (!typed.is_null(i)).then(|| i64::from(typed.value(i)))
+            })?;
+        }
+        DataType::Int64 => {
+            let typed = downcast::<Int64Array>(arr, column)?;
+            eval_int_in_list(column, &list.lookup, negated, n, &mut builder, |i| {
+                (!typed.is_null(i)).then(|| typed.value(i))
+            })?;
+        }
+        DataType::UInt8 => {
+            let typed = downcast::<UInt8Array>(arr, column)?;
+            eval_int_in_list(column, &list.lookup, negated, n, &mut builder, |i| {
+                (!typed.is_null(i)).then(|| i64::from(typed.value(i)))
+            })?;
+        }
+        DataType::Date32 => {
+            let typed = downcast::<Date32Array>(arr, column)?;
+            eval_int_in_list(column, &list.lookup, negated, n, &mut builder, |i| {
+                (!typed.is_null(i)).then(|| i64::from(typed.value(i)))
+            })?;
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, None) => {
+            let typed = downcast::<TimestampMicrosecondArray>(arr, column)?;
+            eval_int_in_list(column, &list.lookup, negated, n, &mut builder, |i| {
+                (!typed.is_null(i)).then(|| typed.value(i))
+            })?;
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, None) => {
+            let typed = downcast::<TimestampNanosecondArray>(arr, column)?;
+            eval_int_in_list(column, &list.lookup, negated, n, &mut builder, |i| {
+                (!typed.is_null(i)).then(|| typed.value(i))
+            })?;
+        }
+        DataType::Float32 => {
+            let bits_set = expect_float_lookup(column, &list.lookup)?;
+            let typed = downcast::<Float32Array>(arr, column)?;
+            for i in 0..n {
+                if typed.is_null(i) {
+                    builder.append_null();
+                } else {
+                    let matched = bits_set.is_some_and(|set| {
+                        canonical_f64_bits(f64::from(typed.value(i)))
+                            .is_some_and(|bits| set.contains(&bits))
+                    });
+                    builder.append_value(if negated { !matched } else { matched });
+                }
+            }
+        }
+        DataType::Float64 => {
+            let bits_set = expect_float_lookup(column, &list.lookup)?;
+            let typed = downcast::<Float64Array>(arr, column)?;
+            for i in 0..n {
+                if typed.is_null(i) {
+                    builder.append_null();
+                } else {
+                    let matched = bits_set.is_some_and(|set| {
+                        canonical_f64_bits(typed.value(i)).is_some_and(|bits| set.contains(&bits))
+                    });
+                    builder.append_value(if negated { !matched } else { matched });
+                }
+            }
+        }
+        other => {
+            return Err(PolicyError::PredicateEvaluation {
+                column: column.to_owned(),
+                reason: format!("unsupported column type {other:?} in predicate comparison"),
+            });
         }
     }
+
     Ok(builder.finish())
+}
+
+fn expect_str_lookup<'a>(
+    column: &str,
+    lookup: &'a CompiledInLookup,
+) -> Result<Option<&'a HashSet<String>>> {
+    match lookup {
+        CompiledInLookup::Empty => Ok(None),
+        CompiledInLookup::Strings(set) => Ok(Some(set)),
+        _ => Err(PolicyError::PredicateEvaluation {
+            column: column.to_owned(),
+            reason: "string column requires string literal".to_owned(),
+        }),
+    }
+}
+
+fn expect_bool_lookup(column: &str, lookup: &CompiledInLookup) -> Result<(bool, bool)> {
+    match lookup {
+        CompiledInLookup::Empty => Ok((false, false)),
+        CompiledInLookup::Bools {
+            has_false,
+            has_true,
+        } => Ok((*has_false, *has_true)),
+        _ => Err(PolicyError::PredicateEvaluation {
+            column: column.to_owned(),
+            reason: "boolean column requires boolean literal".to_owned(),
+        }),
+    }
+}
+
+fn expect_float_lookup<'a>(
+    column: &str,
+    lookup: &'a CompiledInLookup,
+) -> Result<Option<&'a HashSet<u64>>> {
+    match lookup {
+        CompiledInLookup::Empty => Ok(None),
+        CompiledInLookup::Numeric { all_float_bits, .. } => Ok(Some(all_float_bits)),
+        _ => Err(PolicyError::PredicateEvaluation {
+            column: column.to_owned(),
+            reason: "floating-point column requires numeric literal".to_owned(),
+        }),
+    }
+}
+
+fn eval_int_in_list<F>(
+    column: &str,
+    lookup: &CompiledInLookup,
+    negated: bool,
+    len: usize,
+    builder: &mut BooleanBuilder,
+    mut get: F,
+) -> Result<()>
+where
+    F: FnMut(usize) -> Option<i64>,
+{
+    match lookup {
+        CompiledInLookup::Empty => {
+            for i in 0..len {
+                match get(i) {
+                    None => builder.append_null(),
+                    Some(_) => builder.append_value(negated),
+                }
+            }
+            Ok(())
+        }
+        CompiledInLookup::Numeric {
+            ints,
+            float_only_bits,
+            ..
+        } => {
+            if float_only_bits.is_empty() {
+                for i in 0..len {
+                    match get(i) {
+                        None => builder.append_null(),
+                        Some(v) => {
+                            let matched = ints.contains(&v);
+                            builder.append_value(if negated { !matched } else { matched });
+                        }
+                    }
+                }
+            } else if ints.is_empty() {
+                for i in 0..len {
+                    match get(i) {
+                        None => builder.append_null(),
+                        #[allow(clippy::cast_precision_loss)]
+                        Some(v) => {
+                            let matched = canonical_f64_bits(v as f64)
+                                .is_some_and(|bits| float_only_bits.contains(&bits));
+                            builder.append_value(if negated { !matched } else { matched });
+                        }
+                    }
+                }
+            } else {
+                for i in 0..len {
+                    match get(i) {
+                        None => builder.append_null(),
+                        #[allow(clippy::cast_precision_loss)]
+                        Some(v) => {
+                            let matched = ints.contains(&v)
+                                || canonical_f64_bits(v as f64)
+                                    .is_some_and(|bits| float_only_bits.contains(&bits));
+                            builder.append_value(if negated { !matched } else { matched });
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(PolicyError::PredicateEvaluation {
+            column: column.to_owned(),
+            reason: "numeric column requires numeric literal".to_owned(),
+        }),
+    }
 }
 
 #[allow(clippy::too_many_lines)]

@@ -179,13 +179,14 @@ pub struct SecretTargetBinding {
     /// Canonical lowercase connector kind (for example `"postgres"`, `"mssql-bak"`,
     /// `"clickhouse"`, `"iceberg"`).
     pub connector_kind: String,
-    /// Primary normalized endpoint host or storage authority (including cloud account/region
+    /// Primary normalized endpoint origin (`scheme://host:port`), PostgreSQL target
+    /// (`host:port|sslmode=<mode>`), or storage authority (including cloud account/region
     /// qualifiers when they govern the worker's outbound destination).
     pub primary_target: String,
-    /// Optional secondary endpoint host (for example `mssql-bak` `endpoint`/`endpoint_url` or
+    /// Optional secondary endpoint origin (for example `mssql-bak` `endpoint`/`endpoint_url` or
     /// Iceberg `catalog_url`/`catalog_uri`).
     pub secondary_target: Option<String>,
-    /// Optional custom object-store endpoint host (`endpoint`/`endpoint_url`) for storage-backed
+    /// Optional custom object-store endpoint origin (`endpoint`/`endpoint_url`) for storage-backed
     /// targets such as `mssql-bak` and `iceberg`.
     pub storage_endpoint: Option<String>,
 }
@@ -197,14 +198,50 @@ fn normalize_binding_host(host: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn normalize_http_target_host(raw: &str) -> Option<String> {
-    let (host, _port) = crate::probes::parse_http_host_port(raw)?;
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn normalize_http_target_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if scheme_lower != "http" && scheme_lower != "https" {
+        return None;
+    }
+    let canonical_url = format!("{scheme_lower}://{rest}");
+    let (host, port) = crate::probes::parse_http_host_port(&canonical_url)?;
     let normalized = normalize_binding_host(&host);
     if normalized.is_empty() {
-        None
-    } else {
-        Some(normalized)
+        return None;
     }
+    Some(format!(
+        "{scheme_lower}://{}",
+        format_host_port(&normalized, port)
+    ))
+}
+
+/// Returns `true` if `bucket` is a valid object-store bucket or container segment.
+///
+/// Accepts only non-empty ASCII alphanumeric characters, `.`, `-`, and `_`, with no leading or
+/// trailing `.` or `-` and no `..` sequence. This rejects query/fragment delimiters (`?`, `#`),
+/// percent-encoded delimiters (`%3F`, `%23`), embedded credentials (`@`), port separators (`:`),
+/// path separators (`/` and `\`), whitespace, and control characters.
+#[must_use]
+pub fn is_valid_object_store_bucket(bucket: &str) -> bool {
+    !bucket.is_empty()
+        && !bucket.starts_with('.')
+        && !bucket.ends_with('.')
+        && !bucket.starts_with('-')
+        && !bucket.ends_with('-')
+        && !bucket.contains("..")
+        && bucket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 fn normalize_uri_target(raw: &str) -> Option<String> {
@@ -212,13 +249,29 @@ fn normalize_uri_target(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(host) = normalize_http_target_host(trimmed) {
-        return Some(format!("http-host:{host}"));
-    }
     if let Some((scheme, rest)) = trimmed.split_once("://") {
         let scheme_lower = scheme.to_ascii_lowercase();
+        if scheme_lower == "http" || scheme_lower == "https" {
+            let origin = normalize_http_target_origin(trimmed)?;
+            return Some(format!("http-origin:{origin}"));
+        }
         if scheme_lower == "file" {
             return Some(format!("file:{}", rest.trim_end_matches('/')));
+        }
+        if ALLOWED_MSSQL_BAK_REMOTE_SCHEMES.contains(&scheme_lower.as_str()) {
+            if rest.contains(['?', '#', '@', '\\'])
+                || rest.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return None;
+            }
+            let authority = rest.split('/').next().unwrap_or("");
+            if !is_valid_object_store_bucket(authority) {
+                return None;
+            }
+            return Some(format!(
+                "{scheme_lower}://{}",
+                authority.to_ascii_lowercase()
+            ));
         }
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
         if authority.is_empty() {
@@ -241,23 +294,80 @@ fn config_trimmed_str<'a>(config: &'a serde_json::Value, key: &str) -> Option<&'
         .filter(|s| !s.is_empty())
 }
 
-/// Resolve an optional HTTP(S) target host across alias keys (ordered by worker precedence).
+/// Parse an optional TCP port field (`port`) from a JSON config object, accepting both integer and
+/// string representations (`1..=65535`).
+///
+/// Returns:
+/// - `Some(None)` if `port` is absent, `null`, or an empty/whitespace-only string;
+/// - `Some(Some(port))` if `port` is a valid TCP port in `1..=65535`;
+/// - `None` (fail closed) if `port` is malformed (e.g. `0`, `> 65535`, negative, non-numeric, or
+///   an unexpected JSON type).
+fn parse_config_optional_port(config: &serde_json::Value) -> Option<Option<u16>> {
+    let Some(val) = config.as_object().and_then(|obj| obj.get("port")) else {
+        return Some(None);
+    };
+    if val.is_null() {
+        return Some(None);
+    }
+    if let Some(n) = val.as_u64() {
+        let port = u16::try_from(n).ok().filter(|&p| p > 0)?;
+        return Some(Some(port));
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Some(None);
+        }
+        let port = trimmed.parse::<u16>().ok().filter(|&p| p > 0)?;
+        return Some(Some(port));
+    }
+    None
+}
+
+fn normalize_postgres_port(config: &serde_json::Value) -> Option<u16> {
+    parse_config_optional_port(config).map(|opt| opt.unwrap_or(5432))
+}
+
+/// Parse an optional `sslmode` field from a JSON config object, returning lowercase mode or `None`
+/// (fail closed) if a non-string, non-null value is supplied.
+fn parse_config_optional_sslmode(config: &serde_json::Value) -> Option<Option<String>> {
+    let Some(val) = config.as_object().and_then(|obj| obj.get("sslmode")) else {
+        return Some(None);
+    };
+    if val.is_null() {
+        return Some(None);
+    }
+    let s = val.as_str()?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Some(None);
+    }
+    Some(Some(trimmed.to_ascii_lowercase()))
+}
+
+fn normalize_postgres_sslmode(config: &serde_json::Value) -> Option<String> {
+    parse_config_optional_sslmode(config).map(|opt| opt.unwrap_or_else(|| "prefer".to_owned()))
+}
+
+/// Resolve an optional HTTP(S) target origin (`scheme://host:port`) across alias keys (ordered by
+/// worker precedence).
 ///
 /// Returns:
 /// - `Some(None)` if none of `keys` is configured;
-/// - `Some(Some(host))` if all configured keys parse to the exact same normalized host;
-/// - `None` (fail closed) if any configured key is malformed or if two alias keys disagree.
-fn resolve_consistent_http_host(
+/// - `Some(Some(origin))` if all configured keys parse to the exact same canonical origin;
+/// - `None` (fail closed) if any configured key is malformed or if two alias keys disagree on
+///   scheme, host, or effective port.
+fn resolve_consistent_http_origin(
     config: &serde_json::Value,
     keys: &[&str],
 ) -> Option<Option<String>> {
     let mut resolved: Option<String> = None;
     for &key in keys {
         if let Some(raw) = config_trimmed_str(config, key) {
-            let host = normalize_http_target_host(raw)?;
+            let origin = normalize_http_target_origin(raw)?;
             match &resolved {
-                Some(prev) if prev != &host => return None,
-                None => resolved = Some(host),
+                Some(prev) if prev != &origin => return None,
+                None => resolved = Some(origin),
                 Some(_) => {}
             }
         }
@@ -305,10 +415,10 @@ fn qualify_object_store_target(base_target: String, config: &serde_json::Value) 
 
 /// Extract the canonical [`SecretTargetBinding`] for a connection or sink configuration.
 ///
-/// Matches the exact target-key precedence used by `unbak-worker` probes (`url`/`endpoint`,
-/// `catalog_url`/`catalog_uri`, `uri`/`backup_uri`/`backup_path`/`path`, `endpoint`/`endpoint_url`,
-/// `account_name`, `region`) and fails closed (`None`) whenever required target fields are missing,
-/// malformed, or disagree across alias keys.
+/// Matches the exact target-key precedence used by `unbak-worker` probes (`host`/`port`/`sslmode`,
+/// `url`/`endpoint`, `catalog_url`/`catalog_uri`, `uri`/`backup_uri`/`backup_path`/`path`,
+/// `endpoint`/`endpoint_url`, `account_name`, `region`) and fails closed (`None`) whenever
+/// required target fields are missing, malformed, or disagree across alias keys.
 #[must_use]
 pub fn extract_secret_target_binding(
     target_kind: ProbeJobTargetKind,
@@ -323,10 +433,12 @@ pub fn extract_secret_target_binding(
             if host.is_empty() {
                 return None;
             }
+            let port = normalize_postgres_port(config)?;
+            let sslmode = normalize_postgres_sslmode(config)?;
             Some(SecretTargetBinding {
                 target_kind,
                 connector_kind: kind,
-                primary_target: host,
+                primary_target: format!("{}|sslmode={sslmode}", format_host_port(&host, port)),
                 secondary_target: None,
                 storage_endpoint: None,
             })
@@ -338,7 +450,7 @@ pub fn extract_secret_target_binding(
             )?;
             let primary_target = qualify_object_store_target(raw_primary, config);
             let custom_endpoint =
-                resolve_consistent_http_host(config, &["endpoint", "endpoint_url"])?;
+                resolve_consistent_http_origin(config, &["endpoint", "endpoint_url"])?;
             Some(SecretTargetBinding {
                 target_kind,
                 connector_kind: kind,
@@ -348,7 +460,7 @@ pub fn extract_secret_target_binding(
             })
         }
         (ProbeJobTargetKind::Sink, "clickhouse") => {
-            let primary_target = resolve_consistent_http_host(config, &["url", "endpoint"])??;
+            let primary_target = resolve_consistent_http_origin(config, &["url", "endpoint"])??;
             Some(SecretTargetBinding {
                 target_kind,
                 connector_kind: kind,
@@ -362,9 +474,9 @@ pub fn extract_secret_target_binding(
             let raw_primary = normalize_uri_target(warehouse)?;
             let primary_target = qualify_object_store_target(raw_primary, config);
             let secondary_target =
-                resolve_consistent_http_host(config, &["catalog_url", "catalog_uri"])?;
+                resolve_consistent_http_origin(config, &["catalog_url", "catalog_uri"])?;
             let storage_endpoint =
-                resolve_consistent_http_host(config, &["endpoint", "endpoint_url"])?;
+                resolve_consistent_http_origin(config, &["endpoint", "endpoint_url"])?;
             Some(SecretTargetBinding {
                 target_kind,
                 connector_kind: kind,
@@ -377,10 +489,10 @@ pub fn extract_secret_target_binding(
     }
 }
 
-/// Returns `true` if a connection or sink update changes the connector kind, target host, or any
-/// target-directing field (`host`, `url`, `endpoint`, `endpoint_url`, `catalog_url`,
-/// `catalog_uri`, `uri`, `backup_uri`, `backup_path`, `path`, `account_name`, `region`,
-/// `object_store_url`).
+/// Returns `true` if a connection or sink update changes the connector kind, target scheme/host/port,
+/// TLS mode (`sslmode`), or any target-directing field (`host`, `port`, `sslmode`, `url`,
+/// `endpoint`, `endpoint_url`, `catalog_url`, `catalog_uri`, `uri`, `backup_uri`, `backup_path`,
+/// `path`, `account_name`, `region`, `object_store_url`).
 #[must_use]
 pub fn target_endpoint_changed(
     target_kind: ProbeJobTargetKind,
@@ -414,6 +526,48 @@ pub fn target_endpoint_changed(
         if config_trimmed_str(existing_config, key) != config_trimmed_str(next_config, key) {
             return true;
         }
+    }
+    let is_postgres = target_kind == ProbeJobTargetKind::Connection
+        && existing_kind.trim().eq_ignore_ascii_case("postgres");
+    let port_changed = if is_postgres {
+        match (
+            normalize_postgres_port(existing_config),
+            normalize_postgres_port(next_config),
+        ) {
+            (Some(a), Some(b)) => a != b,
+            _ => true,
+        }
+    } else {
+        match (
+            parse_config_optional_port(existing_config),
+            parse_config_optional_port(next_config),
+        ) {
+            (Some(a), Some(b)) => a != b,
+            _ => true,
+        }
+    };
+    if port_changed {
+        return true;
+    }
+    let sslmode_changed = if is_postgres {
+        match (
+            normalize_postgres_sslmode(existing_config),
+            normalize_postgres_sslmode(next_config),
+        ) {
+            (Some(a), Some(b)) => a != b,
+            _ => true,
+        }
+    } else {
+        match (
+            parse_config_optional_sslmode(existing_config),
+            parse_config_optional_sslmode(next_config),
+        ) {
+            (Some(a), Some(b)) => a != b,
+            _ => true,
+        }
+    };
+    if sslmode_changed {
+        return true;
     }
     let existing_binding =
         extract_secret_target_binding(target_kind, existing_kind, existing_url, existing_config);
@@ -2687,6 +2841,27 @@ fn validate_mssql_bak_location(
             };
             (true, stripped)
         } else if ALLOWED_MSSQL_BAK_REMOTE_SCHEMES.contains(&scheme.as_str()) {
+            if rest.contains('?') || rest.contains('#') {
+                return Err(ServerError::Validation(format!(
+                    "mssql-bak config `{field_name}` must not contain query parameters or fragments; store credentials in `secrets` and reference via `secret_id` (ADR 0008)"
+                )));
+            }
+            if rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(ServerError::Validation(format!(
+                    "mssql-bak config `{field_name}` must not contain whitespace or control characters"
+                )));
+            }
+            let (raw_bucket, _) = rest.split_once('/').unwrap_or((rest, ""));
+            if raw_bucket.contains('@') {
+                return Err(ServerError::Validation(format!(
+                    "mssql-bak config `{field_name}` must not contain embedded URL credentials; store credentials in `secrets` and reference via `secret_id` (ADR 0008)"
+                )));
+            }
+            if !is_valid_object_store_bucket(raw_bucket) {
+                return Err(ServerError::Validation(format!(
+                    "mssql-bak config `{field_name}` must specify a valid object-store bucket or container name"
+                )));
+            }
             let decoded = percent_decode_local_path(rest)?;
             if decoded.contains('\\')
                 || Path::new(&decoded)
@@ -2758,7 +2933,7 @@ pub fn validate_connection_config(
     let Some(obj) = config.as_object() else {
         return Ok(());
     };
-    for key in ["uri", "path"] {
+    for key in ["uri", "backup_uri", "backup_path", "path"] {
         if let Some(val) = obj.get(key) {
             if val.is_null() {
                 continue;
@@ -4968,6 +5143,84 @@ mod tests {
         );
     }
 
+    #[test]
+    fn validate_mssql_bak_remote_uri_rejects_query_fragment_and_invalid_buckets() {
+        for ok_uri in [
+            "s3://backups.example.com/nightly/clinic.bak",
+            "s3://backups.example.com",
+            "s3a://synthetic-bucket/prefix/file.bak",
+            "gs://bucket_1/prefix/file.bak",
+            "gcs://synthetic-bucket/file.bak",
+            "az://prod-container/prefix/file.bak",
+            "abfs://prod-container/prefix/file.bak",
+            "abfss://prod-container/prefix/file.bak",
+        ] {
+            validate_connection_config("mssql-bak", &json!({"uri": ok_uri}), None)
+                .unwrap_or_else(|e| panic!("expected `{ok_uri}` to pass: {e}"));
+            assert!(
+                normalize_uri_target(ok_uri).is_some(),
+                "expected normalize_uri_target(`{ok_uri}`) to return Some"
+            );
+        }
+
+        for bad_uri in [
+            "s3://backups.example.com?probe",
+            "s3://backups.example.com#frag",
+            "s3://backups.example.com/file.bak?probe=1",
+            "s3://backups.example.com/file.bak#frag",
+            "az://prod-container?restype=service",
+            "az://prod-container?restype=service&comp=properties&",
+            "gs://bucket?alt=media",
+            "gcs://bucket#frag",
+            "s3://127.0.0.1:8080?probe",
+            "s3://127.0.0.1:8080/file.bak",
+            "s3://user@backups.example.com/file.bak",
+            "s3://backups.example.com%3Fprobe/file.bak",
+            "s3://backups.example.com%23frag/file.bak",
+            "s3://backups.example.com%3fprobe",
+            "s3://backups.example.com%23frag",
+            "s3://bucket with space/file.bak",
+            "s3://bucket/file with space.bak",
+            "s3:///missing-bucket.bak",
+            "s3://.leading-dot/file.bak",
+            "s3://trailing-dot./file.bak",
+            "s3://-leading-dash/file.bak",
+            "s3://trailing-dash-/file.bak",
+            "s3://double..dot/file.bak",
+            "s3://bucket\\evil/file.bak",
+            "abfs://container@account.dfs.core.windows.net/file.bak",
+            "abfss://container@account.dfs.core.windows.net/file.bak",
+        ] {
+            let err = validate_connection_config("mssql-bak", &json!({"uri": bad_uri}), None)
+                .expect_err(&format!("expected `{bad_uri}` to be rejected"));
+            let msg = err.to_string();
+            assert!(
+                !msg.contains(bad_uri),
+                "validation error must not echo raw URI: {msg}"
+            );
+            assert!(
+                validate_connection_config("mssql-bak", &json!({"backup_uri": bad_uri}), None)
+                    .is_err(),
+                "expected backup_uri `{bad_uri}` to be rejected"
+            );
+            assert_eq!(
+                normalize_uri_target(bad_uri),
+                None,
+                "expected normalize_uri_target(`{bad_uri}`) to fail closed (None)"
+            );
+            assert_eq!(
+                extract_secret_target_binding(
+                    ProbeJobTargetKind::Connection,
+                    "mssql-bak",
+                    None,
+                    &json!({"uri": bad_uri}),
+                ),
+                None,
+                "expected extract_secret_target_binding(`{bad_uri}`) to fail closed (None)"
+            );
+        }
+    }
+
     fn test_column(
         ordinal: u32,
         name: &str,
@@ -5484,5 +5737,298 @@ mod tests {
         assert_eq!(changes[1].table_name, "tbl_pk_add");
         assert_eq!(changes[1].column_name, None);
         assert_eq!(changes[1].details, "Primary key changed: (none) -> (id)");
+    }
+
+    #[test]
+    fn extract_secret_target_binding_includes_http_scheme_and_port() {
+        let ch_https = extract_secret_target_binding(
+            ProbeJobTargetKind::Sink,
+            "clickhouse",
+            None,
+            &json!({"url": "https://db.example.com:8443", "database": "default"}),
+        )
+        .expect("https clickhouse binding");
+        assert_eq!(ch_https.primary_target, "https://db.example.com:8443");
+
+        // Downgrading scheme or changing port produces a distinct binding.
+        let ch_http_same_port = extract_secret_target_binding(
+            ProbeJobTargetKind::Sink,
+            "clickhouse",
+            None,
+            &json!({"url": "http://db.example.com:8443", "database": "default"}),
+        )
+        .expect("http clickhouse binding");
+        assert_ne!(ch_https, ch_http_same_port);
+
+        let ch_https_diff_port = extract_secret_target_binding(
+            ProbeJobTargetKind::Sink,
+            "clickhouse",
+            None,
+            &json!({"url": "https://db.example.com:9999", "database": "default"}),
+        )
+        .expect("redirected clickhouse binding");
+        assert_ne!(ch_https, ch_https_diff_port);
+
+        // Equivalent default-port representations canonicalize to the exact same binding.
+        let https_implicit = extract_secret_target_binding(
+            ProbeJobTargetKind::Sink,
+            "clickhouse",
+            None,
+            &json!({"url": "HTTPS://DB.EXAMPLE.COM./"}),
+        )
+        .expect("implicit 443");
+        let https_explicit = extract_secret_target_binding(
+            ProbeJobTargetKind::Sink,
+            "clickhouse",
+            None,
+            &json!({"endpoint": "https://db.example.com:443"}),
+        )
+        .expect("explicit 443");
+        assert_eq!(https_implicit, https_explicit);
+        assert_eq!(https_implicit.primary_target, "https://db.example.com:443");
+
+        let http_implicit = extract_secret_target_binding(
+            ProbeJobTargetKind::Sink,
+            "clickhouse",
+            None,
+            &json!({"url": "http://db.example.com"}),
+        )
+        .expect("implicit 80");
+        let http_explicit = extract_secret_target_binding(
+            ProbeJobTargetKind::Sink,
+            "clickhouse",
+            None,
+            &json!({"url": "http://db.example.com:80"}),
+        )
+        .expect("explicit 80");
+        assert_eq!(http_implicit, http_explicit);
+        assert_eq!(http_implicit.primary_target, "http://db.example.com:80");
+        assert_ne!(https_implicit, http_implicit);
+
+        // Alias keys disagreeing on scheme or port fail closed.
+        assert!(
+            extract_secret_target_binding(
+                ProbeJobTargetKind::Sink,
+                "clickhouse",
+                None,
+                &json!({
+                    "url": "https://db.example.com:8443",
+                    "endpoint": "http://db.example.com:8443"
+                }),
+            )
+            .is_none()
+        );
+        assert!(
+            extract_secret_target_binding(
+                ProbeJobTargetKind::Sink,
+                "clickhouse",
+                None,
+                &json!({
+                    "url": "https://db.example.com:8443",
+                    "endpoint": "https://db.example.com:9443"
+                }),
+            )
+            .is_none()
+        );
+
+        // Iceberg catalog_url / catalog_uri and endpoint / endpoint_url include scheme & port.
+        let ice_tls = extract_secret_target_binding(
+            ProbeJobTargetKind::Sink,
+            "iceberg",
+            Some("s3://warehouse/lake"),
+            &json!({
+                "catalog_url": "https://catalog.example.com",
+                "endpoint": "https://s3.example.com:9000"
+            }),
+        )
+        .expect("iceberg tls");
+        assert_eq!(
+            ice_tls.secondary_target.as_deref(),
+            Some("https://catalog.example.com:443")
+        );
+        assert_eq!(
+            ice_tls.storage_endpoint.as_deref(),
+            Some("https://s3.example.com:9000")
+        );
+        let ice_downgraded = extract_secret_target_binding(
+            ProbeJobTargetKind::Sink,
+            "iceberg",
+            Some("s3://warehouse/lake"),
+            &json!({
+                "catalog_uri": "http://catalog.example.com:443",
+                "endpoint_url": "https://s3.example.com:9000"
+            }),
+        )
+        .expect("iceberg downgraded");
+        assert_ne!(ice_tls, ice_downgraded);
+
+        // mssql-bak custom endpoints include scheme & port.
+        let bak_https = extract_secret_target_binding(
+            ProbeJobTargetKind::Connection,
+            "mssql-bak",
+            None,
+            &json!({
+                "uri": "s3://backups/prod.bak",
+                "endpoint": "https://minio.example.com:9000"
+            }),
+        )
+        .expect("mssql-bak https");
+        let bak_http = extract_secret_target_binding(
+            ProbeJobTargetKind::Connection,
+            "mssql-bak",
+            None,
+            &json!({
+                "uri": "s3://backups/prod.bak",
+                "endpoint_url": "http://minio.example.com:9000"
+            }),
+        )
+        .expect("mssql-bak http");
+        assert_ne!(bak_https, bak_http);
+    }
+
+    #[test]
+    fn extract_secret_target_binding_and_target_endpoint_changed_cover_postgres_port_and_sslmode() {
+        // Omitted port/sslmode match explicit defaults (5432 / prefer).
+        let pg_default = extract_secret_target_binding(
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            None,
+            &json!({"host": "db.example.com", "database": "app"}),
+        )
+        .expect("default pg binding");
+        let pg_explicit = extract_secret_target_binding(
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            None,
+            &json!({"host": "DB.EXAMPLE.COM", "port": "5432", "sslmode": "PREFER", "database": "app"}),
+        )
+        .expect("explicit pg binding");
+        assert_eq!(pg_default, pg_explicit);
+        assert_eq!(
+            pg_default.primary_target,
+            "db.example.com:5432|sslmode=prefer"
+        );
+
+        let pg_strict = extract_secret_target_binding(
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            None,
+            &json!({"host": "127.0.0.1", "port": 5432, "sslmode": "verify-full"}),
+        )
+        .expect("verify-full pg");
+        let pg_port_redirect = extract_secret_target_binding(
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            None,
+            &json!({"host": "127.0.0.1", "port": 9999, "sslmode": "verify-full"}),
+        )
+        .expect("redirected port pg");
+        let pg_ssl_disable = extract_secret_target_binding(
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            None,
+            &json!({"host": "127.0.0.1", "port": 5432, "sslmode": "disable"}),
+        )
+        .expect("disable sslmode pg");
+        let pg_ssl_prefer = extract_secret_target_binding(
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            None,
+            &json!({"host": "127.0.0.1", "port": 5432, "sslmode": "prefer"}),
+        )
+        .expect("prefer sslmode pg");
+        assert_ne!(pg_strict, pg_port_redirect);
+        assert_ne!(pg_strict, pg_ssl_disable);
+        assert_ne!(pg_strict, pg_ssl_prefer);
+
+        // Malformed port or non-string sslmode fails closed.
+        for bad_cfg in [
+            json!({"host": "127.0.0.1", "port": 0}),
+            json!({"host": "127.0.0.1", "port": 70000}),
+            json!({"host": "127.0.0.1", "port": "not-a-port"}),
+            json!({"host": "127.0.0.1", "port": true}),
+            json!({"host": "127.0.0.1", "sslmode": 123}),
+        ] {
+            assert!(
+                extract_secret_target_binding(
+                    ProbeJobTargetKind::Connection,
+                    "postgres",
+                    None,
+                    &bad_cfg,
+                )
+                .is_none(),
+                "expected fail-closed binding for {bad_cfg}"
+            );
+        }
+
+        // target_endpoint_changed detects port (int/string) and sslmode mutations,
+        // while allowing equivalent representations and non-endpoint metadata updates.
+        let base_pg =
+            json!({"host": "127.0.0.1", "port": 5432, "database": "app", "sslmode": "verify-full"});
+        assert!(!target_endpoint_changed(
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            None,
+            &base_pg,
+            "postgres",
+            None,
+            &json!({"host": "127.0.0.1", "port": "5432", "database": "app_renamed", "sslmode": "VERIFY-FULL"}),
+        ));
+        assert!(target_endpoint_changed(
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            None,
+            &base_pg,
+            "postgres",
+            None,
+            &json!({"host": "127.0.0.1", "port": 9999, "database": "app", "sslmode": "verify-full"}),
+        ));
+        assert!(target_endpoint_changed(
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            None,
+            &base_pg,
+            "postgres",
+            None,
+            &json!({"host": "127.0.0.1", "port": "9999", "database": "app", "sslmode": "verify-full"}),
+        ));
+        assert!(target_endpoint_changed(
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            None,
+            &base_pg,
+            "postgres",
+            None,
+            &json!({"host": "127.0.0.1", "port": 5432, "database": "app", "sslmode": "disable"}),
+        ));
+        assert!(target_endpoint_changed(
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            None,
+            &base_pg,
+            "postgres",
+            None,
+            &json!({"host": "127.0.0.1", "port": 5432, "database": "app"}),
+        ));
+
+        // ClickHouse scheme/port changes also trigger target_endpoint_changed.
+        assert!(target_endpoint_changed(
+            ProbeJobTargetKind::Sink,
+            "clickhouse",
+            None,
+            &json!({"url": "https://127.0.0.1:8443", "database": "default"}),
+            "clickhouse",
+            None,
+            &json!({"url": "http://127.0.0.1:8443", "database": "default"}),
+        ));
+        assert!(target_endpoint_changed(
+            ProbeJobTargetKind::Sink,
+            "clickhouse",
+            None,
+            &json!({"url": "https://127.0.0.1:8443", "database": "default"}),
+            "clickhouse",
+            None,
+            &json!({"url": "https://127.0.0.1:9999", "database": "default"}),
+        ));
     }
 }

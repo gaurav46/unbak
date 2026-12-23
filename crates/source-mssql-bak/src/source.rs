@@ -32,7 +32,8 @@ use crate::arrow_builder::ProjectedBatchBuilder;
 use crate::catalog::{CatalogAccumulator, DiscoveredBackup, PhysicalColumn, TablePhysicalLayout};
 use crate::container::{
     BakContainer, CONTAINER_HEADER_READ_BUF_BYTES, ChunkKind, ContainerFormat,
-    MAX_TOTAL_UNCOMPRESSED_BYTES,
+    DEFAULT_COALESCED_CHUNK_SPAN_BYTES, MAX_TOTAL_UNCOMPRESSED_BYTES,
+    coalesced_chunk_scratch_bytes,
 };
 use crate::error::{BakError, BakResult};
 use crate::fuzzy::{FuzzyBackupReport, StreamingFuzzyLsnAccumulator};
@@ -43,7 +44,9 @@ use crate::lob::{
 use crate::mtf::{MTF_CARRY_BUFFER_BYTES, MtfStreamParser, iter_mqda_pages_with_offsets};
 use crate::page::{PAGE_SIZE, Page, PageType, is_zeroed_page};
 use crate::page_compression::{PageCompressionInfo, is_page_compressed};
-use crate::reader::{BakReadAt, BakReader};
+use crate::reader::{
+    BakReadAt, BakReader, ReadRange, max_coalesced_span_len_by, next_coalesced_span_by,
+};
 use crate::record::parse_record;
 use crate::record_cd::{is_cd_record, parse_cd_record, parse_cd_record_page};
 use crate::selective::{
@@ -79,6 +82,13 @@ const DEFAULT_UNCOMPRESSED_READ_WINDOW_BYTES: usize = 1024 * 1024;
 
 /// Default maximum memory reserved for the partition-local LRU cache of 8 KiB LOB pages (4 MiB).
 const DEFAULT_LOB_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum inter-page byte gap bridged when coalescing uncompressed 8 KiB page reads (0 bytes:
+/// strictly contiguous pages only so unallocated or foreign-table pages are never read).
+const MAX_PAGE_COALESCE_GAP_BYTES: u64 = 0;
+
+/// Default upper bound on a single coalesced uncompressed 8 KiB page span read (64 KiB = 1 extent).
+const DEFAULT_COALESCED_PAGE_SPAN_BYTES: usize = 8 * PAGE_SIZE;
 
 /// Configuration parameters for [`MssqlBakSource`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -385,15 +395,16 @@ impl MssqlBakSource {
                                 return Err(BakError::Core(CoreError::Cancelled));
                             }
 
-                            let mut comp_scratch = Vec::with_capacity(plan.max_payload_len);
+                            let mut comp_scratch = Vec::with_capacity(plan.comp_scratch_bytes);
                             let mut uncomp_scratch = Vec::with_capacity(plan.max_chunk_uncomp);
                             let mut window_buf = Vec::with_capacity(plan.window_uncomp);
 
-                            container_win.decompress_chunk_range_from_reader(
+                            container_win.decompress_chunk_range_from_reader_with_cap(
                                 reader_win.as_ref(),
                                 plan.w_start,
                                 plan.w_end,
                                 plan.window_uncomp,
+                                plan.comp_scratch_bytes,
                                 &mut state.xpress_decoder,
                                 &mut state.zstd_decoder,
                                 &mut comp_scratch,
@@ -1217,8 +1228,95 @@ fn collect_mqda_page_offsets(
     out
 }
 
-/// Range-read targeted uncompressed 8 KiB LOB pages into a caller-budgeted buffer without direct
-/// slice indexing.
+/// Compute the maximum coalesced byte span length for sorted 8 KiB page offsets capped at
+/// `max_span_bytes` (strictly contiguous pages with 0-byte gap).
+fn max_coalesced_page_span_bytes(page_offsets: &[u64], max_span_bytes: usize) -> BakResult<usize> {
+    max_coalesced_span_len_by(
+        page_offsets.len(),
+        MAX_PAGE_COALESCE_GAP_BYTES,
+        max_span_bytes,
+        |i| {
+            let offset = *page_offsets.get(i).ok_or(BakError::Overflow {
+                context: "coalesced_page_offset_index",
+            })?;
+            Ok(ReadRange {
+                offset,
+                len: PAGE_SIZE,
+            })
+        },
+    )
+}
+
+/// Reusable bounded buffer for reading coalesced contiguous 8 KiB page spans and slicing individual
+/// pages in memory.
+struct CoalescedPageSpanBuffer {
+    buf: Vec<u8>,
+    loaded_first_idx: usize,
+    loaded_end_idx: usize,
+}
+
+impl CoalescedPageSpanBuffer {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(capacity),
+            loaded_first_idx: 0,
+            loaded_end_idx: 0,
+        }
+    }
+
+    fn load_page<'a>(
+        &'a mut self,
+        reader: &BakReader,
+        target_pages: &[u64],
+        idx: usize,
+        max_span_bytes: usize,
+        context: &'static str,
+    ) -> BakResult<&'a [u8]> {
+        if idx < self.loaded_first_idx || idx >= self.loaded_end_idx {
+            let span = next_coalesced_span_by(
+                target_pages.len(),
+                idx,
+                MAX_PAGE_COALESCE_GAP_BYTES,
+                max_span_bytes,
+                |i| {
+                    let offset = *target_pages.get(i).ok_or(BakError::Overflow { context })?;
+                    Ok(ReadRange {
+                        offset,
+                        len: PAGE_SIZE,
+                    })
+                },
+            )?
+            .ok_or(BakError::UnexpectedEof {
+                context,
+                offset: idx,
+                needed: PAGE_SIZE,
+            })?;
+            self.buf.resize(span.len, 0);
+            reader.read_range_checked(span.offset, self.buf.as_mut_slice(), context)?;
+            self.loaded_first_idx = span.first_item;
+            self.loaded_end_idx = span.end_item;
+        }
+        let page_in_span = idx
+            .checked_sub(self.loaded_first_idx)
+            .ok_or(BakError::Overflow { context })?;
+        let byte_start = page_in_span
+            .checked_mul(PAGE_SIZE)
+            .ok_or(BakError::Overflow { context })?;
+        let byte_end = byte_start
+            .checked_add(PAGE_SIZE)
+            .ok_or(BakError::Overflow { context })?;
+        self.buf
+            .get(byte_start..byte_end)
+            .ok_or(BakError::UnexpectedEof {
+                context,
+                offset: byte_start,
+                needed: PAGE_SIZE,
+            })
+    }
+}
+
+/// Range-read targeted uncompressed 8 KiB LOB pages into a caller-budgeted buffer by coalescing
+/// contiguous page spans up to [`DEFAULT_COALESCED_PAGE_SPAN_BYTES`] without direct slice indexing.
 fn read_uncompressed_lob_pages_into(
     reader: &BakReader,
     lob_page_offsets: &[u64],
@@ -1229,16 +1327,43 @@ fn read_uncompressed_lob_pages_into(
         return Ok(Vec::new());
     }
     let mut buf = vec![0u8; total_bytes];
-    for (page_slot, &mtf_off) in buf
-        .as_chunks_mut::<PAGE_SIZE>()
-        .0
-        .iter_mut()
-        .zip(lob_page_offsets.iter())
-    {
+    let mut idx = 0usize;
+    while let Some(span) = next_coalesced_span_by(
+        lob_page_offsets.len(),
+        idx,
+        MAX_PAGE_COALESCE_GAP_BYTES,
+        DEFAULT_COALESCED_PAGE_SPAN_BYTES,
+        |i| {
+            let offset = *lob_page_offsets.get(i).ok_or(BakError::Overflow {
+                context: "uncompressed_lob_page_index",
+            })?;
+            Ok(ReadRange {
+                offset,
+                len: PAGE_SIZE,
+            })
+        },
+    )? {
         if cancel.is_cancelled() {
             return Err(BakError::Core(CoreError::Cancelled));
         }
-        reader.read_range_checked(mtf_off, page_slot.as_mut_slice(), "uncompressed_lob_page")?;
+        let byte_start = span
+            .first_item
+            .checked_mul(PAGE_SIZE)
+            .ok_or(BakError::Overflow {
+                context: "uncompressed_lob_span_start",
+            })?;
+        let byte_end = byte_start.checked_add(span.len).ok_or(BakError::Overflow {
+            context: "uncompressed_lob_span_end",
+        })?;
+        let dest = buf
+            .get_mut(byte_start..byte_end)
+            .ok_or(BakError::UnexpectedEof {
+                context: "uncompressed_lob_page",
+                offset: byte_start,
+                needed: span.len,
+            })?;
+        reader.read_range_checked(span.offset, dest, "uncompressed_lob_page")?;
+        idx = span.end_item;
     }
     Ok(buf)
 }
@@ -1247,7 +1372,7 @@ struct StreamingV2WindowPlan {
     page_offsets: Vec<u64>,
     decomp_end: usize,
     decomp_uncomp: usize,
-    max_payload_len: usize,
+    comp_scratch_bytes: usize,
     max_chunk_uncomp: usize,
     total_window_and_scratch: usize,
     buf_base_off: u64,
@@ -1260,6 +1385,7 @@ fn build_streaming_v2_window_plan(
     w_end: usize,
     start_off: u64,
     end_off: u64,
+    avail_for_windows: usize,
 ) -> BakResult<StreamingV2WindowPlan> {
     let first_chunk = meta
         .container
@@ -1292,7 +1418,7 @@ fn build_streaming_v2_window_plan(
             page_offsets,
             decomp_end: w_end,
             decomp_uncomp: 0,
-            max_payload_len: 0,
+            comp_scratch_bytes: 0,
             max_chunk_uncomp: 0,
             total_window_and_scratch: 0,
             buf_base_off: first_chunk.uncompressed_offset,
@@ -1338,7 +1464,6 @@ fn build_streaming_v2_window_plan(
                 detail: "streaming decomp chunk slice out of bounds",
             })?;
     let mut decomp_uncomp = 0usize;
-    let mut max_payload_len = 0usize;
     let mut max_chunk_uncomp = 0usize;
     for chunk in decomp_slice {
         decomp_uncomp =
@@ -1347,14 +1472,18 @@ fn build_streaming_v2_window_plan(
                 .ok_or(BakError::Overflow {
                     context: "streaming_decomp_uncomp",
                 })?;
-        max_payload_len = max_payload_len.max(chunk.payload_len);
         if chunk.kind == ChunkKind::Compressed {
             max_chunk_uncomp = max_chunk_uncomp.max(chunk.uncompressed_len);
         }
     }
 
+    let span_cap = avail_for_windows
+        .saturating_sub(decomp_uncomp.saturating_add(max_chunk_uncomp))
+        .min(DEFAULT_COALESCED_CHUNK_SPAN_BYTES);
+    let comp_scratch_bytes = coalesced_chunk_scratch_bytes(decomp_slice, span_cap)?;
+
     let scratch_bytes =
-        max_payload_len
+        comp_scratch_bytes
             .checked_add(max_chunk_uncomp)
             .ok_or(BakError::Overflow {
                 context: "streaming_scratch_bytes",
@@ -1370,7 +1499,7 @@ fn build_streaming_v2_window_plan(
         page_offsets,
         decomp_end,
         decomp_uncomp,
-        max_payload_len,
+        comp_scratch_bytes,
         max_chunk_uncomp,
         total_window_and_scratch,
         buf_base_off: first_chunk.uncompressed_offset,
@@ -2254,7 +2383,12 @@ fn build_selective_v2_plan(
     max_uncomp: usize,
     ctx: &DecodeContext,
 ) -> BakResult<SelectiveV2Plan> {
-    let plan = plan_selected_chunks(&meta.container, data_chunks, max_uncomp)?;
+    let plan = plan_selected_chunks(
+        &meta.container,
+        data_chunks,
+        max_uncomp,
+        Some(ctx.budget.capacity()),
+    )?;
     let (lob_cache_bytes, lob_decomp_scratch) =
         compute_lazy_lob_budget(has_lob_capability, true, meta, ctx, plan.total_uncomp)?;
     let lob_persistent_bytes =
@@ -2293,7 +2427,12 @@ fn build_sample_v2_plan(
     max_uncomp: usize,
     ctx: &DecodeContext,
 ) -> BakResult<SelectiveV2Plan> {
-    let plan = plan_selected_chunks(container, combined_chunks, max_uncomp)?;
+    let plan = plan_selected_chunks(
+        container,
+        combined_chunks,
+        max_uncomp,
+        Some(ctx.budget.capacity()),
+    )?;
     let desired_lob_scratch = lob_page_count
         .saturating_mul(PAGE_SIZE)
         .min(ctx.max_lob_bytes);
@@ -2567,7 +2706,8 @@ impl PageWindowSource for SelectiveV2Source<'_> {
 }
 
 /// Selective range-read decoder for uncompressed `TAPE` MTF backups: reads ONLY the targeted 8 KiB
-/// data pages and fetches off-row LOB pages lazily on demand through a bounded LRU cache.
+/// data pages (coalescing contiguous spans up to [`DEFAULT_COALESCED_PAGE_SPAN_BYTES`]) and
+/// fetches off-row LOB pages lazily on demand through a bounded LRU cache.
 struct SelectiveUncompressedSource<'a> {
     reader: &'a BakReader,
     meta: &'a CachedBackupMetadata,
@@ -2575,6 +2715,7 @@ struct SelectiveUncompressedSource<'a> {
     allowed_lob_aus: Arc<HashSet<u64>>,
     lob_cache_bytes: usize,
     lob_scratch_bytes: usize,
+    page_span_buf_bytes: usize,
     working_bytes: usize,
     page_idx: usize,
     resume_slot: Option<u16>,
@@ -2591,29 +2732,47 @@ impl<'a> SelectiveUncompressedSource<'a> {
         ctx: &DecodeContext,
     ) -> BakResult<Self> {
         let target_pages = collect_selective_target_pages(&meta.alloc_index, range)?;
-        let (lob_cache_bytes, lob_scratch_bytes, working_bytes) = if target_pages.is_empty() {
-            (0, 0, 0)
-        } else {
-            let has_lob = !allowed_lob_aus.is_empty();
-            let (lob_cache_bytes, _) =
-                compute_lazy_lob_budget(has_lob, false, meta, ctx, PAGE_SIZE)?;
-            let base_working_bytes =
-                lob_cache_bytes
-                    .checked_add(PAGE_SIZE)
+        let (lob_cache_bytes, lob_scratch_bytes, page_span_buf_bytes, working_bytes) =
+            if target_pages.is_empty() {
+                (0, 0, 0, 0)
+            } else {
+                let has_lob = !allowed_lob_aus.is_empty();
+                let (lob_cache_bytes, _) =
+                    compute_lazy_lob_budget(has_lob, false, meta, ctx, PAGE_SIZE)?;
+                let base_working_bytes =
+                    lob_cache_bytes
+                        .checked_add(PAGE_SIZE)
+                        .ok_or(BakError::Overflow {
+                            context: "selective_uncompressed_working_bytes",
+                        })?;
+                let lob_scratch_bytes = lob_cache_bytes
+                    .min(ctx.max_lob_bytes)
+                    .min(ctx.budget.capacity().saturating_sub(base_working_bytes));
+                let min_working_bytes = base_working_bytes.checked_add(lob_scratch_bytes).ok_or(
+                    BakError::Overflow {
+                        context: "selective_uncompressed_working_bytes",
+                    },
+                )?;
+                let extra_headroom = ctx.budget.capacity().saturating_sub(min_working_bytes) / 2;
+                let max_extra = (extra_headroom / PAGE_SIZE).saturating_mul(PAGE_SIZE);
+                let budget_span_cap = PAGE_SIZE
+                    .saturating_add(max_extra)
+                    .min(DEFAULT_COALESCED_PAGE_SPAN_BYTES);
+                let page_span_buf_bytes =
+                    max_coalesced_page_span_bytes(&target_pages, budget_span_cap)?.max(PAGE_SIZE);
+                let working_bytes = lob_cache_bytes
+                    .checked_add(page_span_buf_bytes)
+                    .and_then(|v| v.checked_add(lob_scratch_bytes))
                     .ok_or(BakError::Overflow {
                         context: "selective_uncompressed_working_bytes",
                     })?;
-            let lob_scratch_bytes = lob_cache_bytes
-                .min(ctx.max_lob_bytes)
-                .min(ctx.budget.capacity().saturating_sub(base_working_bytes));
-            let working_bytes =
-                base_working_bytes
-                    .checked_add(lob_scratch_bytes)
-                    .ok_or(BakError::Overflow {
-                        context: "selective_uncompressed_working_bytes",
-                    })?;
-            (lob_cache_bytes, lob_scratch_bytes, working_bytes)
-        };
+                (
+                    lob_cache_bytes,
+                    lob_scratch_bytes,
+                    page_span_buf_bytes,
+                    working_bytes,
+                )
+            };
 
         Ok(Self {
             reader,
@@ -2622,6 +2781,7 @@ impl<'a> SelectiveUncompressedSource<'a> {
             allowed_lob_aus,
             lob_cache_bytes,
             lob_scratch_bytes,
+            page_span_buf_bytes,
             working_bytes,
             page_idx: 0,
             resume_slot: None,
@@ -2655,7 +2815,7 @@ impl PageWindowSource for SelectiveUncompressedSource<'_> {
                     context: "selective_uncompressed_acquire_bytes",
                 })?;
 
-        // Acquire `lob_cache_bytes + PAGE_SIZE + lob_scratch_bytes + batch_reserve_bytes`
+        // Acquire `lob_cache_bytes + page_span_buf_bytes + lob_scratch_bytes + batch_reserve_bytes`
         // atomically while holding 0 bytes of ByteBudget.
         let mut working_permit = ctx
             .rt_handle
@@ -2681,12 +2841,14 @@ impl PageWindowSource for SelectiveUncompressedSource<'_> {
                 lob_cache_permit,
             )
         });
+        let mut span_buf = CoalescedPageSpanBuffer::with_capacity(self.page_span_buf_bytes);
         let mut page_buf = [0u8; PAGE_SIZE];
         let lob_ref = lazy_resolver
             .as_mut()
             .map(|r| LobStoreRef::Lazy(r as &mut dyn LazyLobPageFetcher));
         let reader = self.reader;
         let target_pages = &self.target_pages;
+        let page_span_cap = self.page_span_buf_bytes;
         let pages_read = &mut self.pages_read;
         let outcome = decode_page_window(
             ctx,
@@ -2700,10 +2862,17 @@ impl PageWindowSource for SelectiveUncompressedSource<'_> {
             &mut self.resume_slot,
             &mut page_buf,
             |idx, scratch| {
-                let Some(&mtf_off) = target_pages.get(idx) else {
+                if idx >= target_pages.len() {
                     return Ok(WindowPage::End);
-                };
-                reader.read_range_checked(mtf_off, scratch, "selective_uncompressed_page")?;
+                }
+                let raw_page = span_buf.load_page(
+                    reader,
+                    target_pages,
+                    idx,
+                    page_span_cap,
+                    "selective_uncompressed_page",
+                )?;
+                scratch.copy_from_slice(raw_page);
                 *pages_read += 1;
                 Ok(WindowPage::LoadedInScratch)
             },
@@ -3056,7 +3225,7 @@ impl<'a> SampleIndexedUncompressedSource<'a> {
         &self,
         lob_page_count: usize,
         ctx: &DecodeContext,
-    ) -> BakResult<(usize, usize, usize, usize)> {
+    ) -> BakResult<(usize, usize, usize, usize, usize)> {
         let lob_bytes = lob_page_count
             .checked_mul(PAGE_SIZE)
             .ok_or(BakError::Overflow {
@@ -3068,12 +3237,34 @@ impl<'a> SampleIndexedUncompressedSource<'a> {
         let lob_scratch_bytes = lob_bytes
             .min(ctx.max_lob_bytes)
             .min(ctx.budget.capacity().saturating_sub(base_working));
-        let working_bytes =
+        let min_working =
             base_working
                 .checked_add(lob_scratch_bytes)
                 .ok_or(BakError::Overflow {
                     context: "sample_uncompressed_working_bytes",
                 })?;
+        let extra_headroom = ctx.budget.capacity().saturating_sub(min_working) / 2;
+        let max_extra = (extra_headroom / PAGE_SIZE).saturating_mul(PAGE_SIZE);
+        let row_cap_bytes = ctx
+            .remaining_rows()
+            .map_or(DEFAULT_COALESCED_PAGE_SPAN_BYTES, |rem| {
+                rem.max(1)
+                    .saturating_mul(PAGE_SIZE)
+                    .min(DEFAULT_COALESCED_PAGE_SPAN_BYTES)
+            });
+        let budget_span_cap = PAGE_SIZE
+            .saturating_add(max_extra)
+            .min(DEFAULT_COALESCED_PAGE_SPAN_BYTES)
+            .min(row_cap_bytes);
+        let rem_pages = self.target_pages.get(self.page_idx..).unwrap_or(&[]);
+        let page_span_buf_bytes =
+            max_coalesced_page_span_bytes(rem_pages, budget_span_cap)?.max(PAGE_SIZE);
+        let working_bytes = lob_bytes
+            .checked_add(page_span_buf_bytes)
+            .and_then(|v| v.checked_add(lob_scratch_bytes))
+            .ok_or(BakError::Overflow {
+                context: "sample_uncompressed_working_bytes",
+            })?;
         let remaining_data_bytes = self
             .target_pages
             .len()
@@ -3095,6 +3286,7 @@ impl<'a> SampleIndexedUncompressedSource<'a> {
         Ok((
             lob_bytes,
             lob_scratch_bytes,
+            page_span_buf_bytes,
             batch_reserve_bytes,
             acquire_bytes,
         ))
@@ -3149,11 +3341,11 @@ impl PageWindowSource for SampleIndexedUncompressedSource<'_> {
 
     fn decode_next_window(&mut self, ctx: &mut DecodeContext) -> BakResult<WindowOutcome> {
         let lob_offsets: Vec<u64> = self.required_lob_offsets.iter().copied().collect();
-        let (lob_bytes, lob_scratch_bytes, batch_reserve_bytes, acquire_bytes) =
+        let (lob_bytes, lob_scratch_bytes, page_span_buf_bytes, batch_reserve_bytes, acquire_bytes) =
             self.compute_window_budget(lob_offsets.len(), ctx)?;
 
-        // Acquire `PAGE_SIZE + lob_bytes + lob_scratch_bytes + batch_reserve_bytes` atomically
-        // at 0 held bytes (zero hold-and-wait on FIFO ByteBudget).
+        // Acquire `page_span_buf_bytes + lob_bytes + lob_scratch_bytes + batch_reserve_bytes`
+        // atomically at 0 held bytes (zero hold-and-wait on FIFO ByteBudget).
         let mut working_permit = ctx
             .rt_handle
             .block_on(ctx.budget.acquire_cancellable(acquire_bytes, &ctx.cancel))
@@ -3170,23 +3362,30 @@ impl PageWindowSource for SampleIndexedUncompressedSource<'_> {
         let mut lob_ref = (lob_store.page_count() > 0).then_some(LobStoreRef::Borrowed(&lob_store));
         let effective_batch_bytes =
             ctx.effective_batch_bytes(working_permit.bytes().saturating_add(batch_reserve.bytes()));
-        let mut page_buf = [0u8; PAGE_SIZE];
+        let mut span_buf = CoalescedPageSpanBuffer::with_capacity(page_span_buf_bytes);
 
-        while let Some(&mtf_off) = self.target_pages.get(self.page_idx) {
+        while self.page_idx < self.target_pages.len() {
             if ctx.cancel.is_cancelled() {
                 return Err(BakError::Core(CoreError::Cancelled));
             }
             if ctx.reached_max_rows() {
                 break;
             }
-            self.reader.read_range_checked(
-                mtf_off,
-                &mut page_buf,
+            let row_cap_bytes = ctx.remaining_rows().map_or(page_span_buf_bytes, |rem| {
+                rem.max(1)
+                    .saturating_mul(PAGE_SIZE)
+                    .min(page_span_buf_bytes)
+            });
+            let raw_page = span_buf.load_page(
+                self.reader,
+                &self.target_pages,
+                self.page_idx,
+                row_cap_bytes,
                 "sample_indexed_uncompressed_page",
             )?;
             self.pages_read = self.pages_read.saturating_add(1);
 
-            let new_lob_offsets = self.discover_missing_for_page(&page_buf, &lob_store, ctx)?;
+            let new_lob_offsets = self.discover_missing_for_page(raw_page, &lob_store, ctx)?;
             if !new_lob_offsets.is_empty() && self.lob_discovery_rounds <= MAX_LOB_TREE_DEPTH {
                 self.required_lob_offsets.extend(new_lob_offsets);
                 self.lob_discovery_rounds += 1;
@@ -3194,7 +3393,7 @@ impl PageWindowSource for SampleIndexedUncompressedSource<'_> {
             }
 
             match ctx.process_page(
-                &page_buf,
+                raw_page,
                 lob_ref.as_mut(),
                 effective_batch_bytes,
                 lob_scratch_bytes,
@@ -3257,6 +3456,7 @@ struct ActiveV2Window {
 fn narrow_active_v2_window(
     container: &BakContainer,
     active: &mut ActiveV2Window,
+    avail_for_windows: usize,
 ) -> BakResult<bool> {
     let Some(&first_rem_off) = active.plan.page_offsets.get(active.page_idx) else {
         return Ok(false);
@@ -3293,7 +3493,6 @@ fn narrow_active_v2_window(
         detail: "empty streaming resume chunk slice",
     })?;
     let mut decomp_uncomp = 0usize;
-    let mut max_payload_len = 0usize;
     let mut max_chunk_uncomp = 0usize;
     for chunk in decomp_slice {
         decomp_uncomp =
@@ -3302,13 +3501,16 @@ fn narrow_active_v2_window(
                 .ok_or(BakError::Overflow {
                     context: "streaming_resume_decomp_uncomp",
                 })?;
-        max_payload_len = max_payload_len.max(chunk.payload_len);
         if chunk.kind == ChunkKind::Compressed {
             max_chunk_uncomp = max_chunk_uncomp.max(chunk.uncompressed_len);
         }
     }
+    let span_cap = avail_for_windows
+        .saturating_sub(decomp_uncomp.saturating_add(max_chunk_uncomp))
+        .min(DEFAULT_COALESCED_CHUNK_SPAN_BYTES);
+    let comp_scratch_bytes = coalesced_chunk_scratch_bytes(decomp_slice, span_cap)?;
     let scratch_bytes =
-        max_payload_len
+        comp_scratch_bytes
             .checked_add(max_chunk_uncomp)
             .ok_or(BakError::Overflow {
                 context: "streaming_resume_scratch_bytes",
@@ -3322,7 +3524,7 @@ fn narrow_active_v2_window(
 
     active.w_start = resume_w_start;
     active.plan.decomp_uncomp = decomp_uncomp;
-    active.plan.max_payload_len = max_payload_len;
+    active.plan.comp_scratch_bytes = comp_scratch_bytes;
     active.plan.max_chunk_uncomp = max_chunk_uncomp;
     active.plan.total_window_and_scratch = total_window_and_scratch;
     active.plan.buf_base_off = first_chunk.uncompressed_offset;
@@ -3492,6 +3694,7 @@ impl<'a> StreamingV2Source<'a> {
             w_end,
             self.start_off,
             self.end_off,
+            self.avail_for_windows,
         )?;
         while w_end > w_start + 1
             && (win_plan.total_window_and_scratch > self.avail_for_windows
@@ -3507,6 +3710,7 @@ impl<'a> StreamingV2Source<'a> {
                 w_end,
                 self.start_off,
                 self.end_off,
+                self.avail_for_windows,
             )?;
         }
 
@@ -3575,7 +3779,7 @@ impl<'a> StreamingV2Source<'a> {
         let w_start = active.w_start;
         let decomp_end = active.plan.decomp_end;
         let decomp_uncomp = active.plan.decomp_uncomp;
-        let max_payload_len = active.plan.max_payload_len;
+        let comp_scratch_bytes = active.plan.comp_scratch_bytes;
         let max_chunk_uncomp = active.plan.max_chunk_uncomp;
         let total_ws = active.plan.total_window_and_scratch;
 
@@ -3604,22 +3808,25 @@ impl<'a> StreamingV2Source<'a> {
 
         let mut window_permit = self.acquire_window_permit(win_peak, ctx)?;
 
-        let mut comp_scratch = Vec::with_capacity(max_payload_len);
+        let mut comp_scratch = Vec::with_capacity(comp_scratch_bytes);
         let mut uncomp_scratch = Vec::with_capacity(max_chunk_uncomp);
         let mut window_buf = Vec::with_capacity(decomp_uncomp);
 
-        self.meta.container.decompress_chunk_range_from_reader(
-            self.reader,
-            w_start,
-            decomp_end,
-            decomp_uncomp,
-            &mut self.xpress_decoder,
-            &mut self.zstd_decoder,
-            &mut comp_scratch,
-            &mut uncomp_scratch,
-            &mut window_buf,
-            Some(&ctx.cancel),
-        )?;
+        self.meta
+            .container
+            .decompress_chunk_range_from_reader_with_cap(
+                self.reader,
+                w_start,
+                decomp_end,
+                decomp_uncomp,
+                comp_scratch_bytes,
+                &mut self.xpress_decoder,
+                &mut self.zstd_decoder,
+                &mut comp_scratch,
+                &mut uncomp_scratch,
+                &mut window_buf,
+                Some(&ctx.cancel),
+            )?;
 
         // Drop temporary read/decompression buffers and retain released scratch bytes up to
         // `batch_reserve_bytes` in `batch_reserve` instead of returning them to `ByteBudget`.
@@ -3727,7 +3934,7 @@ impl PageWindowSource for StreamingV2Source<'_> {
             }
             WindowLoopOutcome::ReceiverClosed => Ok(WindowOutcome::ReceiverClosed),
             WindowLoopOutcome::NeedBlockingSend(batch) => {
-                if !narrow_active_v2_window(&self.meta.container, active)? {
+                if !narrow_active_v2_window(&self.meta.container, active, self.avail_for_windows)? {
                     self.active_window = None;
                 }
                 Ok(WindowOutcome::NeedBlockingSend(batch))
@@ -4090,7 +4297,7 @@ struct MetadataV2WindowPlan {
     w_start: usize,
     w_end: usize,
     window_uncomp: usize,
-    max_payload_len: usize,
+    comp_scratch_bytes: usize,
     max_chunk_uncomp: usize,
     permit_bytes: usize,
 }
@@ -4156,8 +4363,23 @@ fn plan_metadata_v2_window(
         w_end += 1;
     }
 
+    let fixed_bytes = window_uncomp
+        .saturating_add(max_chunk_uncomp)
+        .saturating_add(MTF_CARRY_BUFFER_BYTES);
+    let span_cap = budget_cap
+        .saturating_sub(fixed_bytes)
+        .min(DEFAULT_COALESCED_CHUNK_SPAN_BYTES);
+    let win_chunks = container
+        .chunks
+        .get(w_start..w_end)
+        .ok_or(BakError::InvalidContainer {
+            offset: 0,
+            detail: "metadata window chunk slice out of bounds",
+        })?;
+    let comp_scratch_bytes = coalesced_chunk_scratch_bytes(win_chunks, span_cap)?;
+
     let permit_bytes = window_uncomp
-        .checked_add(max_payload_len)
+        .checked_add(comp_scratch_bytes)
         .and_then(|v| v.checked_add(max_chunk_uncomp))
         .and_then(|v| v.checked_add(MTF_CARRY_BUFFER_BYTES))
         .ok_or(BakError::Overflow {
@@ -4168,7 +4390,7 @@ fn plan_metadata_v2_window(
         w_start,
         w_end,
         window_uncomp,
-        max_payload_len,
+        comp_scratch_bytes,
         max_chunk_uncomp,
         permit_bytes,
     })
@@ -6036,12 +6258,13 @@ mod tests {
                     let unique: HashSet<(u64, usize)> = reads.iter().copied().collect();
                     unique.len()
                 }
-                // SelectiveUncompressed reads 1 LOB page + 2 data pages = 3 reads.
-                "selective_uncompressed" => 3,
-                // StreamingV2 reads only the 2 partition window chunks (co-located LOB page
-                // is served from the active decompressed window with zero extra disk I/O);
-                // StreamingUncompressed reads 1 LOB page + 1 data window = 2 reads.
-                "streaming_v2" | "streaming_uncompressed" => 2,
+                // SelectiveUncompressed coalesces the 2 contiguous data pages into 1 span read
+                // plus 1 lazy LOB page read = 2 reads; StreamingUncompressed reads 1 LOB page
+                // + 1 data window = 2 reads.
+                "selective_uncompressed" | "streaming_uncompressed" => 2,
+                // StreamingV2 coalesces the 2 contiguous partition window chunks into 1 span read
+                // (co-located LOB page is served from the active decompressed window).
+                "streaming_v2" => 1,
                 _ => unreachable!(),
             };
             assert_eq!(
@@ -6676,5 +6899,161 @@ mod tests {
         .expect("task");
 
         assert_eq!(budget.stats().in_use, 0, "no ByteBudget permits leaked");
+    }
+
+    #[tokio::test]
+    async fn uncompressed_selective_and_sample_coalesce_contiguous_pages() {
+        use futures::TryStreamExt as _;
+
+        // 6 contiguous data pages (0 pad pages between them), 2 rows/page = 12 rows.
+        let fixture = build_spaced_lob_fixture(6, 2, 0, 128);
+        let sel = Selection::new(
+            fixture.table_id.clone(),
+            Projection::for_table(&fixture.table_id, vec!["id".to_owned()]).expect("projection"),
+        );
+
+        let reader = Arc::new(CountingBakReader::new(fixture.mtf.clone()));
+        let reader_dyn: Arc<dyn BakReadAt> = Arc::clone(&reader) as Arc<dyn BakReadAt>;
+        let source = MssqlBakSource::from_reader(reader_dyn).with_config(MssqlBakConfig {
+            read_mode: Some(ReadMode::Selective),
+            ..MssqlBakConfig::default()
+        });
+
+        let ctx = Ctx::new(
+            RunId::new("coalesce-uncomp"),
+            Arc::new(ByteBudget::new(4 * 1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+        let plan = source.plan(&ctx, &sel).await.expect("plan");
+        assert_eq!(plan.mode, ReadMode::Selective);
+        assert_eq!(plan.partitions.len(), 1);
+
+        // 1. SelectiveUncompressedSource coalesces 6 contiguous 8 KiB pages into 1 read.
+        reader.reset_reads();
+        let batches: Vec<RecordBatch> = source
+            .read(&ctx, &plan.partitions[0])
+            .await
+            .expect("selective read")
+            .try_collect()
+            .await
+            .expect("collect selective");
+        let got_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(got_rows, fixture.expected.len());
+        let selective_reads = reader.read_ranges();
+        assert_eq!(
+            selective_reads.len(),
+            1,
+            "expected 6 contiguous pages to coalesce into 1 read, got {selective_reads:?}"
+        );
+        assert_eq!(selective_reads[0].1, 6 * PAGE_SIZE);
+
+        // 2. SampleIndexedUncompressedSource coalesces 6 contiguous 8 KiB pages into 1 read.
+        reader.reset_reads();
+        let sample_req = SampleRequest {
+            table: fixture.table_id.clone(),
+            projection: Projection::for_table(&fixture.table_id, vec!["id".to_owned()])
+                .expect("projection"),
+            max_rows: fixture.expected.len(),
+        };
+        let sample_batches: Vec<RecordBatch> = source
+            .sample(&ctx, sample_req)
+            .await
+            .expect("sample read")
+            .try_collect()
+            .await
+            .expect("collect sample");
+        let sample_rows: usize = sample_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(sample_rows, fixture.expected.len());
+        let sample_reads = reader.read_ranges();
+        assert_eq!(
+            sample_reads.len(),
+            1,
+            "expected 6 contiguous sampled pages to coalesce into 1 read, got {sample_reads:?}"
+        );
+        assert_eq!(sample_reads[0].1, 6 * PAGE_SIZE);
+        assert_eq!(ctx.budget().stats().in_use, 0);
+    }
+
+    #[test]
+    fn read_uncompressed_lob_pages_coalesces_contiguous_spans_and_honors_cancel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CancelAfterFirstRead {
+            data: Vec<u8>,
+            cancel: CancellationToken,
+            reads: AtomicUsize,
+        }
+        impl BakReadAt for CancelAfterFirstRead {
+            fn len(&self) -> u64 {
+                u64::try_from(self.data.len()).unwrap_or(u64::MAX)
+            }
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let n = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    self.cancel.cancel();
+                }
+                let start = usize::try_from(offset).expect("usize");
+                buf.copy_from_slice(&self.data[start..start + buf.len()]);
+                Ok(())
+            }
+        }
+
+        // 12 synthetic 8 KiB pages, each filled with its page index byte.
+        let mut backing = vec![0u8; 12 * PAGE_SIZE];
+        for (i, chunk) in backing
+            .as_chunks_mut::<PAGE_SIZE>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            chunk.fill(u8::try_from(i + 1).expect("u8"));
+        }
+
+        // Request pages 0..10 (contiguous, 80 KiB -> splits at 64 KiB cap into 8 + 2 pages)
+        // plus page 11 (gap of 1 page at index 10 -> 3rd span of 1 page).
+        let mut offsets: Vec<u64> = (0u64..10)
+            .map(|p| p * u64::try_from(PAGE_SIZE).expect("u64"))
+            .collect();
+        offsets.push(11 * u64::try_from(PAGE_SIZE).expect("u64"));
+        let total_bytes = offsets.len() * PAGE_SIZE;
+
+        let counting = Arc::new(CountingBakReader::new(backing.clone()));
+        let reader = BakReader::from_custom(Arc::clone(&counting) as Arc<dyn BakReadAt>);
+        let cancel = CancellationToken::new();
+        let out = read_uncompressed_lob_pages_into(&reader, &offsets, total_bytes, &cancel)
+            .expect("coalesced lob read");
+
+        assert_eq!(out.len(), total_bytes);
+        for (slot_idx, page) in out.as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
+            let expected_fill = if slot_idx < 10 {
+                u8::try_from(slot_idx + 1).expect("u8")
+            } else {
+                12u8
+            };
+            assert!(page.iter().all(|&b| b == expected_fill));
+        }
+        let reads = counting.read_ranges();
+        assert_eq!(
+            reads,
+            vec![
+                (0, 8 * PAGE_SIZE),
+                (8 * u64::try_from(PAGE_SIZE).expect("u64"), 2 * PAGE_SIZE),
+                (11 * u64::try_from(PAGE_SIZE).expect("u64"), PAGE_SIZE),
+            ]
+        );
+
+        // Cancellation triggered during the first span stops before issuing additional span reads.
+        let cancel_mid = CancellationToken::new();
+        let cancel_reader = Arc::new(CancelAfterFirstRead {
+            data: backing,
+            cancel: cancel_mid.clone(),
+            reads: AtomicUsize::new(0),
+        });
+        let bak_reader = BakReader::from_custom(Arc::clone(&cancel_reader) as Arc<dyn BakReadAt>);
+        let err = read_uncompressed_lob_pages_into(&bak_reader, &offsets, total_bytes, &cancel_mid)
+            .expect_err("must cancel after first span");
+        assert!(matches!(err, BakError::Core(CoreError::Cancelled)));
+        assert_eq!(cancel_reader.reads.load(Ordering::SeqCst), 1);
     }
 }

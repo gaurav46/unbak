@@ -4,9 +4,9 @@ React + TypeScript + Vite single-page console for `unbak` governance, de-identif
 
 ## Screens
 
-Before sign-in, `App.tsx` renders **`LoginScreen`** (`src/screens/LoginScreen.tsx`). Once authenticated, `AppShell` (`src/components/AppShell.tsx`) provides **10 authenticated screens**:
+Before sign-in, `App.tsx` renders **`LoginScreen`** (`src/screens/LoginScreen.tsx`). Once authenticated, `AppShell` (`src/components/AppShell.tsx`) queries `GET /api/system/status` via `useSystemStatus` (`src/api/hooks.ts`) to surface ephemeral-storage notices—a dismissible top banner (`ephemeral-storage-banner`) and a navigation-rail indicator (`rail-storage-mode-indicator`)—and provides **10 authenticated screens**:
 
-1. **Connections & Snapshots**: register, test, inline-edit, and delete source connections (`mssql-bak`, `postgres`) and ClickHouse/Iceberg sinks, and list the snapshots discovered for each source; inline connection and sink edit saves are decoupled from test probe results and succeed independently of probe outcomes (including saving without live verification).
+1. **Connections & Snapshots**: register, test, inline-edit, and delete source connections (`mssql-bak`, `postgres`) and ClickHouse/Iceberg sinks, and list the snapshots discovered for each source; inline connection and sink edit saves are decoupled from test probe results and succeed independently of probe outcomes (including saving without live verification). When `isEphemeralStorage` is true, the Getting Started checklist also renders an ephemeral-storage notice (`getting-started-ephemeral-note`) noting whether `DATABASE_URL` is configured and ignored.
 2. **Catalog Explorer**: connection → snapshot picker, schema/table tree and a virtualized column grid (`@tanstack/react-table` + `@tanstack/react-virtual`) for tables with 1,000+ columns.
 3. **Classification Queue**: detector evidence and score, accept / reject / override (one at a time or for a selection), server-masked samples, `samples:unmask`-gated audited unmask, and custom classification rule packs (`classifications:rules_manage`).
 4. **Policy Editor**: deny-by-default table/column allow-list built from the source's latest catalog, **All Columns** cross-table view, **Privacy Hub** protection coverage summary strip, per-column action and classification, reusable transform presets (`src/components/TransformPresetDrawer.tsx`), FK subsetting with table modes (`src/components/SubsettingPanel.tsx`), entity binding, row rules, JSON import/export, stateless transform previews, version history drawer with approved-baseline diff and restore, inline metadata edit, policy cloning, and soft-archive/restore. Saving creates a new draft version (versions are immutable); the server validates it.
@@ -44,9 +44,10 @@ The console uses a Material 3 colour scheme seeded from teal, with Light (the de
 - `unbak.realtime.persistToasts` (`src/context/RealtimeContext.tsx`): Live Activity **Keep toasts open** preference for toast notifications.
 - `unbak.onboardingDismissed.v1:<userId>` (`src/lib/onboarding.ts`): per-user dismissal flag for the Getting Started checklist.
 
-`sessionStorage` stores only per-user unsaved policy rule drafts (never unmasked sample values):
+`sessionStorage` stores only per-user unsaved policy rule drafts and per-tab UI dismissal state (never credentials, bearer tokens, or unmasked sample values):
 
 - `unbak.policyDraft.v1:<userId>:<policyId>` (`src/lib/policyDraftStorage.ts`): unsaved Policy Editor draft definitions, cleared on sign-out or user switch (`src/App.tsx`).
+- `unbak.ui.ephemeralStorageBannerDismissed` (`src/components/AppShell.tsx`): per-tab dismissal flag (`"true"`) for `ephemeral-storage-banner`, stored in `sessionStorage` rather than `localStorage` so new browser tabs still show the ephemeral-storage notice.
 
 Bearer tokens (`src/api/client.ts`) remain in memory only and are never written to `localStorage` or `sessionStorage`.
 
@@ -65,7 +66,7 @@ The UI talks to `unbak-server`'s control-plane API, served unversioned under `/a
   Never edit `src/api/generated/schema.ts` by hand. `src/api/contract.test.ts` fails if `src/api/openapi.json` differs from `docs/api/openapi.json`.
 - `API_BASE` in `src/api/client.ts` is the only place the `/api` prefix appears (a test enforces it), including `buildWsUrl('/events/ws')`.
 - Every REST call goes through `apiCall(method, route, …)`. The route, method, path/query parameters, request body and response are typed from the generated schema, so calling an endpoint the server does not serve does not compile. The MSW handlers in `src/mocks/handlers.ts` are registered the same way and execute real `@noble/post-quantum` ML-KEM-768 decapsulation and ML-DSA-65 signing in mock mode.
-- `useRuns` calls `GET /api/runs` directly, `usePolicyVersions` calls `GET /api/policies/{id}/versions` directly, and `useApprovalQueue` calls `GET /api/approvals/queue` directly (`src/api/hooks.ts`). Where the server has no single composite endpoint for a view, the UI composes existing ones: snapshots per connection and bulk review as one review call per suggestion.
+- `useSystemStatus` calls `GET /api/system/status` directly, `useRuns` calls `GET /api/runs` directly, `usePolicyVersions` calls `GET /api/policies/{id}/versions` directly, and `useApprovalQueue` calls `GET /api/approvals/queue` directly (`src/api/hooks.ts`). Where the server has no single composite endpoint for a view, the UI composes existing ones: snapshots per connection and bulk review as one review call per suggestion.
 
 ## Sign-in & Post-Quantum Transport
 
