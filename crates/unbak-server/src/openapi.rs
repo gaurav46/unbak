@@ -1836,6 +1836,18 @@ fn insert_pipeline_core_properties(props: &mut serde_json::Map<String, Value>) {
                 "pre_run_freshness_limit_secs",
                 json!({ "type": "integer", "minimum": 60, "maximum": 86400 }),
             ),
+            (
+                "destination_namespace_mode",
+                ref_schema("DestinationNamespaceMode"),
+            ),
+            (
+                "destination_namespace_format",
+                json!({ "type": ["string", "null"] }),
+            ),
+            (
+                "destination_table_prefix",
+                json!({ "type": ["string", "null"] }),
+            ),
         ],
     );
     insert_pipeline_schedule_properties(props);
@@ -4263,6 +4275,31 @@ fn build_schemas() -> Value {
         ],
     );
     add(
+        "DestinationNamespaceMode",
+        json!({
+            "type": "string",
+            "enum": ["destination_defined", "source_defined", "custom"]
+        }),
+    );
+    add(
+        "RunDestinationTarget",
+        json!({
+            "type": "object",
+            "required": [
+                "source_schema",
+                "source_table",
+                "destination_namespace",
+                "destination_table"
+            ],
+            "properties": {
+                "source_schema": { "type": "string" },
+                "source_table": { "type": "string" },
+                "destination_namespace": { "type": "string" },
+                "destination_table": { "type": "string" }
+            }
+        }),
+    );
+    add(
         "Pipeline",
         json!({
             "type": "object",
@@ -4286,6 +4323,7 @@ fn build_schemas() -> Value {
                 "retry_initial_delay_secs",
                 "retry_max_delay_secs",
                 "retry_backoff_multiplier",
+                "destination_namespace_mode",
                 "created_by",
                 "created_at"
             ],
@@ -4481,7 +4519,7 @@ fn build_schemas() -> Value {
         "Run",
         json!({
             "type": "object",
-            "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions_total", "partitions_completed", "data_committed", "post_job_results", "partitions"],
+            "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions_total", "partitions_completed", "data_committed", "post_job_results", "destination_targets", "partitions"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "pipeline_id": { "type": ["string", "null"], "format": "uuid" },
@@ -4503,6 +4541,10 @@ fn build_schemas() -> Value {
                 "partitions_completed": { "type": "integer", "minimum": 0 },
                 "data_committed": { "type": "boolean" },
                 "post_job_results": { "type": "array", "items": ref_schema("PostJobScriptExecution") },
+                "destination_namespace_mode": { "anyOf": [ref_schema("DestinationNamespaceMode"), { "type": "null" }] },
+                "destination_namespace_format": { "type": ["string", "null"] },
+                "destination_table_prefix": { "type": ["string", "null"] },
+                "destination_targets": { "type": "array", "items": ref_schema("RunDestinationTarget") },
                 "partitions": { "type": "array", "items": ref_schema("RunPartition") }
             }
         }),

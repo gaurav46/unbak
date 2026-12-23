@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
+pub use unbak_core::DestinationNamespaceMode;
 pub use unbak_keys::PqcEncryptedEnvelope;
 pub use unbak_policy::{FakeKind, GeneralizeMode, ParseErrorFallback};
 use unbak_types::LogicalType;
@@ -3722,6 +3723,16 @@ pub struct Pipeline {
     /// Exponential backoff multiplier (`1.0..=10.0`, default: `2.0`).
     #[serde(default = "default_retry_backoff_multiplier")]
     pub retry_backoff_multiplier: f64,
+    /// Destination namespace resolution strategy (`destination_defined`, `source_defined`, or `custom`).
+    #[serde(default)]
+    pub destination_namespace_mode: DestinationNamespaceMode,
+    /// Optional namespace format or template used when `destination_namespace_mode` is `custom`
+    /// (plain identifier or `${SOURCE_NAMESPACE}` interpolation).
+    #[serde(default)]
+    pub destination_namespace_format: Option<String>,
+    /// Optional prefix prepended to every destination table name written by this pipeline.
+    #[serde(default)]
+    pub destination_table_prefix: Option<String>,
     /// Creator user ID.
     pub created_by: Uuid,
     /// Creation timestamp.
@@ -3774,6 +3785,16 @@ pub struct CreatePipelineRequest {
     /// Optional exponential backoff multiplier (`1.0..=10.0`, defaults to `2.0`).
     #[serde(default)]
     pub retry_backoff_multiplier: Option<f64>,
+    /// Optional destination namespace mode (`destination_defined`, `source_defined`, or `custom`).
+    /// Defaults to `destination_defined` for ClickHouse sinks and `source_defined` for Iceberg sinks.
+    #[serde(default)]
+    pub destination_namespace_mode: Option<DestinationNamespaceMode>,
+    /// Optional custom destination namespace format (required when `destination_namespace_mode` is `custom`).
+    #[serde(default)]
+    pub destination_namespace_format: Option<String>,
+    /// Optional destination table name prefix.
+    #[serde(default)]
+    pub destination_table_prefix: Option<String>,
 }
 
 /// Request body for `PATCH /api/pipelines/{id}`.
@@ -3835,6 +3856,23 @@ pub struct UpdatePipelineRequest {
     /// Optional updated exponential backoff multiplier (`1.0..=10.0`, omitted leaves unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_backoff_multiplier: Option<f64>,
+    /// Optional updated destination namespace mode (omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_namespace_mode: Option<DestinationNamespaceMode>,
+    /// Optional updated custom destination namespace format (`null` clears; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub destination_namespace_format: Option<Option<String>>,
+    /// Optional updated destination table prefix (`null` clears; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub destination_table_prefix: Option<Option<String>>,
 }
 
 /// Response returned by `DELETE /api/pipelines/{id}`.
@@ -3994,6 +4032,23 @@ pub struct ClonePipelineRequest {
     /// Whether automated recurring runs are active on the clone (defaults to `false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_enabled: Option<bool>,
+    /// Optional destination namespace mode override (defaults to source pipeline's mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_namespace_mode: Option<DestinationNamespaceMode>,
+    /// Optional custom destination namespace format override (`null` clears; omitted inherits source).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub destination_namespace_format: Option<Option<String>>,
+    /// Optional destination table prefix override (`null` clears; omitted inherits source).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub destination_table_prefix: Option<Option<String>>,
 }
 
 /// Request body for `POST /api/pipelines/bulk-schedule`.
@@ -4199,6 +4254,19 @@ pub struct RunPartition {
     pub finished_at: Option<Timestamp>,
 }
 
+/// Resolved destination namespace and table name snapshotted at run start.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunDestinationTarget {
+    /// Source table schema name.
+    pub source_schema: String,
+    /// Source table name.
+    pub source_table: String,
+    /// Resolved destination namespace / ClickHouse database / Iceberg namespace.
+    pub destination_namespace: String,
+    /// Resolved destination table name (including any configured prefix).
+    pub destination_table: String,
+}
+
 /// Pipeline run record.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Run {
@@ -4247,6 +4315,19 @@ pub struct Run {
     /// Ordered post-job SQL script execution outcomes for this run.
     #[serde(default)]
     pub post_job_results: Vec<PostJobScriptExecution>,
+    /// Destination namespace mode snapshotted from the pipeline at run start.
+    #[serde(default)]
+    pub destination_namespace_mode: Option<DestinationNamespaceMode>,
+    /// Destination namespace format snapshotted from the pipeline at run start.
+    #[serde(default)]
+    pub destination_namespace_format: Option<String>,
+    /// Destination table prefix snapshotted from the pipeline at run start.
+    #[serde(default)]
+    pub destination_table_prefix: Option<String>,
+    /// Resolved per-table destination namespaces and table names snapshotted at run start
+    /// so historical audit trails remain accurate even if the pipeline is edited later.
+    #[serde(default)]
+    pub destination_targets: Vec<RunDestinationTarget>,
     /// Partition rows belonging to this run.
     pub partitions: Vec<RunPartition>,
 }

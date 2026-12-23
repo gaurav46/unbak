@@ -239,6 +239,14 @@ pub const MIGRATION_0022_UP: &str =
 pub const MIGRATION_0022_DOWN: &str =
     include_str!("../../../migrations/0022_pipeline_pre_run_freshness.down.sql");
 
+/// Embedded SQL for `migrations/0023_pipeline_destination_naming.up.sql`.
+pub const MIGRATION_0023_UP: &str =
+    include_str!("../../../migrations/0023_pipeline_destination_naming.up.sql");
+
+/// Embedded SQL for `migrations/0023_pipeline_destination_naming.down.sql`.
+pub const MIGRATION_0023_DOWN: &str =
+    include_str!("../../../migrations/0023_pipeline_destination_naming.down.sql");
+
 /// List all persisted custom workspace transform presets in deterministic creation order.
 pub const LIST_TRANSFORM_PRESETS_SQL: &str = r#"
 SELECT id, name, description, action, key_name, transform_params,
@@ -1191,6 +1199,11 @@ mod tests {
         assert!(
             MIGRATION_0022_DOWN.contains("DROP COLUMN IF EXISTS pre_run_freshness_check_enabled;")
         );
+
+        // Migration 0023: pipeline destination naming configuration & run target snapshots.
+        assert!(MIGRATION_0023_UP.contains("ADD COLUMN IF NOT EXISTS destination_namespace_mode"));
+        assert!(MIGRATION_0023_UP.contains("ADD COLUMN IF NOT EXISTS destination_targets"));
+        assert!(MIGRATION_0023_DOWN.contains("DROP COLUMN IF EXISTS destination_targets"));
     }
 
     #[test]

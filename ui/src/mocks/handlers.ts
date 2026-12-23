@@ -14,6 +14,13 @@ import {
   type SuccessBody,
 } from '../api/client';
 import { getRunPollIntervalMs } from '../api/hooks';
+import {
+  defaultNamespaceModeForSink,
+  resolveDestinationTarget,
+  sinkDefaultNamespace,
+  sinkKindFromRecord,
+  validateDestinationNamingDraft,
+} from '../lib/destinationNaming';
 import { buildSubsetGraphPreview } from '../lib/subsetGraph';
 import { normalizeRowOverride } from '../lib/transformParams';
 import type {
@@ -6905,6 +6912,38 @@ export const handlers: HttpHandler[] = [
       }
       const preRunFreshnessCheckEnabled =
         body.pre_run_freshness_check_enabled ?? source.pre_run_freshness_check_enabled;
+      const sink = state.sinks.find((s) => s.id === sinkId);
+      const nextDestMode = body.destination_namespace_mode ?? source.destination_namespace_mode;
+      const nextDestFormat = Object.prototype.hasOwnProperty.call(
+        body,
+        'destination_namespace_format',
+      )
+        ? body.destination_namespace_format?.trim() || null
+        : (source.destination_namespace_format ?? null);
+      const nextDestPrefix = Object.prototype.hasOwnProperty.call(body, 'destination_table_prefix')
+        ? body.destination_table_prefix?.trim() || null
+        : (source.destination_table_prefix ?? null);
+      const namingValidation = validateDestinationNamingDraft(
+        {
+          mode: nextDestMode,
+          format: nextDestMode === 'custom' ? (nextDestFormat ?? '') : '',
+          tablePrefix: nextDestPrefix ?? '',
+        },
+        pv.definition.tables.map((t) => ({
+          schema_name: t.schema_name,
+          table_name: t.table_name,
+        })),
+        sinkDefaultNamespace(sink),
+        sinkKindFromRecord(sink),
+      );
+      if (!namingValidation.isValid) {
+        throw badRequest(
+          namingValidation.formatError ??
+            namingValidation.prefixError ??
+            namingValidation.rowErrors[0] ??
+            'invalid destination naming configuration',
+        );
+      }
 
       const cloned: Pipeline = {
         id: nextMockId(MOCK_ID_KIND.pipeline),
@@ -6939,6 +6978,9 @@ export const handlers: HttpHandler[] = [
         retry_initial_delay_secs: source.retry_initial_delay_secs,
         retry_max_delay_secs: source.retry_max_delay_secs,
         retry_backoff_multiplier: source.retry_backoff_multiplier,
+        destination_namespace_mode: nextDestMode,
+        destination_namespace_format: nextDestMode === 'custom' ? nextDestFormat : null,
+        destination_table_prefix: nextDestPrefix,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -7035,6 +7077,32 @@ export const handlers: HttpHandler[] = [
       }
       const preRunFreshnessCheckEnabled =
         body.pre_run_freshness_check_enabled ?? driftPolicy !== 'warn';
+      const sink = state.sinks.find((s) => s.id === body.sink_id);
+      const destMode = body.destination_namespace_mode ?? defaultNamespaceModeForSink(sink);
+      const destFormat =
+        destMode === 'custom' ? body.destination_namespace_format?.trim() || null : null;
+      const destPrefix = body.destination_table_prefix?.trim() || null;
+      const namingValidation = validateDestinationNamingDraft(
+        {
+          mode: destMode,
+          format: destFormat ?? '',
+          tablePrefix: destPrefix ?? '',
+        },
+        pv.definition.tables.map((t) => ({
+          schema_name: t.schema_name,
+          table_name: t.table_name,
+        })),
+        sinkDefaultNamespace(sink),
+        sinkKindFromRecord(sink),
+      );
+      if (!namingValidation.isValid) {
+        throw badRequest(
+          namingValidation.formatError ??
+            namingValidation.prefixError ??
+            namingValidation.rowErrors[0] ??
+            'invalid destination naming configuration',
+        );
+      }
       const created: Pipeline = {
         id: nextMockId(MOCK_ID_KIND.pipeline),
         name: body.name,
@@ -7068,6 +7136,9 @@ export const handlers: HttpHandler[] = [
         retry_initial_delay_secs: retryInitialDelaySecs,
         retry_max_delay_secs: retryMaxDelaySecs,
         retry_backoff_multiplier: retryBackoffMultiplier,
+        destination_namespace_mode: destMode,
+        destination_namespace_format: destFormat,
+        destination_table_prefix: destPrefix,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -7233,6 +7304,39 @@ export const handlers: HttpHandler[] = [
       throw validation('retry_backoff_multiplier must be between 1.0 and 10.0');
     }
 
+    const sink = state.sinks.find((s) => s.id === nextSinkId);
+    const nextDestMode = body.destination_namespace_mode ?? existing.destination_namespace_mode;
+    const nextDestFormat = Object.prototype.hasOwnProperty.call(
+      body,
+      'destination_namespace_format',
+    )
+      ? body.destination_namespace_format?.trim() || null
+      : (existing.destination_namespace_format ?? null);
+    const nextDestPrefix = Object.prototype.hasOwnProperty.call(body, 'destination_table_prefix')
+      ? body.destination_table_prefix?.trim() || null
+      : (existing.destination_table_prefix ?? null);
+    const namingValidation = validateDestinationNamingDraft(
+      {
+        mode: nextDestMode,
+        format: nextDestMode === 'custom' ? (nextDestFormat ?? '') : '',
+        tablePrefix: nextDestPrefix ?? '',
+      },
+      pv.definition.tables.map((t) => ({
+        schema_name: t.schema_name,
+        table_name: t.table_name,
+      })),
+      sinkDefaultNamespace(sink),
+      sinkKindFromRecord(sink),
+    );
+    if (!namingValidation.isValid) {
+      throw badRequest(
+        namingValidation.formatError ??
+          namingValidation.prefixError ??
+          namingValidation.rowErrors[0] ??
+          'invalid destination naming configuration',
+      );
+    }
+
     existing.name = nextName;
     existing.connection_id = nextConnectionId;
     existing.sink_id = nextSinkId;
@@ -7253,6 +7357,9 @@ export const handlers: HttpHandler[] = [
     existing.retry_initial_delay_secs = nextRetryInitialDelaySecs;
     existing.retry_max_delay_secs = nextRetryMaxDelaySecs;
     existing.retry_backoff_multiplier = nextRetryBackoffMultiplier;
+    existing.destination_namespace_mode = nextDestMode;
+    existing.destination_namespace_format = nextDestMode === 'custom' ? nextDestFormat : null;
+    existing.destination_table_prefix = nextDestPrefix;
 
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -7566,6 +7673,25 @@ export const handlers: HttpHandler[] = [
       const keyNames = new Set(
         pv.definition.tables.flatMap((t) => t.columns.map((c) => c.key_name).filter(Boolean)),
       );
+      const sink = state.sinks.find((s) => s.id === pipeline.sink_id);
+      const destinationTargets = pv.definition.tables.map((t) => {
+        const resolved = resolveDestinationTarget(
+          { schema_name: t.schema_name, table_name: t.table_name },
+          {
+            mode: pipeline.destination_namespace_mode,
+            format: pipeline.destination_namespace_format ?? '',
+            tablePrefix: pipeline.destination_table_prefix ?? '',
+          },
+          sinkDefaultNamespace(sink),
+          sinkKindFromRecord(sink),
+        );
+        return {
+          source_schema: t.schema_name,
+          source_table: t.table_name,
+          destination_namespace: resolved.destinationNamespace,
+          destination_table: resolved.destinationTable,
+        };
+      });
       const run: Run = {
         id: runId,
         pipeline_id: pipeline.id,
@@ -7578,6 +7704,10 @@ export const handlers: HttpHandler[] = [
         partitions_completed: 0,
         data_committed: false,
         post_job_results: [],
+        destination_namespace_mode: pipeline.destination_namespace_mode,
+        destination_namespace_format: pipeline.destination_namespace_format ?? null,
+        destination_table_prefix: pipeline.destination_table_prefix ?? null,
+        destination_targets: destinationTargets,
         partitions,
         rows_in: 0,
         rows_out: 0,

@@ -111,6 +111,8 @@ export type ApprovalRecord = Schemas['ApprovalRecord'];
 export type ApprovalDecisionRequest = Schemas['ApprovalDecisionRequest'];
 
 export type Pipeline = Schemas['Pipeline'];
+export type DestinationNamespaceMode = Schemas['DestinationNamespaceMode'];
+export type RunDestinationTarget = Schemas['RunDestinationTarget'];
 export type PostJobFailurePolicy = Schemas['PostJobFailurePolicy'];
 export type PostJobScript = Schemas['PostJobScript'];
 export type PostJobScriptInput = Schemas['PostJobScriptInput'];

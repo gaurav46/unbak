@@ -616,6 +616,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000301',
@@ -735,6 +736,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000311',
@@ -845,6 +847,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000321',
@@ -983,6 +986,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000331',
@@ -1062,6 +1066,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000341',
@@ -2392,6 +2397,7 @@ describe('PipelinesRunsScreen', () => {
         retry_initial_delay_secs: 10,
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
+        destination_namespace_mode: 'destination_defined',
         created_at: '2026-11-19T09:00:00Z',
       },
       {
@@ -2422,6 +2428,7 @@ describe('PipelinesRunsScreen', () => {
         retry_initial_delay_secs: 10,
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
+        destination_namespace_mode: 'destination_defined',
         created_at: '2026-11-14T09:00:00Z',
       },
     ];
@@ -2540,6 +2547,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 3,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000401',
@@ -3062,6 +3070,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 2,
       triggered_by: 'riley.operator',
       started_at: '2026-12-15T03:36:30Z',
@@ -3590,6 +3599,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 4,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [],
       rows_in: 1000,
       rows_out: 1000,
@@ -3708,6 +3718,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 4,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [],
       rows_in: 100,
       rows_out: 100,
@@ -4112,6 +4123,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -4267,6 +4279,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -4435,6 +4448,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -4599,6 +4613,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -4722,6 +4737,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -5024,6 +5040,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 288,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 500,
       rows_in: 144_000,
       rows_out: 144_000,
@@ -5091,6 +5108,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 0,
       rows_in: 50_000,
       rows_out: 50_000,
@@ -5253,6 +5271,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 4,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 12,
       rows_in: 4000,
       rows_out: 4000,
@@ -5315,6 +5334,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 0,
       rows_in: 50_000,
       rows_out: 50_000,
@@ -5473,6 +5493,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 2,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000701',
@@ -5622,6 +5643,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000711',
@@ -5819,6 +5841,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_total: 1,
       partitions_completed: 1,
       data_committed: true,
+      destination_targets: [],
       post_job_results: [
         {
           script_id: '00000000-0000-4000-8000-000000009101',
@@ -5993,6 +6016,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       rows_in: 12_500,
       rows_out: 12_500,
       bytes_written: 1_200_000,
@@ -6096,6 +6120,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 2,
       data_committed: true,
       post_job_results: [],
+      destination_targets: [],
       rows_in: 1000,
       rows_out: 1000,
       bytes_written: 64_000,

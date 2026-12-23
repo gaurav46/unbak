@@ -79,6 +79,10 @@ fn make_run(
         partitions_completed: 0,
         data_committed: false,
         post_job_results: Vec::new(),
+        destination_namespace_mode: None,
+        destination_namespace_format: None,
+        destination_table_prefix: None,
+        destination_targets: Vec::new(),
         partitions: Vec::new(),
     }
 }
@@ -131,6 +135,9 @@ async fn run_benchmark() {
                 retry_initial_delay_secs: None,
                 retry_max_delay_secs: None,
                 retry_backoff_multiplier: None,
+                destination_namespace_mode: None,
+                destination_namespace_format: None,
+                destination_table_prefix: None,
             },
         )
         .await
@@ -314,6 +321,9 @@ async fn run_benchmark() {
                         retry_initial_delay_secs: None,
                         retry_max_delay_secs: None,
                         retry_backoff_multiplier: None,
+                        destination_namespace_mode: None,
+                        destination_namespace_format: None,
+                        destination_table_prefix: None,
                     },
                 )
                 .await

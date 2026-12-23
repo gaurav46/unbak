@@ -19,9 +19,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
-    BudgetPermit, CommitInfo, Ctx, Error, MAX_BUDGET_CAPACITY, Partition, PartitionWrite,
-    PostCommitSqlOutcome, PostCommitSqlRequest, Result, RunId, SendableBatchStream, Sensitive,
-    Sink, StageHandle, TableId, TargetSchema, TypeMapper, WriteMode, Zeroizing,
+    BudgetPermit, CommitInfo, Ctx, DestinationNamingConfig, DestinationSinkKind, Error,
+    MAX_BUDGET_CAPACITY, Partition, PartitionWrite, PostCommitSqlOutcome, PostCommitSqlRequest,
+    ResolvedDestination, Result, RunId, SendableBatchStream, Sensitive, Sink, StageHandle, TableId,
+    TargetSchema, TypeMapper, WriteMode, Zeroizing, resolve_destination_target,
     validate_clickhouse_post_commit_sql, validate_commit_writes,
 };
 
@@ -820,6 +821,8 @@ fn handle_append_prepared(
 #[derive(Debug, Clone)]
 struct StageMeta {
     primary_key: Vec<String>,
+    database: String,
+    target_table: String,
 }
 
 /// Partition-aware ClickHouse [`Sink`] writing `FORMAT Native` blocks into a per-run staging
@@ -828,7 +831,6 @@ struct StageMeta {
 pub struct ClickHouseSink {
     config: ClickHouseConfig,
     base_url: Url,
-    quoted_database: String,
     client: Client,
     type_mapper: ClickHouseTypeMapper,
     stages: RwLock<HashMap<String, StageMeta>>,
@@ -882,7 +884,7 @@ impl ClickHouseSink {
         }
 
         validate_ident(&config.database, "database")?;
-        let quoted_database = quote_ident(&config.database)?;
+        let _ = quote_ident(&config.database)?;
 
         if config.batch_budget_bytes == 0 || config.batch_budget_bytes > MAX_BUDGET_CAPACITY {
             return Err(Error::data(
@@ -980,7 +982,6 @@ impl ClickHouseSink {
         Ok(Self {
             config,
             base_url,
-            quoted_database,
             client,
             type_mapper: ClickHouseTypeMapper,
             stages: RwLock::new(HashMap::new()),
@@ -1037,15 +1038,29 @@ impl ClickHouseSink {
     /// Returns [`Error::InvalidInput`] if either schema or table name fails strict SQL identifier
     /// validation.
     pub fn resolve_table_name(&self, table: &TableId) -> Result<String> {
-        validate_ident(&table.name, "table")?;
-        if table.schema.is_empty() || table.schema == self.config.database {
-            Ok(table.name.clone())
-        } else {
-            validate_ident(&table.schema, "schema")?;
-            let combined = format!("{}_{}", table.schema, table.name);
-            validate_ident(&combined, "table")?;
-            Ok(combined)
-        }
+        Ok(self.resolve_database_and_table(table, None)?.table)
+    }
+
+    /// Resolve a [`TableId`] and optional [`DestinationNamingConfig`] into validated ClickHouse
+    /// `(database, table)` identifiers using the shared `unbak-core` naming resolver.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] if the naming config or resolved identifiers fail strict
+    /// SQL identifier validation or exceed `MAX_IDENT_LEN`.
+    pub fn resolve_database_and_table(
+        &self,
+        table: &TableId,
+        naming: Option<&DestinationNamingConfig>,
+    ) -> Result<ResolvedDestination> {
+        let resolved = resolve_destination_target(
+            table,
+            naming,
+            &self.config.database,
+            DestinationSinkKind::ClickHouse,
+        )?;
+        validate_ident(&resolved.namespace, "database")?;
+        validate_ident(&resolved.table, "table")?;
+        Ok(resolved)
     }
 
     /// Derive the deterministic staging table name `<__unbak_stage_<run_id>_<table>>` for a run.
@@ -1118,15 +1133,13 @@ impl ClickHouseSink {
         Ok(req)
     }
 
-    fn build_insert_base_url(&self, stage_table: &str) -> Result<Url> {
+    fn build_insert_base_url(&self, database: &str, stage_table: &str) -> Result<Url> {
+        let quoted_db = quote_ident(database)?;
         let quoted_stage = quote_ident(stage_table)?;
-        let insert_query = format!(
-            "INSERT INTO {}.{quoted_stage} FORMAT Native",
-            self.quoted_database
-        );
+        let insert_query = format!("INSERT INTO {quoted_db}.{quoted_stage} FORMAT Native");
         let mut url = self.base_url.clone();
         url.query_pairs_mut()
-            .append_pair("database", &self.config.database)
+            .append_pair("database", database)
             .append_pair("query", &insert_query);
         Ok(url)
     }
@@ -1134,6 +1147,7 @@ impl ClickHouseSink {
     async fn execute_ddl(
         &self,
         ctx: &Ctx,
+        database: &str,
         sql: String,
         role: CredentialRole,
         context: &'static str,
@@ -1144,8 +1158,7 @@ impl ClickHouseSink {
         }
 
         let mut url = self.base_url.clone();
-        url.query_pairs_mut()
-            .append_pair("database", &self.config.database);
+        url.query_pairs_mut().append_pair("database", database);
 
         let req = self.apply_auth_headers(self.client.post(url).body(sql), role, context)?;
 
@@ -1160,7 +1173,7 @@ impl ClickHouseSink {
         }
         .map_err(|err| classify_transport_error(context, &err))?;
 
-        check_http_response(context, response).await
+        check_http_response_for_role(context, response, database, role).await
     }
 
     fn build_insert_request(
@@ -1202,12 +1215,14 @@ impl ClickHouseSink {
             return Err(Error::Cancelled);
         }
         let request = self.build_insert_request(insert_base_url, dedup_token, payload)?;
-        execute_insert_request(&self.client, ctx.cancel(), request).await
+        execute_insert_request(&self.client, ctx.cancel(), request, &self.config.database).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_pending_payload(
         &self,
         ctx: &Ctx,
+        database: &str,
         insert_base_url: &Url,
         part_hex: &str,
         pending: &mut PendingPayload,
@@ -1248,9 +1263,10 @@ impl ClickHouseSink {
         let request = self.build_insert_request(insert_base_url, &dedup_token, body)?;
         let client = self.client.clone();
         let cancel = ctx.cancel().clone();
+        let target_db = database.to_owned();
 
         in_flight.spawn(async move {
-            let post_res = execute_insert_request(&client, &cancel, request).await;
+            let post_res = execute_insert_request(&client, &cancel, request, &target_db).await;
             drop(permit);
             post_res?;
             Ok(CompletedFlush {
@@ -1278,7 +1294,9 @@ impl ClickHouseSink {
         }
         validate_ident(&handle.stage_id, "stage_table")?;
 
-        let insert_base_url = self.build_insert_base_url(&handle.stage_id)?;
+        let target_db = self.resolve_handle_database(handle)?;
+        let insert_base_url = self.build_insert_base_url(&target_db, &handle.stage_id)?;
+        let primary_key: Arc<[String]> = Arc::from(self.lookup_stage_pk(&handle.stage_id));
         let part_hex = part.id.to_hex();
         let budget_capacity = ctx.budget().capacity();
         // Flush boundaries depend solely on fixed sink configuration and input blocks (never on
@@ -1356,6 +1374,7 @@ impl ClickHouseSink {
                         }
                         self.dispatch_pending_payload(
                             ctx,
+                            &target_db,
                             &insert_base_url,
                             &part_hex,
                             &mut pending,
@@ -1396,6 +1415,7 @@ impl ClickHouseSink {
                         if !pending.is_empty() && would_exceed {
                             self.dispatch_pending_payload(
                                 ctx,
+                                &target_db,
                                 &insert_base_url,
                                 &part_hex,
                                 &mut pending,
@@ -1454,6 +1474,7 @@ impl ClickHouseSink {
                 if pending.payload.len() >= flush_threshold {
                     self.dispatch_pending_payload(
                         ctx,
+                        &target_db,
                         &insert_base_url,
                         &part_hex,
                         &mut pending,
@@ -1468,6 +1489,7 @@ impl ClickHouseSink {
         if !pending.is_empty() {
             self.dispatch_pending_payload(
                 ctx,
+                &target_db,
                 &insert_base_url,
                 &part_hex,
                 &mut pending,
@@ -1515,6 +1537,45 @@ impl ClickHouseSink {
             .unwrap_or_default()
     }
 
+    fn resolve_handle_database(&self, handle: &StageHandle) -> Result<String> {
+        if let Some(db) = self
+            .stages
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&handle.stage_id).map(|m| m.database.clone()))
+        {
+            validate_ident(&db, "database")?;
+            return Ok(db);
+        }
+        let db = if handle.target_table.schema.is_empty() {
+            self.config.database.clone()
+        } else {
+            handle.target_table.schema.clone()
+        };
+        validate_ident(&db, "database")?;
+        Ok(db)
+    }
+
+    fn resolve_handle_target(&self, handle: &StageHandle) -> Result<(String, String)> {
+        if let Some((db, table)) = self.stages.read().ok().and_then(|guard| {
+            guard
+                .get(&handle.stage_id)
+                .map(|m| (m.database.clone(), m.target_table.clone()))
+        }) {
+            validate_ident(&db, "database")?;
+            validate_ident(&table, "table")?;
+            return Ok((db, table));
+        }
+        let db = if handle.target_table.schema.is_empty() {
+            self.config.database.clone()
+        } else {
+            handle.target_table.schema.clone()
+        };
+        validate_ident(&db, "database")?;
+        validate_ident(&handle.target_table.name, "table")?;
+        Ok((db, handle.target_table.name.clone()))
+    }
+
     fn remove_stage_meta(&self, stage_id: &str) {
         if let Ok(mut guard) = self.stages.write() {
             guard.remove(stage_id);
@@ -1538,28 +1599,25 @@ impl Sink for ClickHouseSink {
             return Err(Error::Cancelled);
         }
 
-        let target_table = self.resolve_table_name(&schema.table)?;
+        let resolved =
+            self.resolve_database_and_table(&schema.table, schema.destination_naming.as_ref())?;
+        let target_db = resolved.namespace;
+        let target_table = resolved.table;
         let stage_table = self.stage_table_name(ctx.run_id(), &target_table)?;
 
-        let target_ddl =
-            build_create_table_ddl(&self.config.database, &target_table, schema, mode)?;
+        let target_ddl = build_create_table_ddl(&target_db, &target_table, schema, mode)?;
         let dedup_window = (self.config.non_replicated_deduplication_window > 0)
             .then_some(self.config.non_replicated_deduplication_window);
-        let stage_ddl = build_stage_table_ddl(
-            &self.config.database,
-            &stage_table,
-            schema,
-            mode,
-            dedup_window,
-        )?;
+        let stage_ddl =
+            build_stage_table_ddl(&target_db, &stage_table, schema, mode, dedup_window)?;
 
-        let quoted_db = quote_ident(&self.config.database)?;
+        let quoted_db = quote_ident(&target_db)?;
         let quoted_stage = quote_ident(&stage_table)?;
         let drop_stage_sql = format!("DROP TABLE IF EXISTS {quoted_db}.{quoted_stage}");
 
         tracing::info!(
             run_id = %ctx.run_id(),
-            database = %self.config.database,
+            database = %target_db,
             target_table = %target_table,
             stage_table = %stage_table,
             mode = ?mode,
@@ -1568,6 +1626,7 @@ impl Sink for ClickHouseSink {
 
         self.execute_ddl(
             ctx,
+            &target_db,
             target_ddl,
             CredentialRole::Commit,
             "sink-clickhouse::prepare",
@@ -1576,6 +1635,7 @@ impl Sink for ClickHouseSink {
         .await?;
         self.execute_ddl(
             ctx,
+            &target_db,
             drop_stage_sql,
             CredentialRole::Commit,
             "sink-clickhouse::prepare",
@@ -1584,6 +1644,7 @@ impl Sink for ClickHouseSink {
         .await?;
         self.execute_ddl(
             ctx,
+            &target_db,
             stage_ddl,
             CredentialRole::Commit,
             "sink-clickhouse::prepare",
@@ -1595,12 +1656,14 @@ impl Sink for ClickHouseSink {
             stage_table.clone(),
             StageMeta {
                 primary_key: schema.primary_key.clone(),
+                database: target_db.clone(),
+                target_table: target_table.clone(),
             },
         );
 
         Ok(StageHandle {
             stage_id: stage_table,
-            target_table: schema.table.clone(),
+            target_table: TableId::new(target_db, target_table),
             mode,
         })
     }
@@ -1634,10 +1697,10 @@ impl Sink for ClickHouseSink {
     ) -> Result<CommitInfo> {
         let tally = validate_commit_writes(ctx, &writes, "sink-clickhouse::commit")?;
 
-        let target_table = self.resolve_table_name(&handle.target_table)?;
+        let (target_db, target_table) = self.resolve_handle_target(&handle)?;
         validate_ident(&handle.stage_id, "stage_table")?;
 
-        let quoted_db = quote_ident(&self.config.database)?;
+        let quoted_db = quote_ident(&target_db)?;
         let quoted_target = quote_ident(&target_table)?;
         let quoted_stage = quote_ident(&handle.stage_id)?;
 
@@ -1647,7 +1710,7 @@ impl Sink for ClickHouseSink {
 
         tracing::info!(
             run_id = %ctx.run_id(),
-            database = %self.config.database,
+            database = %target_db,
             target_table = %target_table,
             stage_table = %handle.stage_id,
             partitions = tally.partitions_committed,
@@ -1658,6 +1721,7 @@ impl Sink for ClickHouseSink {
 
         self.execute_ddl(
             ctx,
+            &target_db,
             exchange_sql,
             CredentialRole::Commit,
             "sink-clickhouse::commit",
@@ -1666,6 +1730,7 @@ impl Sink for ClickHouseSink {
         .await?;
         self.execute_ddl(
             ctx,
+            &target_db,
             drop_old_sql,
             CredentialRole::Commit,
             "sink-clickhouse::commit",
@@ -1685,13 +1750,14 @@ impl Sink for ClickHouseSink {
 
     async fn abort(&self, ctx: &Ctx, handle: StageHandle) -> Result<()> {
         validate_ident(&handle.stage_id, "stage_table")?;
-        let quoted_db = quote_ident(&self.config.database)?;
+        let target_db = self.resolve_handle_database(&handle)?;
+        let quoted_db = quote_ident(&target_db)?;
         let quoted_stage = quote_ident(&handle.stage_id)?;
         let drop_sql = format!("DROP TABLE IF EXISTS {quoted_db}.{quoted_stage}");
 
         tracing::info!(
             run_id = %ctx.run_id(),
-            database = %self.config.database,
+            database = %target_db,
             stage_table = %handle.stage_id,
             "aborting ClickHouse staging table"
         );
@@ -1700,6 +1766,7 @@ impl Sink for ClickHouseSink {
         let result = self
             .execute_ddl(
                 ctx,
+                &target_db,
                 drop_sql,
                 CredentialRole::Commit,
                 "sink-clickhouse::abort",
@@ -1756,8 +1823,15 @@ impl Sink for ClickHouseSink {
 
         let run_future = async {
             for stmt in statements {
-                self.execute_ddl(ctx, stmt, CredentialRole::PostCommit, CONTEXT, true)
-                    .await?;
+                self.execute_ddl(
+                    ctx,
+                    &self.config.database,
+                    stmt,
+                    CredentialRole::PostCommit,
+                    CONTEXT,
+                    true,
+                )
+                .await?;
             }
             Ok::<(), Error>(())
         };
@@ -1784,6 +1858,7 @@ async fn execute_insert_request(
     client: &Client,
     cancel: &CancellationToken,
     request: reqwest::Request,
+    database: &str,
 ) -> Result<()> {
     let context = "sink-clickhouse::write";
     if cancel.is_cancelled() {
@@ -1797,7 +1872,7 @@ async fn execute_insert_request(
     }
     .map_err(|err| classify_transport_error(context, &err))?;
 
-    check_http_response(context, response).await
+    check_http_response_for_role(context, response, database, CredentialRole::Insert).await
 }
 
 fn classify_transport_error(context: &'static str, err: &reqwest::Error) -> Error {
@@ -1813,7 +1888,20 @@ fn classify_transport_error(context: &'static str, err: &reqwest::Error) -> Erro
     Error::transient(context, reason)
 }
 
-async fn check_http_response(context: &'static str, mut response: reqwest::Response) -> Result<()> {
+async fn check_http_response_for_role(
+    context: &'static str,
+    response: reqwest::Response,
+    database: &str,
+    role: CredentialRole,
+) -> Result<()> {
+    check_http_response_inner(context, response, Some((database, role))).await
+}
+
+async fn check_http_response_inner(
+    context: &'static str,
+    mut response: reqwest::Response,
+    db_role: Option<(&str, CredentialRole)>,
+) -> Result<()> {
     let status = response.status();
     if status.is_success() {
         // Drain at most MAX_SUCCESS_DRAIN_BYTES so normal empty/short ClickHouse responses reuse
@@ -1840,10 +1928,37 @@ async fn check_http_response(context: &'static str, mut response: reqwest::Respo
         .unwrap_or("unknown")
         .to_owned();
 
-    let detail = format!(
-        "clickhouse http {} (exception_code={exception_code})",
-        status.as_u16()
-    );
+    let detail = if let Some((database, role)) = db_role {
+        if status == StatusCode::FORBIDDEN || exception_code == "497" {
+            let role_hint = match role {
+                CredentialRole::Commit => {
+                    "commit_credentials lack required DDL/EXCHANGE grants on database"
+                }
+                CredentialRole::Insert => {
+                    "insert_credentials lack required INSERT grants on database"
+                }
+            };
+            format!(
+                "clickhouse http {} (exception_code={exception_code}): {role_hint} `{database}`",
+                status.as_u16()
+            )
+        } else if exception_code == "81" {
+            format!(
+                "clickhouse http {} (exception_code={exception_code}): target database `{database}` does not exist or credentials lack access",
+                status.as_u16()
+            )
+        } else {
+            format!(
+                "clickhouse http {} (exception_code={exception_code})",
+                status.as_u16()
+            )
+        }
+    } else {
+        format!(
+            "clickhouse http {} (exception_code={exception_code})",
+            status.as_u16()
+        )
+    };
 
     if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
         Err(Error::transient(context, detail))
@@ -2011,6 +2126,7 @@ mod tests {
                 LogicalType::Int64.to_arrow_field("id", false).unwrap(),
             ])),
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         let budget = Arc::new(ByteBudget::new(64 * 1024).unwrap());
         let ctx = Ctx::new(
@@ -2090,6 +2206,7 @@ mod tests {
             dummy_sink
                 .execute_ddl(
                     &cancel_ctx,
+                    "default",
                     "SELECT 1".to_owned(),
                     CredentialRole::Commit,
                     "test",
@@ -2099,7 +2216,7 @@ mod tests {
             Err(Error::Cancelled)
         ));
         let dummy_insert_url = dummy_sink
-            .build_insert_base_url("__unbak_stage_run_edge_events")
+            .build_insert_base_url("default", "__unbak_stage_run_edge_events")
             .unwrap();
         assert!(matches!(
             dummy_sink
@@ -2178,7 +2295,7 @@ mod tests {
         )
         .unwrap();
         let timeout_insert_url = timeout_sink
-            .build_insert_base_url(&handle.stage_id)
+            .build_insert_base_url("default", &handle.stage_id)
             .unwrap();
         let timeout_err = timeout_sink
             .post_native_block(&ctx, &timeout_insert_url, "tok-0", vec![0, 0])
@@ -2251,6 +2368,7 @@ mod tests {
         let err429 = scripted_sink
             .execute_ddl(
                 &ctx,
+                "default",
                 "SELECT 1".to_owned(),
                 CredentialRole::Commit,
                 "test",
@@ -2266,6 +2384,7 @@ mod tests {
         let err_eof = scripted_sink
             .execute_ddl(
                 &ctx,
+                "default",
                 "SELECT 1".to_owned(),
                 CredentialRole::Commit,
                 "test",
@@ -3456,5 +3575,164 @@ SYSTEM REFRESH VIEW mv_two;
         .unwrap();
         drop(full_permit);
         assert_eq!(drop_budget.stats().in_use, 0);
+    }
+
+    #[tokio::test]
+    async fn custom_namespace_and_prefix_executes_ddl_insert_exchange_and_abort_in_overridden_db() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let captured: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            // Expect: prepare (3 DDLs) + commit (EXCHANGE + DROP) + prepare2 (3 DDLs) + abort (1 DROP) = 9 requests
+            for _ in 0..9 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 16 * 1024];
+                let n = stream.read(&mut buf).await.expect("read");
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut parts = req.splitn(2, "\r\n\r\n");
+                let head = parts.next().unwrap_or_default().to_owned();
+                let body = parts.next().unwrap_or_default().to_owned();
+                captured_srv.lock().expect("lock").push((head, body));
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let sink = ClickHouseSink::new(ClickHouseConfig::new(format!("http://{addr}"), "default"))
+            .expect("sink");
+
+        let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            false,
+        )]));
+        let schema = TargetSchema::new(
+            TableId::new("public", "orders"),
+            arrow_schema,
+            vec!["id".to_owned()],
+        )
+        .with_destination_naming(DestinationNamingConfig {
+            namespace_mode: unbak_core::DestinationNamespaceMode::Custom,
+            namespace_format: Some("staging_${SOURCE_NAMESPACE}".to_owned()),
+            table_prefix: Some("stg_".to_owned()),
+        });
+
+        let budget = Arc::new(unbak_core::ByteBudget::new(8 * 1024 * 1024).unwrap());
+        let ctx = Ctx::new(
+            RunId::new("run-ch-1"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let handle = sink
+            .prepare(&ctx, &schema, WriteMode::Raw)
+            .await
+            .expect("prepare");
+        assert_eq!(
+            handle.target_table,
+            TableId::new("staging_public", "stg_orders")
+        );
+
+        let _ = sink.commit(&ctx, handle, Vec::new()).await.expect("commit");
+
+        let ctx2 = Ctx::new(RunId::new("run-ch-2"), budget, CancellationToken::new());
+        let handle2 = sink
+            .prepare(&ctx2, &schema, WriteMode::Raw)
+            .await
+            .expect("prepare 2");
+        sink.abort(&ctx2, handle2).await.expect("abort");
+
+        server.await.expect("server join");
+
+        let requests = captured.lock().expect("lock");
+        assert_eq!(requests.len(), 9);
+        for (head, _) in requests.iter() {
+            assert!(
+                head.contains("database=staging_public"),
+                "expected overridden database query param, got: {head}"
+            );
+        }
+        assert!(requests[0].1.contains("`staging_public`.`stg_orders`"));
+        assert!(
+            requests[3]
+                .1
+                .contains("EXCHANGE TABLES `staging_public`.`stg_orders` AND `staging_public`.")
+        );
+        assert!(
+            requests[8]
+                .1
+                .contains("DROP TABLE IF EXISTS `staging_public`.")
+        );
+    }
+
+    #[tokio::test]
+    async fn overridden_database_grant_error_reports_actionable_credential_message() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 8 * 1024];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nX-ClickHouse-Exception-Code: 497\r\nContent-Length: 20\r\nConnection: close\r\n\r\nsensitive_row_secret",
+                )
+                .await;
+        });
+
+        let sink = ClickHouseSink::new(
+            ClickHouseConfig::new(format!("http://{addr}"), "default").with_commit_credentials(
+                ClickHouseCredentials::new("unbak_committer", {
+                    format!(
+                "ch-test-{}",
+                std::hash::BuildHasher::hash_one(
+                    &std::collections::hash_map::RandomState::new(),
+                    std::time::SystemTime::now()
+                )
+            )
+                }),
+            ),
+        )
+        .expect("sink");
+
+        let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            false,
+        )]));
+        let schema = TargetSchema::new(
+            TableId::new("public", "orders"),
+            arrow_schema,
+            vec!["id".to_owned()],
+        )
+        .with_destination_naming(DestinationNamingConfig {
+            namespace_mode: unbak_core::DestinationNamespaceMode::Custom,
+            namespace_format: Some("staging_${SOURCE_NAMESPACE}".to_owned()),
+            table_prefix: Some("stg_".to_owned()),
+        });
+
+        let budget = Arc::new(unbak_core::ByteBudget::new(8 * 1024 * 1024).unwrap());
+        let ctx = Ctx::new(RunId::new("run-ch-403"), budget, CancellationToken::new());
+        let err = sink
+            .prepare(&ctx, &schema, WriteMode::Raw)
+            .await
+            .expect_err("403 must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("commit_credentials"));
+        assert!(msg.contains("staging_public"));
+        assert!(!msg.contains("sensitive_row_secret"));
+
+        server.await.expect("server join");
     }
 }
