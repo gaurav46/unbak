@@ -3369,6 +3369,7 @@ function TableRuleEditor({
   const announce = useLiveAnnounce();
   const { hasPermission } = useSession();
   const keysQuery = useKeys(hasPermission('keys:read'));
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
   const presetsById = useMemo(
     () => new Map(transformPresets.map((p) => [p.id, p])),
     [transformPresets],
@@ -3890,6 +3891,7 @@ function TableRuleEditor({
           <PolicyColumnFilterBar
             leadingControls={
               <TextInput
+                ref={filterInputRef}
                 type="search"
                 aria-label="Filter columns"
                 value={filter}
@@ -3924,6 +3926,7 @@ function TableRuleEditor({
             }}
             hasActiveFilters={hasActiveFilters}
             onClearFilters={clearFilters}
+            clearFocusReturnRef={filterInputRef}
             onOpenKeys={
               onOpenKeys
                 ? () => {
@@ -4372,6 +4375,7 @@ function AllColumnsRuleEditor({
   onUpdateTables,
 }: AllColumnsRuleEditorProps) {
   const announce = useLiveAnnounce();
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
   const presetsById = useMemo(
     () => new Map(transformPresets.map((p) => [p.id, p])),
     [transformPresets],
@@ -4858,6 +4862,7 @@ function AllColumnsRuleEditor({
           leadingControls={
             <>
               <TextInput
+                ref={filterInputRef}
                 type="search"
                 aria-label="Filter columns"
                 value={filter}
@@ -4955,6 +4960,7 @@ function AllColumnsRuleEditor({
           }
           hasActiveFilters={hasActiveFilters}
           onClearFilters={clearFilters}
+          clearFocusReturnRef={filterInputRef}
           onOpenKeys={
             onOpenKeys
               ? () => {

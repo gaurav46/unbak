@@ -4874,5 +4874,138 @@ describe('ConnectionsSnapshotsScreen', () => {
         within(secretDialog).getByLabelText(/bastion password \(write-only\)/i),
       ).toHaveAttribute('type', 'password');
     });
+
+    it('restores keyboard focus after sample dataset actions without stealing focus from Getting Started', async () => {
+      const user = userEvent.setup();
+      let seeded = false;
+      const sampleConnection = {
+        id: '5a000000-0000-4000-8000-000000000001',
+        name: 'sample-clinical-bak',
+        kind: 'mssql-bak',
+        config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        latest_snapshot_id: '5a000000-0000-4000-8000-000000000003',
+        is_sample: true,
+      };
+      const sampleSnapshot = {
+        id: '5a000000-0000-4000-8000-000000000003',
+        connection_id: sampleConnection.id,
+        snapshot_key: 'ClinicalDW_full_20261201.bak',
+        database_name: 'ClinicalDW',
+        discovered_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+      const sampleSink = {
+        id: '5a000000-0000-4000-8000-000000000002',
+        name: 'sample-clickhouse-sandbox',
+        kind: 'clickhouse',
+        object_store_url: null,
+        config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () =>
+          HttpResponse.json({
+            has_connections: seeded,
+            has_snapshots: seeded,
+            has_approver: false,
+          }),
+        ),
+        http.get(`${API_BASE}/connections/overview`, () =>
+          HttpResponse.json(
+            seeded
+              ? [
+                  {
+                    connection: sampleConnection,
+                    snapshots: [sampleSnapshot],
+                    discovery_jobs: [],
+                  },
+                ]
+              : [],
+          ),
+        ),
+        http.get(`${API_BASE}/connections`, () =>
+          HttpResponse.json(seeded ? [sampleConnection] : []),
+        ),
+        http.get(`${API_BASE}/connections/${sampleConnection.id}/snapshots`, () =>
+          HttpResponse.json(seeded ? [sampleSnapshot] : []),
+        ),
+        http.get(`${API_BASE}/sinks`, () => HttpResponse.json(seeded ? [sampleSink] : [])),
+        http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+        http.post(`${API_BASE}/onboarding/sample-dataset`, () => {
+          seeded = true;
+          return HttpResponse.json({
+            created: true,
+            connection: sampleConnection,
+            sink: sampleSink,
+            snapshot: sampleSnapshot,
+            tables_count: 4,
+            suggestions_count: 5,
+          });
+        }),
+        http.delete(`${API_BASE}/onboarding/sample-dataset`, () => {
+          seeded = false;
+          return HttpResponse.json({
+            deleted: true,
+            connections_deleted: 1,
+            sinks_deleted: 1,
+            snapshots_deleted: 1,
+          });
+        }),
+      );
+
+      renderAppAs('riley.operator', 'connections');
+      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+      const sourcesHeading = screen.getByRole('heading', {
+        level: 2,
+        name: /source connections/i,
+      });
+
+      // 1. Load Sample Dataset from Source Connections EmptyState via Enter moves focus to #connections-heading.
+      const emptyStateLoadBtn = within(sourcesSection).getByRole('button', {
+        name: /load sample dataset/i,
+      });
+      emptyStateLoadBtn.focus();
+      await user.keyboard('{Enter}');
+
+      expect(await within(sourcesSection).findByText('sample-clinical-bak')).toBeInTheDocument();
+      await waitFor(() => {
+        expect(document.activeElement).not.toBe(document.body);
+        expect(sourcesHeading).toHaveFocus();
+      });
+
+      // 2. Remove Sample Data from Getting Started via Space moves focus to Load Sample Dataset in Getting Started.
+      const removeBtn = within(onboarding).getByRole('button', { name: /remove sample data/i });
+      removeBtn.focus();
+      await user.keyboard(' ');
+
+      await waitFor(() => {
+        expect(within(sourcesSection).queryByText('sample-clinical-bak')).not.toBeInTheDocument();
+      });
+      const gettingStartedLoadBtn = within(onboarding).getByRole('button', {
+        name: /load sample dataset/i,
+      });
+      await waitFor(() => {
+        expect(document.activeElement).not.toBe(document.body);
+        expect(gettingStartedLoadBtn).toHaveFocus();
+      });
+
+      // 3. Load Sample Dataset from Getting Started via Enter stays mounted and does not jump to #connections-heading.
+      gettingStartedLoadBtn.focus();
+      await user.keyboard('{Enter}');
+
+      expect(await within(sourcesSection).findByText('sample-clinical-bak')).toBeInTheDocument();
+      const reloadBtn = await within(onboarding).findByRole('button', {
+        name: /reload sample dataset/i,
+      });
+      expect(sourcesHeading).not.toHaveFocus();
+      expect(reloadBtn).toHaveFocus();
+    });
   });
 });

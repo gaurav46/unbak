@@ -3328,4 +3328,64 @@ describe('PolicyEditorScreen', () => {
     expect(mrnActionSelect.value).toBe(initialMrnAction);
     expect(screen.getByRole('button', { name: /add rule/i })).toBeInTheDocument();
   });
+
+  it('restores keyboard focus to Filter columns when clearing filters via Enter or Space in TableRuleEditor and AllColumnsView', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+
+    // TableRuleEditor: Enter on Clear filters restores focus to Filter columns input.
+    const tableFilterInput = screen.getByLabelText(/^filter columns$/i);
+    await user.click(tableFilterInput);
+    await user.paste('mrn');
+
+    const tableClearBtn = screen.getByRole('button', { name: /^clear filters$/i });
+    tableClearBtn.focus();
+    await user.keyboard('{Enter}');
+
+    expect(screen.queryByRole('button', { name: /^clear filters$/i })).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(tableFilterInput).toHaveFocus();
+    expect(tableFilterInput).toHaveValue('');
+
+    // TableRuleEditor: Space on Clear filters also restores focus to Filter columns input.
+    await user.paste('dob');
+    const tableClearBtnSpace = screen.getByRole('button', { name: /^clear filters$/i });
+    tableClearBtnSpace.focus();
+    await user.keyboard(' ');
+
+    expect(screen.queryByRole('button', { name: /^clear filters$/i })).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(tableFilterInput).toHaveFocus();
+    expect(tableFilterInput).toHaveValue('');
+
+    // Switch to All Columns mode and verify Enter and Space on Clear filters.
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    await within(tableList).findByRole('checkbox', { name: /include table dbo\.Encounters/i });
+    await user.click(within(tableList).getByRole('button', { name: /^all columns$/i }));
+
+    const allColsFilterInput = screen.getByLabelText(/^filter columns$/i);
+    await user.click(allColsFilterInput);
+    await user.paste('patient_id');
+
+    const allColsClearBtn = screen.getByRole('button', { name: /^clear filters$/i });
+    allColsClearBtn.focus();
+    await user.keyboard('{Enter}');
+
+    expect(screen.queryByRole('button', { name: /^clear filters$/i })).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(allColsFilterInput).toHaveFocus();
+    expect(allColsFilterInput).toHaveValue('');
+
+    await user.paste('mrn');
+    const allColsClearBtnSpace = screen.getByRole('button', { name: /^clear filters$/i });
+    allColsClearBtnSpace.focus();
+    await user.keyboard(' ');
+
+    expect(screen.queryByRole('button', { name: /^clear filters$/i })).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(allColsFilterInput).toHaveFocus();
+    expect(allColsFilterInput).toHaveValue('');
+  });
 });
