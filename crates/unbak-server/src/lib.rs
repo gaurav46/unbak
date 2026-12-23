@@ -35,8 +35,8 @@ pub use api::{
 };
 pub use audit::{
     AuditEvent, GENESIS_PREV_HASH, build_entry, build_signed_entry, compute_entry_hash,
-    verify_chain, verify_chain_from, verify_chain_segment_with_pqc,
-    verify_chain_segment_with_pqc_decoded, verify_chain_with_pqc, verify_chain_with_pqc_decoded,
+    verify_chain, verify_chain_from, verify_chain_segment_with_pqc_decoded,
+    verify_chain_with_pqc_decoded,
 };
 pub use auth::{
     Argon2Limiter, AuthUser, DEFAULT_ARGON2_MAX_CONCURRENCY, PQC_TOKEN_PREFIX, ZeroizingSecret,
