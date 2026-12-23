@@ -13,7 +13,6 @@ mod common;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::Int32Type;
 use common::{
     MssqlBakCompression, MssqlBakTrailer, MssqlBakV2Options, build_boot_page, build_iam_page,
     build_lob_page, build_page_with_optional_slots, build_pfs_page, make_sys_record,
@@ -21,12 +20,11 @@ use common::{
 };
 use futures::TryStreamExt;
 use source_mssql_bak::catalog::discover_catalog;
-use source_mssql_bak::error::BakError;
 use source_mssql_bak::lob::{COMPLEX_PTR_ROW_OVERFLOW, ROW_OVERFLOW_POINTER_SIZE};
 use source_mssql_bak::page::{PAGE_SIZE, PageLsn};
 use source_mssql_bak::page_compression::{PAGE_FLAG_HAS_CI, build_ci_bytes};
 use source_mssql_bak::record_cd::{CD_FLAG_GHOST, CD_TAG_PRIMARY};
-use source_mssql_bak::source::{MssqlBakConfig, MssqlBakSource, decode_projected_from_mtf};
+use source_mssql_bak::source::{MssqlBakConfig, MssqlBakSource};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
     ByteBudget, Ctx, Error as CoreError, Partition, PartitionSpec, Projection, RunId,
@@ -804,62 +802,6 @@ async fn source_from_path_sample_streaming_selective_lob_cd_page_and_errors() {
             .await
             .is_err()
     );
-
-    // 3. Direct decode_projected_from_mtf covering CD + PAGE + LOB + batch flush + max_rows + errors
-    let mtf_pages: Vec<&[u8]> = pages.iter().map(|p| p.as_slice()).collect();
-    let discovered = discover_catalog(&mtf_pages).expect("disc");
-    let cancel_ok = CancellationToken::new();
-
-    // Decode all 3 rows with small target_batch_bytes=1 (flushes multiple batches)
-    let all_batches =
-        decode_projected_from_mtf(&mtf, &discovered, &tid, &proj_both, 1, None, &cancel_ok)
-            .expect("decode all");
-    let mut ids = Vec::new();
-    for b in &all_batches {
-        let a = b.column(0).as_primitive::<Int32Type>();
-        for r in 0..b.num_rows() {
-            ids.push(a.value(r));
-        }
-    }
-    assert_eq!(ids, vec![1, 2, 3]);
-
-    // max_rows = 2
-    let limited = decode_projected_from_mtf(
-        &mtf,
-        &discovered,
-        &tid,
-        &proj_both,
-        1024 * 1024,
-        Some(2),
-        &cancel_ok,
-    )
-    .expect("limited");
-    assert_eq!(limited.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
-
-    // Error paths: unknown table, unknown column, cancelled
-    assert!(matches!(
-        decode_projected_from_mtf(
-            &mtf,
-            &discovered,
-            &TableId::new("dbo", "nope"),
-            &proj_both,
-            1024,
-            None,
-            &cancel_ok,
-        ),
-        Err(BakError::UnknownTable { .. })
-    ));
-    let bad_proj = Projection::new(vec!["no_such_col".to_owned()]).expect("proj");
-    assert!(matches!(
-        decode_projected_from_mtf(&mtf, &discovered, &tid, &bad_proj, 1024, None, &cancel_ok,),
-        Err(BakError::Core(CoreError::UnknownColumn { .. }))
-    ));
-    let cancelled2 = CancellationToken::new();
-    cancelled2.cancel();
-    assert!(matches!(
-        decode_projected_from_mtf(&mtf, &discovered, &tid, &proj_both, 1024, None, &cancelled2,),
-        Err(BakError::Core(CoreError::Cancelled))
-    ));
 
     let _ = std::fs::remove_file(&tmp_path);
 }

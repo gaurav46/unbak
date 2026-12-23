@@ -19,9 +19,11 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   checkpoints, and lineage reports record table/column/partition identifiers and counts — never row
   values or key bytes. `PartitionLogShipper` buffers structured partition log entries scrubbed
   through `sanitize_run_log_stage` and `sanitize_run_log_message`, caps batches at
-  `MAX_RUN_LOG_BATCH_ENTRIES` and `MAX_RUN_LOG_BATCH_BYTES`, and ships them fail-open to
-  `POST /api/worker/partitions/{id}/logs` so upload failures never abort partition execution or
-  delay heartbeats.
+  `MAX_RUN_LOG_BATCH_ENTRIES` and `MAX_RUN_LOG_BATCH_BYTES`, and drains buffered logs via
+  `take_batch()` into inline `log_entries` on `POST /api/worker/partitions/{id}/complete` and
+  `POST /api/worker/partitions/{id}/fail`. Standalone fail-open flushes to
+  `POST /api/worker/partitions/{id}/logs` run only when the buffer hits capacity or on
+  cancellation, so upload failures never abort partition execution or delay heartbeats.
 - **Multi-table FK-graph subsetting execution (`subset.rs`):** `WorkerRunner::run_policy_plan`
   executes a compiled `CompiledPolicyPlan` in topological wave order while preserving deterministic
   `PartitionId` commit ordering via `WorkerRunner::run_coordinated_pool`. Root and dependent tables
@@ -39,10 +41,15 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   blocking. Confinement, I/O open, non-regular file, and decode failures collapse into
   [`UNIFORM_LOCAL_SOURCE_ERROR`] so `DiscoveryJob.error_detail` cannot act as a file-existence
   oracle.
-- **Asynchronous discovery and probe lease loop:** [`WorkerRunner::run_lease_loop_with_discovery`]
-  polls probe jobs (`POST /api/worker/probes/lease`), discovery jobs
+- **Unified work-lease loop (probes, discovery, and partitions):**
+  [`WorkerRunner::run_lease_loop_with_discovery`] polls `POST /api/worker/work/lease` first via
+  `HttpLeaseClient::lease_work` (handling tagged `LeasedWork::{Probe, Discovery, Partition, None}`
+  with bounded backoff on transient control-plane HTTP errors). Only when the server responds with
+  HTTP `404` or `405` (for example during rolling upgrades) does `HttpLeaseClient::lease_work`
+  cache `unified_work_lease_supported = false` and fall back to the three legacy lease endpoints:
+  probe jobs (`POST /api/worker/probes/lease`), discovery jobs
   (`POST /api/worker/discovery/lease`, which also dispatches enabled `custom_rule_packs`), and run
-  partitions with bounded backoff on transient control-plane HTTP errors. During discovery,
+  partitions (`POST /api/worker/lease`). During discovery,
   `unbak-worker` reads local sources (`source-mssql-bak`), samples rows under
   [`unbak_core::ByteBudget`] permits, runs `unbak-classify` + `SampleMasker` (with
   `execute_discovery_job` and `discover_and_classify_source` loading dispatched
