@@ -3603,6 +3603,10 @@ fn build_schemas() -> Value {
                 "consecutive_failures",
                 "failure_warning_window_hours",
                 "failure_auto_disable_window_hours",
+                "retry_max_attempts",
+                "retry_initial_delay_secs",
+                "retry_max_delay_secs",
+                "retry_backoff_multiplier",
                 "created_by",
                 "created_at"
             ],
@@ -3629,6 +3633,10 @@ fn build_schemas() -> Value {
                 "failure_warning_window_hours": { "type": "integer", "minimum": 1 },
                 "failure_auto_disable_count": { "type": ["integer", "null"], "minimum": 1 },
                 "failure_auto_disable_window_hours": { "type": "integer", "minimum": 1 },
+                "retry_max_attempts": { "type": "integer", "minimum": 1, "maximum": 20 },
+                "retry_initial_delay_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
+                "retry_max_delay_secs": { "type": "integer", "minimum": 1, "maximum": 86400 },
+                "retry_backoff_multiplier": { "type": "number", "minimum": 1.0, "maximum": 10.0 },
                 "created_by": { "type": "string", "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" }
             }
@@ -3648,7 +3656,11 @@ fn build_schemas() -> Value {
                 "target_mode": ref_schema("TargetMode"),
                 "drift_policy": ref_schema("DriftPolicy"),
                 "schedule_cron": { "type": ["string", "null"] },
-                "schedule_timezone": { "type": ["string", "null"] }
+                "schedule_timezone": { "type": ["string", "null"] },
+                "retry_max_attempts": { "type": "integer", "minimum": 1, "maximum": 20 },
+                "retry_initial_delay_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
+                "retry_max_delay_secs": { "type": "integer", "minimum": 1, "maximum": 86400 },
+                "retry_backoff_multiplier": { "type": "number", "minimum": 1.0, "maximum": 10.0 }
             }
         }),
     );
@@ -3665,7 +3677,11 @@ fn build_schemas() -> Value {
                 "target_mode": ref_schema("TargetMode"),
                 "drift_policy": ref_schema("DriftPolicy"),
                 "schedule_cron": { "type": ["string", "null"] },
-                "schedule_timezone": { "type": ["string", "null"] }
+                "schedule_timezone": { "type": ["string", "null"] },
+                "retry_max_attempts": { "type": "integer", "minimum": 1, "maximum": 20 },
+                "retry_initial_delay_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
+                "retry_max_delay_secs": { "type": "integer", "minimum": 1, "maximum": 86400 },
+                "retry_backoff_multiplier": { "type": "number", "minimum": 1.0, "maximum": 10.0 }
             }
         }),
     );
@@ -3691,7 +3707,11 @@ fn build_schemas() -> Value {
                 "failure_warning_count": { "type": ["integer", "null"], "minimum": 1 },
                 "failure_warning_window_hours": { "type": "integer", "minimum": 1 },
                 "failure_auto_disable_count": { "type": ["integer", "null"], "minimum": 1 },
-                "failure_auto_disable_window_hours": { "type": "integer", "minimum": 1 }
+                "failure_auto_disable_window_hours": { "type": "integer", "minimum": 1 },
+                "retry_max_attempts": { "type": "integer", "minimum": 1, "maximum": 20 },
+                "retry_initial_delay_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
+                "retry_max_delay_secs": { "type": "integer", "minimum": 1, "maximum": 86400 },
+                "retry_backoff_multiplier": { "type": "number", "minimum": 1.0, "maximum": 10.0 }
             }
         }),
     );
@@ -3825,6 +3845,7 @@ fn build_schemas() -> Value {
                 "status": ref_schema("PartitionStatus"),
                 "lease_owner": { "type": ["string", "null"] },
                 "lease_expires_at": { "type": ["string", "null"], "format": "date-time" },
+                "next_attempt_at": { "type": ["string", "null"], "format": "date-time" },
                 "attempts": { "type": "integer", "minimum": 0 },
                 "max_attempts": { "type": "integer", "minimum": 1 },
                 "checkpoint": {},

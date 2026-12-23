@@ -1615,6 +1615,26 @@
             "minimum": 1,
             "type": "integer"
           },
+          "retry_backoff_multiplier": {
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "retry_initial_delay_secs": {
+            "maximum": 3600,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_attempts": {
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_delay_secs": {
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          },
           "schedule_cron": {
             "type": [
               "string",
@@ -3273,6 +3293,26 @@
             "minimum": 1,
             "type": "integer"
           },
+          "retry_backoff_multiplier": {
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "retry_initial_delay_secs": {
+            "maximum": 3600,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_attempts": {
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_delay_secs": {
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          },
           "schedule_cron": {
             "type": [
               "string",
@@ -3309,6 +3349,10 @@
           "consecutive_failures",
           "failure_warning_window_hours",
           "failure_auto_disable_window_hours",
+          "retry_max_attempts",
+          "retry_initial_delay_secs",
+          "retry_max_delay_secs",
+          "retry_backoff_multiplier",
           "created_by",
           "created_at"
         ],
@@ -5339,6 +5383,13 @@
             "minimum": 1,
             "type": "integer"
           },
+          "next_attempt_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "partition_id": {
             "type": "string"
           },
@@ -6266,6 +6317,26 @@
             "minimum": 1,
             "type": "integer"
           },
+          "retry_backoff_multiplier": {
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "retry_initial_delay_secs": {
+            "maximum": 3600,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_attempts": {
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_delay_secs": {
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          },
           "schedule_cron": {
             "type": [
               "string",
@@ -6309,6 +6380,26 @@
             ]
           },
           "failure_warning_window_hours": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_backoff_multiplier": {
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "retry_initial_delay_secs": {
+            "maximum": 3600,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_attempts": {
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_delay_secs": {
+            "maximum": 86400,
             "minimum": 1,
             "type": "integer"
           },

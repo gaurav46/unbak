@@ -60,6 +60,7 @@ async fn run_benchmark() {
                 status: PartitionStatus::Completed,
                 lease_owner: None,
                 lease_expires_at: None,
+                next_attempt_at: None,
                 attempts: 1,
                 max_attempts: DEFAULT_MAX_ATTEMPTS,
                 checkpoint: None,

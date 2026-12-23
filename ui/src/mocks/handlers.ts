@@ -5543,6 +5543,10 @@ export const handlers: HttpHandler[] = [
         failure_warning_window_hours: source.failure_warning_window_hours,
         failure_auto_disable_count: source.failure_auto_disable_count,
         failure_auto_disable_window_hours: source.failure_auto_disable_window_hours,
+        retry_max_attempts: source.retry_max_attempts,
+        retry_initial_delay_secs: source.retry_initial_delay_secs,
+        retry_max_delay_secs: source.retry_max_delay_secs,
+        retry_backoff_multiplier: source.retry_backoff_multiplier,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -5607,6 +5611,26 @@ export const handlers: HttpHandler[] = [
         scheduleEnabled = true;
         nextRunAt = validated.nextRunIso;
       }
+      const retryMaxAttempts = body.retry_max_attempts ?? 5;
+      const retryInitialDelaySecs = body.retry_initial_delay_secs ?? 10;
+      const retryMaxDelaySecs = body.retry_max_delay_secs ?? 300;
+      const retryBackoffMultiplier = body.retry_backoff_multiplier ?? 2;
+      if (retryMaxAttempts < 1 || retryMaxAttempts > 20) {
+        throw validation('retry_max_attempts must be between 1 and 20');
+      }
+      if (retryInitialDelaySecs < 1 || retryInitialDelaySecs > 3600) {
+        throw validation('retry_initial_delay_secs must be between 1 and 3600');
+      }
+      if (retryMaxDelaySecs < retryInitialDelaySecs || retryMaxDelaySecs > 86400) {
+        throw validation('retry_max_delay_secs must be between retry_initial_delay_secs and 86400');
+      }
+      if (
+        !Number.isFinite(retryBackoffMultiplier) ||
+        retryBackoffMultiplier < 1 ||
+        retryBackoffMultiplier > 10
+      ) {
+        throw validation('retry_backoff_multiplier must be between 1.0 and 10.0');
+      }
       const driftPolicy =
         body.drift_policy ?? (policy.environment === 'lower-env' ? 'block_breaking' : 'warn');
       const created = {
@@ -5632,6 +5656,10 @@ export const handlers: HttpHandler[] = [
         failure_warning_window_hours: 96,
         failure_auto_disable_count: 30,
         failure_auto_disable_window_hours: 168,
+        retry_max_attempts: retryMaxAttempts,
+        retry_initial_delay_secs: retryInitialDelaySecs,
+        retry_max_delay_secs: retryMaxDelaySecs,
+        retry_backoff_multiplier: retryBackoffMultiplier,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -5760,6 +5788,29 @@ export const handlers: HttpHandler[] = [
       );
     }
 
+    const nextRetryMaxAttempts = body.retry_max_attempts ?? existing.retry_max_attempts;
+    const nextRetryInitialDelaySecs =
+      body.retry_initial_delay_secs ?? existing.retry_initial_delay_secs;
+    const nextRetryMaxDelaySecs = body.retry_max_delay_secs ?? existing.retry_max_delay_secs;
+    const nextRetryBackoffMultiplier =
+      body.retry_backoff_multiplier ?? existing.retry_backoff_multiplier;
+    if (nextRetryMaxAttempts < 1 || nextRetryMaxAttempts > 20) {
+      throw validation('retry_max_attempts must be between 1 and 20');
+    }
+    if (nextRetryInitialDelaySecs < 1 || nextRetryInitialDelaySecs > 3600) {
+      throw validation('retry_initial_delay_secs must be between 1 and 3600');
+    }
+    if (nextRetryMaxDelaySecs < nextRetryInitialDelaySecs || nextRetryMaxDelaySecs > 86400) {
+      throw validation('retry_max_delay_secs must be between retry_initial_delay_secs and 86400');
+    }
+    if (
+      !Number.isFinite(nextRetryBackoffMultiplier) ||
+      nextRetryBackoffMultiplier < 1 ||
+      nextRetryBackoffMultiplier > 10
+    ) {
+      throw validation('retry_backoff_multiplier must be between 1.0 and 10.0');
+    }
+
     existing.name = nextName;
     existing.connection_id = nextConnectionId;
     existing.sink_id = nextSinkId;
@@ -5771,6 +5822,10 @@ export const handlers: HttpHandler[] = [
     existing.schedule_timezone = nextScheduleTimezone;
     existing.schedule_enabled = nextScheduleEnabled;
     existing.next_run_at = nextRunAt;
+    existing.retry_max_attempts = nextRetryMaxAttempts;
+    existing.retry_initial_delay_secs = nextRetryInitialDelaySecs;
+    existing.retry_max_delay_secs = nextRetryMaxDelaySecs;
+    existing.retry_backoff_multiplier = nextRetryBackoffMultiplier;
 
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -5939,6 +5994,30 @@ export const handlers: HttpHandler[] = [
       throw validation('failure_auto_disable_window_hours must be at least 1');
     }
 
+    const nextRetryMaxAttempts = body.retry_max_attempts ?? pipe.retry_max_attempts;
+    const nextRetryInitialDelaySecs =
+      body.retry_initial_delay_secs ?? pipe.retry_initial_delay_secs;
+    const nextRetryMaxDelaySecs = body.retry_max_delay_secs ?? pipe.retry_max_delay_secs;
+    const nextRetryBackoffMultiplier =
+      body.retry_backoff_multiplier ?? pipe.retry_backoff_multiplier;
+
+    if (nextRetryMaxAttempts < 1 || nextRetryMaxAttempts > 20) {
+      throw validation('retry_max_attempts must be between 1 and 20');
+    }
+    if (nextRetryInitialDelaySecs < 1 || nextRetryInitialDelaySecs > 3600) {
+      throw validation('retry_initial_delay_secs must be between 1 and 3600');
+    }
+    if (nextRetryMaxDelaySecs < nextRetryInitialDelaySecs || nextRetryMaxDelaySecs > 86400) {
+      throw validation('retry_max_delay_secs must be between retry_initial_delay_secs and 86400');
+    }
+    if (
+      !Number.isFinite(nextRetryBackoffMultiplier) ||
+      nextRetryBackoffMultiplier < 1 ||
+      nextRetryBackoffMultiplier > 10
+    ) {
+      throw validation('retry_backoff_multiplier must be between 1.0 and 10.0');
+    }
+
     const wasEnabled = pipe.schedule_enabled;
     const wasAutoDisabled = Boolean(pipe.auto_disabled_at);
 
@@ -5950,6 +6029,10 @@ export const handlers: HttpHandler[] = [
     pipe.failure_warning_window_hours = nextWarnWindowHours;
     pipe.failure_auto_disable_count = nextAutoDisableCount;
     pipe.failure_auto_disable_window_hours = nextAutoDisableWindowHours;
+    pipe.retry_max_attempts = nextRetryMaxAttempts;
+    pipe.retry_initial_delay_secs = nextRetryInitialDelaySecs;
+    pipe.retry_max_delay_secs = nextRetryMaxDelaySecs;
+    pipe.retry_backoff_multiplier = nextRetryBackoffMultiplier;
 
     if (nextCron === null) {
       pipe.auto_disabled_at = null;
@@ -6027,9 +6110,10 @@ export const handlers: HttpHandler[] = [
         spec: {},
         status: 'pending',
         attempts: 0,
-        max_attempts: 3,
+        max_attempts: pipeline.retry_max_attempts,
         lease_owner: null,
         lease_expires_at: null,
+        next_attempt_at: null,
         checkpoint: null,
         error_kind: null,
         error_detail: null,
@@ -6219,8 +6303,9 @@ export const handlers: HttpHandler[] = [
           const id = rawId.trim();
           const match = run.partitions.find((p) => p.partition_id === id || p.id === id);
           if (!match) throw notFound('run_partition', id);
-          if (match.status !== 'failed') {
-            throw conflict(`partition ${match.partition_id} is not in failed status`);
+          const isRetryingBackoff = match.status === 'pending' && Boolean(match.next_attempt_at);
+          if (match.status !== 'failed' && !isRetryingBackoff) {
+            throw conflict(`partition ${match.partition_id} is not in failed or retrying status`);
           }
           return match;
         })
@@ -6232,12 +6317,16 @@ export const handlers: HttpHandler[] = [
 
     const uniqueTargets = Array.from(new Set(targets));
     for (const part of uniqueTargets) {
+      const wasFailed = part.status === 'failed';
       part.status = 'pending';
       part.lease_owner = null;
       part.lease_expires_at = null;
+      part.next_attempt_at = null;
       part.error_kind = null;
       part.error_detail = null;
-      part.max_attempts += additionalAttempts;
+      if (wasFailed) {
+        part.max_attempts += additionalAttempts;
+      }
     }
     run.status = 'running';
     run.finished_at = null;
