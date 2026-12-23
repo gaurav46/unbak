@@ -12,7 +12,12 @@ import {
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type SubmitEvent } from 'react';
 import { errorMessage } from '../api/client';
 import { useApiTokens, useCreateApiToken, useRevokeApiToken } from '../api/hooks';
-import type { ApiTokenStatus, ApiTokenSummary, CreateApiTokenResponse } from '../api/types';
+import type {
+  ApiTokenStatus,
+  ApiTokenSummary,
+  CreateApiTokenResponse,
+  Permission,
+} from '../api/types';
 import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
@@ -41,8 +46,143 @@ const TTL_PRESETS = [
 ] as const;
 
 const MAX_ACTIVE_TOKENS = 25;
-const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const MS_PER_MINUTE = 60 * 1000;
+const MS_PER_HOUR = 60 * MS_PER_MINUTE;
+const MS_PER_DAY = 24 * MS_PER_HOUR;
 const EXPIRING_SOON_DAYS = 14;
+
+const PERMISSION_DOMAIN_GROUPS: ReadonlyArray<{
+  readonly label: string;
+  readonly permissions: readonly Permission[];
+}> = [
+  {
+    label: 'Pipelines & Execution',
+    permissions: ['runs:execute', 'pipelines:manage', 'pipelines:dry_run'],
+  },
+  {
+    label: 'Catalog & Sources',
+    permissions: ['catalog:read', 'connections:manage', 'docs:write'],
+  },
+  {
+    label: 'Classification & Samples',
+    permissions: [
+      'classifications:review',
+      'classifications:rules_manage',
+      'samples:view_masked',
+      'samples:unmask',
+    ],
+  },
+  {
+    label: 'Governance & Policies',
+    permissions: ['policies:author', 'policies:approve'],
+  },
+  {
+    label: 'Keys & Audit',
+    permissions: ['keys:read', 'keys:manage', 'audit:read', 'notifications:manage'],
+  },
+  {
+    label: 'Administration',
+    permissions: ['users:manage', 'roles:manage'],
+  },
+];
+
+const WORKER_PRESET_PERMISSIONS: readonly Permission[] = ['runs:execute'];
+
+const READ_ONLY_PRESET_PERMISSIONS: readonly Permission[] = [
+  'catalog:read',
+  'keys:read',
+  'audit:read',
+  'samples:view_masked',
+  'pipelines:dry_run',
+];
+
+function setsEqual(a: readonly Permission[], b: readonly Permission[]): boolean {
+  if (a.length !== b.length) return false;
+  const setB = new Set(b);
+  return a.every((item) => setB.has(item));
+}
+
+function formatUtcTimestamp(iso: string): string {
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return `${parsed
+    .toISOString()
+    .replace('T', ' ')
+    .replace(/\.\d+Z$/, '')} UTC`;
+}
+
+export interface LastUsedInfo {
+  label: string;
+  exactUtc: string | null;
+}
+
+export function formatLastUsed(iso: string | null | undefined, nowMs = Date.now()): LastUsedInfo {
+  if (!iso) {
+    return { label: 'Never used', exactUtc: null };
+  }
+  const parsedMs = Date.parse(iso);
+  if (Number.isNaN(parsedMs)) {
+    return { label: iso, exactUtc: iso };
+  }
+  const exactUtc = formatUtcTimestamp(iso);
+  const diffMs = Math.max(0, nowMs - parsedMs);
+  if (diffMs < MS_PER_MINUTE) {
+    return { label: 'Just now', exactUtc };
+  }
+  if (diffMs < MS_PER_HOUR) {
+    const mins = Math.floor(diffMs / MS_PER_MINUTE);
+    return { label: `${mins} ${mins === 1 ? 'minute' : 'minutes'} ago`, exactUtc };
+  }
+  if (diffMs < MS_PER_DAY) {
+    const hours = Math.floor(diffMs / MS_PER_HOUR);
+    return { label: `${hours} ${hours === 1 ? 'hour' : 'hours'} ago`, exactUtc };
+  }
+  const days = Math.floor(diffMs / MS_PER_DAY);
+  return { label: `${days} ${days === 1 ? 'day' : 'days'} ago`, exactUtc };
+}
+
+function TokenScopesBadge({
+  scopes,
+  isInactive,
+}: {
+  scopes: readonly Permission[] | null | undefined;
+  isInactive: boolean;
+}) {
+  if (!scopes) {
+    return (
+      <span
+        title="Inherits all live effective permissions"
+        className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap ${
+          isInactive
+            ? 'border-outline-variant bg-surface-container-low text-on-surface-variant'
+            : 'border-amber-200 bg-amber-100 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/60 dark:text-amber-200'
+        }`}
+      >
+        All permissions
+      </span>
+    );
+  }
+  if (scopes.length === 1) {
+    return (
+      <span
+        title={scopes[0]}
+        className={`inline-flex items-center rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 font-mono text-xs whitespace-nowrap ${
+          isInactive ? 'text-slate-500' : 'text-on-surface'
+        }`}
+      >
+        {scopes[0]}
+      </span>
+    );
+  }
+  return (
+    <span
+      title={scopes.join(', ')}
+      className="inline-flex items-center rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 font-mono text-xs text-on-surface-variant whitespace-nowrap"
+    >
+      {scopes.length} scopes
+    </span>
+  );
+}
 
 function initials(name: string): string {
   return name
@@ -441,6 +581,8 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
   const [tokenName, setTokenName] = useState('');
   const [tokenNameError, setTokenNameError] = useState<string | null>(null);
   const [expiresInDays, setExpiresInDays] = useState<(typeof TTL_PRESETS)[number]['days']>(90);
+  const [selectedScopes, setSelectedScopes] = useState<Permission[]>([]);
+  const [scopesError, setScopesError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<CreateApiTokenResponse | null>(null);
   const [serverUrl, setServerUrl] = useState<string>(defaultServerUrl);
@@ -480,14 +622,19 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
     'Allowed backup directory',
   );
   const showViteProxyWarning = serverUrlValidation.ok && isViteDevProxyUrl(serverUrlValidation.url);
+  const revealedCanExecuteRuns = revealedToken
+    ? revealedToken.token.scopes === null || revealedToken.token.scopes === undefined
+      ? canExecuteRuns
+      : revealedToken.token.scopes.includes('runs:execute')
+    : canExecuteRuns;
   const canCopyWorkerSnippet =
-    canExecuteRuns &&
+    revealedCanExecuteRuns &&
     serverUrlValidation.ok &&
     kekFileValidation.ok &&
     allowedBackupDirValidation.ok;
   const workerCommandPreview =
     revealedToken &&
-    canExecuteRuns &&
+    revealedCanExecuteRuns &&
     serverUrlValidation.ok &&
     kekFileValidation.ok &&
     allowedBackupDirValidation.ok
@@ -652,11 +799,32 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
     selection.addRange(range);
   }
 
+  const availablePermissionSet = new Set<Permission>(user.permissions);
+  const availableDomainGroups = PERMISSION_DOMAIN_GROUPS.map((group) => ({
+    label: group.label,
+    permissions: group.permissions.filter((p) => availablePermissionSet.has(p)),
+  })).filter((group) => group.permissions.length > 0);
+  const workerPresetScopes = WORKER_PRESET_PERMISSIONS.filter((p) => availablePermissionSet.has(p));
+  const readOnlyPresetScopes = READ_ONLY_PRESET_PERMISSIONS.filter((p) =>
+    availablePermissionSet.has(p),
+  );
+  const allMyScopes = user.permissions;
+  const activePreset: 'worker' | 'read_only' | 'all' | 'custom' =
+    workerPresetScopes.length > 0 && setsEqual(selectedScopes, workerPresetScopes)
+      ? 'worker'
+      : readOnlyPresetScopes.length > 0 && setsEqual(selectedScopes, readOnlyPresetScopes)
+        ? 'read_only'
+        : allMyScopes.length > 0 && setsEqual(selectedScopes, allMyScopes)
+          ? 'all'
+          : 'custom';
+
   function openCreateDialog() {
     setFormError(null);
     setTokenNameError(null);
+    setScopesError(null);
     setTokenName('');
     setExpiresInDays(90);
+    setSelectedScopes([...user.permissions]);
     setCreateOpen(true);
   }
 
@@ -665,6 +833,19 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
     setCreateOpen(false);
     setFormError(null);
     setTokenNameError(null);
+    setScopesError(null);
+  }
+
+  function toggleScope(perm: Permission) {
+    setScopesError(null);
+    setSelectedScopes((prev) =>
+      prev.includes(perm) ? prev.filter((p) => p !== perm) : [...prev, perm],
+    );
+  }
+
+  function applyPreset(scopes: readonly Permission[]) {
+    setScopesError(null);
+    setSelectedScopes([...scopes]);
   }
 
   function handleCreateSubmit(event: SubmitEvent<HTMLFormElement>) {
@@ -682,11 +863,21 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
       nameInputRef.current?.focus();
       return;
     }
+    if (user.permissions.length > 0 && selectedScopes.length === 0) {
+      setScopesError('Select at least one permission scope.');
+      setFormError(null);
+      return;
+    }
     setTokenNameError(null);
+    setScopesError(null);
     setFormError(null);
     setActionError(null);
     createToken.mutate(
-      { name: trimmed, expires_in_days: expiresInDays },
+      {
+        name: trimmed,
+        expires_in_days: expiresInDays,
+        ...(user.permissions.length > 0 ? { scopes: selectedScopes } : {}),
+      },
       {
         onSuccess: (created) => {
           if (!mountedRef.current) return;
@@ -729,7 +920,8 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
     } else {
       if (!serverUrlValidation.ok) return;
       if (mode === 'worker') {
-        if (!canExecuteRuns || !kekFileValidation.ok || !allowedBackupDirValidation.ok) return;
+        if (!revealedCanExecuteRuns || !kekFileValidation.ok || !allowedBackupDirValidation.ok)
+          return;
         text = buildTokenFileSnippet(revealedToken.access_token, serverUrlValidation.url, {
           kekFile: kekFileValidation.value,
           allowedBackupDir: allowedBackupDirValidation.value,
@@ -862,7 +1054,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             className="w-full flex items-center justify-between gap-2 text-left text-xs font-medium text-on-surface-variant hover:text-on-surface transition-colors"
           >
             <span>
-              Tokens inherit your {permCount} effective{' '}
+              Personal API tokens can be scoped to any subset of your {permCount} effective{' '}
               {permCount === 1 ? 'permission' : 'permissions'} (ML-DSA-65 signed)
             </span>
             <ChevronDown
@@ -1077,7 +1269,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                 </OutlinedButton>
               </div>
 
-              {canExecuteRuns ? (
+              {revealedCanExecuteRuns ? (
                 <div
                   className={`border-t pt-3 space-y-3 ${
                     copyError ? 'border-amber-200' : 'border-emerald-200'
@@ -1378,6 +1570,12 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                       Name
                     </th>
                     <th scope="col" className="py-3 px-4">
+                      Scopes
+                    </th>
+                    <th scope="col" className="py-3 px-4">
+                      Last used
+                    </th>
+                    <th scope="col" className="py-3 px-4">
                       Key ID
                     </th>
                     <th scope="col" className="py-3 px-4">
@@ -1397,6 +1595,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                 <tbody className="divide-y divide-outline-variant text-sm">
                   {tokens.map((tok) => {
                     const expiry = getExpiryInfo(tok);
+                    const lastUsed = formatLastUsed(tok.last_used_at);
                     const effectiveStatus: ApiTokenStatus = expiry.expired ? 'expired' : tok.status;
                     const isInactive = effectiveStatus !== 'active';
                     return (
@@ -1411,6 +1610,30 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                         >
                           {tok.name}
                         </td>
+                        <td className="py-4 px-4">
+                          <TokenScopesBadge scopes={tok.scopes} isInactive={isInactive} />
+                        </td>
+                        <td className="py-4 px-4 whitespace-nowrap text-xs">
+                          {lastUsed.exactUtc && tok.last_used_at ? (
+                            <time
+                              dateTime={tok.last_used_at}
+                              title={lastUsed.exactUtc}
+                              className={isInactive ? 'text-slate-500' : 'text-on-surface-variant'}
+                            >
+                              {lastUsed.label}
+                            </time>
+                          ) : (
+                            <span
+                              className={
+                                isInactive
+                                  ? 'text-slate-500'
+                                  : 'font-medium text-amber-800 dark:text-amber-300'
+                              }
+                            >
+                              {lastUsed.label}
+                            </span>
+                          )}
+                        </td>
                         <td
                           className={`py-4 px-4 font-mono text-xs ${
                             isInactive ? 'text-slate-500' : 'text-on-surface-variant'
@@ -1418,7 +1641,9 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                         >
                           {tok.pqc_key_id ?? '—'}
                         </td>
-                        <td className="py-4 px-4 text-slate-500">{formatDate(tok.created_at)}</td>
+                        <td className="py-4 px-4 text-slate-500 whitespace-nowrap">
+                          {formatDate(tok.created_at)}
+                        </td>
                         <td className="py-4 px-4">
                           {expiry.expired ? (
                             <span className="font-medium text-amber-700">{expiry.label}</span>
@@ -1473,21 +1698,54 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
         initialFocusRef={nameInputRef}
         preventClose={createToken.isPending}
         restoreFocusRef={restoreModalFocusRef}
-      >
-        <form noValidate onSubmit={handleCreateSubmit} className="p-6 space-y-5">
-          <div>
-            <h2 id={modalTitleId} className="text-lg font-semibold text-on-surface">
-              Create Personal API Token
-            </h2>
-            <p id={modalDescId} className="mt-1 text-xs text-on-surface-variant">
-              Mints a new ML-DSA-65 signed bearer token inheriting your live effective permissions.
-              The token secret is displayed once.
-            </p>
+        className="flex max-h-[calc(100dvh-2rem)] w-full max-w-2xl flex-col rounded-xl border border-outline-variant bg-surface shadow-2xl"
+        formProps={{ noValidate: true, onSubmit: handleCreateSubmit }}
+        header={
+          <div className="flex items-start justify-between gap-4 border-b border-outline-variant px-6 pt-6 pb-4">
+            <div>
+              <h2 id={modalTitleId} className="text-lg font-semibold text-on-surface">
+                Create Personal API Token
+              </h2>
+              <p id={modalDescId} className="mt-1 text-xs text-on-surface-variant">
+                Mint a scoped ML-DSA-65 bearer token. The secret is shown once.
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label="Close modal"
+              onClick={closeCreateDialog}
+              disabled={createToken.isPending}
+              className="rounded-full p-1.5 text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors disabled:opacity-50"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
           </div>
+        }
+        bodyClassName="p-6 space-y-5"
+        footer={
+          <div className="flex items-center justify-end gap-2.5 border-t border-outline-variant bg-surface-container-low/50 px-6 py-4">
+            <OutlinedButton
+              onClick={closeCreateDialog}
+              disabled={createToken.isPending}
+              className="h-9 rounded-full px-4 text-xs font-semibold"
+            >
+              Cancel
+            </OutlinedButton>
+            <ActionButton
+              type="submit"
+              pending={createToken.isPending}
+              pendingLabel="Creating…"
+              className="h-9 rounded-full px-5 text-xs font-semibold"
+            >
+              Create token
+            </ActionButton>
+          </div>
+        }
+      >
+        <FormErrorSummary error={formError} />
 
-          <FormErrorSummary error={formError} />
-
-          <div className="space-y-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="sm:col-span-2">
             <FormField
               id="api-token-name"
               label="Token name"
@@ -1514,50 +1772,142 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                 />
               )}
             </FormField>
-
-            <div className="space-y-1.5">
-              <label
-                htmlFor="api-token-ttl"
-                className="block text-xs font-semibold text-on-surface"
-              >
-                Expiration
-              </label>
-              <Select
-                id="api-token-ttl"
-                value={expiresInDays}
-                onChange={(e) =>
-                  setExpiresInDays(Number(e.target.value) as (typeof TTL_PRESETS)[number]['days'])
-                }
-                disabled={createToken.isPending}
-                className="w-full rounded-lg px-3 py-2 text-sm"
-              >
-                {TTL_PRESETS.map((preset) => (
-                  <option key={preset.days} value={preset.days}>
-                    {preset.label}
-                  </option>
-                ))}
-              </Select>
-            </div>
           </div>
 
-          <div className="flex items-center justify-end gap-2 pt-2">
-            <OutlinedButton
-              onClick={closeCreateDialog}
+          <div className="space-y-1.5">
+            <label htmlFor="api-token-ttl" className="block text-xs font-semibold text-on-surface">
+              Expiration
+            </label>
+            <Select
+              id="api-token-ttl"
+              value={expiresInDays}
+              onChange={(e) =>
+                setExpiresInDays(Number(e.target.value) as (typeof TTL_PRESETS)[number]['days'])
+              }
               disabled={createToken.isPending}
-              className="h-9 rounded-full px-4 text-xs font-semibold"
+              className="w-full rounded-lg px-3 py-2 text-sm"
             >
-              Cancel
-            </OutlinedButton>
-            <ActionButton
-              type="submit"
-              pending={createToken.isPending}
-              pendingLabel="Creating…"
-              className="h-9 rounded-full px-4 text-xs font-semibold"
-            >
-              Create token
-            </ActionButton>
+              {TTL_PRESETS.map((preset) => (
+                <option key={preset.days} value={preset.days}>
+                  {preset.label}
+                </option>
+              ))}
+            </Select>
           </div>
-        </form>
+        </div>
+
+        <fieldset className="space-y-3" disabled={createToken.isPending}>
+          <div className="flex items-center justify-between gap-2">
+            <legend className="text-xs font-semibold text-on-surface">Permission scopes</legend>
+            <span className="text-xs text-on-surface-variant">
+              {selectedScopes.length} {selectedScopes.length === 1 ? 'scope' : 'scopes'} selected
+            </span>
+          </div>
+
+          {user.permissions.length > 0 ? (
+            <>
+              <div
+                className="flex flex-wrap items-center gap-2"
+                role="group"
+                aria-label="Scope presets"
+              >
+                <button
+                  type="button"
+                  aria-pressed={activePreset === 'worker'}
+                  disabled={workerPresetScopes.length === 0 || createToken.isPending}
+                  title={
+                    workerPresetScopes.length === 0
+                      ? 'Requires runs:execute permission'
+                      : 'Select only runs:execute for unbak-worker'
+                  }
+                  onClick={() => applyPreset(workerPresetScopes)}
+                  className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                    activePreset === 'worker'
+                      ? 'bg-primary text-on-primary'
+                      : 'border border-outline-variant bg-surface text-on-surface-variant hover:bg-surface-container-low'
+                  }`}
+                >
+                  Worker
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={activePreset === 'read_only'}
+                  disabled={readOnlyPresetScopes.length === 0 || createToken.isPending}
+                  title={
+                    readOnlyPresetScopes.length === 0
+                      ? 'No read-only permissions available on your account'
+                      : 'Select read-only permissions from your account'
+                  }
+                  onClick={() => applyPreset(readOnlyPresetScopes)}
+                  className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                    activePreset === 'read_only'
+                      ? 'bg-primary text-on-primary'
+                      : 'border border-outline-variant bg-surface text-on-surface-variant hover:bg-surface-container-low'
+                  }`}
+                >
+                  Read-only
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={activePreset === 'all'}
+                  disabled={createToken.isPending}
+                  onClick={() => applyPreset(allMyScopes)}
+                  className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                    activePreset === 'all'
+                      ? 'bg-primary text-on-primary'
+                      : 'border border-outline-variant bg-surface text-on-surface-variant hover:bg-surface-container-low'
+                  }`}
+                >
+                  All my permissions
+                </button>
+              </div>
+
+              {scopesError && (
+                <p role="alert" className="text-xs font-medium text-rose-700 dark:text-rose-400">
+                  {scopesError}
+                </p>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-lg border border-outline-variant bg-surface-container-low/60 p-4">
+                {availableDomainGroups.map((group) => (
+                  <div key={group.label} className="flex flex-col gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant">
+                      {group.label}
+                    </span>
+                    {group.permissions.map((perm) => {
+                      const checked = selectedScopes.includes(perm);
+                      return (
+                        <label
+                          key={perm}
+                          className="flex items-center gap-2.5 cursor-pointer select-none"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleScope(perm)}
+                            className="h-4 w-4 rounded border-outline-variant text-primary accent-primary focus:ring-primary"
+                          />
+                          <span
+                            className={`rounded-full border border-outline-variant bg-surface px-2.5 py-0.5 font-mono text-xs ${
+                              checked ? 'text-on-surface font-medium' : 'text-on-surface-variant'
+                            }`}
+                          >
+                            {perm}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : (
+            <p className="rounded-lg border border-outline-variant bg-surface-container-low/60 px-3.5 py-2.5 text-xs text-on-surface-variant">
+              Your account currently has no effective permissions. This token will inherit any
+              permissions granted to your account later.
+            </p>
+          )}
+        </fieldset>
       </ModalDialog>
     </div>
   );

@@ -819,6 +819,11 @@ pub struct CreateApiTokenRequest {
     pub name: String,
     /// Expiration duration in days from the allowed preset list (`7`, `30`, `90`, `180`, `365`).
     pub expires_in_days: u16,
+    /// Optional subset of the caller's live effective permissions to scope this token to.
+    ///
+    /// When omitted (`None`), the token inherits all of the owner's live effective permissions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<Permission>>,
 }
 
 /// Metadata summary for a personal API token (never contains the cleartext secret or SHA-256 hash).
@@ -830,8 +835,12 @@ pub struct ApiTokenSummary {
     pub name: String,
     /// Active `ML-DSA-65` signing key identifier used when minting this token.
     pub pqc_key_id: Option<String>,
+    /// Immutable permission scopes granted to this token (`None` = inherits all live permissions).
+    pub scopes: Option<Vec<Permission>>,
     /// Creation timestamp in UTC.
     pub created_at: Timestamp,
+    /// Last UTC timestamp when this token authenticated a request (`None` = never used).
+    pub last_used_at: Option<Timestamp>,
     /// Expiration timestamp in UTC.
     pub expires_at: Timestamp,
     /// Revocation timestamp in UTC, if revoked.

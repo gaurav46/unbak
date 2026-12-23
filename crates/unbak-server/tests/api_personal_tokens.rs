@@ -795,3 +795,319 @@ async fn personal_token_enforces_privilege_subset_four_eyes_and_logout_sync() {
     assert_eq!(rec.status, ApiTokenStatus::Revoked);
     assert!(rec.revoked_at.is_some());
 }
+
+#[tokio::test]
+async fn scoped_token_enforces_subset_records_audit_and_rejects_invalid_scopes() {
+    let fx = setup_fixture().await;
+    let admin_session = login(&fx.app, "admin.tokens", "AdminPass!1234").await;
+    let viewer_session = login(&fx.app, "morgan.viewer", "ViewerPass!1234").await;
+
+    // 1. Empty scope list is rejected with 422.
+    let (st_empty, empty_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&admin_session),
+        Some(json!({ "name": "empty-scopes", "expires_in_days": 30, "scopes": [] })),
+    )
+    .await;
+    assert_eq!(
+        st_empty,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "body: {empty_body}"
+    );
+
+    // 2. Unknown permission name is rejected with 400 or 422.
+    let (st_unknown, unknown_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&admin_session),
+        Some(json!({ "name": "bad-scope", "expires_in_days": 30, "scopes": ["unknown:perm"] })),
+    )
+    .await;
+    assert!(
+        st_unknown == StatusCode::BAD_REQUEST || st_unknown == StatusCode::UNPROCESSABLE_ENTITY,
+        "unexpected status {st_unknown}: {unknown_body}"
+    );
+
+    // 3. Viewer cannot mint a token with permissions they do not hold (runs:execute / users:manage).
+    let (st_unheld, unheld_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&viewer_session),
+        Some(json!({
+            "name": "viewer-escalate",
+            "expires_in_days": 30,
+            "scopes": ["catalog:read", "runs:execute"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_unheld,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "body: {unheld_body}"
+    );
+    assert!(
+        unheld_body.to_string().contains("runs:execute"),
+        "expected missing permission name in error: {unheld_body}"
+    );
+
+    // 4. Admin mints a token scoped only to runs:execute (with duplicates deduplicated).
+    let (st_create, create_val) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&admin_session),
+        Some(json!({
+            "name": "worker-only",
+            "expires_in_days": 90,
+            "scopes": ["runs:execute", "runs:execute"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_create,
+        StatusCode::CREATED,
+        "create failed: {create_val}"
+    );
+    let created: CreateApiTokenResponse =
+        serde_json::from_value(create_val).expect("parse scoped token");
+    assert_eq!(created.token.scopes, Some(vec![Permission::RunsExecute]));
+    assert!(created.token.last_used_at.is_none());
+
+    // 5. Scoped token succeeds on runs:execute endpoint (/api/worker/lease).
+    let (st_lease, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&created.access_token),
+        Some(json!({ "worker_id": "scoped-worker-1" })),
+    )
+    .await;
+    assert_eq!(st_lease, StatusCode::OK);
+
+    // 6. Scoped token is rejected with 403 on users:manage and keys:manage endpoints.
+    let (st_users, _) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/users",
+        Some(&created.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_users, StatusCode::FORBIDDEN);
+
+    let (st_keys, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/keys",
+        Some(&created.access_token),
+        Some(json!({
+            "name": "should-fail",
+            "purpose": "source_credential",
+            "plaintext": "secret-val"
+        })),
+    )
+    .await;
+    assert_eq!(st_keys, StatusCode::FORBIDDEN);
+
+    // 7. /api/auth/me reflects only the intersected scopes.
+    let (st_me, me_val) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&created.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_me, StatusCode::OK);
+    assert_eq!(me_val["permissions"], json!(["runs:execute"]));
+
+    // 8. Scoped token cannot escalate by minting an unscoped or broader token.
+    let (st_esc_none, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&created.access_token),
+        Some(json!({ "name": "escalate-unscoped", "expires_in_days": 7 })),
+    )
+    .await;
+    assert_eq!(st_esc_none, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st_esc_broader, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&created.access_token),
+        Some(json!({
+            "name": "escalate-broader",
+            "expires_in_days": 7,
+            "scopes": ["users:manage"]
+        })),
+    )
+    .await;
+    assert_eq!(st_esc_broader, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 9. GET /api/auth/tokens shows scopes and populated last_used_at.
+    let (st_list, list_val) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/auth/tokens",
+        Some(&admin_session),
+        None,
+    )
+    .await;
+    assert_eq!(st_list, StatusCode::OK);
+    let listed: Vec<ApiTokenSummary> = serde_json::from_value(list_val).expect("parse list");
+    let rec = listed
+        .iter()
+        .find(|t| t.id == created.token.id)
+        .expect("worker-only token");
+    assert_eq!(rec.scopes, Some(vec![Permission::RunsExecute]));
+    assert!(
+        rec.last_used_at.is_some(),
+        "expected last_used_at to be populated after authentication"
+    );
+
+    // 10. Audit event for auth.token.create records granted scopes in metadata.
+    let (st_audit, audit_val) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/audit?action=auth.token.create",
+        Some(&admin_session),
+        None,
+    )
+    .await;
+    assert_eq!(st_audit, StatusCode::OK);
+    let audit_list: AuditListResponse = serde_json::from_value(audit_val).expect("parse audit");
+    let create_entry = audit_list
+        .entries
+        .iter()
+        .find(|e| e.action == "auth.token.create" && e.resource_id == created.token.id.to_string())
+        .expect("auth.token.create audit entry");
+    assert_eq!(create_entry.metadata["scopes"], json!(["runs:execute"]));
+}
+
+#[tokio::test]
+async fn role_revocation_immediately_shrinks_active_scoped_token_permissions() {
+    let fx = setup_fixture().await;
+    let admin_session = login(&fx.app, "admin.tokens", "AdminPass!1234").await;
+    let operator_session = login(&fx.app, "riley.operator", "OperatorPass!1234").await;
+
+    // Operator mints a token scoped to runs:execute + catalog:read.
+    let (st_create, create_val) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&operator_session),
+        Some(json!({
+            "name": "operator-scoped",
+            "expires_in_days": 30,
+            "scopes": ["runs:execute", "catalog:read"]
+        })),
+    )
+    .await;
+    assert_eq!(st_create, StatusCode::CREATED);
+    let created: CreateApiTokenResponse = serde_json::from_value(create_val).expect("parse");
+
+    // Works for runs:execute initially.
+    let (st_before, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&created.access_token),
+        Some(json!({ "worker_id": "op-worker-1" })),
+    )
+    .await;
+    assert_eq!(st_before, StatusCode::OK);
+
+    // Admin revokes Operator role and assigns only Viewer (which lacks runs:execute).
+    let (st_update, update_val) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/users/{}", fx.operator_id),
+        Some(&admin_session),
+        Some(json!({ "roles": ["viewer"] })),
+    )
+    .await;
+    assert_eq!(
+        st_update,
+        StatusCode::OK,
+        "update user failed: {update_val}"
+    );
+
+    // Immediately, runs:execute is denied (unbak revokes existing tokens on permission reduction
+    // and intersects live permissions on every request).
+    let (st_after_lease, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&created.access_token),
+        Some(json!({ "worker_id": "op-worker-1" })),
+    )
+    .await;
+    assert!(
+        st_after_lease == StatusCode::UNAUTHORIZED || st_after_lease == StatusCode::FORBIDDEN,
+        "expected 401 or 403 after role revocation, got {st_after_lease}"
+    );
+}
+
+#[tokio::test]
+async fn last_used_at_updates_are_throttled_within_five_minute_window() {
+    let store = Arc::new(InMemoryStore::new());
+    let admin = store
+        .create_user(NewUser {
+            username: "throttle.admin".to_owned(),
+            display_name: "Throttle Admin".to_owned(),
+            password_hash: hash_password(&secret_string("ThrottlePass!1234")).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+    let store_dyn: Arc<dyn MetadataStore> = Arc::clone(&store) as Arc<dyn MetadataStore>;
+    let app = build_router(AppState::new(store_dyn));
+    let session = login(&app, "throttle.admin", "ThrottlePass!1234").await;
+
+    // Create a legacy/unscoped token (omitting scopes).
+    let (st, val) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&session),
+        Some(json!({ "name": "throttled-token", "expires_in_days": 30 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let created: CreateApiTokenResponse = serde_json::from_value(val).expect("parse");
+    assert_eq!(created.token.scopes, None);
+    assert_eq!(created.token.last_used_at, None);
+    assert_eq!(store.token_last_used_write_count(), 0);
+
+    // Issue 5 rapid authenticated requests with the personal token.
+    for _ in 0..5 {
+        let (st_me, _) = send_json(
+            &app,
+            Method::GET,
+            "/api/auth/me",
+            Some(&created.access_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_me, StatusCode::OK);
+    }
+
+    // Only 1 write occurred despite 5 authenticated requests within the throttle window.
+    assert_eq!(store.token_last_used_write_count(), 1);
+
+    let tokens = store
+        .list_personal_api_tokens(admin.id)
+        .await
+        .expect("list tokens");
+    let rec = tokens
+        .iter()
+        .find(|t| t.id == created.token.id)
+        .expect("throttled token");
+    assert!(rec.last_used_at.is_some());
+}

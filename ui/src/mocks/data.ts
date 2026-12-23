@@ -1063,7 +1063,9 @@ interface MockPersonalApiToken {
   name: string;
   raw_token: string;
   pqc_key_id: string | null;
+  scopes: Permission[] | null;
   created_at: string;
+  last_used_at: string | null;
   expires_at: string;
   revoked_at: string | null;
 }
@@ -2116,7 +2118,9 @@ export function createInitialMockState(): MockState {
       name: 'nightly-iceberg-ci',
       raw_token: 'unbak_pqt_seeded_nightly_iceberg_ci',
       pqc_key_id: 'pqc-token-v1',
+      scopes: ['runs:execute'],
       created_at: '2026-11-28T10:00:00Z',
+      last_used_at: '2026-12-23T11:00:00Z',
       expires_at: '2026-12-28T10:00:00Z',
       revoked_at: null,
     },
@@ -2126,7 +2130,9 @@ export function createInitialMockState(): MockState {
       name: 'dev-laptop-old',
       raw_token: 'unbak_pqt_seeded_dev_laptop_old',
       pqc_key_id: 'pqc-token-v1',
+      scopes: null,
       created_at: '2026-10-02T14:30:00Z',
+      last_used_at: null,
       expires_at: '2026-10-09T14:30:00Z',
       revoked_at: '2026-10-05T09:15:00Z',
     },

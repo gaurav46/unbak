@@ -2020,7 +2020,12 @@ fn build_schemas() -> Value {
             "required": ["name", "expires_in_days"],
             "properties": {
                 "name": { "type": "string", "minLength": 1, "maxLength": 80 },
-                "expires_in_days": { "type": "integer", "enum": [7, 30, 90, 180, 365] }
+                "expires_in_days": { "type": "integer", "enum": [7, 30, 90, 180, 365] },
+                "scopes": {
+                    "type": ["array", "null"],
+                    "minItems": 1,
+                    "items": ref_schema("Permission")
+                }
             }
         }),
     );
@@ -2033,7 +2038,12 @@ fn build_schemas() -> Value {
                 "id": { "type": "string", "format": "uuid" },
                 "name": { "type": "string" },
                 "pqc_key_id": { "type": ["string", "null"] },
+                "scopes": {
+                    "type": ["array", "null"],
+                    "items": ref_schema("Permission")
+                },
                 "created_at": { "type": "string", "format": "date-time" },
+                "last_used_at": { "type": ["string", "null"], "format": "date-time" },
                 "expires_at": { "type": "string", "format": "date-time" },
                 "revoked_at": { "type": ["string", "null"], "format": "date-time" },
                 "status": ref_schema("ApiTokenStatus")

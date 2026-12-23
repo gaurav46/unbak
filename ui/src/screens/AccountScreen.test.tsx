@@ -9,6 +9,7 @@ import {
   buildCurlExampleSnippet,
   buildTokenFileSnippet,
   escapePosixSingleQuoted,
+  formatLastUsed,
   getExpiryInfo,
   isViteDevProxyUrl,
   resolveDefaultServerUrl,
@@ -52,8 +53,8 @@ describe('AccountScreen', () => {
         /personal profile and ml-dsa-65 api tokens for workers and rest api clients/i,
       ),
     ).toBeInTheDocument();
-    expect(await screen.findByText(/tokens inherit your/i)).toHaveTextContent(
-      /tokens inherit your \d+ effective permissions/i,
+    expect(await screen.findByText(/personal api tokens can be scoped/i)).toHaveTextContent(
+      /personal api tokens can be scoped to any subset of your \d+ effective permissions/i,
     );
     expect(screen.getByText(/worker eligible \(runs:execute\)/i)).toBeInTheDocument();
     expect(screen.queryByText(/cli scripts|cli automation/i)).not.toBeInTheDocument();
@@ -434,7 +435,7 @@ describe('AccountScreen', () => {
 
     const profileCard = await screen.findByRole('region', { name: /account profile/i });
     const toggle = within(profileCard).getByRole('button', {
-      name: /tokens inherit your 6 effective permissions/i,
+      name: /personal api tokens can be scoped to any subset of your 6 effective permissions/i,
     });
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(within(profileCard).queryByText('catalog:read')).not.toBeInTheDocument();
@@ -1013,5 +1014,113 @@ describe('AccountScreen', () => {
 
     // Active count excludes past-due expired tokens.
     expect(screen.getByText(/\(1\/25 active\)/i)).toBeInTheDocument();
+  });
+
+  it('formats last_used_at relative times and exact UTC timestamps accurately', () => {
+    const now = Date.parse('2026-12-23T13:00:00Z');
+    expect(formatLastUsed(null, now)).toEqual({ label: 'Never used', exactUtc: null });
+    expect(formatLastUsed('2026-12-23T12:59:30Z', now)).toEqual({
+      label: 'Just now',
+      exactUtc: '2026-12-23 12:59:30 UTC',
+    });
+    expect(formatLastUsed('2026-12-23T12:55:00Z', now)).toEqual({
+      label: '5 minutes ago',
+      exactUtc: '2026-12-23 12:55:00 UTC',
+    });
+    expect(formatLastUsed('2026-12-23T11:00:00Z', now)).toEqual({
+      label: '2 hours ago',
+      exactUtc: '2026-12-23 11:00:00 UTC',
+    });
+    expect(formatLastUsed('2026-11-08T13:00:00Z', now)).toEqual({
+      label: '45 days ago',
+      exactUtc: '2026-11-08 13:00:00 UTC',
+    });
+  });
+
+  it('displays Scopes and Last used columns with hover UTC timestamp and Never used', async () => {
+    renderAppAs('riley.operator', 'account');
+
+    const table = await screen.findByRole('table');
+    expect(within(table).getByRole('columnheader', { name: /^scopes$/i })).toBeInTheDocument();
+    expect(within(table).getByRole('columnheader', { name: /^last used$/i })).toBeInTheDocument();
+
+    const ciRow = within(table).getByText('nightly-iceberg-ci').closest('tr')!;
+    expect(within(ciRow).getByText('runs:execute')).toBeInTheDocument();
+    const lastUsedTime = ciRow.querySelector('time');
+    expect(lastUsedTime).not.toBeNull();
+    expect(lastUsedTime).toHaveAttribute('title', '2026-12-23 11:00:00 UTC');
+
+    const legacyRow = within(table).getByText('dev-laptop-old').closest('tr')!;
+    expect(within(legacyRow).getByText('All permissions')).toBeInTheDocument();
+    expect(within(legacyRow).getByText('Never used')).toBeInTheDocument();
+  });
+
+  it('supports scope presets, domain-grouped checkboxes, empty-scope validation, and Worker token minting', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'account');
+    await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
+
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
+
+    // Defaults to All my permissions (16 scopes for mock Admin).
+    expect(within(dialog).getByText('16 scopes selected')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: /^all my permissions$/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
+    // Click Read-only preset -> selects read-only subset.
+    await user.click(within(dialog).getByRole('button', { name: /^read-only$/i }));
+    expect(within(dialog).getByRole('button', { name: /^read-only$/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(within(dialog).getByText('5 scopes selected')).toBeInTheDocument();
+
+    // Click Worker preset -> selects only runs:execute.
+    await user.click(within(dialog).getByRole('button', { name: /^worker$/i }));
+    expect(within(dialog).getByRole('button', { name: /^worker$/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(within(dialog).getByText('1 scope selected')).toBeInTheDocument();
+    expect(within(dialog).getByLabelText('runs:execute')).toBeChecked();
+    expect(within(dialog).getByLabelText('users:manage')).not.toBeChecked();
+
+    // Unchecking the last scope and submitting triggers inline validation error.
+    await user.click(within(dialog).getByLabelText('runs:execute'));
+    expect(within(dialog).getByText('0 scopes selected')).toBeInTheDocument();
+    await user.type(within(dialog).getByLabelText(/token name/i), 'worker-eu-2');
+    await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      /select at least one permission scope/i,
+    );
+
+    // Re-select Worker preset and submit.
+    await user.click(within(dialog).getByRole('button', { name: /^worker$/i }));
+    await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
+
+    const banner = await screen.findByTestId('one-time-token-banner');
+    expect(banner).toHaveTextContent(/token created: worker-eu-2/i);
+
+    const table = screen.getByRole('table');
+    const row = within(table).getByText('worker-eu-2').closest('tr')!;
+    expect(within(row).getByText('runs:execute')).toBeInTheDocument();
+    expect(within(row).getByText('Never used')).toBeInTheDocument();
+  });
+
+  it('filters modal scope checkboxes to the caller effective permissions and disables Worker preset for Viewer', async () => {
+    const user = userEvent.setup();
+    renderAppAs('pat.viewer', 'account');
+    await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
+
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
+
+    expect(within(dialog).getByRole('button', { name: /^worker$/i })).toBeDisabled();
+    expect(within(dialog).getByLabelText('catalog:read')).toBeChecked();
+    expect(within(dialog).queryByLabelText('runs:execute')).not.toBeInTheDocument();
+    expect(within(dialog).queryByLabelText('users:manage')).not.toBeInTheDocument();
   });
 });
