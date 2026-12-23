@@ -80,6 +80,7 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
                 kind: "mssql_bak".to_owned(),
                 config: serde_json::json!({ "backup_path": "/tmp/bench.bak" }),
                 secret_id: None,
+                ssh_tunnel_secret_id: None,
             },
         )
         .await
@@ -94,6 +95,7 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
                 config: serde_json::json!({ "url": "http://127.0.0.1:8123", "database": "bench" }),
                 object_store_url: None,
                 secret_id: None,
+                ssh_tunnel_secret_id: None,
             },
         )
         .await

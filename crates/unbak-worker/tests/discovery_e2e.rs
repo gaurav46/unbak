@@ -1096,6 +1096,7 @@ impl DiscoveryLeaseClient for RecordingDiscoveryClient {
                 backup_lsn,
                 content_hash: None,
                 discovered_at: now,
+                is_sample: false,
             },
             schema_changes_detected: 0,
             breaking_changes_detected: 0,
@@ -1146,9 +1147,11 @@ async fn process_leased_discovery_sends_heartbeats_during_wide_table_classificat
         kind: "postgres".to_owned(),
         config: json!({ "host": "db.example.invalid" }),
         secret_id: None,
+        ssh_tunnel_secret_id: None,
         created_by: None,
         created_at: now,
         latest_snapshot_id: None,
+        is_sample: false,
     };
     let leased = unbak_server::models::LeasedDiscoveryJob {
         job: DiscoveryJob {
@@ -1365,9 +1368,11 @@ async fn discover_and_classify_source_aborts_on_cancellation_during_wide_classif
         kind: "postgres".to_owned(),
         config: json!({ "host": "db.example.invalid" }),
         secret_id: None,
+        ssh_tunnel_secret_id: None,
         created_by: None,
         created_at: jiff::Timestamp::now(),
         latest_snapshot_id: None,
+        is_sample: false,
     };
 
     let cancel_trigger = cancel.clone();
@@ -1413,9 +1418,11 @@ async fn discover_and_classify_source_releases_byte_budget_sequentially_per_tabl
         kind: "postgres".to_owned(),
         config: json!({ "host": "db.example.invalid" }),
         secret_id: None,
+        ssh_tunnel_secret_id: None,
         created_by: None,
         created_at: jiff::Timestamp::now(),
         latest_snapshot_id: None,
+        is_sample: false,
     };
 
     // Measure exact single-table peak ByteBudget consumption first.
@@ -1557,9 +1564,11 @@ async fn discover_and_classify_source_runs_tables_concurrently_with_deterministi
         kind: "postgres".to_owned(),
         config: json!({ "host": "db.example.invalid" }),
         secret_id: None,
+        ssh_tunnel_secret_id: None,
         created_by: None,
         created_at: jiff::Timestamp::now(),
         latest_snapshot_id: None,
+        is_sample: false,
     };
 
     let sample_delay = std::time::Duration::from_millis(20);
@@ -1791,9 +1800,11 @@ async fn discover_and_classify_source_cancels_siblings_and_releases_permits_on_m
         kind: "postgres".to_owned(),
         config: json!({ "host": "db.example.invalid" }),
         secret_id: None,
+        ssh_tunnel_secret_id: None,
         created_by: None,
         created_at: jiff::Timestamp::now(),
         latest_snapshot_id: None,
+        is_sample: false,
     };
 
     let err = tokio::time::timeout(
@@ -1832,9 +1843,11 @@ async fn discover_and_classify_source_completes_multi_batch_tables_under_tight_s
         kind: "postgres".to_owned(),
         config: json!({ "host": "db.example.invalid" }),
         secret_id: None,
+        ssh_tunnel_secret_id: None,
         created_by: None,
         created_at: jiff::Timestamp::now(),
         latest_snapshot_id: None,
+        is_sample: false,
     };
 
     // Build a single multi-batch table (4 batches x 64 rows = 256 rows) to measure exact peak.

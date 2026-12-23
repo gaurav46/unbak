@@ -1377,6 +1377,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "is_sample": {
+            "type": "boolean"
+          },
           "kind": {
             "type": "string"
           },
@@ -1391,6 +1394,13 @@
             "type": "string"
           },
           "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ssh_tunnel_secret_id": {
             "format": "uuid",
             "type": [
               "string",
@@ -1575,6 +1585,13 @@
               "string",
               "null"
             ]
+          },
+          "ssh_tunnel_secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1617,6 +1634,15 @@
             },
             "type": "array"
           },
+          "recipients": {
+            "default": [],
+            "items": {
+              "format": "email",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
           "secret_id": {
             "format": "uuid",
             "type": [
@@ -1625,6 +1651,7 @@
             ]
           },
           "url": {
+            "default": "",
             "format": "uri",
             "type": "string"
           }
@@ -1632,7 +1659,6 @@
         "required": [
           "name",
           "kind",
-          "url",
           "events"
         ],
         "type": "object"
@@ -1853,6 +1879,13 @@
               "string",
               "null"
             ]
+          },
+          "ssh_tunnel_secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2017,6 +2050,32 @@
         "required": [
           "role_id",
           "deleted"
+        ],
+        "type": "object"
+      },
+      "DeleteSampleDatasetResponse": {
+        "properties": {
+          "connections_deleted": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "deleted": {
+            "type": "boolean"
+          },
+          "sinks_deleted": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "snapshots_deleted": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "deleted",
+          "connections_deleted",
+          "sinks_deleted",
+          "snapshots_deleted"
         ],
         "type": "object"
       },
@@ -2716,6 +2775,13 @@
               "object",
               "null"
             ]
+          },
+          "wrapped_ssh_tunnel_secret": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
           }
         },
         "required": [
@@ -3028,6 +3094,14 @@
             },
             "type": "array"
           },
+          "recipients": {
+            "items": {
+              "format": "email",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
           "secret_id": {
             "format": "uuid",
             "type": [
@@ -3049,6 +3123,7 @@
           "name",
           "kind",
           "url",
+          "recipients",
           "events",
           "pipeline_ids",
           "environments",
@@ -3061,7 +3136,8 @@
       "NotificationChannelKind": {
         "enum": [
           "generic_webhook",
-          "slack_webhook"
+          "slack_webhook",
+          "email"
         ],
         "type": "string"
       },
@@ -3783,6 +3859,13 @@
               "null"
             ]
           },
+          "row_rule_index": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "snapshot_id": {
             "format": "uuid",
             "type": [
@@ -3953,7 +4036,7 @@
         "properties": {
           "column_overrides": {
             "additionalProperties": {
-              "$ref": "#/components/schemas/ColumnAction"
+              "$ref": "#/components/schemas/RowColumnOverride"
             },
             "type": "object"
           },
@@ -4836,6 +4919,13 @@
               "null"
             ]
           },
+          "ssh_tunnel_secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "target_id": {
             "format": "uuid",
             "type": [
@@ -5106,7 +5196,8 @@
           "notification_channel_created",
           "notification_channel_updated",
           "notification_channel_deleted",
-          "notification_delivery_recorded"
+          "notification_delivery_recorded",
+          "worker_fleet_updated"
         ],
         "type": "string"
       },
@@ -5594,6 +5685,51 @@
         "required": [
           "kek_id",
           "reason"
+        ],
+        "type": "object"
+      },
+      "RowColumnOverride": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          {
+            "$ref": "#/components/schemas/RowColumnOverrideSpec"
+          }
+        ]
+      },
+      "RowColumnOverrideSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "preset_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action"
         ],
         "type": "object"
       },
@@ -6267,6 +6403,39 @@
         ],
         "type": "object"
       },
+      "SeedSampleDatasetResponse": {
+        "properties": {
+          "connection": {
+            "$ref": "#/components/schemas/Connection"
+          },
+          "created": {
+            "type": "boolean"
+          },
+          "sink": {
+            "$ref": "#/components/schemas/SinkRecord"
+          },
+          "snapshot": {
+            "$ref": "#/components/schemas/SourceSnapshot"
+          },
+          "suggestions_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tables_count": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "created",
+          "connection",
+          "sink",
+          "snapshot",
+          "tables_count",
+          "suggestions_count"
+        ],
+        "type": "object"
+      },
       "SensitivityRecommendationGroup": {
         "properties": {
           "column_count": {
@@ -6316,6 +6485,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "is_sample": {
+            "type": "boolean"
+          },
           "kind": {
             "type": "string"
           },
@@ -6334,6 +6506,13 @@
               "string",
               "null"
             ]
+          },
+          "ssh_tunnel_secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -6344,6 +6523,13 @@
           "created_at"
         ],
         "type": "object"
+      },
+      "SmtpTlsMode": {
+        "enum": [
+          "starttls",
+          "tls"
+        ],
+        "type": "string"
       },
       "SourceSnapshot": {
         "properties": {
@@ -6376,6 +6562,9 @@
           "id": {
             "format": "uuid",
             "type": "string"
+          },
+          "is_sample": {
+            "type": "boolean"
           },
           "snapshot_key": {
             "type": "string"
@@ -6449,11 +6638,29 @@
       },
       "SystemStatusResponse": {
         "properties": {
+          "active_workers_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "ephemeral": {
             "type": "boolean"
           },
+          "fleet_status": {
+            "$ref": "#/components/schemas/WorkerFleetStatus"
+          },
           "ignored_database_url": {
             "type": "boolean"
+          },
+          "last_worker_seen_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stale_workers_count": {
+            "minimum": 0,
+            "type": "integer"
           },
           "storage_mode": {
             "type": "string"
@@ -6462,7 +6669,10 @@
         "required": [
           "storage_mode",
           "ephemeral",
-          "ignored_database_url"
+          "ignored_database_url",
+          "active_workers_count",
+          "stale_workers_count",
+          "fleet_status"
         ],
         "type": "object"
       },
@@ -6622,6 +6832,13 @@
               "string",
               "null"
             ]
+          },
+          "ssh_tunnel_secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -6648,6 +6865,13 @@
             ]
           },
           "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ssh_tunnel_secret_id": {
             "format": "uuid",
             "type": [
               "string",
@@ -6934,6 +7158,13 @@
               "string",
               "null"
             ]
+          },
+          "ssh_tunnel_secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -6985,6 +7216,17 @@
               "format": "uuid",
               "type": "string"
             },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "recipients": {
+            "items": {
+              "format": "email",
+              "type": "string"
+            },
+            "maxItems": 20,
             "type": [
               "array",
               "null"
@@ -7282,6 +7524,13 @@
               "string",
               "null"
             ]
+          },
+          "ssh_tunnel_secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -7362,6 +7611,45 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "UpdateWorkspaceSmtpSettingsRequest": {
+        "properties": {
+          "from_address": {
+            "format": "email",
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "port": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tls_mode": {
+            "$ref": "#/components/schemas/SmtpTlsMode"
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "host",
+          "port",
+          "tls_mode",
+          "from_address"
+        ],
         "type": "object"
       },
       "UpsertDocRequest": {
@@ -7447,6 +7735,133 @@
           "active",
           "active_sessions",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "WorkerActivityKind": {
+        "enum": [
+          "idle",
+          "probe",
+          "discovery",
+          "partition"
+        ],
+        "type": "string"
+      },
+      "WorkerFleetStatus": {
+        "enum": [
+          "healthy",
+          "degraded",
+          "offline"
+        ],
+        "type": "string"
+      },
+      "WorkerHealthStatus": {
+        "enum": [
+          "online",
+          "stale",
+          "offline"
+        ],
+        "type": "string"
+      },
+      "WorkerStatus": {
+        "properties": {
+          "active_job_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "activity_kind": {
+            "$ref": "#/components/schemas/WorkerActivityKind"
+          },
+          "first_seen_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "last_seen_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/WorkerHealthStatus"
+          },
+          "uptime_secs": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id",
+          "status",
+          "first_seen_at",
+          "last_seen_at",
+          "uptime_secs",
+          "activity_kind"
+        ],
+        "type": "object"
+      },
+      "WorkspaceSmtpSettings": {
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "from_address": {
+            "format": "email",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "port": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tls_mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SmtpTlsMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "configured"
         ],
         "type": "object"
       }
@@ -11436,7 +11851,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List configured outbound Slack and HTTPS webhook alert channels (notifications:manage)",
+        "summary": "List configured outbound Slack, HTTPS webhook, and email alert channels (notifications:manage)",
         "tags": [
           "notifications"
         ]
@@ -11522,7 +11937,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Create an outbound Slack or signed HTTPS webhook alert channel (notifications:manage)",
+        "summary": "Create an outbound Slack, signed HTTPS webhook, or email alert channel (notifications:manage)",
         "tags": [
           "notifications"
         ]
@@ -12015,6 +12430,404 @@
         "summary": "Manually replay a stored notification delivery against its target channel with fresh SSRF validation and record a new linked delivery (notifications:manage)",
         "tags": [
           "notifications"
+        ]
+      }
+    },
+    "/api/notifications/smtp": {
+      "delete": {
+        "operationId": "clearWorkspaceSmtpSettings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSmtpSettings"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Clear the workspace-level SMTP relay configuration (notifications:manage)",
+        "tags": [
+          "notifications"
+        ]
+      },
+      "get": {
+        "operationId": "getWorkspaceSmtpSettings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSmtpSettings"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get the workspace-level SMTP relay configuration for outbound email alert channels (notifications:manage)",
+        "tags": [
+          "notifications"
+        ]
+      },
+      "put": {
+        "operationId": "updateWorkspaceSmtpSettings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateWorkspaceSmtpSettingsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSmtpSettings"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Configure or update the workspace-level SMTP relay for outbound email alert channels (notifications:manage; keys:manage to attach or change an smtp_credential secret)",
+        "tags": [
+          "notifications"
+        ]
+      }
+    },
+    "/api/onboarding/sample-dataset": {
+      "delete": {
+        "operationId": "deleteSampleDataset",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteSampleDatasetResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Remove all synthetic sample dataset records while preserving user-created connections, sinks, snapshots, policies, and pipelines (connections:manage)",
+        "tags": [
+          "onboarding"
+        ]
+      },
+      "post": {
+        "operationId": "seedSampleDataset",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SeedSampleDatasetResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Idempotently seed a synthetic healthcare sample dataset (1 source, 1 sink, 1 snapshot, 4 tables, 5 masked classification suggestions; connections:manage)",
+        "tags": [
+          "onboarding"
         ]
       }
     },
@@ -17384,7 +18197,89 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Return active runtime storage mode and ephemeral-state flags",
+        "summary": "Return active runtime storage mode, ephemeral-state flags, and live worker fleet summary",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/api/system/workers": {
+      "get": {
+        "operationId": "listSystemWorkers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/WorkerStatus"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List passively tracked unbak-worker instances with health state, uptime, and active lease metadata",
         "tags": [
           "system"
         ]

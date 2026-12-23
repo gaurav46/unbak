@@ -16,11 +16,103 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::Result;
 use crate::events::{EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind};
-use crate::models::ScheduledTickOutcome;
+use crate::models::{ScheduledTickOutcome, WorkerFleetTransition};
 use crate::store::MetadataStore;
 
 /// Default tick interval for the in-process pipeline cron scheduler (`15 s`).
 pub const DEFAULT_SCHEDULER_TICK_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Default sweep interval for passive worker liveness transition detection (`5 s`).
+pub const DEFAULT_WORKER_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Publish a single `worker_fleet_updated` WebSocket event for a discrete worker state transition.
+pub fn publish_worker_fleet_transition(events: &EventHub, transition: &WorkerFleetTransition) {
+    let (worker_id, summary, severity) = match transition {
+        WorkerFleetTransition::Joined { worker_id } => (
+            worker_id.as_str(),
+            format!("Worker \"{worker_id}\" is online"),
+            EventSeverity::Success,
+        ),
+        WorkerFleetTransition::BecameStale { worker_id } => (
+            worker_id.as_str(),
+            format!("Worker \"{worker_id}\" heartbeat is stale (>15s)"),
+            EventSeverity::Warning,
+        ),
+        WorkerFleetTransition::WentOffline { worker_id } => (
+            worker_id.as_str(),
+            format!("Worker \"{worker_id}\" went offline (>60s)"),
+            EventSeverity::Warning,
+        ),
+        WorkerFleetTransition::Recovered { worker_id } => (
+            worker_id.as_str(),
+            format!("Worker \"{worker_id}\" recovered and is online"),
+            EventSeverity::Success,
+        ),
+    };
+
+    events.publish(RealtimeEventDraft {
+        kind: RealtimeEventKind::WorkerFleetUpdated,
+        actor_id: None,
+        actor_username: "system:worker-registry".to_owned(),
+        actor_role: "system:worker-registry".to_owned(),
+        resource_kind: "worker".to_owned(),
+        resource_id: worker_id.to_owned(),
+        parent_id: None,
+        route_context: None,
+        summary,
+        affected_user_ids: None,
+        severity,
+    });
+}
+
+/// Reconcile passive worker liveness transitions at `now` and publish one `worker_fleet_updated`
+/// event per transition.
+pub async fn sweep_worker_fleet(
+    store: &dyn MetadataStore,
+    events: &EventHub,
+    now: Timestamp,
+) -> Result<Vec<WorkerFleetTransition>> {
+    let transitions = store.reconcile_worker_fleet(now).await?;
+    for transition in &transitions {
+        publish_worker_fleet_transition(events, transition);
+    }
+    Ok(transitions)
+}
+
+/// Spawn a lightweight background loop that reconciles worker liveness transitions every
+/// `sweep_interval` (default [`DEFAULT_WORKER_SWEEP_INTERVAL`]) and exits cleanly on shutdown.
+pub fn spawn_worker_fleet_sweeper(
+    store: Arc<dyn MetadataStore>,
+    events: EventHub,
+    shutdown: CancellationToken,
+    sweep_interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let effective_interval = if sweep_interval.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        sweep_interval
+    };
+
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(effective_interval);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => {
+                    tracing::info!("worker fleet sweeper stopping on shutdown");
+                    break;
+                }
+                _ = interval.tick() => {
+                    if let Err(err) = sweep_worker_fleet(store.as_ref(), &events, Timestamp::now()).await {
+                        tracing::warn!(error = %err, "worker fleet sweep failed");
+                    }
+                }
+            }
+        }
+    })
+}
 
 /// Publish real-time control-plane events for a batch of scheduled pipeline outcomes.
 pub fn publish_scheduled_tick_outcomes(events: &EventHub, outcomes: &[ScheduledTickOutcome]) {
@@ -173,6 +265,8 @@ pub async fn run_scheduler_tick(
     events: &EventHub,
     now: Timestamp,
 ) -> Result<Vec<ScheduledTickOutcome>> {
+    let _ = sweep_worker_fleet(store, events, now).await?;
+
     let reaped_discovery_jobs = store.reap_expired_pending_discovery_jobs(now).await?;
     for job in reaped_discovery_jobs {
         events.publish(RealtimeEventDraft {

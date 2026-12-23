@@ -383,7 +383,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await user.click(within(alexCard).getByRole('button', { name: /confirm delete/i }));
     const userDeletedStatus = await within(screen.getByRole('main')).findByRole('status');
     expect(userDeletedStatus).toHaveTextContent(/deleted user alex\.steward/i);
-    expect(userDeletedStatus).toHaveFocus();
+    await waitFor(() => expect(userDeletedStatus).toHaveFocus());
     expect(document.activeElement).not.toBe(document.body);
 
     // Switch to Roles & Permissions tab: verify aria-pressed on role list buttons,

@@ -957,6 +957,7 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
                 kind: "mssql_bak".to_owned(),
                 config: serde_json::json!({ "backup_path": "/tmp/synthetic-abort.bak" }),
                 secret_id: None,
+                ssh_tunnel_secret_id: None,
             },
         )
         .await
@@ -971,6 +972,7 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
                 config: serde_json::json!({ "url": "http://127.0.0.1:8123", "database": "test" }),
                 object_store_url: None,
                 secret_id: None,
+                ssh_tunnel_secret_id: None,
             },
         )
         .await
