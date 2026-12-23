@@ -2367,6 +2367,87 @@ pub struct PolicyColumnRule {
     pub preset_id: Option<Uuid>,
 }
 
+/// Parameterized conditional column override specification within a [`PolicyRowRule`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RowColumnOverrideSpec {
+    /// Replacement transformation action applied when the row predicate matches.
+    pub action: ColumnAction,
+    /// Optional logical key reference name (only for `tokenize`, `fake`, `date_shift`; never key bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Optional typed transform parameters overriding heuristic defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<TransformParams>,
+    /// Optional informational metadata recording which workspace preset was applied as a template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<Uuid>,
+}
+
+/// Conditional column override value in [`PolicyRowRule::column_overrides`].
+///
+/// Untagged union supporting both legacy bare [`ColumnAction`] strings (e.g. `"redact"`) and
+/// structured [`RowColumnOverrideSpec`] objects carrying `key_name`, `transform_params`, and
+/// `preset_id`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum RowColumnOverride {
+    /// Legacy bare action string without explicit key or transform parameters.
+    Action(ColumnAction),
+    /// Structured override with optional `key_name`, `transform_params`, and `preset_id`.
+    Detailed(Box<RowColumnOverrideSpec>),
+}
+
+impl RowColumnOverride {
+    /// Returns the replacement [`ColumnAction`] for this override.
+    #[must_use]
+    pub const fn action(&self) -> ColumnAction {
+        match self {
+            Self::Action(action) => *action,
+            Self::Detailed(spec) => spec.action,
+        }
+    }
+
+    /// Returns the optional logical key reference name, if configured.
+    #[must_use]
+    pub fn key_name(&self) -> Option<&str> {
+        match self {
+            Self::Action(_) => None,
+            Self::Detailed(spec) => spec.key_name.as_deref(),
+        }
+    }
+
+    /// Returns the optional typed [`TransformParams`], if configured.
+    #[must_use]
+    pub fn transform_params(&self) -> Option<&TransformParams> {
+        match self {
+            Self::Action(_) => None,
+            Self::Detailed(spec) => spec.transform_params.as_ref(),
+        }
+    }
+
+    /// Returns the optional workspace preset ID applied as a template, if recorded.
+    #[must_use]
+    pub fn preset_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Action(_) => None,
+            Self::Detailed(spec) => spec.preset_id,
+        }
+    }
+}
+
+impl From<ColumnAction> for RowColumnOverride {
+    fn from(action: ColumnAction) -> Self {
+        Self::Action(action)
+    }
+}
+
+impl From<RowColumnOverrideSpec> for RowColumnOverride {
+    fn from(spec: RowColumnOverrideSpec) -> Self {
+        Self::Detailed(Box::new(spec))
+    }
+}
+
 /// Row exclusion or conditional column rule.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyRowRule {
@@ -2374,9 +2455,9 @@ pub struct PolicyRowRule {
     pub exclude_when: Option<String>,
     /// Optional conditional predicate triggering column overrides.
     pub when: Option<String>,
-    /// Optional column action overrides when `when` matches.
+    /// Optional column action or parameterized overrides when `when` matches.
     #[serde(default)]
-    pub column_overrides: BTreeMap<String, ColumnAction>,
+    pub column_overrides: BTreeMap<String, RowColumnOverride>,
 }
 
 /// Table execution mode within a [`PolicyTableRule`].
@@ -2795,6 +2876,10 @@ pub struct PolicyPreviewRequest {
     /// Optional column name to restrict preview evaluation to a single column in `table_rule.columns`.
     #[serde(default)]
     pub column: Option<String>,
+    /// Optional 0-based index into `table_rule.rows` selecting a conditional row override to
+    /// evaluate against sample values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_rule_index: Option<usize>,
     /// Opt in to transforming stored unmasked catalog samples (requires `samples:unmask` and `reason`).
     #[serde(default)]
     pub use_unmasked: bool,

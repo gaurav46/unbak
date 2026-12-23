@@ -11,6 +11,8 @@ import type {
   PolicyExport,
   PolicyRowRule,
   PolicyTableRule,
+  RowColumnOverride,
+  RowColumnOverrideSpec,
   TransformParams,
 } from '../api/types';
 import {
@@ -36,7 +38,7 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
 ];
 
 export const POLICY_ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
-  (action) => action !== 'drop' && action !== 'json_mask' && action !== 'xml_mask',
+  (action) => action !== 'drop',
 );
 
 export const POLICY_CLASSIFICATION_LABELS: readonly ClassificationLabel[] = [
@@ -76,6 +78,12 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'target_type',
   'path_rules',
   'on_parse_error',
+]);
+const ALLOWED_ROW_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
+  'action',
+  'key_name',
+  'transform_params',
+  'preset_id',
 ]);
 const ALLOWED_PATH_RULE_KEYS: ReadonlySet<string> = new Set([
   'path',
@@ -499,15 +507,15 @@ function validateRowRule(
     };
   }
 
-  const columnOverrides: Record<string, ColumnAction> = {};
+  const columnOverrides: Record<string, RowColumnOverride> = {};
   if (raw.column_overrides !== undefined && raw.column_overrides !== null) {
     if (!isRecord(raw.column_overrides)) {
       return {
         ok: false,
-        error: `Invalid column_overrides at ${tableKey}.rows[${index}]: expected an object mapping column names to actions.`,
+        error: `Invalid column_overrides at ${tableKey}.rows[${index}]: expected an object mapping column names to actions or override specs.`,
       };
     }
-    for (const [colName, overrideAction] of Object.entries(raw.column_overrides)) {
+    for (const [colName, rawOverride] of Object.entries(raw.column_overrides)) {
       if (!isNonEmptyString(colName)) {
         return {
           ok: false,
@@ -521,19 +529,99 @@ function validateRowRule(
           error: `Unsafe key "${trimmedCol}" is not allowed in policy JSON.`,
         };
       }
-      if (typeof overrideAction !== 'string' || !COLUMN_ACTION_SET.has(overrideAction)) {
+      if (typeof rawOverride === 'string') {
+        if (!COLUMN_ACTION_SET.has(rawOverride)) {
+          return {
+            ok: false,
+            error: `Invalid row override action "${describeValue(rawOverride)}" for ${tableKey}.${trimmedCol}.`,
+          };
+        }
+        if (!ROW_OVERRIDE_ACTION_SET.has(rawOverride)) {
+          return {
+            ok: false,
+            error: `Row override on ${tableKey}.${trimmedCol} cannot use "drop"; use "null" instead.`,
+          };
+        }
+        if (rawOverride === 'json_mask' || rawOverride === 'xml_mask') {
+          return {
+            ok: false,
+            error: `Row override on ${tableKey}.${trimmedCol} with action "${rawOverride}" requires an override object with transform_params.path_rules.`,
+          };
+        }
+        columnOverrides[trimmedCol] = rawOverride as ColumnAction;
+      } else if (isRecord(rawOverride)) {
+        for (const key of Object.keys(rawOverride)) {
+          if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+            return {
+              ok: false,
+              error: `Unsafe key "${key}" is not allowed in policy JSON.`,
+            };
+          }
+          if (!ALLOWED_ROW_OVERRIDE_KEYS.has(key)) {
+            return {
+              ok: false,
+              error: `Unknown row override field "${key}" for ${tableKey}.${trimmedCol}.`,
+            };
+          }
+        }
+        if (typeof rawOverride.action !== 'string' || !COLUMN_ACTION_SET.has(rawOverride.action)) {
+          return {
+            ok: false,
+            error: `Invalid row override action "${describeValue(rawOverride.action)}" for ${tableKey}.${trimmedCol}.`,
+          };
+        }
+        if (!ROW_OVERRIDE_ACTION_SET.has(rawOverride.action)) {
+          return {
+            ok: false,
+            error: `Row override on ${tableKey}.${trimmedCol} cannot use "drop"; use "null" instead.`,
+          };
+        }
+        const action = rawOverride.action as ColumnAction;
+        if (!isOptionalNullableString(rawOverride.key_name)) {
+          return {
+            ok: false,
+            error: `Invalid key_name in row override for ${tableKey}.${trimmedCol}: expected a string or null.`,
+          };
+        }
+        if (!isOptionalNullableString(rawOverride.preset_id)) {
+          return {
+            ok: false,
+            error: `Invalid preset_id in row override for ${tableKey}.${trimmedCol}: expected a string or null.`,
+          };
+        }
+        const paramsRes = validateTransformParams(
+          rawOverride.transform_params,
+          `row override ${tableKey}.${trimmedCol}`,
+        );
+        if (!paramsRes.ok) {
+          return paramsRes;
+        }
+        if (
+          (action === 'json_mask' || action === 'xml_mask') &&
+          (!paramsRes.value?.path_rules || paramsRes.value.path_rules.length === 0)
+        ) {
+          return {
+            ok: false,
+            error: `Row override on ${tableKey}.${trimmedCol} with action "${action}" requires transform_params.path_rules with at least one path rule.`,
+          };
+        }
+        const spec: RowColumnOverrideSpec = {
+          action,
+          ...(rawOverride.key_name !== undefined && rawOverride.key_name !== null
+            ? { key_name: rawOverride.key_name }
+            : {}),
+          ...(paramsRes.value !== null ? { transform_params: paramsRes.value } : {}),
+          ...(rawOverride.preset_id !== undefined && rawOverride.preset_id !== null
+            ? { preset_id: rawOverride.preset_id }
+            : {}),
+        };
+        columnOverrides[trimmedCol] = spec;
+      } else {
         return {
           ok: false,
-          error: `Invalid row override action "${describeValue(overrideAction)}" for ${tableKey}.${trimmedCol}.`,
+          error: `Invalid row override action "${describeValue(rawOverride)}" for ${tableKey}.${trimmedCol}.`,
         };
       }
-      if (!ROW_OVERRIDE_ACTION_SET.has(overrideAction)) {
-        return {
-          ok: false,
-          error: `Row override on ${tableKey}.${trimmedCol} cannot use "drop"; use "null" instead.`,
-        };
-      }
-      columnOverrides[trimmedCol] = overrideAction as ColumnAction;
     }
   }
 

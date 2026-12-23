@@ -3725,6 +3725,13 @@
               "null"
             ]
           },
+          "row_rule_index": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "snapshot_id": {
             "format": "uuid",
             "type": [
@@ -3895,7 +3902,7 @@
         "properties": {
           "column_overrides": {
             "additionalProperties": {
-              "$ref": "#/components/schemas/ColumnAction"
+              "$ref": "#/components/schemas/RowColumnOverride"
             },
             "type": "object"
           },
@@ -5537,6 +5544,51 @@
         "required": [
           "kek_id",
           "reason"
+        ],
+        "type": "object"
+      },
+      "RowColumnOverride": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          {
+            "$ref": "#/components/schemas/RowColumnOverrideSpec"
+          }
+        ]
+      },
+      "RowColumnOverrideSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "preset_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action"
         ],
         "type": "object"
       },

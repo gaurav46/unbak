@@ -2751,6 +2751,7 @@ export interface components {
         PolicyPreviewRequest: {
             column?: string | null;
             reason?: string | null;
+            row_rule_index?: number | null;
             /** Format: uuid */
             snapshot_id?: string | null;
             table_rule: components["schemas"]["PolicyTableRule"];
@@ -2792,7 +2793,7 @@ export interface components {
         };
         PolicyRowRule: {
             column_overrides?: {
-                [key: string]: components["schemas"]["ColumnAction"];
+                [key: string]: components["schemas"]["RowColumnOverride"];
             };
             exclude_when?: string | null;
             when?: string | null;
@@ -3175,6 +3176,14 @@ export interface components {
         RotateSecretRequest: {
             kek_id: string;
             reason: string;
+        };
+        RowColumnOverride: components["schemas"]["ColumnAction"] | components["schemas"]["RowColumnOverrideSpec"];
+        RowColumnOverrideSpec: {
+            action: components["schemas"]["ColumnAction"];
+            key_name?: string | null;
+            /** Format: uuid */
+            preset_id?: string | null;
+            transform_params?: components["schemas"]["TransformParams"] | null;
         };
         RulePack: {
             description: string;

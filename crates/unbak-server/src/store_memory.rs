@@ -22898,6 +22898,7 @@ mod tests {
                 rows: Vec::new(),
             },
             column: Some("email".to_owned()),
+            row_rule_index: None,
             use_unmasked: false,
             reason: None,
         };
@@ -23337,6 +23338,7 @@ mod tests {
                 rows: Vec::new(),
             },
             column: Some("email".to_owned()),
+            row_rule_index: None,
             use_unmasked: false,
             reason: None,
         };

@@ -22,7 +22,8 @@ use unbak_deid::{
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
     ColumnPolicy, ColumnRule, EntityBinding, EntityType, EnvironmentTag, FakeKind, GeneralizeMode,
-    ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec, PolicyState, TablePolicy,
+    ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec, PolicyState, RowPredicate,
+    RowRule, TablePolicy,
 };
 use unbak_types::LogicalType;
 use uuid::Uuid;
@@ -32,7 +33,7 @@ use crate::models::{
     CatalogColumnDto, ClassificationLabel, ColumnAction, ColumnPreviewResult, MAX_PREVIEW_COLUMNS,
     MAX_PREVIEW_IDENTIFIER_BYTES, MAX_PREVIEW_REASON_BYTES, MAX_PREVIEW_SAMPLES, PathRuleParam,
     PolicyColumnRule, PolicyEnvironment, PolicyPreviewRequest, PolicyPreviewResponse,
-    PolicyTableRule, PreviewSamplePair, PreviewSampleSource, TransformParams,
+    PolicyTableRule, PreviewSamplePair, PreviewSampleSource, RowColumnOverride, TransformParams,
 };
 
 /// Default ephemeral key reference name when a keyed action has no explicit `key_name`.
@@ -246,6 +247,44 @@ pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
         }
     }
 
+    if let Some(idx) = req.row_rule_index
+        && idx >= table_rule.rows.len()
+    {
+        return Err(ServerError::Validation(format!(
+            "row_rule_index {idx} is out of bounds for table_rule.rows (len {})",
+            table_rule.rows.len()
+        )));
+    }
+
+    for (row_idx, row_rule) in table_rule.rows.iter().enumerate() {
+        for (col_name, override_spec) in &row_rule.column_overrides {
+            check_identifier_len("row override column", col_name)?;
+            if let Some(kn) = override_spec.key_name() {
+                check_identifier_len("row override key_name", kn)?;
+            }
+            if let Some(params) = override_spec.transform_params() {
+                crate::store::validate_transform_params(
+                    override_spec.action(),
+                    params,
+                    None,
+                    None,
+                    &format!("row rule #{row_idx} override `{col_name}`"),
+                )?;
+            } else if matches!(
+                override_spec.action(),
+                ColumnAction::JsonMask | ColumnAction::XmlMask
+            ) {
+                crate::store::validate_transform_params(
+                    override_spec.action(),
+                    &TransformParams::default(),
+                    None,
+                    None,
+                    &format!("row rule #{row_idx} override `{col_name}`"),
+                )?;
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -275,7 +314,11 @@ pub fn execute_policy_preview(
 
     for col_rule in target_columns {
         results.push(preview_single_column(
-            ctx, table_rule, &table_ref, col_rule,
+            ctx,
+            table_rule,
+            &table_ref,
+            col_rule,
+            req.row_rule_index,
         )?);
     }
 
@@ -294,6 +337,7 @@ fn preview_single_column(
     table_rule: &PolicyTableRule,
     table_ref: &str,
     col_rule: &PolicyColumnRule,
+    row_rule_index: Option<usize>,
 ) -> Result<ColumnPreviewResult> {
     let catalog_col = ctx.catalog_columns.get(&col_rule.column);
     let raw_logical_type = catalog_col
@@ -329,8 +373,12 @@ fn preview_single_column(
         ));
     }
 
-    let (effective_key_name, used_fallback_key) = effective_key_name_for_action(col_rule);
-    if used_fallback_key {
+    let active_override: Option<&RowColumnOverride> = row_rule_index
+        .and_then(|idx| table_rule.rows.get(idx))
+        .and_then(|rr| rr.column_overrides.get(&col_rule.column));
+
+    let (base_key_name, used_fallback_key) = effective_key_name_for_action(col_rule);
+    if used_fallback_key && active_override.is_none() {
         warnings.push(format!(
             "Action `{}` on `{table_ref}.{}` has no `key_name`; previewing with ephemeral fallback key `{DEFAULT_PREVIEW_KEY_NAME}`",
             col_rule.action.as_str(),
@@ -342,8 +390,31 @@ fn preview_single_column(
         col_rule,
         &logical_type,
         &entity_type,
-        effective_key_name.as_deref(),
+        base_key_name.as_deref(),
     );
+
+    let (effective_action, effective_key_name, effective_rule) = if let Some(ov) = active_override {
+        let (ov_key_name, ov_used_fallback) =
+            effective_key_name_for_parts(ov.action(), ov.key_name());
+        if ov_used_fallback {
+            warnings.push(format!(
+                "Conditional override `{}` on `{table_ref}.{}` has no `key_name`; previewing with ephemeral fallback key `{DEFAULT_PREVIEW_KEY_NAME}`",
+                ov.action().as_str(),
+                col_rule.column,
+            ));
+        }
+        let ov_rule = to_policy_rule_from_parts(
+            ov.action(),
+            ov.transform_params(),
+            &col_rule.column,
+            &logical_type,
+            &entity_type,
+            ov_key_name.as_deref(),
+        );
+        (ov.action(), ov_key_name, ov_rule)
+    } else {
+        (col_rule.action, base_key_name, compiler_rule.clone())
+    };
 
     // Run PolicyCompiler::compile_preview to surface real compiler validation warnings.
     collect_compiler_warnings(
@@ -353,13 +424,14 @@ fn preview_single_column(
         &logical_type,
         effective_classification,
         &compiler_rule,
+        row_rule_index,
         &mut warnings,
     );
 
     if let ColumnRule::Fake {
         link_group: Some(ref group),
         ..
-    } = compiler_rule
+    } = effective_rule
     {
         for sibling in &table_rule.columns {
             if sibling.column == col_rule.column || sibling.action != ColumnAction::Fake {
@@ -406,7 +478,7 @@ fn preview_single_column(
         ),
         _ => (
             PreviewSampleSource::Synthetic,
-            match col_rule.action {
+            match effective_action {
                 ColumnAction::JsonMask => synthesize_json_preview_samples(),
                 ColumnAction::XmlMask => synthesize_xml_preview_samples(),
                 _ => synthesize_preview_samples(
@@ -418,7 +490,7 @@ fn preview_single_column(
         ),
     };
 
-    let samples = if col_rule.action == ColumnAction::Drop {
+    let samples = if effective_action == ColumnAction::Drop {
         raw_inputs
             .into_iter()
             .map(|input| PreviewSamplePair {
@@ -433,7 +505,7 @@ fn preview_single_column(
             &col_rule.column,
             &logical_type,
             &entity_type,
-            &compiler_rule,
+            &effective_rule,
             effective_key_name.as_deref(),
             &raw_inputs,
             &mut warnings,
@@ -442,25 +514,24 @@ fn preview_single_column(
 
     Ok(ColumnPreviewResult {
         column: col_rule.column.clone(),
-        action: col_rule.action,
+        action: effective_action,
         classification: effective_classification,
         logical_type: raw_logical_type.to_owned(),
         key_name: effective_key_name,
         sample_source,
         samples,
-        dropped: col_rule.action == ColumnAction::Drop,
+        dropped: effective_action == ColumnAction::Drop,
         warnings,
     })
 }
 
-fn effective_key_name_for_action(col_rule: &PolicyColumnRule) -> (Option<String>, bool) {
-    match col_rule.action {
+fn effective_key_name_for_parts(
+    action: ColumnAction,
+    key_name: Option<&str>,
+) -> (Option<String>, bool) {
+    match action {
         ColumnAction::Tokenize | ColumnAction::Fake | ColumnAction::DateShift => {
-            let trimmed = col_rule
-                .key_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let trimmed = key_name.map(str::trim).filter(|s| !s.is_empty());
             match trimmed {
                 Some(name) => (Some(name.to_owned()), false),
                 None => (Some(DEFAULT_PREVIEW_KEY_NAME.to_owned()), true),
@@ -468,6 +539,10 @@ fn effective_key_name_for_action(col_rule: &PolicyColumnRule) -> (Option<String>
         }
         _ => (None, false),
     }
+}
+
+fn effective_key_name_for_action(col_rule: &PolicyColumnRule) -> (Option<String>, bool) {
+    effective_key_name_for_parts(col_rule.action, col_rule.key_name.as_deref())
 }
 
 fn resolve_entity_type(col_rule: &PolicyColumnRule, table_rule: &PolicyTableRule) -> EntityType {
@@ -633,8 +708,10 @@ fn to_policy_path_rule(sub: &PathRuleParam, entity_type: &EntityType) -> PathMas
     }
 }
 
-fn to_policy_column_rule(
-    col_rule: &PolicyColumnRule,
+fn to_policy_rule_from_parts(
+    action: ColumnAction,
+    params: Option<&TransformParams>,
+    column: &str,
     logical_type: &LogicalType,
     entity_type: &EntityType,
     effective_key_name: Option<&str>,
@@ -642,8 +719,7 @@ fn to_policy_column_rule(
     let key_ref = effective_key_name
         .unwrap_or(DEFAULT_PREVIEW_KEY_NAME)
         .to_owned();
-    let params = col_rule.transform_params.as_ref();
-    match col_rule.action {
+    match action {
         ColumnAction::JsonMask => ColumnRule::JsonMask {
             path_rules: params
                 .and_then(|p| p.path_rules.as_ref())
@@ -672,17 +748,27 @@ fn to_policy_column_rule(
                 .and_then(|p| p.on_parse_error)
                 .unwrap_or(ParseErrorFallback::Null),
         },
-        action => to_policy_scalar_rule(
-            action,
-            params,
-            &col_rule.column,
-            logical_type,
-            entity_type,
-            key_ref,
-        ),
+        scalar => to_policy_scalar_rule(scalar, params, column, logical_type, entity_type, key_ref),
     }
 }
 
+fn to_policy_column_rule(
+    col_rule: &PolicyColumnRule,
+    logical_type: &LogicalType,
+    entity_type: &EntityType,
+    effective_key_name: Option<&str>,
+) -> ColumnRule {
+    to_policy_rule_from_parts(
+        col_rule.action,
+        col_rule.transform_params.as_ref(),
+        &col_rule.column,
+        logical_type,
+        entity_type,
+        effective_key_name,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_compiler_warnings(
     ctx: &PolicyPreviewContext,
     table_rule: &PolicyTableRule,
@@ -690,9 +776,11 @@ fn collect_compiler_warnings(
     logical_type: &LogicalType,
     effective_classification: Option<ClassificationLabel>,
     compiler_rule: &ColumnRule,
+    row_rule_index: Option<usize>,
     warnings: &mut Vec<String>,
 ) {
     let table_id = TableId::new(&table_rule.schema_name, &table_rule.table_name);
+    let mut seen_meta = BTreeSet::new();
     let mut columns_meta = vec![ColumnMeta {
         name: col_rule.column.clone(),
         logical_type: logical_type.clone(),
@@ -712,6 +800,36 @@ fn collect_compiler_warnings(
             .is_some_and(|c| c.is_primary_key),
         ordinal: 0,
     }];
+    seen_meta.insert(col_rule.column.clone());
+
+    for (cat_name, cat_col) in &ctx.catalog_columns {
+        if seen_meta.insert(cat_name.clone()) {
+            let (cat_type, _) = parse_logical_type(&cat_col.logical_type);
+            let ordinal = u32::try_from(columns_meta.len()).unwrap_or(u32::MAX);
+            columns_meta.push(ColumnMeta {
+                name: cat_name.clone(),
+                logical_type: cat_type,
+                native_type: unbak_types::NativeType::new(cat_col.native_type.as_str()),
+                nullable: cat_col.nullable,
+                is_primary_key: cat_col.is_primary_key,
+                ordinal,
+            });
+        }
+    }
+
+    for other_col in &table_rule.columns {
+        if seen_meta.insert(other_col.column.clone()) {
+            let ordinal = u32::try_from(columns_meta.len()).unwrap_or(u32::MAX);
+            columns_meta.push(ColumnMeta {
+                name: other_col.column.clone(),
+                logical_type: LogicalType::Utf8,
+                native_type: unbak_types::NativeType::new("varchar"),
+                nullable: true,
+                is_primary_key: false,
+                ordinal,
+            });
+        }
+    }
 
     // Include entity_key_column in synthetic TableMeta when configured so PolicyCompiler can resolve it.
     let entity_binding = match (
@@ -727,12 +845,13 @@ fn collect_compiler_warnings(
             .filter(|s| !s.is_empty()),
     ) {
         (Some(etype), Some(ekey)) => {
-            if ekey != col_rule.column {
+            if seen_meta.insert(ekey.to_owned()) {
                 let (ekey_type, _) = ctx
                     .catalog_columns
                     .get(ekey)
                     .map(|c| parse_logical_type(&c.logical_type))
                     .unwrap_or((LogicalType::Utf8, None));
+                let ordinal = u32::try_from(columns_meta.len()).unwrap_or(u32::MAX);
                 columns_meta.push(ColumnMeta {
                     name: ekey.to_owned(),
                     logical_type: ekey_type,
@@ -744,7 +863,7 @@ fn collect_compiler_warnings(
                     ),
                     nullable: false,
                     is_primary_key: true,
-                    ordinal: 1,
+                    ordinal,
                 });
             }
             EntityType::custom(etype)
@@ -769,8 +888,143 @@ fn collect_compiler_warnings(
     };
 
     let mut classifications = BTreeMap::new();
+    const MAX_PREVIEW_POLICY_COLUMNS_PREALLOC: usize = 256;
+    let mut policy_columns = Vec::with_capacity(
+        table_rule
+            .columns
+            .len()
+            .clamp(1, MAX_PREVIEW_POLICY_COLUMNS_PREALLOC),
+    );
+    let mut included_policy_cols = BTreeSet::new();
+
     if let Some(label) = effective_classification {
         classifications.insert(col_rule.column.clone(), label);
+    }
+    policy_columns.push(ColumnPolicy {
+        name: col_rule.column.clone(),
+        rule: compiler_rule.clone(),
+        entity_override: col_rule
+            .entity_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| EntityType::custom(s).ok()),
+    });
+    included_policy_cols.insert(col_rule.column.as_str());
+
+    for other_col in &table_rule.columns {
+        if !included_policy_cols.insert(other_col.column.as_str()) {
+            continue;
+        }
+        let other_type = ctx
+            .catalog_columns
+            .get(&other_col.column)
+            .map(|c| parse_logical_type(&c.logical_type).0)
+            .unwrap_or(LogicalType::Utf8);
+        let other_entity = resolve_entity_type(other_col, table_rule);
+        let (other_key, _) = effective_key_name_for_action(other_col);
+        let other_rule =
+            to_policy_column_rule(other_col, &other_type, &other_entity, other_key.as_deref());
+        let other_cat_label = ctx.catalog_classifications.get(&other_col.column).copied();
+        let other_eff_label = if ctx.environment == PolicyEnvironment::LowerEnv {
+            other_cat_label.or(other_col.classification)
+        } else {
+            other_col.classification.or(other_cat_label)
+        };
+        if let Some(label) = other_eff_label {
+            classifications.insert(other_col.column.clone(), label);
+        }
+        policy_columns.push(ColumnPolicy {
+            name: other_col.column.clone(),
+            rule: other_rule,
+            entity_override: other_col
+                .entity_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| EntityType::custom(s).ok()),
+        });
+    }
+
+    let mut compiled_row_rules = Vec::new();
+    for (idx, rr) in table_rule.rows.iter().enumerate() {
+        let is_selected_row = row_rule_index == Some(idx);
+        if let Some(excl) = rr
+            .exclude_when
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && (is_selected_row || !ctx.catalog_columns.is_empty())
+        {
+            match RowPredicate::parse(excl) {
+                Ok(pred) => compiled_row_rules.push(RowRule::ExcludeWhen(pred)),
+                Err(err) => warnings.push(format!(
+                    "Row rule #{} invalid `exclude_when` predicate: {err}",
+                    idx + 1
+                )),
+            }
+        }
+
+        let has_when = rr
+            .when
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let targets_current_col = rr.column_overrides.contains_key(&col_rule.column);
+        if (is_selected_row || targets_current_col) && (has_when || !rr.column_overrides.is_empty())
+        {
+            let Some(when_str) = rr.when.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                warnings.push(format!(
+                    "Row rule #{} conditional override is missing a `when` predicate",
+                    idx + 1
+                ));
+                continue;
+            };
+            let pred = match RowPredicate::parse(when_str) {
+                Ok(pred) => pred,
+                Err(err) => {
+                    warnings.push(format!(
+                        "Row rule #{} invalid `when` predicate: {err}",
+                        idx + 1
+                    ));
+                    continue;
+                }
+            };
+            for (ov_col, ov_spec) in &rr.column_overrides {
+                if !is_selected_row && ov_col != &col_rule.column {
+                    continue;
+                }
+                let target_col_rule = table_rule
+                    .columns
+                    .iter()
+                    .find(|c| c.column == *ov_col)
+                    .unwrap_or(col_rule);
+                let ov_type = if ov_col == &col_rule.column {
+                    logical_type.clone()
+                } else {
+                    ctx.catalog_columns
+                        .get(ov_col)
+                        .map(|c| parse_logical_type(&c.logical_type).0)
+                        .unwrap_or(LogicalType::Utf8)
+                };
+                let ov_entity = resolve_entity_type(target_col_rule, table_rule);
+                let (ov_key, _) =
+                    effective_key_name_for_parts(ov_spec.action(), ov_spec.key_name());
+                let ov_rule = to_policy_rule_from_parts(
+                    ov_spec.action(),
+                    ov_spec.transform_params(),
+                    ov_col,
+                    &ov_type,
+                    &ov_entity,
+                    ov_key.as_deref(),
+                );
+                compiled_row_rules.push(RowRule::ConditionalColumn {
+                    when: pred.clone(),
+                    column: ov_col.clone(),
+                    rule: ov_rule,
+                });
+            }
+        }
     }
 
     let env = match ctx.environment {
@@ -792,17 +1046,8 @@ fn collect_compiler_warnings(
             table: table_id,
             entity_binding,
             extra_entity_keys: BTreeMap::new(),
-            columns: vec![ColumnPolicy {
-                name: col_rule.column.clone(),
-                rule: compiler_rule.clone(),
-                entity_override: col_rule
-                    .entity_type
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .and_then(|s| EntityType::custom(s).ok()),
-            }],
-            row_rules: Vec::new(),
+            columns: policy_columns,
+            row_rules: compiled_row_rules,
         }],
     };
 
@@ -1695,6 +1940,7 @@ mod tests {
                 rows: Vec::new(),
             },
             column: Some("mrn".to_owned()),
+            row_rule_index: None,
             use_unmasked: false,
             reason: None,
         };
@@ -1800,6 +2046,7 @@ mod tests {
                     rows: Vec::new(),
                 },
                 column: Some(col_name.to_owned()),
+                row_rule_index: None,
                 use_unmasked: false,
                 reason: None,
             };
@@ -1860,6 +2107,7 @@ mod tests {
                 rows: Vec::new(),
             },
             column: Some("mrn".to_owned()),
+            row_rule_index: None,
             use_unmasked: false,
             reason: None,
         };
@@ -1906,6 +2154,7 @@ mod tests {
                 rows: Vec::new(),
             },
             column: Some("mrn".to_owned()),
+            row_rule_index: None,
             use_unmasked: false,
             reason: None,
         };
@@ -1938,6 +2187,7 @@ mod tests {
                 rows: Vec::new(),
             },
             column: Some("mrn".to_owned()),
+            row_rule_index: None,
             use_unmasked: false,
             reason: None,
         };
@@ -1988,6 +2238,7 @@ mod tests {
                     rows: Vec::new(),
                 },
                 column: Some(col_name.to_owned()),
+                row_rule_index: None,
                 use_unmasked: false,
                 reason: None,
             };
@@ -2058,6 +2309,7 @@ mod tests {
                 rows: Vec::new(),
             },
             column: None,
+            row_rule_index: None,
             use_unmasked: false,
             reason: None,
         };
@@ -2076,6 +2328,7 @@ mod tests {
                 rows: Vec::new(),
             },
             column: None,
+            row_rule_index: None,
             use_unmasked: false,
             reason: None,
         };
@@ -2094,6 +2347,7 @@ mod tests {
                 rows: Vec::new(),
             },
             column: None,
+            row_rule_index: None,
             use_unmasked: false,
             reason: None,
         };
@@ -2112,6 +2366,7 @@ mod tests {
                 rows: Vec::new(),
             },
             column: Some("mrn".to_owned()),
+            row_rule_index: None,
             use_unmasked: true,
             reason: Some("a".repeat(MAX_PREVIEW_REASON_BYTES + 1)),
         };
@@ -2163,6 +2418,7 @@ mod tests {
                 rows: Vec::new(),
             },
             column: None,
+            row_rule_index: None,
             use_unmasked: false,
             reason: None,
         };
@@ -2244,6 +2500,7 @@ mod tests {
                 rows: Vec::new(),
             },
             column: Some("clinical_payload".to_owned()),
+            row_rule_index: None,
             use_unmasked: false,
             reason: None,
         };
@@ -2294,6 +2551,7 @@ mod tests {
                 rows: Vec::new(),
             },
             column: Some("cda_document".to_owned()),
+            row_rule_index: None,
             use_unmasked: false,
             reason: None,
         };
@@ -2310,5 +2568,116 @@ mod tests {
             xml_out.contains("<encounter_id>ENC-4012</encounter_id>"),
             "got: {xml_out}"
         );
+    }
+
+    #[test]
+    fn conditional_row_override_preview_compiles_rows_and_transforms_samples() {
+        use crate::models::{PolicyRowRule, RowColumnOverride, RowColumnOverrideSpec};
+
+        let ctx = sample_context(PolicyEnvironment::LowerEnv);
+
+        // 1. Valid conditional override with redact(keep_last=0, mask_char='#') previews
+        //    fully masked output and compiles cleanly with zero warnings.
+        let valid_req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "mrn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Tokenize,
+                        entity_type: None,
+                        key_name: Some("patient-mrn-key".to_owned()),
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                    PolicyColumnRule {
+                        column: "zip_code".to_owned(),
+                        classification: Some(ClassificationLabel::PhiQuasi),
+                        action: ColumnAction::Generalize,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                ],
+                rows: vec![PolicyRowRule {
+                    exclude_when: None,
+                    when: Some("zip_code = '94107'".to_owned()),
+                    column_overrides: BTreeMap::from([(
+                        "mrn".to_owned(),
+                        RowColumnOverride::from(RowColumnOverrideSpec {
+                            action: ColumnAction::Redact,
+                            key_name: None,
+                            transform_params: Some(TransformParams {
+                                mask_char: Some("#".to_owned()),
+                                keep_last: Some(0),
+                                ..Default::default()
+                            }),
+                            preset_id: None,
+                        }),
+                    )]),
+                }],
+            },
+            column: Some("mrn".to_owned()),
+            row_rule_index: Some(0),
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let valid_resp = execute_policy_preview(&valid_req, &ctx).expect("preview succeeds");
+        assert_eq!(valid_resp.columns.len(), 1);
+        let col = &valid_resp.columns[0];
+        assert_eq!(col.action, ColumnAction::Redact);
+        assert!(col.warnings.is_empty(), "warnings: {:?}", col.warnings);
+        assert!(!col.samples.is_empty());
+        for pair in &col.samples {
+            let out = pair.output.as_deref().expect("redacted output");
+            assert!(
+                out.contains('#') && !out.chars().any(char::is_alphanumeric),
+                "expected all alphanumeric chars masked with '#' for keep_last=0, got: {out}"
+            );
+        }
+
+        // 2. Invalid conditional override in lower-env (`keep` on `phi.direct`) surfaces a
+        //    PolicyCompiler warning instead of silently passing.
+        let mut forbidden_req = valid_req.clone();
+        forbidden_req.table_rule.rows[0].column_overrides.insert(
+            "mrn".to_owned(),
+            RowColumnOverride::from(ColumnAction::Keep),
+        );
+        let forbidden_resp =
+            execute_policy_preview(&forbidden_req, &ctx).expect("preview returns warnings");
+        assert!(
+            !forbidden_resp.columns[0].warnings.is_empty(),
+            "expected compiler warning for forbidden lower-env keep override"
+        );
+
+        // 3. Invalid predicate syntax surfaces a warning.
+        let mut bad_pred_req = valid_req.clone();
+        bad_pred_req.table_rule.rows[0].when = Some("zip_code === ???".to_owned());
+        let bad_pred_resp =
+            execute_policy_preview(&bad_pred_req, &ctx).expect("preview returns predicate warning");
+        assert!(
+            bad_pred_resp.columns[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("invalid `when` predicate")),
+            "expected invalid predicate warning, got: {:?}",
+            bad_pred_resp.columns[0].warnings
+        );
+
+        // 4. Out-of-bounds row_rule_index is rejected at request validation.
+        let mut oob_req = valid_req;
+        oob_req.row_rule_index = Some(5);
+        assert!(matches!(
+            execute_policy_preview(&oob_req, &ctx),
+            Err(ServerError::Validation(_))
+        ));
     }
 }
