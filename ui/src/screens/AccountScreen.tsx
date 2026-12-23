@@ -148,8 +148,12 @@ function ServerUrlField({
   warningId,
   errorId,
 }: ServerUrlFieldProps) {
+  const defaultClasses =
+    className && /\bmin-w-/.test(className) ? 'max-w-full' : 'min-w-0 max-w-full';
+  const rootClassName = className ? `${defaultClasses} ${className}` : defaultClasses;
+
   return (
-    <div className={className}>
+    <div className={rootClassName}>
       <label
         htmlFor={inputId}
         className={`block text-xs font-medium mb-1 ${
@@ -853,7 +857,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
           <button
             type="button"
             aria-expanded={permissionsExpanded}
-            aria-controls={permissionsListId}
+            aria-controls={permissionsExpanded ? permissionsListId : undefined}
             onClick={() => setPermissionsExpanded((open) => !open)}
             className="w-full flex items-center justify-between gap-2 text-left text-xs font-medium text-on-surface-variant hover:text-on-surface transition-colors"
           >
@@ -1266,7 +1270,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                   }`}
                 >
                   <ServerUrlField
-                    className="flex-1 min-w-[240px]"
+                    className="flex-1 min-w-[min(240px,100%)] max-w-full"
                     value={serverUrl}
                     onChange={(nextValue) => {
                       setServerUrl(nextValue);

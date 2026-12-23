@@ -235,20 +235,23 @@ test.describe('ModalDialog keyboard focus trap and restoration', () => {
 
     const drawer = page.getByRole('dialog', { name: /column preview/i });
     await expect(drawer).toBeVisible();
-    const unmaskTrigger = drawer.getByRole('button', { name: /preview unmasked/i });
+    const unmaskSection = drawer.getByRole('region', { name: /audited unmasked preview/i });
+    const unmaskTrigger = unmaskSection.locator('button[aria-expanded]');
+    await expect(unmaskTrigger).toHaveAccessibleName(/preview unmasked/i);
     await expect(unmaskTrigger).toHaveAttribute('aria-expanded', 'false');
+    await expect(unmaskTrigger).not.toHaveAttribute('aria-controls');
+
+    await unmaskTrigger.click();
+    await expect(unmaskTrigger).toHaveAttribute('aria-expanded', 'true');
     const unmaskPanelId = await unmaskTrigger.getAttribute('aria-controls');
     expect(unmaskPanelId).toBeTruthy();
-
-    const triggerByControls = drawer.locator(`button[aria-controls="${unmaskPanelId}"]`);
-    await unmaskTrigger.click();
-    await expect(triggerByControls).toHaveAttribute('aria-expanded', 'true');
     await expect(page.locator(`#${unmaskPanelId}`)).toBeVisible();
 
-    // Escape closes only the unmask disclosure and keeps the drawer open.
+    // Escape closes only the unmask disclosure, omits aria-controls, and keeps the drawer open.
     await page.keyboard.press('Escape');
     await expect(drawer).toBeVisible();
-    await expect(triggerByControls).toHaveAttribute('aria-expanded', 'false');
+    await expect(unmaskTrigger).toHaveAttribute('aria-expanded', 'false');
+    await expect(unmaskTrigger).not.toHaveAttribute('aria-controls');
     await expect(unmaskTrigger).toBeFocused();
   });
 });

@@ -212,7 +212,7 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
               <button
                 type="button"
                 aria-expanded={securityDetailsOpen}
-                aria-controls="login-security-details"
+                aria-controls={securityDetailsOpen ? 'login-security-details' : undefined}
                 onClick={() => setSecurityDetailsOpen((prev) => !prev)}
                 className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100"
               >

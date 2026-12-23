@@ -166,12 +166,13 @@ describe('ColumnPreviewDrawer', () => {
     const trigger = within(unmaskSection).getByRole('button', { name: /preview unmasked/i });
 
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
-    const panelId = trigger.getAttribute('aria-controls');
-    expect(panelId).toBeTruthy();
+    expect(trigger).not.toHaveAttribute('aria-controls');
 
     // Opening focuses the Business reason input inside the controlled panel.
     await user.click(trigger);
     expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    const panelId = trigger.getAttribute('aria-controls');
+    expect(panelId).toBeTruthy();
     const reasonInput = within(unmaskSection).getByRole('textbox', { name: 'Business reason' });
     expect(document.getElementById(panelId!)).toContainElement(reasonInput);
     expect(reasonInput).toHaveFocus();
@@ -181,6 +182,7 @@ describe('ColumnPreviewDrawer', () => {
     expect(onClose).not.toHaveBeenCalled();
     expect(within(unmaskSection).queryByRole('textbox', { name: 'Business reason' })).toBeNull();
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).not.toHaveAttribute('aria-controls');
     expect(trigger).toHaveFocus();
 
     // Re-opening and clicking Cancel restores focus to the trigger.

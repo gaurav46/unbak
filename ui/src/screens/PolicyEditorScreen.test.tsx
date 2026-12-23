@@ -648,15 +648,19 @@ describe('PolicyEditorScreen', () => {
 
     const newPolicyBtn = await screen.findByRole('button', { name: /new policy/i });
     expect(newPolicyBtn).toHaveAttribute('aria-expanded', 'false');
-    expect(newPolicyBtn.getAttribute('aria-controls')).toBeTruthy();
+    expect(newPolicyBtn).not.toHaveAttribute('aria-controls');
 
     await user.click(newPolicyBtn);
     expect(newPolicyBtn).toHaveAttribute('aria-expanded', 'true');
+    const newPolicyPanelId = newPolicyBtn.getAttribute('aria-controls');
+    expect(newPolicyPanelId).toBeTruthy();
+    expect(document.getElementById(newPolicyPanelId!)).not.toBeNull();
     const form = screen.getByRole('form', { name: /create policy/i });
     expect(within(form).getByLabelText(/^name$/i)).toHaveFocus();
 
     await user.keyboard('{Escape}');
     expect(newPolicyBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(newPolicyBtn).not.toHaveAttribute('aria-controls');
     expect(newPolicyBtn).toHaveFocus();
 
     await user.click(newPolicyBtn);

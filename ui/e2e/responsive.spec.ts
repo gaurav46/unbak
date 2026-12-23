@@ -368,4 +368,87 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
       .click();
     await assertHeaderHeadingReflow('Account Settings');
   });
+
+  test('320x640 reflow on /account (alex.steward): REST-only token banner ServerUrlField fits without clipping', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 320, height: 640 });
+    await page.goto('/');
+
+    await page.getByLabel('Username').fill('alex.steward');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: /^sign in$/i }).click();
+    await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(
+      'alex.steward',
+    );
+
+    await page.getByRole('button', { name: /account and theme menu for alex\.steward/i }).click();
+    await page
+      .locator('#mobile-user-menu')
+      .getByRole('link', { name: /account & api tokens/i })
+      .click();
+    await expect(page.getByRole('heading', { name: 'Account Settings', level: 1 })).toBeVisible();
+    await page.waitForLoadState('networkidle');
+
+    await page
+      .getByRole('button', { name: /create api token/i })
+      .first()
+      .click();
+    const dialog = page.getByRole('dialog', { name: /create personal api token/i });
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel(/token name/i).fill('rest-reflow-check');
+    await dialog.getByRole('button', { name: /^create token$/i }).click();
+
+    const banner = page.getByTestId('one-time-token-banner');
+    await expect(banner).toBeVisible();
+    await assertNoHorizontalOverflow(page, '320x640 /account token reveal (alex.steward)');
+
+    const serverUrlInput = banner.getByLabel(/server url/i);
+    await expect(serverUrlInput).toBeVisible();
+    const serverUrlWrapper = serverUrlInput.locator('..');
+    const serverUrlParent = serverUrlWrapper.locator('..');
+    const copyCurlButton = banner.getByRole('button', { name: /^copy curl example$/i });
+    await expect(copyCurlButton).toBeVisible();
+
+    const [bannerBox, parentBox, wrapperBox, inputBox, copyCurlBox] = await Promise.all([
+      banner.boundingBox(),
+      serverUrlParent.boundingBox(),
+      serverUrlWrapper.boundingBox(),
+      serverUrlInput.boundingBox(),
+      copyCurlButton.boundingBox(),
+    ]);
+
+    expect(bannerBox, 'Token banner should have a bounding box').not.toBeNull();
+    expect(parentBox, 'ServerUrlField parent should have a bounding box').not.toBeNull();
+    expect(wrapperBox, 'ServerUrlField wrapper should have a bounding box').not.toBeNull();
+    expect(inputBox, 'Server URL input should have a bounding box').not.toBeNull();
+    expect(copyCurlBox, 'Copy curl button should have a bounding box').not.toBeNull();
+
+    // Verify bounding-box containment inside the parent container and card because
+    // overflow-hidden on the Personal API Tokens section hides clipping from scrollWidth.
+    expect(
+      wrapperBox!.x,
+      `ServerUrlField wrapper left (${wrapperBox!.x}) clipped outside parent left (${parentBox!.x})`,
+    ).toBeGreaterThanOrEqual(parentBox!.x - 1);
+    expect(
+      wrapperBox!.x + wrapperBox!.width,
+      `ServerUrlField wrapper right (${wrapperBox!.x + wrapperBox!.width}) overflows parent right (${parentBox!.x + parentBox!.width})`,
+    ).toBeLessThanOrEqual(parentBox!.x + parentBox!.width + 1);
+    expect(
+      inputBox!.x,
+      `Server URL input left (${inputBox!.x}) clipped outside parent left (${parentBox!.x})`,
+    ).toBeGreaterThanOrEqual(parentBox!.x - 1);
+    expect(
+      inputBox!.x + inputBox!.width,
+      `Server URL input right (${inputBox!.x + inputBox!.width}) overflows parent right (${parentBox!.x + parentBox!.width})`,
+    ).toBeLessThanOrEqual(parentBox!.x + parentBox!.width + 1);
+    expect(
+      inputBox!.x + inputBox!.width,
+      `Server URL input right (${inputBox!.x + inputBox!.width}) overflows banner right (${bannerBox!.x + bannerBox!.width})`,
+    ).toBeLessThanOrEqual(bannerBox!.x + bannerBox!.width + 1);
+    expect(
+      copyCurlBox!.x + copyCurlBox!.width,
+      `Copy curl button right (${copyCurlBox!.x + copyCurlBox!.width}) overflows parent right (${parentBox!.x + parentBox!.width})`,
+    ).toBeLessThanOrEqual(parentBox!.x + parentBox!.width + 1);
+  });
 });

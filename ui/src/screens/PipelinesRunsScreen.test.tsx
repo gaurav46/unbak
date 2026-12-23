@@ -1215,15 +1215,19 @@ describe('PipelinesRunsScreen', () => {
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     const newPipelineBtn = screen.getByRole('button', { name: /new pipeline/i });
     expect(newPipelineBtn).toHaveAttribute('aria-expanded', 'false');
-    expect(newPipelineBtn.getAttribute('aria-controls')).toBeTruthy();
+    expect(newPipelineBtn).not.toHaveAttribute('aria-controls');
 
     await user.click(newPipelineBtn);
     expect(newPipelineBtn).toHaveAttribute('aria-expanded', 'true');
+    const newPipelinePanelId = newPipelineBtn.getAttribute('aria-controls');
+    expect(newPipelinePanelId).toBeTruthy();
+    expect(document.getElementById(newPipelinePanelId!)).not.toBeNull();
     const form = screen.getByRole('form', { name: /create pipeline/i });
     expect(within(form).getByLabelText(/pipeline name/i)).toHaveFocus();
 
     await user.keyboard('{Escape}');
     expect(newPipelineBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(newPipelineBtn).not.toHaveAttribute('aria-controls');
     expect(newPipelineBtn).toHaveFocus();
 
     await user.click(newPipelineBtn);
@@ -2901,11 +2905,12 @@ describe('PipelinesRunsScreen', () => {
       name: /^edit clinical-lowerenv-to-clickhouse$/i,
     });
     expect(editPipelineBtn).toHaveAttribute('aria-expanded', 'false');
-    const editPanelId = editPipelineBtn.getAttribute('aria-controls');
-    expect(editPanelId).toBeTruthy();
+    expect(editPipelineBtn).not.toHaveAttribute('aria-controls');
 
     await user.click(editPipelineBtn);
     expect(editPipelineBtn).toHaveAttribute('aria-expanded', 'true');
+    const editPanelId = editPipelineBtn.getAttribute('aria-controls');
+    expect(editPanelId).toBeTruthy();
     const editForm = screen.getByRole('form', {
       name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
     });
@@ -2913,11 +2918,13 @@ describe('PipelinesRunsScreen', () => {
 
     await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
     expect(editPipelineBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editPipelineBtn).not.toHaveAttribute('aria-controls');
     expect(editPipelineBtn).toHaveFocus();
 
     await user.click(editPipelineBtn);
     await user.keyboard('{Escape}');
     expect(editPipelineBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editPipelineBtn).not.toHaveAttribute('aria-controls');
     expect(editPipelineBtn).toHaveFocus();
 
     // Schedule edit disclosure on scheduled pipeline: aria-controls matches panel id, Escape restores focus.
@@ -2925,11 +2932,12 @@ describe('PipelinesRunsScreen', () => {
       name: /edit schedule for claims-to-iceberg-lake/i,
     });
     expect(editScheduleBtn).toHaveAttribute('aria-expanded', 'false');
-    const schedulePanelId = editScheduleBtn.getAttribute('aria-controls');
-    expect(schedulePanelId).toBeTruthy();
+    expect(editScheduleBtn).not.toHaveAttribute('aria-controls');
 
     await user.click(editScheduleBtn);
     expect(editScheduleBtn).toHaveAttribute('aria-expanded', 'true');
+    const schedulePanelId = editScheduleBtn.getAttribute('aria-controls');
+    expect(schedulePanelId).toBeTruthy();
     const scheduleForm = screen.getByRole('form', {
       name: /edit schedule for claims-to-iceberg-lake/i,
     });
@@ -2937,6 +2945,7 @@ describe('PipelinesRunsScreen', () => {
 
     await user.keyboard('{Escape}');
     expect(editScheduleBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editScheduleBtn).not.toHaveAttribute('aria-controls');
     expect(editScheduleBtn).toHaveFocus();
 
     // Manual pipeline Add Schedule: saving unmounts Add Schedule and moves focus to a connected control in the row.
@@ -2944,11 +2953,12 @@ describe('PipelinesRunsScreen', () => {
       name: /add schedule for clinical-lowerenv-to-clickhouse/i,
     });
     expect(addScheduleBtn).toHaveAttribute('aria-expanded', 'false');
-    const addSchedulePanelId = addScheduleBtn.getAttribute('aria-controls');
-    expect(addSchedulePanelId).toBeTruthy();
+    expect(addScheduleBtn).not.toHaveAttribute('aria-controls');
 
     await user.click(addScheduleBtn);
     expect(addScheduleBtn).toHaveAttribute('aria-expanded', 'true');
+    const addSchedulePanelId = addScheduleBtn.getAttribute('aria-controls');
+    expect(addSchedulePanelId).toBeTruthy();
     const addScheduleForm = screen.getByRole('form', {
       name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
     });

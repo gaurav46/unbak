@@ -493,7 +493,7 @@ export function AppShell({
                       type="button"
                       aria-expanded={desktopMenuOpen}
                       aria-haspopup="menu"
-                      aria-controls="desktop-user-menu"
+                      aria-controls={desktopMenuOpen ? 'desktop-user-menu' : undefined}
                       onClick={handleDesktopTriggerClick}
                       onKeyDown={handleDesktopTriggerKeyDown}
                       className={`relative inline-flex items-center gap-2 rounded-full border pl-1 pr-2 py-1 text-sm text-on-surface transition-colors ${
@@ -599,7 +599,7 @@ export function AppShell({
                   type="button"
                   aria-expanded={mobileMenuOpen}
                   aria-haspopup="dialog"
-                  aria-controls="mobile-user-menu"
+                  aria-controls={mobileMenuOpen ? 'mobile-user-menu' : undefined}
                   onClick={() => setMobileMenuOpen((open) => !open)}
                   className="relative sm:hidden inline-flex h-9 items-center gap-1 rounded-full border border-outline bg-surface-container-low pl-1 pr-2 text-xs font-semibold text-on-surface hover:bg-surface-container transition-colors"
                 >

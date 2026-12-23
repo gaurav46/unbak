@@ -1407,27 +1407,33 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     const addSourceBtn = await screen.findByRole('button', { name: /add source/i });
     expect(addSourceBtn).toHaveAttribute('aria-expanded', 'false');
-    expect(addSourceBtn.getAttribute('aria-controls')).toBeTruthy();
+    expect(addSourceBtn).not.toHaveAttribute('aria-controls');
 
     await user.click(addSourceBtn);
     expect(addSourceBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(addSourceBtn.getAttribute('aria-controls')).toBeTruthy();
+    expect(document.getElementById(addSourceBtn.getAttribute('aria-controls')!)).not.toBeNull();
     expect(screen.getByLabelText(/connection name/i)).toHaveFocus();
 
     await user.click(screen.getByRole('button', { name: /^cancel$/i }));
     expect(addSourceBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(addSourceBtn).not.toHaveAttribute('aria-controls');
     expect(addSourceBtn).toHaveFocus();
 
     await user.click(addSourceBtn);
     await user.keyboard('{Escape}');
     expect(addSourceBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(addSourceBtn).not.toHaveAttribute('aria-controls');
     expect(addSourceBtn).toHaveFocus();
 
     const addSinkBtn = screen.getByRole('button', { name: /add sink/i });
     expect(addSinkBtn).toHaveAttribute('aria-expanded', 'false');
-    expect(addSinkBtn.getAttribute('aria-controls')).toBeTruthy();
+    expect(addSinkBtn).not.toHaveAttribute('aria-controls');
 
     await user.click(addSinkBtn);
     expect(addSinkBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(addSinkBtn.getAttribute('aria-controls')).toBeTruthy();
+    expect(document.getElementById(addSinkBtn.getAttribute('aria-controls')!)).not.toBeNull();
     expect(screen.getByLabelText(/sink name/i)).toHaveFocus();
 
     await user.click(screen.getByRole('button', { name: /^cancel$/i }));
@@ -2678,11 +2684,12 @@ describe('ConnectionsSnapshotsScreen', () => {
       name: /^edit clinical-backups-s3$/i,
     });
     expect(editSourceBtn).toHaveAttribute('aria-expanded', 'false');
-    const sourcePanelId = editSourceBtn.getAttribute('aria-controls');
-    expect(sourcePanelId).toBeTruthy();
+    expect(editSourceBtn).not.toHaveAttribute('aria-controls');
 
     await user.click(editSourceBtn);
     expect(editSourceBtn).toHaveAttribute('aria-expanded', 'true');
+    const sourcePanelId = editSourceBtn.getAttribute('aria-controls');
+    expect(sourcePanelId).toBeTruthy();
     const sourceEditForm = within(sourcesSection).getByRole('form', {
       name: /edit source connection clinical-backups-s3/i,
     });
@@ -2690,11 +2697,13 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     await user.click(within(sourceEditForm).getByRole('button', { name: /^cancel$/i }));
     expect(editSourceBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editSourceBtn).not.toHaveAttribute('aria-controls');
     expect(editSourceBtn).toHaveFocus();
 
     await user.click(editSourceBtn);
     await user.keyboard('{Escape}');
     expect(editSourceBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editSourceBtn).not.toHaveAttribute('aria-controls');
     expect(editSourceBtn).toHaveFocus();
 
     // Sink inline editor: aria-controls matches open panel id, Cancel and Escape restore focus.
@@ -2702,11 +2711,12 @@ describe('ConnectionsSnapshotsScreen', () => {
       name: /^edit clickhouse-lower-env$/i,
     });
     expect(editSinkBtn).toHaveAttribute('aria-expanded', 'false');
-    const sinkPanelId = editSinkBtn.getAttribute('aria-controls');
-    expect(sinkPanelId).toBeTruthy();
+    expect(editSinkBtn).not.toHaveAttribute('aria-controls');
 
     await user.click(editSinkBtn);
     expect(editSinkBtn).toHaveAttribute('aria-expanded', 'true');
+    const sinkPanelId = editSinkBtn.getAttribute('aria-controls');
+    expect(sinkPanelId).toBeTruthy();
     const sinkEditForm = within(sinksSection).getByRole('form', {
       name: /edit target sink clickhouse-lower-env/i,
     });

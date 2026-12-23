@@ -224,14 +224,18 @@ describe('ClassificationQueueScreen', () => {
     });
     const unmaskBtn = within(card).getByRole('button', { name: /unmask \(audited\)/i });
     expect(unmaskBtn).toHaveAttribute('aria-expanded', 'false');
-    expect(unmaskBtn.getAttribute('aria-controls')).toBeTruthy();
+    expect(unmaskBtn).not.toHaveAttribute('aria-controls');
 
     await user.click(unmaskBtn);
     expect(unmaskBtn).toHaveAttribute('aria-expanded', 'true');
+    const unmaskPanelId = unmaskBtn.getAttribute('aria-controls');
+    expect(unmaskPanelId).toBeTruthy();
+    expect(document.getElementById(unmaskPanelId!)).not.toBeNull();
     expect(within(card).getByLabelText(/audit justification/i)).toHaveFocus();
 
     await user.click(within(card).getByRole('button', { name: /^cancel$/i }));
     expect(unmaskBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(unmaskBtn).not.toHaveAttribute('aria-controls');
     expect(unmaskBtn).toHaveFocus();
 
     await user.click(unmaskBtn);
