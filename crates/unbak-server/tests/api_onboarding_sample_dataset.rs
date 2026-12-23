@@ -21,6 +21,7 @@ use unbak_server::{
     AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
     secret_string,
 };
+use uuid::Uuid;
 
 struct TestHarness {
     app: Router,
@@ -50,12 +51,13 @@ async fn login(app: &Router, username: &str, password: &str) -> String {
 
 async fn setup() -> TestHarness {
     let store = Arc::new(InMemoryStore::new());
+    let test_password = format!("sample-{}", Uuid::new_v4());
     for (username, role) in [
         ("sample-admin", Role::Admin),
         ("sample-operator", Role::Operator),
         ("sample-viewer", Role::Viewer),
     ] {
-        let password_hash = hash_password_async(secret_string("synthetic-pass-123!"))
+        let password_hash = hash_password_async(secret_string(&test_password))
             .await
             .expect("hash password");
         store
@@ -71,9 +73,9 @@ async fn setup() -> TestHarness {
 
     let state = AppState::new(store);
     let app = build_router(state.clone());
-    let admin_token = login(&app, "sample-admin", "synthetic-pass-123!").await;
-    let operator_token = login(&app, "sample-operator", "synthetic-pass-123!").await;
-    let viewer_token = login(&app, "sample-viewer", "synthetic-pass-123!").await;
+    let admin_token = login(&app, "sample-admin", &test_password).await;
+    let operator_token = login(&app, "sample-operator", &test_password).await;
+    let viewer_token = login(&app, "sample-viewer", &test_password).await;
 
     TestHarness {
         app,

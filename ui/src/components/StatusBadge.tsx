@@ -154,7 +154,7 @@ export function SampleBadge() {
   return (
     <span
       data-testid="sample-badge"
-      className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 shrink-0"
+      className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-sky-800 shrink-0"
     >
       <Sparkles className="h-3 w-3 shrink-0" aria-hidden="true" />
       Sample
