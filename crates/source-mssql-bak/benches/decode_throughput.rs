@@ -16,10 +16,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use source_mssql_bak::{
-    BakContainer, CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, PAGE_SYM_ANCHOR_PREFIX,
+    BakContainer, CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, CdRecordScratch, PAGE_SYM_ANCHOR_PREFIX,
     PageCompressionInfo, XpressHuffmanDecoder, discover_catalog, extract_mqda_pages,
-    page_compression::build_ci_bytes, parse_cd_record, parse_cd_record_page,
-    resolve_page_cd_column, source::decode_projected_from_mtf,
+    page_compression::build_ci_bytes, parse_cd_record_into, parse_cd_record_page_into,
+    resolve_page_cd_column_ref, source::decode_projected_from_mtf,
 };
 use tokio_util::sync::CancellationToken;
 use unbak_core::{Projection, TableId};
@@ -162,17 +162,29 @@ fn build_wide_page_prefix_cd(num_cols: usize) -> (Vec<u8>, Vec<u8>, Vec<bool>) {
     (ci_bytes, data_cd, bit_cols)
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn run_wide_cd_benchmarks() {
     println!("\n=== Wide-CD column lookup benchmark (ROW & PAGE prefix-compressed) ===");
+    let mut row_scratch = CdRecordScratch::new();
+    let mut anchor_scratch = CdRecordScratch::new();
+    let mut sym_scratch = Vec::new();
+
     for num_cols in [1024usize, 4096usize] {
-        // ROW-compressed wide record: parse once + project all columns per iteration.
+        // ROW-compressed wide record: full projection with scratch reuse.
         let (row_rec, row_bits) = build_wide_row_cd(num_cols);
         let mut row_iters: u64 = 0;
         let start = Instant::now();
         while start.elapsed() < WIDE_CD_BENCH_DURATION {
-            let parsed =
-                parse_cd_record(black_box(&row_rec), &row_bits, 1, 1, 0).expect("parse row cd");
+            let parsed = parse_cd_record_into(
+                black_box(&row_rec),
+                &row_bits,
+                1,
+                1,
+                0,
+                None,
+                &mut row_scratch,
+            )
+            .expect("parse row cd");
             for col in 0..num_cols {
                 black_box(parsed.column_value(col).expect("row col"));
             }
@@ -181,23 +193,61 @@ fn run_wide_cd_benchmarks() {
         let row_elapsed = start.elapsed().as_secs_f64();
         let row_us_per_row = (row_elapsed * 1_000_000.0) / row_iters as f64;
         println!(
-            "  ROW  {num_cols:4} cols: {row_us_per_row:10.2} us/row ({row_iters} rows in {row_elapsed:.2} s)"
+            "  ROW  {num_cols:4} cols (full):           {row_us_per_row:10.3} us/row ({row_iters} rows in {row_elapsed:.2} s)"
         );
 
-        // PAGE prefix-compressed wide record: parse CI once (per page) + parse data row and
-        // resolve all columns per iteration (exercises both data record and anchor lookups).
+        // ROW-compressed wide record: narrow projection (2 early short columns: 3 and 4).
+        let mut row_narrow_iters: u64 = 0;
+        let start = Instant::now();
+        while start.elapsed() < WIDE_CD_BENCH_DURATION {
+            let parsed = parse_cd_record_into(
+                black_box(&row_rec),
+                &row_bits,
+                1,
+                1,
+                0,
+                Some(4),
+                &mut row_scratch,
+            )
+            .expect("parse row cd narrow");
+            black_box(parsed.column_value(3).expect("row col 3"));
+            black_box(parsed.column_value(4).expect("row col 4"));
+            row_narrow_iters += 1;
+        }
+        let row_narrow_elapsed = start.elapsed().as_secs_f64();
+        let row_narrow_us_per_row = (row_narrow_elapsed * 1_000_000.0) / row_narrow_iters as f64;
+        println!(
+            "  ROW  {num_cols:4} cols (2 projected):    {row_narrow_us_per_row:10.3} us/row ({row_narrow_iters} rows in {row_narrow_elapsed:.2} s)"
+        );
+
+        // PAGE prefix-compressed wide record: full projection with scratch reuse.
         let (ci_bytes, data_cd, page_bits) = build_wide_page_prefix_cd(num_cols);
-        let ci = PageCompressionInfo::parse_ci_bytes(&ci_bytes, &page_bits, 1, 1)
-            .expect("parse wide CI");
-        let mut scratch = Vec::new();
+        let ci = PageCompressionInfo::parse_ci_bytes_into(
+            &ci_bytes,
+            &page_bits,
+            1,
+            1,
+            None,
+            &mut anchor_scratch,
+        )
+        .expect("parse wide CI");
         let mut page_iters: u64 = 0;
         let start = Instant::now();
         while start.elapsed() < WIDE_CD_BENCH_DURATION {
-            let parsed = parse_cd_record_page(black_box(&data_cd), &page_bits, 1, 1, 1)
-                .expect("parse page cd");
+            let parsed = parse_cd_record_page_into(
+                black_box(&data_cd),
+                &page_bits,
+                1,
+                1,
+                1,
+                None,
+                &mut row_scratch,
+            )
+            .expect("parse page cd");
             for col in 0..num_cols {
                 black_box(
-                    resolve_page_cd_column(&parsed, &ci, col, &mut scratch).expect("page col"),
+                    resolve_page_cd_column_ref(parsed, ci, col, &mut sym_scratch)
+                        .expect("page col"),
                 );
             }
             page_iters += 1;
@@ -205,7 +255,46 @@ fn run_wide_cd_benchmarks() {
         let page_elapsed = start.elapsed().as_secs_f64();
         let page_us_per_row = (page_elapsed * 1_000_000.0) / page_iters as f64;
         println!(
-            "  PAGE {num_cols:4} cols: {page_us_per_row:10.2} us/row ({page_iters} rows in {page_elapsed:.2} s)"
+            "  PAGE {num_cols:4} cols (full):           {page_us_per_row:10.3} us/row ({page_iters} rows in {page_elapsed:.2} s)"
+        );
+
+        // PAGE prefix-compressed wide record: narrow projection (2 early columns: 0 symbol + 2 bit).
+        let ci_narrow = PageCompressionInfo::parse_ci_bytes_into(
+            &ci_bytes,
+            &page_bits,
+            1,
+            1,
+            Some(2),
+            &mut anchor_scratch,
+        )
+        .expect("parse wide CI narrow");
+        let mut page_narrow_iters: u64 = 0;
+        let start = Instant::now();
+        while start.elapsed() < WIDE_CD_BENCH_DURATION {
+            let parsed = parse_cd_record_page_into(
+                black_box(&data_cd),
+                &page_bits,
+                1,
+                1,
+                1,
+                Some(2),
+                &mut row_scratch,
+            )
+            .expect("parse page cd narrow");
+            black_box(
+                resolve_page_cd_column_ref(parsed, ci_narrow, 0, &mut sym_scratch)
+                    .expect("page col 0"),
+            );
+            black_box(
+                resolve_page_cd_column_ref(parsed, ci_narrow, 2, &mut sym_scratch)
+                    .expect("page col 2"),
+            );
+            page_narrow_iters += 1;
+        }
+        let page_narrow_elapsed = start.elapsed().as_secs_f64();
+        let page_narrow_us_per_row = (page_narrow_elapsed * 1_000_000.0) / page_narrow_iters as f64;
+        println!(
+            "  PAGE {num_cols:4} cols (2 projected):    {page_narrow_us_per_row:10.3} us/row ({page_narrow_iters} rows in {page_narrow_elapsed:.2} s)"
         );
     }
 }
