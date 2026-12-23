@@ -12,6 +12,7 @@ import {
 } from 'react';
 import { useWindowVirtualizer } from '@tanstack/react-virtual';
 import {
+  AlertCircle,
   AlertTriangle,
   Bell,
   Check,
@@ -53,6 +54,7 @@ import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion'
 import { ModalDialog } from '../components/ModalDialog';
 import { NotificationChannelsPanel } from '../components/NotificationChannelsPanel';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
+import { restoreFocusOrFallback } from '../lib/useDismissFocusRestore';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { Tabs, type TabItem } from '../components/Tabs';
@@ -195,6 +197,34 @@ function measureDocumentOffsetTop(node: HTMLElement): number {
   return top;
 }
 
+interface ServerChainStatusDisplay {
+  readonly label: string;
+  readonly className?: string;
+}
+
+function getServerChainStatus(params: {
+  readonly filtersInvalid: boolean;
+  readonly error: unknown;
+  readonly isLoading: boolean;
+  readonly data: { readonly chain_valid: boolean; readonly pqc_verified: boolean } | undefined;
+}): ServerChainStatusDisplay {
+  if (params.filtersInvalid) {
+    return { label: 'Paused (invalid filters)', className: 'text-amber-700' };
+  }
+  if (params.error) {
+    return { label: 'Unavailable (failed to load)', className: 'text-rose-700' };
+  }
+  if (params.isLoading) {
+    return { label: 'Checking…' };
+  }
+  if (params.data) {
+    return params.data.chain_valid && params.data.pqc_verified
+      ? { label: 'Intact & PQC-signed' }
+      : { label: 'Integrity check failed', className: 'text-rose-700' };
+  }
+  return { label: 'Unavailable', className: 'text-slate-600' };
+}
+
 export interface SecurityAuditScreenProps {
   selectedTab?: SecurityTab | null;
   onSelectTab?: (tab: SecurityTab) => void;
@@ -213,6 +243,7 @@ export function SecurityAuditScreen({
 
   const canManageKeys = hasPermission('keys:manage');
   const canReadAudit = hasPermission('audit:read');
+  const canViewPqcPosture = canReadAudit || canManageKeys;
   const canManageNotifications = hasPermission('notifications:manage');
   const canReadUsers = hasPermission('users:manage');
   const canReadRoles = canReadUsers || hasPermission('roles:manage');
@@ -251,7 +282,7 @@ export function SecurityAuditScreen({
     }
   };
 
-  const pqcKeysQuery = usePqcKeys();
+  const pqcKeysQuery = usePqcKeys({ enabled: canViewPqcPosture });
   const rotateKeys = useRotatePqcKeys();
   const rolesQuery = useRoles(canReadRoles);
   const usersQuery = useUsers(canReadUsers);
@@ -267,6 +298,9 @@ export function SecurityAuditScreen({
   const [selectedEntry, setSelectedEntry] = useState<AuditEntry | null>(null);
   const lastSelectedTriggerRef = useRef<HTMLButtonElement | null>(null);
   const auditBannersContainerRef = useRef<HTMLDivElement | null>(null);
+  const auditHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const actorFilterRef = useRef<HTMLElement | null>(null);
+  const resourceFilterRef = useRef<HTMLSelectElement | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportTruncatedNotice, setExportTruncatedNotice] = useState<string | null>(null);
   const [exportingFormat, setExportingFormat] = useState<'csv' | 'json' | null>(null);
@@ -419,6 +453,7 @@ export function SecurityAuditScreen({
     setClientVerifyError(null);
     setExportError(null);
     setExportTruncatedNotice(null);
+    restoreFocusOrFallback(actorFilterRef);
   }, []);
 
   const handleFilterByResource = useCallback((resourceKind: string, resourceId: string) => {
@@ -431,6 +466,7 @@ export function SecurityAuditScreen({
     setClientVerifyError(null);
     setExportError(null);
     setExportTruncatedNotice(null);
+    restoreFocusOrFallback(resourceFilterRef);
   }, []);
 
   const handleSelectEntry = useCallback((entry: AuditEntry, trigger: HTMLButtonElement) => {
@@ -443,7 +479,9 @@ export function SecurityAuditScreen({
     const trigger = lastSelectedTriggerRef.current;
     if (trigger?.isConnected) {
       trigger.focus();
+      return;
     }
+    restoreFocusOrFallback(auditHeadingRef);
   }, []);
 
   const handleExportAudit = async (format: 'csv' | 'json') => {
@@ -596,6 +634,33 @@ export function SecurityAuditScreen({
     canReadUsers &&
     Boolean(trimmedActorId) &&
     !actorSelectOptions.some((user) => user.id === trimmedActorId);
+  const usersDirectoryError = canReadUsers && Boolean(usersQuery.error);
+  const rolesDirectoryError = canReadRoles && Boolean(rolesQuery.error);
+  const directoryFilterErrorMessage =
+    usersDirectoryError && rolesDirectoryError
+      ? 'Unable to load user directory and custom roles for actor filters.'
+      : usersDirectoryError
+        ? 'Unable to load user directory for actor filters.'
+        : rolesDirectoryError
+          ? 'Unable to load custom roles for actor role filters.'
+          : null;
+  const isRetryingDirectoryFilters =
+    (usersDirectoryError && usersQuery.isFetching) ||
+    (rolesDirectoryError && rolesQuery.isFetching);
+  const handleRetryDirectoryFilters = () => {
+    if (usersDirectoryError) {
+      void usersQuery.refetch();
+    }
+    if (rolesDirectoryError) {
+      void rolesQuery.refetch();
+    }
+  };
+  const serverChainStatus = getServerChainStatus({
+    filtersInvalid: dateRangeInvalid || actorIdInvalid,
+    error: auditQuery.error,
+    isLoading: auditQuery.isLoading,
+    data: auditQuery.data,
+  });
   const actorRoleOptions = useMemo(() => {
     const seen = new Set<string>(DEFAULT_AUDIT_ACTOR_ROLE_OPTIONS);
     for (const role of rolesQuery.data ?? []) {
@@ -623,19 +688,19 @@ export function SecurityAuditScreen({
   return (
     <div className="space-y-4">
       {/* Compact Post-Quantum Security Posture Strip */}
-      <section
-        aria-label="Post-quantum security posture"
-        className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
-      >
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-emerald-100 border border-emerald-200 text-emerald-800">
-            <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+      {canViewPqcPosture && pqcKeys && !pqcKeysQuery.isLoading && !pqcKeysQuery.error && (
+        <section
+          aria-label="Post-quantum security posture"
+          className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-emerald-100 border border-emerald-200 text-emerald-800">
+              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+            </div>
+            <span className="text-xs font-semibold text-emerald-900">
+              End-to-End NIST Post-Quantum Cryptography Active
+            </span>
           </div>
-          <span className="text-xs font-semibold text-emerald-900">
-            End-to-End NIST Post-Quantum Cryptography Active
-          </span>
-        </div>
-        {pqcKeys && (
           <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-emerald-900">
             <span className="rounded-full bg-white border border-emerald-200 px-2.5 py-0.5 font-medium">
               KEM: {pqcKeys.credential_kem.key_id}
@@ -644,12 +709,12 @@ export function SecurityAuditScreen({
               DSA: {pqcKeys.audit_signing.key_id}
             </span>
           </div>
-        )}
-      </section>
+        </section>
+      )}
 
       {/* Key-load status sits at screen level, not inside the key-card section, so it stays
           visible wherever the key cards and the client-side verify button are laid out. */}
-      {(canReadAudit || canManageKeys) &&
+      {canViewPqcPosture &&
         (pqcKeysQuery.isLoading ? (
           <LoadingStatus as="p" className="text-sm text-slate-600">
             Loading post-quantum keys…
@@ -943,7 +1008,11 @@ export function SecurityAuditScreen({
                 >
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
-                      <h2 className="text-base font-semibold text-slate-900">
+                      <h2
+                        ref={auditHeadingRef}
+                        tabIndex={-1}
+                        className="text-base font-semibold text-slate-900 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                      >
                         Tamper-Evident Audit Log (SHA-256 Chain + ML-DSA-65)
                       </h2>
                       <p className="text-xs text-slate-500">
@@ -953,12 +1022,8 @@ export function SecurityAuditScreen({
                             ? `${totalEntries} matching ${totalEntries === 1 ? 'entry' : 'entries'}`
                             : `${totalEntries} entries`}{' '}
                         · Server chain status:{' '}
-                        <strong>
-                          {auditQuery.data?.chain_valid && auditQuery.data?.pqc_verified
-                            ? 'Intact & PQC-signed'
-                            : auditQuery.data
-                              ? 'Integrity check failed'
-                              : 'Checking…'}
+                        <strong className={serverChainStatus.className}>
+                          {serverChainStatus.label}
                         </strong>
                       </p>
                     </div>
@@ -1094,6 +1159,7 @@ export function SecurityAuditScreen({
                             Resource
                           </label>
                           <Select
+                            ref={resourceFilterRef}
                             id="audit-filter-resource"
                             value={resourceFilter}
                             onChange={(e) => updateFilter(setResourceFilter)(e.target.value)}
@@ -1120,6 +1186,9 @@ export function SecurityAuditScreen({
                           </label>
                           {canReadUsers ? (
                             <Select
+                              ref={(el) => {
+                                actorFilterRef.current = el;
+                              }}
                               id="audit-filter-actor"
                               value={actorIdFilter}
                               onChange={(e) => updateFilter(setActorIdFilter)(e.target.value)}
@@ -1138,6 +1207,9 @@ export function SecurityAuditScreen({
                           ) : (
                             <>
                               <TextInput
+                                ref={(el) => {
+                                  actorFilterRef.current = el;
+                                }}
                                 id="audit-filter-actor"
                                 type="text"
                                 placeholder="Actor UUID"
@@ -1229,6 +1301,30 @@ export function SecurityAuditScreen({
                           </button>
                         </div>
                       </div>
+
+                      {directoryFilterErrorMessage && (
+                        <div
+                          role="alert"
+                          data-testid="audit-directory-filter-error"
+                          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2"
+                        >
+                          <div className="flex items-center gap-2 text-xs text-rose-800 min-w-0">
+                            <AlertCircle
+                              className="h-4 w-4 shrink-0 text-rose-600"
+                              aria-hidden="true"
+                            />
+                            <span>{directoryFilterErrorMessage}</span>
+                          </div>
+                          <OutlinedButton
+                            tone="danger"
+                            disabled={isRetryingDirectoryFilters}
+                            onClick={handleRetryDirectoryFilters}
+                            className="rounded-md px-2.5 py-1 text-xs font-medium shrink-0 transition-colors"
+                          >
+                            {isRetryingDirectoryFilters ? 'Retrying…' : 'Retry'}
+                          </OutlinedButton>
+                        </div>
+                      )}
                     </div>
 
                     <FieldError
@@ -1411,6 +1507,8 @@ export function SecurityAuditScreen({
                               layoutSyncKey={[
                                 dateRangeInvalid,
                                 actorIdInvalid,
+                                usersDirectoryError,
+                                rolesDirectoryError,
                                 Boolean(exportError),
                                 Boolean(exportTruncatedNotice),
                                 isScopedClientVerify,

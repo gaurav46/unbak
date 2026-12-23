@@ -1,10 +1,12 @@
-import { createRef } from 'react';
+import { createRef, useState } from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
-import { Play } from 'lucide-react';
+import userEvent from '@testing-library/user-event';
+import { Play, Search } from 'lucide-react';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ActionButton,
   Checkbox,
+  ClearableTextInput,
   FieldError,
   FormErrorSummary,
   FormField,
@@ -495,5 +497,157 @@ describe('FormControls', () => {
 
     // Missing ID is a safe no-op.
     expect(() => focusFieldById('does-not-exist')).not.toThrow();
+  });
+
+  it('renders ClearableTextInput side-by-side clear button only when non-empty and editable, with accessible name and >= 24px target classes', () => {
+    const onClear = vi.fn();
+    const { rerender } = render(
+      <ClearableTextInput
+        id="run-search"
+        aria-label="Search run ID"
+        value=""
+        onChange={() => {}}
+        onClear={onClear}
+        clearLabel="Clear run ID search"
+      />,
+    );
+
+    expect(screen.queryByRole('button', { name: 'Clear run ID search' })).not.toBeInTheDocument();
+
+    rerender(
+      <ClearableTextInput
+        id="run-search"
+        aria-label="Search run ID"
+        value="run-001"
+        onChange={() => {}}
+        onClear={onClear}
+        clearLabel="Clear run ID search"
+      />,
+    );
+
+    const input = screen.getByLabelText('Search run ID');
+    const clearBtn = screen.getByRole('button', { name: 'Clear run ID search' });
+    expect(clearBtn).toHaveAttribute('type', 'button');
+    expect(clearBtn).toHaveClass('border', 'border-outline', 'shrink-0', 'min-h-8', 'min-w-8');
+    // Clear button follows input in DOM order (WCAG 2.2 SC 2.4.3).
+    expect(
+      Boolean(input.compareDocumentPosition(clearBtn) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+
+    // Hidden when disabled or readOnly.
+    rerender(
+      <ClearableTextInput
+        id="run-search"
+        aria-label="Search run ID"
+        value="run-001"
+        disabled
+        onChange={() => {}}
+        onClear={onClear}
+        clearLabel="Clear run ID search"
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'Clear run ID search' })).not.toBeInTheDocument();
+
+    rerender(
+      <ClearableTextInput
+        id="run-search"
+        aria-label="Search run ID"
+        value="run-001"
+        readOnly
+        onChange={() => {}}
+        onClear={onClear}
+        clearLabel="Clear run ID search"
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'Clear run ID search' })).not.toBeInTheDocument();
+  });
+
+  it('restores keyboard focus to the input when ClearableTextInput clear button is activated by click or keyboard', async () => {
+    const user = userEvent.setup();
+
+    function ControlledClearable() {
+      const [val, setVal] = useState('run-042');
+      return (
+        <ClearableTextInput
+          id="controlled-run-search"
+          aria-label="Search run ID"
+          value={val}
+          onChange={(e) => setVal(e.target.value)}
+          onClear={() => setVal('')}
+          clearLabel="Clear run ID search"
+        />
+      );
+    }
+
+    render(<ControlledClearable />);
+    const input = screen.getByLabelText('Search run ID');
+    const clearBtn = screen.getByRole('button', { name: 'Clear run ID search' });
+
+    await user.click(clearBtn);
+    expect(input).toHaveValue('');
+    expect(screen.queryByRole('button', { name: 'Clear run ID search' })).not.toBeInTheDocument();
+    expect(input).toHaveFocus();
+
+    // Repopulate and activate clear button via keyboard Enter.
+    await user.paste('run-099');
+    const keyboardClearBtn = screen.getByRole('button', { name: 'Clear run ID search' });
+    keyboardClearBtn.focus();
+    expect(keyboardClearBtn).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(input).toHaveValue('');
+    expect(input).toHaveFocus();
+  });
+
+  it('supports leadingIcon, forwarded refs, FormField props, custom clearButtonContent, and sibling datalist in ClearableTextInput', () => {
+    const inputRef = createRef<HTMLInputElement>();
+    let callbackRefNode: HTMLInputElement | null = null;
+
+    const { rerender } = render(
+      <FormField id="link-group" label="Link group" hint="Shared seed name" error="Invalid name">
+        {(controlProps) => (
+          <ClearableTextInput
+            {...controlProps}
+            ref={inputRef}
+            value="bad group!"
+            list="link-group-options"
+            onChange={() => {}}
+            onClear={() => {}}
+            clearLabel="Clear link group"
+            clearButtonContent="Clear"
+            leadingIcon={<Search className="h-3.5 w-3.5" data-testid="search-icon" />}
+          >
+            <datalist id="link-group-options">
+              <option value="patient_identity" />
+            </datalist>
+          </ClearableTextInput>
+        )}
+      </FormField>,
+    );
+
+    const input = screen.getByLabelText('Link group');
+    expect(inputRef.current).toBe(input);
+    expect(input).toHaveAttribute('id', 'link-group');
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(input).toHaveAttribute('aria-describedby', 'link-group-hint link-group-error');
+    expect(input).toHaveAttribute('list', 'link-group-options');
+    expect(screen.getByTestId('search-icon')).toBeInTheDocument();
+    expect(document.getElementById('link-group-options')).toBeInTheDocument();
+
+    const clearBtn = screen.getByRole('button', { name: 'Clear link group' });
+    expect(clearBtn).toHaveTextContent('Clear');
+
+    rerender(
+      <ClearableTextInput
+        ref={(node) => {
+          callbackRefNode = node;
+        }}
+        aria-label="Callback ref input"
+        value="abc"
+        onChange={() => {}}
+        onClear={() => {}}
+        clearLabel="Clear callback ref input"
+      />,
+    );
+    expect(callbackRefNode).toBe(screen.getByLabelText('Callback ref input'));
   });
 });

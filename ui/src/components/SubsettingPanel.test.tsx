@@ -1,8 +1,17 @@
 import { useState } from 'react';
-import { render, screen, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
-import type { CatalogTable, PolicySubsettingConfig, PolicyTableRule } from '../api/types';
+import { API_BASE } from '../api/client';
+import { server } from '../mocks/server';
+import type {
+  CatalogTable,
+  PolicySubsetEstimateResponse,
+  PolicySubsettingConfig,
+  PolicyTableRule,
+} from '../api/types';
 import * as subsetGraph from '../lib/subsetGraph';
 import { SubsettingPanel } from './SubsettingPanel';
 
@@ -854,5 +863,598 @@ describe('SubsettingPanel', () => {
     expect(
       screen.getByRole('button', { name: 'Remove virtual FK vfk_orders_to_customers' }),
     ).toBeDisabled();
+  });
+
+  it('highlights orphaned virtual foreign key rows, renders one-click removal chips in the preview alert, and supports inline repair via invalid table selects', async () => {
+    const user = userEvent.setup();
+    const initialSubsetting: PolicySubsettingConfig = {
+      target_schema: 'dbo',
+      target_table: 'Patients',
+      sample_percent: 10,
+      root_predicate: null,
+      seed_ref: 'lower-env-seed-v1',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+      virtual_foreign_keys: [
+        {
+          name: 'vfk_claims_patients',
+          child_schema: 'dbo',
+          child_table: 'BillingClaims',
+          child_columns: ['patient_id'],
+          parent_schema: 'dbo',
+          parent_table: 'Patients',
+          parent_columns: ['patient_id'],
+        },
+      ],
+    };
+
+    function OrphanVfkHarness({ editable }: { editable: boolean }) {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>(
+        initialSubsetting,
+      );
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <SubsettingPanel
+            tables={TABLES}
+            catalogTables={CATALOG}
+            subsetting={subsetting}
+            editable={editable}
+            onChange={setSubsetting}
+          />
+        </main>
+      );
+    }
+
+    const { rerender } = render(<OrphanVfkHarness editable={false} />);
+
+    // Orphaned row has warning border and "Removed table" badge next to missing table.
+    const row = screen.getByTestId('virtual-fk-row-vfk_claims_patients');
+    expect(row.className).toContain('border-rose-300');
+    expect(within(row).getByText('Removed table')).toBeInTheDocument();
+
+    // Cascade preview shows alert naming the orphaned relation, but hides removal chip when read-only.
+    const previewRegion = screen.getByRole('region', { name: 'Foreign-key cascade preview' });
+    const alert = within(previewRegion).getByRole('alert');
+    expect(alert).toHaveTextContent(/vfk_claims_patients/);
+    expect(alert).toHaveTextContent(/dbo\.BillingClaims/);
+    expect(
+      within(previewRegion).queryByRole('button', {
+        name: /remove virtual fk: dbo\.BillingClaims \(vfk_claims_patients\)/i,
+      }),
+    ).not.toBeInTheDocument();
+
+    // When editable, removal chip renders outside role="alert".
+    rerender(<OrphanVfkHarness editable={true} />);
+    expect(within(alert).queryByRole('button')).not.toBeInTheDocument();
+    expect(
+      within(previewRegion).getByRole('button', {
+        name: /remove virtual fk: dbo\.BillingClaims \(vfk_claims_patients\)/i,
+      }),
+    ).toBeInTheDocument();
+
+    // Open Edit on orphaned VFK: Child table select shows disabled invalid option + FieldError.
+    await user.click(screen.getByRole('button', { name: 'Edit virtual FK vfk_claims_patients' }));
+    const editor = screen.getByTestId('virtual-fk-editor');
+    const childSelect = within(editor).getByRole('combobox', { name: 'Child table' });
+    const parentSelect = within(editor).getByRole('combobox', { name: 'Parent table' });
+
+    expect(childSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(childSelect).toHaveValue('dbo.BillingClaims');
+    expect(childSelect).toHaveAccessibleDescription(
+      'Selected table is no longer in the allow-list. Choose another table.',
+    );
+    expect(
+      within(childSelect).getByRole('option', {
+        name: 'dbo.BillingClaims (removed from allow-list)',
+      }),
+    ).toBeDisabled();
+    expect(parentSelect).not.toHaveAttribute('aria-invalid');
+    expect(parentSelect).toHaveValue('dbo.Patients');
+
+    // Choosing an allow-listed replacement table clears the invalid state and saves cleanly.
+    await user.selectOptions(childSelect, 'dbo.Encounters');
+    expect(childSelect).not.toHaveAttribute('aria-invalid');
+    expect(
+      within(editor).queryByText(
+        'Selected table is no longer in the allow-list. Choose another table.',
+      ),
+    ).not.toBeInTheDocument();
+
+    await user.click(within(editor).getByRole('button', { name: 'Save' }));
+    expect(screen.queryByTestId('virtual-fk-editor')).not.toBeInTheDocument();
+    expect(within(previewRegion).queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByTestId('virtual-fk-row-vfk_claims_patients').className).not.toContain(
+      'border-rose-300',
+    );
+  });
+
+  it('removes an orphaned virtual foreign key in one click from the cascade preview alert and restores focus', async () => {
+    const user = userEvent.setup();
+
+    function OneClickRemoveHarness() {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+        target_schema: 'dbo',
+        target_table: 'Patients',
+        sample_percent: 10,
+        root_predicate: null,
+        seed_ref: 'lower-env-seed-v1',
+        lookup_mode: 'full',
+        cycle_break_edges: [],
+        virtual_foreign_keys: [
+          {
+            name: 'vfk_claims_patients',
+            child_schema: 'dbo',
+            child_table: 'BillingClaims',
+            child_columns: ['patient_id'],
+            parent_schema: 'dbo',
+            parent_table: 'Patients',
+            parent_columns: ['patient_id'],
+          },
+        ],
+      });
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <SubsettingPanel
+            tables={TABLES}
+            catalogTables={CATALOG}
+            subsetting={subsetting}
+            editable={true}
+            onChange={setSubsetting}
+          />
+        </main>
+      );
+    }
+
+    render(<OneClickRemoveHarness />);
+
+    const previewRegion = screen.getByRole('region', { name: 'Foreign-key cascade preview' });
+    const removeChip = within(previewRegion).getByRole('button', {
+      name: /remove virtual fk: dbo\.BillingClaims \(vfk_claims_patients\)/i,
+    });
+    await user.click(removeChip);
+
+    expect(screen.queryByTestId('virtual-fk-row-vfk_claims_patients')).not.toBeInTheDocument();
+    expect(within(previewRegion).queryByRole('alert')).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(screen.getByLabelText('Target root table')).toHaveFocus();
+  });
+
+  it('closes and resets vfkDraft when subsetting is toggled off and back on, and guards against out-of-bounds editingIndex on Save', async () => {
+    const user = userEvent.setup();
+
+    function ToggleAndStaleEditHarness({
+      externalSubsetting,
+    }: {
+      externalSubsetting?: PolicySubsettingConfig | null;
+    }) {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+        target_schema: 'dbo',
+        target_table: 'Patients',
+        sample_percent: 10,
+        root_predicate: null,
+        seed_ref: 'lower-env-seed-v1',
+        lookup_mode: 'full',
+        cycle_break_edges: [],
+        virtual_foreign_keys: [
+          {
+            name: 'vfk_encounters_patients',
+            child_schema: 'dbo',
+            child_table: 'Encounters',
+            child_columns: ['patient_id'],
+            parent_schema: 'dbo',
+            parent_table: 'Patients',
+            parent_columns: ['patient_id'],
+          },
+        ],
+      });
+      const active = externalSubsetting !== undefined ? externalSubsetting : subsetting;
+      return (
+        <SubsettingPanel
+          tables={TABLES}
+          catalogTables={CATALOG}
+          subsetting={active}
+          editable={true}
+          onChange={setSubsetting}
+        />
+      );
+    }
+
+    const { rerender } = render(<ToggleAndStaleEditHarness />);
+
+    // Open Edit on existing virtual FK, then toggle subsetting off and back on.
+    await user.click(
+      screen.getByRole('button', { name: 'Edit virtual FK vfk_encounters_patients' }),
+    );
+    expect(screen.getByTestId('virtual-fk-editor')).toBeInTheDocument();
+
+    const toggle = screen.getByLabelText('Enable percentage subsetting');
+    await user.click(toggle);
+    expect(screen.queryByTestId('virtual-fk-editor')).not.toBeInTheDocument();
+
+    await user.click(toggle);
+    expect(screen.queryByTestId('virtual-fk-editor')).not.toBeInTheDocument();
+
+    // Now test out-of-bounds editingIndex guard: open Edit on index 0, shrink virtual_foreign_keys externally, click Save.
+    rerender(
+      <ToggleAndStaleEditHarness
+        externalSubsetting={{
+          target_schema: 'dbo',
+          target_table: 'Patients',
+          sample_percent: 10,
+          root_predicate: null,
+          seed_ref: 'lower-env-seed-v1',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+          virtual_foreign_keys: [
+            {
+              name: 'vfk_encounters_patients',
+              child_schema: 'dbo',
+              child_table: 'Encounters',
+              child_columns: ['patient_id'],
+              parent_schema: 'dbo',
+              parent_table: 'Patients',
+              parent_columns: ['patient_id'],
+            },
+          ],
+        }}
+      />,
+    );
+    await user.click(
+      screen.getByRole('button', { name: 'Edit virtual FK vfk_encounters_patients' }),
+    );
+    expect(screen.getByTestId('virtual-fk-editor')).toBeInTheDocument();
+
+    // Externally clear virtual_foreign_keys while editor is open with editingIndex === 0.
+    rerender(
+      <ToggleAndStaleEditHarness
+        externalSubsetting={{
+          target_schema: 'dbo',
+          target_table: 'Patients',
+          sample_percent: 10,
+          root_predicate: null,
+          seed_ref: 'lower-env-seed-v1',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+          virtual_foreign_keys: [],
+        }}
+      />,
+    );
+
+    const editor = screen.getByTestId('virtual-fk-editor');
+    await user.click(within(editor).getByRole('button', { name: 'Save' }));
+    expect(within(editor).getByRole('alert')).toHaveTextContent(/no longer exists/i);
+  });
+
+  it('restores keyboard focus on Remove virtual FK, Remove column pair, and VFK editor Save/Cancel', async () => {
+    const user = userEvent.setup();
+    const bakCatalog: CatalogTable[] = [
+      {
+        id: 'c1',
+        schema_name: 'dbo',
+        table_name: 'customers',
+        description: null,
+        estimated_rows: 1000,
+        estimated_bytes: 10000,
+        primary_key: ['id'],
+        foreign_keys: [],
+        columns: [
+          {
+            id: 'col-c1-id',
+            name: 'id',
+            ordinal: 0,
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            is_primary_key: true,
+          },
+          {
+            id: 'col-c1-tenant',
+            name: 'tenant_id',
+            ordinal: 1,
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            is_primary_key: false,
+          },
+        ],
+      },
+      {
+        id: 'c2',
+        schema_name: 'dbo',
+        table_name: 'orders',
+        description: null,
+        estimated_rows: 3000,
+        estimated_bytes: 30000,
+        primary_key: ['id'],
+        foreign_keys: [],
+        columns: [
+          {
+            id: 'col-c2-id',
+            name: 'id',
+            ordinal: 0,
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            is_primary_key: true,
+          },
+          {
+            id: 'col-c2-cust',
+            name: 'customer_id',
+            ordinal: 1,
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            is_primary_key: false,
+          },
+          {
+            id: 'col-c2-tenant',
+            name: 'tenant_id',
+            ordinal: 2,
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            is_primary_key: false,
+          },
+        ],
+      },
+    ];
+    const bakTables: PolicyTableRule[] = [
+      {
+        schema_name: 'dbo',
+        table_name: 'customers',
+        mode: 'de_identify',
+        columns: [{ column: 'id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+      {
+        schema_name: 'dbo',
+        table_name: 'orders',
+        mode: 'de_identify',
+        columns: [{ column: 'id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+    ];
+
+    function VfkFocusHarness() {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+        target_schema: 'dbo',
+        target_table: 'customers',
+        sample_percent: 10,
+        root_predicate: null,
+        seed_ref: 'lower-env-seed-v1',
+        lookup_mode: 'referenced_only',
+        cycle_break_edges: [],
+        virtual_foreign_keys: [
+          {
+            name: 'vfk_first',
+            child_schema: 'dbo',
+            child_table: 'orders',
+            child_columns: ['customer_id'],
+            parent_schema: 'dbo',
+            parent_table: 'customers',
+            parent_columns: ['id'],
+          },
+          {
+            name: 'vfk_second',
+            child_schema: 'dbo',
+            child_table: 'orders',
+            child_columns: ['tenant_id'],
+            parent_schema: 'dbo',
+            parent_table: 'customers',
+            parent_columns: ['tenant_id'],
+          },
+        ],
+      });
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <SubsettingPanel
+            tables={bakTables}
+            catalogTables={bakCatalog}
+            subsetting={subsetting}
+            editable={true}
+            onChange={setSubsetting}
+          />
+        </main>
+      );
+    }
+
+    render(<VfkFocusHarness />);
+
+    // 1. Removing the first VFK moves focus to the surviving second VFK's remove button.
+    const removeFirst = screen.getByRole('button', { name: 'Remove virtual FK vfk_first' });
+    removeFirst.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Remove virtual FK vfk_second' })).toHaveFocus();
+
+    // 2. Removing the last VFK moves focus to the Add virtual FK button, never document.body.
+    await user.keyboard('{Enter}');
+    const addVfkBtn = screen.getByRole('button', { name: /add virtual fk/i });
+    expect(addVfkBtn).toHaveFocus();
+
+    // 3. Inside the VFK editor, removing column pairs restores focus to surviving remove button,
+    //    then to the + Column pair button when only 1 pair remains.
+    await user.click(addVfkBtn);
+    const editor = screen.getByTestId('virtual-fk-editor');
+    const addPairBtn = within(editor).getByRole('button', { name: /column pair/i });
+    await user.click(addPairBtn);
+    await user.click(addPairBtn);
+
+    const removePair2 = within(editor).getByRole('button', { name: 'Remove column pair 2' });
+    removePair2.focus();
+    await user.keyboard('{Enter}');
+    expect(within(editor).getByRole('button', { name: 'Remove column pair 2' })).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+    expect(addPairBtn).toHaveFocus();
+
+    // 4. Canceling the VFK editor restores focus to Add virtual FK.
+    const cancelBtn = within(editor).getByRole('button', { name: 'Cancel' });
+    cancelBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.queryByTestId('virtual-fk-editor')).not.toBeInTheDocument();
+    expect(addVfkBtn).toHaveFocus();
+
+    // 5. Saving the VFK editor restores focus to Add virtual FK.
+    await user.click(addVfkBtn);
+    const saveEditor = screen.getByTestId('virtual-fk-editor');
+    await user.type(
+      within(saveEditor).getByRole('combobox', { name: 'Child column' }),
+      'customer_id',
+    );
+    await user.type(within(saveEditor).getByRole('combobox', { name: 'Parent column' }), 'id');
+    const saveBtn = within(saveEditor).getByRole('button', { name: 'Save' });
+    saveBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.queryByTestId('virtual-fk-editor')).not.toBeInTheDocument();
+    expect(addVfkBtn).toHaveFocus();
+  });
+
+  it('renders server-side subset volume estimates, provenance pill, caveats, Unknown stats, and sortable Table view', async () => {
+    const user = userEvent.setup();
+    const policyId = '00000000-0000-4000-8008-000000000099';
+    const estimateResponse: PolicySubsetEstimateResponse = {
+      policy_id: policyId,
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      provenance: 'run_calibrated',
+      calibrated_run_id: '00000000-0000-4000-800c-000000000042',
+      subsetting_enabled: true,
+      wave_count: 2,
+      tables_with_missing_stats: 1,
+      total_source_rows: 4000,
+      total_estimated_output_rows: 620,
+      total_source_bytes: 40000,
+      total_estimated_output_bytes: 6200,
+      row_reduction_pct: 84.5,
+      byte_reduction_pct: 84.5,
+      caveats: [
+        'Root predicate selectivity is not evaluated without reading source pages; root and downstream counts assume 100% predicate match before sampling.',
+        'Catalog row/byte counts are missing for 1 table (dbo.AuditLogs); totals reflect partial coverage.',
+      ],
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          table_ref: 'dbo.Patients',
+          wave_index: 0,
+          mode: 'de_identify',
+          role: 'root',
+          source_rows: 1000,
+          estimated_output_rows: 100,
+          source_bytes: 10000,
+          estimated_output_bytes: 1000,
+          row_retention_pct: 10.0,
+          calibrated: false,
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'AuditLogs',
+          table_ref: 'dbo.AuditLogs',
+          wave_index: 0,
+          mode: 'truncate',
+          role: 'truncate',
+          source_rows: null,
+          estimated_output_rows: 0,
+          source_bytes: null,
+          estimated_output_bytes: 0,
+          row_retention_pct: 0.0,
+          calibrated: false,
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'Encounters',
+          table_ref: 'dbo.Encounters',
+          wave_index: 1,
+          mode: 'de_identify',
+          role: 'downstream',
+          source_rows: 3000,
+          estimated_output_rows: 520,
+          source_bytes: 30000,
+          estimated_output_bytes: 5200,
+          row_retention_pct: 17.3,
+          calibrated: true,
+        },
+      ],
+    };
+
+    server.use(
+      http.post(`${API_BASE}/policies/${policyId}/subset-estimate`, () =>
+        HttpResponse.json(estimateResponse),
+      ),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <SubsettingPanel
+          policyId={policyId}
+          snapshotId="00000000-0000-4000-8003-000000000001"
+          tables={TABLES}
+          catalogTables={CATALOG}
+          subsetting={{
+            target_schema: 'dbo',
+            target_table: 'Patients',
+            sample_percent: 10,
+            root_predicate: "region_code = 'US'",
+            seed_ref: 'lower-env-seed-v1',
+            lookup_mode: 'full',
+            cycle_break_edges: [],
+          }}
+          editable={true}
+          onChange={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+
+    // Wait for server estimate to populate provenance pill, volume strip, and caveats.
+    await waitFor(() => {
+      expect(screen.getByTestId('subset-estimate-provenance')).toHaveTextContent(
+        'Calibrated from last run',
+      );
+    });
+
+    const summaryStrip = screen.getByTestId('subset-volume-summary');
+    expect(summaryStrip).toHaveTextContent('4,000 rows');
+    expect(summaryStrip).toHaveTextContent('620 rows');
+    expect(summaryStrip).toHaveTextContent('84.5%');
+
+    const caveatsBanner = screen.getByTestId('subset-estimate-caveats');
+    expect(caveatsBanner).toHaveTextContent(/Root predicate selectivity/i);
+    expect(caveatsBanner).toHaveTextContent(/partial coverage/i);
+    expect(caveatsBanner).not.toHaveAttribute('role', 'alert');
+
+    // Waves view shows right-aligned source -> output counts and Unknown for missing stats.
+    expect(preview).toHaveTextContent('1,000 → ~100 rows');
+    expect(preview).toHaveTextContent('3,000 → ~520 rows');
+    expect(preview).toHaveTextContent('Unknown → 0 rows');
+
+    // Switch to Table view and verify sorting.
+    const tableTab = within(preview).getByRole('button', { name: 'Table' });
+    await user.click(tableTab);
+
+    const table = within(preview).getByRole('table');
+    const getRowOrder = () =>
+      within(table)
+        .getAllByRole('row')
+        .slice(1)
+        .map((r) => within(r).getAllByRole('cell')[0]?.textContent ?? '');
+
+    // Default sort is Source rows descending: Encounters (3000), Patients (1000), AuditLogs (null last).
+    expect(getRowOrder()).toEqual(['dbo.Encounters', 'dbo.Patients', 'dbo.AuditLogs']);
+
+    // Click Est. output rows header once (desc), then again to flip to ascending.
+    const estRowsBtn = within(table).getByRole('button', { name: /est\. output rows/i });
+    await user.click(estRowsBtn);
+    expect(getRowOrder()).toEqual(['dbo.Encounters', 'dbo.Patients', 'dbo.AuditLogs']);
+    await user.click(estRowsBtn);
+    expect(getRowOrder()).toEqual(['dbo.AuditLogs', 'dbo.Patients', 'dbo.Encounters']);
+
+    // Click Source bytes header to sort descending (nulls last).
+    await user.click(within(table).getByRole('button', { name: /source bytes/i }));
+    expect(getRowOrder()).toEqual(['dbo.Encounters', 'dbo.Patients', 'dbo.AuditLogs']);
   });
 });

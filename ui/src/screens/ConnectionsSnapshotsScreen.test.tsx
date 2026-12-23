@@ -206,20 +206,22 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.click(
       within(connectionsSection).getByRole('button', { name: /^test claims-postgres$/i }),
     );
-    const probeAlert = await within(connectionsSection).findByRole('alert');
-    expect(probeAlert).toHaveTextContent(/partial check/i);
-    expect(probeAlert).toHaveTextContent(/worker-local-1/i);
-    expect(probeAlert).toHaveTextContent(/configuration valid/i);
-    expect(probeAlert).toHaveTextContent(/secret reference/i);
-    expect(probeAlert).toHaveTextContent(/tls & credentials/i);
-    expect(probeAlert).toHaveTextContent(/read access/i);
-    expect(probeAlert).toHaveTextContent(/credentials unwrapped on worker only \(adr 0008\)/i);
-    expect(
-      within(probeAlert).getByRole('button', { name: /retry on worker/i }),
-    ).toBeInTheDocument();
+    const probeCard = await within(connectionsSection).findByRole('region', {
+      name: /partial check/i,
+    });
+    expect(probeCard).toHaveTextContent(/partial check/i);
+    expect(probeCard).toHaveTextContent(/worker-local-1/i);
+    expect(probeCard).toHaveTextContent(/configuration valid/i);
+    expect(probeCard).toHaveTextContent(/secret reference/i);
+    expect(probeCard).toHaveTextContent(/tls & credentials/i);
+    expect(probeCard).toHaveTextContent(/read access/i);
+    expect(probeCard).toHaveTextContent(/credentials unwrapped on worker only \(adr 0008\)/i);
+    expect(within(probeCard).getByRole('button', { name: /retry on worker/i })).toBeInTheDocument();
 
-    await user.click(within(probeAlert).getByRole('button', { name: /dismiss test result/i }));
-    expect(within(connectionsSection).queryByRole('alert')).not.toBeInTheDocument();
+    await user.click(within(probeCard).getByRole('button', { name: /dismiss test result/i }));
+    expect(
+      within(connectionsSection).queryByRole('region', { name: /partial check/i }),
+    ).not.toBeInTheDocument();
 
     // Expand inline Edit on claims-postgres -> exposes Cancel, Test Connection, and Save Changes.
     await user.click(
@@ -2820,9 +2822,9 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.click(
       within(connectionsSection).getByRole('button', { name: /^test claims-postgres$/i }),
     );
-    expect(await within(connectionsSection).findByRole('alert')).toHaveTextContent(
-      /partial check/i,
-    );
+    expect(
+      await within(connectionsSection).findByRole('region', { name: /partial check/i }),
+    ).toHaveTextContent(/partial check/i);
 
     // 2. Open Edit mode -> run Test Connection -> edit a field -> form probe clears immediately.
     await user.click(
@@ -2832,20 +2834,22 @@ describe('ConnectionsSnapshotsScreen', () => {
       name: /edit source connection claims-postgres/i,
     });
     await user.click(within(editForm).getByRole('button', { name: /test connection/i }));
-    const editProbeAlert = await within(editForm).findByRole('alert');
-    expect(editProbeAlert).toHaveTextContent(/partial check/i);
+    const editProbeCard = await within(editForm).findByRole('region', { name: /partial check/i });
+    expect(editProbeCard).toHaveTextContent(/partial check/i);
 
     // Dismiss button on form TestResultBox dismisses the probe.
-    await user.click(within(editProbeAlert).getByRole('button', { name: /dismiss test result/i }));
-    expect(within(editForm).queryByRole('alert')).not.toBeInTheDocument();
+    await user.click(within(editProbeCard).getByRole('button', { name: /dismiss test result/i }));
+    expect(within(editForm).queryByTestId('test-result-box')).not.toBeInTheDocument();
 
     // Run Test Connection again, then edit Host -> stale form probe clears on change.
     await user.click(within(editForm).getByRole('button', { name: /test connection/i }));
-    expect(await within(editForm).findByRole('alert')).toHaveTextContent(/partial check/i);
+    expect(
+      await within(editForm).findByRole('region', { name: /partial check/i }),
+    ).toHaveTextContent(/partial check/i);
 
     const hostInput = within(editForm).getByLabelText(/^host$/i);
     await user.type(hostInput, '.updated');
-    expect(within(editForm).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(editForm).queryByTestId('test-result-box')).not.toBeInTheDocument();
 
     // 3. Save Changes closes edit mode and clears the pre-edit row TestResultBox!
     await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
@@ -2856,7 +2860,7 @@ describe('ConnectionsSnapshotsScreen', () => {
         }),
       ).not.toBeInTheDocument();
     });
-    expect(within(connectionsSection).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(connectionsSection).queryByTestId('test-result-box')).not.toBeInTheDocument();
 
     // 4. Same stale-row-probe cleanup for Target Sinks (including row probe error).
     const sinksSection = screen.getByRole('region', { name: /target sinks/i });
@@ -3456,17 +3460,18 @@ describe('ConnectionsSnapshotsScreen', () => {
       );
 
       const alert = await within(sourcesSection).findByRole('alert');
-      expect(await within(alert).findByText('Status check failed')).toBeInTheDocument();
+      const resultBox = within(sourcesSection).getByTestId('test-result-box');
+      expect(await within(resultBox).findByText('Status check failed')).toBeInTheDocument();
       expect(
         within(alert).getByText(/verification job expired or the server restarted/i),
       ).toBeInTheDocument();
-      expect(alert.querySelector('.animate-spin')).toBeNull();
+      expect(resultBox.querySelector('.animate-spin')).toBeNull();
       expect(firstJobPollCount).toBe(1);
 
       await new Promise((r) => setTimeout(r, 150));
       expect(firstJobPollCount).toBe(1);
 
-      await user.click(within(alert).getByRole('button', { name: /re-run connection test/i }));
+      await user.click(within(resultBox).getByRole('button', { name: /re-run connection test/i }));
       expect(await within(sourcesSection).findByText('Verification passed')).toBeInTheDocument();
       expect(testPostCount).toBe(2);
     });
@@ -3518,11 +3523,12 @@ describe('ConnectionsSnapshotsScreen', () => {
       );
 
       const alert = await within(sinksSection).findByRole('alert');
-      expect(await within(alert).findByText('Status check failed')).toBeInTheDocument();
+      const resultBox = within(sinksSection).getByTestId('test-result-box');
+      expect(await within(resultBox).findByText('Status check failed')).toBeInTheDocument();
       expect(
         within(alert).getByText(/permission is required to check verification status/i),
       ).toBeInTheDocument();
-      expect(alert.querySelector('.animate-spin')).toBeNull();
+      expect(resultBox.querySelector('.animate-spin')).toBeNull();
       expect(pollCount).toBe(1);
 
       await new Promise((r) => setTimeout(r, 150));
@@ -3644,20 +3650,21 @@ describe('ConnectionsSnapshotsScreen', () => {
       await user.click(within(sinkForm).getByRole('button', { name: /test sink/i }));
 
       const sinkAlert = await within(sinkForm).findByRole('alert');
-      expect(await within(sinkAlert).findByText('Status check failed')).toBeInTheDocument();
+      const sinkResultBox = within(sinkForm).getByTestId('test-result-box');
+      expect(await within(sinkResultBox).findByText('Status check failed')).toBeInTheDocument();
       expect(
         within(sinkAlert).getByText(
           /server could not return probe status after multiple attempts/i,
         ),
       ).toBeInTheDocument();
-      expect(sinkAlert.querySelector('.animate-spin')).toBeNull();
+      expect(sinkResultBox.querySelector('.animate-spin')).toBeNull();
       expect(serverErrPollCount).toBe(3);
 
       await new Promise((r) => setTimeout(r, 150));
       expect(serverErrPollCount).toBe(3);
 
       serverErrRecover = true;
-      await user.click(within(sinkAlert).getByRole('button', { name: /retry check/i }));
+      await user.click(within(sinkResultBox).getByRole('button', { name: /retry check/i }));
       expect(await within(sinkForm).findByText('Verification passed')).toBeInTheDocument();
 
       // Source Connection Add form: network error -> exhausts 3 attempts -> stops polling.
@@ -3667,15 +3674,302 @@ describe('ConnectionsSnapshotsScreen', () => {
       await user.click(within(connForm).getByRole('button', { name: /test connection/i }));
 
       const connAlert = await within(connForm).findByRole('alert');
-      expect(await within(connAlert).findByText('Status check failed')).toBeInTheDocument();
+      const connResultBox = within(connForm).getByTestId('test-result-box');
+      expect(await within(connResultBox).findByText('Status check failed')).toBeInTheDocument();
       expect(
         within(connAlert).getByText(/could not reach the server to refresh probe status/i),
       ).toBeInTheDocument();
-      expect(connAlert.querySelector('.animate-spin')).toBeNull();
+      expect(connResultBox.querySelector('.animate-spin')).toBeNull();
       expect(networkErrPollCount).toBe(3);
 
       await new Promise((r) => setTimeout(r, 150));
       expect(networkErrPollCount).toBe(3);
     });
+  });
+
+  it('surfaces initial discovery-jobs query failure with Retry recovery and pending feedback', async () => {
+    const user = userEvent.setup();
+    const connId = '00000000-0000-4000-8002-000000000951';
+    const conn: Connection = {
+      id: connId,
+      name: 'initial-error-source',
+      kind: 'mssql-bak',
+      config: { uri: 's3://synthetic-backups/mssql/clinical/' },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8001-000000000001',
+      created_at: '2026-12-01T00:00:00Z',
+    };
+
+    let shouldFail = true;
+    let resolveRetry: (() => void) | null = null;
+    let fetchCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/snapshots`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, async ({ params }) => {
+        if (params.id !== connId) return HttpResponse.json([]);
+        fetchCount += 1;
+        if (shouldFail) {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'unavailable',
+                message: 'Service temporarily unavailable. Please retry.',
+              },
+            },
+            { status: 503 },
+          );
+        }
+        await new Promise<void>((resolve) => {
+          resolveRetry = resolve;
+        });
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8013-000000000951',
+            connection_id: connId,
+            status: 'completed',
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: 'worker-recovered-1',
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 3,
+            suggestions_registered: 1,
+            error_detail: null,
+            created_at: '2026-12-04T03:00:00Z',
+            started_at: '2026-12-04T03:00:01Z',
+            finished_at: '2026-12-04T03:00:05Z',
+          },
+        ]);
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: Infinity },
+        mutations: { retry: false },
+      },
+    });
+    queryClient.setQueryData(['connections', 'overview'], []);
+    queryClient.setQueryData(['connections'], [conn]);
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={issueMockSession('riley.operator')}>
+          <RealtimeProvider>
+            <ConnectionsSnapshotsScreen onInspectSnapshot={() => {}} />
+          </RealtimeProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to check discovery scan status:');
+    expect(alert).toHaveTextContent('Service temporarily unavailable. Please retry.');
+    expect(fetchCount).toBe(1);
+
+    const scanBtn = screen.getByRole('button', {
+      name: /scan for snapshots on initial-error-source/i,
+    });
+    expect(scanBtn).toBeEnabled();
+    expect(scanBtn).toHaveTextContent('Scan for Snapshots');
+
+    // Click Retry -> triggers refetch and recovers to DiscoveryStatusStrip.
+    shouldFail = false;
+    const retryBtn = within(alert).getByRole('button', { name: /^retry$/i });
+    await user.click(retryBtn);
+
+    await waitFor(() => {
+      expect(fetchCount).toBe(2);
+    });
+
+    // Resolve retry -> recovered DiscoveryStatusStrip renders and error alert stays cleared.
+    act(() => {
+      resolveRetry?.();
+    });
+
+    await screen.findByText(/last scan completed by/i);
+    expect(screen.queryByText(/unable to check discovery scan status/i)).not.toBeInTheDocument();
+  });
+
+  it('clears stuck Scanning state and hides DiscoveryStatusStrip when discovery-jobs polling fails', async () => {
+    const user = userEvent.setup();
+    const connId = '00000000-0000-4000-8002-000000000952';
+    const jobId = '00000000-0000-4000-8013-000000000952';
+    const startedAt = new Date().toISOString();
+    let failPoll = true;
+    let resolveRetry: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'polling-error-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/mssql/clinical/' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: startedAt,
+            },
+            snapshots: [],
+            discovery_jobs: [
+              {
+                id: jobId,
+                connection_id: connId,
+                status: 'leased',
+                requested_by: '00000000-0000-4000-8001-000000000001',
+                lease_owner: 'worker-poll-1',
+                lease_expires_at: null,
+                snapshot_id: null,
+                tables_discovered: 0,
+                suggestions_registered: 0,
+                error_detail: null,
+                created_at: startedAt,
+                started_at: startedAt,
+                finished_at: null,
+              },
+            ],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, async () => {
+        if (failPoll) {
+          return HttpResponse.json(
+            { error: { code: 'unavailable', message: 'Discovery polling failed' } },
+            { status: 503 },
+          );
+        }
+        await new Promise<void>((resolve) => {
+          resolveRetry = resolve;
+        });
+        return HttpResponse.json([
+          {
+            id: jobId,
+            connection_id: connId,
+            status: 'completed',
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: 'worker-poll-1',
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 5,
+            suggestions_registered: 2,
+            error_detail: null,
+            created_at: startedAt,
+            started_at: startedAt,
+            finished_at: new Date().toISOString(),
+          },
+        ]);
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={issueMockSession('riley.operator')}>
+          <RealtimeConnectionContext.Provider
+            value={{ connectionState: 'reconnecting', transportKind: 'mock-bus' }}
+          >
+            <ConnectionsSnapshotsScreen onInspectSnapshot={() => {}} />
+          </RealtimeConnectionContext.Provider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    // Initially hydrated with leased job -> Scan for Snapshots shows Scanning… and DiscoveryStatusStrip is visible.
+    const scanBtn = await screen.findByRole('button', {
+      name: /scan for snapshots on polling-error-source/i,
+    });
+    expect(scanBtn).toBeDisabled();
+    expect(scanBtn).toHaveTextContent('Scanning…');
+    expect(screen.getByRole('button', { name: /cancel scan/i })).toBeInTheDocument();
+
+    // After fallback 1,500 ms poll fails -> error alert appears, DiscoveryStatusStrip hides, and Scan button unlocks.
+    const alert = await screen.findByRole('alert', undefined, { timeout: 4000 });
+    expect(alert).toHaveTextContent('Unable to check discovery scan status:');
+    expect(alert).toHaveTextContent('Discovery polling failed');
+    expect(screen.queryByRole('button', { name: /cancel scan/i })).not.toBeInTheDocument();
+    expect(scanBtn).toBeEnabled();
+    expect(scanBtn).toHaveTextContent('Scan for Snapshots');
+
+    // Retry shows pending feedback ("Retrying…") while refetching and recovers once resolved.
+    failPoll = false;
+    await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => {
+      expect(within(alert).getByRole('button', { name: /retrying…/i })).toBeDisabled();
+    });
+
+    act(() => {
+      resolveRetry?.();
+    });
+
+    await screen.findByText(/last scan completed by/i);
+    expect(screen.queryByText(/unable to check discovery scan status/i)).not.toBeInTheDocument();
+  });
+
+  it('sorts discovered snapshots newest-first and preserves server order on equal timestamps', async () => {
+    const connId = '00000000-0000-4000-8002-000000000953';
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'clinical-backups-s3',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/mssql/clinical/' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: '2026-12-01T00:00:00Z',
+            },
+            snapshots: [
+              {
+                id: '00000000-0000-4000-8003-000000000951',
+                connection_id: connId,
+                snapshot_key: 'ClinicalDW_full_20261201.bak',
+                database_name: 'ClinicalDW',
+                backup_lsn: '42000000012400001',
+                content_hash: 'a3f1c9e07b2d00000000000000003d5f',
+                discovered_at: '2026-12-01T03:10:00Z',
+              },
+              {
+                id: '00000000-0000-4000-8003-000000000952',
+                connection_id: connId,
+                snapshot_key: 'ClinicalDW_diff_20261204_a.bak',
+                database_name: 'ClinicalDW',
+                backup_lsn: '42000000012800004',
+                content_hash: '7b4e2f19a8c100000000000000009e2a',
+                discovered_at: '2026-12-04T03:10:00Z',
+              },
+              {
+                id: '00000000-0000-4000-8003-000000000953',
+                connection_id: connId,
+                snapshot_key: 'ClinicalDW_diff_20261204_b.bak',
+                database_name: 'ClinicalDW',
+                backup_lsn: '42000000012800005',
+                content_hash: '8c5f3a20b9d200000000000000004f6b',
+                discovered_at: '2026-12-04T03:10:00Z',
+              },
+            ],
+            discovery_jobs: [],
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+
+    await screen.findByText('ClinicalDW_diff_20261204_a.bak');
+    const snapshotsSection = screen.getByRole('region', { name: /discovered snapshots/i });
+    const items = within(snapshotsSection).getAllByRole('listitem');
+    expect(items.map((item) => item.textContent)).toEqual([
+      expect.stringContaining('ClinicalDW_diff_20261204_a.bak'),
+      expect.stringContaining('ClinicalDW_diff_20261204_b.bak'),
+      expect.stringContaining('ClinicalDW_full_20261201.bak'),
+    ]);
   });
 });

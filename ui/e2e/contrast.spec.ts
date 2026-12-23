@@ -38,7 +38,12 @@ async function signIn(page: Page, username: string) {
 }
 
 async function signOut(page: Page) {
-  await page.getByRole('button', { name: /sign out/i }).click();
+  const signedInRegion = page.getByRole('region', { name: /signed-in user/i });
+  await signedInRegion.getByRole('button', { name: /account menu$/i }).click();
+  await page
+    .getByRole('menu', { name: /^account menu$/i })
+    .getByRole('menuitem', { name: /sign out/i })
+    .click();
   await expect(page.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
 }
 
@@ -951,6 +956,190 @@ test.describe('Keys & Secrets scrolled-table contrast in Light and Dark themes',
       await expect(unusedCell).toHaveCSS('color', expectedColor);
 
       await expectZeroContrastViolations(page, `Keys & Secrets — scrolled right (${theme})`);
+    });
+  }
+});
+
+test.describe('Dark-aware violet palette and Copy ID focus ring contrast in Light and Dark themes', () => {
+  for (const theme of ['Light', 'Dark'] as const) {
+    test(`Keys & Secrets webhook_signing badge and Copy ID focus ring meet WCAG 2.2 AA contrast in ${theme} theme`, async ({
+      page,
+    }) => {
+      await signInAsAdmin(page);
+      await setTheme(page, theme);
+
+      await page.getByRole('link', { name: /keys & secrets/i }).click();
+      await expect(page.getByRole('heading', { name: 'Keys & Secrets', level: 1 })).toBeVisible();
+
+      const webhookBadge = page
+        .locator('table')
+        .getByText('webhook_signing', { exact: true })
+        .first();
+      await expect(webhookBadge).toBeVisible();
+      await expect(webhookBadge).toHaveCSS(
+        'background-color',
+        theme === 'Light' ? 'rgb(245, 243, 255)' : 'rgb(38, 24, 61)',
+      );
+      await expect(webhookBadge).toHaveCSS(
+        'color',
+        theme === 'Light' ? 'rgb(91, 33, 182)' : 'rgb(221, 214, 254)',
+      );
+
+      const copyIdBtn = page.getByRole('button', {
+        name: /^Copy ID for secret pagerduty-hmac-secret$/i,
+      });
+      await expect(copyIdBtn).toBeVisible();
+      await copyIdBtn.focus();
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Shift+Tab');
+
+      const focusMetrics = await copyIdBtn.evaluate((el) => {
+        const parse = (css: string): [number, number, number] => {
+          const m = css.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/);
+          return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+        };
+        const lum = ([r, g, b]: [number, number, number]) => {
+          const lin = (c: number) => {
+            const s = c / 255;
+            return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+          };
+          return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+        };
+        const style = getComputedStyle(el);
+        const bgStyle = getComputedStyle(el).backgroundColor;
+        const l1 = lum(parse(style.outlineColor));
+        const l2 = lum(parse(bgStyle));
+        return {
+          matchesFocusVisible: el.matches(':focus-visible'),
+          outlineStyle: style.outlineStyle,
+          outlineWidth: Number.parseFloat(style.outlineWidth),
+          outlineColor: style.outlineColor,
+          outlineContrast: Number(
+            ((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)).toFixed(2),
+          ),
+        };
+      });
+
+      expect(focusMetrics.matchesFocusVisible).toBe(true);
+      expect(focusMetrics.outlineStyle).toBe('solid');
+      expect(focusMetrics.outlineWidth).toBeGreaterThanOrEqual(2);
+      expect(focusMetrics.outlineColor).toBe(
+        theme === 'Light' ? 'rgb(0, 106, 99)' : 'rgb(130, 213, 204)',
+      );
+      expect(focusMetrics.outlineContrast).toBeGreaterThanOrEqual(theme === 'Light' ? 4.5 : 9.0);
+
+      await expectZeroContrastViolations(page, `Keys & Secrets — violet & focus (${theme})`);
+    });
+
+    test(`SubsettingPanel virtual FK badges and Remove virtual FK cycle button meet WCAG 2.2 AA contrast in ${theme} theme`, async ({
+      page,
+    }) => {
+      await signInAsAdmin(page);
+      await setTheme(page, theme);
+
+      await page.getByRole('link', { name: /policy editor/i }).click();
+      await expect(page.getByRole('heading', { name: 'Policy Editor', level: 1 })).toBeVisible();
+
+      const subsettingPanel = page.getByTestId('policy-subsetting-panel');
+      const enableSubsetting = subsettingPanel.getByRole('checkbox', {
+        name: 'Enable percentage subsetting',
+      });
+      if (!(await enableSubsetting.isChecked())) {
+        await enableSubsetting.check();
+      }
+
+      // 1. Add a valid virtual FK so Virtual badges render in both the list and wave preview.
+      await subsettingPanel.getByRole('button', { name: /add virtual fk/i }).click();
+      const vfkEditor = subsettingPanel.getByTestId('virtual-fk-editor');
+      await expect(vfkEditor).toBeVisible();
+      await vfkEditor.getByLabel('Child table').selectOption('dbo.Encounters');
+      await vfkEditor.getByLabel('Parent table').selectOption('dbo.Patients');
+      await vfkEditor.getByLabel('Edge name').fill('vfk_encounters_patients');
+      await vfkEditor.getByLabel('Child column').fill('patient_id');
+      await vfkEditor.getByLabel('Parent column').fill('patient_id');
+      await vfkEditor.getByRole('button', { name: /^save$/i }).click();
+
+      const vfkRow = subsettingPanel.getByTestId('virtual-fk-row-vfk_encounters_patients');
+      await expect(vfkRow).toBeVisible();
+      const listVirtualBadge = vfkRow.getByText('Virtual', { exact: true });
+      await expect(listVirtualBadge).toBeVisible();
+      await expect(listVirtualBadge).toHaveCSS(
+        'background-color',
+        theme === 'Light' ? 'rgb(237, 233, 254)' : 'rgb(50, 32, 80)',
+      );
+      await expect(listVirtualBadge).toHaveCSS(
+        'color',
+        theme === 'Light' ? 'rgb(91, 33, 182)' : 'rgb(221, 214, 254)',
+      );
+
+      const waveVirtualBadge = subsettingPanel.locator('ol').getByText('Virtual', { exact: true });
+      await expect(waveVirtualBadge.first()).toBeVisible();
+      await expect(waveVirtualBadge.first()).toHaveCSS(
+        'background-color',
+        theme === 'Light' ? 'rgb(237, 233, 254)' : 'rgb(50, 32, 80)',
+      );
+      await expect(waveVirtualBadge.first()).toHaveCSS(
+        'color',
+        theme === 'Light' ? 'rgb(91, 33, 182)' : 'rgb(221, 214, 254)',
+      );
+
+      await expectZeroContrastViolations(page, `SubsettingPanel virtual FK badges (${theme})`);
+
+      // 2. Add an opposing virtual FK to create a cycle and render the Remove virtual FK button.
+      await subsettingPanel.getByRole('button', { name: /add virtual fk/i }).click();
+      await expect(vfkEditor).toBeVisible();
+      await vfkEditor.getByLabel('Child table').selectOption('dbo.Patients');
+      await vfkEditor.getByLabel('Parent table').selectOption('dbo.Encounters');
+      await vfkEditor.getByLabel('Edge name').fill('vfk_patients_cycle');
+      await vfkEditor.getByLabel('Child column').fill('patient_id');
+      await vfkEditor.getByLabel('Parent column').fill('encounter_id');
+      await vfkEditor.getByRole('button', { name: /^save$/i }).click();
+
+      const removeVfkBtn = subsettingPanel.getByRole('button', {
+        name: /Remove virtual FK: dbo\.Patients \(vfk_patients_cycle\)/i,
+      });
+      await expect(removeVfkBtn).toBeVisible();
+
+      const removeBtnContrast = await removeVfkBtn.evaluate((el) => {
+        const parse = (css: string): [number, number, number] => {
+          const m = css.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/);
+          return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+        };
+        const lum = ([r, g, b]: [number, number, number]) => {
+          const lin = (c: number) => {
+            const s = c / 255;
+            return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+          };
+          return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+        };
+        const ratio = (a: string, b: string) => {
+          const l1 = lum(parse(a));
+          const l2 = lum(parse(b));
+          return Number(((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)).toFixed(2));
+        };
+        const style = getComputedStyle(el);
+        const containerBg = el.parentElement?.parentElement
+          ? getComputedStyle(el.parentElement.parentElement).backgroundColor
+          : style.backgroundColor;
+        return {
+          textColor: style.color,
+          bgColor: style.backgroundColor,
+          borderColor: style.borderTopColor,
+          textRatio: ratio(style.color, style.backgroundColor),
+          borderRatio: ratio(style.borderTopColor, containerBg),
+        };
+      });
+
+      expect(removeBtnContrast.textColor).toBe(
+        theme === 'Light' ? 'rgb(91, 33, 182)' : 'rgb(221, 214, 254)',
+      );
+      expect(removeBtnContrast.textRatio).toBeGreaterThanOrEqual(4.5);
+      expect(removeBtnContrast.borderRatio).toBeGreaterThanOrEqual(3.0);
+
+      await expectZeroContrastViolations(
+        page,
+        `SubsettingPanel cycle Remove virtual FK (${theme})`,
+      );
     });
   }
 });

@@ -1116,4 +1116,167 @@ describe('ApprovalsScreen', () => {
       expect(screen.queryByTestId('approvals-no-approver-callout')).not.toBeInTheDocument();
     });
   });
+
+  it('shows structured per-path diffs in Changes tab and column transform_params and subsetting with virtual foreign keys in Full Policy tab', async () => {
+    const user = userEvent.setup();
+    const policyId = 'cccccccc-cccc-cccc-cccc-ccccccccccc1';
+    const policy = {
+      id: policyId,
+      name: 'Semi-Structured Clinical Policy',
+      description: 'JSON masking and subsetting policy',
+      environment: 'lower-env',
+      target_mode: 'raw',
+      connection_id: '11111111-1111-1111-1111-111111111101',
+      sink_id: '22222222-2222-2222-2222-222222222201',
+      latest_version: 2,
+      latest_version_state: 'in_review',
+      latest_approved_version: 1,
+      created_by: '00000000-0000-0000-0000-000000000002',
+      created_at: '2026-11-10T09:00:00Z',
+      archived_at: null,
+      archived_by: null,
+    };
+
+    const v1Def = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'ClinicalNotes',
+          columns: [
+            {
+              column: 'payload',
+              action: 'json_mask',
+              classification: 'phi.direct',
+              transform_params: {
+                path_rules: [
+                  {
+                    path: '$.patient.ssn',
+                    action: 'redact',
+                    transform_params: { mask_char: '*', keep_last: 2 },
+                  },
+                ],
+                on_parse_error: 'null',
+              },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    };
+
+    const v2Def = {
+      subsetting: {
+        target_schema: 'dbo',
+        target_table: 'ClinicalNotes',
+        sample_percent: 15,
+        seed_ref: 'clinical-subset-seed',
+        lookup_mode: 'full',
+        root_predicate: "status = 'active'",
+        cycle_break_edges: [],
+        virtual_foreign_keys: [
+          {
+            name: 'vfk_notes_patients',
+            child_schema: 'dbo',
+            child_table: 'ClinicalNotes',
+            child_columns: ['patient_id'],
+            parent_schema: 'dbo',
+            parent_table: 'Patients',
+            parent_columns: ['patient_id'],
+          },
+        ],
+      },
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'ClinicalNotes',
+          columns: [
+            {
+              column: 'payload',
+              action: 'json_mask',
+              classification: 'phi.direct',
+              transform_params: {
+                path_rules: [
+                  {
+                    path: '$.patient.ssn',
+                    action: 'redact',
+                    transform_params: { mask_char: '*', keep_last: 4 },
+                  },
+                ],
+                on_parse_error: 'null',
+              },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    };
+
+    const v1 = {
+      id: 'dddddddd-dddd-dddd-dddd-dddddddddd01',
+      policy_id: policyId,
+      version: 1,
+      state: 'approved',
+      author_id: '00000000-0000-0000-0000-000000000002',
+      author_username: 'alex.steward',
+      author_display_name: 'Alex Steward',
+      definition: v1Def,
+      definition_hash: 'sha256:v1',
+      created_at: '2026-11-10T09:00:00Z',
+      submitted_at: '2026-11-10T09:05:00Z',
+      finalized_at: '2026-11-10T09:10:00Z',
+    };
+
+    const v2 = {
+      id: 'dddddddd-dddd-dddd-dddd-dddddddddd02',
+      policy_id: policyId,
+      version: 2,
+      state: 'in_review',
+      author_id: '00000000-0000-0000-0000-000000000002',
+      author_username: 'alex.steward',
+      author_display_name: 'Alex Steward',
+      definition: v2Def,
+      definition_hash: 'sha256:v2',
+      created_at: '2026-11-11T09:00:00Z',
+      submitted_at: '2026-11-11T09:05:00Z',
+      finalized_at: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([policy])),
+      http.get(`${API_BASE}/approvals/queue`, () =>
+        HttpResponse.json([
+          {
+            policy,
+            current: { export_version: '1', policy, version: v2, approvals: [] },
+            previous: { export_version: '1', policy, version: v1, approvals: [] },
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('morgan.approver', 'approvals');
+
+    const card = await screen.findByRole('article', {
+      name: /approval review for Semi-Structured Clinical Policy version 2/i,
+    });
+
+    // Changes tab shows per-path edit rather than "No changes."
+    expect(within(card).getByText('column payload · path $.patient.ssn')).toBeInTheDocument();
+    expect(within(card).getByText('redact(mask_char=*, keep_last=2)')).toBeInTheDocument();
+    expect(within(card).getByText('redact(mask_char=*, keep_last=4)')).toBeInTheDocument();
+
+    // Switch to Full Policy tab and verify subsetting, virtual foreign keys, and column transform_params.
+    await user.click(within(card).getByRole('tab', { name: /full policy \(1 table\)/i }));
+    const fullPanel = within(card).getByRole('tabpanel', { name: /full policy \(1 table\)/i });
+    const subsettingSection = within(fullPanel).getByTestId('full-policy-subsetting');
+    expect(subsettingSection).toHaveTextContent('dbo.ClinicalNotes @ 15%');
+    expect(subsettingSection).toHaveTextContent('seed=clinical-subset-seed');
+    expect(subsettingSection).toHaveTextContent("where status = 'active'");
+    expect(subsettingSection).toHaveTextContent(
+      'vfk_notes_patients: dbo.ClinicalNotes(patient_id) → dbo.Patients(patient_id)',
+    );
+    expect(fullPanel).toHaveTextContent(
+      'paths=[$.patient.ssn:redact(mask_char=*, keep_last=4)] · on_parse_error=null',
+    );
+  });
 });

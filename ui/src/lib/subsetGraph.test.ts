@@ -509,4 +509,113 @@ describe('buildSubsetGraphPreview', () => {
       }),
     ]);
   });
+
+  it('flags virtual foreign keys referencing removed child, parent, or both tables with structured orphan details', () => {
+    const partialTables = [makeTableRule('dbo', 'customers'), makeTableRule('dbo', 'orders')];
+
+    const missingChild = buildSubsetGraphPreview(partialTables, catalog, {
+      target_schema: 'dbo',
+      target_table: 'customers',
+      sample_percent: 10,
+      seed_ref: 'seed-1',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+      virtual_foreign_keys: [
+        {
+          name: 'vfk_claims_customers',
+          child_schema: 'dbo',
+          child_table: 'billing_claims',
+          child_columns: ['customer_id'],
+          parent_schema: 'dbo',
+          parent_table: 'customers',
+          parent_columns: ['id'],
+        },
+      ],
+    });
+    expect(missingChild.valid).toBe(false);
+    expect(missingChild.error).toContain('vfk_claims_customers');
+    expect(missingChild.error).toContain('dbo.billing_claims');
+    expect(missingChild.orphanedVirtualFks).toEqual([
+      {
+        name: 'vfk_claims_customers',
+        childTable: 'dbo.billing_claims',
+        parentTable: 'dbo.customers',
+        missingChild: true,
+        missingParent: false,
+      },
+    ]);
+    expect(missingChild.waves).toEqual([]);
+
+    const missingBothAndMultiple = buildSubsetGraphPreview(partialTables, catalog, {
+      target_schema: 'dbo',
+      target_table: 'customers',
+      sample_percent: 10,
+      seed_ref: 'seed-1',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+      virtual_foreign_keys: [
+        {
+          name: 'vfk_orders_missing_parent',
+          child_schema: 'dbo',
+          child_table: 'orders',
+          child_columns: ['product_id'],
+          parent_schema: 'dbo',
+          parent_table: 'products',
+          parent_columns: ['id'],
+        },
+        {
+          name: 'vfk_both_removed',
+          child_schema: 'dbo',
+          child_table: 'invoices',
+          child_columns: ['account_id'],
+          parent_schema: 'dbo',
+          parent_table: 'accounts',
+          parent_columns: ['id'],
+        },
+      ],
+    });
+    expect(missingBothAndMultiple.valid).toBe(false);
+    expect(missingBothAndMultiple.error).toContain('2 virtual foreign keys');
+    expect(missingBothAndMultiple.orphanedVirtualFks).toEqual([
+      {
+        name: 'vfk_orders_missing_parent',
+        childTable: 'dbo.orders',
+        parentTable: 'dbo.products',
+        missingChild: false,
+        missingParent: true,
+      },
+      {
+        name: 'vfk_both_removed',
+        childTable: 'dbo.invoices',
+        parentTable: 'dbo.accounts',
+        missingChild: true,
+        missingParent: true,
+      },
+    ]);
+  });
+
+  it('does not treat virtual foreign keys referencing truncated allow-listed tables as orphans', () => {
+    const preview = buildSubsetGraphPreview(tables, catalog, {
+      target_schema: 'dbo',
+      target_table: 'customers',
+      sample_percent: 10,
+      seed_ref: 'seed-1',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+      virtual_foreign_keys: [
+        {
+          name: 'vfk_audit_customers',
+          child_schema: 'dbo',
+          child_table: 'audit_logs',
+          child_columns: ['customer_id'],
+          parent_schema: 'dbo',
+          parent_table: 'customers',
+          parent_columns: ['id'],
+        },
+      ],
+    });
+    expect(preview.valid).toBe(true);
+    expect(preview.error).toBeNull();
+    expect(preview.orphanedVirtualFks).toEqual([]);
+  });
 });

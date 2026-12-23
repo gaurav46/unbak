@@ -17,11 +17,13 @@ import {
   DEFAULT_PROBE_POLL_TIMEOUT_MS,
   PRIVACY_SUMMARY_GC_TIME_MS,
   REVIEW_CONCURRENCY_LIMIT,
+  SCHEMA_CHANGE_RESOLVE_CONCURRENCY_LIMIT,
   SEARCH_QUERY_GC_TIME_MS,
   setProbePollIntervalMs,
   setProbePollTimeoutMs,
   setRunPollIntervalMs,
   useAuditLog,
+  useBulkResolveSchemaChanges,
   useCatalog,
   useCreateConnection,
   useCreatePolicy,
@@ -32,6 +34,7 @@ import {
   usePipelines,
   usePolicyDecision,
   usePolicyPrivacySummary,
+  usePolicySubsetEstimate,
   usePolicyVersionSummaries,
   useProbeJob,
   useReviewClassifications,
@@ -175,6 +178,117 @@ describe('useRun polling behavior with WebSocket connection state', () => {
     expect(getRunCount).toBe(countAtReconnect);
 
     unmount();
+  });
+});
+
+describe('useBulkResolveSchemaChanges', () => {
+  it('bounds concurrent resolve requests, preserves input-order outcomes, and invalidates schema-changes and audit once', async () => {
+    let activeRequests = 0;
+    let maxConcurrent = 0;
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/:id/resolve`, async ({ params }) => {
+        const id = String(params.id);
+        activeRequests += 1;
+        maxConcurrent = Math.max(maxConcurrent, activeRequests);
+        // Stagger response times so out-of-order completion exercises deterministic ordering.
+        const index = Number(id.replace('chg-', ''));
+        await new Promise((resolve) => setTimeout(resolve, (12 - index) * 8));
+        activeRequests -= 1;
+
+        if (id === 'chg-2' || id === 'chg-9') {
+          return HttpResponse.json(
+            { error: { code: 'conflict', message: `failed ${id}` } },
+            { status: 409 },
+          );
+        }
+        return HttpResponse.json({
+          id,
+          status: 'resolved',
+        });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(() => useBulkResolveSchemaChanges(), { wrapper });
+    const ids = Array.from({ length: 12 }, (_, idx) => `chg-${idx}`);
+
+    const outcome = await result.current.mutateAsync({
+      ids,
+      body: { status: 'resolved', note: 'Bulk triaged' },
+    });
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+    });
+    expect(maxConcurrent).toBeGreaterThan(1);
+    expect(maxConcurrent).toBeLessThanOrEqual(SCHEMA_CHANGE_RESOLVE_CONCURRENCY_LIMIT);
+    expect(outcome.succeededIds).toEqual([
+      'chg-0',
+      'chg-1',
+      'chg-3',
+      'chg-4',
+      'chg-5',
+      'chg-6',
+      'chg-7',
+      'chg-8',
+      'chg-10',
+      'chg-11',
+    ]);
+    expect(outcome.failures.map((f) => f.id)).toEqual(['chg-2', 'chg-9']);
+    expect(invalidateSpy).toHaveBeenCalledTimes(2);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['schema-changes'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+  });
+
+  it('spawns only ids.length workers for small batches and still invalidates once when all requests fail', async () => {
+    let activeRequests = 0;
+    let maxConcurrent = 0;
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/:id/resolve`, async ({ params }) => {
+        const id = String(params.id);
+        activeRequests += 1;
+        maxConcurrent = Math.max(maxConcurrent, activeRequests);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        activeRequests -= 1;
+        return HttpResponse.json(
+          { error: { code: 'conflict', message: `conflict ${id}` } },
+          { status: 409 },
+        );
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(() => useBulkResolveSchemaChanges(), { wrapper });
+    const outcome = await result.current.mutateAsync({
+      ids: ['chg-a', 'chg-b'],
+      body: { status: 'acknowledged', note: null },
+    });
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+    });
+    expect(maxConcurrent).toBeLessThanOrEqual(2);
+    expect(outcome.succeededIds).toEqual([]);
+    expect(outcome.failures.map((f) => f.id)).toEqual(['chg-a', 'chg-b']);
+    expect(invalidateSpy).toHaveBeenCalledTimes(2);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['schema-changes'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
   });
 });
 
@@ -1755,5 +1869,90 @@ describe('useProbeJob bounded error-aware polling', () => {
     await waitFor(() => expect(result.current.data?.status).toBe('completed'));
     expect(result.current.isTimedOut).toBe(false);
     unmount();
+  });
+});
+
+describe('usePolicySubsetEstimate', () => {
+  it('posts draft subsetting definitions to /policies/{id}/subset-estimate and returns server estimates', async () => {
+    let seenBody: unknown = null;
+    server.use(
+      http.post(`${API_BASE}/policies/${POLICY_CLINICAL}/subset-estimate`, async ({ request }) => {
+        seenBody = await request.json();
+        return HttpResponse.json({
+          policy_id: POLICY_CLINICAL,
+          snapshot_id: '00000000-0000-4000-8003-000000000001',
+          provenance: 'catalog_heuristic',
+          calibrated_run_id: null,
+          subsetting_enabled: true,
+          wave_count: 1,
+          tables_with_missing_stats: 0,
+          total_source_rows: 1000,
+          total_estimated_output_rows: 100,
+          total_source_bytes: 10000,
+          total_estimated_output_bytes: 1000,
+          row_reduction_pct: 90,
+          byte_reduction_pct: 90,
+          caveats: [],
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              wave_index: 0,
+              mode: 'de_identify',
+              role: 'root',
+              source_rows: 1000,
+              estimated_output_rows: 100,
+              source_bytes: 10000,
+              estimated_output_bytes: 1000,
+              row_retention_pct: 10,
+              calibrated: false,
+            },
+          ],
+        });
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(
+      () =>
+        usePolicySubsetEstimate(POLICY_CLINICAL, {
+          snapshot_id: '00000000-0000-4000-8003-000000000001',
+          definition: {
+            tables: [
+              {
+                schema_name: 'dbo',
+                table_name: 'Patients',
+                mode: 'de_identify',
+                columns: [],
+                rows: [],
+              },
+            ],
+            subsetting: {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+              seed_ref: 'seed-1',
+              lookup_mode: 'full',
+              cycle_break_edges: [],
+            },
+          },
+        }),
+      { wrapper },
+    );
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.data?.provenance).toBe('catalog_heuristic');
+    expect(result.current.data?.total_estimated_output_rows).toBe(100);
+    expect(seenBody).toMatchObject({
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+    });
   });
 });
