@@ -51,6 +51,8 @@ export interface ModalDialogProps {
   /** Optional fallback element to focus on close when the original trigger has unmounted. */
   returnFocusRef?: RefObject<HTMLElement | null>;
   preventClose?: boolean;
+  /** Optional callback invoked when Escape or a backdrop click is blocked by `preventClose`. */
+  onPreventedClose?: () => void;
   restoreFocusRef?: RefObject<boolean>;
   backdropClassName?: string;
   className?: string;
@@ -104,6 +106,7 @@ export function ModalDialog({
   initialFocusRef,
   returnFocusRef,
   preventClose = false,
+  onPreventedClose,
   restoreFocusRef,
   backdropClassName = DEFAULT_BACKDROP_CLASS,
   className = DEFAULT_DIALOG_CLASS,
@@ -121,6 +124,7 @@ export function ModalDialog({
   const dialogIdRef = useRef<symbol | null>(null);
   const onCloseRef = useRef(onClose);
   const preventCloseRef = useRef(preventClose);
+  const onPreventedCloseRef = useRef(onPreventedClose);
   const initialFocusRefRef = useRef(initialFocusRef);
   const returnFocusRefRef = useRef(returnFocusRef);
   const restoreFocusRefRef = useRef(restoreFocusRef);
@@ -128,10 +132,11 @@ export function ModalDialog({
   useEffect(() => {
     onCloseRef.current = onClose;
     preventCloseRef.current = preventClose;
+    onPreventedCloseRef.current = onPreventedClose;
     initialFocusRefRef.current = initialFocusRef;
     returnFocusRefRef.current = returnFocusRef;
     restoreFocusRefRef.current = restoreFocusRef;
-  }, [onClose, preventClose, initialFocusRef, returnFocusRef, restoreFocusRef]);
+  }, [onClose, preventClose, onPreventedClose, initialFocusRef, returnFocusRef, restoreFocusRef]);
 
   useEffect(() => {
     if (!open) return;
@@ -167,12 +172,17 @@ export function ModalDialog({
       }
 
       if (event.key === 'Escape') {
-        if (!event.defaultPrevented && !preventCloseRef.current) {
-          event.preventDefault();
-          if (restoreFocusRefRef.current) {
-            restoreFocusRefRef.current.current = true;
+        if (!event.defaultPrevented) {
+          if (!preventCloseRef.current) {
+            event.preventDefault();
+            if (restoreFocusRefRef.current) {
+              restoreFocusRefRef.current.current = true;
+            }
+            onCloseRef.current();
+          } else if (onPreventedCloseRef.current) {
+            event.preventDefault();
+            onPreventedCloseRef.current();
           }
-          onCloseRef.current();
         }
         return;
       }
@@ -281,14 +291,17 @@ export function ModalDialog({
       onMouseDown={(e) => {
         if (
           e.target === e.currentTarget &&
-          !preventClose &&
           dialogIdRef.current !== null &&
           isTopmostDialog(dialogIdRef.current)
         ) {
-          if (restoreFocusRef) {
-            restoreFocusRef.current = true;
+          if (!preventClose) {
+            if (restoreFocusRef) {
+              restoreFocusRef.current = true;
+            }
+            onClose();
+          } else {
+            onPreventedClose?.();
           }
-          onClose();
         }
       }}
     >

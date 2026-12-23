@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useEffect,
   useId,
   useMemo,
@@ -14,6 +15,7 @@ import {
   BookmarkPlus,
   ChevronDown,
   ChevronRight,
+  Info,
   Pencil,
   Plus,
   Trash2,
@@ -77,6 +79,8 @@ export interface ConditionalOverrideDrawerConfig {
   predicate: string;
   /** Normalized override specification for `columnRule.column`. */
   override: RowColumnOverrideSpec;
+  /** Other columns on the same row rule whose overrides share this `when` predicate. */
+  siblingColumns?: readonly string[];
   /** Commit the updated predicate and override spec back to the policy definition. */
   onApply: (nextPredicate: string, nextOverride: RowColumnOverrideSpec) => void;
 }
@@ -135,6 +139,8 @@ export function TransformPresetDrawer({
   const isOverrideMode = Boolean(conditionalOverride);
   const titleId = useId();
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const cancelOverrideButtonRef = useRef<HTMLButtonElement | null>(null);
+  const keepEditingButtonRef = useRef<HTMLButtonElement | null>(null);
   const presetSelectRef = useRef<HTMLSelectElement | null>(null);
   const savePresetButtonRef = useRef<HTMLButtonElement | null>(null);
   const editPresetButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -210,6 +216,7 @@ export function TransformPresetDrawer({
   const [presetDescription, setPresetDescription] = useState('');
   const [presetError, setPresetError] = useState<string | null>(null);
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
+  const [isConfirmingDiscard, setIsConfirmingDiscard] = useState(false);
   const [payloadPreviewOpen, setPayloadPreviewOpen] = useState(true);
   const [invalidLinkGroupDraft, setInvalidLinkGroupDraft] = useState<{
     source: string;
@@ -273,6 +280,64 @@ export function TransformPresetDrawer({
     activeInvalidLinkGroup !== null ? validateLinkGroupName(activeInvalidLinkGroup) : null;
   const hasActiveLinkGroupError = effectiveRule.action === 'fake' && linkGroupError !== null;
   const formPresetError = hasActiveLinkGroupError ? INVALID_LINK_GROUP_PRESET_ERROR : presetError;
+
+  const initialOverridePredicate = conditionalOverride?.predicate ?? '';
+  const initialOverrideSpec = conditionalOverride?.override ?? null;
+  const siblingOverrideColumns = conditionalOverride?.siblingColumns ?? [];
+
+  const isOverrideDirty = useMemo(() => {
+    if (!isOverrideMode || !initialOverrideSpec) return false;
+    if (draftPredicate.trim() !== initialOverridePredicate.trim()) return true;
+    if (activeInvalidLinkGroup !== null) return true;
+    return (
+      JSON.stringify(compactRowOverride(draftOverride)) !==
+      JSON.stringify(compactRowOverride(initialOverrideSpec))
+    );
+  }, [
+    isOverrideMode,
+    initialOverrideSpec,
+    initialOverridePredicate,
+    draftPredicate,
+    activeInvalidLinkGroup,
+    draftOverride,
+  ]);
+
+  const effectiveConfirmingDiscard = isOverrideMode && isConfirmingDiscard && isOverrideDirty;
+
+  useEffect(() => {
+    if (!effectiveConfirmingDiscard) return;
+    keepEditingButtonRef.current?.focus();
+  }, [effectiveConfirmingDiscard]);
+
+  useEffect(() => {
+    if (!effectiveConfirmingDiscard) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      setIsConfirmingDiscard(false);
+      (cancelOverrideButtonRef.current ?? closeButtonRef.current)?.focus();
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [effectiveConfirmingDiscard]);
+
+  const handleRequestClose = () => {
+    if (isOverrideMode && isOverrideDirty) {
+      setIsConfirmingDiscard(true);
+      return;
+    }
+    onClose();
+  };
+
+  const handleKeepEditing = () => {
+    setIsConfirmingDiscard(false);
+    (cancelOverrideButtonRef.current ?? closeButtonRef.current)?.focus();
+  };
+
+  const handleConfirmDiscard = () => {
+    setIsConfirmingDiscard(false);
+    onClose();
+  };
 
   const existingLinkGroups = useMemo(() => {
     const groups = new Set<string>();
@@ -422,6 +487,11 @@ export function TransformPresetDrawer({
     applyRulePatch(applyRuleActionChange(effectiveRule, nextAction));
   };
 
+  const isApplyOverrideDisabled =
+    !draftPredicate.trim() ||
+    hasActiveLinkGroupError ||
+    (canPreview && (Boolean(previewError) || isPreviewLoading));
+
   const handleApplyOverride = () => {
     if (!conditionalOverride) return;
     const trimmedPredicate = draftPredicate.trim();
@@ -430,10 +500,13 @@ export function TransformPresetDrawer({
       return;
     }
     if (hasActiveLinkGroupError) {
-      setPredicateError('Fix the invalid link group before applying this override.');
+      return;
+    }
+    if (canPreview && (Boolean(previewError) || isPreviewLoading)) {
       return;
     }
     setPredicateError(null);
+    setIsConfirmingDiscard(false);
     const resolvedParams = resolvePendingNumericParams();
     clearNumericDrafts();
     const cleanedParams = sanitizeTransformParamsForAction(effectiveRule.action, resolvedParams);
@@ -649,7 +722,15 @@ export function TransformPresetDrawer({
       labelledBy={titleId}
       initialFocusRef={closeButtonRef}
       returnFocusRef={returnFocusRef}
-      preventClose={Boolean(presetFormMode) || effectiveConfirmingDelete}
+      preventClose={Boolean(presetFormMode) || effectiveConfirmingDelete || isOverrideDirty}
+      onPreventedClose={
+        !presetFormMode &&
+        !effectiveConfirmingDelete &&
+        !effectiveConfirmingDiscard &&
+        isOverrideDirty
+          ? handleRequestClose
+          : undefined
+      }
       dialogTestId="transform-preset-drawer"
       widthClassName={isSemiStructured || isOverrideMode ? 'max-w-[460px]' : 'max-w-[360px]'}
       header={
@@ -708,7 +789,7 @@ export function TransformPresetDrawer({
                 ? 'Close conditional override panel'
                 : 'Close transform and preset panel'
             }
-            onClick={onClose}
+            onClick={handleRequestClose}
             className="rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
           >
             <X className="h-4 w-4" aria-hidden="true" />
@@ -746,20 +827,58 @@ export function TransformPresetDrawer({
                       <span data-testid="transform-preset-preview-status" className="sr-only">
                         {previewStatusMessage}
                       </span>
-                      {isOverrideMode &&
-                      !isPreviewLoading &&
-                      !previewError &&
-                      previewColumnResult ? (
-                        <span
-                          data-testid="compiler-check-passed-badge"
-                          className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 border border-emerald-200"
-                        >
+                      {isOverrideMode ? (
+                        isPreviewLoading ? (
                           <span
-                            className="h-1.5 w-1.5 rounded-full bg-emerald-600"
+                            data-testid="compiler-check-loading-badge"
+                            className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700"
+                          >
+                            <span
+                              className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse"
+                              aria-hidden="true"
+                            />
+                            Checking…
+                          </span>
+                        ) : previewError ? (
+                          <span
+                            data-testid="compiler-check-failed-badge"
+                            className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800"
+                          >
+                            <span
+                              className="h-1.5 w-1.5 rounded-full bg-rose-600"
+                              aria-hidden="true"
+                            />
+                            Compiler check failed
+                          </span>
+                        ) : previewColumnResult && previewColumnResult.warnings.length > 0 ? (
+                          <span
+                            data-testid="compiler-check-warning-badge"
+                            className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-900"
+                          >
+                            <span
+                              className="h-1.5 w-1.5 rounded-full bg-amber-600"
+                              aria-hidden="true"
+                            />
+                            Passed with {previewColumnResult.warnings.length}{' '}
+                            {previewColumnResult.warnings.length === 1 ? 'warning' : 'warnings'}
+                          </span>
+                        ) : previewColumnResult ? (
+                          <span
+                            data-testid="compiler-check-passed-badge"
+                            className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800"
+                          >
+                            <span
+                              className="h-1.5 w-1.5 rounded-full bg-emerald-600"
+                              aria-hidden="true"
+                            />
+                            Compiler check passed
+                          </span>
+                        ) : (
+                          <span
+                            className="h-2 w-2 rounded-full bg-amber-400 animate-pulse"
                             aria-hidden="true"
                           />
-                          Compiler check passed
-                        </span>
+                        )
                       ) : (
                         <span
                           className={`h-2 w-2 rounded-full ${
@@ -985,23 +1104,57 @@ export function TransformPresetDrawer({
               </div>
             )}
             {isOverrideMode && (
-              <div className="flex items-center justify-end gap-2.5 border-t border-slate-200 bg-white px-5 py-3">
-                <OutlinedButton
-                  type="button"
-                  onClick={onClose}
-                  className="rounded-lg px-3.5 py-1.5 text-xs font-medium"
-                >
-                  Cancel
-                </OutlinedButton>
-                {editable && (
-                  <ActionButton
-                    type="button"
-                    data-testid="apply-override-button"
-                    onClick={handleApplyOverride}
-                    className="rounded-lg px-4 py-1.5 text-xs font-semibold"
+              <div className="border-t border-slate-200 bg-white px-5 py-3">
+                {effectiveConfirmingDiscard ? (
+                  <div
+                    role="group"
+                    aria-label="Discard unsaved override changes"
+                    data-testid="override-discard-confirm-bar"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2"
                   >
-                    Apply Override
-                  </ActionButton>
+                    <span className="text-xs font-medium text-amber-900">
+                      Discard unsaved override changes?
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <OutlinedButton
+                        ref={keepEditingButtonRef}
+                        type="button"
+                        onClick={handleKeepEditing}
+                        className="rounded-lg px-3 py-1 text-xs font-medium"
+                      >
+                        Keep editing
+                      </OutlinedButton>
+                      <button
+                        type="button"
+                        onClick={handleConfirmDiscard}
+                        className="rounded-lg bg-rose-600 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600"
+                      >
+                        Discard changes
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-end gap-2.5">
+                    <OutlinedButton
+                      ref={cancelOverrideButtonRef}
+                      type="button"
+                      onClick={handleRequestClose}
+                      className="rounded-lg px-3.5 py-1.5 text-xs font-medium"
+                    >
+                      Cancel
+                    </OutlinedButton>
+                    {editable && (
+                      <ActionButton
+                        type="button"
+                        data-testid="apply-override-button"
+                        disabled={isApplyOverrideDisabled}
+                        onClick={handleApplyOverride}
+                        className="rounded-lg px-4 py-1.5 text-xs font-semibold"
+                      >
+                        Apply Override
+                      </ActionButton>
+                    )}
+                  </div>
                 )}
               </div>
             )}
@@ -1030,6 +1183,25 @@ export function TransformPresetDrawer({
             <p role="alert" className="text-xs font-medium text-rose-700">
               {predicateError}
             </p>
+          )}
+          {siblingOverrideColumns.length > 0 && (
+            <div
+              data-testid="shared-predicate-notice"
+              className="flex items-start gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900"
+            >
+              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-700" aria-hidden="true" />
+              <p>
+                Shared condition: editing this predicate also updates sibling{' '}
+                {siblingOverrideColumns.length === 1 ? 'override' : 'overrides'}{' '}
+                {siblingOverrideColumns.map((col, idx) => (
+                  <Fragment key={col}>
+                    {idx > 0 && (idx === siblingOverrideColumns.length - 1 ? ' and ' : ', ')}
+                    <code className="font-mono font-medium">{col}</code>
+                  </Fragment>
+                ))}
+                .
+              </p>
+            </div>
           )}
         </div>
       )}
