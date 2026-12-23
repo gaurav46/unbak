@@ -1,5 +1,6 @@
-import { useCallback, useId, useState, type RefObject } from 'react';
+import { useCallback, useId, useRef, useState, type RefObject } from 'react';
 import { AlertTriangle, Lock } from 'lucide-react';
+import { useListRemovalFocus } from '../../lib/useDismissFocusRestore';
 import type {
   Permission,
   PermissionEffect,
@@ -218,6 +219,11 @@ export function PermissionOverridesEditor({
 }: PermissionOverridesEditorProps) {
   const localDraft = usePermissionOverrideDraft(defaultEffect);
   const activeDraft = draft ?? localDraft;
+  const permissionSelectRef = useRef<HTMLSelectElement | null>(null);
+  const { armRemovalFocus, getItemRef } = useListRemovalFocus({
+    itemCount: overrides.length,
+    fallbackRef: permissionSelectRef,
+  });
 
   const canApplyOverride = canApplyOverrideDraft(
     callerPermissions,
@@ -236,7 +242,8 @@ export function PermissionOverridesEditor({
     onDraftApplied?.();
   };
 
-  const removeOverride = (permission: Permission) => {
+  const removeOverride = (permission: Permission, idx: number) => {
+    armRemovalFocus(idx);
     onChange(overrides.filter((item) => item.permission !== permission));
   };
 
@@ -245,6 +252,7 @@ export function PermissionOverridesEditor({
       <div className="text-xs font-semibold text-slate-700">{heading}</div>
       <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
         <Select
+          ref={permissionSelectRef}
           aria-label={permissionAriaLabel}
           value={activeDraft.permission}
           onChange={(e) => activeDraft.setPermission(e.target.value as Permission)}
@@ -290,7 +298,7 @@ export function PermissionOverridesEditor({
       </div>
       {overrides.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
-          {overrides.map((ov) => (
+          {overrides.map((ov, idx) => (
             <span
               key={ov.permission}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-xs font-mono ${
@@ -302,9 +310,10 @@ export function PermissionOverridesEditor({
               {ov.effect === 'grant' ? '+' : '−'}
               {ov.permission}
               <button
+                ref={getItemRef(idx)}
                 type="button"
                 aria-label={removeAriaLabel(ov.permission)}
-                onClick={() => removeOverride(ov.permission)}
+                onClick={() => removeOverride(ov.permission, idx)}
                 className="ml-1 font-sans font-bold hover:opacity-75"
               >
                 ×

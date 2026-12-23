@@ -1121,4 +1121,34 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(within(alexCard).queryByRole('menu')).not.toBeInTheDocument();
     expect(moreBtn).toHaveAttribute('aria-expanded', 'false');
   });
+
+  it('restores keyboard focus when removing permission override chips via Enter', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+    expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /new user/i }));
+    const createForm = screen.getByRole('form', { name: /create user/i });
+    const permissionSelect = within(createForm).getByLabelText(/override permission/i);
+    const addOverrideBtn = within(createForm).getByRole('button', { name: /add override/i });
+
+    await user.selectOptions(permissionSelect, 'audit:read');
+    await user.click(addOverrideBtn);
+    await user.selectOptions(permissionSelect, 'catalog:read');
+    await user.click(addOverrideBtn);
+
+    const removeAudit = within(createForm).getByRole('button', {
+      name: /remove override audit:read/i,
+    });
+    removeAudit.focus();
+    await user.keyboard('{Enter}');
+    const removeCatalog = within(createForm).getByRole('button', {
+      name: /remove override catalog:read/i,
+    });
+    expect(removeCatalog).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+    expect(document.activeElement).not.toBe(document.body);
+    expect(permissionSelect).toHaveFocus();
+  });
 });

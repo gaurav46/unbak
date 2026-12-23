@@ -3047,4 +3047,35 @@ describe('PolicyEditorScreen', () => {
       transform_params: null,
     });
   });
+
+  it('restores keyboard focus when deleting row rules via Enter', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const rowRulesSection = screen.getByRole('region', { name: 'Row rules' });
+    const kindSelect = within(rowRulesSection).getByLabelText('Row rule kind');
+    const exprInput = within(rowRulesSection).getByLabelText('Row rule expression');
+    const addBtn = within(rowRulesSection).getByRole('button', { name: /add rule/i });
+
+    await user.type(exprInput, "facility_code = 'A1'");
+    await user.click(addBtn);
+    await user.type(exprInput, "facility_code = 'B2'");
+    await user.click(addBtn);
+
+    const deleteFirst = within(rowRulesSection).getByRole('button', {
+      name: "Delete row rule exclude when facility_code = 'A1'",
+    });
+    deleteFirst.focus();
+    await user.keyboard('{Enter}');
+
+    const deleteSecond = within(rowRulesSection).getByRole('button', {
+      name: "Delete row rule exclude when facility_code = 'B2'",
+    });
+    expect(deleteSecond).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+    expect(document.activeElement).not.toBe(document.body);
+    expect(kindSelect).toHaveFocus();
+  });
 });
