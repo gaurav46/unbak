@@ -399,6 +399,15 @@ interface IndexedTableRule {
   columnsByName: Map<string, PolicyColumnRule>;
 }
 
+function getDiffPreviewKey(entryItem: PolicyDiffEntry): string | null {
+  if (entryItem.changeType === 'removed' || !entryItem.target.startsWith('column ')) {
+    return null;
+  }
+  const columnTarget = entryItem.target.slice('column '.length);
+  const columnName = columnTarget.split(' · ')[0] ?? columnTarget;
+  return `${entryItem.table}\0${columnName}`;
+}
+
 interface ApprovalCardProps {
   entry: ApprovalQueueEntry;
   currentUserId: string;
@@ -554,8 +563,13 @@ function ApprovalCard({
     }
   };
 
+  const activePreviewKey =
+    activePreview !== null
+      ? `${tableKey(activePreview.tableRule)}\0${activePreview.columnRule.column}`
+      : null;
+
   const renderDiffPreviewAction = useCallback(
-    (entryItem: PolicyDiffEntry) => {
+    (entryItem: PolicyDiffEntry, isSelected = false) => {
       if (entryItem.changeType === 'removed' || !entryItem.target.startsWith('column ')) {
         return null;
       }
@@ -565,10 +579,6 @@ function ApprovalCard({
       const columnRule = indexedTable?.columnsByName.get(columnName);
       if (!indexedTable || !columnRule) return null;
       const { tableRule } = indexedTable;
-      const isSelected =
-        activePreview !== null &&
-        tableKey(activePreview.tableRule) === entryItem.table &&
-        activePreview.columnRule.column === columnName;
       return (
         <OutlinedButton
           tone={isSelected ? 'primary' : 'neutral'}
@@ -587,7 +597,7 @@ function ApprovalCard({
         </OutlinedButton>
       );
     },
-    [tableIndexByKey, activePreview, onPreviewColumn, policy.id, version.id],
+    [tableIndexByKey, onPreviewColumn, policy.id, version.id],
   );
 
   return (
@@ -803,6 +813,8 @@ function ApprovalCard({
                 keyPrefix={version.id}
                 emptyMessage="No changes."
                 renderPreviewAction={canPreview ? renderDiffPreviewAction : undefined}
+                activePreviewKey={canPreview ? activePreviewKey : null}
+                getPreviewKey={canPreview ? getDiffPreviewKey : undefined}
               />
             )}
           </div>

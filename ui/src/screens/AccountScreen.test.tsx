@@ -1293,4 +1293,109 @@ describe('AccountScreen', () => {
     expect(within(dialog).getByText('Other')).toBeVisible();
     expect(within(dialog).getByLabelText('catalog:read')).toBeChecked();
   });
+
+  it('exposes Permission scopes and domain subgroups as accessible groups and links scopesError via aria-describedby', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'account');
+    await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
+
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
+
+    const scopesGroup = within(dialog).getByRole('group', { name: /^permission scopes$/i });
+    expect(scopesGroup.tagName).toBe('FIELDSET');
+    expect(scopesGroup.firstElementChild?.tagName).toBe('LEGEND');
+    expect(scopesGroup).not.toHaveAttribute('aria-describedby');
+
+    const pipelinesGroup = await within(scopesGroup).findByRole('group', {
+      name: 'Pipelines & Execution',
+    });
+    for (const label of [
+      'Pipelines & Execution',
+      'Catalog & Sources',
+      'Classification & Samples',
+      'Governance & Policies',
+      'Keys & Audit',
+      'Administration',
+    ]) {
+      const subgroup = within(scopesGroup).getByRole('group', { name: label });
+      expect(subgroup.tagName).toBe('FIELDSET');
+      expect(subgroup.firstElementChild?.tagName).toBe('LEGEND');
+    }
+
+    const runsCheckbox = within(pipelinesGroup).getByRole('checkbox', {
+      name: 'Execute Runs & Workers',
+    });
+    expect(runsCheckbox).not.toHaveAttribute('aria-invalid');
+
+    // Trigger empty-scope validation error.
+    await user.click(within(dialog).getByRole('button', { name: /^worker$/i }));
+    await user.click(runsCheckbox);
+    const nameInput = within(dialog).getByLabelText(/token name/i);
+    await user.click(nameInput);
+    await user.paste('scoped-check');
+    await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
+
+    const alert = within(scopesGroup).getByRole('alert');
+    expect(alert).toHaveTextContent(/select at least one permission scope/i);
+    expect(alert.id).not.toBe('');
+    expect(scopesGroup).toHaveAttribute('aria-describedby', alert.id);
+    expect(runsCheckbox).toHaveAttribute('aria-invalid', 'true');
+
+    // Selecting a scope clears the error and invalid state.
+    await user.click(within(dialog).getByRole('button', { name: /^worker$/i }));
+    expect(within(scopesGroup).queryByRole('alert')).not.toBeInTheDocument();
+    expect(scopesGroup).not.toHaveAttribute('aria-describedby');
+    expect(runsCheckbox).not.toHaveAttribute('aria-invalid');
+  });
+
+  it('opens and dismisses the multi-scope popover via keyboard and Escape', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'account');
+    await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
+
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
+
+    await user.click(within(dialog).getByRole('button', { name: /^read-only$/i }));
+    const nameInput = within(dialog).getByLabelText(/token name/i);
+    await user.click(nameInput);
+    await user.paste('readonly-ci');
+    await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
+
+    await screen.findByTestId('one-time-token-banner');
+
+    const table = screen.getByRole('table');
+    const row = within(table).getByText('readonly-ci').closest('tr')!;
+    const trigger = within(row).getByRole('button', { name: /^5 scopes$/i });
+
+    expect(trigger).not.toHaveAttribute('title');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).not.toHaveAttribute('aria-controls');
+
+    trigger.focus();
+    await user.keyboard('{Enter}');
+
+    const popover = screen.getByRole('dialog', { name: /granted scopes for readonly-ci/i });
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(trigger).toHaveAttribute('aria-controls', popover.id);
+    expect(trigger).toHaveAttribute('aria-describedby', popover.id);
+    expect(within(popover).getByText('Granted scopes (5)')).toBeInTheDocument();
+    for (const scope of [
+      'catalog:read',
+      'keys:read',
+      'audit:read',
+      'samples:view_masked',
+      'pipelines:dry_run',
+    ]) {
+      expect(within(popover).getByText(scope)).toBeInTheDocument();
+    }
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /granted scopes for readonly-ci/i }),
+    ).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+  });
 });

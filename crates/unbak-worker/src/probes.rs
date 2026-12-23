@@ -10,7 +10,7 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -77,15 +77,15 @@ const UNIFORM_LOCAL_PROBE_ERROR: &str =
 type HmacSha256 = Hmac<Sha256>;
 
 /// Process-wide parsed WebPKI root store shared across all worker probes.
-static WEBPKI_ROOT_STORE: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+static WEBPKI_ROOT_STORE: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {
+    let mut roots = RootCertStore::empty();
+    let _ =
+        roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+    Arc::new(roots)
+});
 
 fn shared_webpki_root_store() -> Arc<RootCertStore> {
-    Arc::clone(WEBPKI_ROOT_STORE.get_or_init(|| {
-        let mut roots = RootCertStore::empty();
-        let _ = roots
-            .add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-        Arc::new(roots)
-    }))
+    Arc::clone(&WEBPKI_ROOT_STORE)
 }
 
 #[derive(Debug, thiserror::Error)]

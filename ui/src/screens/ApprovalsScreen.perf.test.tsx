@@ -29,9 +29,9 @@ vi.mock('../components/PolicyDiffTable', async (importOriginal) => {
       let cached = previewSpyCache.get(wrappedPreview);
       if (!cached) {
         const original = wrappedPreview;
-        cached = (entry) => {
+        cached = (entry, isActivePreview) => {
           spyStats.previewActionCalls += 1;
-          return original(entry);
+          return original(entry, isActivePreview);
         };
         previewSpyCache.set(wrappedPreview, cached);
       }
@@ -143,8 +143,10 @@ describe('ApprovalsScreen performance benchmark (5 tables, 1,000 columns)', () =
 
     const initialWrapperRenders = spyStats.wrapperRenders;
     const initialPreviewActionCalls = spyStats.previewActionCalls;
-    // 5 table entries + 1,000 column entries = 1,005 diff rows on an initial submission.
-    expect(initialPreviewActionCalls).toBe(1005);
+    // Virtualization bounds initial mounted diff rows to the visible viewport plus overscan
+    // instead of all 1,005 entries (5 tables + 1,000 columns).
+    expect(initialPreviewActionCalls).toBeGreaterThan(0);
+    expect(initialPreviewActionCalls).toBeLessThan(50);
 
     // 1. Type 20 sequential characters into the review comment box.
     const commentBox = within(card).getByLabelText(/review comment/i);
@@ -228,12 +230,56 @@ describe('ApprovalsScreen performance benchmark (5 tables, 1,000 columns)', () =
 
     render(<Harness />);
     expect(profilerPhases).toEqual(['mount']);
-    expect(renderPreviewAction).toHaveBeenCalledTimes(diff.length);
+    const initialCalls = renderPreviewAction.mock.calls.length;
+    expect(initialCalls).toBeGreaterThan(0);
+    expect(initialCalls).toBeLessThanOrEqual(diff.length);
 
     fireEvent.click(screen.getByRole('button', { name: /tick 0/i }));
     fireEvent.click(screen.getByRole('button', { name: /tick 1/i }));
 
     expect(screen.getByRole('button', { name: /tick 2/i })).toBeInTheDocument();
-    expect(renderPreviewAction).toHaveBeenCalledTimes(diff.length);
+    expect(renderPreviewAction).toHaveBeenCalledTimes(initialCalls);
+  });
+
+  it('re-renders only affected diff rows when clicking Preview on columns in ApprovalsScreen', async () => {
+    const entry = buildSyntheticWideApprovalEntry(5, 200);
+    server.use(
+      http.get(`${API_BASE}/approvals/queue`, () => HttpResponse.json([entry])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([entry.policy])),
+    );
+
+    renderAppAs('morgan.approver', 'approvals');
+    const card = await screen.findByRole('article', {
+      name: /approval review for Synthetic Wide 5x200 Policy version 1/i,
+    });
+
+    const col0Btn = within(card).getByRole('button', {
+      name: /preview dbo\.SyntheticWideTable_00\.col_000/i,
+    });
+    const col1Btn = within(card).getByRole('button', {
+      name: /preview dbo\.SyntheticWideTable_00\.col_001/i,
+    });
+
+    const callsBeforeSelect = spyStats.previewActionCalls;
+    fireEvent.click(col0Btn);
+    expect(col0Btn).toHaveAttribute('aria-pressed', 'true');
+    expect(col1Btn).toHaveAttribute('aria-pressed', 'false');
+    // Only the newly selected row re-renders.
+    expect(spyStats.previewActionCalls - callsBeforeSelect).toBe(1);
+
+    const callsBeforeSwitch = spyStats.previewActionCalls;
+    fireEvent.click(col1Btn);
+    expect(col0Btn).toHaveAttribute('aria-pressed', 'false');
+    expect(col1Btn).toHaveAttribute('aria-pressed', 'true');
+    // Only the previously selected row and newly selected row re-render.
+    expect(spyStats.previewActionCalls - callsBeforeSwitch).toBe(2);
+
+    const drawer = await screen.findByRole('dialog', { name: /column preview/i });
+    const closeBtn = within(drawer).getByRole('button', { name: /close column preview/i });
+    const callsBeforeClose = spyStats.previewActionCalls;
+    fireEvent.click(closeBtn);
+    expect(col1Btn).toHaveAttribute('aria-pressed', 'false');
+    // Only the deselected row re-renders on close.
+    expect(spyStats.previewActionCalls - callsBeforeClose).toBe(1);
   });
 });

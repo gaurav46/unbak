@@ -260,7 +260,6 @@ function TokenScopesBadge({
       </span>
     );
   }
-
   return (
     <>
       <button
@@ -268,8 +267,9 @@ function TokenScopesBadge({
         type="button"
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
+        aria-describedby={open ? popoverId : undefined}
         onClick={() => setOpen((prev) => !prev)}
-        className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-xs whitespace-nowrap transition-colors ${
+        className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-xs whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 ${
           open
             ? 'border-primary bg-surface-container-high text-primary'
             : isInactive
@@ -748,6 +748,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
 
   const modalTitleId = useId();
   const modalDescId = useId();
+  const scopesErrorId = useId();
   const serverUrlInputId = useId();
   const serverUrlHintId = useId();
   const serverUrlWarningId = useId();
@@ -1998,13 +1999,15 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
           </div>
         </div>
 
-        <fieldset className="space-y-3" disabled={createToken.isPending}>
-          <div className="flex items-center justify-between gap-2">
-            <legend className="text-xs font-semibold text-on-surface">Permission scopes</legend>
-            <span className="text-xs text-on-surface-variant">
-              {selectedScopes.length} {selectedScopes.length === 1 ? 'scope' : 'scopes'} selected
-            </span>
-          </div>
+        <fieldset
+          className="space-y-3"
+          disabled={createToken.isPending}
+          aria-describedby={scopesError ? scopesErrorId : undefined}
+        >
+          <legend className="text-xs font-semibold text-on-surface">Permission scopes</legend>
+          <p className="text-xs text-on-surface-variant">
+            {selectedScopes.length} {selectedScopes.length === 1 ? 'scope' : 'scopes'} selected
+          </p>
 
           {user.permissions.length > 0 ? (
             <>
@@ -2065,17 +2068,17 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               </div>
 
               {scopesError && (
-                <p role="alert" className="text-xs font-medium text-rose-700 dark:text-rose-400">
+                <p id={scopesErrorId} role="alert" className="text-xs font-medium text-rose-700">
                   {scopesError}
                 </p>
               )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-lg border border-outline-variant bg-surface-container-low/60 p-4">
                 {availableDomainGroups.map(([category, items]) => (
-                  <div key={category} className="flex flex-col gap-2">
-                    <span className="text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant">
+                  <fieldset key={category} className="space-y-2">
+                    <legend className="text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant">
                       {category}
-                    </span>
+                    </legend>
                     {items.map((item) => {
                       const checked = selectedScopes.includes(item.permission);
                       const hasCatalogLabel = item.label !== item.permission;
@@ -2088,6 +2091,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                           <Checkbox
                             id={inputId}
                             checked={checked}
+                            aria-invalid={scopesError ? true : undefined}
                             onChange={() => toggleScope(item.permission)}
                             className="mt-0.5 shrink-0"
                           />
@@ -2123,7 +2127,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                         </div>
                       );
                     })}
-                  </div>
+                  </fieldset>
                 ))}
               </div>
             </>

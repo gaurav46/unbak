@@ -672,6 +672,7 @@ pub fn resolve_page_cd_column_ref<'a>(
 ///
 /// # Errors
 /// Returns [`BakError::Overflow`] if the constructed CI structure exceeds `u16::MAX` or page size.
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_ci_bytes(
     anchor_cd: Option<&[u8]>,
     dict_entries: &[&[u8]],
