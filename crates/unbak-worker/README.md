@@ -99,3 +99,12 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   metadata addresses), and confines local `file://` backup and warehouse
   probes to `--allowed-backup-dir` (collapsing confinement and I/O failures into
   `UNIFORM_LOCAL_PROBE_ERROR` to prevent filesystem existence oracles).
+- **Pure-Rust SSH bastion tunneling (`ssh.rs`):** uses `russh` + `aws-lc-rs` (zero OpenSSL) to
+  tunnel `postgres` source connections and `clickhouse` target sinks through an SSH bastion.
+  `SshTunnelCredentials` parses zeroizing PEM private key, optional passphrase, or bastion password
+  buffers from unwrapped `ssh_tunnel_credential` `SecretBytes` strictly inside `unbak-worker`.
+  `SshTunnelSession` enforces strict constant-time SHA-256 bastion host-key verification (no TOFU
+  and no implicit `~/.ssh/known_hosts` trust) and opens `direct-tcpip` channels with inactivity and
+  keepalive timeouts. `SshLoopbackForwarder` binds an ephemeral `127.0.0.1:0` loopback listener
+  backed by SSH `direct-tcpip` channels for HTTP(S) clients such as ClickHouse probes and
+  `ClickHouseSink`, tearing down automatically on drop or `CancellationToken` cancellation.
