@@ -37,6 +37,41 @@ use crate::tokenize::tokenize_str;
 /// Maximum XML element nesting depth permitted by the clean-room DOM parser.
 const MAX_XML_NESTING_DEPTH: usize = 128;
 
+/// Maximum number of recursive path-traversal steps permitted per JSON or XML document across all
+/// configured path rules before aborting with [`DeidError::TraversalBudgetExceeded`].
+pub const MAX_PATH_TRAVERSAL_STEPS: usize = 100_000;
+
+struct TraversalBudget {
+    remaining: usize,
+    max_steps: usize,
+    format: SemiStructuredFormat,
+    row_index: usize,
+}
+
+impl TraversalBudget {
+    const fn new(max_steps: usize, format: SemiStructuredFormat, row_index: usize) -> Self {
+        Self {
+            remaining: max_steps,
+            max_steps,
+            format,
+            row_index,
+        }
+    }
+
+    fn consume_step(&mut self, column: &str) -> Result<()> {
+        if self.remaining == 0 {
+            return Err(DeidError::TraversalBudgetExceeded {
+                column: column.to_owned(),
+                format: self.format.as_str(),
+                row_index: self.row_index,
+                max_steps: self.max_steps,
+            });
+        }
+        self.remaining -= 1;
+        Ok(())
+    }
+}
+
 /// Semi-structured document format targeted by [`mask_semi_structured_array`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemiStructuredFormat {
@@ -246,9 +281,14 @@ fn mask_string_array<O: OffsetSizeTrait>(
             entity_links,
         };
 
+        let mut budget = TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, format, i);
         let masked = match format {
-            SemiStructuredFormat::Json => mask_json_document(raw, compiled_rules, &row_ctx),
-            SemiStructuredFormat::Xml => mask_xml_document(raw, compiled_rules, &row_ctx),
+            SemiStructuredFormat::Json => {
+                mask_json_document(raw, compiled_rules, &row_ctx, &mut budget)
+            }
+            SemiStructuredFormat::Xml => {
+                mask_xml_document(raw, compiled_rules, &row_ctx, &mut budget)
+            }
         };
 
         match masked {
@@ -489,12 +529,13 @@ fn cast_leaf_str(raw: &str, target: &LogicalType) -> String {
 // JSON masking
 // ---------------------------------------------------------------------------
 
-/// Mask a JSON document string. Outer `Err` is a fatal de-id error (e.g. missing key);
-/// inner `Err(())` indicates malformed JSON triggering `on_parse_error`.
+/// Mask a JSON document string. Outer `Err` is a fatal de-id error (e.g. missing key or traversal
+/// budget exceeded); inner `Err(())` indicates malformed JSON triggering `on_parse_error`.
 fn mask_json_document(
     raw: &str,
     compiled_rules: &[CompiledPath<'_>],
     ctx: &RowTransformCtx<'_>,
+    budget: &mut TraversalBudget,
 ) -> Result<std::result::Result<String, ()>> {
     let Ok(mut doc) = serde_json::from_str::<Value>(raw) else {
         return Ok(Err(()));
@@ -502,7 +543,7 @@ fn mask_json_document(
 
     for compiled in compiled_rules {
         if let CompiledPath::Json(path, rule) = compiled {
-            apply_json_segments(&mut doc, path.segments(), rule, ctx)?;
+            apply_json_segments(&mut doc, path.segments(), rule, ctx, budget)?;
         }
     }
 
@@ -517,13 +558,16 @@ fn apply_json_segments(
     segments: &[JsonPathSegment],
     rule: &ColumnRule,
     ctx: &RowTransformCtx<'_>,
+    budget: &mut TraversalBudget,
 ) -> Result<()> {
+    budget.consume_step(ctx.column)?;
+
     let Some((first, rest)) = segments.split_first() else {
         return Ok(());
     };
 
     if rest.is_empty() {
-        return apply_json_terminal(node, first, rule, ctx);
+        return apply_json_terminal(node, first, rule, ctx, budget);
     }
 
     match first {
@@ -531,25 +575,25 @@ fn apply_json_segments(
             if let Value::Object(map) = node
                 && let Some(child) = map.get_mut(name)
             {
-                apply_json_segments(child, rest, rule, ctx)?;
+                apply_json_segments(child, rest, rule, ctx, budget)?;
             }
         }
         JsonPathSegment::Index(idx) => {
             if let Value::Array(arr) = node
                 && let Some(child) = arr.get_mut(*idx)
             {
-                apply_json_segments(child, rest, rule, ctx)?;
+                apply_json_segments(child, rest, rule, ctx, budget)?;
             }
         }
         JsonPathSegment::Wildcard => match node {
             Value::Object(map) => {
                 for child in map.values_mut() {
-                    apply_json_segments(child, rest, rule, ctx)?;
+                    apply_json_segments(child, rest, rule, ctx, budget)?;
                 }
             }
             Value::Array(arr) => {
                 for child in arr.iter_mut() {
-                    apply_json_segments(child, rest, rule, ctx)?;
+                    apply_json_segments(child, rest, rule, ctx, budget)?;
                 }
             }
             _ => {}
@@ -558,14 +602,14 @@ fn apply_json_segments(
             Value::Object(map) => {
                 for (k, child) in map.iter_mut() {
                     if k == name {
-                        apply_json_segments(child, rest, rule, ctx)?;
+                        apply_json_segments(child, rest, rule, ctx, budget)?;
                     }
-                    apply_json_segments(child, segments, rule, ctx)?;
+                    apply_json_segments(child, segments, rule, ctx, budget)?;
                 }
             }
             Value::Array(arr) => {
                 for child in arr.iter_mut() {
-                    apply_json_segments(child, segments, rule, ctx)?;
+                    apply_json_segments(child, segments, rule, ctx, budget)?;
                 }
             }
             _ => {}
@@ -573,14 +617,14 @@ fn apply_json_segments(
         JsonPathSegment::RecursiveWildcard => match node {
             Value::Object(map) => {
                 for child in map.values_mut() {
-                    apply_json_segments(child, rest, rule, ctx)?;
-                    apply_json_segments(child, segments, rule, ctx)?;
+                    apply_json_segments(child, rest, rule, ctx, budget)?;
+                    apply_json_segments(child, segments, rule, ctx, budget)?;
                 }
             }
             Value::Array(arr) => {
                 for child in arr.iter_mut() {
-                    apply_json_segments(child, rest, rule, ctx)?;
-                    apply_json_segments(child, segments, rule, ctx)?;
+                    apply_json_segments(child, rest, rule, ctx, budget)?;
+                    apply_json_segments(child, segments, rule, ctx, budget)?;
                 }
             }
             _ => {}
@@ -594,7 +638,10 @@ fn apply_json_terminal(
     segment: &JsonPathSegment,
     rule: &ColumnRule,
     ctx: &RowTransformCtx<'_>,
+    budget: &mut TraversalBudget,
 ) -> Result<()> {
+    budget.consume_step(ctx.column)?;
+
     match segment {
         JsonPathSegment::Field(name) => {
             if let Value::Object(map) = node
@@ -643,7 +690,7 @@ fn apply_json_terminal(
                         to_remove.push(k.clone());
                         continue;
                     }
-                    apply_json_terminal(v, segment, rule, ctx)?;
+                    apply_json_terminal(v, segment, rule, ctx, budget)?;
                 }
                 for k in to_remove {
                     map.remove(&k);
@@ -651,7 +698,7 @@ fn apply_json_terminal(
             }
             Value::Array(arr) => {
                 for item in arr.iter_mut() {
-                    apply_json_terminal(item, segment, rule, ctx)?;
+                    apply_json_terminal(item, segment, rule, ctx, budget)?;
                 }
             }
             _ => {}
@@ -661,7 +708,7 @@ fn apply_json_terminal(
                 let mut to_remove = Vec::new();
                 for (k, v) in map.iter_mut() {
                     if matches!(v, Value::Object(_) | Value::Array(_)) {
-                        apply_json_terminal(v, segment, rule, ctx)?;
+                        apply_json_terminal(v, segment, rule, ctx, budget)?;
                     } else if mutate_json_leaf(v, rule, ctx)? {
                         to_remove.push(k.clone());
                     }
@@ -674,7 +721,7 @@ fn apply_json_terminal(
                 let mut keep = Vec::with_capacity(arr.len());
                 for mut item in arr.drain(..) {
                     if matches!(item, Value::Object(_) | Value::Array(_)) {
-                        apply_json_terminal(&mut item, segment, rule, ctx)?;
+                        apply_json_terminal(&mut item, segment, rule, ctx, budget)?;
                         keep.push(item);
                     } else if !mutate_json_leaf(&mut item, rule, ctx)? {
                         keep.push(item);
@@ -763,6 +810,7 @@ fn mask_xml_document(
     raw: &str,
     compiled_rules: &[CompiledPath<'_>],
     ctx: &RowTransformCtx<'_>,
+    budget: &mut TraversalBudget,
 ) -> Result<std::result::Result<String, ()>> {
     let Ok(mut doc) = parse_xml_document(raw) else {
         return Ok(Err(()));
@@ -770,7 +818,7 @@ fn mask_xml_document(
 
     for compiled in compiled_rules {
         if let CompiledPath::Xml(xpath, rule) = compiled {
-            apply_xpath_to_root(&mut doc.root, xpath.steps(), rule, ctx)?;
+            apply_xpath_to_root(&mut doc.root, xpath.steps(), rule, ctx, budget)?;
         }
     }
 
@@ -1106,7 +1154,10 @@ fn apply_xpath_to_root(
     steps: &[XPathStep],
     rule: &ColumnRule,
     ctx: &RowTransformCtx<'_>,
+    budget: &mut TraversalBudget,
 ) -> Result<()> {
+    budget.consume_step(ctx.column)?;
+
     let Some((first, rest)) = steps.split_first() else {
         return Ok(());
     };
@@ -1119,7 +1170,7 @@ fn apply_xpath_to_root(
                 if rest.is_empty() {
                     let _ = mutate_xml_element_leaf(root, rule, ctx)?;
                 } else {
-                    apply_xpath_children(root, rest, rule, ctx)?;
+                    apply_xpath_children(root, rest, rule, ctx, budget)?;
                 }
             }
         }
@@ -1130,10 +1181,10 @@ fn apply_xpath_to_root(
                 if rest.is_empty() {
                     let _ = mutate_xml_element_leaf(root, rule, ctx)?;
                 } else {
-                    apply_xpath_children(root, rest, rule, ctx)?;
+                    apply_xpath_children(root, rest, rule, ctx, budget)?;
                 }
             }
-            apply_xpath_descendants(root, steps, rule, ctx)?;
+            apply_xpath_descendants(root, steps, rule, ctx, budget)?;
         }
     }
     Ok(())
@@ -1144,7 +1195,10 @@ fn apply_xpath_children(
     steps: &[XPathStep],
     rule: &ColumnRule,
     ctx: &RowTransformCtx<'_>,
+    budget: &mut TraversalBudget,
 ) -> Result<()> {
+    budget.consume_step(ctx.column)?;
+
     let Some((first, rest)) = steps.split_first() else {
         return Ok(());
     };
@@ -1155,7 +1209,7 @@ fn apply_xpath_children(
             if first.axis == XPathAxis::Descendant {
                 for child in &mut parent.children {
                     if let XmlNode::Element(elem) = child {
-                        apply_xpath_children(elem, steps, rule, ctx)?;
+                        apply_xpath_children(elem, steps, rule, ctx, budget)?;
                     }
                 }
             }
@@ -1166,7 +1220,7 @@ fn apply_xpath_children(
             if first.axis == XPathAxis::Descendant {
                 for child in &mut parent.children {
                     if let XmlNode::Element(elem) = child {
-                        apply_xpath_children(elem, steps, rule, ctx)?;
+                        apply_xpath_children(elem, steps, rule, ctx, budget)?;
                     }
                 }
             }
@@ -1177,7 +1231,7 @@ fn apply_xpath_children(
             if first.axis == XPathAxis::Descendant {
                 for child in &mut parent.children {
                     if let XmlNode::Element(elem) = child {
-                        apply_xpath_children(elem, steps, rule, ctx)?;
+                        apply_xpath_children(elem, steps, rule, ctx, budget)?;
                     }
                 }
             }
@@ -1200,7 +1254,7 @@ fn apply_xpath_children(
                         if rest.is_empty() {
                             drop_child = mutate_xml_element_leaf(elem, rule, ctx)?;
                         } else {
-                            apply_xpath_children(elem, rest, rule, ctx)?;
+                            apply_xpath_children(elem, rest, rule, ctx, budget)?;
                         }
                     }
                 }
@@ -1211,7 +1265,7 @@ fn apply_xpath_children(
             parent.children = kept;
         }
         XPathAxis::Descendant => {
-            apply_xpath_descendants(parent, steps, rule, ctx)?;
+            apply_xpath_descendants(parent, steps, rule, ctx, budget)?;
         }
     }
     Ok(())
@@ -1222,7 +1276,10 @@ fn apply_xpath_descendants(
     steps: &[XPathStep],
     rule: &ColumnRule,
     ctx: &RowTransformCtx<'_>,
+    budget: &mut TraversalBudget,
 ) -> Result<()> {
+    budget.consume_step(ctx.column)?;
+
     let Some((first, rest)) = steps.split_first() else {
         return Ok(());
     };
@@ -1238,12 +1295,12 @@ fn apply_xpath_descendants(
                     if rest.is_empty() {
                         drop_child = mutate_xml_element_leaf(elem, rule, ctx)?;
                     } else {
-                        apply_xpath_children(elem, rest, rule, ctx)?;
+                        apply_xpath_children(elem, rest, rule, ctx, budget)?;
                     }
                 }
             }
             if !drop_child {
-                apply_xpath_descendants(elem, steps, rule, ctx)?;
+                apply_xpath_descendants(elem, steps, rule, ctx, budget)?;
             }
         }
         if !drop_child {
@@ -1525,5 +1582,217 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("clinical_xml"));
         assert!(!msg.contains("84920194"));
+    }
+
+    #[test]
+    fn legitimate_recursive_descent_masks_json_and_xml() {
+        let json_payload = r#"{"outer":{"inner":{"ssn":"123-45-6789"}},"other":"keep"}"#;
+        let arr_j = StringArray::from(vec![Some(json_payload)]);
+        let rules_j = vec![PathMaskRule {
+            path: "$..ssn".to_owned(),
+            rule: Box::new(ColumnRule::Redact {
+                mask_char: '*',
+                keep_last: 4,
+            }),
+        }];
+        let out_j = mask_semi_structured_array(
+            "payload_json",
+            &arr_j,
+            SemiStructuredFormat::Json,
+            &rules_j,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("legitimate $..ssn must succeed");
+        let rendered_j = out_j
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8")
+            .value(0);
+        assert!(rendered_j.contains("***-**-6789"));
+        assert!(!rendered_j.contains("123-45-6789"));
+
+        let xml_payload = "<root><patient><nested><mrn>84920194</mrn></nested></patient></root>";
+        let arr_x = StringArray::from(vec![Some(xml_payload)]);
+        let rules_x = vec![PathMaskRule {
+            path: "//patient//mrn".to_owned(),
+            rule: Box::new(ColumnRule::Redact {
+                mask_char: '*',
+                keep_last: 4,
+            }),
+        }];
+        let out_x = mask_semi_structured_array(
+            "clinical_xml",
+            &arr_x,
+            SemiStructuredFormat::Xml,
+            &rules_x,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("legitimate //patient//mrn must succeed");
+        let rendered_x = out_x
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8")
+            .value(0);
+        assert!(rendered_x.contains("<mrn>****0194</mrn>"));
+        assert!(!rendered_x.contains("84920194"));
+    }
+
+    #[test]
+    fn repeated_recursive_paths_rejected_before_evaluation() {
+        let nested_json = format!(r#"{}"SECRET_MARKER"{}"#, "[".repeat(26), "]".repeat(26));
+        let arr_j = StringArray::from(vec![Some(nested_json.as_str())]);
+        for bad_path in [format!("${}", "..*".repeat(14)), "$..a..b..c..d".to_owned()] {
+            let rules = vec![PathMaskRule {
+                path: bad_path,
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 0,
+                }),
+            }];
+            let err = mask_semi_structured_array(
+                "payload_json",
+                &arr_j,
+                SemiStructuredFormat::Json,
+                &rules,
+                ParseErrorFallback::Null,
+                &EntityType::Patient,
+                None,
+                &test_keys(),
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            )
+            .expect_err("pathological JSONPath must be rejected");
+            let msg = err.to_string();
+            assert!(!msg.contains("SECRET_MARKER"));
+        }
+
+        let nested_xml = format!("{}SECRET_MARKER{}", "<a>".repeat(24), "</a>".repeat(24));
+        let arr_x = StringArray::from(vec![Some(nested_xml.as_str())]);
+        for bad_path in ["//*".repeat(13), "//a//b//c//d".to_owned()] {
+            let rules = vec![PathMaskRule {
+                path: bad_path,
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 0,
+                }),
+            }];
+            let err = mask_semi_structured_array(
+                "clinical_xml",
+                &arr_x,
+                SemiStructuredFormat::Xml,
+                &rules,
+                ParseErrorFallback::Null,
+                &EntityType::Patient,
+                None,
+                &test_keys(),
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            )
+            .expect_err("pathological XPath must be rejected");
+            let msg = err.to_string();
+            assert!(!msg.contains("SECRET_MARKER"));
+        }
+    }
+
+    #[test]
+    fn traversal_budget_exhaustion_returns_value_free_error_for_json_and_xml() {
+        // Depth-90 nested JSON with 3 recursive descent segments (valid at parse time,
+        // C(90, 3) = 117,480 > MAX_PATH_TRAVERSAL_STEPS = 100,000).
+        let depth = 90;
+        let nested_json = format!(
+            r#"{}"SECRET_JSON_VALUE"{}"#,
+            r#"{"a":"#.repeat(depth),
+            "}".repeat(depth)
+        );
+        let arr_j = StringArray::from(vec![Some(nested_json.as_str())]);
+        let rules_j = vec![PathMaskRule {
+            path: "$..a..a..a".to_owned(),
+            rule: Box::new(ColumnRule::Redact {
+                mask_char: '*',
+                keep_last: 0,
+            }),
+        }];
+        let err_j = mask_semi_structured_array(
+            "payload_json",
+            &arr_j,
+            SemiStructuredFormat::Json,
+            &rules_j,
+            ParseErrorFallback::Null,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect_err("deep JSON traversal must hit step budget");
+        assert!(
+            matches!(
+                err_j,
+                DeidError::TraversalBudgetExceeded {
+                    format: "json",
+                    row_index: 0,
+                    max_steps: MAX_PATH_TRAVERSAL_STEPS,
+                    ..
+                }
+            ),
+            "expected TraversalBudgetExceeded, got {err_j:?}"
+        );
+        let msg_j = err_j.to_string();
+        assert!(msg_j.contains("payload_json"));
+        assert!(!msg_j.contains("SECRET_JSON_VALUE"));
+
+        // Depth-90 nested XML with 3 descendant steps (valid at parse time,
+        // exceeds MAX_PATH_TRAVERSAL_STEPS = 100,000).
+        let nested_xml = format!(
+            "{}SECRET_XML_VALUE{}",
+            "<a>".repeat(depth),
+            "</a>".repeat(depth)
+        );
+        let arr_x = StringArray::from(vec![Some(nested_xml.as_str())]);
+        let rules_x = vec![PathMaskRule {
+            path: "//a//a//a".to_owned(),
+            rule: Box::new(ColumnRule::Redact {
+                mask_char: '*',
+                keep_last: 0,
+            }),
+        }];
+        let err_x = mask_semi_structured_array(
+            "clinical_xml",
+            &arr_x,
+            SemiStructuredFormat::Xml,
+            &rules_x,
+            ParseErrorFallback::Null,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect_err("deep XML traversal must hit step budget");
+        assert!(
+            matches!(
+                err_x,
+                DeidError::TraversalBudgetExceeded {
+                    format: "xml",
+                    row_index: 0,
+                    max_steps: MAX_PATH_TRAVERSAL_STEPS,
+                    ..
+                }
+            ),
+            "expected TraversalBudgetExceeded, got {err_x:?}"
+        );
+        let msg_x = err_x.to_string();
+        assert!(msg_x.contains("clinical_xml"));
+        assert!(!msg_x.contains("SECRET_XML_VALUE"));
     }
 }

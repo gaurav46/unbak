@@ -896,3 +896,308 @@ async fn store_load_policy_preview_context_enforces_rbac_and_deterministic_sugge
     let resp: PolicyPreviewResponse = serde_json::from_value(body).expect("parse resp");
     assert_eq!(resp.columns[0].samples[0].input, "MRN-HIGH-0001");
 }
+
+#[tokio::test]
+async fn preview_rejects_excessive_recursive_descent_and_bounds_deep_traversal() {
+    let h = setup_harness().await;
+
+    let nested_json_26 = format!(r#"{}"MARKER_JSON_26"{}"#, "[".repeat(26), "]".repeat(26));
+    let nested_xml_24 = format!("{}MARKER_XML_24{}", "<a>".repeat(24), "</a>".repeat(24));
+    let deep_json_90 = format!(
+        r#"{}"MARKER_JSON_90"{}"#,
+        r#"{"a":"#.repeat(90),
+        "}".repeat(90)
+    );
+    let deep_xml_90 = format!("{}MARKER_XML_90{}", "<a>".repeat(90), "</a>".repeat(90));
+    let legit_json = r#"{"outer":{"inner":{"ssn":"123-45-6789"}}}"#.to_owned();
+    let legit_xml =
+        "<root><patient><nested><mrn>84920194</mrn></nested></patient></root>".to_owned();
+
+    for (col_name, samples) in [
+        ("payload_json_26", vec![nested_json_26]),
+        ("payload_xml_24", vec![nested_xml_24]),
+        ("payload_json_90", vec![deep_json_90]),
+        ("payload_xml_90", vec![deep_xml_90]),
+        ("payload_json_legit", vec![legit_json]),
+        ("payload_xml_legit", vec![legit_xml]),
+    ] {
+        h.store
+            .register_classification_suggestion(NewClassificationSuggestion {
+                snapshot_id: h.snapshot_id,
+                column_id: Uuid::new_v4(),
+                table_ref: "dbo.Patients".to_owned(),
+                column_name: col_name.to_owned(),
+                suggested_label: ClassificationLabel::PhiDirect,
+                detector: "semi_structured_test".to_owned(),
+                score: 0.99,
+                match_rate: Some(1.0),
+                masked_samples: samples.clone(),
+                unmasked_samples: Sensitive::new(Zeroizing::new(samples)),
+            })
+            .await
+            .expect("register semi-structured suggestion");
+    }
+
+    let uri = format!("/api/policies/{}/preview", h.policy_id);
+
+    // 1. Repeated `..*` (14x) and repeated `..field` (4x) must be rejected with 422 in bounded time.
+    for bad_json_path in [format!("${}", "..*".repeat(14)), "$..a..b..c..d".to_owned()] {
+        let start = std::time::Instant::now();
+        let (status, body) = send_json(
+            &h.app,
+            Method::POST,
+            &uri,
+            Some(&h.steward_tok),
+            Some(json!({
+                "table_rule": {
+                    "schema_name": "dbo",
+                    "table_name": "Patients",
+                    "columns": [
+                        {
+                            "column": "payload_json_26",
+                            "classification": "phi.direct",
+                            "action": "json_mask",
+                            "transform_params": {
+                                "on_parse_error": "null",
+                                "path_rules": [
+                                    {
+                                        "path": bad_json_path,
+                                        "action": "redact",
+                                        "transform_params": { "mask_char": "*", "keep_last": 0 }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                "column": "payload_json_26"
+            })),
+        )
+        .await;
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(250),
+            "rejected JSONPath preview took too long: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for pathological JSONPath: {body}"
+        );
+        let body_str = body.to_string();
+        assert!(
+            body_str.contains("invalid JSONPath"),
+            "expected JSONPath validation error, got: {body}"
+        );
+        assert!(
+            !body_str.contains("MARKER_JSON_26"),
+            "error response must not leak sample values: {body}"
+        );
+    }
+
+    // 2. Repeated `//*` (13x) and repeated `//elem` (4x) must be rejected with 422 in bounded time.
+    for bad_xml_path in ["//*".repeat(13), "//a//b//c//d".to_owned()] {
+        let start = std::time::Instant::now();
+        let (status, body) = send_json(
+            &h.app,
+            Method::POST,
+            &uri,
+            Some(&h.steward_tok),
+            Some(json!({
+                "table_rule": {
+                    "schema_name": "dbo",
+                    "table_name": "Patients",
+                    "columns": [
+                        {
+                            "column": "payload_xml_24",
+                            "classification": "phi.direct",
+                            "action": "xml_mask",
+                            "transform_params": {
+                                "on_parse_error": "null",
+                                "path_rules": [
+                                    {
+                                        "path": bad_xml_path,
+                                        "action": "redact",
+                                        "transform_params": { "mask_char": "*", "keep_last": 0 }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                "column": "payload_xml_24"
+            })),
+        )
+        .await;
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(250),
+            "rejected XPath preview took too long: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for pathological XPath: {body}"
+        );
+        let body_str = body.to_string();
+        assert!(
+            body_str.contains("invalid XPath"),
+            "expected XPath validation error, got: {body}"
+        );
+        assert!(
+            !body_str.contains("MARKER_XML_24"),
+            "error response must not leak sample values: {body}"
+        );
+    }
+
+    // 3. Legitimate recursive descent paths (`$..ssn`, `//patient//mrn`) succeed with HTTP 200.
+    let (status_j, body_j) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.steward_tok),
+        Some(json!({
+            "table_rule": {
+                "schema_name": "dbo",
+                "table_name": "Patients",
+                "columns": [
+                    {
+                        "column": "payload_json_legit",
+                        "classification": "phi.direct",
+                        "action": "json_mask",
+                        "transform_params": {
+                            "on_parse_error": "null",
+                            "path_rules": [
+                                {
+                                    "path": "$..ssn",
+                                    "action": "redact",
+                                    "transform_params": { "mask_char": "*", "keep_last": 4 }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+            "column": "payload_json_legit"
+        })),
+    )
+    .await;
+    assert_eq!(status_j, StatusCode::OK, "legit JSONPath preview: {body_j}");
+    let resp_j: PolicyPreviewResponse = serde_json::from_value(body_j).expect("parse json resp");
+    let out_j = resp_j.columns[0].samples[0]
+        .output
+        .as_deref()
+        .expect("masked json output");
+    assert!(out_j.contains("***-**-6789"));
+    assert!(!out_j.contains("123-45-6789"));
+
+    let (status_x, body_x) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.steward_tok),
+        Some(json!({
+            "table_rule": {
+                "schema_name": "dbo",
+                "table_name": "Patients",
+                "columns": [
+                    {
+                        "column": "payload_xml_legit",
+                        "classification": "phi.direct",
+                        "action": "xml_mask",
+                        "transform_params": {
+                            "on_parse_error": "null",
+                            "path_rules": [
+                                {
+                                    "path": "//patient//mrn",
+                                    "action": "redact",
+                                    "transform_params": { "mask_char": "*", "keep_last": 4 }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+            "column": "payload_xml_legit"
+        })),
+    )
+    .await;
+    assert_eq!(status_x, StatusCode::OK, "legit XPath preview: {body_x}");
+    let resp_x: PolicyPreviewResponse = serde_json::from_value(body_x).expect("parse xml resp");
+    let out_x = resp_x.columns[0].samples[0]
+        .output
+        .as_deref()
+        .expect("masked xml output");
+    assert!(out_x.contains("<mrn>****0194</mrn>"));
+    assert!(!out_x.contains("84920194"));
+
+    // 4. Valid 3-descendant paths on depth-90 nested samples abort via traversal budget in bounded
+    // time and return value-free warnings without leaking sample markers.
+    for (col_name, action, path, marker) in [
+        (
+            "payload_json_90",
+            "json_mask",
+            "$..a..a..a",
+            "MARKER_JSON_90",
+        ),
+        ("payload_xml_90", "xml_mask", "//a//a//a", "MARKER_XML_90"),
+    ] {
+        let start = std::time::Instant::now();
+        let (status, body) = send_json(
+            &h.app,
+            Method::POST,
+            &uri,
+            Some(&h.steward_tok),
+            Some(json!({
+                "table_rule": {
+                    "schema_name": "dbo",
+                    "table_name": "Patients",
+                    "columns": [
+                        {
+                            "column": col_name,
+                            "classification": "phi.direct",
+                            "action": action,
+                            "transform_params": {
+                                "on_parse_error": "null",
+                                "path_rules": [
+                                    {
+                                        "path": path,
+                                        "action": "redact",
+                                        "transform_params": { "mask_char": "*", "keep_last": 0 }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                "column": col_name
+            })),
+        )
+        .await;
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(250),
+            "budget-limited preview for {col_name} took too long: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(status, StatusCode::OK, "budget-limited preview: {body}");
+        let resp: PolicyPreviewResponse = serde_json::from_value(body).expect("parse resp");
+        assert!(
+            resp.columns[0].samples[0].output.is_none(),
+            "budget-exceeded preview must produce null output"
+        );
+        assert!(
+            resp.columns[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("traversal step budget")),
+            "expected traversal budget warning, got {:?}",
+            resp.columns[0].warnings
+        );
+        for warning in &resp.columns[0].warnings {
+            assert!(
+                !warning.contains(marker),
+                "warning must not leak sample values: {warning}"
+            );
+        }
+    }
+}
