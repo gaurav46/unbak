@@ -62,3 +62,7 @@ harness = false
 [[bench]]
 name = "run_logs_contention"
 harness = false
+
+[[bench]]
+name = "complete_partition_contention"
+harness = false
