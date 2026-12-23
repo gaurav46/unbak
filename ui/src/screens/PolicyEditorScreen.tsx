@@ -1208,6 +1208,7 @@ function PolicyVersionEditor({
           : nextDraft;
       return {
         policyId: policy.id,
+        policyName: policy.name,
         baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
         baseVersionNumber: hasActiveDraft
           ? prev.baseVersionNumber
