@@ -78,27 +78,38 @@ import type {
 // System status & worker fleet
 // ---------------------------------------------------------------------------------------------
 
+const SYSTEM_STATUS_ACTIVE_POLL_MS = 10_000;
 const SYSTEM_STATUS_FALLBACK_POLL_MS = 30_000;
 
-export function useSystemStatus(options?: { enabled?: boolean }) {
+export function useSystemStatus(options?: { enabled?: boolean; active?: boolean }) {
   const connectionState = useRealtimeConnectionState();
-  const refetchInterval = connectionState === 'connected' ? false : SYSTEM_STATUS_FALLBACK_POLL_MS;
+  const isActive = options?.active ?? false;
+  const refetchInterval = isActive
+    ? SYSTEM_STATUS_ACTIVE_POLL_MS
+    : connectionState === 'connected'
+      ? false
+      : SYSTEM_STATUS_FALLBACK_POLL_MS;
   return useQuery({
     queryKey: ['system', 'status'],
     enabled: options?.enabled ?? true,
-    staleTime: 15_000,
+    staleTime: isActive ? 5_000 : 15_000,
     refetchInterval,
     queryFn: ({ signal }) => apiCall('get', '/system/status', { signal }),
   });
 }
 
-export function useSystemWorkers(options?: { enabled?: boolean }) {
+export function useSystemWorkers(options?: { enabled?: boolean; active?: boolean }) {
   const connectionState = useRealtimeConnectionState();
-  const refetchInterval = connectionState === 'connected' ? false : SYSTEM_STATUS_FALLBACK_POLL_MS;
+  const isActive = options?.active ?? false;
+  const refetchInterval = isActive
+    ? SYSTEM_STATUS_ACTIVE_POLL_MS
+    : connectionState === 'connected'
+      ? false
+      : SYSTEM_STATUS_FALLBACK_POLL_MS;
   return useQuery({
     queryKey: ['system', 'workers'],
     enabled: options?.enabled ?? true,
-    staleTime: 10_000,
+    staleTime: isActive ? 5_000 : 10_000,
     refetchInterval,
     queryFn: ({ signal }) => apiCall('get', '/system/workers', { signal }),
   });
