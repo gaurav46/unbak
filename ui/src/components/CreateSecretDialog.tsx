@@ -64,6 +64,11 @@ const SECRET_PURPOSES = [
     label: 'SSH tunnel credential (private key or password)',
     serverGenerated: false,
   },
+  {
+    value: 'tls_client_cert',
+    label: 'TLS client certificate (mTLS, envelope-encrypted)',
+    serverGenerated: false,
+  },
 ] as const;
 
 export type SecretPurposeValue = (typeof SECRET_PURPOSES)[number]['value'];
@@ -142,7 +147,7 @@ export function CreateSecretDialog({
   const isSubmitting = createKey.isPending || sealing;
   const selectedMeta = availablePurposes.find((p) => p.value === purpose);
   const isServerGenerated = selectedMeta?.serverGenerated ?? false;
-  const isMultiLineCertificate = purpose === 'backup_cert';
+  const isMultiLineCertificate = purpose === 'backup_cert' || purpose === 'tls_client_cert';
   const isSshTunnelCredential = purpose === 'ssh_tunnel_credential';
 
   const handleClose = () => {
@@ -309,7 +314,9 @@ export function CreateSecretDialog({
                     ? 'e.g. workspace-smtp-relay-pass'
                     : purpose === 'ssh_tunnel_credential'
                       ? 'e.g. prod-bastion-ssh-key'
-                      : 'e.g. s3-clinical-backups-cred'
+                      : purpose === 'tls_client_cert'
+                        ? 'e.g. pg-claims-mtls-client'
+                        : 'e.g. s3-clinical-backups-cred'
             }
             className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
           />
@@ -415,7 +422,11 @@ export function CreateSecretDialog({
                     setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
                   }
                 }}
-                placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
+                placeholder={
+                  purpose === 'tls_client_cert'
+                    ? '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----'
+                    : '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'
+                }
                 className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
               />
             ) : (

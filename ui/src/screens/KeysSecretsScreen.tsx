@@ -56,6 +56,7 @@ const KNOWN_SECRET_PURPOSES: readonly SecretPurposeValue[] = [
   'webhook_signing',
   'smtp_credential',
   'ssh_tunnel_credential',
+  'tls_client_cert',
 ];
 
 function usageTargetRoute(usage: SecretUsageRef): { route: AppRoute; screenLabel: string } | null {

@@ -111,7 +111,8 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
 
   const isSubmitting = updateKey.isPending || sealing;
   const isServerGenerated = secret ? SERVER_GENERATED_PURPOSES.has(secret.purpose) : false;
-  const isMultiLineCertificate = secret?.purpose === 'backup_cert';
+  const isMultiLineCertificate =
+    secret?.purpose === 'backup_cert' || secret?.purpose === 'tls_client_cert';
   const isSshTunnelCredential = secret?.purpose === 'ssh_tunnel_credential';
   const usageSummary = secret ? summarizeUsageImpact(secret.used_by ?? []) : null;
 

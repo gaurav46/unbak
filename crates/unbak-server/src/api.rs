@@ -1,10 +1,12 @@
 //! Axum HTTP router and granular permission-enforced RBAC + Post-Quantum Cryptography handlers
 //! for `unbak-server`.
 
+use std::fmt::Write as _;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -31,11 +33,12 @@ use crate::events::{
     EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind, ws_events_handler,
 };
 use crate::models::{
-    AbortRunRequest, ApiTokenSummary, ApprovalDecisionRequest, ApprovalQueueEntry, AuditEntry,
-    AuditListResponse, AuditVerifyResponse, BulkPipelineScheduleRequest,
-    BulkPipelineScheduleResponse, CatalogResponse, ChangePasswordRequest, ChangePasswordResponse,
-    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion,
-    ClonePipelineRequest, ClonePolicyRequest, CommitRunRequest, CompleteDiscoveryJobRequest,
+    AbortRunRequest, ActiveSessionSummary, ApiTokenSummary, ApprovalDecisionRequest,
+    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
+    BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogResponse,
+    ChangePasswordRequest, ChangePasswordResponse, ClassificationRecord,
+    ClassificationRulePackRecord, ClassificationSuggestion, ClonePipelineRequest,
+    ClonePolicyRequest, CommitRunRequest, CompleteDiscoveryJobRequest,
     CompleteDiscoveryJobResponse, CompletePartitionRequest, CompleteProbeJobRequest,
     ComplianceReport, Connection, ConnectionOverview, ConnectionTestResponse,
     CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
@@ -50,23 +53,24 @@ use crate::models::{
     HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, KeyMetadataResponse,
     LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
     LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LeaseWorkRequest,
-    LeasedWork, LineageEdge, LoginRequest, LoginResponse, LogoutResponse, NotificationChannel,
-    NotificationDelivery, PartitionStatus, Permission, PermissionInfo, Pipeline,
-    PipelineFailureAlert, PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyExport,
-    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
-    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogsRequest,
-    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
-    ResetPasswordRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel,
-    RunLogsResponse, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, SystemStatusResponse, TestConnectionRequest,
-    TestSinkRequest, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    LeasedWork, LineageEdge, LoginRequest, LoginResponse, LogoutOtherSessionsResponse,
+    LogoutResponse, NotificationChannel, NotificationDelivery, PartitionStatus, Permission,
+    PermissionInfo, Pipeline, PipelineFailureAlert, PipelineScheduleStatus, Policy,
+    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
+    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
+    ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
+    RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    SystemStatusResponse, TestConnectionRequest, TestSinkRequest, TransformPresetRecord,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
     UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
     WorkerStatus, WorkspaceSmtpSettings,
 };
@@ -85,8 +89,8 @@ use crate::scheduler::publish_worker_fleet_transition;
 use crate::store::{
     AuditListParams, AuditSortOrder, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
     MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore, PipelineListParams, RunListParams, RunLogListParams,
-    SchemaChangeListParams, extract_secret_target_binding, parse_ssh_tunnel_config,
-    validate_password_strength,
+    SchemaChangeListParams, SessionClientMetadata, extract_secret_target_binding,
+    parse_ssh_tunnel_config, validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -182,6 +186,8 @@ pub struct AppState {
     audit_export_blocking_gate: TestBarrierGate,
     #[cfg(test)]
     audit_export_after_render_gate: TestNotifyGate,
+    #[cfg(test)]
+    run_log_download_blocking_gate: TestBarrierGate,
 }
 
 impl AppState {
@@ -217,6 +223,8 @@ impl AppState {
             audit_export_blocking_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             audit_export_after_render_gate: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            run_log_download_blocking_gate: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -514,6 +522,9 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/crypto/pqc-keys/rotate", post(rotate_pqc_keys))
         .route("/api/auth/me", get(get_me))
         .route("/api/auth/logout", post(logout))
+        .route("/api/auth/logout-all", post(logout_other_sessions))
+        .route("/api/auth/sessions", get(list_sessions))
+        .route("/api/auth/sessions/{id}", delete(revoke_session))
         .route("/api/permissions", get(list_permissions))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{id}", patch(update_user).delete(delete_user))
@@ -866,8 +877,60 @@ async fn rotate_pqc_keys(
     Ok(Json(updated))
 }
 
+struct OptionalConnectInfo(Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for OptionalConnectInfo {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ci| ci.0),
+        ))
+    }
+}
+
+fn extract_session_client_metadata(
+    headers: &HeaderMap,
+    connect_info: Option<SocketAddr>,
+) -> SessionClientMetadata {
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let client_ip = connect_info.map(|addr| addr.ip().to_string()).or_else(|| {
+        headers
+            .get("x-forwarded-for")
+            .or_else(|| headers.get("x-real-ip"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    });
+    SessionClientMetadata {
+        user_agent,
+        client_ip,
+    }
+}
+
+fn extract_bearer_token_hash(headers: &HeaderMap) -> Result<[u8; 32]> {
+    let raw_token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| {
+            ServerError::Unauthorized("missing Authorization Bearer header".to_owned())
+        })?;
+    Ok(hash_bearer_token(&secret_string(raw_token)))
+}
+
 async fn login(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     ApiJson(req): ApiJson<LoginRequest>,
 ) -> Result<Json<LoginResponse>> {
     let Ok(_permit) = Arc::clone(&state.login_semaphore).try_acquire_owned() else {
@@ -889,16 +952,14 @@ async fn login(
         .authenticate_password(&req.username, password)
         .await?;
     let expires_at = Timestamp::now() + SignedDuration::from_hours(SESSION_TTL_HOURS);
+    let session_meta = extract_session_client_metadata(&headers, connect_info);
     let token = state
         .store
-        .mint_pqc_session_token(authenticated.id, "session", expires_at)
+        .mint_pqc_session_token_with_metadata(authenticated.id, "session", expires_at, session_meta)
         .await?;
 
     let user = state.store.get_user(authenticated.id).await?;
-    let primary_role = AuthUser {
-        profile: user.clone(),
-    }
-    .primary_role_label();
+    let primary_role = AuthUser::interactive(user.clone()).primary_role_label();
     state
         .store
         .append_audit(AuditEvent {
@@ -933,6 +994,7 @@ async fn list_api_tokens(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ApiTokenSummary>>> {
+    user.require_interactive_session()?;
     Ok(Json(state.store.list_personal_api_tokens(user.id()).await?))
 }
 
@@ -941,6 +1003,7 @@ async fn create_api_token(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<CreateApiTokenRequest>,
 ) -> Result<(StatusCode, Json<CreateApiTokenResponse>)> {
+    user.require_interactive_session()?;
     let created = state.store.create_personal_api_token(&user, req).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -950,6 +1013,7 @@ async fn revoke_api_token(
     State(state): State<AppState>,
     ApiPath(token_id): ApiPath<Uuid>,
 ) -> Result<Json<RevokeApiTokenResponse>> {
+    user.require_interactive_session()?;
     let revoked = state
         .store
         .revoke_personal_api_token(&user, token_id)
@@ -974,6 +1038,8 @@ async fn revoke_api_token(
 async fn change_password(
     user: AuthUser,
     State(state): State<AppState>,
+    headers: HeaderMap,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     ApiJson(req): ApiJson<ChangePasswordRequest>,
 ) -> Result<Json<ChangePasswordResponse>> {
     let current_aad = format!("auth.change-password.current:{}", user.id());
@@ -1015,9 +1081,10 @@ async fn change_password(
         .await?;
 
     let expires_at = Timestamp::now() + SignedDuration::from_hours(SESSION_TTL_HOURS);
+    let session_meta = extract_session_client_metadata(&headers, connect_info);
     let token = state
         .store
-        .mint_pqc_session_token(user.id(), "session", expires_at)
+        .mint_pqc_session_token_with_metadata(user.id(), "session", expires_at, session_meta)
         .await?;
     let refreshed_user = state.store.get_user(user.id()).await?;
 
@@ -1053,14 +1120,7 @@ async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<LogoutResponse>> {
-    let raw_token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or_else(|| {
-            ServerError::Unauthorized("missing Authorization Bearer header".to_owned())
-        })?;
-    let token_hash = hash_bearer_token(&secret_string(raw_token));
+    let token_hash = extract_bearer_token_hash(&headers)?;
     let response = state.store.logout_session(&user, &token_hash).await?;
     emit_event(
         &state,
@@ -1077,6 +1137,66 @@ async fn logout(
         EventSeverity::Info,
     );
     Ok(Json(response))
+}
+
+async fn list_sessions(
+    user: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ActiveSessionSummary>>> {
+    let token_hash = extract_bearer_token_hash(&headers)?;
+    let sessions = state
+        .store
+        .list_user_sessions(user.id(), &token_hash)
+        .await?;
+    Ok(Json(sessions))
+}
+
+async fn revoke_session(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(session_id): ApiPath<Uuid>,
+) -> Result<Json<RevokeSessionResponse>> {
+    let revoked = state.store.revoke_user_session(&user, session_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserSessionsRevoked,
+        "session",
+        session_id.to_string(),
+        Some(user.id().to_string()),
+        format!("{} revoked an active session", user.profile.username),
+        Some(vec![user.id()]),
+        EventSeverity::Warning,
+    );
+    Ok(Json(revoked))
+}
+
+async fn logout_other_sessions(
+    user: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<LogoutOtherSessionsResponse>> {
+    let token_hash = extract_bearer_token_hash(&headers)?;
+    let res = state
+        .store
+        .logout_other_sessions(&user, &token_hash)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserSessionsRevoked,
+        "user",
+        user.id().to_string(),
+        None,
+        format!(
+            "{} signed out {} other active session(s)",
+            user.profile.username, res.revoked_count
+        ),
+        Some(vec![user.id()]),
+        EventSeverity::Warning,
+    );
+    Ok(Json(res))
 }
 
 async fn list_permissions(_user: AuthUser) -> Json<Vec<PermissionInfo>> {
@@ -2186,6 +2306,11 @@ async fn cancel_discovery_job(
         None,
         EventSeverity::Warning,
     );
+    let deferred_outcomes = state
+        .store
+        .resolve_deferred_pipelines_for_discovery_job(job.id, Timestamp::now())
+        .await?;
+    crate::scheduler::publish_scheduled_tick_outcomes(&state.events, &deferred_outcomes);
     Ok(Json(job))
 }
 
@@ -3497,12 +3622,40 @@ struct DownloadRunLogsQuery {
     format: Option<String>,
 }
 
+fn estimated_run_log_text_entry_bytes(entries: &[RunLogEntry]) -> usize {
+    let Some(first) = entries.first() else {
+        return 0;
+    };
+    // Timestamp (~30) + level (~5) + attempt (~4) + separators/brackets/newline (~12) ≈ 64 bytes.
+    64usize
+        .saturating_add(first.partition_id.len())
+        .saturating_add(first.stage.len())
+        .saturating_add(first.message.len())
+}
+
+fn estimated_run_log_jsonl_entry_bytes(entries: &[RunLogEntry]) -> usize {
+    let Some(first) = entries.first() else {
+        return 0;
+    };
+    // JSON field names, punctuation, seq, timestamp, run_id (36), attempt, level, and `\n` ≈ 192 bytes.
+    192usize
+        .saturating_add(first.partition_id.len())
+        .saturating_add(first.worker_id.len())
+        .saturating_add(first.stage.len())
+        .saturating_add(first.message.len())
+}
+
 fn render_run_logs_text(entries: &[RunLogEntry], max_bytes: usize) -> (String, bool) {
-    let mut out = String::new();
+    let per_entry = estimated_run_log_text_entry_bytes(entries);
+    let initial_capacity = entries.len().saturating_mul(per_entry).min(max_bytes);
+    let mut out = String::with_capacity(initial_capacity);
+    let mut line = String::with_capacity(per_entry.min(max_bytes));
     let mut truncated_by_bytes = false;
     for entry in entries {
-        let line = format!(
-            "{} [{}] {} #{} [{}] {}\n",
+        line.clear();
+        let _ = writeln!(
+            line,
+            "{} [{}] {} #{} [{}] {}",
             entry.timestamp,
             entry.level.as_upper_str(),
             entry.partition_id,
@@ -3520,17 +3673,25 @@ fn render_run_logs_text(entries: &[RunLogEntry], max_bytes: usize) -> (String, b
 }
 
 fn render_run_logs_jsonl(entries: &[RunLogEntry], max_bytes: usize) -> Result<(String, bool)> {
-    let mut out = String::new();
+    let per_entry = estimated_run_log_jsonl_entry_bytes(entries);
+    let initial_capacity = entries.len().saturating_mul(per_entry).min(max_bytes);
+    let mut out = String::with_capacity(initial_capacity);
+    let mut entry_buf = Vec::with_capacity(per_entry.min(max_bytes));
     let mut truncated_by_bytes = false;
     for entry in entries {
-        let mut line = serde_json::to_string(entry)
+        entry_buf.clear();
+        serde_json::to_writer(&mut entry_buf, entry)
             .map_err(|err| ServerError::Internal(format!("failed to serialize run log: {err}")))?;
-        line.push('\n');
-        if out.len().saturating_add(line.len()) > max_bytes {
+        let encoded = std::str::from_utf8(&entry_buf)
+            .map_err(|err| ServerError::Internal(format!("failed to serialize run log: {err}")))?;
+        // Account for the trailing newline `\n`.
+        let projected_len = out.len().saturating_add(encoded.len()).saturating_add(1);
+        if projected_len > max_bytes {
             truncated_by_bytes = true;
             break;
         }
-        out.push_str(&line);
+        out.push_str(encoded);
+        out.push('\n');
     }
     Ok((out, truncated_by_bytes))
 }
@@ -3554,11 +3715,26 @@ async fn download_run_logs(
     };
 
     let (entries, ring_truncated) = state.store.list_run_logs_for_download(run_id).await?;
-    let (body, bytes_truncated) = if is_jsonl {
-        render_run_logs_jsonl(&entries, MAX_RUN_LOG_BYTES_PER_RUN)?
-    } else {
-        render_run_logs_text(&entries, MAX_RUN_LOG_BYTES_PER_RUN)
-    };
+    #[cfg(test)]
+    let blocking_gate = state
+        .run_log_download_blocking_gate
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    let (body, bytes_truncated) = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some((entered, release)) = blocking_gate {
+            entered.wait();
+            release.wait();
+        }
+        if is_jsonl {
+            render_run_logs_jsonl(&entries, MAX_RUN_LOG_BYTES_PER_RUN)
+        } else {
+            Ok(render_run_logs_text(&entries, MAX_RUN_LOG_BYTES_PER_RUN))
+        }
+    })
+    .await
+    .map_err(|err| ServerError::Internal(format!("run log download task failed: {err}")))??;
     let truncated = ring_truncated || bytes_truncated;
 
     let run_str = run_id.to_string();
@@ -3980,6 +4156,11 @@ async fn complete_discovery_job(
                 severity,
             );
         }
+        let deferred_outcomes = state
+            .store
+            .resolve_deferred_pipelines_for_discovery_job(completed.job.id, Timestamp::now())
+            .await?;
+        crate::scheduler::publish_scheduled_tick_outcomes(&state.events, &deferred_outcomes);
     }
     Ok(Json(completed))
 }
@@ -4006,6 +4187,11 @@ async fn fail_discovery_job(
         None,
         EventSeverity::Warning,
     );
+    let deferred_outcomes = state
+        .store
+        .resolve_deferred_pipelines_for_discovery_job(job.id, Timestamp::now())
+        .await?;
+    crate::scheduler::publish_scheduled_tick_outcomes(&state.events, &deferred_outcomes);
     Ok(Json(job))
 }
 
@@ -5405,5 +5591,454 @@ mod audit_export_tests {
         assert_eq!(inline_json_count, blocking_json_count);
         assert_eq!(inline_json_trunc, blocking_json_trunc);
         assert_eq!(inline_json, blocking_json);
+    }
+}
+
+#[cfg(test)]
+mod run_log_download_tests {
+    use super::{AppState, build_router, render_run_logs_jsonl, render_run_logs_text};
+    use crate::auth::{hash_password, secret_string};
+    use crate::models::{Role, RunLogEntry, RunLogLevel};
+    use crate::store::{MAX_RUN_LOG_BYTES_PER_RUN, MAX_RUN_LOGS_PER_RUN, MetadataStore, NewUser};
+    use crate::store_memory::InMemoryStore;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use jiff::Timestamp;
+    use serde_json::json;
+    use std::sync::{Arc, Barrier};
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    fn synthetic_run_log_entries(count: usize) -> Vec<RunLogEntry> {
+        let run_id = Uuid::nil();
+        let base_ts: Timestamp = "2026-01-15T12:00:00Z".parse().expect("valid timestamp");
+        let levels = [RunLogLevel::Info, RunLogLevel::Warn, RunLogLevel::Error];
+        let stages = ["lease", "execute", "complete", "fail"];
+        (0..count)
+            .map(|idx| RunLogEntry {
+                seq: (idx as u64) + 1,
+                timestamp: base_ts,
+                run_id,
+                partition_id: format!("dbo.SyntheticTable#{}", idx % 16),
+                attempt: (idx % 3) as u32 + 1,
+                worker_id: format!("worker-synth-{}", idx % 4),
+                level: levels[idx % levels.len()],
+                stage: stages[idx % stages.len()].to_owned(),
+                message: format!(
+                    "processed synthetic batch {idx} rows=250 status=ok \"quoted\" backslash=\\\\"
+                ),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn render_run_logs_text_and_jsonl_match_reference_output_and_handle_empty_without_alloc() {
+        let (empty_text, empty_text_trunc) = render_run_logs_text(&[], MAX_RUN_LOG_BYTES_PER_RUN);
+        assert!(empty_text.is_empty());
+        assert_eq!(empty_text.capacity(), 0);
+        assert!(!empty_text_trunc);
+
+        let (empty_jsonl, empty_jsonl_trunc) =
+            render_run_logs_jsonl(&[], MAX_RUN_LOG_BYTES_PER_RUN).expect("empty jsonl");
+        assert!(empty_jsonl.is_empty());
+        assert_eq!(empty_jsonl.capacity(), 0);
+        assert!(!empty_jsonl_trunc);
+
+        let entries = synthetic_run_log_entries(MAX_RUN_LOGS_PER_RUN);
+        let mut ref_text = String::new();
+        let mut ref_text_trunc = false;
+        let mut ref_jsonl = String::new();
+        let mut ref_jsonl_trunc = false;
+        for entry in &entries {
+            let line = format!(
+                "{} [{}] {} #{} [{}] {}\n",
+                entry.timestamp,
+                entry.level.as_upper_str(),
+                entry.partition_id,
+                entry.attempt,
+                entry.stage,
+                entry.message,
+            );
+            if !ref_text_trunc {
+                if ref_text.len().saturating_add(line.len()) > MAX_RUN_LOG_BYTES_PER_RUN {
+                    ref_text_trunc = true;
+                } else {
+                    ref_text.push_str(&line);
+                }
+            }
+
+            if !ref_jsonl_trunc {
+                let mut json_line = serde_json::to_string(entry).expect("ref jsonl");
+                json_line.push('\n');
+                if ref_jsonl.len().saturating_add(json_line.len()) > MAX_RUN_LOG_BYTES_PER_RUN {
+                    ref_jsonl_trunc = true;
+                } else {
+                    ref_jsonl.push_str(&json_line);
+                }
+            }
+        }
+
+        let (text_out, text_trunc) = render_run_logs_text(&entries, MAX_RUN_LOG_BYTES_PER_RUN);
+        assert_eq!(text_trunc, ref_text_trunc);
+        assert_eq!(text_out, ref_text);
+
+        let (jsonl_out, jsonl_trunc) =
+            render_run_logs_jsonl(&entries, MAX_RUN_LOG_BYTES_PER_RUN).expect("render jsonl");
+        assert_eq!(jsonl_trunc, ref_jsonl_trunc);
+        assert_eq!(jsonl_out, ref_jsonl);
+    }
+
+    #[test]
+    fn render_run_logs_respects_exact_max_bytes_truncation_boundaries() {
+        let entries = synthetic_run_log_entries(3);
+        let first_text = format!(
+            "{} [{}] {} #{} [{}] {}\n",
+            entries[0].timestamp,
+            entries[0].level.as_upper_str(),
+            entries[0].partition_id,
+            entries[0].attempt,
+            entries[0].stage,
+            entries[0].message,
+        );
+        let second_text = format!(
+            "{} [{}] {} #{} [{}] {}\n",
+            entries[1].timestamp,
+            entries[1].level.as_upper_str(),
+            entries[1].partition_id,
+            entries[1].attempt,
+            entries[1].stage,
+            entries[1].message,
+        );
+
+        // Single entry exceeding max_bytes returns empty body with truncated_by_bytes = true.
+        let (out, trunc) = render_run_logs_text(&entries[..1], first_text.len() - 1);
+        assert!(out.is_empty());
+        assert!(trunc);
+
+        // Exact fit for one entry is not truncated.
+        let (out, trunc) = render_run_logs_text(&entries[..1], first_text.len());
+        assert_eq!(out, first_text);
+        assert!(!trunc);
+
+        // Exact fit for two entries out of three truncates before the third.
+        let (out, trunc) = render_run_logs_text(&entries, first_text.len() + second_text.len());
+        assert_eq!(out, format!("{first_text}{second_text}"));
+        assert!(trunc);
+
+        // JSONL boundary checks including trailing newline accounting.
+        let first_json = serde_json::to_string(&entries[0]).expect("first json");
+        let second_json = serde_json::to_string(&entries[1]).expect("second json");
+
+        // Room for JSON object bytes, but missing 1 byte for trailing '\n' -> truncated empty body.
+        let (out, trunc) =
+            render_run_logs_jsonl(&entries[..1], first_json.len()).expect("jsonl no newline room");
+        assert!(out.is_empty());
+        assert!(trunc);
+
+        // Exact fit including trailing '\n' -> not truncated.
+        let (out, trunc) =
+            render_run_logs_jsonl(&entries[..1], first_json.len() + 1).expect("jsonl exact fit");
+        assert_eq!(out, format!("{first_json}\n"));
+        assert!(!trunc);
+
+        // Exact fit for two entries out of three -> emits two lines and sets truncated = true.
+        let two_len = first_json.len() + 1 + second_json.len() + 1;
+        let (out, trunc) = render_run_logs_jsonl(&entries, two_len).expect("jsonl two fit");
+        assert_eq!(out, format!("{first_json}\n{second_json}\n"));
+        assert!(trunc);
+
+        // Off-by-one below two entries -> emits only first line and sets truncated = true.
+        let (out, trunc) = render_run_logs_jsonl(&entries, two_len - 1).expect("jsonl one fit");
+        assert_eq!(out, format!("{first_json}\n"));
+        assert!(trunc);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn download_run_logs_offloads_rendering_to_blocking_thread_on_single_worker() {
+        let store = Arc::new(InMemoryStore::new());
+        let password = "Synthetic-RunLog-Pass-1!";
+        let password_hash = hash_password(&secret_string(password)).expect("hash password");
+        store
+            .create_user(NewUser {
+                username: "runlogs.blocking.admin".to_owned(),
+                display_name: "RunLogs Blocking Admin".to_owned(),
+                password_hash: password_hash.clone(),
+                roles: vec![Role::Admin, Role::Operator, Role::DataSteward],
+            })
+            .await
+            .expect("create admin");
+        store
+            .create_user(NewUser {
+                username: "runlogs.blocking.approver".to_owned(),
+                display_name: "RunLogs Blocking Approver".to_owned(),
+                password_hash,
+                roles: vec![Role::Approver],
+            })
+            .await
+            .expect("create approver");
+
+        let state = AppState::new(store);
+        let blocking_gate_slot = state.run_log_download_blocking_gate.clone();
+        let app = build_router(state);
+
+        let login_user = |username: &str| {
+            let app = app.clone();
+            let username = username.to_owned();
+            async move {
+                let login_req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "username": username,
+                            "password": password,
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build login request");
+                let login_resp = app.oneshot(login_req).await.expect("login");
+                assert_eq!(login_resp.status(), StatusCode::OK);
+                let login_bytes = axum::body::to_bytes(login_resp.into_body(), usize::MAX)
+                    .await
+                    .expect("read login body");
+                let login_json: serde_json::Value =
+                    serde_json::from_slice(&login_bytes).expect("parse login json");
+                login_json["access_token"]
+                    .as_str()
+                    .expect("access_token")
+                    .to_owned()
+            }
+        };
+        let raw_token = login_user("runlogs.blocking.admin").await;
+        let approver_token = login_user("runlogs.blocking.approver").await;
+
+        let conn_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/connections")
+            .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "synth-conn-blocking-logs",
+                    "kind": "mssql_bak",
+                    "config": { "backup_path": "/tmp/synth-blocking-logs.bak" }
+                })
+                .to_string(),
+            ))
+            .expect("build conn req");
+        let conn_resp = app.clone().oneshot(conn_req).await.expect("create conn");
+        assert_eq!(conn_resp.status(), StatusCode::CREATED);
+        let conn_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(conn_resp.into_body(), usize::MAX)
+                .await
+                .expect("conn body"),
+        )
+        .expect("conn json");
+        let conn_id: Uuid = serde_json::from_value(conn_val["id"].clone()).expect("conn id");
+
+        let sink_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/sinks")
+            .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "synth-sink-blocking-logs",
+                    "kind": "clickhouse",
+                    "config": { "url": "http://127.0.0.1:8123", "database": "synth_blocking" }
+                })
+                .to_string(),
+            ))
+            .expect("build sink req");
+        let sink_resp = app.clone().oneshot(sink_req).await.expect("create sink");
+        assert_eq!(sink_resp.status(), StatusCode::CREATED);
+        let sink_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(sink_resp.into_body(), usize::MAX)
+                .await
+                .expect("sink body"),
+        )
+        .expect("sink json");
+        let sink_id: Uuid = serde_json::from_value(sink_val["id"].clone()).expect("sink id");
+
+        let pol_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/policies")
+            .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "synth-pol-blocking-logs",
+                    "description": "Synthetic policy",
+                    "connection_id": conn_id,
+                    "sink_id": sink_id,
+                    "environment": "lower-env",
+                    "target_mode": "raw"
+                })
+                .to_string(),
+            ))
+            .expect("build pol req");
+        let pol_resp = app.clone().oneshot(pol_req).await.expect("create pol");
+        assert_eq!(pol_resp.status(), StatusCode::CREATED);
+        let pol_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(pol_resp.into_body(), usize::MAX)
+                .await
+                .expect("pol body"),
+        )
+        .expect("pol json");
+        let pol_id: Uuid = serde_json::from_value(pol_val["id"].clone()).expect("pol id");
+
+        let ver_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/policies/{pol_id}/versions"))
+            .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "definition": {
+                        "tables": [{
+                            "schema_name": "dbo",
+                            "table_name": "Items",
+                            "columns": [
+                                { "column": "ItemId", "action": "keep", "classification": "public" }
+                            ],
+                            "row_rules": []
+                        }]
+                    }
+                })
+                .to_string(),
+            ))
+            .expect("build ver req");
+        assert_eq!(
+            app.clone()
+                .oneshot(ver_req)
+                .await
+                .expect("create ver")
+                .status(),
+            StatusCode::CREATED
+        );
+
+        let sub_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/policies/{pol_id}/versions/1/submit"))
+            .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+            .body(Body::empty())
+            .expect("build submit req");
+        assert_eq!(
+            app.clone()
+                .oneshot(sub_req)
+                .await
+                .expect("submit ver")
+                .status(),
+            StatusCode::OK
+        );
+
+        let app_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/policies/{pol_id}/versions/1/approve"))
+            .header(header::AUTHORIZATION, format!("Bearer {approver_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "comment": "ok" }).to_string()))
+            .expect("build approve req");
+        assert_eq!(
+            app.clone()
+                .oneshot(app_req)
+                .await
+                .expect("approve ver")
+                .status(),
+            StatusCode::OK
+        );
+
+        let pipe_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/pipelines")
+            .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "synth-pipe-blocking-logs",
+                    "connection_id": conn_id,
+                    "sink_id": sink_id,
+                    "policy_id": pol_id,
+                    "policy_version": 1,
+                    "target_mode": "raw"
+                })
+                .to_string(),
+            ))
+            .expect("build pipe req");
+        let pipe_resp = app.clone().oneshot(pipe_req).await.expect("create pipe");
+        assert_eq!(pipe_resp.status(), StatusCode::CREATED);
+        let pipe_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(pipe_resp.into_body(), usize::MAX)
+                .await
+                .expect("pipe body"),
+        )
+        .expect("pipe json");
+        let pipe_id: Uuid = serde_json::from_value(pipe_val["id"].clone()).expect("pipe id");
+
+        let run_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/pipelines/{pipe_id}/runs"))
+            .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "partitions": [{ "partition_id": "dbo.Items#0" }] }).to_string(),
+            ))
+            .expect("build run req");
+        let run_resp = app.clone().oneshot(run_req).await.expect("start run");
+        assert_eq!(run_resp.status(), StatusCode::CREATED);
+        let run_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(run_resp.into_body(), usize::MAX)
+                .await
+                .expect("run body"),
+        )
+        .expect("run json");
+        let run_id: Uuid = serde_json::from_value(run_val["id"].clone()).expect("run id");
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        *blocking_gate_slot.lock().expect("lock gate") =
+            Some((Arc::clone(&entered), Arc::clone(&release)));
+
+        let app_dl = app.clone();
+        let token_dl = raw_token.clone();
+        let dl_handle = tokio::spawn(async move {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/runs/{run_id}/logs/download?format=jsonl"))
+                .header(header::AUTHORIZATION, format!("Bearer {token_dl}"))
+                .body(Body::empty())
+                .expect("build download request");
+            app_dl.oneshot(req).await.expect("download response")
+        });
+
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("wait for blocking render entry");
+
+        // The single Tokio async worker remains responsive while rendering runs on the blocking
+        // thread pool.
+        let health_req = Request::builder()
+            .method(Method::GET)
+            .uri("/healthz")
+            .body(Body::empty())
+            .expect("build healthz request");
+        let health_resp = app.clone().oneshot(health_req).await.expect("healthz");
+        assert_eq!(health_resp.status(), StatusCode::OK);
+
+        *blocking_gate_slot.lock().expect("clear gate") = None;
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release blocking render");
+
+        let dl_resp = dl_handle.await.expect("join download");
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        assert_eq!(
+            dl_resp
+                .headers()
+                .get("x-run-logs-truncated")
+                .and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
     }
 }

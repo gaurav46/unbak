@@ -25,3 +25,13 @@ and several sink nodes. One worker process cannot do it.
   `write` per partition, a single `commit`), even though P1 runs mostly use one worker.
 - Storage must sustain ~1.5 GB/s of parallel range reads for the full target. The docs publish a
   reference cluster and storage guidance.
+
+## Implementation Updates
+
+- **Optional post-commit SQL stage (`post_job`):** pipelines may attach ordered post-commit SQL
+  scripts (`Pipeline.post_job_scripts`) that run sequentially immediately after `Sink::commit`
+  succeeds. While scripts run, the run enters `RunStatus::PostJob` (`post_job`), which participates
+  in single-active-run overlap protection alongside `planned`, `running`, and `committing`. A
+  failing post-job script never rolls back committed sink data (`Run.data_committed` remains
+  `true`), and per-script failure handling follows `PostJobFailurePolicy` (`fail_run` or
+  `warn_continue`) with sanitized per-script outcomes persisted in `Run.post_job_results`.

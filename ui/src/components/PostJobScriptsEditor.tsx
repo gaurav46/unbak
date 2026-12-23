@@ -1,4 +1,5 @@
 import {
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   ChevronDown,
@@ -7,8 +8,30 @@ import {
   Terminal,
   Trash2,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { PostJobFailurePolicy, PostJobScriptInput } from '../api/types';
+import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import {
+  focusFieldById,
+  FormErrorSummary,
+  FormField,
+  Select,
+  Switch,
+  TextInput,
+} from './FormControls';
+
+const MAX_POST_JOB_SCRIPTS_PER_PIPELINE = 32;
+const MAX_POST_JOB_SCRIPT_NAME_BYTES = 128;
+const MIN_POST_JOB_SCRIPT_TIMEOUT_SECS = 1;
+const MAX_POST_JOB_SCRIPT_TIMEOUT_SECS = 3600;
+const DEFAULT_POST_JOB_SCRIPT_TIMEOUT_SECS = 120;
+const MAX_POST_JOB_SCRIPT_SQL_BYTES = 64 * 1024;
+
+const utf8Encoder = new TextEncoder();
+
+function utf8ByteLength(value: string): number {
+  return utf8Encoder.encode(value).length;
+}
 
 export interface PostJobScriptDraft {
   clientKey: string;
@@ -16,8 +39,50 @@ export interface PostJobScriptDraft {
   name: string;
   sql: string;
   enabled: boolean;
-  timeout_secs: number;
+  timeout_secs: string;
   on_failure: PostJobFailurePolicy;
+}
+
+type PostJobScriptFieldName = 'name' | 'timeout_secs' | 'sql';
+
+interface PostJobScriptFieldErrors {
+  name?: string;
+  timeout_secs?: string;
+  sql?: string;
+}
+
+export interface PostJobScriptsValidationResult {
+  isValid: boolean;
+  listError: string | null;
+  byClientKey: Record<string, PostJobScriptFieldErrors>;
+  firstInvalidClientKey: string | null;
+  firstInvalidIndex: number | null;
+  firstInvalidField: PostJobScriptFieldName | null;
+}
+
+export interface PostJobScriptFocusRequest {
+  clientKey: string | null;
+  fieldId: string;
+  nonce: number;
+}
+
+export function getPostJobScriptFieldId(
+  idPrefix: string,
+  index: number,
+  field: PostJobScriptFieldName,
+): string {
+  switch (field) {
+    case 'name':
+      return `${idPrefix}-post-job-name-${index}`;
+    case 'timeout_secs':
+      return `${idPrefix}-post-job-timeout-${index}`;
+    case 'sql':
+      return `${idPrefix}-post-job-sql-${index}`;
+  }
+}
+
+export function getPostJobListErrorId(idPrefix: string): string {
+  return `${idPrefix}-post-job-list-error`;
 }
 
 export function postJobScriptsToDrafts(
@@ -36,7 +101,7 @@ export function postJobScriptsToDrafts(
     name: script.name,
     sql: script.sql,
     enabled: script.enabled,
-    timeout_secs: script.timeout_secs,
+    timeout_secs: String(script.timeout_secs),
     on_failure: script.on_failure,
   }));
 }
@@ -44,17 +109,218 @@ export function postJobScriptsToDrafts(
 export function draftsToPostJobScriptInputs(
   drafts: ReadonlyArray<PostJobScriptDraft>,
 ): PostJobScriptInput[] {
-  return drafts.map((draft) => ({
-    ...(draft.id ? { id: draft.id } : {}),
-    name: draft.name.trim(),
-    sql: draft.sql,
-    enabled: draft.enabled,
-    timeout_secs: Math.max(
-      1,
-      Math.min(3600, Number.isFinite(draft.timeout_secs) ? Math.trunc(draft.timeout_secs) : 120),
-    ),
-    on_failure: draft.on_failure,
-  }));
+  return drafts.map((draft) => {
+    const parsedTimeout = Number.parseInt(draft.timeout_secs.trim(), 10);
+    return {
+      ...(draft.id ? { id: draft.id } : {}),
+      name: draft.name.trim(),
+      sql: draft.sql,
+      enabled: draft.enabled,
+      timeout_secs: Math.max(
+        MIN_POST_JOB_SCRIPT_TIMEOUT_SECS,
+        Math.min(
+          MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
+          Number.isFinite(parsedTimeout) ? parsedTimeout : DEFAULT_POST_JOB_SCRIPT_TIMEOUT_SECS,
+        ),
+      ),
+      on_failure: draft.on_failure,
+    };
+  });
+}
+
+export function validatePostJobScripts(
+  drafts: ReadonlyArray<PostJobScriptDraft>,
+): PostJobScriptsValidationResult {
+  const listError =
+    drafts.length > MAX_POST_JOB_SCRIPTS_PER_PIPELINE
+      ? `A pipeline may configure at most ${MAX_POST_JOB_SCRIPTS_PER_PIPELINE} post-job scripts.`
+      : null;
+
+  const byClientKey: Record<string, PostJobScriptFieldErrors> = {};
+  const seenNames = new Set<string>();
+  let firstInvalidClientKey: string | null = null;
+  let firstInvalidIndex: number | null = null;
+  let firstInvalidField: PostJobScriptFieldName | null = null;
+
+  const recordFirstInvalid = (clientKey: string, index: number, field: PostJobScriptFieldName) => {
+    if (firstInvalidClientKey === null) {
+      firstInvalidClientKey = clientKey;
+      firstInvalidIndex = index;
+      firstInvalidField = field;
+    }
+  };
+
+  for (let index = 0; index < drafts.length; index += 1) {
+    const draft = drafts[index]!;
+    const fieldErrors: PostJobScriptFieldErrors = {};
+
+    const trimmedName = draft.name.trim();
+    if (!trimmedName) {
+      fieldErrors.name = 'Script name is required.';
+      recordFirstInvalid(draft.clientKey, index, 'name');
+    } else if (utf8ByteLength(trimmedName) > MAX_POST_JOB_SCRIPT_NAME_BYTES) {
+      fieldErrors.name = `Script name must be at most ${MAX_POST_JOB_SCRIPT_NAME_BYTES} characters.`;
+      recordFirstInvalid(draft.clientKey, index, 'name');
+    } else {
+      const normalized = trimmedName.toLowerCase();
+      if (seenNames.has(normalized)) {
+        fieldErrors.name = `Duplicate script name "${trimmedName}". Names must be unique.`;
+        recordFirstInvalid(draft.clientKey, index, 'name');
+      } else {
+        seenNames.add(normalized);
+      }
+    }
+
+    const trimmedTimeout = draft.timeout_secs.trim();
+    if (!trimmedTimeout) {
+      fieldErrors.timeout_secs = `Timeout is required (${MIN_POST_JOB_SCRIPT_TIMEOUT_SECS}–${MAX_POST_JOB_SCRIPT_TIMEOUT_SECS} seconds).`;
+      recordFirstInvalid(draft.clientKey, index, 'timeout_secs');
+    } else if (!/^\d+$/.test(trimmedTimeout)) {
+      fieldErrors.timeout_secs = `Timeout must be a whole number between ${MIN_POST_JOB_SCRIPT_TIMEOUT_SECS} and ${MAX_POST_JOB_SCRIPT_TIMEOUT_SECS} seconds.`;
+      recordFirstInvalid(draft.clientKey, index, 'timeout_secs');
+    } else {
+      const parsedTimeout = Number.parseInt(trimmedTimeout, 10);
+      if (
+        !Number.isSafeInteger(parsedTimeout) ||
+        parsedTimeout < MIN_POST_JOB_SCRIPT_TIMEOUT_SECS ||
+        parsedTimeout > MAX_POST_JOB_SCRIPT_TIMEOUT_SECS
+      ) {
+        fieldErrors.timeout_secs = `Timeout must be between ${MIN_POST_JOB_SCRIPT_TIMEOUT_SECS} and ${MAX_POST_JOB_SCRIPT_TIMEOUT_SECS} seconds.`;
+        recordFirstInvalid(draft.clientKey, index, 'timeout_secs');
+      }
+    }
+
+    if (!draft.sql.trim()) {
+      fieldErrors.sql = 'SQL statements are required.';
+      recordFirstInvalid(draft.clientKey, index, 'sql');
+    } else if (utf8ByteLength(draft.sql) > MAX_POST_JOB_SCRIPT_SQL_BYTES) {
+      fieldErrors.sql = `SQL statements exceed the maximum size of 64 KiB (${MAX_POST_JOB_SCRIPT_SQL_BYTES} bytes).`;
+      recordFirstInvalid(draft.clientKey, index, 'sql');
+    }
+
+    if (fieldErrors.name || fieldErrors.timeout_secs || fieldErrors.sql) {
+      byClientKey[draft.clientKey] = fieldErrors;
+    }
+  }
+
+  return {
+    isValid: listError === null && Object.keys(byClientKey).length === 0,
+    listError,
+    byClientKey,
+    firstInvalidClientKey,
+    firstInvalidIndex,
+    firstInvalidField,
+  };
+}
+
+export function refreshPostJobScriptsValidation(
+  previous: PostJobScriptsValidationResult | null,
+  nextDrafts: ReadonlyArray<PostJobScriptDraft>,
+): PostJobScriptsValidationResult | null {
+  if (!previous) return null;
+  const fresh = validatePostJobScripts(nextDrafts);
+  const filteredByClientKey: Record<string, PostJobScriptFieldErrors> = {};
+  let firstInvalidClientKey: string | null = null;
+  let firstInvalidIndex: number | null = null;
+  let firstInvalidField: PostJobScriptFieldName | null = null;
+
+  for (let index = 0; index < nextDrafts.length; index += 1) {
+    const key = nextDrafts[index]!.clientKey;
+    if (!(key in previous.byClientKey)) continue;
+    const errors = fresh.byClientKey[key];
+    if (!errors) continue;
+    filteredByClientKey[key] = errors;
+    if (firstInvalidClientKey === null) {
+      firstInvalidClientKey = key;
+      firstInvalidIndex = index;
+      firstInvalidField = errors.name ? 'name' : errors.timeout_secs ? 'timeout_secs' : 'sql';
+    }
+  }
+
+  if (fresh.listError === null && Object.keys(filteredByClientKey).length === 0) {
+    return null;
+  }
+
+  return {
+    isValid: false,
+    listError: fresh.listError,
+    byClientKey: filteredByClientKey,
+    firstInvalidClientKey,
+    firstInvalidIndex,
+    firstInvalidField,
+  };
+}
+
+interface SqlScriptEditorFieldProps {
+  id: string;
+  value: string;
+  disabled: boolean;
+  error?: string;
+  onChange: (nextSql: string) => void;
+}
+
+function SqlScriptEditorField({ id, value, disabled, error, onChange }: SqlScriptEditorFieldProps) {
+  const gutterRef = useRef<HTMLDivElement>(null);
+  const lineCount = Math.max(4, value.split('\n').length);
+
+  return (
+    <FormField id={id} label="SQL Statements" error={error}>
+      {({
+        id: controlId,
+        invalid,
+        'aria-invalid': ariaInvalid,
+        'aria-describedby': ariaDescribedBy,
+      }) => (
+        <div
+          className={`mt-1 flex items-stretch rounded-lg border bg-surface font-mono text-xs text-on-surface ${
+            invalid
+              ? 'border-rose-600 ring-2 ring-rose-600/20 focus-within:border-rose-600'
+              : 'border-outline focus-within:border-indigo-500'
+          }`}
+        >
+          <div className="relative min-w-[2.5rem] shrink-0 rounded-l-[7px] border-r border-outline-variant bg-surface-container">
+            <div
+              aria-hidden="true"
+              className="invisible select-none px-2.5 text-right tabular-nums leading-5"
+            >
+              {lineCount}
+            </div>
+            <div
+              ref={gutterRef}
+              aria-hidden="true"
+              data-testid="sql-line-gutter"
+              className="absolute inset-0 overflow-hidden rounded-l-[7px] select-none px-2.5 pt-2 pb-6 text-right tabular-nums leading-5 text-on-surface-variant"
+            >
+              {Array.from({ length: lineCount }, (_, idx) => (
+                <div key={idx} className="h-5 leading-5">
+                  {idx + 1}
+                </div>
+              ))}
+            </div>
+          </div>
+          <textarea
+            id={controlId}
+            rows={Math.min(10, Math.max(4, lineCount))}
+            wrap="off"
+            required
+            disabled={disabled}
+            aria-invalid={ariaInvalid}
+            aria-describedby={ariaDescribedBy}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            onScroll={(e) => {
+              if (gutterRef.current) {
+                gutterRef.current.scrollTop = e.currentTarget.scrollTop;
+              }
+            }}
+            placeholder="REFRESH MATERIALIZED VIEW analytics.mv_orders;"
+            spellCheck={false}
+            className="min-w-0 flex-1 resize-y overflow-auto whitespace-pre rounded-r-[7px] bg-transparent px-3 py-2 font-mono text-xs leading-5 text-on-surface placeholder:text-placeholder placeholder:opacity-100 disabled:opacity-60"
+          />
+        </div>
+      )}
+    </FormField>
+  );
 }
 
 interface PostJobScriptsEditorProps {
@@ -62,6 +328,9 @@ interface PostJobScriptsEditorProps {
   onChange: (next: PostJobScriptDraft[]) => void;
   disabled?: boolean;
   idPrefix: string;
+  validation?: PostJobScriptsValidationResult | null;
+  focusRequest?: PostJobScriptFocusRequest | null;
+  headingLevel?: 'h3' | 'h4';
 }
 
 const FAILURE_POLICY_LABELS: Record<PostJobFailurePolicy, string> = {
@@ -74,7 +343,17 @@ export function PostJobScriptsEditor({
   onChange,
   disabled = false,
   idPrefix,
+  validation = null,
+  focusRequest = null,
+  headingLevel = 'h3',
 }: PostJobScriptsEditorProps) {
+  const HeadingTag = headingLevel;
+  const addScriptBtnRef = useRef<HTMLButtonElement | null>(null);
+  const { armRemovalFocus, getItemRef } = useListRemovalFocus({
+    itemCount: scripts.length,
+    fallbackRef: addScriptBtnRef,
+  });
+
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>(() => {
     const initial: Record<string, boolean> = {};
     if (scripts[0]) {
@@ -82,6 +361,19 @@ export function PostJobScriptsEditor({
     }
     return initial;
   });
+
+  const [lastHandledFocusNonce, setLastHandledFocusNonce] = useState<number | null>(null);
+  if (focusRequest && focusRequest.nonce !== lastHandledFocusNonce) {
+    setLastHandledFocusNonce(focusRequest.nonce);
+    if (focusRequest.clientKey && !expandedKeys[focusRequest.clientKey]) {
+      setExpandedKeys((prev) => ({ ...prev, [focusRequest.clientKey!]: true }));
+    }
+  }
+
+  useEffect(() => {
+    if (!focusRequest) return;
+    focusFieldById(focusRequest.fieldId);
+  }, [focusRequest]);
 
   function isExpanded(key: string): boolean {
     return Boolean(expandedKeys[key]);
@@ -99,7 +391,7 @@ export function PostJobScriptsEditor({
       name: '',
       sql: '',
       enabled: true,
-      timeout_secs: 120,
+      timeout_secs: String(DEFAULT_POST_JOB_SCRIPT_TIMEOUT_SECS),
       on_failure: 'fail_run',
     };
     onChange([...scripts, next]);
@@ -121,8 +413,11 @@ export function PostJobScriptsEditor({
   }
 
   function removeScript(index: number) {
+    armRemovalFocus(index);
     onChange(scripts.filter((_, idx) => idx !== index));
   }
+
+  const atScriptLimit = scripts.length >= MAX_POST_JOB_SCRIPTS_PER_PIPELINE;
 
   return (
     <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
@@ -130,7 +425,9 @@ export function PostJobScriptsEditor({
         <div className="space-y-0.5">
           <div className="flex items-center gap-2">
             <Terminal className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-            <h4 className="text-sm font-semibold text-slate-900">Post-Job Scripts</h4>
+            <HeadingTag className="text-sm font-semibold text-slate-900">
+              Post-Job Scripts
+            </HeadingTag>
             <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
               {scripts.length}
             </span>
@@ -141,15 +438,27 @@ export function PostJobScriptsEditor({
           </p>
         </div>
         <button
+          ref={addScriptBtnRef}
           type="button"
           onClick={addScript}
-          disabled={disabled}
+          disabled={disabled || atScriptLimit}
+          title={
+            atScriptLimit
+              ? `Maximum of ${MAX_POST_JOB_SCRIPTS_PER_PIPELINE} post-job scripts reached`
+              : undefined
+          }
           className="inline-flex items-center gap-1.5 rounded-lg border border-outline bg-white px-2.5 py-1.5 text-xs font-semibold text-indigo-700 shadow-xs transition hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-50"
         >
           <Plus className="h-3.5 w-3.5" aria-hidden="true" />
           Add Script
         </button>
       </div>
+
+      {validation?.listError && (
+        <div id={getPostJobListErrorId(idPrefix)} tabIndex={-1} className="focus:outline-none">
+          <FormErrorSummary error={validation.listError} />
+        </div>
+      )}
 
       {scripts.length === 0 ? (
         <div className="rounded-lg border border-dashed border-slate-300 bg-white px-4 py-4 text-center">
@@ -162,16 +471,25 @@ export function PostJobScriptsEditor({
         <ol className="space-y-2.5">
           {scripts.map((script, index) => {
             const expanded = isExpanded(script.clientKey);
-            const lineCount = Math.max(4, script.sql.split('\n').length);
-            const nameInputId = `${idPrefix}-post-job-name-${index}`;
-            const timeoutInputId = `${idPrefix}-post-job-timeout-${index}`;
+            const scriptLabel = script.name.trim() || `Untitled script #${index + 1}`;
+            const nameInputId = getPostJobScriptFieldId(idPrefix, index, 'name');
+            const timeoutInputId = getPostJobScriptFieldId(idPrefix, index, 'timeout_secs');
             const failureSelectId = `${idPrefix}-post-job-failure-${index}`;
-            const sqlTextareaId = `${idPrefix}-post-job-sql-${index}`;
+            const sqlTextareaId = getPostJobScriptFieldId(idPrefix, index, 'sql');
+            const scriptErrors = validation?.byClientKey[script.clientKey];
+            const errorCount =
+              (scriptErrors?.name ? 1 : 0) +
+              (scriptErrors?.timeout_secs ? 1 : 0) +
+              (scriptErrors?.sql ? 1 : 0);
+            const hasScriptError = errorCount > 0;
+            const trimmedTimeout = script.timeout_secs.trim();
 
             return (
               <li
                 key={script.clientKey}
-                className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs"
+                className={`overflow-hidden rounded-xl border bg-white shadow-2xs ${
+                  hasScriptError ? 'border-rose-400' : 'border-slate-200'
+                }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
                   <button
@@ -192,26 +510,36 @@ export function PostJobScriptsEditor({
                       {index + 1}
                     </span>
                     <span className="truncate text-sm font-semibold text-slate-900">
-                      {script.name.trim() || `Untitled script #${index + 1}`}
+                      {scriptLabel}
                     </span>
                   </button>
 
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={disabled}
-                      onClick={() => updateScript(index, { enabled: !script.enabled })}
-                      aria-pressed={script.enabled}
-                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
-                        script.enabled
-                          ? 'bg-emerald-100 text-emerald-900 hover:bg-emerald-200/80'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200/80'
-                      } disabled:cursor-not-allowed disabled:opacity-50`}
-                    >
-                      {script.enabled ? 'Enabled' : 'Disabled'}
-                    </button>
+                    {hasScriptError && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-800">
+                        <AlertCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        {errorCount === 1 ? '1 error' : `${errorCount} errors`}
+                      </span>
+                    )}
+                    <div className="inline-flex items-center gap-1.5">
+                      <Switch
+                        size="sm"
+                        checked={script.enabled}
+                        disabled={disabled}
+                        onClick={() => updateScript(index, { enabled: !script.enabled })}
+                        aria-label={`Enable ${scriptLabel}`}
+                      />
+                      <span
+                        aria-hidden="true"
+                        className={`text-[11px] font-semibold ${
+                          script.enabled ? 'text-emerald-900' : 'text-slate-600'
+                        }`}
+                      >
+                        {script.enabled ? 'Enabled' : 'Disabled'}
+                      </span>
+                    </div>
                     <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
-                      {script.timeout_secs}s
+                      {trimmedTimeout ? `${trimmedTimeout}s` : '—'}
                     </span>
                     <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
                       {FAILURE_POLICY_LABELS[script.on_failure]}
@@ -235,6 +563,7 @@ export function PostJobScriptsEditor({
                       <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
                     <button
+                      ref={getItemRef(index)}
                       type="button"
                       disabled={disabled}
                       onClick={() => removeScript(index)}
@@ -249,105 +578,75 @@ export function PostJobScriptsEditor({
                 {expanded && (
                   <div className="space-y-3 border-t border-slate-200 bg-slate-50/50 px-3.5 py-3">
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
-                      <div className="sm:col-span-6">
-                        <label
-                          htmlFor={nameInputId}
-                          className="block text-xs font-medium text-slate-700"
-                        >
-                          Script Name
-                        </label>
-                        <input
-                          id={nameInputId}
-                          type="text"
-                          required
-                          disabled={disabled}
-                          value={script.name}
-                          onChange={(e) => updateScript(index, { name: e.target.value })}
-                          placeholder="e.g. Refresh Materialized Views"
-                          className="mt-1 w-full rounded-lg border border-outline bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none disabled:bg-slate-100"
-                        />
-                      </div>
-
-                      <div className="sm:col-span-3">
-                        <label
-                          htmlFor={timeoutInputId}
-                          className="block text-xs font-medium text-slate-700"
-                        >
-                          Timeout (secs)
-                        </label>
-                        <input
-                          id={timeoutInputId}
-                          type="number"
-                          min={1}
-                          max={3600}
-                          required
-                          disabled={disabled}
-                          value={script.timeout_secs}
-                          onChange={(e) =>
-                            updateScript(index, {
-                              timeout_secs: Math.max(
-                                1,
-                                Math.min(3600, Number.parseInt(e.target.value || '1', 10) || 1),
-                              ),
-                            })
-                          }
-                          className="mt-1 w-full rounded-lg border border-outline bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none disabled:bg-slate-100"
-                        />
-                      </div>
-
-                      <div className="sm:col-span-3">
-                        <label
-                          htmlFor={failureSelectId}
-                          className="block text-xs font-medium text-slate-700"
-                        >
-                          On Failure
-                        </label>
-                        <select
-                          id={failureSelectId}
-                          disabled={disabled}
-                          value={script.on_failure}
-                          onChange={(e) =>
-                            updateScript(index, {
-                              on_failure: e.target.value as PostJobFailurePolicy,
-                            })
-                          }
-                          className="mt-1 w-full rounded-lg border border-outline bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none disabled:bg-slate-100"
-                        >
-                          <option value="fail_run">Fail run</option>
-                          <option value="warn_continue">Warn &amp; continue</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div>
-                      <label
-                        htmlFor={sqlTextareaId}
-                        className="block text-xs font-medium text-slate-700"
+                      <FormField
+                        id={nameInputId}
+                        label="Script Name"
+                        error={scriptErrors?.name}
+                        className="sm:col-span-6"
                       >
-                        SQL Statements
-                      </label>
-                      <div className="mt-1 flex overflow-hidden rounded-lg border border-outline bg-slate-950 font-mono text-xs text-slate-100 focus-within:border-indigo-500">
-                        <div
-                          aria-hidden="true"
-                          className="select-none border-r border-slate-800 bg-slate-900 px-2.5 py-2 text-right leading-5 text-slate-500"
-                        >
-                          {Array.from({ length: lineCount }, (_, idx) => (
-                            <div key={idx}>{idx + 1}</div>
-                          ))}
-                        </div>
-                        <textarea
-                          id={sqlTextareaId}
-                          rows={Math.min(10, Math.max(4, lineCount))}
-                          required
-                          disabled={disabled}
-                          value={script.sql}
-                          onChange={(e) => updateScript(index, { sql: e.target.value })}
-                          placeholder="REFRESH MATERIALIZED VIEW analytics.mv_orders;"
-                          spellCheck={false}
-                          className="w-full resize-y bg-transparent px-3 py-2 font-mono text-xs leading-5 text-slate-100 placeholder:text-slate-500 focus:outline-none disabled:opacity-60"
-                        />
-                      </div>
+                        {(fieldProps) => (
+                          <TextInput
+                            {...fieldProps}
+                            type="text"
+                            required
+                            disabled={disabled}
+                            value={script.name}
+                            onChange={(e) => updateScript(index, { name: e.target.value })}
+                            placeholder="e.g. Refresh Materialized Views"
+                            className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-sm focus:border-indigo-500"
+                          />
+                        )}
+                      </FormField>
+
+                      <FormField
+                        id={timeoutInputId}
+                        label="Timeout (secs)"
+                        error={scriptErrors?.timeout_secs}
+                        className="sm:col-span-3"
+                      >
+                        {(fieldProps) => (
+                          <TextInput
+                            {...fieldProps}
+                            type="number"
+                            min={MIN_POST_JOB_SCRIPT_TIMEOUT_SECS}
+                            max={MAX_POST_JOB_SCRIPT_TIMEOUT_SECS}
+                            step={1}
+                            required
+                            disabled={disabled}
+                            value={script.timeout_secs}
+                            onChange={(e) => updateScript(index, { timeout_secs: e.target.value })}
+                            className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-sm focus:border-indigo-500"
+                          />
+                        )}
+                      </FormField>
+
+                      <FormField id={failureSelectId} label="On Failure" className="sm:col-span-3">
+                        {(fieldProps) => (
+                          <Select
+                            {...fieldProps}
+                            disabled={disabled}
+                            value={script.on_failure}
+                            onChange={(e) =>
+                              updateScript(index, {
+                                on_failure: e.target.value as PostJobFailurePolicy,
+                              })
+                            }
+                            className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-sm focus:border-indigo-500"
+                          >
+                            <option value="fail_run">Fail run</option>
+                            <option value="warn_continue">Warn &amp; continue</option>
+                          </Select>
+                        )}
+                      </FormField>
                     </div>
+
+                    <SqlScriptEditorField
+                      id={sqlTextareaId}
+                      value={script.sql}
+                      disabled={disabled}
+                      error={scriptErrors?.sql}
+                      onChange={(nextSql) => updateScript(index, { sql: nextSql })}
+                    />
                   </div>
                 )}
               </li>

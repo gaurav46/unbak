@@ -485,6 +485,8 @@ export function ConnectionsSnapshotsScreen({
     | 'edit-connection'
     | 'add-connection-ssh'
     | 'edit-connection-ssh'
+    | 'add-connection-tls'
+    | 'edit-connection-tls'
     | 'add-sink'
     | 'edit-sink'
     | 'add-sink-ssh'
@@ -513,12 +515,18 @@ export function ConnectionsSnapshotsScreen({
     }
   })();
 
+  const isTlsSecretDialog =
+    secretDialogTarget === 'add-connection-tls' || secretDialogTarget === 'edit-connection-tls';
+
   const secretDialogAllowedPurposes = (() => {
     switch (secretDialogTarget) {
       case 'add-connection':
         return creatableConnectorSecretPurposes('connection', connCrud.addForm.kind);
       case 'edit-connection':
         return creatableConnectorSecretPurposes('connection', connCrud.editForm.kind);
+      case 'add-connection-tls':
+      case 'edit-connection-tls':
+        return ['tls_client_cert'] as const;
       case 'add-sink':
         return creatableConnectorSecretPurposes('sink', sinkCrud.addForm.kind);
       case 'edit-sink':
@@ -901,6 +909,7 @@ export function ConnectionsSnapshotsScreen({
           crud={connCrud}
           selectedItemId={selectedConnectionId}
           renderFields={({
+            mode,
             idPrefix,
             value,
             onChange,
@@ -918,6 +927,9 @@ export function ConnectionsSnapshotsScreen({
               keys={connectorKeys}
               onCreateSecret={onCreateSecret}
               onCreateSshTunnelSecret={onCreateSshTunnelSecret}
+              onCreateTlsSecret={() =>
+                setSecretDialogTarget(mode === 'add' ? 'add-connection-tls' : 'edit-connection-tls')
+              }
             />
           )}
           onRequestDelete={(conn) => {
@@ -1088,10 +1100,22 @@ export function ConnectionsSnapshotsScreen({
 
       <CreateSecretDialog
         open={secretDialogTarget !== null}
-        defaultPurpose={isSshSecretDialog ? 'ssh_tunnel_credential' : 'connection_credential'}
+        defaultPurpose={
+          isSshSecretDialog
+            ? 'ssh_tunnel_credential'
+            : isTlsSecretDialog
+              ? 'tls_client_cert'
+              : 'connection_credential'
+        }
         defaultSshCredentialMode={defaultSshCredentialMode}
         allowedPurposes={secretDialogAllowedPurposes}
-        title={isSshSecretDialog ? 'New SSH Tunnel Secret' : 'New Credential Secret'}
+        title={
+          isSshSecretDialog
+            ? 'New SSH Tunnel Secret'
+            : isTlsSecretDialog
+              ? 'New TLS Client Certificate Secret'
+              : 'New Credential Secret'
+        }
         onClose={() => setSecretDialogTarget(null)}
         onCreated={(created) => {
           if (secretDialogTarget === 'add-connection') {
@@ -1102,6 +1126,10 @@ export function ConnectionsSnapshotsScreen({
             connCrud.setAddSshTunnelSecretId(created.id);
           } else if (secretDialogTarget === 'edit-connection-ssh') {
             connCrud.setEditSshTunnelSecretId(created.id);
+          } else if (secretDialogTarget === 'add-connection-tls') {
+            connCrud.handleAddFormChange({ ...connCrud.addForm, tlsClientSecretId: created.id });
+          } else if (secretDialogTarget === 'edit-connection-tls') {
+            connCrud.handleEditFormChange({ ...connCrud.editForm, tlsClientSecretId: created.id });
           } else if (secretDialogTarget === 'add-sink') {
             sinkCrud.setAddSecretId(created.id);
           } else if (secretDialogTarget === 'edit-sink') {
@@ -1353,11 +1381,28 @@ function DiscoveryStatusStrip({
     );
   }
 
+  const isSchedulerTriggered = job.trigger_source === 'scheduler';
+  const triggerBadge = (
+    <span
+      data-testid="discovery-trigger-source"
+      className={
+        isSchedulerTriggered
+          ? 'inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-800 whitespace-nowrap shrink-0'
+          : 'inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 whitespace-nowrap shrink-0'
+      }
+    >
+      {isSchedulerTriggered ? 'System scheduler' : 'Manual scan'}
+    </span>
+  );
+
   return (
     <div onFocus={handleStripFocus} onBlur={handleStripBlur}>
       <div className={statusClassName}>
-        <div className={statusMessage ? 'inline-flex items-center gap-2 min-w-0' : undefined}>
+        <div
+          className={statusMessage ? 'inline-flex flex-wrap items-center gap-2 min-w-0' : undefined}
+        >
           {statusIcon}
+          {statusMessage && triggerBadge}
           <div
             role="status"
             aria-live="polite"
@@ -1371,10 +1416,13 @@ function DiscoveryStatusStrip({
       </div>
       {isFailed && (
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
-          <span role="alert" className="min-w-0 break-words">
-            <strong className="font-semibold">Discovery scan failed:</strong>{' '}
-            {job.error_detail ?? 'Worker reported an error while scanning this source.'}
-          </span>
+          <div className="inline-flex flex-wrap items-center gap-2 min-w-0">
+            {triggerBadge}
+            <span role="alert" className="min-w-0 break-words">
+              <strong className="font-semibold">Discovery scan failed:</strong>{' '}
+              {job.error_detail ?? 'Worker reported an error while scanning this source.'}
+            </span>
+          </div>
           {canScan && (
             <ActionButton
               ref={retryButtonRef}
