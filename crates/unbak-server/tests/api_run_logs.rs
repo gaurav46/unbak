@@ -108,10 +108,12 @@ async fn create_and_login(
 }
 
 struct Fixture {
+    store: Arc<InMemoryStore>,
     events: EventHub,
     app: Router,
     operator_tok: String,
     viewer_tok: String,
+    connection_id: Uuid,
     pipeline_id: Uuid,
 }
 
@@ -252,10 +254,12 @@ async fn setup_fixture() -> Fixture {
     let pipeline_id: Uuid = serde_json::from_value(pipe["id"].clone()).expect("pipeline_id");
 
     Fixture {
+        store,
         events,
         app,
         operator_tok,
         viewer_tok,
+        connection_id,
         pipeline_id,
     }
 }
@@ -595,4 +599,291 @@ async fn run_logs_filter_paginate_and_enforce_ring_buffer_truncation() {
             .and_then(|v| v.to_str().ok()),
         Some("true")
     );
+}
+
+#[tokio::test]
+async fn unified_work_lease_enforces_priority_rbac_and_idle_none() {
+    use unbak_server::auth::AuthUser;
+    use unbak_server::models::{ProbeJobTargetKind, ProbeJobTargetSpec};
+
+    let fx = setup_fixture().await;
+    let mut rx = fx.events.subscribe();
+
+    // 1. Unauthenticated -> 401; Viewer -> 403 on unified work lease.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/work/lease",
+        None,
+        Some(json!({ "worker_id": "w-unauth" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/work/lease",
+        Some(&fx.viewer_tok),
+        Some(json!({ "worker_id": "w-viewer" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2. Idle claim returns {"kind": "none"}.
+    let (st, idle_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/work/lease",
+        Some(&fx.operator_tok),
+        Some(json!({ "worker_id": "w-priority" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(idle_body["kind"], "none");
+
+    // 3. Enqueue one partition, one discovery job, and one probe job in reverse priority order.
+    let run = start_run(&fx, 1).await;
+    let (st, disc_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/connections/{}/discover", fx.connection_id),
+        Some(&fx.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let disc_job_id: Uuid = serde_json::from_value(disc_body["id"].clone()).expect("disc job id");
+
+    let operator_profile = fx
+        .store
+        .list_users()
+        .await
+        .expect("list users")
+        .into_iter()
+        .find(|u| u.roles.iter().any(|r| r == "operator"))
+        .expect("operator user");
+    let actor = AuthUser {
+        profile: operator_profile,
+    };
+    let probe_job = fx
+        .store
+        .enqueue_probe_job(
+            &actor,
+            ProbeJobTargetSpec {
+                target_kind: ProbeJobTargetKind::Connection,
+                target_id: Some(fx.connection_id),
+                connector_kind: "mssql_bak".to_owned(),
+                config: json!({ "backup_path": "/tmp/synthetic-logs.bak" }),
+                secret_id: None,
+                object_store_url: None,
+            },
+            vec![],
+        )
+        .await
+        .expect("enqueue probe job");
+
+    // Drain setup events before claiming.
+    while rx.try_recv().is_ok() {}
+
+    // 4. First unified claim must return the probe job.
+    let (st, claim1) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/work/lease",
+        Some(&fx.operator_tok),
+        Some(json!({ "worker_id": "w-priority", "run_id": run.id, "lease_ttl_secs": 30 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(claim1["kind"], "probe");
+    assert_eq!(claim1["lease"]["job"]["id"], probe_job.id.to_string());
+    let ev1 = rx.try_recv().expect("probe event");
+    assert_eq!(ev1.event.kind, RealtimeEventKind::ProbeJobUpdated);
+
+    // 5. Second unified claim must return the discovery job.
+    let (st, claim2) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/work/lease",
+        Some(&fx.operator_tok),
+        Some(json!({ "worker_id": "w-priority", "run_id": run.id, "lease_ttl_secs": 60 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(claim2["kind"], "discovery");
+    assert_eq!(claim2["lease"]["job"]["id"], disc_job_id.to_string());
+    let ev2 = rx.try_recv().expect("discovery event");
+    assert_eq!(ev2.event.kind, RealtimeEventKind::DiscoveryJobUpdated);
+
+    // 6. Third unified claim must return the partition.
+    let (st, claim3) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/work/lease",
+        Some(&fx.operator_tok),
+        Some(json!({ "worker_id": "w-priority", "run_id": run.id, "lease_ttl_secs": 60 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(claim3["kind"], "partition");
+    assert_eq!(claim3["partition"]["run_id"], run.id.to_string());
+    let ev3 = rx.try_recv().expect("partition event");
+    assert_eq!(ev3.event.kind, RealtimeEventKind::RunUpdated);
+
+    // 7. Fourth unified claim returns none.
+    let (st, claim4) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/work/lease",
+        Some(&fx.operator_tok),
+        Some(json!({ "worker_id": "w-priority", "run_id": run.id, "lease_ttl_secs": 60 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(claim4["kind"], "none");
+}
+
+#[tokio::test]
+async fn inline_completion_and_failure_logs_match_sanitization_and_fail_open() {
+    let fx = setup_fixture().await;
+    let run = start_run(&fx, 3).await;
+    let secret_pw = format!("pw_{}", Uuid::new_v4().simple());
+
+    // Partition 1: complete with inline sanitized logs.
+    let (st, claim1) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/work/lease",
+        Some(&fx.operator_tok),
+        Some(json!({ "worker_id": "w-inline", "run_id": run.id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(claim1["kind"], "partition");
+    let p1_id: Uuid = serde_json::from_value(claim1["partition"]["id"].clone()).unwrap();
+    let p1_pid: String =
+        serde_json::from_value(claim1["partition"]["partition_id"].clone()).unwrap();
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/worker/partitions/{p1_id}/complete"),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "worker_id": "w-inline",
+            "write_manifest": {
+                "partition_id": p1_pid,
+                "rows_in": 10,
+                "rows_out": 10,
+                "bytes_written": 256,
+                "artifact_ids": ["art-inline-1"]
+            },
+            "lineage_edges": [],
+            "log_entries": [
+                {
+                    "level": "info",
+                    "stage": "complete",
+                    "message": format!("connected postgres://svc:{secret_pw}@db.example.com/app")
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Partition 2: fail with inline sanitized logs.
+    let (st, claim2) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/work/lease",
+        Some(&fx.operator_tok),
+        Some(json!({ "worker_id": "w-inline", "run_id": run.id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let p2_id: Uuid = serde_json::from_value(claim2["partition"]["id"].clone()).unwrap();
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/worker/partitions/{p2_id}/fail"),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "worker_id": "w-inline",
+            "error_kind": "transient",
+            "error_detail": "temporary sink error",
+            "retryable": true,
+            "log_entries": [
+                {
+                    "level": "error",
+                    "stage": "fail",
+                    "message": format!("sink failed bearer unbak_pqt_{secret_pw}")
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Partition 3: oversized inline log batch (> 200 entries) fails open and still completes!
+    let (st, claim3) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/work/lease",
+        Some(&fx.operator_tok),
+        Some(json!({ "worker_id": "w-inline", "run_id": run.id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let p3_id: Uuid = serde_json::from_value(claim3["partition"]["id"].clone()).unwrap();
+    let p3_pid: String =
+        serde_json::from_value(claim3["partition"]["partition_id"].clone()).unwrap();
+    let oversized: Vec<Value> = (0..205)
+        .map(|i| json!({ "level": "info", "stage": "bulk", "message": format!("line-{i}") }))
+        .collect();
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/worker/partitions/{p3_id}/complete"),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "worker_id": "w-inline",
+            "write_manifest": {
+                "partition_id": p3_pid,
+                "rows_in": 1,
+                "rows_out": 1,
+                "bytes_written": 32,
+                "artifact_ids": ["art-inline-3"]
+            },
+            "lineage_edges": [],
+            "log_entries": oversized
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "oversized inline logs must fail open and never block partition completion"
+    );
+
+    // Verify persisted logs match push_partition_logs sanitization and omit the dropped oversized batch.
+    let (st, logs_body) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/runs/{}/logs", run.id),
+        Some(&fx.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let logs: RunLogsResponse = serde_json::from_value(logs_body).expect("run logs");
+    assert_eq!(logs.entries.len(), 2);
+    assert_eq!(logs.entries[0].stage, "complete");
+    assert_eq!(logs.entries[0].level, RunLogLevel::Info);
+    assert!(!logs.entries[0].message.contains(&secret_pw));
+    assert!(logs.entries[0].message.contains("<redacted>"));
+    assert_eq!(logs.entries[1].stage, "fail");
+    assert_eq!(logs.entries[1].level, RunLogLevel::Error);
+    assert!(!logs.entries[1].message.contains(&secret_pw));
+    assert!(logs.entries[1].message.contains("<redacted>"));
 }

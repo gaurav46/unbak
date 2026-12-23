@@ -49,10 +49,10 @@ use crate::models::{
     FailProbeJobRequest, HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
     KeyMetadataResponse, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse,
     LeasePartitionRequest, LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse,
-    LineageEdge, LoginRequest, LoginResponse, LogoutResponse, NotificationChannel,
-    NotificationDelivery, PartitionStatus, Permission, PermissionInfo, Pipeline,
-    PipelineFailureAlert, PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
+    LeaseWorkRequest, LeasedWork, LineageEdge, LoginRequest, LoginResponse, LogoutResponse,
+    NotificationChannel, NotificationDelivery, PartitionStatus, Permission, PermissionInfo,
+    Pipeline, PipelineFailureAlert, PipelineScheduleStatus, Policy, PolicyDecisionResponse,
+    PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
     PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
     ProbeStepStatus, PushPartitionLogsRequest, PushPartitionLogsResponse,
     ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
@@ -617,6 +617,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/runs/{id}/lineage", get(get_run_lineage))
         .route("/api/runs/{id}/logs", get(list_run_logs))
         .route("/api/runs/{id}/logs/download", get(download_run_logs))
+        .route("/api/worker/work/lease", post(lease_work))
         .route("/api/worker/lease", post(lease_partition))
         .route(
             "/api/worker/partitions/{id}/heartbeat",
@@ -3244,6 +3245,70 @@ async fn push_partition_logs(
         );
     }
     Ok(Json(resp))
+}
+
+async fn lease_work(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<LeaseWorkRequest>,
+) -> Result<Json<LeasedWork>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let work = state.store.lease_next_work(req, Timestamp::now()).await?;
+    match &work {
+        LeasedWork::Probe { lease } => {
+            emit_event(
+                &state,
+                &user,
+                RealtimeEventKind::ProbeJobUpdated,
+                "probe_job",
+                lease.job.id.to_string(),
+                lease.job.target_id.map(|id| id.to_string()),
+                format!(
+                    "Worker `{}` leased {} verification probe",
+                    lease.job.lease_owner.as_deref().unwrap_or("worker"),
+                    lease.job.connector_kind
+                ),
+                None,
+                EventSeverity::Info,
+            );
+        }
+        LeasedWork::Discovery { lease } => {
+            emit_event(
+                &state,
+                &user,
+                RealtimeEventKind::DiscoveryJobUpdated,
+                "discovery_job",
+                lease.job.id.to_string(),
+                Some(lease.job.connection_id.to_string()),
+                format!(
+                    "Worker \"{}\" started snapshot discovery for \"{}\"",
+                    lease.job.lease_owner.as_deref().unwrap_or("worker"),
+                    lease.connection.name
+                ),
+                None,
+                EventSeverity::Info,
+            );
+        }
+        LeasedWork::Partition { partition } => {
+            emit_event(
+                &state,
+                &user,
+                RealtimeEventKind::RunUpdated,
+                "run",
+                partition.run_id.to_string(),
+                Some(partition.id.to_string()),
+                format!(
+                    "Worker leased partition {} for run {}",
+                    partition.partition_id,
+                    &partition.run_id.to_string()[..8]
+                ),
+                None,
+                EventSeverity::Info,
+            );
+        }
+        LeasedWork::None => {}
+    }
+    Ok(Json(work))
 }
 
 async fn lease_partition(

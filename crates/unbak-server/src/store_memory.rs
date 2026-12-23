@@ -65,25 +65,26 @@ use crate::models::{
     DiscoveryJob, DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse,
     EntityType, FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest,
     FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, LineageEdge,
-    LogoutResponse, NotificationChannel, NotificationChannelKind, NotificationDelivery,
-    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline,
-    PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode, Policy, PolicyDecisionResponse,
-    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob,
-    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
-    PushPartitionLogsRequest, PushPartitionLogsResponse, ReportProbeProgressRequest,
-    ReportedLineageEdge, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse,
-    Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse,
-    RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
-    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef,
-    SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode,
-    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
+    LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse, NotificationChannel,
+    NotificationChannelKind, NotificationDelivery, PartitionStatus, Permission, PermissionEffect,
+    PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode,
+    Policy, PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion,
+    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
+    ProbeStepResult, ProbeStepStatus, PushPartitionLogItem, PushPartitionLogsRequest,
+    PushPartitionLogsResponse, ReportProbeProgressRequest, ReportedLineageEdge,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
+    RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef, SinkRecord,
+    SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, TransformPresetRecord,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest,
+    UserProfile,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::store::{
@@ -2695,12 +2696,306 @@ impl StoreInner {
         }
     }
 
+    fn has_leaseable_probe_job(&self, now: Timestamp) -> bool {
+        !self.pending_probe_jobs.is_empty()
+            || self
+                .probe_lease_expiries
+                .first()
+                .is_some_and(|&(exp, _)| exp <= now)
+    }
+
     fn has_leaseable_discovery_job(&self, now: Timestamp) -> bool {
         !self.pending_discovery_jobs.is_empty()
             || self
                 .discovery_lease_expiries
                 .first()
                 .is_some_and(|&(exp, _)| exp <= now)
+    }
+
+    fn lease_next_probe_job_locked(
+        &mut self,
+        worker_id: &str,
+        lease_ttl_secs: Option<i64>,
+        now: Timestamp,
+    ) -> Result<Option<LeasedProbeJob>> {
+        let ttl_secs = clamp_probe_lease_ttl(lease_ttl_secs);
+        self.reap_expired_pending_probe_jobs(now);
+        let mut best: Option<(Timestamp, Uuid)> = self.pending_probe_jobs.first().copied();
+        for &(_, candidate_id) in self.probe_lease_expiries.range(..=(now, Uuid::max())) {
+            let Some(entry) = self.probe_jobs.get(&candidate_id) else {
+                continue;
+            };
+            if entry.job.status != ProbeJobStatus::Leased
+                || !entry.job.lease_expires_at.is_some_and(|exp| exp <= now)
+            {
+                continue;
+            }
+            let candidate_key = (entry.job.created_at, entry.job.id);
+            if best.is_none_or(|best_key| candidate_key < best_key) {
+                best = Some(candidate_key);
+            }
+        }
+
+        let Some((_, job_id)) = best else {
+            return Ok(None);
+        };
+
+        let new_exp = now + SignedDuration::from_secs(ttl_secs);
+        let (old_status, old_exp, created_at, job, target) = {
+            let entry = self
+                .probe_jobs
+                .get_mut(&job_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "probe_job",
+                    id: job_id.to_string(),
+                })?;
+            let old_status = entry.job.status;
+            let old_exp = entry.job.lease_expires_at;
+            let created_at = entry.job.created_at;
+            entry.job.status = ProbeJobStatus::Leased;
+            entry.job.lease_owner = Some(worker_id.to_owned());
+            entry.job.lease_expires_at = Some(new_exp);
+            if entry.job.started_at.is_none() {
+                entry.job.started_at = Some(now);
+            }
+            (
+                old_status,
+                old_exp,
+                created_at,
+                entry.job.clone(),
+                entry.target.clone(),
+            )
+        };
+
+        if old_status == ProbeJobStatus::Pending {
+            self.pending_probe_jobs.remove(&(created_at, job_id));
+        }
+        if let Some(prev_exp) = old_exp {
+            self.probe_lease_expiries.remove(&(prev_exp, job_id));
+        }
+        self.probe_lease_expiries.insert((new_exp, job_id));
+
+        // Deliver ONLY the KEK-wrapped envelope payload required for this probe job (never plaintext),
+        // and only when the secret's purpose is permitted for this connector target.
+        let wrapped_secret = target.secret_id.and_then(|sid| {
+            self.secrets
+                .get(&sid)
+                .filter(|stored| {
+                    is_allowed_credential_secret_purpose_for_target(
+                        target.target_kind,
+                        &target.connector_kind,
+                        &stored.meta.purpose,
+                    )
+                })
+                .and_then(|stored| match &stored.material {
+                    StoredSecretMaterial::Envelope(wrapped)
+                        if is_allowed_credential_secret_purpose_for_target(
+                            target.target_kind,
+                            &target.connector_kind,
+                            &wrapped.expose_secret().purpose,
+                        ) =>
+                    {
+                        Some(wrapped.expose_secret().clone())
+                    }
+                    StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped { .. } => {
+                        None
+                    }
+                })
+        });
+
+        Ok(Some(LeasedProbeJob {
+            job,
+            target,
+            wrapped_secret,
+        }))
+    }
+
+    fn lease_next_discovery_job_locked(
+        &mut self,
+        worker_id: &str,
+        lease_ttl_secs: Option<i64>,
+        now: Timestamp,
+    ) -> Result<Option<LeasedDiscoveryJob>> {
+        let ttl_secs = clamp_lease_ttl(lease_ttl_secs);
+        let _ = self.reap_expired_pending_discovery_jobs(now);
+
+        let mut best: Option<(Timestamp, Uuid)> = self.pending_discovery_jobs.first().copied();
+        for &(_, candidate_id) in self.discovery_lease_expiries.range(..=(now, Uuid::max())) {
+            let Some(job) = self.discovery_jobs.get(&candidate_id) else {
+                continue;
+            };
+            if job.status != DiscoveryJobStatus::Leased
+                || !job.lease_expires_at.is_some_and(|exp| exp <= now)
+            {
+                continue;
+            }
+            let candidate_key = (job.created_at, job.id);
+            if best.is_none_or(|best_key| candidate_key < best_key) {
+                best = Some(candidate_key);
+            }
+        }
+
+        let Some((_, job_id)) = best else {
+            return Ok(None);
+        };
+
+        let connection_id = self
+            .discovery_jobs
+            .get(&job_id)
+            .map(|j| j.connection_id)
+            .ok_or(ServerError::NotFound {
+                resource: "discovery_job",
+                id: job_id.to_string(),
+            })?;
+        let connection =
+            self.connections
+                .get(&connection_id)
+                .cloned()
+                .ok_or(ServerError::NotFound {
+                    resource: "connection",
+                    id: connection_id.to_string(),
+                })?;
+
+        let new_exp = now + SignedDuration::from_secs(ttl_secs);
+        let (old_status, old_exp, created_at, job) = {
+            let job = self
+                .discovery_jobs
+                .get_mut(&job_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "discovery_job",
+                    id: job_id.to_string(),
+                })?;
+            let old_status = job.status;
+            let old_exp = job.lease_expires_at;
+            job.status = DiscoveryJobStatus::Leased;
+            job.lease_owner = Some(worker_id.to_owned());
+            job.lease_expires_at = Some(new_exp);
+            if job.started_at.is_none() {
+                job.started_at = Some(now);
+            }
+            (old_status, old_exp, job.created_at, job.clone())
+        };
+        self.mark_discovery_job_leased(job_id, old_status, old_exp, created_at, new_exp);
+
+        let mut enabled_packs: Vec<&ClassificationRulePackRecord> = self
+            .custom_rule_packs
+            .values()
+            .filter(|pack| pack.enabled)
+            .collect();
+        enabled_packs.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let custom_rule_packs: Vec<RulePack> = enabled_packs
+            .into_iter()
+            .map(ClassificationRulePackRecord::to_rule_pack)
+            .collect();
+
+        Ok(Some(LeasedDiscoveryJob {
+            job,
+            connection,
+            custom_rule_packs,
+        }))
+    }
+
+    fn lease_next_partition_locked(
+        &mut self,
+        worker_id: &str,
+        run_id: Option<Uuid>,
+        lease_ttl_secs: Option<i64>,
+        now: Timestamp,
+    ) -> Result<Option<RunPartition>> {
+        let ttl_secs = clamp_lease_ttl(lease_ttl_secs);
+
+        // Pick deterministic earliest leaseable partition (pending OR expired lease) for active run.
+        if let Some(rid) = run_id
+            && !self.is_run_active(rid)
+        {
+            return Ok(None);
+        }
+
+        let mut best: Option<(String, Uuid)> = match run_id {
+            Some(rid) => self
+                .pending_by_run
+                .get(&rid)
+                .and_then(|set| set.first().cloned()),
+            None => self.pending_partitions.first().cloned(),
+        };
+
+        for &(_, part_row_id) in self.lease_expiries.range(..=(now, Uuid::max())) {
+            let Some(part) = self.partitions.get(&part_row_id) else {
+                continue;
+            };
+            if !run_id.is_none_or(|rid| part.run_id == rid) {
+                continue;
+            }
+            if !self.is_run_active(part.run_id)
+                || part.status != PartitionStatus::Leased
+                || !part.lease_expires_at.is_some_and(|exp| exp <= now)
+                || part.attempts >= part.max_attempts
+            {
+                continue;
+            }
+            let is_better = match &best {
+                None => true,
+                Some((best_pid, best_id)) => {
+                    (part.partition_id.as_str(), part.id) < (best_pid.as_str(), *best_id)
+                }
+            };
+            if is_better {
+                best = Some((part.partition_id.clone(), part.id));
+            }
+        }
+
+        let Some((_, part_row_id)) = best else {
+            return Ok(None);
+        };
+
+        let (old_status, old_exp, part_run_id, partition_id, new_exp, can_reclaim, leased) = {
+            let part = self
+                .partitions
+                .get_mut(&part_row_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "run_partition",
+                    id: part_row_id.to_string(),
+                })?;
+            let old_status = part.status;
+            let old_exp = part.lease_expires_at;
+            let new_exp = now + SignedDuration::from_secs(ttl_secs);
+            part.status = PartitionStatus::Leased;
+            part.lease_owner = Some(worker_id.to_owned());
+            part.lease_expires_at = Some(new_exp);
+            part.attempts = part.attempts.saturating_add(1);
+            let can_reclaim = part.attempts < part.max_attempts;
+            (
+                old_status,
+                old_exp,
+                part.run_id,
+                part.partition_id.clone(),
+                new_exp,
+                can_reclaim,
+                part.clone(),
+            )
+        };
+
+        if old_status == PartitionStatus::Pending {
+            self.remove_pending_partition(part_run_id, &partition_id, part_row_id);
+        }
+        if let Some(exp) = old_exp {
+            self.lease_expiries.remove(&(exp, part_row_id));
+        }
+        if can_reclaim {
+            self.lease_expiries.insert((new_exp, part_row_id));
+        }
+
+        if let Some(run) = self.runs.get_mut(&leased.run_id)
+            && run.status == RunStatus::Planned
+        {
+            run.status = RunStatus::Running;
+        }
+
+        Ok(Some(leased))
     }
 
     fn has_leaseable_partition(&self, run_id: Option<Uuid>, now: Timestamp) -> bool {
@@ -4479,6 +4774,131 @@ impl InMemoryStore {
         }
         Ok(secrets)
     }
+
+    fn ingest_run_logs(
+        &self,
+        run_id: Uuid,
+        partition_id: &str,
+        attempt: u32,
+        worker_id: &str,
+        entries: Vec<PushPartitionLogItem>,
+        now: Timestamp,
+    ) -> Result<PushPartitionLogsResponse> {
+        let worker_id = crate::store::sanitize_run_log_stage(worker_id);
+        let accepted = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+        let mut prepared_entries = Vec::with_capacity(entries.len());
+        for item in entries {
+            prepared_entries.push(RunLogEntry {
+                seq: 0,
+                timestamp: item.timestamp.unwrap_or(now),
+                run_id,
+                partition_id: partition_id.to_owned(),
+                attempt,
+                worker_id: worker_id.clone(),
+                level: item.level,
+                stage: crate::store::sanitize_run_log_stage(&item.stage),
+                message: crate::store::sanitize_run_log_message(&item.message),
+            });
+        }
+
+        let mut run_logs = self.run_logs_write()?;
+        let buf = run_logs.entry(run_id).or_default();
+
+        for mut entry in prepared_entries {
+            let seq = buf.next_seq;
+            buf.next_seq = buf.next_seq.saturating_add(1);
+            entry.seq = seq;
+            let entry_bytes = run_log_entry_byte_size(&entry);
+            buf.approx_bytes = buf.approx_bytes.saturating_add(entry_bytes);
+            buf.entries.push_back(entry);
+
+            while buf.entries.len() > MAX_RUN_LOGS_PER_RUN
+                || (buf.approx_bytes > MAX_RUN_LOG_BYTES_PER_RUN && buf.entries.len() > 1)
+            {
+                if let Some(evicted) = buf.entries.pop_front() {
+                    buf.approx_bytes = buf
+                        .approx_bytes
+                        .saturating_sub(run_log_entry_byte_size(&evicted));
+                    buf.truncated = true;
+                    buf.dropped_count = buf.dropped_count.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        Ok(PushPartitionLogsResponse {
+            accepted,
+            truncated: buf.truncated,
+            total_retained: u32::try_from(buf.entries.len()).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// Validate, sanitize, and ingest inline partition logs before a completion or failure
+    /// transition. Fail-open: oversized or invalid log batches are dropped with a warning so they
+    /// never block partition state transitions.
+    fn ingest_inline_partition_logs_fail_open(
+        &self,
+        partition_row_id: Uuid,
+        worker_id: &str,
+        entries: Vec<PushPartitionLogItem>,
+        now: Timestamp,
+    ) {
+        if entries.is_empty() || worker_id.trim().is_empty() {
+            return;
+        }
+        if entries.len() > MAX_RUN_LOG_BATCH_ENTRIES {
+            tracing::warn!(
+                partition_row_id = %partition_row_id,
+                entry_count = entries.len(),
+                max_entries = MAX_RUN_LOG_BATCH_ENTRIES,
+                "dropping oversized inline partition log batch (entry cap exceeded); continuing"
+            );
+            return;
+        }
+        let batch_bytes: usize = entries.iter().fold(0usize, |acc, item| {
+            acc.saturating_add(item.stage.len())
+                .saturating_add(item.message.len())
+        });
+        if batch_bytes > MAX_RUN_LOG_BATCH_BYTES {
+            tracing::warn!(
+                partition_row_id = %partition_row_id,
+                batch_bytes,
+                max_bytes = MAX_RUN_LOG_BATCH_BYTES,
+                "dropping oversized inline partition log batch (byte cap exceeded); continuing"
+            );
+            return;
+        }
+
+        let lease_meta = {
+            let Ok(guard) = self.read() else {
+                return;
+            };
+            guard.partitions.get(&partition_row_id).and_then(|part| {
+                if part.status == PartitionStatus::Leased
+                    && part.lease_owner.as_deref() == Some(worker_id)
+                {
+                    Some((part.run_id, part.partition_id.clone(), part.attempts.max(1)))
+                } else {
+                    None
+                }
+            })
+        };
+
+        let Some((run_id, partition_id, attempt)) = lease_meta else {
+            return;
+        };
+
+        if let Err(err) =
+            self.ingest_run_logs(run_id, &partition_id, attempt, worker_id, entries, now)
+        {
+            tracing::warn!(
+                partition_row_id = %partition_row_id,
+                error = %err,
+                "failed to ingest inline partition logs; continuing transition"
+            );
+        }
+    }
 }
 
 #[async_trait]
@@ -5963,7 +6383,6 @@ impl MetadataStore for InMemoryStore {
                 "worker_id must be non-empty".to_owned(),
             ));
         }
-        let ttl_secs = clamp_lease_ttl(req.lease_ttl_secs);
 
         // Shared read-lock fast path for idle worker polls: avoid write-lock acquisition
         // when no pending jobs exist and no active lease has expired.
@@ -5975,87 +6394,7 @@ impl MetadataStore for InMemoryStore {
         }
 
         let mut guard = self.write()?;
-        let _ = guard.reap_expired_pending_discovery_jobs(now);
-
-        let mut best: Option<(Timestamp, Uuid)> = guard.pending_discovery_jobs.first().copied();
-        for &(_, candidate_id) in guard.discovery_lease_expiries.range(..=(now, Uuid::max())) {
-            let Some(job) = guard.discovery_jobs.get(&candidate_id) else {
-                continue;
-            };
-            if job.status != DiscoveryJobStatus::Leased
-                || !job.lease_expires_at.is_some_and(|exp| exp <= now)
-            {
-                continue;
-            }
-            let candidate_key = (job.created_at, job.id);
-            if best.is_none_or(|best_key| candidate_key < best_key) {
-                best = Some(candidate_key);
-            }
-        }
-
-        let Some((_, job_id)) = best else {
-            return Ok(None);
-        };
-
-        let connection_id = guard
-            .discovery_jobs
-            .get(&job_id)
-            .map(|j| j.connection_id)
-            .ok_or(ServerError::NotFound {
-                resource: "discovery_job",
-                id: job_id.to_string(),
-            })?;
-        let connection =
-            guard
-                .connections
-                .get(&connection_id)
-                .cloned()
-                .ok_or(ServerError::NotFound {
-                    resource: "connection",
-                    id: connection_id.to_string(),
-                })?;
-
-        let new_exp = now + SignedDuration::from_secs(ttl_secs);
-        let (old_status, old_exp, created_at, job) = {
-            let job = guard
-                .discovery_jobs
-                .get_mut(&job_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "discovery_job",
-                    id: job_id.to_string(),
-                })?;
-            let old_status = job.status;
-            let old_exp = job.lease_expires_at;
-            job.status = DiscoveryJobStatus::Leased;
-            job.lease_owner = Some(req.worker_id);
-            job.lease_expires_at = Some(new_exp);
-            if job.started_at.is_none() {
-                job.started_at = Some(now);
-            }
-            (old_status, old_exp, job.created_at, job.clone())
-        };
-        guard.mark_discovery_job_leased(job_id, old_status, old_exp, created_at, new_exp);
-
-        let mut enabled_packs: Vec<&ClassificationRulePackRecord> = guard
-            .custom_rule_packs
-            .values()
-            .filter(|pack| pack.enabled)
-            .collect();
-        enabled_packs.sort_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let custom_rule_packs: Vec<RulePack> = enabled_packs
-            .into_iter()
-            .map(ClassificationRulePackRecord::to_rule_pack)
-            .collect();
-
-        Ok(Some(LeasedDiscoveryJob {
-            job,
-            connection,
-            custom_rule_packs,
-        }))
+        guard.lease_next_discovery_job_locked(&req.worker_id, req.lease_ttl_secs, now)
     }
 
     async fn heartbeat_discovery_job(
@@ -6230,111 +6569,16 @@ impl MetadataStore for InMemoryStore {
         now: Timestamp,
     ) -> Result<Option<LeasedProbeJob>> {
         let worker_id = validate_probe_worker_id(&req.worker_id)?;
-        let ttl_secs = clamp_probe_lease_ttl(req.lease_ttl_secs);
 
         {
             let guard = self.read()?;
-            let has_pending = !guard.pending_probe_jobs.is_empty();
-            let has_expired = guard
-                .probe_lease_expiries
-                .first()
-                .is_some_and(|(exp, _)| *exp <= now);
-            if !has_pending && !has_expired {
+            if !guard.has_leaseable_probe_job(now) {
                 return Ok(None);
             }
         }
 
         let mut guard = self.write()?;
-        guard.reap_expired_pending_probe_jobs(now);
-        let mut best: Option<(Timestamp, Uuid)> = guard.pending_probe_jobs.first().copied();
-        for &(_, candidate_id) in guard.probe_lease_expiries.range(..=(now, Uuid::max())) {
-            let Some(entry) = guard.probe_jobs.get(&candidate_id) else {
-                continue;
-            };
-            if entry.job.status != ProbeJobStatus::Leased
-                || !entry.job.lease_expires_at.is_some_and(|exp| exp <= now)
-            {
-                continue;
-            }
-            let candidate_key = (entry.job.created_at, entry.job.id);
-            if best.is_none_or(|best_key| candidate_key < best_key) {
-                best = Some(candidate_key);
-            }
-        }
-
-        let Some((_, job_id)) = best else {
-            return Ok(None);
-        };
-
-        let new_exp = now + SignedDuration::from_secs(ttl_secs);
-        let (old_status, old_exp, created_at, job, target) = {
-            let entry = guard
-                .probe_jobs
-                .get_mut(&job_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "probe_job",
-                    id: job_id.to_string(),
-                })?;
-            let old_status = entry.job.status;
-            let old_exp = entry.job.lease_expires_at;
-            let created_at = entry.job.created_at;
-            entry.job.status = ProbeJobStatus::Leased;
-            entry.job.lease_owner = Some(worker_id.to_owned());
-            entry.job.lease_expires_at = Some(new_exp);
-            if entry.job.started_at.is_none() {
-                entry.job.started_at = Some(now);
-            }
-            (
-                old_status,
-                old_exp,
-                created_at,
-                entry.job.clone(),
-                entry.target.clone(),
-            )
-        };
-
-        if old_status == ProbeJobStatus::Pending {
-            guard.pending_probe_jobs.remove(&(created_at, job_id));
-        }
-        if let Some(prev_exp) = old_exp {
-            guard.probe_lease_expiries.remove(&(prev_exp, job_id));
-        }
-        guard.probe_lease_expiries.insert((new_exp, job_id));
-
-        // Deliver ONLY the KEK-wrapped envelope payload required for this probe job (never plaintext),
-        // and only when the secret's purpose is permitted for this connector target.
-        let wrapped_secret = target.secret_id.and_then(|sid| {
-            guard
-                .secrets
-                .get(&sid)
-                .filter(|stored| {
-                    is_allowed_credential_secret_purpose_for_target(
-                        target.target_kind,
-                        &target.connector_kind,
-                        &stored.meta.purpose,
-                    )
-                })
-                .and_then(|stored| match &stored.material {
-                    StoredSecretMaterial::Envelope(wrapped)
-                        if is_allowed_credential_secret_purpose_for_target(
-                            target.target_kind,
-                            &target.connector_kind,
-                            &wrapped.expose_secret().purpose,
-                        ) =>
-                    {
-                        Some(wrapped.expose_secret().clone())
-                    }
-                    StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped { .. } => {
-                        None
-                    }
-                })
-        });
-
-        Ok(Some(LeasedProbeJob {
-            job,
-            target,
-            wrapped_secret,
-        }))
+        guard.lease_next_probe_job_locked(worker_id, req.lease_ttl_secs, now)
     }
 
     async fn report_probe_progress(
@@ -10641,7 +10885,6 @@ impl MetadataStore for InMemoryStore {
                 "worker_id must be non-empty".to_owned(),
             ));
         }
-        let ttl_secs = clamp_lease_ttl(req.lease_ttl_secs);
 
         // Shared read-lock fast path for idle worker polls: avoid write-lock acquisition
         // when no pending partitions exist and no active lease has expired.
@@ -10653,95 +10896,49 @@ impl MetadataStore for InMemoryStore {
         }
 
         let mut guard = self.write()?;
+        guard.lease_next_partition_locked(&req.worker_id, req.run_id, req.lease_ttl_secs, now)
+    }
 
-        // Pick deterministic earliest leaseable partition (pending OR expired lease) for active run.
-        if let Some(rid) = req.run_id
-            && !guard.is_run_active(rid)
+    async fn lease_next_work(&self, req: LeaseWorkRequest, now: Timestamp) -> Result<LeasedWork> {
+        let probe_worker_id = validate_probe_worker_id(&req.worker_id)?;
+
+        // Shared read-lock fast path: idle unified claims return `none` without taking the write lock.
         {
-            return Ok(None);
-        }
-
-        let mut best: Option<(String, Uuid)> = match req.run_id {
-            Some(rid) => guard
-                .pending_by_run
-                .get(&rid)
-                .and_then(|set| set.first().cloned()),
-            None => guard.pending_partitions.first().cloned(),
-        };
-
-        for &(_, part_row_id) in guard.lease_expiries.range(..=(now, Uuid::max())) {
-            let Some(part) = guard.partitions.get(&part_row_id) else {
-                continue;
-            };
-            if !req.run_id.is_none_or(|rid| part.run_id == rid) {
-                continue;
-            }
-            if !guard.is_run_active(part.run_id)
-                || part.status != PartitionStatus::Leased
-                || !part.lease_expires_at.is_some_and(|exp| exp <= now)
-                || part.attempts >= part.max_attempts
+            let guard = self.read()?;
+            if !guard.has_leaseable_probe_job(now)
+                && !guard.has_leaseable_discovery_job(now)
+                && !guard.has_leaseable_partition(req.run_id, now)
             {
-                continue;
-            }
-            let is_better = match &best {
-                None => true,
-                Some((best_pid, best_id)) => {
-                    (part.partition_id.as_str(), part.id) < (best_pid.as_str(), *best_id)
-                }
-            };
-            if is_better {
-                best = Some((part.partition_id.clone(), part.id));
+                return Ok(LeasedWork::None);
             }
         }
 
-        let Some((_, part_row_id)) = best else {
-            return Ok(None);
-        };
-
-        let (old_status, old_exp, run_id, partition_id, new_exp, can_reclaim, leased) = {
-            let part = guard
-                .partitions
-                .get_mut(&part_row_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "run_partition",
-                    id: part_row_id.to_string(),
-                })?;
-            let old_status = part.status;
-            let old_exp = part.lease_expires_at;
-            let new_exp = now + SignedDuration::from_secs(ttl_secs);
-            part.status = PartitionStatus::Leased;
-            part.lease_owner = Some(req.worker_id);
-            part.lease_expires_at = Some(new_exp);
-            part.attempts = part.attempts.saturating_add(1);
-            let can_reclaim = part.attempts < part.max_attempts;
-            (
-                old_status,
-                old_exp,
-                part.run_id,
-                part.partition_id.clone(),
-                new_exp,
-                can_reclaim,
-                part.clone(),
-            )
-        };
-
-        if old_status == PartitionStatus::Pending {
-            guard.remove_pending_partition(run_id, &partition_id, part_row_id);
-        }
-        if let Some(exp) = old_exp {
-            guard.lease_expiries.remove(&(exp, part_row_id));
-        }
-        if can_reclaim {
-            guard.lease_expiries.insert((new_exp, part_row_id));
-        }
-
-        if let Some(run) = guard.runs.get_mut(&leased.run_id)
-            && run.status == RunStatus::Planned
+        let mut guard = self.write()?;
+        if let Some(lease) =
+            guard.lease_next_probe_job_locked(probe_worker_id, req.lease_ttl_secs, now)?
         {
-            run.status = RunStatus::Running;
+            return Ok(LeasedWork::Probe {
+                lease: Box::new(lease),
+            });
         }
-
-        Ok(Some(leased))
+        if let Some(lease) =
+            guard.lease_next_discovery_job_locked(&req.worker_id, req.lease_ttl_secs, now)?
+        {
+            return Ok(LeasedWork::Discovery {
+                lease: Box::new(lease),
+            });
+        }
+        if let Some(partition) = guard.lease_next_partition_locked(
+            &req.worker_id,
+            req.run_id,
+            req.lease_ttl_secs,
+            now,
+        )? {
+            return Ok(LeasedWork::Partition {
+                partition: Box::new(partition),
+            });
+        }
+        Ok(LeasedWork::None)
     }
 
     async fn heartbeat_partition(
@@ -10791,6 +10988,13 @@ impl MetadataStore for InMemoryStore {
         partition_row_id: Uuid,
         req: CompletePartitionRequest,
     ) -> Result<RunPartition> {
+        self.ingest_inline_partition_logs_fail_open(
+            partition_row_id,
+            &req.worker_id,
+            req.log_entries,
+            Timestamp::now(),
+        );
+
         let mut guard = self.write()?;
         let (run_id, already_completed) = {
             let part = guard
@@ -10907,6 +11111,13 @@ impl MetadataStore for InMemoryStore {
         req: FailPartitionRequest,
         now: Timestamp,
     ) -> Result<FailPartitionOutcome> {
+        self.ingest_inline_partition_logs_fail_open(
+            partition_row_id,
+            &req.worker_id,
+            req.log_entries,
+            now,
+        );
+
         let mut guard = self.write()?;
         let (run_id, partition_id, old_exp, terminal_failure, safe_error_kind, updated) = {
             let part =
@@ -11087,54 +11298,14 @@ impl MetadataStore for InMemoryStore {
             release.wait();
         }
 
-        let worker_id = crate::store::sanitize_run_log_stage(&req.worker_id);
-        let accepted = u32::try_from(req.entries.len()).unwrap_or(u32::MAX);
-        let mut prepared_entries = Vec::with_capacity(req.entries.len());
-        for item in req.entries {
-            prepared_entries.push(RunLogEntry {
-                seq: 0,
-                timestamp: item.timestamp.unwrap_or(now),
-                run_id,
-                partition_id: partition_id.clone(),
-                attempt,
-                worker_id: worker_id.clone(),
-                level: item.level,
-                stage: crate::store::sanitize_run_log_stage(&item.stage),
-                message: crate::store::sanitize_run_log_message(&item.message),
-            });
-        }
-
-        let mut run_logs = self.run_logs_write()?;
-        let buf = run_logs.entry(run_id).or_default();
-
-        for mut entry in prepared_entries {
-            let seq = buf.next_seq;
-            buf.next_seq = buf.next_seq.saturating_add(1);
-            entry.seq = seq;
-            let entry_bytes = run_log_entry_byte_size(&entry);
-            buf.approx_bytes = buf.approx_bytes.saturating_add(entry_bytes);
-            buf.entries.push_back(entry);
-
-            while buf.entries.len() > MAX_RUN_LOGS_PER_RUN
-                || (buf.approx_bytes > MAX_RUN_LOG_BYTES_PER_RUN && buf.entries.len() > 1)
-            {
-                if let Some(evicted) = buf.entries.pop_front() {
-                    buf.approx_bytes = buf
-                        .approx_bytes
-                        .saturating_sub(run_log_entry_byte_size(&evicted));
-                    buf.truncated = true;
-                    buf.dropped_count = buf.dropped_count.saturating_add(1);
-                } else {
-                    break;
-                }
-            }
-        }
-
-        let resp = PushPartitionLogsResponse {
-            accepted,
-            truncated: buf.truncated,
-            total_retained: u32::try_from(buf.entries.len()).unwrap_or(u32::MAX),
-        };
+        let resp = self.ingest_run_logs(
+            run_id,
+            &partition_id,
+            attempt,
+            &req.worker_id,
+            req.entries,
+            now,
+        )?;
         Ok((run_id, resp))
     }
 
@@ -13646,6 +13817,7 @@ mod tests {
                     worker_id: "worker-b".to_owned(),
                     write_manifest: manifest.clone(),
                     lineage_edges: vec![],
+                    log_entries: Vec::new(),
                 },
             )
             .await
@@ -13657,6 +13829,7 @@ mod tests {
                     worker_id: "worker-b".to_owned(),
                     write_manifest: manifest,
                     lineage_edges: vec![],
+                    log_entries: Vec::new(),
                 },
             )
             .await
@@ -16603,6 +16776,7 @@ mod tests {
                         artifact_ids: vec![],
                     },
                     lineage_edges: reverse_edges.clone(),
+                    log_entries: Vec::new(),
                 },
             )
             .await
@@ -16659,6 +16833,7 @@ mod tests {
                             artifact_ids: vec![],
                         },
                         lineage_edges: edges_for_partition,
+                        log_entries: Vec::new(),
                     },
                 )
                 .await
@@ -16806,6 +16981,7 @@ mod tests {
                             artifact_ids: vec![],
                         },
                         lineage_edges: vec![],
+                        log_entries: Vec::new(),
                     },
                 )
                 .await
@@ -17017,6 +17193,7 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "retry".to_owned(),
                     retryable: true,
+                    log_entries: Vec::new(),
                 },
             )
             .await
@@ -17184,6 +17361,7 @@ mod tests {
                         artifact_ids: vec![],
                     },
                     lineage_edges: vec![],
+                    log_entries: Vec::new(),
                 },
             )
             .await
@@ -17302,6 +17480,7 @@ mod tests {
                     error_kind: "io".to_owned(),
                     error_detail: "transient".to_owned(),
                     retryable: true,
+                    log_entries: Vec::new(),
                 },
             )
             .await
@@ -17332,6 +17511,7 @@ mod tests {
                     error_kind: "corrupt".to_owned(),
                     error_detail: "fatal".to_owned(),
                     retryable: false,
+                    log_entries: Vec::new(),
                 },
             )
             .await
@@ -17375,6 +17555,7 @@ mod tests {
                     error_kind: "io".to_owned(),
                     error_detail: "late retryable".to_owned(),
                     retryable: true,
+                    log_entries: Vec::new(),
                 },
             )
             .await
@@ -17438,6 +17619,7 @@ mod tests {
                         artifact_ids: vec![],
                     },
                     lineage_edges: vec![],
+                    log_entries: Vec::new(),
                 },
             )
             .await
@@ -17547,6 +17729,7 @@ mod tests {
                             artifact_ids: vec![],
                         },
                         lineage_edges: vec![],
+                        log_entries: Vec::new(),
                     },
                 )
                 .await
@@ -18488,6 +18671,7 @@ mod tests {
             worker_id: "worker-counts".to_owned(),
             write_manifest: manifest,
             lineage_edges: Vec::new(),
+            log_entries: Vec::new(),
         };
         store
             .complete_partition(leased.id, complete_req.clone())
@@ -18653,6 +18837,7 @@ mod tests {
                             artifact_ids: vec![],
                         },
                         lineage_edges: vec![],
+                        log_entries: Vec::new(),
                     },
                 )
                 .await
@@ -20988,6 +21173,7 @@ mod tests {
                         dest_table: "dbo.Patients".to_owned(),
                         dest_column: "patient_id".to_owned(),
                     }],
+                    log_entries: Vec::new(),
                 },
             )
             .await
@@ -21027,6 +21213,7 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "sink write timeout".to_owned(),
                     retryable: false,
+                    log_entries: Vec::new(),
                 },
             )
             .await
@@ -21121,6 +21308,7 @@ mod tests {
                             artifact_ids: vec![format!("block-{}", part.partition_id)],
                         },
                         lineage_edges: vec![],
+                        log_entries: Vec::new(),
                     },
                 )
                 .await
@@ -21241,6 +21429,7 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "timeout".to_owned(),
                     retryable: false,
+                    log_entries: Vec::new(),
                 },
             )
             .await
@@ -21312,6 +21501,7 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "timeout 2".to_owned(),
                     retryable: false,
+                    log_entries: Vec::new(),
                 },
             )
             .await
@@ -21429,6 +21619,7 @@ mod tests {
                         error_kind: "transient".to_owned(),
                         error_detail: "write timeout".to_owned(),
                         retryable: false,
+                        log_entries: Vec::new(),
                     },
                 )
                 .await
@@ -21478,6 +21669,7 @@ mod tests {
                         artifact_ids: vec!["blk-p0".to_owned()],
                     },
                     lineage_edges: vec![],
+                    log_entries: Vec::new(),
                 },
             )
             .await
@@ -21542,6 +21734,7 @@ mod tests {
                         artifact_ids: vec!["blk-p1".to_owned()],
                     },
                     lineage_edges: vec![],
+                    log_entries: Vec::new(),
                 },
             )
             .await
@@ -21619,6 +21812,7 @@ mod tests {
                         error_kind: "transient".to_owned(),
                         error_detail: "io timeout".to_owned(),
                         retryable: false,
+                        log_entries: Vec::new(),
                     },
                 )
                 .await
@@ -21722,6 +21916,7 @@ mod tests {
                             artifact_ids: vec![format!("blk-{}", part.partition_id)],
                         },
                         lineage_edges: vec![],
+                        log_entries: Vec::new(),
                     },
                 )
                 .await

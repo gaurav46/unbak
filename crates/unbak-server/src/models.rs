@@ -3361,6 +3361,42 @@ pub struct LeasePartitionResponse {
     pub partition: Option<RunPartition>,
 }
 
+/// Request body for `POST /api/worker/work/lease`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseWorkRequest {
+    /// Unique worker instance identifier.
+    pub worker_id: String,
+    /// Optional run ID filter applied when leasing run partitions (if omitted, leases from any active run).
+    pub run_id: Option<Uuid>,
+    /// Lease duration in seconds (clamped per work kind: `[5, 3600]` for partitions/discovery,
+    /// `[5, 300]` for probes).
+    pub lease_ttl_secs: Option<i64>,
+}
+
+/// Tagged work item returned by `POST /api/worker/work/lease` in strict priority order
+/// (`probe` > `discovery` > `partition` > `none`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LeasedWork {
+    /// A leased connection or sink verification probe job (highest priority).
+    Probe {
+        /// Leased probe job with target metadata and optional KEK-wrapped secret.
+        lease: Box<LeasedProbeJob>,
+    },
+    /// A leased asynchronous snapshot discovery job (second priority).
+    Discovery {
+        /// Leased discovery job with connection metadata and enabled custom rule packs.
+        lease: Box<LeasedDiscoveryJob>,
+    },
+    /// A leased run partition (third priority).
+    Partition {
+        /// Leased run partition.
+        partition: Box<RunPartition>,
+    },
+    /// No leaseable work is currently available across any queue.
+    None,
+}
+
 /// Request body for `POST /api/worker/partitions/{id}/heartbeat`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatRequest {
@@ -3382,6 +3418,9 @@ pub struct CompletePartitionRequest {
     /// Optional lineage edges reported by the worker.
     #[serde(default)]
     pub lineage_edges: Vec<ReportedLineageEdge>,
+    /// Optional bounded batch of structured, redacted execution logs to ingest before completing.
+    #[serde(default)]
+    pub log_entries: Vec<PushPartitionLogItem>,
 }
 
 /// Lineage edge reported by a worker upon partition completion.
@@ -3410,6 +3449,9 @@ pub struct FailPartitionRequest {
     pub error_detail: String,
     /// Whether the failure is retryable (transient I/O/network error).
     pub retryable: bool,
+    /// Optional bounded batch of structured, redacted execution logs to ingest before failing.
+    #[serde(default)]
+    pub log_entries: Vec<PushPartitionLogItem>,
 }
 
 /// Severity level for structured partition execution logs.

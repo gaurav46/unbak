@@ -361,6 +361,31 @@ where
     Ok(true)
 }
 
+/// Execute an already-leased snapshot discovery job with periodic lease heartbeats.
+pub(crate) async fn execute_leased_discovery<C: DiscoveryLeaseClient>(
+    client: &C,
+    worker_id: &str,
+    lease_ttl_secs: i64,
+    leased: LeasedDiscoveryJob,
+    budget: Arc<ByteBudget>,
+    cancel: CancellationToken,
+    allowed_backup_dir: Option<&Path>,
+) -> Result<()> {
+    let allowed_dir = allowed_backup_dir.map(Path::to_path_buf);
+    process_leased_discovery(
+        client,
+        worker_id,
+        lease_ttl_secs,
+        leased,
+        budget,
+        cancel,
+        move |wid, conn, custom_packs, b, c| async move {
+            execute_discovery_job(&wid, &conn, &custom_packs, b, c, allowed_dir.as_deref()).await
+        },
+    )
+    .await
+}
+
 async fn process_leased_discovery<C, F, Fut>(
     client: &C,
     worker_id: &str,

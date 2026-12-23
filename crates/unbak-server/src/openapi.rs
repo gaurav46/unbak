@@ -1255,6 +1255,10 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/worker/work/lease",
+        json!({ "post": op("leaseWork", "worker", "Atomically lease the next available probe job, discovery job, or run partition in strict priority order (runs:execute)", true, json!([]), Some(req_body("LeaseWorkRequest")), "200", ref_schema("LeasedWork")) }),
+    );
+    add(
         "/api/worker/lease",
         json!({ "post": op("leasePartition", "worker", "Lease the next available partition via SKIP LOCKED semantics (runs:execute)", true, json!([]), Some(req_body("LeasePartitionRequest")), "200", ref_schema("LeasePartitionResponse")) }),
     );
@@ -3870,6 +3874,56 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "LeaseWorkRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "run_id": { "type": ["string", "null"], "format": "uuid" },
+                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 }
+            }
+        }),
+    );
+    add(
+        "LeasedWork",
+        json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["kind", "lease"],
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["probe"] },
+                        "lease": ref_schema("LeasedProbeJob")
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["kind", "lease"],
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["discovery"] },
+                        "lease": ref_schema("LeasedDiscoveryJob")
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["kind", "partition"],
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["partition"] },
+                        "partition": ref_schema("RunPartition")
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["kind"],
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["none"] }
+                    }
+                }
+            ]
+        }),
+    );
+    add(
         "HeartbeatRequest",
         json!({
             "type": "object",
@@ -3903,7 +3957,8 @@ fn build_schemas() -> Value {
             "properties": {
                 "worker_id": { "type": "string" },
                 "write_manifest": ref_schema("PartitionWriteManifest"),
-                "lineage_edges": { "type": "array", "items": ref_schema("ReportedLineageEdge") }
+                "lineage_edges": { "type": "array", "items": ref_schema("ReportedLineageEdge") },
+                "log_entries": { "type": "array", "items": ref_schema("PushPartitionLogItem") }
             }
         }),
     );
@@ -3916,7 +3971,8 @@ fn build_schemas() -> Value {
                 "worker_id": { "type": "string" },
                 "error_kind": { "type": "string" },
                 "error_detail": { "type": "string" },
-                "retryable": { "type": "boolean" }
+                "retryable": { "type": "boolean" },
+                "log_entries": { "type": "array", "items": ref_schema("PushPartitionLogItem") }
             }
         }),
     );
