@@ -338,9 +338,13 @@ impl PolicyCompiler {
             return Err(PolicyError::EmptyOutput { table: table_name });
         }
 
-        // For Truncate mode, skip row-rule/FK helper columns: the worker emits an empty table
-        // matching `output_schema()` without reading source rows.
-        if table_policy.mode == TableMode::Truncate {
+        // For Truncate and PreserveDestination modes, skip row-rule/FK helper columns: the worker
+        // does not read source rows (Truncate emits an empty table; PreserveDestination skips both
+        // source reads and sink writes).
+        if matches!(
+            table_policy.mode,
+            TableMode::Truncate | TableMode::PreserveDestination
+        ) {
             let projected_cols: Vec<String> =
                 output_columns.iter().map(|c| c.name.clone()).collect();
             let projection =
@@ -351,7 +355,7 @@ impl PolicyCompiler {
                 policy_version: policy.version,
                 environment: policy.environment,
                 table: catalog_table.id.clone(),
-                mode: TableMode::Truncate,
+                mode: table_policy.mode,
                 selection,
                 output_columns,
                 hidden_columns: Vec::new(),

@@ -80,6 +80,7 @@ fn build_fixture(
         table: TableId::new("dbo", "bench_events"),
         arrow_schema: Arc::clone(&schema),
         primary_key: vec!["id".to_owned()],
+        destination_naming: None,
     };
     let iceberg_schema = IcebergTypeMapper
         .build_iceberg_schema(&target, WriteMode::Raw)

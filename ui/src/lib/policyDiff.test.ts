@@ -103,13 +103,17 @@ describe('diffPolicyDefinitions', () => {
     ]);
   });
 
-  it('reports subsetting changes when virtual_foreign_keys are added or modified', () => {
+  it('reports subsetting changes when virtual_foreign_keys or targets are added or modified', () => {
     const v1: PolicyDefinition = {
       ...base,
       subsetting: {
-        target_schema: 'dbo',
-        target_table: 'Patients',
-        sample_percent: 10,
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'Patients',
+            sample_percent: 10,
+          },
+        ],
         seed_ref: 'seed-1',
         lookup_mode: 'full',
         cycle_break_edges: [],
@@ -120,6 +124,15 @@ describe('diffPolicyDefinitions', () => {
       ...base,
       subsetting: {
         ...v1.subsetting!,
+        targets: [
+          ...v1.subsetting!.targets,
+          {
+            target_schema: 'dbo',
+            target_table: 'Encounters',
+            sample_percent: 25,
+            root_predicate: "status = 'open'",
+          },
+        ],
         virtual_foreign_keys: [
           {
             name: 'vfk_encounters_patients',
@@ -140,6 +153,8 @@ describe('diffPolicyDefinitions', () => {
       table: '(policy)',
       target: 'subsetting',
     });
+    expect(diff[0]?.after).toContain('dbo.Patients @ 10%');
+    expect(diff[0]?.after).toContain("dbo.Encounters @ 25% where status = 'open'");
     expect(diff[0]?.after).toContain('virtual_fks=[vfk_encounters_patients:');
   });
 

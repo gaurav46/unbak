@@ -21,6 +21,7 @@ export interface ConnectorResourceItem {
 }
 
 interface ConnectorFieldRenderProps<TForm> {
+  mode: 'add' | 'edit';
   idPrefix: string;
   value: TForm;
   onChange: (next: TForm) => void;
@@ -88,16 +89,21 @@ function configSummary(config: unknown): string {
   if (config === null || typeof config !== 'object') return '—';
   const record = config as Record<string, unknown>;
   const entries = Object.entries(record).filter(([k]) => !SSH_TUNNEL_SUMMARY_KEYS.has(k));
-  const parts = entries.map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`);
+  const parts = entries.map(([k, v]) => {
+    if (k === 'ca_certificate' && typeof v === 'string' && v.trim().length > 0) {
+      return 'ca_certificate=PEM';
+    }
+    return `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`;
+  });
   const method =
     typeof record.ssh_tunnel_method === 'string' ? record.ssh_tunnel_method.trim() : '';
   const host = typeof record.ssh_tunnel_host === 'string' ? record.ssh_tunnel_host.trim() : '';
   if ((method === 'ssh_key' || method === 'password') && host) {
     const port =
       typeof record.ssh_tunnel_port === 'number' || typeof record.ssh_tunnel_port === 'string'
-        ? String(record.ssh_tunnel_port)
+        ? String(record.ssh_tunnel_port).trim()
         : '22';
-    parts.push(`via SSH ${host}:${port}`);
+    parts.push(`ssh_tunnel=${method}@${host}:${port || '22'}`);
   }
   if (parts.length === 0) return '—';
   return parts.join(' · ');
@@ -281,6 +287,7 @@ function ConnectorResourceRow<
                 className="mt-3.5 rounded-lg border border-slate-200 bg-slate-50/80 p-4 space-y-3.5"
               >
                 {renderFields({
+                  mode: 'edit',
                   idPrefix: `edit-${idPrefix}-${item.id}`,
                   value: crud.editForm,
                   onChange: crud.handleEditFormChange,
@@ -425,6 +432,7 @@ export function ConnectorResourceSection<
                   aria-label={addFormAriaLabel}
                 >
                   {renderFields({
+                    mode: 'add',
                     idPrefix: `add-${idPrefix}`,
                     value: crud.addForm,
                     onChange: crud.handleAddFormChange,
