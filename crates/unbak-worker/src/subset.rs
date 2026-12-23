@@ -12,7 +12,7 @@ use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use arrow_array::builder::BooleanBuilder;
 use arrow_array::{
@@ -368,19 +368,30 @@ struct MutableBucket {
     in_memory: HashSet<KeyDigest>,
     permit: Option<BudgetPermit>,
     spilled: Vec<Arc<SpillChunk>>,
+    spilling_in_flight: Vec<(u64, Arc<HashSet<KeyDigest>>)>,
 }
 
 impl MutableBucket {
     fn in_memory_bytes(&self) -> usize {
         self.permit.as_ref().map_or(0, BudgetPermit::bytes)
     }
+
+    fn contains_in_memory_or_in_flight(&self, digest: &KeyDigest) -> bool {
+        self.in_memory.contains(digest)
+            || self
+                .spilling_in_flight
+                .iter()
+                .any(|(_, set)| set.contains(digest))
+    }
 }
 
 enum BucketState {
     Mutable(MutableBucket),
+    Sealing,
     Sealed {
         sealed: Arc<SealedKeySet>,
         permit: Option<BudgetPermit>,
+        spilling: bool,
     },
 }
 
@@ -534,24 +545,51 @@ fn build_fence_index(
 
 struct KeptKeyStoreInner {
     spill_count: u64,
+    active_spills: usize,
     buckets: BTreeMap<KeySetId, BucketState>,
 }
 
+enum SpillAction {
+    Mutable {
+        bucket_id: KeySetId,
+        spill_id: u64,
+        spill_path: PathBuf,
+        detached: Arc<HashSet<KeyDigest>>,
+        held_permit: Option<BudgetPermit>,
+    },
+    SealedInMemory {
+        bucket_id: KeySetId,
+        spill_path: PathBuf,
+        sealed_ref: Arc<SealedKeySet>,
+    },
+    FenceDropped,
+    WaitForInFlight,
+    None,
+}
+
 /// [`ByteBudget`]-bounded kept-key store that hashes every encoded PK/FK tuple with a per-run
-/// random 256-bit HMAC-SHA256 key (`Zeroizing<[u8; 32]>`) and spills sorted 32-byte digest chunks
-/// to a private temporary directory (never writing plaintext PHI/PK/FK bytes to disk; ADR 0008).
+/// random 256-bit HMAC-SHA256 key (stored as a pre-keyed, zeroize-on-drop `Hmac<Sha256>` midstate)
+/// and spills sorted 32-byte digest chunks to a private temporary directory (never writing
+/// plaintext PHI/PK/FK bytes to disk; ADR 0008).
 pub struct KeptKeyStore {
-    hmac_key: Zeroizing<[u8; KEY_DIGEST_BYTES]>,
+    base_mac: HmacSha256,
     spill_dir: PathBuf,
     budget: Arc<ByteBudget>,
     spill_seq: AtomicU64,
     inner: Mutex<KeptKeyStoreInner>,
+    spill_done: Condvar,
+    #[cfg(test)]
+    budget_acquire_calls: AtomicU64,
+    #[cfg(test)]
+    lookup_batch_calls: AtomicU64,
+    #[cfg(test)]
+    lookup_key_count: AtomicU64,
 }
 
 impl fmt::Debug for KeptKeyStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KeptKeyStore")
-            .field("hmac_key", &"<redacted>")
+            .field("base_mac", &"<redacted>")
             .field("spill_dir", &self.spill_dir)
             .field("budget", &self.budget)
             .field("spill_count", &self.spill_count())
@@ -580,6 +618,10 @@ impl KeptKeyStore {
                 format!("failed to generate per-run kept-key HMAC key: {err}"),
             ))
         })?;
+        let mut base_mac = <HmacSha256 as KeyInit>::new_from_slice(&*hmac_key)
+            .map_err(|_| WorkerError::Core(Error::bug("HMAC-SHA256 key initialization failed")))?;
+        base_mac.update(KEPT_KEY_HMAC_DOMAIN);
+        drop(hmac_key);
 
         let spill_dir = parent_dir.join(format!("unbak-kept-keys-{}", Uuid::new_v4()));
         let mut dir_builder = DirBuilder::new();
@@ -606,14 +648,22 @@ impl KeptKeyStore {
         }
 
         Ok(Self {
-            hmac_key,
+            base_mac,
             spill_dir,
             budget,
             spill_seq: AtomicU64::new(0),
             inner: Mutex::new(KeptKeyStoreInner {
                 spill_count: 0,
+                active_spills: 0,
                 buckets: BTreeMap::new(),
             }),
+            spill_done: Condvar::new(),
+            #[cfg(test)]
+            budget_acquire_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            lookup_batch_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            lookup_key_count: AtomicU64::new(0),
         })
     }
 
@@ -653,15 +703,13 @@ impl KeptKeyStore {
         &self.budget
     }
 
-    fn hash_key(&self, encoded_key: &[u8]) -> unbak_core::Result<KeyDigest> {
-        let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&*self.hmac_key)
-            .map_err(|_| Error::bug("HMAC-SHA256 key initialization failed"))?;
-        mac.update(KEPT_KEY_HMAC_DOMAIN);
+    fn hash_key(&self, encoded_key: &[u8]) -> KeyDigest {
+        let mut mac = self.base_mac.clone();
         mac.update(encoded_key);
         let out = mac.finalize().into_bytes();
         let mut digest = [0_u8; KEY_DIGEST_BYTES];
         digest.copy_from_slice(&out);
-        Ok(digest)
+        digest
     }
 
     /// Insert a batch of encoded keys into `key_set`, hashing each key with the per-run HMAC key
@@ -675,60 +723,317 @@ impl KeptKeyStore {
         }
         let mut digests = Vec::with_capacity(keys.len());
         for key in &keys {
-            digests.push(self.hash_key(key)?);
+            digests.push(self.hash_key(key));
         }
         drop(keys);
+        self.insert_digests(key_set, digests)
+    }
 
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
-        if matches!(guard.buckets.get(key_set), Some(BucketState::Sealed { .. })) {
-            return Err(Error::bug(format!(
-                "cannot insert into already-sealed kept-key set `{}` ({:?})",
-                key_set.source_table, key_set.columns
-            )));
+    /// Digest-direct batch insertion: deduplicates `digests` outside the store mutex, looks up the
+    /// target bucket once per chunk without per-key `KeySetId` clones, reserves `ByteBudget`
+    /// permits in batch chunks, and performs spill sorting and disk writes outside the store lock.
+    fn insert_digests(
+        &self,
+        key_set: &KeySetId,
+        mut digests: Vec<KeyDigest>,
+    ) -> unbak_core::Result<()> {
+        if digests.is_empty() {
+            return Ok(());
         }
-        for digest in digests {
-            let already_present = match guard.buckets.get(key_set) {
-                Some(BucketState::Mutable(b)) => b.in_memory.contains(&digest),
-                Some(BucketState::Sealed { .. }) => {
-                    return Err(Error::bug(format!(
-                        "cannot insert into already-sealed kept-key set `{}` ({:?})",
-                        key_set.source_table, key_set.columns
-                    )));
+        digests.sort_unstable();
+        digests.dedup();
+
+        let max_keys_by_capacity = (self.budget.capacity() / KEY_DIGEST_BYTES).max(1);
+        let mut cursor = 0usize;
+
+        while cursor < digests.len() {
+            let spill_action = {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
+
+                match guard.buckets.get(key_set) {
+                    Some(BucketState::Sealed { .. } | BucketState::Sealing) => {
+                        return Err(Error::bug(format!(
+                            "cannot insert into already-sealed kept-key set `{}` ({:?})",
+                            key_set.source_table, key_set.columns
+                        )));
+                    }
+                    Some(BucketState::Mutable(bucket))
+                        if !bucket.in_memory.is_empty()
+                            || !bucket.spilling_in_flight.is_empty() =>
+                    {
+                        let mut write = cursor;
+                        for read in cursor..digests.len() {
+                            let d = digests[read];
+                            if !bucket.contains_in_memory_or_in_flight(&d) {
+                                digests[write] = d;
+                                write += 1;
+                            }
+                        }
+                        digests.truncate(write);
+                    }
+                    _ => {}
                 }
-                None => false,
+
+                if cursor >= digests.len() {
+                    break;
+                }
+
+                let remaining = digests.len() - cursor;
+                let available_keys = self.budget.available() / KEY_DIGEST_BYTES;
+                if available_keys > 0 {
+                    let chunk_keys = remaining.min(available_keys).min(max_keys_by_capacity);
+                    let chunk_bytes = chunk_keys.saturating_mul(KEY_DIGEST_BYTES);
+                    #[cfg(test)]
+                    self.budget_acquire_calls.fetch_add(1, Ordering::Relaxed);
+                    if let Some(mut permit) = self.budget.try_acquire(chunk_bytes)? {
+                        let bucket = match guard.buckets.get_mut(key_set) {
+                            Some(BucketState::Mutable(b)) => b,
+                            Some(BucketState::Sealed { .. } | BucketState::Sealing) => {
+                                drop(permit);
+                                return Err(Error::bug(format!(
+                                    "cannot insert into already-sealed kept-key set `{}` ({:?})",
+                                    key_set.source_table, key_set.columns
+                                )));
+                            }
+                            None => {
+                                guard
+                                    .buckets
+                                    .insert(key_set.clone(), BucketState::default());
+                                let Some(BucketState::Mutable(b)) = guard.buckets.get_mut(key_set)
+                                else {
+                                    drop(permit);
+                                    return Err(Error::bug("inserted mutable bucket missing"));
+                                };
+                                b
+                            }
+                        };
+
+                        bucket.in_memory.reserve(chunk_keys);
+                        let mut inserted = 0usize;
+                        for &digest in &digests[cursor..cursor + chunk_keys] {
+                            if bucket.in_memory.insert(digest) {
+                                inserted += 1;
+                            }
+                        }
+                        let used_bytes = inserted.saturating_mul(KEY_DIGEST_BYTES);
+                        if used_bytes < permit.bytes() {
+                            let unused = permit.bytes() - used_bytes;
+                            if let Ok(excess) = permit.split(unused) {
+                                drop(excess);
+                            }
+                        }
+                        if permit.bytes() > 0 {
+                            match &mut bucket.permit {
+                                Some(existing) => existing.merge(permit)?,
+                                None => bucket.permit = Some(permit),
+                            }
+                        }
+                        cursor += chunk_keys;
+                        continue;
+                    }
+                }
+
+                let action = detach_spill_victim(&self.spill_dir, &self.spill_seq, &mut guard)?;
+                if matches!(action, SpillAction::WaitForInFlight) {
+                    let _guard = self
+                        .spill_done
+                        .wait(guard)
+                        .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
+                    continue;
+                }
+                action
             };
-            if already_present {
-                continue;
-            }
-            let permit = loop {
-                if let Some(permit) = self.budget.try_acquire(KEY_DIGEST_BYTES)? {
-                    break permit;
+
+            match spill_action {
+                SpillAction::Mutable {
+                    bucket_id,
+                    spill_id,
+                    spill_path,
+                    detached,
+                    held_permit,
+                } => {
+                    self.complete_mutable_spill(
+                        &bucket_id,
+                        spill_id,
+                        spill_path,
+                        detached,
+                        held_permit,
+                    )?;
                 }
-                if !spill_largest_bucket(&self.spill_dir, &self.spill_seq, &mut guard)? {
+                SpillAction::SealedInMemory {
+                    bucket_id,
+                    spill_path,
+                    sealed_ref,
+                } => {
+                    self.complete_sealed_spill(&bucket_id, spill_path, sealed_ref)?;
+                }
+                SpillAction::FenceDropped => {}
+                SpillAction::WaitForInFlight => {}
+                SpillAction::None => {
                     return Err(Error::BudgetExceeded {
                         requested: KEY_DIGEST_BYTES,
                         capacity: self.budget.capacity(),
                     });
                 }
-            };
-            let entry = guard.buckets.entry(key_set.clone()).or_default();
-            let BucketState::Mutable(bucket) = entry else {
-                return Err(Error::bug(format!(
-                    "cannot insert into already-sealed kept-key set `{}` ({:?})",
-                    key_set.source_table, key_set.columns
-                )));
-            };
-            if bucket.in_memory.insert(digest) {
-                match &mut bucket.permit {
-                    Some(existing) => existing.merge(permit)?,
-                    None => bucket.permit = Some(permit),
-                }
             }
         }
         Ok(())
+    }
+
+    fn complete_mutable_spill(
+        &self,
+        bucket_id: &KeySetId,
+        spill_id: u64,
+        spill_path: PathBuf,
+        detached: Arc<HashSet<KeyDigest>>,
+        held_permit: Option<BudgetPermit>,
+    ) -> unbak_core::Result<()> {
+        // Sort and write the spill chunk completely outside `self.inner.lock()`.
+        let mut digests: Vec<KeyDigest> = detached.iter().copied().collect();
+        let write_result = SpillChunk::write_sorted(spill_path, &mut digests);
+        drop(digests);
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
+
+        match write_result {
+            Ok(chunk) => {
+                let mut removed_arc = None;
+                if let Some(BucketState::Mutable(bucket)) = guard.buckets.get_mut(bucket_id) {
+                    if let Some(pos) = bucket
+                        .spilling_in_flight
+                        .iter()
+                        .position(|(id, _)| *id == spill_id)
+                    {
+                        removed_arc = Some(bucket.spilling_in_flight.swap_remove(pos).1);
+                    }
+                    bucket.spilled.push(Arc::new(chunk));
+                }
+                guard.spill_count = guard.spill_count.saturating_add(1);
+                drop(removed_arc);
+                drop(detached);
+                drop(held_permit);
+                guard.active_spills = guard.active_spills.saturating_sub(1);
+                self.spill_done.notify_all();
+                Ok(())
+            }
+            Err(err) => {
+                // `SpillChunk::write_sorted` already removed any partial file; restore detached
+                // digests and permit so zero keys or budget permits are lost on I/O error.
+                if let Some(BucketState::Mutable(bucket)) = guard.buckets.get_mut(bucket_id) {
+                    if let Some(pos) = bucket
+                        .spilling_in_flight
+                        .iter()
+                        .position(|(id, _)| *id == spill_id)
+                    {
+                        let _ = bucket.spilling_in_flight.swap_remove(pos);
+                    }
+                    let mut restored = 0usize;
+                    for &digest in detached.iter() {
+                        if bucket.in_memory.insert(digest) {
+                            restored += 1;
+                        }
+                    }
+                    if let Some(mut permit) = held_permit {
+                        let needed = restored.saturating_mul(KEY_DIGEST_BYTES);
+                        if needed < permit.bytes() {
+                            let excess = permit.bytes() - needed;
+                            if let Ok(extra) = permit.split(excess) {
+                                drop(extra);
+                            }
+                        }
+                        if permit.bytes() > 0 {
+                            match &mut bucket.permit {
+                                Some(existing) => {
+                                    let _ = existing.merge(permit);
+                                }
+                                None => bucket.permit = Some(permit),
+                            }
+                        }
+                    }
+                } else {
+                    drop(held_permit);
+                }
+                drop(detached);
+                guard.active_spills = guard.active_spills.saturating_sub(1);
+                self.spill_done.notify_all();
+                Err(Error::transient(
+                    "kept_key_spill_write",
+                    format!("failed to spill kept-key chunk: {err}"),
+                ))
+            }
+        }
+    }
+
+    fn complete_sealed_spill(
+        &self,
+        bucket_id: &KeySetId,
+        spill_path: PathBuf,
+        sealed_ref: Arc<SealedKeySet>,
+    ) -> unbak_core::Result<()> {
+        let write_result = match sealed_ref.as_ref() {
+            SealedKeySet::InMemory(set) => {
+                let mut digests: Vec<KeyDigest> = set.iter().copied().collect();
+                let res = SpillChunk::write_sorted(spill_path, &mut digests);
+                drop(digests);
+                res
+            }
+            _ => Err(std::io::Error::other("expected in-memory sealed bucket")),
+        };
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
+
+        match write_result {
+            Ok(chunk) => {
+                let mut old_permit = None;
+                let mut old_sealed = None;
+                if let Some(BucketState::Sealed {
+                    sealed,
+                    permit,
+                    spilling,
+                }) = guard.buckets.get_mut(bucket_id)
+                {
+                    let replacement = Arc::new(SealedKeySet::Spilled(SealedSpilledFile {
+                        path: chunk.path,
+                        file: chunk.file,
+                        count: chunk.count,
+                        fence_index: None,
+                        page_reads: AtomicU64::new(0),
+                    }));
+                    old_sealed = Some(std::mem::replace(sealed, replacement));
+                    old_permit = permit.take();
+                    *spilling = false;
+                }
+                guard.spill_count = guard.spill_count.saturating_add(1);
+                drop(old_sealed);
+                drop(sealed_ref);
+                drop(old_permit);
+                guard.active_spills = guard.active_spills.saturating_sub(1);
+                self.spill_done.notify_all();
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(BucketState::Sealed { spilling, .. }) = guard.buckets.get_mut(bucket_id)
+                {
+                    *spilling = false;
+                }
+                drop(sealed_ref);
+                guard.active_spills = guard.active_spills.saturating_sub(1);
+                self.spill_done.notify_all();
+                Err(Error::transient(
+                    "kept_key_spill_write",
+                    format!("failed to spill sealed kept-key bucket: {err}"),
+                ))
+            }
+        }
     }
 
     /// Seal `key_set` for lock-free concurrent reads by downstream workers.
@@ -750,22 +1055,39 @@ impl KeptKeyStore {
                 .lock()
                 .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
 
-            match guard.buckets.get(key_set) {
-                Some(BucketState::Sealed { .. }) => return Ok(()),
-                None => {
-                    guard.buckets.insert(
-                        key_set.clone(),
-                        BucketState::Sealed {
-                            sealed: Arc::new(SealedKeySet::Empty),
-                            permit: None,
-                        },
-                    );
-                    return Ok(());
+            loop {
+                match guard.buckets.get(key_set) {
+                    Some(BucketState::Sealed { .. }) => return Ok(()),
+                    Some(BucketState::Sealing) => {
+                        guard = self
+                            .spill_done
+                            .wait(guard)
+                            .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
+                    }
+                    Some(BucketState::Mutable(b)) if !b.spilling_in_flight.is_empty() => {
+                        guard = self
+                            .spill_done
+                            .wait(guard)
+                            .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
+                    }
+                    None => {
+                        guard.buckets.insert(
+                            key_set.clone(),
+                            BucketState::Sealed {
+                                sealed: Arc::new(SealedKeySet::Empty),
+                                permit: None,
+                                spilling: false,
+                            },
+                        );
+                        return Ok(());
+                    }
+                    Some(BucketState::Mutable(_)) => break,
                 }
-                Some(BucketState::Mutable(_)) => {}
             }
 
-            let Some(BucketState::Mutable(bucket)) = guard.buckets.remove(key_set) else {
+            let Some(BucketState::Mutable(bucket)) =
+                guard.buckets.insert(key_set.clone(), BucketState::Sealing)
+            else {
                 return Err(Error::bug("expected mutable bucket during seal_key_set"));
             };
 
@@ -775,24 +1097,54 @@ impl KeptKeyStore {
                     BucketState::Sealed {
                         sealed: Arc::new(SealedKeySet::Empty),
                         permit: None,
+                        spilling: false,
                     }
                 } else {
                     BucketState::Sealed {
                         sealed: Arc::new(SealedKeySet::InMemory(bucket.in_memory)),
                         permit: bucket.permit,
+                        spilling: false,
                     }
                 };
                 guard.buckets.insert(key_set.clone(), sealed);
+                self.spill_done.notify_all();
                 return Ok(());
             }
 
             bucket
         };
 
+        let seal_result = self.compact_and_seal_bucket(&mut bucket);
+        match seal_result {
+            Ok(sealed_state) => {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
+                guard.buckets.insert(key_set.clone(), sealed_state);
+                self.spill_done.notify_all();
+                Ok(())
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.inner.lock() {
+                    if matches!(guard.buckets.get(key_set), Some(BucketState::Sealing)) {
+                        guard.buckets.remove(key_set);
+                    }
+                    self.spill_done.notify_all();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn compact_and_seal_bucket(
+        &self,
+        bucket: &mut MutableBucket,
+    ) -> unbak_core::Result<BucketState> {
         // Single already-sorted chunk with no remaining in-memory keys: adopt directly without
         // rewriting the file, building any sparse fence index outside the store mutex.
         if bucket.spilled.len() == 1 && bucket.in_memory.is_empty() {
-            drop(bucket.permit);
+            drop(bucket.permit.take());
             let Some(chunk) = bucket.spilled.pop() else {
                 return Err(Error::bug("expected single spill chunk"));
             };
@@ -806,6 +1158,7 @@ impl KeptKeyStore {
                 BucketState::Sealed {
                     sealed: Arc::new(SealedKeySet::Empty),
                     permit: None,
+                    spilling: false,
                 }
             } else {
                 let (fence_index, index_permit) = build_fence_index(&self.budget, &file, count)?;
@@ -818,15 +1171,10 @@ impl KeptKeyStore {
                         page_reads: AtomicU64::new(0),
                     })),
                     permit: index_permit,
+                    spilling: false,
                 }
             };
-
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
-            guard.buckets.insert(key_set.clone(), sealed_state);
-            return Ok(());
+            return Ok(sealed_state);
         }
 
         // Multi-chunk (or chunk + in_memory) streaming k-way merge into a single compacted file,
@@ -840,7 +1188,7 @@ impl KeptKeyStore {
             bucket.spilled.iter().map(|c| c.path.clone()).collect();
         let mut superseded_paths: Vec<PathBuf> = pending_paths.clone();
         // Release chunk file handles held by this bucket before unlinking superseded files later.
-        drop(bucket.spilled);
+        bucket.spilled.clear();
 
         // Multi-pass reduction if there are more than MAX_MERGE_FAN_IN chunks so we stay well
         // below OS open file descriptor limits.
@@ -912,6 +1260,7 @@ impl KeptKeyStore {
             BucketState::Sealed {
                 sealed: Arc::new(SealedKeySet::Empty),
                 permit: None,
+                spilling: false,
             }
         } else {
             let read_file =
@@ -933,15 +1282,11 @@ impl KeptKeyStore {
                     page_reads: AtomicU64::new(0),
                 })),
                 permit: index_permit,
+                spilling: false,
             }
         };
 
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
-        guard.buckets.insert(key_set.clone(), sealed_state);
-        Ok(())
+        Ok(sealed_state)
     }
 
     /// Check membership for a batch of optional encoded keys against `key_set`.
@@ -961,9 +1306,24 @@ impl KeptKeyStore {
         let mut hashed = Vec::with_capacity(keys.len());
         for opt_key in keys {
             match opt_key.as_deref() {
-                Some(key) => hashed.push(Some(self.hash_key(key)?)),
+                Some(key) => hashed.push(Some(self.hash_key(key))),
                 None => hashed.push(None),
             }
+        }
+        self.contains_digests(key_set, &hashed)
+    }
+
+    /// Digest-direct membership check against `key_set`.
+    fn contains_digests(
+        &self,
+        key_set: &KeySetId,
+        hashed: &[Option<KeyDigest>],
+    ) -> unbak_core::Result<Vec<bool>> {
+        #[cfg(test)]
+        {
+            self.lookup_batch_calls.fetch_add(1, Ordering::Relaxed);
+            let non_null = hashed.iter().filter(|d| d.is_some()).count() as u64;
+            self.lookup_key_count.fetch_add(non_null, Ordering::Relaxed);
         }
 
         enum LookupSnapshot {
@@ -976,40 +1336,48 @@ impl KeptKeyStore {
         }
 
         let snapshot = {
-            let guard = self
+            let mut guard = self
                 .inner
                 .lock()
                 .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
-            match guard.buckets.get(key_set) {
-                None => LookupSnapshot::Missing,
-                Some(BucketState::Sealed { sealed, .. }) => {
-                    LookupSnapshot::Sealed(Arc::clone(sealed))
-                }
-                Some(BucketState::Mutable(bucket)) => {
-                    let mut results = vec![false; hashed.len()];
-                    let mut any_unresolved = false;
-                    for (idx, opt_digest) in hashed.iter().enumerate() {
-                        if let Some(digest) = opt_digest {
-                            if bucket.in_memory.contains(digest) {
-                                results[idx] = true;
-                            } else {
-                                any_unresolved = true;
+            loop {
+                match guard.buckets.get(key_set) {
+                    None => break LookupSnapshot::Missing,
+                    Some(BucketState::Sealing) => {
+                        guard = self
+                            .spill_done
+                            .wait(guard)
+                            .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
+                    }
+                    Some(BucketState::Sealed { sealed, .. }) => {
+                        break LookupSnapshot::Sealed(Arc::clone(sealed));
+                    }
+                    Some(BucketState::Mutable(bucket)) => {
+                        let mut results = vec![false; hashed.len()];
+                        let mut any_unresolved = false;
+                        for (idx, opt_digest) in hashed.iter().enumerate() {
+                            if let Some(digest) = opt_digest {
+                                if bucket.contains_in_memory_or_in_flight(digest) {
+                                    results[idx] = true;
+                                } else {
+                                    any_unresolved = true;
+                                }
                             }
                         }
+                        let chunks = if any_unresolved && !bucket.spilled.is_empty() {
+                            bucket.spilled.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        break LookupSnapshot::Unsealed { results, chunks };
                     }
-                    let chunks = if any_unresolved && !bucket.spilled.is_empty() {
-                        bucket.spilled.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    LookupSnapshot::Unsealed { results, chunks }
                 }
             }
         };
 
         match snapshot {
             LookupSnapshot::Missing => Ok(vec![false; hashed.len()]),
-            LookupSnapshot::Sealed(sealed) => sealed.contains_batch(&hashed).map_err(|err| {
+            LookupSnapshot::Sealed(sealed) => sealed.contains_batch(hashed).map_err(|err| {
                 Error::transient(
                     "kept_key_spill_read",
                     format!("sealed spill lookup failed: {err}"),
@@ -1059,6 +1427,9 @@ impl KeptKeyStore {
 
 impl Drop for KeptKeyStore {
     fn drop(&mut self) {
+        if let Ok(scrubbed) = <HmacSha256 as KeyInit>::new_from_slice(&[0_u8; KEY_DIGEST_BYTES]) {
+            self.base_mac = scrubbed;
+        }
         match self.inner.get_mut() {
             Ok(inner) => inner.buckets.clear(),
             Err(poisoned) => poisoned.into_inner().buckets.clear(),
@@ -1067,11 +1438,11 @@ impl Drop for KeptKeyStore {
     }
 }
 
-fn spill_largest_bucket(
+fn detach_spill_victim(
     spill_dir: &Path,
     spill_seq: &AtomicU64,
     inner: &mut KeptKeyStoreInner,
-) -> unbak_core::Result<bool> {
+) -> unbak_core::Result<SpillAction> {
     // 1. Prefer spilling the largest mutable bucket with in-memory digests.
     let target_mutable = inner
         .buckets
@@ -1090,20 +1461,17 @@ fn spill_largest_bucket(
         let Some(BucketState::Mutable(bucket)) = inner.buckets.get_mut(&bucket_id) else {
             return Err(Error::bug("selected spill bucket missing"));
         };
-        let mut digests: Vec<KeyDigest> = bucket.in_memory.drain().collect();
+        let detached = Arc::new(std::mem::take(&mut bucket.in_memory));
         let held_permit = bucket.permit.take();
-
-        let chunk = SpillChunk::write_sorted(spill_path, &mut digests).map_err(|err| {
-            Error::transient(
-                "kept_key_spill_write",
-                format!("failed to spill kept-key chunk: {err}"),
-            )
-        })?;
-        drop(digests);
-        drop(held_permit);
-        bucket.spilled.push(Arc::new(chunk));
-        inner.spill_count = inner.spill_count.saturating_add(1);
-        return Ok(true);
+        bucket.spilling_in_flight.push((seq, Arc::clone(&detached)));
+        inner.active_spills = inner.active_spills.saturating_add(1);
+        return Ok(SpillAction::Mutable {
+            bucket_id,
+            spill_id: seq,
+            spill_path,
+            detached,
+            held_permit,
+        });
     }
 
     // 2. Next, spill the largest sealed in-memory bucket to a single sorted file.
@@ -1114,6 +1482,7 @@ fn spill_largest_bucket(
             BucketState::Sealed {
                 sealed,
                 permit: Some(permit),
+                spilling: false,
             } if matches!(sealed.as_ref(), SealedKeySet::InMemory(_)) => Some((k, permit.bytes())),
             _ => None,
         })
@@ -1124,30 +1493,20 @@ fn spill_largest_bucket(
         let seq = spill_seq.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let spill_path = spill_dir.join(format!("sealed-{seq:06}.bin"));
 
-        let Some(BucketState::Sealed { sealed, permit }) = inner.buckets.get_mut(&bucket_id) else {
+        let Some(BucketState::Sealed {
+            sealed, spilling, ..
+        }) = inner.buckets.get_mut(&bucket_id)
+        else {
             return Err(Error::bug("selected sealed spill bucket missing"));
         };
-        let SealedKeySet::InMemory(ref set) = *sealed.as_ref() else {
-            return Err(Error::bug("expected in-memory sealed bucket"));
-        };
-        let mut digests: Vec<KeyDigest> = set.iter().copied().collect();
-        let chunk = SpillChunk::write_sorted(spill_path, &mut digests).map_err(|err| {
-            Error::transient(
-                "kept_key_spill_write",
-                format!("failed to spill sealed kept-key bucket: {err}"),
-            )
-        })?;
-        drop(digests);
-        *sealed = Arc::new(SealedKeySet::Spilled(SealedSpilledFile {
-            path: chunk.path,
-            file: chunk.file,
-            count: chunk.count,
-            fence_index: None,
-            page_reads: AtomicU64::new(0),
-        }));
-        let _ = permit.take();
-        inner.spill_count = inner.spill_count.saturating_add(1);
-        return Ok(true);
+        *spilling = true;
+        let sealed_ref = Arc::clone(sealed);
+        inner.active_spills = inner.active_spills.saturating_add(1);
+        return Ok(SpillAction::SealedInMemory {
+            bucket_id,
+            spill_path,
+            sealed_ref,
+        });
     }
 
     // 3. Last resort: drop the largest sealed fence-key index to reclaim budget permits.
@@ -1158,6 +1517,7 @@ fn spill_largest_bucket(
             BucketState::Sealed {
                 sealed,
                 permit: Some(permit),
+                spilling: false,
             } if matches!(
                 sealed.as_ref(),
                 SealedKeySet::Spilled(SealedSpilledFile {
@@ -1174,7 +1534,8 @@ fn spill_largest_bucket(
         .map(|(k, _)| k.clone());
 
     if let Some(bucket_id) = target_fence {
-        let Some(BucketState::Sealed { sealed, permit }) = inner.buckets.get_mut(&bucket_id) else {
+        let Some(BucketState::Sealed { sealed, permit, .. }) = inner.buckets.get_mut(&bucket_id)
+        else {
             return Err(Error::bug("selected sealed fence bucket missing"));
         };
         let SealedKeySet::Spilled(ref spilled) = *sealed.as_ref() else {
@@ -1188,254 +1549,348 @@ fn spill_largest_bucket(
             page_reads: AtomicU64::new(spilled.page_reads.load(Ordering::Relaxed)),
         }));
         let _ = permit.take();
-        return Ok(true);
+        return Ok(SpillAction::FenceDropped);
     }
 
-    Ok(false)
-}
-
-/// Encode a tuple of columns at `row_idx` into a canonical byte key.
-/// Returns `Ok(None)` if any column in `col_indices` is `NULL` at `row_idx`.
-fn encode_row_key(
-    batch: &RecordBatch,
-    col_indices: &[usize],
-    row_idx: usize,
-) -> unbak_core::Result<Option<Vec<u8>>> {
-    let mut buf = Vec::with_capacity(col_indices.len().saturating_mul(12));
-    for &col_idx in col_indices {
-        let arr = batch.column(col_idx);
-        if arr.is_null(row_idx) {
-            return Ok(None);
-        }
-        encode_scalar(arr.as_ref(), row_idx, &mut buf)?;
+    if inner.active_spills > 0 {
+        return Ok(SpillAction::WaitForInFlight);
     }
-    Ok(Some(buf))
+
+    Ok(SpillAction::None)
 }
 
-fn encode_scalar(arr: &dyn Array, row_idx: usize, out: &mut Vec<u8>) -> unbak_core::Result<()> {
-    match arr.data_type() {
-        DataType::Int8 => {
-            let v = arr
+/// Typed Arrow array reference resolved once per [`RecordBatch`] so per-row canonical key encoding
+/// avoids dynamic `DataType` matching and `downcast_ref` calls.
+enum TypedKeyColumn<'a> {
+    Int8(&'a Int8Array),
+    Int16(&'a Int16Array),
+    Int32(&'a Int32Array),
+    Int64(&'a Int64Array),
+    UInt8(&'a UInt8Array),
+    UInt16(&'a UInt16Array),
+    UInt32(&'a UInt32Array),
+    UInt64(&'a UInt64Array),
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Binary(&'a BinaryArray),
+    LargeBinary(&'a LargeBinaryArray),
+    FixedSizeBinary(&'a FixedSizeBinaryArray),
+    Boolean(&'a BooleanArray),
+    Date32(&'a Date32Array),
+    Date64(&'a Date64Array),
+    Decimal128(&'a Decimal128Array),
+    Float32(&'a Float32Array),
+    Float64(&'a Float64Array),
+    TimestampSecond(&'a TimestampSecondArray),
+    TimestampMillisecond(&'a TimestampMillisecondArray),
+    TimestampMicrosecond(&'a TimestampMicrosecondArray),
+    TimestampNanosecond(&'a TimestampNanosecondArray),
+}
+
+impl<'a> TypedKeyColumn<'a> {
+    fn from_array(arr: &'a dyn Array) -> unbak_core::Result<Self> {
+        match arr.data_type() {
+            DataType::Int8 => arr
                 .as_any()
                 .downcast_ref::<Int8Array>()
-                .ok_or_else(|| Error::bug("expected Int8Array"))?
-                .value(row_idx);
-            out.push(1);
-            out.extend_from_slice(&i128::from(v).to_le_bytes());
-        }
-        DataType::Int16 => {
-            let v = arr
+                .map(Self::Int8)
+                .ok_or_else(|| Error::bug("expected Int8Array")),
+            DataType::Int16 => arr
                 .as_any()
                 .downcast_ref::<Int16Array>()
-                .ok_or_else(|| Error::bug("expected Int16Array"))?
-                .value(row_idx);
-            out.push(1);
-            out.extend_from_slice(&i128::from(v).to_le_bytes());
-        }
-        DataType::Int32 => {
-            let v = arr
+                .map(Self::Int16)
+                .ok_or_else(|| Error::bug("expected Int16Array")),
+            DataType::Int32 => arr
                 .as_any()
                 .downcast_ref::<Int32Array>()
-                .ok_or_else(|| Error::bug("expected Int32Array"))?
-                .value(row_idx);
-            out.push(1);
-            out.extend_from_slice(&i128::from(v).to_le_bytes());
-        }
-        DataType::Int64 => {
-            let v = arr
+                .map(Self::Int32)
+                .ok_or_else(|| Error::bug("expected Int32Array")),
+            DataType::Int64 => arr
                 .as_any()
                 .downcast_ref::<Int64Array>()
-                .ok_or_else(|| Error::bug("expected Int64Array"))?
-                .value(row_idx);
-            out.push(1);
-            out.extend_from_slice(&i128::from(v).to_le_bytes());
-        }
-        DataType::UInt8 => {
-            let v = arr
+                .map(Self::Int64)
+                .ok_or_else(|| Error::bug("expected Int64Array")),
+            DataType::UInt8 => arr
                 .as_any()
                 .downcast_ref::<UInt8Array>()
-                .ok_or_else(|| Error::bug("expected UInt8Array"))?
-                .value(row_idx);
-            out.push(2);
-            out.extend_from_slice(&u128::from(v).to_le_bytes());
-        }
-        DataType::UInt16 => {
-            let v = arr
+                .map(Self::UInt8)
+                .ok_or_else(|| Error::bug("expected UInt8Array")),
+            DataType::UInt16 => arr
                 .as_any()
                 .downcast_ref::<UInt16Array>()
-                .ok_or_else(|| Error::bug("expected UInt16Array"))?
-                .value(row_idx);
-            out.push(2);
-            out.extend_from_slice(&u128::from(v).to_le_bytes());
-        }
-        DataType::UInt32 => {
-            let v = arr
+                .map(Self::UInt16)
+                .ok_or_else(|| Error::bug("expected UInt16Array")),
+            DataType::UInt32 => arr
                 .as_any()
                 .downcast_ref::<UInt32Array>()
-                .ok_or_else(|| Error::bug("expected UInt32Array"))?
-                .value(row_idx);
-            out.push(2);
-            out.extend_from_slice(&u128::from(v).to_le_bytes());
-        }
-        DataType::UInt64 => {
-            let v = arr
+                .map(Self::UInt32)
+                .ok_or_else(|| Error::bug("expected UInt32Array")),
+            DataType::UInt64 => arr
                 .as_any()
                 .downcast_ref::<UInt64Array>()
-                .ok_or_else(|| Error::bug("expected UInt64Array"))?
-                .value(row_idx);
-            out.push(2);
-            out.extend_from_slice(&u128::from(v).to_le_bytes());
-        }
-        DataType::Utf8 => {
-            let s = arr
+                .map(Self::UInt64)
+                .ok_or_else(|| Error::bug("expected UInt64Array")),
+            DataType::Utf8 => arr
                 .as_any()
                 .downcast_ref::<StringArray>()
-                .ok_or_else(|| Error::bug("expected StringArray"))?
-                .value(row_idx)
-                .as_bytes();
-            let len =
-                u32::try_from(s.len()).map_err(|_| Error::data("subset_key", "key too long"))?;
-            out.push(3);
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(s);
-        }
-        DataType::LargeUtf8 => {
-            let s = arr
+                .map(Self::Utf8)
+                .ok_or_else(|| Error::bug("expected StringArray")),
+            DataType::LargeUtf8 => arr
                 .as_any()
                 .downcast_ref::<LargeStringArray>()
-                .ok_or_else(|| Error::bug("expected LargeStringArray"))?
-                .value(row_idx)
-                .as_bytes();
-            let len =
-                u32::try_from(s.len()).map_err(|_| Error::data("subset_key", "key too long"))?;
-            out.push(3);
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(s);
-        }
-        DataType::Binary => {
-            let b = arr
+                .map(Self::LargeUtf8)
+                .ok_or_else(|| Error::bug("expected LargeStringArray")),
+            DataType::Binary => arr
                 .as_any()
                 .downcast_ref::<BinaryArray>()
-                .ok_or_else(|| Error::bug("expected BinaryArray"))?
-                .value(row_idx);
-            let len =
-                u32::try_from(b.len()).map_err(|_| Error::data("subset_key", "key too long"))?;
-            out.push(4);
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(b);
-        }
-        DataType::LargeBinary => {
-            let b = arr
+                .map(Self::Binary)
+                .ok_or_else(|| Error::bug("expected BinaryArray")),
+            DataType::LargeBinary => arr
                 .as_any()
                 .downcast_ref::<LargeBinaryArray>()
-                .ok_or_else(|| Error::bug("expected LargeBinaryArray"))?
-                .value(row_idx);
-            let len =
-                u32::try_from(b.len()).map_err(|_| Error::data("subset_key", "key too long"))?;
-            out.push(4);
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(b);
-        }
-        DataType::FixedSizeBinary(_) => {
-            let b = arr
+                .map(Self::LargeBinary)
+                .ok_or_else(|| Error::bug("expected LargeBinaryArray")),
+            DataType::FixedSizeBinary(_) => arr
                 .as_any()
                 .downcast_ref::<FixedSizeBinaryArray>()
-                .ok_or_else(|| Error::bug("expected FixedSizeBinaryArray"))?
-                .value(row_idx);
-            let len =
-                u32::try_from(b.len()).map_err(|_| Error::data("subset_key", "key too long"))?;
-            out.push(4);
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(b);
-        }
-        DataType::Boolean => {
-            let v = arr
+                .map(Self::FixedSizeBinary)
+                .ok_or_else(|| Error::bug("expected FixedSizeBinaryArray")),
+            DataType::Boolean => arr
                 .as_any()
                 .downcast_ref::<BooleanArray>()
-                .ok_or_else(|| Error::bug("expected BooleanArray"))?
-                .value(row_idx);
-            out.push(5);
-            out.push(u8::from(v));
-        }
-        DataType::Date32 => {
-            let v = arr
+                .map(Self::Boolean)
+                .ok_or_else(|| Error::bug("expected BooleanArray")),
+            DataType::Date32 => arr
                 .as_any()
                 .downcast_ref::<Date32Array>()
-                .ok_or_else(|| Error::bug("expected Date32Array"))?
-                .value(row_idx);
-            out.push(6);
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        DataType::Date64 => {
-            let v = arr
+                .map(Self::Date32)
+                .ok_or_else(|| Error::bug("expected Date32Array")),
+            DataType::Date64 => arr
                 .as_any()
                 .downcast_ref::<Date64Array>()
-                .ok_or_else(|| Error::bug("expected Date64Array"))?
-                .value(row_idx);
-            out.push(7);
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        DataType::Decimal128(_, _) => {
-            let v = arr
+                .map(Self::Date64)
+                .ok_or_else(|| Error::bug("expected Date64Array")),
+            DataType::Decimal128(_, _) => arr
                 .as_any()
                 .downcast_ref::<Decimal128Array>()
-                .ok_or_else(|| Error::bug("expected Decimal128Array"))?
-                .value(row_idx);
-            out.push(8);
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        DataType::Float32 => {
-            let v = arr
+                .map(Self::Decimal128)
+                .ok_or_else(|| Error::bug("expected Decimal128Array")),
+            DataType::Float32 => arr
                 .as_any()
                 .downcast_ref::<Float32Array>()
-                .ok_or_else(|| Error::bug("expected Float32Array"))?
-                .value(row_idx);
-            out.push(9);
-            out.extend_from_slice(&v.to_bits().to_le_bytes());
-        }
-        DataType::Float64 => {
-            let v = arr
+                .map(Self::Float32)
+                .ok_or_else(|| Error::bug("expected Float32Array")),
+            DataType::Float64 => arr
                 .as_any()
                 .downcast_ref::<Float64Array>()
-                .ok_or_else(|| Error::bug("expected Float64Array"))?
-                .value(row_idx);
-            out.push(10);
-            out.extend_from_slice(&v.to_bits().to_le_bytes());
-        }
-        DataType::Timestamp(unit, _) => {
-            let v: i64 = match unit {
+                .map(Self::Float64)
+                .ok_or_else(|| Error::bug("expected Float64Array")),
+            DataType::Timestamp(unit, _) => match unit {
                 TimeUnit::Second => arr
                     .as_any()
                     .downcast_ref::<TimestampSecondArray>()
-                    .ok_or_else(|| Error::bug("expected TimestampSecondArray"))?
-                    .value(row_idx),
+                    .map(Self::TimestampSecond)
+                    .ok_or_else(|| Error::bug("expected TimestampSecondArray")),
                 TimeUnit::Millisecond => arr
                     .as_any()
                     .downcast_ref::<TimestampMillisecondArray>()
-                    .ok_or_else(|| Error::bug("expected TimestampMillisecondArray"))?
-                    .value(row_idx),
+                    .map(Self::TimestampMillisecond)
+                    .ok_or_else(|| Error::bug("expected TimestampMillisecondArray")),
                 TimeUnit::Microsecond => arr
                     .as_any()
                     .downcast_ref::<TimestampMicrosecondArray>()
-                    .ok_or_else(|| Error::bug("expected TimestampMicrosecondArray"))?
-                    .value(row_idx),
+                    .map(Self::TimestampMicrosecond)
+                    .ok_or_else(|| Error::bug("expected TimestampMicrosecondArray")),
                 TimeUnit::Nanosecond => arr
                     .as_any()
                     .downcast_ref::<TimestampNanosecondArray>()
-                    .ok_or_else(|| Error::bug("expected TimestampNanosecondArray"))?
-                    .value(row_idx),
-            };
-            out.push(11);
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        other => {
-            return Err(Error::data(
+                    .map(Self::TimestampNanosecond)
+                    .ok_or_else(|| Error::bug("expected TimestampNanosecondArray")),
+            },
+            other => Err(Error::data(
                 "subset_key",
                 format!("unsupported key column Arrow data type: {other:?}"),
-            ));
+            )),
         }
     }
-    Ok(())
+
+    #[inline]
+    fn is_null(&self, row_idx: usize) -> bool {
+        match self {
+            Self::Int8(a) => a.is_null(row_idx),
+            Self::Int16(a) => a.is_null(row_idx),
+            Self::Int32(a) => a.is_null(row_idx),
+            Self::Int64(a) => a.is_null(row_idx),
+            Self::UInt8(a) => a.is_null(row_idx),
+            Self::UInt16(a) => a.is_null(row_idx),
+            Self::UInt32(a) => a.is_null(row_idx),
+            Self::UInt64(a) => a.is_null(row_idx),
+            Self::Utf8(a) => a.is_null(row_idx),
+            Self::LargeUtf8(a) => a.is_null(row_idx),
+            Self::Binary(a) => a.is_null(row_idx),
+            Self::LargeBinary(a) => a.is_null(row_idx),
+            Self::FixedSizeBinary(a) => a.is_null(row_idx),
+            Self::Boolean(a) => a.is_null(row_idx),
+            Self::Date32(a) => a.is_null(row_idx),
+            Self::Date64(a) => a.is_null(row_idx),
+            Self::Decimal128(a) => a.is_null(row_idx),
+            Self::Float32(a) => a.is_null(row_idx),
+            Self::Float64(a) => a.is_null(row_idx),
+            Self::TimestampSecond(a) => a.is_null(row_idx),
+            Self::TimestampMillisecond(a) => a.is_null(row_idx),
+            Self::TimestampMicrosecond(a) => a.is_null(row_idx),
+            Self::TimestampNanosecond(a) => a.is_null(row_idx),
+        }
+    }
+
+    #[inline]
+    fn encode_value(&self, row_idx: usize, out: &mut Vec<u8>) -> unbak_core::Result<()> {
+        match self {
+            Self::Int8(a) => {
+                out.push(1);
+                out.extend_from_slice(&i128::from(a.value(row_idx)).to_le_bytes());
+            }
+            Self::Int16(a) => {
+                out.push(1);
+                out.extend_from_slice(&i128::from(a.value(row_idx)).to_le_bytes());
+            }
+            Self::Int32(a) => {
+                out.push(1);
+                out.extend_from_slice(&i128::from(a.value(row_idx)).to_le_bytes());
+            }
+            Self::Int64(a) => {
+                out.push(1);
+                out.extend_from_slice(&i128::from(a.value(row_idx)).to_le_bytes());
+            }
+            Self::UInt8(a) => {
+                out.push(2);
+                out.extend_from_slice(&u128::from(a.value(row_idx)).to_le_bytes());
+            }
+            Self::UInt16(a) => {
+                out.push(2);
+                out.extend_from_slice(&u128::from(a.value(row_idx)).to_le_bytes());
+            }
+            Self::UInt32(a) => {
+                out.push(2);
+                out.extend_from_slice(&u128::from(a.value(row_idx)).to_le_bytes());
+            }
+            Self::UInt64(a) => {
+                out.push(2);
+                out.extend_from_slice(&u128::from(a.value(row_idx)).to_le_bytes());
+            }
+            Self::Utf8(a) => {
+                let s = a.value(row_idx).as_bytes();
+                let len = u32::try_from(s.len())
+                    .map_err(|_| Error::data("subset_key", "key too long"))?;
+                out.push(3);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(s);
+            }
+            Self::LargeUtf8(a) => {
+                let s = a.value(row_idx).as_bytes();
+                let len = u32::try_from(s.len())
+                    .map_err(|_| Error::data("subset_key", "key too long"))?;
+                out.push(3);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(s);
+            }
+            Self::Binary(a) => {
+                let b = a.value(row_idx);
+                let len = u32::try_from(b.len())
+                    .map_err(|_| Error::data("subset_key", "key too long"))?;
+                out.push(4);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(b);
+            }
+            Self::LargeBinary(a) => {
+                let b = a.value(row_idx);
+                let len = u32::try_from(b.len())
+                    .map_err(|_| Error::data("subset_key", "key too long"))?;
+                out.push(4);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(b);
+            }
+            Self::FixedSizeBinary(a) => {
+                let b = a.value(row_idx);
+                let len = u32::try_from(b.len())
+                    .map_err(|_| Error::data("subset_key", "key too long"))?;
+                out.push(4);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(b);
+            }
+            Self::Boolean(a) => {
+                out.push(5);
+                out.push(u8::from(a.value(row_idx)));
+            }
+            Self::Date32(a) => {
+                out.push(6);
+                out.extend_from_slice(&a.value(row_idx).to_le_bytes());
+            }
+            Self::Date64(a) => {
+                out.push(7);
+                out.extend_from_slice(&a.value(row_idx).to_le_bytes());
+            }
+            Self::Decimal128(a) => {
+                out.push(8);
+                out.extend_from_slice(&a.value(row_idx).to_le_bytes());
+            }
+            Self::Float32(a) => {
+                out.push(9);
+                out.extend_from_slice(&a.value(row_idx).to_bits().to_le_bytes());
+            }
+            Self::Float64(a) => {
+                out.push(10);
+                out.extend_from_slice(&a.value(row_idx).to_bits().to_le_bytes());
+            }
+            Self::TimestampSecond(a) => {
+                out.push(11);
+                out.extend_from_slice(&a.value(row_idx).to_le_bytes());
+            }
+            Self::TimestampMillisecond(a) => {
+                out.push(11);
+                out.extend_from_slice(&a.value(row_idx).to_le_bytes());
+            }
+            Self::TimestampMicrosecond(a) => {
+                out.push(11);
+                out.extend_from_slice(&a.value(row_idx).to_le_bytes());
+            }
+            Self::TimestampNanosecond(a) => {
+                out.push(11);
+                out.extend_from_slice(&a.value(row_idx).to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Batch-level canonical key encoder resolved once per [`RecordBatch`] and writing into a
+/// caller-owned reusable scratch buffer.
+struct BatchKeyEncoder<'a> {
+    columns: Vec<TypedKeyColumn<'a>>,
+}
+
+impl<'a> BatchKeyEncoder<'a> {
+    fn try_new(batch: &'a RecordBatch, col_indices: &[usize]) -> unbak_core::Result<Self> {
+        let mut columns = Vec::with_capacity(col_indices.len());
+        for &col_idx in col_indices {
+            columns.push(TypedKeyColumn::from_array(batch.column(col_idx).as_ref())?);
+        }
+        Ok(Self { columns })
+    }
+
+    /// Encode the key tuple at `row_idx` into `out`, clearing `out` first.
+    /// Returns `Ok(false)` if any key column is `NULL` at `row_idx`.
+    #[inline]
+    fn encode_row_into(&self, row_idx: usize, out: &mut Vec<u8>) -> unbak_core::Result<bool> {
+        out.clear();
+        for col in &self.columns {
+            if col.is_null(row_idx) {
+                return Ok(false);
+            }
+            col.encode_value(row_idx, out)?;
+        }
+        Ok(true)
+    }
 }
 
 fn resolve_col_indices(schema: &SchemaRef, columns: &[String]) -> unbak_core::Result<Vec<usize>> {
@@ -1477,15 +1932,17 @@ fn export_kept_keys(
         return Ok(());
     }
     let schema = batch.schema();
+    let mut key_buf = Vec::new();
     for export in exports {
         let indices = resolve_col_indices(&schema, &export.id.columns)?;
-        let mut keys = Vec::with_capacity(batch.num_rows());
+        let encoder = BatchKeyEncoder::try_new(batch, &indices)?;
+        let mut digests = Vec::with_capacity(batch.num_rows());
         for row_idx in 0..batch.num_rows() {
-            if let Some(key) = encode_row_key(batch, &indices, row_idx)? {
-                keys.push(key);
+            if encoder.encode_row_into(row_idx, &mut key_buf)? {
+                digests.push(store.hash_key(&key_buf));
             }
         }
-        store.insert_batch(&export.id, keys)?;
+        store.insert_digests(&export.id, digests)?;
     }
     Ok(())
 }
@@ -1502,9 +1959,8 @@ fn filter_batch_by_vec(batch: &RecordBatch, keep: &[bool]) -> unbak_core::Result
 /// Deterministic root-table percentage sampling transform that records kept keys into
 /// [`KeptKeyStore`] before downstream de-identification strips hidden helper columns.
 pub struct RootSampleTransform {
-    table: TableId,
     sample_percent: u8,
-    seed_ref: String,
+    base_hasher: Sha256,
     key_columns: Vec<String>,
     root_predicate: Option<RowPredicate>,
     exclude_predicates: Vec<RowPredicate>,
@@ -1525,10 +1981,16 @@ impl RootSampleTransform {
         emit_key_sets: Vec<KeySetExport>,
         key_store: Arc<KeptKeyStore>,
     ) -> Self {
+        let mut base_hasher = Sha256::new();
+        base_hasher.update(b"unbak-subset-v1\0");
+        base_hasher.update(seed_ref.as_bytes());
+        base_hasher.update(b"\0");
+        base_hasher.update(table.to_string().as_bytes());
+        base_hasher.update(b"\0");
+
         Self {
-            table,
             sample_percent,
-            seed_ref,
+            base_hasher,
             key_columns,
             root_predicate,
             exclude_predicates,
@@ -1541,12 +2003,7 @@ impl RootSampleTransform {
         if self.sample_percent >= 100 {
             return true;
         }
-        let mut hasher = Sha256::new();
-        hasher.update(b"unbak-subset-v1\0");
-        hasher.update(self.seed_ref.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(self.table.to_string().as_bytes());
-        hasher.update(b"\0");
+        let mut hasher = self.base_hasher.clone();
         hasher.update(key_bytes);
         let digest = hasher.finalize();
         let mut prefix = [0_u8; 8];
@@ -1586,16 +2043,17 @@ impl Transform for RootSampleTransform {
         if self.sample_percent < 100 {
             let schema = batch.schema();
             let key_indices = resolve_col_indices(&schema, &self.key_columns)?;
+            let encoder = BatchKeyEncoder::try_new(&batch, &key_indices)?;
+            let mut key_buf = Vec::with_capacity(key_indices.len().saturating_mul(16));
             for (row_idx, slot) in keep.iter_mut().enumerate() {
                 if !*slot {
                     continue;
                 }
-                let encoded = encode_row_key(&batch, &key_indices, row_idx)?;
-                let Some(key_bytes) = encoded else {
+                if !encoder.encode_row_into(row_idx, &mut key_buf)? {
                     *slot = false;
                     continue;
-                };
-                if !self.row_in_sample(&key_bytes) {
+                }
+                if !self.row_in_sample(&key_buf) {
                     *slot = false;
                 }
             }
@@ -1666,35 +2124,96 @@ impl Transform for ForeignKeyFilterTransform {
         let mut keep = evaluate_exclusions(&batch, &self.exclude_predicates)?;
         let schema = batch.schema();
 
-        if !self.filters.is_empty() {
-            let mut fk_keep = match self.combine_mode {
-                FilterCombineMode::All => vec![true; n],
-                FilterCombineMode::Any => vec![false; n],
-            };
+        if !self.filters.is_empty() && keep.iter().any(|&b| b) {
+            let mut key_buf = Vec::new();
+            let mut query_rows: Vec<usize> = Vec::new();
+            let mut query_digests: Vec<Option<KeyDigest>> = Vec::new();
 
-            for filter in &self.filters {
-                let indices = resolve_col_indices(&schema, &filter.local_columns)?;
-                let mut encoded_keys = Vec::with_capacity(n);
-                for (row_idx, &kept) in keep.iter().enumerate() {
-                    if kept {
-                        encoded_keys.push(encode_row_key(&batch, &indices, row_idx)?);
-                    } else {
-                        encoded_keys.push(None);
+            match self.combine_mode {
+                FilterCombineMode::All => {
+                    for filter in &self.filters {
+                        let indices = resolve_col_indices(&schema, &filter.local_columns)?;
+                        let encoder = BatchKeyEncoder::try_new(&batch, &indices)?;
+                        query_rows.clear();
+                        query_digests.clear();
+
+                        for (row_idx, slot) in keep.iter_mut().enumerate() {
+                            if !*slot {
+                                continue;
+                            }
+                            if encoder.encode_row_into(row_idx, &mut key_buf)? {
+                                query_rows.push(row_idx);
+                                query_digests.push(Some(self.key_store.hash_key(&key_buf)));
+                            } else {
+                                *slot = false;
+                            }
+                        }
+
+                        if query_rows.is_empty() {
+                            break;
+                        }
+
+                        let matches = self
+                            .key_store
+                            .contains_digests(&filter.referenced_key_set, &query_digests)?;
+                        let mut any_remaining = false;
+                        for (&row_idx, matched) in query_rows.iter().zip(matches) {
+                            if matched {
+                                any_remaining = true;
+                            } else {
+                                keep[row_idx] = false;
+                            }
+                        }
+                        if !any_remaining {
+                            break;
+                        }
                     }
                 }
-                let matches = self
-                    .key_store
-                    .contains_batch(&filter.referenced_key_set, &encoded_keys)?;
-                for (slot, matched) in fk_keep.iter_mut().zip(matches) {
-                    match self.combine_mode {
-                        FilterCombineMode::All => *slot &= matched,
-                        FilterCombineMode::Any => *slot |= matched,
+                FilterCombineMode::Any => {
+                    let mut fk_keep = vec![false; n];
+                    for filter in &self.filters {
+                        let indices = resolve_col_indices(&schema, &filter.local_columns)?;
+                        let encoder = BatchKeyEncoder::try_new(&batch, &indices)?;
+                        query_rows.clear();
+                        query_digests.clear();
+                        let mut unresolved_count = 0usize;
+
+                        for row_idx in 0..n {
+                            if !keep[row_idx] || fk_keep[row_idx] {
+                                continue;
+                            }
+                            unresolved_count += 1;
+                            if encoder.encode_row_into(row_idx, &mut key_buf)? {
+                                query_rows.push(row_idx);
+                                query_digests.push(Some(self.key_store.hash_key(&key_buf)));
+                            }
+                        }
+
+                        if unresolved_count == 0 {
+                            break;
+                        }
+
+                        if !query_rows.is_empty() {
+                            let matches = self
+                                .key_store
+                                .contains_digests(&filter.referenced_key_set, &query_digests)?;
+                            let mut newly_matched = 0usize;
+                            for (&row_idx, matched) in query_rows.iter().zip(matches) {
+                                if matched {
+                                    fk_keep[row_idx] = true;
+                                    newly_matched += 1;
+                                }
+                            }
+                            if newly_matched == unresolved_count {
+                                break;
+                            }
+                        }
+                    }
+
+                    for (slot, fk_ok) in keep.iter_mut().zip(fk_keep) {
+                        *slot &= fk_ok;
                     }
                 }
-            }
-
-            for (slot, fk_ok) in keep.iter_mut().zip(fk_keep) {
-                *slot &= fk_ok;
             }
         }
 
@@ -3159,5 +3678,541 @@ mod tests {
             }
         }
         assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn typed_batch_encoder_and_prekeyed_hashers_match_reference_across_all_arrow_types() {
+        let fixed_bin = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            vec![Some([0xAA_u8, 0xBB, 0xCC, 0xDD].as_slice()), None].into_iter(),
+            4,
+        )
+        .expect("fixed_bin");
+        let dec = Decimal128Array::from(vec![Some(123_456_789_012_345_i128), None])
+            .with_precision_and_scale(18, 2)
+            .expect("decimal128");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("c_i8", DataType::Int8, true),
+            Field::new("c_i16", DataType::Int16, true),
+            Field::new("c_i32", DataType::Int32, true),
+            Field::new("c_i64", DataType::Int64, true),
+            Field::new("c_u8", DataType::UInt8, true),
+            Field::new("c_u16", DataType::UInt16, true),
+            Field::new("c_u32", DataType::UInt32, true),
+            Field::new("c_u64", DataType::UInt64, true),
+            Field::new("c_utf8", DataType::Utf8, true),
+            Field::new("c_lutf8", DataType::LargeUtf8, true),
+            Field::new("c_bin", DataType::Binary, true),
+            Field::new("c_lbin", DataType::LargeBinary, true),
+            Field::new("c_fsb", DataType::FixedSizeBinary(4), true),
+            Field::new("c_bool", DataType::Boolean, true),
+            Field::new("c_d32", DataType::Date32, true),
+            Field::new("c_d64", DataType::Date64, true),
+            Field::new("c_dec", DataType::Decimal128(18, 2), true),
+            Field::new("c_f32", DataType::Float32, true),
+            Field::new("c_f64", DataType::Float64, true),
+            Field::new("c_ts_s", DataType::Timestamp(TimeUnit::Second, None), true),
+            Field::new(
+                "c_ts_ms",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+            Field::new(
+                "c_ts_us",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                true,
+            ),
+            Field::new(
+                "c_ts_ns",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                true,
+            ),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int8Array::from(vec![Some(-42_i8), None])),
+                Arc::new(Int16Array::from(vec![Some(-1024_i16), None])),
+                Arc::new(Int32Array::from(vec![Some(-999_999_i32), None])),
+                Arc::new(Int64Array::from(vec![Some(i64::MIN + 7), None])),
+                Arc::new(UInt8Array::from(vec![Some(200_u8), None])),
+                Arc::new(UInt16Array::from(vec![Some(60_000_u16), None])),
+                Arc::new(UInt32Array::from(vec![Some(3_000_000_000_u32), None])),
+                Arc::new(UInt64Array::from(vec![Some(u64::MAX - 5), None])),
+                Arc::new(StringArray::from(vec![Some("alpha-utf8"), None])),
+                Arc::new(LargeStringArray::from(vec![Some("beta-large-utf8"), None])),
+                Arc::new(BinaryArray::from_opt_vec(vec![Some(b"\x00\x01\x02"), None])),
+                Arc::new(LargeBinaryArray::from_opt_vec(vec![
+                    Some(b"\xfe\xff"),
+                    None,
+                ])),
+                Arc::new(fixed_bin),
+                Arc::new(BooleanArray::from(vec![Some(true), None])),
+                Arc::new(Date32Array::from(vec![Some(19_500_i32), None])),
+                Arc::new(Date64Array::from(vec![Some(1_700_000_000_000_i64), None])),
+                Arc::new(dec),
+                Arc::new(Float32Array::from(vec![Some(3.25_f32), None])),
+                Arc::new(Float64Array::from(vec![Some(-123.625_f64), None])),
+                Arc::new(TimestampSecondArray::from(vec![Some(1_700_000_001), None])),
+                Arc::new(TimestampMillisecondArray::from(vec![
+                    Some(1_700_000_002_000),
+                    None,
+                ])),
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(1_700_000_003_000_000),
+                    None,
+                ])),
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    Some(1_700_000_004_000_000_000),
+                    None,
+                ])),
+            ],
+        )
+        .expect("all-types batch");
+
+        let mut expected = Vec::new();
+        // Signed ints (tag 1 + i128 LE)
+        for v in [
+            i128::from(-42_i8),
+            i128::from(-1024_i16),
+            i128::from(-999_999_i32),
+            i128::from(i64::MIN + 7),
+        ] {
+            expected.push(1);
+            expected.extend_from_slice(&v.to_le_bytes());
+        }
+        // Unsigned ints (tag 2 + u128 LE)
+        for v in [
+            u128::from(200_u8),
+            u128::from(60_000_u16),
+            u128::from(3_000_000_000_u32),
+            u128::from(u64::MAX - 5),
+        ] {
+            expected.push(2);
+            expected.extend_from_slice(&v.to_le_bytes());
+        }
+        // Utf8 / LargeUtf8 (tag 3 + u32 len LE + bytes)
+        for s in ["alpha-utf8", "beta-large-utf8"] {
+            expected.push(3);
+            expected.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            expected.extend_from_slice(s.as_bytes());
+        }
+        // Binary / LargeBinary / FixedSizeBinary (tag 4 + u32 len LE + bytes)
+        for b in [
+            b"\x00\x01\x02".as_slice(),
+            b"\xfe\xff".as_slice(),
+            [0xAA_u8, 0xBB, 0xCC, 0xDD].as_slice(),
+        ] {
+            expected.push(4);
+            expected.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            expected.extend_from_slice(b);
+        }
+        // Boolean (tag 5)
+        expected.push(5);
+        expected.push(1);
+        // Date32 (tag 6)
+        expected.push(6);
+        expected.extend_from_slice(&19_500_i32.to_le_bytes());
+        // Date64 (tag 7)
+        expected.push(7);
+        expected.extend_from_slice(&1_700_000_000_000_i64.to_le_bytes());
+        // Decimal128 (tag 8)
+        expected.push(8);
+        expected.extend_from_slice(&123_456_789_012_345_i128.to_le_bytes());
+        // Float32 (tag 9)
+        expected.push(9);
+        expected.extend_from_slice(&3.25_f32.to_bits().to_le_bytes());
+        // Float64 (tag 10)
+        expected.push(10);
+        expected.extend_from_slice(&(-123.625_f64).to_bits().to_le_bytes());
+        // Timestamps (tag 11 + i64 LE)
+        for ts in [
+            1_700_000_001_i64,
+            1_700_000_002_000_i64,
+            1_700_000_003_000_000_i64,
+            1_700_000_004_000_000_000_i64,
+        ] {
+            expected.push(11);
+            expected.extend_from_slice(&ts.to_le_bytes());
+        }
+
+        let all_indices: Vec<usize> = (0..batch.num_columns()).collect();
+        let encoder = BatchKeyEncoder::try_new(&batch, &all_indices).expect("encoder");
+        let mut scratch = Vec::new();
+        assert!(
+            encoder
+                .encode_row_into(0, &mut scratch)
+                .expect("encode row 0"),
+            "row 0 has no nulls"
+        );
+        assert_eq!(
+            scratch, expected,
+            "canonical key bytes must match reference"
+        );
+        assert!(
+            !encoder
+                .encode_row_into(1, &mut scratch)
+                .expect("encode row 1"),
+            "row 1 has nulls and must return false"
+        );
+
+        // Verify pre-keyed HmacSha256 midstate matches fresh KeyInit + domain update.
+        let key = [0x5A_u8; KEY_DIGEST_BYTES];
+        let mut base_mac = <HmacSha256 as KeyInit>::new_from_slice(&key).expect("hmac init");
+        base_mac.update(KEPT_KEY_HMAC_DOMAIN);
+        let mut cloned_mac = base_mac.clone();
+        cloned_mac.update(&expected);
+        let digest_from_midstate = cloned_mac.finalize().into_bytes();
+
+        let mut fresh_mac = <HmacSha256 as KeyInit>::new_from_slice(&key).expect("hmac init");
+        fresh_mac.update(KEPT_KEY_HMAC_DOMAIN);
+        fresh_mac.update(&expected);
+        let digest_from_fresh = fresh_mac.finalize().into_bytes();
+        assert_eq!(digest_from_midstate, digest_from_fresh);
+
+        // Verify RootSampleTransform pre-initialized Sha256 midstate matches fresh per-row hash.
+        let store = Arc::new(KeptKeyStore::in_temp_dir(4096).expect("store"));
+        let table = TableId::new("dbo", "parity_root");
+        let seed_ref = "seed-parity-v1".to_owned();
+        let transform = RootSampleTransform::new(
+            table.clone(),
+            37,
+            seed_ref.clone(),
+            vec!["id".to_owned()],
+            None,
+            Vec::new(),
+            Vec::new(),
+            store,
+        );
+        for i in 0..200_i64 {
+            let mut key_bytes = vec![1_u8];
+            key_bytes.extend_from_slice(&i128::from(i).to_le_bytes());
+
+            let mut ref_hasher = Sha256::new();
+            ref_hasher.update(b"unbak-subset-v1\0");
+            ref_hasher.update(seed_ref.as_bytes());
+            ref_hasher.update(b"\0");
+            ref_hasher.update(table.to_string().as_bytes());
+            ref_hasher.update(b"\0");
+            ref_hasher.update(&key_bytes);
+            let ref_digest = ref_hasher.finalize();
+            let mut prefix = [0_u8; 8];
+            prefix.copy_from_slice(&ref_digest[..8]);
+            let ref_keep = (u64::from_le_bytes(prefix) % 100) < 37;
+
+            assert_eq!(
+                transform.row_in_sample(&key_bytes),
+                ref_keep,
+                "RootSampleTransform midstate decision diverged at key {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn fk_filter_short_circuits_resolved_rows_and_exits_early_for_all_and_any() {
+        let store = Arc::new(KeptKeyStore::in_temp_dir(64 * 1024).expect("store"));
+        let ks_a = KeySetId {
+            source_table: TableId::new("dbo", "parent_a"),
+            columns: vec!["fk_a".to_owned()],
+        };
+        let ks_b = KeySetId {
+            source_table: TableId::new("dbo", "parent_b"),
+            columns: vec!["fk_b".to_owned()],
+        };
+        let ks_c = KeySetId {
+            source_table: TableId::new("dbo", "parent_c"),
+            columns: vec!["fk_c".to_owned()],
+        };
+
+        let encode_i64 = |v: i64| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(17);
+            buf.push(1);
+            buf.extend_from_slice(&i128::from(v).to_le_bytes());
+            buf
+        };
+
+        // Rows 0..100:
+        // - ks_a contains 0..20 (20 matches)
+        // - ks_b contains 0..5 and 20..30 (5 overlap with ks_a)
+        // - ks_c contains 0..2 and 30..40 (2 overlap with ks_a & ks_b)
+        store
+            .insert_batch(&ks_a, (0..20_i64).map(encode_i64).collect())
+            .expect("insert a");
+        store
+            .insert_batch(
+                &ks_b,
+                (0..5_i64).chain(20..30_i64).map(encode_i64).collect(),
+            )
+            .expect("insert b");
+        store
+            .insert_batch(
+                &ks_c,
+                (0..2_i64).chain(30..40_i64).map(encode_i64).collect(),
+            )
+            .expect("insert c");
+        store.seal_key_set(&ks_a).expect("seal a");
+        store.seal_key_set(&ks_b).expect("seal b");
+        store.seal_key_set(&ks_c).expect("seal c");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("fk_a", DataType::Int64, true),
+            Field::new("fk_b", DataType::Int64, true),
+            Field::new("fk_c", DataType::Int64, true),
+        ]));
+        let ids: Vec<i64> = (0..100).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids.clone())),
+                Arc::new(Int64Array::from(ids.clone())),
+                Arc::new(Int64Array::from(ids.clone())),
+                Arc::new(Int64Array::from(ids)),
+            ],
+        )
+        .expect("batch");
+
+        let filters = vec![
+            ForeignKeyFilter {
+                constraint_name: "fk_a".to_owned(),
+                local_columns: vec!["fk_a".to_owned()],
+                referenced_key_set: ks_a.clone(),
+            },
+            ForeignKeyFilter {
+                constraint_name: "fk_b".to_owned(),
+                local_columns: vec!["fk_b".to_owned()],
+                referenced_key_set: ks_b.clone(),
+            },
+            ForeignKeyFilter {
+                constraint_name: "fk_c".to_owned(),
+                local_columns: vec!["fk_c".to_owned()],
+                referenced_key_set: ks_c.clone(),
+            },
+        ];
+
+        // 1. FilterCombineMode::All partial short-circuit: 100 + 20 + 5 = 125 lookups (not 300).
+        store.lookup_batch_calls.store(0, Ordering::Relaxed);
+        store.lookup_key_count.store(0, Ordering::Relaxed);
+        let all_tx = ForeignKeyFilterTransform::new(
+            filters.clone(),
+            FilterCombineMode::All,
+            Vec::new(),
+            Vec::new(),
+            Arc::clone(&store),
+        );
+        let out_all = all_tx.apply(batch.clone()).expect("apply all");
+        assert_eq!(out_all.num_rows(), 2);
+        assert_eq!(store.lookup_batch_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            store.lookup_key_count.load(Ordering::Relaxed),
+            125,
+            "All mode must skip already-false rows in later filters"
+        );
+
+        // 2. FilterCombineMode::All early exit when filter 1 rejects every row.
+        let disjoint_ids: Vec<i64> = (1000..1100).collect();
+        let disjoint_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(disjoint_ids.clone())),
+                Arc::new(Int64Array::from(disjoint_ids.clone())),
+                Arc::new(Int64Array::from(disjoint_ids.clone())),
+                Arc::new(Int64Array::from(disjoint_ids)),
+            ],
+        )
+        .expect("disjoint batch");
+        store.lookup_batch_calls.store(0, Ordering::Relaxed);
+        store.lookup_key_count.store(0, Ordering::Relaxed);
+        let out_empty = all_tx.apply(disjoint_batch).expect("apply all empty");
+        assert_eq!(out_empty.num_rows(), 0);
+        assert_eq!(
+            store.lookup_batch_calls.load(Ordering::Relaxed),
+            1,
+            "All mode must exit the filter loop early when zero rows remain"
+        );
+        assert_eq!(store.lookup_key_count.load(Ordering::Relaxed), 100);
+
+        // 3. FilterCombineMode::Any partial short-circuit:
+        // Filter 1 checks 100 (matches 20), Filter 2 checks 80 (matches 10), Filter 3 checks 70.
+        // Total lookups = 100 + 80 + 70 = 250 (not 300), total kept = 20 + 10 + 10 = 40.
+        store.lookup_batch_calls.store(0, Ordering::Relaxed);
+        store.lookup_key_count.store(0, Ordering::Relaxed);
+        let any_tx = ForeignKeyFilterTransform::new(
+            filters,
+            FilterCombineMode::Any,
+            Vec::new(),
+            Vec::new(),
+            Arc::clone(&store),
+        );
+        let out_any = any_tx.apply(batch).expect("apply any");
+        assert_eq!(out_any.num_rows(), 40);
+        assert_eq!(store.lookup_batch_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            store.lookup_key_count.load(Ordering::Relaxed),
+            250,
+            "Any mode must skip already-true rows in later filters"
+        );
+
+        // 4. FilterCombineMode::Any early exit when filter 1 matches every row.
+        let all_match_ids: Vec<i64> = (0..20).collect();
+        let all_match_batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(all_match_ids.clone())),
+                Arc::new(Int64Array::from(all_match_ids.clone())),
+                Arc::new(Int64Array::from(all_match_ids.clone())),
+                Arc::new(Int64Array::from(all_match_ids)),
+            ],
+        )
+        .expect("all_match batch");
+        store.lookup_batch_calls.store(0, Ordering::Relaxed);
+        store.lookup_key_count.store(0, Ordering::Relaxed);
+        let out_all_match = any_tx.apply(all_match_batch).expect("apply any all match");
+        assert_eq!(out_all_match.num_rows(), 20);
+        assert_eq!(
+            store.lookup_batch_calls.load(Ordering::Relaxed),
+            1,
+            "Any mode must exit the filter loop early when every kept row already matched"
+        );
+        assert_eq!(store.lookup_key_count.load(Ordering::Relaxed), 20);
+    }
+
+    #[test]
+    fn insert_batch_acquires_byte_budget_in_chunks_not_per_key() {
+        let store = KeptKeyStore::in_temp_dir(64 * 1024).expect("store");
+        let ks = KeySetId {
+            source_table: TableId::new("dbo", "chunk_budget"),
+            columns: vec!["id".to_owned()],
+        };
+        let keys: Vec<Vec<u8>> = (0..1_000_u32)
+            .map(|i| format!("CHUNK-{i:06}").into_bytes())
+            .collect();
+        store.insert_batch(&ks, keys).expect("insert 1000");
+        assert_eq!(
+            store.budget_acquire_calls.load(Ordering::Relaxed),
+            1,
+            "1000 keys within a 64 KiB budget must perform exactly 1 chunked try_acquire call"
+        );
+
+        // Tight 4 KiB budget (128 keys/chunk -> 8 chunks for 1000 keys): must acquire per chunk,
+        // never per key.
+        let tight_store = KeptKeyStore::in_temp_dir(4096).expect("tight store");
+        let keys2: Vec<Vec<u8>> = (0..1_000_u32)
+            .map(|i| format!("TIGHT-{i:06}").into_bytes())
+            .collect();
+        tight_store
+            .insert_batch(&ks, keys2)
+            .expect("insert 1000 tight");
+        let calls = tight_store.budget_acquire_calls.load(Ordering::Relaxed);
+        assert!(
+            calls <= 16,
+            "expected chunked ByteBudget acquisition (<= 16 calls for 1000 keys in 4 KiB), got {calls}"
+        );
+        assert!(tight_store.spill_count() >= 7);
+    }
+
+    #[test]
+    fn concurrent_inserts_reads_and_seals_under_tight_budget_preserve_all_keys_and_permits() {
+        let budget = Arc::new(ByteBudget::new(256).expect("256B budget"));
+        let spill_dir: PathBuf;
+        {
+            let store = Arc::new(
+                KeptKeyStore::with_budget(Arc::clone(&budget), std::env::temp_dir())
+                    .expect("store"),
+            );
+            spill_dir = store.spill_dir().expect("spill_dir");
+            let key_sets: Vec<KeySetId> = (0..4)
+                .map(|w| KeySetId {
+                    source_table: TableId::new("dbo", format!("concurrent_spill_{w}")),
+                    columns: vec!["id".to_owned()],
+                })
+                .collect();
+            let writers_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+            std::thread::scope(|s| {
+                // 4 concurrent writers inserting 256 keys each under a 256B (8-key) budget.
+                for (w, ks) in key_sets.iter().enumerate() {
+                    let store = Arc::clone(&store);
+                    let budget = Arc::clone(&budget);
+                    s.spawn(move || {
+                        for chunk in 0..16_u32 {
+                            let batch: Vec<Vec<u8>> = (0..16_u32)
+                                .map(|i| format!("W{w}-K{:04}", chunk * 16 + i).into_bytes())
+                                .collect();
+                            store.insert_batch(ks, batch).expect("concurrent insert");
+                            assert!(
+                                budget.stats().in_use <= 256,
+                                "ByteBudget exceeded during concurrent spills"
+                            );
+                        }
+                    });
+                }
+
+                // 2 concurrent readers probing active buckets while spills happen outside the lock.
+                for r in 0..2 {
+                    let store = Arc::clone(&store);
+                    let key_sets = key_sets.clone();
+                    let writers_done = Arc::clone(&writers_done);
+                    s.spawn(move || {
+                        let probe = vec![
+                            Some(format!("W{r}-K0000").into_bytes()),
+                            Some(format!("W{r}-K0127").into_bytes()),
+                            Some(b"ABSENT-KEY".to_vec()),
+                            None,
+                        ];
+                        for _ in 0..32 {
+                            let hits = store
+                                .contains_batch(&key_sets[r], &probe)
+                                .expect("concurrent contains_batch");
+                            assert!(!hits[2]);
+                            assert!(!hits[3]);
+                            if writers_done.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            writers_done.store(true, Ordering::Relaxed);
+            assert!(store.spill_count() > 0);
+
+            // Seal all 4 key sets concurrently, including duplicate seal calls on the same key set.
+            std::thread::scope(|s| {
+                for ks in &key_sets {
+                    for _ in 0..2 {
+                        let store = Arc::clone(&store);
+                        s.spawn(move || {
+                            store.seal_key_set(ks).expect("concurrent seal_key_set");
+                        });
+                    }
+                }
+            });
+
+            // Verify zero lost keys across all 4 sealed buckets.
+            for (w, ks) in key_sets.iter().enumerate() {
+                let mut queries: Vec<Option<Vec<u8>>> = (0..256_u32)
+                    .map(|k| Some(format!("W{w}-K{k:04}").into_bytes()))
+                    .collect();
+                queries.push(Some(format!("W{w}-MISSING").into_bytes()));
+                queries.push(None);
+                let hits = store
+                    .contains_batch(ks, &queries)
+                    .expect("post-seal contains_batch");
+                assert!(
+                    hits[..256].iter().all(|&b| b),
+                    "lost key in bucket {w} after concurrent spills and seal"
+                );
+                assert!(!hits[256]);
+                assert!(!hits[257]);
+            }
+        }
+
+        assert!(!spill_dir.exists(), "spill_dir must be cleaned up on drop");
+        assert_eq!(
+            budget.stats().in_use,
+            0,
+            "zero ByteBudget permits may leak after concurrent spills and seals"
+        );
     }
 }
