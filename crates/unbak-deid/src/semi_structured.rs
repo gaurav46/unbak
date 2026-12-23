@@ -240,6 +240,12 @@ struct RowTransformCtx<'a> {
     entity_links: Option<&'a EntityLinkMap>,
 }
 
+enum DocumentMaskOutcome {
+    Masked(String),
+    Dropped,
+    ParseError,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mask_string_array<O: OffsetSizeTrait>(
     column: &str,
@@ -292,8 +298,9 @@ fn mask_string_array<O: OffsetSizeTrait>(
         };
 
         match masked {
-            Ok(Ok(serialized)) => builder.append_value(&serialized),
-            Ok(Err(())) => match on_parse_error {
+            Ok(DocumentMaskOutcome::Masked(serialized)) => builder.append_value(&serialized),
+            Ok(DocumentMaskOutcome::Dropped) => builder.append_null(),
+            Ok(DocumentMaskOutcome::ParseError) => match on_parse_error {
                 ParseErrorFallback::Null => builder.append_null(),
                 ParseErrorFallback::Redact => builder.append_value(redact_str(raw, '*', 0)),
                 ParseErrorFallback::FailRun => {
@@ -529,16 +536,17 @@ fn cast_leaf_str(raw: &str, target: &LogicalType) -> String {
 // JSON masking
 // ---------------------------------------------------------------------------
 
-/// Mask a JSON document string. Outer `Err` is a fatal de-id error (e.g. missing key or traversal
-/// budget exceeded); inner `Err(())` indicates malformed JSON triggering `on_parse_error`.
+/// Mask a JSON document string. `Err` is a fatal de-id error (e.g. missing key or traversal budget
+/// exceeded); `Ok(DocumentMaskOutcome::ParseError)` indicates malformed JSON triggering
+/// `on_parse_error`.
 fn mask_json_document(
     raw: &str,
     compiled_rules: &[CompiledPath<'_>],
     ctx: &RowTransformCtx<'_>,
     budget: &mut TraversalBudget,
-) -> Result<std::result::Result<String, ()>> {
+) -> Result<DocumentMaskOutcome> {
     let Ok(mut doc) = serde_json::from_str::<Value>(raw) else {
-        return Ok(Err(()));
+        return Ok(DocumentMaskOutcome::ParseError);
     };
 
     for compiled in compiled_rules {
@@ -548,8 +556,8 @@ fn mask_json_document(
     }
 
     match serde_json::to_string(&doc) {
-        Ok(serialized) => Ok(Ok(serialized)),
-        Err(_) => Ok(Err(())),
+        Ok(serialized) => Ok(DocumentMaskOutcome::Masked(serialized)),
+        Err(_) => Ok(DocumentMaskOutcome::ParseError),
     }
 }
 
@@ -811,18 +819,23 @@ fn mask_xml_document(
     compiled_rules: &[CompiledPath<'_>],
     ctx: &RowTransformCtx<'_>,
     budget: &mut TraversalBudget,
-) -> Result<std::result::Result<String, ()>> {
+) -> Result<DocumentMaskOutcome> {
     let Ok(mut doc) = parse_xml_document(raw) else {
-        return Ok(Err(()));
+        return Ok(DocumentMaskOutcome::ParseError);
     };
 
     for compiled in compiled_rules {
-        if let CompiledPath::Xml(xpath, rule) = compiled {
-            apply_xpath_to_root(&mut doc.root, xpath.steps(), rule, ctx, budget)?;
+        if let CompiledPath::Xml(xpath, rule) = compiled
+            && apply_xpath_to_root(&mut doc.root, xpath.steps(), rule, ctx, budget)?
+        {
+            return Ok(DocumentMaskOutcome::Dropped);
         }
     }
 
-    Ok(Ok(serialize_xml_document(&doc, raw.len())))
+    Ok(DocumentMaskOutcome::Masked(serialize_xml_document(
+        &doc,
+        raw.len(),
+    )))
 }
 
 struct XmlParser<'a> {
@@ -1153,17 +1166,19 @@ fn element_matches_predicate(
     }
 }
 
+/// Apply an `XPath` rule starting at the XML document root. Returns `true` if the root element
+/// itself should be dropped (emitting SQL `NULL` for the document).
 fn apply_xpath_to_root(
     root: &mut XmlElement,
     steps: &[XPathStep],
     rule: &ColumnRule,
     ctx: &RowTransformCtx<'_>,
     budget: &mut TraversalBudget,
-) -> Result<()> {
+) -> Result<bool> {
     budget.consume_step(ctx.column)?;
 
     let Some((first, rest)) = steps.split_first() else {
-        return Ok(());
+        return Ok(false);
     };
 
     match first.axis {
@@ -1172,10 +1187,9 @@ fn apply_xpath_to_root(
                 && element_matches_predicate(root, first.predicate.as_ref(), 1)
             {
                 if rest.is_empty() {
-                    let _ = mutate_xml_element_leaf(root, rule, ctx)?;
-                } else {
-                    apply_xpath_children(root, rest, rule, ctx, budget)?;
+                    return mutate_xml_element_leaf(root, rule, ctx);
                 }
+                apply_xpath_children(root, rest, rule, ctx, budget)?;
             }
         }
         XPathAxis::Descendant => {
@@ -1183,7 +1197,9 @@ fn apply_xpath_to_root(
                 && element_matches_predicate(root, first.predicate.as_ref(), 1)
             {
                 if rest.is_empty() {
-                    let _ = mutate_xml_element_leaf(root, rule, ctx)?;
+                    if mutate_xml_element_leaf(root, rule, ctx)? {
+                        return Ok(true);
+                    }
                 } else {
                     apply_xpath_children(root, rest, rule, ctx, budget)?;
                 }
@@ -1191,7 +1207,7 @@ fn apply_xpath_to_root(
             apply_xpath_descendants(root, steps, rule, ctx, budget)?;
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn apply_xpath_children(
@@ -1231,7 +1247,11 @@ fn apply_xpath_children(
             return Ok(());
         }
         XPathNodeTest::Text => {
-            let _ = mutate_xml_element_leaf(parent, rule, ctx)?;
+            if mutate_xml_element_leaf(parent, rule, ctx)? {
+                parent
+                    .children
+                    .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
+            }
             if first.axis == XPathAxis::Descendant {
                 for child in &mut parent.children {
                     if let XmlNode::Element(elem) = child {
@@ -1610,7 +1630,6 @@ mod tests {
         assert!(!msg.contains("84920194"));
     }
 
-    #[test]
     #[test]
     fn xml_mask_drop_on_child_and_descendant_axes_and_positional_predicates() {
         let xml = concat!(
@@ -2011,5 +2030,116 @@ mod tests {
         let msg_x = err_x.to_string();
         assert!(msg_x.contains("clinical_xml"));
         assert!(!msg_x.contains("SECRET_XML_VALUE"));
+    }
+
+    fn mask_xml_single(
+        xml: &str,
+        rules: &[PathMaskRule],
+        fallback: ParseErrorFallback,
+    ) -> Option<String> {
+        let arr = StringArray::from(vec![Some(xml)]);
+        let out = mask_semi_structured_array(
+            "clinical_xml",
+            &arr,
+            SemiStructuredFormat::Xml,
+            rules,
+            fallback,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("xml_mask succeeds");
+        let out_str = out.as_any().downcast_ref::<StringArray>().expect("utf8");
+        (!out_str.is_null(0)).then(|| out_str.value(0).to_owned())
+    }
+
+    #[test]
+    fn xml_mask_drop_text_paths_removes_text_and_cdata_preserving_siblings() {
+        let xml = r#"<record><patient id="42"><ssn type="us">123-45-6789</ssn><note kind="mixed">secret-prefix<tag>keep</tag>secret-suffix</note></patient><diagnosis>J06.9</diagnosis></record>"#;
+
+        // Direct child text() path
+        let direct_rules = vec![PathMaskRule {
+            path: "/record/patient/ssn/text()".to_owned(),
+            rule: Box::new(ColumnRule::Drop),
+        }];
+        let rendered_direct = mask_xml_single(xml, &direct_rules, ParseErrorFallback::Null)
+            .expect("direct text() drop produces xml");
+        assert!(!rendered_direct.contains("123-45-6789"));
+        assert!(rendered_direct.contains(r#"<ssn type="us"></ssn>"#));
+        assert!(rendered_direct.contains("<diagnosis>J06.9</diagnosis>"));
+        assert!(parse_xml_document(&rendered_direct).is_ok());
+
+        // Descendant //ssn/text() path
+        let desc_rules = vec![PathMaskRule {
+            path: "//ssn/text()".to_owned(),
+            rule: Box::new(ColumnRule::Drop),
+        }];
+        let rendered_desc = mask_xml_single(xml, &desc_rules, ParseErrorFallback::Null)
+            .expect("descendant text() drop produces xml");
+        assert!(!rendered_desc.contains("123-45-6789"));
+        assert!(rendered_desc.contains(r#"<ssn type="us"></ssn>"#));
+        assert!(parse_xml_document(&rendered_desc).is_ok());
+
+        // Mixed-content element: drop text() removes leaf text while preserving attributes and child elements
+        let mixed_rules = vec![PathMaskRule {
+            path: "/record/patient/note/text()".to_owned(),
+            rule: Box::new(ColumnRule::Drop),
+        }];
+        let rendered_mixed = mask_xml_single(xml, &mixed_rules, ParseErrorFallback::Null)
+            .expect("mixed content text() drop produces xml");
+        assert!(!rendered_mixed.contains("secret-prefix"));
+        assert!(!rendered_mixed.contains("secret-suffix"));
+        assert!(rendered_mixed.contains(r#"<note kind="mixed"><tag>keep</tag></note>"#));
+        assert!(parse_xml_document(&rendered_mixed).is_ok());
+
+        // CDATA-wrapped text must also be dropped by text() drop rules
+        let cdata_xml = "<record><patient><ssn><![CDATA[123-45-6789]]></ssn></patient></record>";
+        let rendered_cdata = mask_xml_single(cdata_xml, &direct_rules, ParseErrorFallback::Null)
+            .expect("CDATA text() drop produces xml");
+        assert!(!rendered_cdata.contains("123-45-6789"));
+        assert!(!rendered_cdata.contains("CDATA"));
+        assert!(rendered_cdata.contains("<ssn></ssn>"));
+        assert!(parse_xml_document(&rendered_cdata).is_ok());
+    }
+
+    #[test]
+    fn xml_mask_drop_root_path_emits_null_and_short_circuits() {
+        let xml = "<record><patient><ssn>123-45-6789</ssn></patient></record>";
+
+        // Direct child root drop: /record
+        let root_rules = vec![
+            PathMaskRule {
+                path: "/record".to_owned(),
+                rule: Box::new(ColumnRule::Drop),
+            },
+            // Subsequent rule references a non-existent key; short-circuiting on root drop must
+            // stop before evaluating it.
+            PathMaskRule {
+                path: "/record/patient/ssn".to_owned(),
+                rule: Box::new(ColumnRule::Tokenize {
+                    key_ref: "missing-key".to_owned(),
+                    format_preserving: false,
+                }),
+            },
+        ];
+        assert!(mask_xml_single(xml, &root_rules, ParseErrorFallback::FailRun).is_none());
+
+        // Descendant root drop: //record
+        let desc_root_rules = vec![PathMaskRule {
+            path: "//record".to_owned(),
+            rule: Box::new(ColumnRule::Drop),
+        }];
+        assert!(mask_xml_single(xml, &desc_root_rules, ParseErrorFallback::Null).is_none());
+
+        // Non-matching root drop leaves document intact
+        let non_matching_rules = vec![PathMaskRule {
+            path: "/other".to_owned(),
+            rule: Box::new(ColumnRule::Drop),
+        }];
+        let rendered = mask_xml_single(xml, &non_matching_rules, ParseErrorFallback::Null)
+            .expect("non-matching root drop preserves xml");
+        assert_eq!(rendered, xml);
     }
 }
