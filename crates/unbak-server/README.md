@@ -171,16 +171,22 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - Authenticated admin password mutations (`POST /api/users`, `POST /api/users/{id}/reset-password`)
     wait asynchronously for an Argon2id permit with reserved headroom so unauthenticated login bursts
     cannot starve administrative operations, `/healthz`, or worker lease endpoints.
-- **Lower-environment validation:** `validate_policy_definition_with_catalog`,
+- **Lower-environment & policy validation:** `validate_policy_definition_with_catalog`,
   `is_lower_env_action_forbidden`, and `PolicyCompiler::compile_preview` (used by
   `POST /api/policies/{id}/preview`) require every selected column in a `lower-env` policy to carry a
   classification, treat reviewed catalog classifications as authoritative (rejecting conflicting
   caller-supplied labels), and forbid `keep`, `cast`, and `generalize` on `phi.direct` and
   `free_text_possible_phi` columns as well as `keep`, `cast`, `redact`, and `generalize` on
-  `secret` columns — both on base column rules and in row-rule `column_overrides`.
+  `secret` columns — both on base column rules and in row-rule `column_overrides`. Policy validation
+  also enforces `json_mask` / `xml_mask` `path_rules` and `on_parse_error` bounds (including
+  lower-env restrictions and rejecting `json_mask`/`xml_mask` inside row-rule overrides),
+  intra-table `fake` `link_group` consistency (matching `key_name` and effective `entity_type`), and
+  subsetting `virtual_foreign_keys` integrity (unique edge names, selected child/parent tables, and
+  equal-length non-empty column lists).
 - **Stateless column transform previews (`POST /api/policies/{id}/preview`):** executes real
-  `unbak-deid` transforms (`tokenize_array`, `date_shift_array`, `fake_array`, `redact_array`,
-  `generalize_array`, `null_array`, `cast_array`) on `tokio::task::spawn_blocking` with
+  `unbak-deid` transforms (`tokenize_array`, `date_shift_array`, `fake_array_with_link_group`,
+  `redact_array`, `generalize_array`, `null_array`, `cast_array`, `mask_semi_structured_array`) on
+  `tokio::task::spawn_blocking` with
   deterministic ephemeral keys derived via `unbak-keys` (never touching production key material) over
   cached `masked_samples` (capped at 10 values per column, 64 columns per request, 128 KiB request
   body, and deterministic type-matched synthetic fallback when a column has no suggestion). Enforces
@@ -199,9 +205,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `POST /api/transform-presets`, `PATCH /api/transform-presets/{id}`, and
   `DELETE /api/transform-presets/{id}` (`policies:author`) create, update, and delete presets and
   emit realtime events. Presets carry typed `TransformParams` fields scoped by transform action:
-  `redact` (`mask_char`, `keep_last`), `tokenize` (`format_preserving`), `fake` (`kind`),
-  `date_shift` (`max_days`, `generalize_over_89`), `generalize` (`mode`), and `cast`
-  (`target_type`).
+  `redact` (`mask_char`, `keep_last`), `tokenize` (`format_preserving`), `fake` (`kind`,
+  `link_group`), `date_shift` (`max_days`, `generalize_over_89`), `generalize` (`mode`), `cast`
+  (`target_type`), and `json_mask` / `xml_mask` (`path_rules`, `on_parse_error`).
 - **Policy-binding validation:** `validate_policy_bindings` requires pipeline `connection_id`,
   `sink_id`, and `target_mode` to match the bound policy.
 - **Lineage edge deduplication:** lineage edges are deduplicated per run on
