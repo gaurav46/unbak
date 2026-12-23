@@ -795,6 +795,7 @@ describe('permission-aware landing and zero-403 catalog gating', () => {
     const catalogEndpoints = [
       `${API_BASE}/connections`,
       `${API_BASE}/connections/overview`,
+      `${API_BASE}/governance/readiness`,
       `${API_BASE}/sinks`,
       `${API_BASE}/policies`,
       `${API_BASE}/pipelines`,

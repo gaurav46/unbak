@@ -1149,6 +1149,15 @@ pub struct ConnectionOverview {
     pub discovery_jobs: Vec<DiscoveryJob>,
 }
 
+/// Lightweight O(1) workspace readiness flags for the governance workflow bar.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GovernanceReadiness {
+    /// `true` if at least one source connection is registered in the workspace.
+    pub has_connections: bool,
+    /// `true` if at least one source snapshot has been discovered in the workspace.
+    pub has_snapshots: bool,
+}
+
 /// Helper deserializer distinguishing omitted JSON fields (`None`), explicit `null`
 /// (`Some(None)`), and explicit values (`Some(Some(v))`).
 fn deserialize_double_option<'de, T, D>(

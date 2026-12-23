@@ -2953,6 +2953,13 @@ export const handlers: HttpHandler[] = [
         .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id)),
     }));
   }),
+  route('get', '/governance/readiness', ({ caller }) => {
+    requirePermission(caller, 'catalog:read');
+    return {
+      has_connections: state.connections.length > 0,
+      has_snapshots: state.snapshots.length > 0,
+    };
+  }),
   route('get', '/connections/credential-keys', ({ caller }) => {
     requireAnyPermission(caller, ['connections:manage', 'keys:read']);
     return state.secrets.filter((secret) => ALLOWED_CREDENTIAL_SECRET_PURPOSES.has(secret.purpose));
