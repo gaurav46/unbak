@@ -511,11 +511,10 @@ export function TransformPresetDrawer({
       initialFocusRef={closeButtonRef}
       returnFocusRef={returnFocusRef}
       preventClose={Boolean(presetFormMode) || effectiveConfirmingDelete}
+      dialogTestId="transform-preset-drawer"
       backdropClassName="fixed inset-0 z-50 flex justify-end bg-slate-900/25"
       className="flex h-full w-full max-w-[360px] flex-col border-l border-slate-200 bg-white shadow-2xl"
-    >
-      <div data-testid="transform-preset-drawer" className="flex min-h-0 flex-1 flex-col">
-        {/* Header */}
+      header={
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <div className="min-w-0">
             <p
@@ -545,723 +544,10 @@ export function TransformPresetDrawer({
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
-
-        {/* Scrollable Body */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
-          {/* Workspace Preset */}
-          <div className="space-y-1.5">
-            <label htmlFor={presetSelectId} className="block text-xs font-medium text-slate-700">
-              Workspace preset
-            </label>
-            <div className="flex items-center gap-2">
-              <Select
-                ref={presetSelectRef}
-                id={presetSelectId}
-                disabled={!editable}
-                value={columnRule.preset_id ?? ''}
-                onChange={(e) => handlePresetChange(e.target.value)}
-                className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-xs"
-              >
-                <option value="">Custom / no preset</option>
-                <TransformPresetOptions presets={presets} />
-              </Select>
-              {canAuthor && editable && (
-                <OutlinedButton
-                  ref={savePresetButtonRef}
-                  type="button"
-                  onClick={openSavePresetForm}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap"
-                >
-                  <BookmarkPlus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  Save as preset
-                </OutlinedButton>
-              )}
-            </div>
-
-            {activePreset && (
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-slate-600">
-                <span className="min-w-0 flex-1 truncate" title={activePreset.description}>
-                  {activePreset.built_in ? 'Built-in preset' : 'Custom preset'}
-                  {activePreset.description ? ` · ${activePreset.description}` : ''}
-                </span>
-                {canAuthor && editable && !activePreset.built_in && (
-                  <>
-                    <button
-                      ref={editPresetButtonRef}
-                      type="button"
-                      aria-label={`Edit preset ${activePreset.name}`}
-                      disabled={effectiveConfirmingDelete || deletePreset.isPending}
-                      onClick={openEditPresetForm}
-                      className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
-                    >
-                      <Pencil className="h-3 w-3" aria-hidden="true" />
-                      Edit
-                    </button>
-                    <InlineConfirmAction
-                      confirming={effectiveConfirmingDelete}
-                      onConfirmingChange={(next) => {
-                        setPresetError(null);
-                        if (next) {
-                          setPresetFormMode(null);
-                        }
-                        setIsConfirmingDelete(next);
-                      }}
-                      triggerLabel="Delete"
-                      triggerIcon={<Trash2 className="h-3 w-3" aria-hidden="true" />}
-                      triggerDisabled={deletePreset.isPending}
-                      confirmLabel="Confirm delete"
-                      confirmPendingLabel="Deleting…"
-                      cancelLabel="Cancel"
-                      confirmGroupLabel={`Confirm delete preset ${activePreset.name}`}
-                      confirmSummary={
-                        <span className="min-w-0 text-[11px] leading-tight text-rose-900">
-                          Removes preset across workspace
-                        </span>
-                      }
-                      pending={deletePreset.isPending}
-                      onConfirm={handleDeleteActivePreset}
-                      fallbackFocusRef={presetSelectRef}
-                      triggerClassName="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
-                      confirmGroupClassName="order-last basis-full w-full rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 flex flex-wrap items-center justify-between gap-2"
-                      confirmClassName="rounded-full bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
-                      cancelClassName="rounded-full border border-outline bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                    />
-                  </>
-                )}
-              </div>
-            )}
-
-            {presetError && !presetFormMode && (
-              <p role="alert" className="text-xs text-rose-700">
-                {presetError}
-              </p>
-            )}
-
-            {/* Inline Save / Edit Preset Form */}
-            {presetFormMode && (
-              <form
-                onSubmit={(e) => void handlePresetFormSubmit(e)}
-                data-testid="preset-save-form"
-                className="mt-2 rounded-lg border border-indigo-200 bg-indigo-50/50 p-3 space-y-2"
-              >
-                <p className="text-xs font-semibold text-indigo-950">
-                  {presetFormMode === 'edit' ? 'Update custom preset' : 'Save as workspace preset'}
-                </p>
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-slate-700">
-                    Preset name
-                    <TextInput
-                      value={presetName}
-                      onChange={(e) => setPresetName(e.target.value)}
-                      placeholder="e.g., Clinical DOB ±60d"
-                      className="mt-0.5 w-full rounded-md px-2 py-1 text-xs"
-                    />
-                  </label>
-                </div>
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-slate-700">
-                    Description (optional)
-                    <TextInput
-                      value={presetDescription}
-                      onChange={(e) => setPresetDescription(e.target.value)}
-                      placeholder="Short governance note"
-                      className="mt-0.5 w-full rounded-md px-2 py-1 text-xs"
-                    />
-                  </label>
-                </div>
-                {presetError && (
-                  <p role="alert" className="text-xs text-rose-700">
-                    {presetError}
-                  </p>
-                )}
-                <div className="flex items-center justify-end gap-2 pt-1">
-                  <OutlinedButton
-                    type="button"
-                    onClick={() => {
-                      const target =
-                        presetFormMode === 'edit'
-                          ? (editPresetButtonRef.current ?? closeButtonRef.current)
-                          : (savePresetButtonRef.current ?? closeButtonRef.current);
-                      setPresetFormMode(null);
-                      setPresetError(null);
-                      target?.focus();
-                    }}
-                    className="rounded-md px-2.5 py-1 text-xs"
-                  >
-                    Cancel
-                  </OutlinedButton>
-                  <ActionButton
-                    type="submit"
-                    disabled={createPreset.isPending || updatePreset.isPending}
-                    className="rounded-md px-2.5 py-1 text-xs"
-                  >
-                    {presetFormMode === 'edit' ? 'Save changes' : 'Create preset'}
-                  </ActionButton>
-                </div>
-              </form>
-            )}
-          </div>
-
-          {/* Action */}
-          <div className="space-y-1.5">
-            <label htmlFor={actionSelectId} className="block text-xs font-medium text-slate-700">
-              Action
-            </label>
-            <Select
-              id={actionSelectId}
-              disabled={!editable}
-              value={columnRule.action}
-              onChange={(e) => handleActionChange(e.target.value as ColumnAction)}
-              className="w-full rounded-md px-2.5 py-1.5 text-xs"
-            >
-              {POLICY_COLUMN_ACTIONS.map((a) => (
-                <option key={a} value={a}>
-                  {a}
-                </option>
-              ))}
-            </Select>
-          </div>
-
-          {/* Key name (tokenize, fake, date_shift) */}
-          {actionSupportsKeyName(columnRule.action) && (
-            <div className="space-y-1.5">
-              <label htmlFor={keyInputId} className="block text-xs font-medium text-slate-700">
-                Key name
-              </label>
-              {canReadKeys ? (
-                <Select
-                  id={keyInputId}
-                  disabled={!editable}
-                  value={columnRule.key_name ?? ''}
-                  onChange={(e) =>
-                    onUpdateColumn({ key_name: e.target.value || null, preset_id: null })
-                  }
-                  className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-                >
-                  <option value="">Select key…</option>
-                  {columnRule.key_name &&
-                    !tokenizationKeys.some((k) => k.name === columnRule.key_name) && (
-                      <option value={columnRule.key_name}>
-                        {columnRule.key_name} (unregistered)
-                      </option>
-                    )}
-                  {tokenizationKeys.map((k) => (
-                    <option key={k.id} value={k.name}>
-                      {k.name} (v{k.version})
-                    </option>
-                  ))}
-                </Select>
-              ) : (
-                <TextInput
-                  id={keyInputId}
-                  disabled={!editable}
-                  value={columnRule.key_name ?? ''}
-                  onChange={(e) =>
-                    onUpdateColumn({ key_name: e.target.value || null, preset_id: null })
-                  }
-                  placeholder="patient-token-key"
-                  className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-                />
-              )}
-            </div>
-          )}
-
-          {/* Action-specific parameters */}
-          {columnRule.action === 'redact' && (
-            <div className="space-y-3">
-              <FormField
-                label="Mask character"
-                hint="Single non-whitespace character"
-                className="space-y-1"
-              >
-                {(controlProps) => (
-                  <TextInput
-                    {...controlProps}
-                    disabled={!editable}
-                    maxLength={1}
-                    value={params?.mask_char ?? ''}
-                    onChange={(e) =>
-                      updateParams({
-                        ...params,
-                        mask_char: e.target.value || undefined,
-                      })
-                    }
-                    placeholder="*"
-                    className="mt-1 w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-                  />
-                )}
-              </FormField>
-              <FormField
-                label="Keep last characters"
-                hint={
-                  isLowerEnvPhiDirect
-                    ? '0–4 characters allowed for PHI in lower-env'
-                    : '0–8 trailing characters preserved'
-                }
-                className="space-y-1"
-              >
-                {(controlProps) => (
-                  <TextInput
-                    {...controlProps}
-                    disabled={!editable}
-                    type="number"
-                    min={0}
-                    max={maxKeepLast}
-                    placeholder="4"
-                    value={params?.keep_last ?? ''}
-                    onChange={(e) => {
-                      const parsed = Number.parseInt(e.target.value, 10);
-                      updateParams({
-                        ...params,
-                        keep_last: Number.isNaN(parsed) ? undefined : parsed,
-                      });
-                    }}
-                    className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-                  />
-                )}
-              </FormField>
-            </div>
-          )}
-
-          {columnRule.action === 'tokenize' && (
-            <label className="flex items-start gap-2 pt-1 cursor-pointer">
-              <Checkbox
-                disabled={!editable}
-                checked={Boolean(params?.format_preserving)}
-                onChange={(e) =>
-                  updateParams({
-                    format_preserving: e.target.checked,
-                  })
-                }
-                className="mt-0.5"
-              />
-              <span className="text-xs text-slate-700 leading-snug">
-                Format-preserving (Feistel FPE)
-              </span>
-            </label>
-          )}
-
-          {columnRule.action === 'fake' && (
-            <div className="space-y-3">
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-700">
-                  Synthetic kind
-                  <Select
-                    disabled={!editable}
-                    value={params?.kind ?? ''}
-                    onChange={(e) =>
-                      updateParams({
-                        ...params,
-                        kind: e.target.value ? (e.target.value as FakeKind) : undefined,
-                      })
-                    }
-                    className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-                  >
-                    <option value="">Auto (infer from column)</option>
-                    {FAKE_KINDS.map((k) => (
-                      <option key={k} value={k}>
-                        {formatFakeKind(k)}
-                      </option>
-                    ))}
-                  </Select>
-                </label>
-              </div>
-
-              <div className="space-y-1.5">
-                <FormField label="Link group" error={linkGroupError} className="space-y-1">
-                  {(controlProps) => (
-                    <div className="relative mt-1">
-                      <TextInput
-                        {...controlProps}
-                        disabled={!editable}
-                        list={linkGroupDatalistId}
-                        value={linkGroupInputValue}
-                        maxLength={64}
-                        placeholder="e.g. patient_identity"
-                        onChange={(e) => {
-                          const raw = e.target.value;
-                          const trimmed = raw.trim();
-                          if (!trimmed) {
-                            setInvalidLinkGroupDraft(null);
-                            updateParams({ ...params, link_group: undefined });
-                            return;
-                          }
-                          if (validateLinkGroupName(trimmed) === null) {
-                            setInvalidLinkGroupDraft(null);
-                            updateParams({ ...params, link_group: trimmed });
-                          } else {
-                            setInvalidLinkGroupDraft({
-                              column: columnRule.column,
-                              value: raw,
-                            });
-                          }
-                        }}
-                        className="w-full rounded-md px-2.5 py-1.5 pr-8 font-mono text-xs"
-                      />
-                      {editable && linkGroupInputValue !== '' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setInvalidLinkGroupDraft(null);
-                            updateParams({ ...params, link_group: undefined });
-                          }}
-                          aria-label="Clear link group"
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-700"
-                        >
-                          <X className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                      )}
-                      <datalist id={linkGroupDatalistId}>
-                        {existingLinkGroups.map((group) => (
-                          <option key={group} value={group} />
-                        ))}
-                      </datalist>
-                    </div>
-                  )}
-                </FormField>
-
-                {!linkGroupError && activeLinkGroup && siblingLinkedColumns.length > 0 && (
-                  <div className="space-y-1.5" data-testid="link-group-siblings">
-                    <p className="text-[11px] text-slate-600">
-                      Shares entity seed with {siblingLinkedColumns.length} other{' '}
-                      {siblingLinkedColumns.length === 1 ? 'column' : 'columns'} in{' '}
-                      <span className="font-mono">
-                        {tableRule.schema_name}.{tableRule.table_name}
-                      </span>
-                    </p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {siblingLinkedColumns.map((sibling) => (
-                        <span
-                          key={sibling}
-                          className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-700"
-                        >
-                          {sibling}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {!linkGroupError && activeLinkGroup && siblingLinkedColumns.length === 0 && (
-                  <p className="text-[11px] text-slate-500">
-                    Assign{' '}
-                    <code className="font-mono font-medium text-slate-700">{activeLinkGroup}</code>{' '}
-                    to other fake columns in{' '}
-                    <span className="font-mono">
-                      {tableRule.schema_name}.{tableRule.table_name}
-                    </span>{' '}
-                    to share an entity seed.
-                  </p>
-                )}
-
-                {!linkGroupError && !activeLinkGroup && (
-                  <p className="text-[11px] text-slate-500">
-                    Optional. Columns with the same link group emit coherent synthetic identities
-                    per row.
-                  </p>
-                )}
-              </div>
-            </div>
-          )}
-
-          {columnRule.action === 'date_shift' && (
-            <div className="space-y-3">
-              <FormField label="Max shift days" hint="Must be at least 1 day" className="space-y-1">
-                {(controlProps) => (
-                  <TextInput
-                    {...controlProps}
-                    disabled={!editable}
-                    type="number"
-                    min={1}
-                    placeholder="180"
-                    value={params?.max_days ?? ''}
-                    onChange={(e) => {
-                      const parsed = Number.parseInt(e.target.value, 10);
-                      updateParams({
-                        ...params,
-                        max_days: Number.isNaN(parsed) ? undefined : parsed,
-                      });
-                    }}
-                    className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-                  />
-                )}
-              </FormField>
-              <label className="flex items-start gap-2 pt-0.5 cursor-pointer">
-                <Checkbox
-                  disabled={!editable}
-                  checked={Boolean(params?.generalize_over_89)}
-                  onChange={(e) =>
-                    updateParams({
-                      ...params,
-                      generalize_over_89: e.target.checked,
-                    })
-                  }
-                  className="mt-0.5"
-                />
-                <span className="text-xs text-slate-700 leading-snug">
-                  Generalize age &gt; 89 (HIPAA Safe Harbor)
-                </span>
-              </label>
-            </div>
-          )}
-
-          {columnRule.action === 'generalize' && (
-            <div className="space-y-3">
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-700">
-                  Generalization mode
-                  <Select
-                    disabled={!editable}
-                    value={gModeKey}
-                    onChange={(e) => {
-                      const val = e.target.value as GeneralizeModeKey;
-                      if (!val) {
-                        updateParams(null);
-                      } else if (val === 'bucket') {
-                        updateParams({ mode: { bucket: currentBucketWidth } });
-                      } else {
-                        updateParams({ mode: val });
-                      }
-                    }}
-                    className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-                  >
-                    <option value="">Auto (infer from column)</option>
-                    <option value="zip3_safe_harbor">ZIP3 Safe Harbor</option>
-                    <option value="year_only">Year only</option>
-                    <option value="bucket">Numeric bucket</option>
-                  </Select>
-                </label>
-              </div>
-              {gModeKey === 'bucket' && (
-                <FormField label="Bucket width" hint="Must be at least 2" className="space-y-1">
-                  {(controlProps) => (
-                    <TextInput
-                      {...controlProps}
-                      disabled={!editable}
-                      type="number"
-                      min={2}
-                      value={displayedBucketWidth}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        setBucketWidthDraft({ source: draftSourceKey, value: raw });
-                        const trimmed = raw.trim();
-                        if (!/^\d+$/.test(trimmed)) return;
-                        const parsed = Number.parseInt(trimmed, 10);
-                        if (parsed >= 2 && parsed !== currentBucketWidth) {
-                          updateParams({ mode: { bucket: parsed } });
-                        }
-                      }}
-                      onBlur={() => {
-                        const parsed = parseIntegerDraft(displayedBucketWidth);
-                        setBucketWidthDraft(null);
-                        if (parsed === null) return;
-                        const clamped = Math.max(2, parsed);
-                        if (clamped !== currentBucketWidth) {
-                          updateParams({ mode: { bucket: clamped } });
-                        }
-                      }}
-                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-                    />
-                  )}
-                </FormField>
-              )}
-            </div>
-          )}
-
-          {columnRule.action === 'cast' && (
-            <div className="space-y-3">
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-700">
-                  Target logical type
-                  <Select
-                    disabled={!editable}
-                    value={cTypeKey}
-                    onChange={(e) => {
-                      const val = e.target.value as CastTypeKey;
-                      if (!val) {
-                        updateParams(null);
-                      } else if (val === 'decimal') {
-                        updateParams({ target_type: { decimal: currentDecimal } });
-                      } else if (val === 'fixed_size_binary') {
-                        updateParams({ target_type: { fixed_size_binary: currentFixedLen } });
-                      } else {
-                        updateParams({ target_type: val });
-                      }
-                    }}
-                    className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-                  >
-                    <option value="">Default (utf8)</option>
-                    {SIMPLE_CAST_TYPES.map((t) => (
-                      <option key={t} value={t}>
-                        {t}
-                      </option>
-                    ))}
-                    <option value="decimal">decimal(precision, scale)</option>
-                    <option value="fixed_size_binary">fixed_size_binary(length)</option>
-                  </Select>
-                </label>
-              </div>
-              {cTypeKey === 'decimal' && (
-                <div className="grid grid-cols-2 gap-2">
-                  <label className="block text-xs font-medium text-slate-700">
-                    Precision
-                    <TextInput
-                      disabled={!editable}
-                      type="number"
-                      min={1}
-                      max={38}
-                      value={displayedPrecision}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        setPrecisionDraft({ source: draftSourceKey, value: raw });
-                        const trimmed = raw.trim();
-                        if (!/^\d+$/.test(trimmed)) return;
-                        const parsed = Number.parseInt(trimmed, 10);
-                        if (parsed >= 1 && parsed <= 38 && parsed !== currentDecimal.precision) {
-                          const nextScale = Math.min(currentDecimal.scale, parsed);
-                          if (nextScale !== currentDecimal.scale) {
-                            setScaleDraft(null);
-                          }
-                          updateParams({
-                            target_type: {
-                              decimal: {
-                                precision: parsed,
-                                scale: nextScale,
-                              },
-                            },
-                          });
-                        }
-                      }}
-                      onBlur={() => {
-                        const parsed = parseIntegerDraft(displayedPrecision);
-                        setPrecisionDraft(null);
-                        if (parsed === null) return;
-                        const clamped = Math.min(38, Math.max(1, parsed));
-                        const nextScale = Math.min(currentDecimal.scale, clamped);
-                        if (nextScale !== currentDecimal.scale) {
-                          setScaleDraft(null);
-                        }
-                        if (
-                          clamped !== currentDecimal.precision ||
-                          nextScale !== currentDecimal.scale
-                        ) {
-                          updateParams({
-                            target_type: {
-                              decimal: {
-                                precision: clamped,
-                                scale: nextScale,
-                              },
-                            },
-                          });
-                        }
-                      }}
-                      className="mt-1 w-full rounded-md px-2 py-1 text-xs"
-                    />
-                  </label>
-                  <label className="block text-xs font-medium text-slate-700">
-                    Scale
-                    <TextInput
-                      disabled={!editable}
-                      type="number"
-                      min={0}
-                      max={currentDecimal.precision}
-                      value={displayedScale}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        setScaleDraft({ source: draftSourceKey, value: raw });
-                        const trimmed = raw.trim();
-                        if (!/^\d+$/.test(trimmed)) return;
-                        const parsed = Number.parseInt(trimmed, 10);
-                        if (
-                          parsed >= 0 &&
-                          parsed <= currentDecimal.precision &&
-                          parsed !== currentDecimal.scale
-                        ) {
-                          updateParams({
-                            target_type: {
-                              decimal: {
-                                precision: currentDecimal.precision,
-                                scale: parsed,
-                              },
-                            },
-                          });
-                        }
-                      }}
-                      onBlur={() => {
-                        const parsed = parseIntegerDraft(displayedScale);
-                        setScaleDraft(null);
-                        if (parsed === null) return;
-                        const clamped = Math.min(currentDecimal.precision, Math.max(0, parsed));
-                        if (clamped !== currentDecimal.scale) {
-                          updateParams({
-                            target_type: {
-                              decimal: {
-                                precision: currentDecimal.precision,
-                                scale: clamped,
-                              },
-                            },
-                          });
-                        }
-                      }}
-                      className="mt-1 w-full rounded-md px-2 py-1 text-xs"
-                    />
-                  </label>
-                </div>
-              )}
-              {cTypeKey === 'fixed_size_binary' && (
-                <label className="block text-xs font-medium text-slate-700">
-                  Byte length
-                  <TextInput
-                    disabled={!editable}
-                    type="number"
-                    min={1}
-                    value={displayedFixedLen}
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      setFixedLenDraft({ source: draftSourceKey, value: raw });
-                      const trimmed = raw.trim();
-                      if (!/^\d+$/.test(trimmed)) return;
-                      const parsed = Number.parseInt(trimmed, 10);
-                      if (parsed >= 1 && parsed !== currentFixedLen) {
-                        updateParams({
-                          target_type: {
-                            fixed_size_binary: parsed,
-                          },
-                        });
-                      }
-                    }}
-                    onBlur={() => {
-                      const parsed = parseIntegerDraft(displayedFixedLen);
-                      setFixedLenDraft(null);
-                      if (parsed === null) return;
-                      const clamped = Math.max(1, parsed);
-                      if (clamped !== currentFixedLen) {
-                        updateParams({
-                          target_type: {
-                            fixed_size_binary: clamped,
-                          },
-                        });
-                      }
-                    }}
-                    className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-                  />
-                </label>
-              )}
-            </div>
-          )}
-
-          {(columnRule.action === 'keep' ||
-            columnRule.action === 'null' ||
-            columnRule.action === 'drop') && (
-            <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
-              No additional transform parameters for action{' '}
-              <code className="font-mono font-semibold text-slate-800">{columnRule.action}</code>.
-            </p>
-          )}
-        </div>
-
-        {/* Live Preview Card */}
-        {canPreview && (
+      }
+      bodyClassName="space-y-4 px-5 py-4"
+      footer={
+        canPreview ? (
           <div
             data-testid="transform-preset-live-preview"
             className="border-t border-slate-200 bg-slate-50 px-5 py-4"
@@ -1406,8 +692,717 @@ export function TransformPresetDrawer({
               )}
             </div>
           </div>
+        ) : undefined
+      }
+    >
+      {/* Workspace Preset */}
+      <div className="space-y-1.5">
+        <label htmlFor={presetSelectId} className="block text-xs font-medium text-slate-700">
+          Workspace preset
+        </label>
+        <div className="flex items-center gap-2">
+          <Select
+            ref={presetSelectRef}
+            id={presetSelectId}
+            disabled={!editable}
+            value={columnRule.preset_id ?? ''}
+            onChange={(e) => handlePresetChange(e.target.value)}
+            className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-xs"
+          >
+            <option value="">Custom / no preset</option>
+            <TransformPresetOptions presets={presets} />
+          </Select>
+          {canAuthor && editable && (
+            <OutlinedButton
+              ref={savePresetButtonRef}
+              type="button"
+              onClick={openSavePresetForm}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap"
+            >
+              <BookmarkPlus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              Save as preset
+            </OutlinedButton>
+          )}
+        </div>
+
+        {activePreset && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-slate-600">
+            <span className="min-w-0 flex-1 truncate" title={activePreset.description}>
+              {activePreset.built_in ? 'Built-in preset' : 'Custom preset'}
+              {activePreset.description ? ` · ${activePreset.description}` : ''}
+            </span>
+            {canAuthor && editable && !activePreset.built_in && (
+              <>
+                <button
+                  ref={editPresetButtonRef}
+                  type="button"
+                  aria-label={`Edit preset ${activePreset.name}`}
+                  disabled={effectiveConfirmingDelete || deletePreset.isPending}
+                  onClick={openEditPresetForm}
+                  className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+                >
+                  <Pencil className="h-3 w-3" aria-hidden="true" />
+                  Edit
+                </button>
+                <InlineConfirmAction
+                  confirming={effectiveConfirmingDelete}
+                  onConfirmingChange={(next) => {
+                    setPresetError(null);
+                    if (next) {
+                      setPresetFormMode(null);
+                    }
+                    setIsConfirmingDelete(next);
+                  }}
+                  triggerLabel="Delete"
+                  triggerIcon={<Trash2 className="h-3 w-3" aria-hidden="true" />}
+                  triggerDisabled={deletePreset.isPending}
+                  confirmLabel="Confirm delete"
+                  confirmPendingLabel="Deleting…"
+                  cancelLabel="Cancel"
+                  confirmGroupLabel={`Confirm delete preset ${activePreset.name}`}
+                  confirmSummary={
+                    <span className="min-w-0 text-[11px] leading-tight text-rose-900">
+                      Removes preset across workspace
+                    </span>
+                  }
+                  pending={deletePreset.isPending}
+                  onConfirm={handleDeleteActivePreset}
+                  fallbackFocusRef={presetSelectRef}
+                  triggerClassName="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                  confirmGroupClassName="order-last basis-full w-full rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                  confirmClassName="rounded-full bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                  cancelClassName="rounded-full border border-outline bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                />
+              </>
+            )}
+          </div>
+        )}
+
+        {presetError && !presetFormMode && (
+          <p role="alert" className="text-xs text-rose-700">
+            {presetError}
+          </p>
+        )}
+
+        {/* Inline Save / Edit Preset Form */}
+        {presetFormMode && (
+          <form
+            onSubmit={(e) => void handlePresetFormSubmit(e)}
+            data-testid="preset-save-form"
+            className="mt-2 rounded-lg border border-indigo-200 bg-indigo-50/50 p-3 space-y-2"
+          >
+            <p className="text-xs font-semibold text-indigo-950">
+              {presetFormMode === 'edit' ? 'Update custom preset' : 'Save as workspace preset'}
+            </p>
+            <div className="space-y-1">
+              <label className="block text-[11px] font-medium text-slate-700">
+                Preset name
+                <TextInput
+                  value={presetName}
+                  onChange={(e) => setPresetName(e.target.value)}
+                  placeholder="e.g., Clinical DOB ±60d"
+                  className="mt-0.5 w-full rounded-md px-2 py-1 text-xs"
+                />
+              </label>
+            </div>
+            <div className="space-y-1">
+              <label className="block text-[11px] font-medium text-slate-700">
+                Description (optional)
+                <TextInput
+                  value={presetDescription}
+                  onChange={(e) => setPresetDescription(e.target.value)}
+                  placeholder="Short governance note"
+                  className="mt-0.5 w-full rounded-md px-2 py-1 text-xs"
+                />
+              </label>
+            </div>
+            {presetError && (
+              <p role="alert" className="text-xs text-rose-700">
+                {presetError}
+              </p>
+            )}
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <OutlinedButton
+                type="button"
+                onClick={() => {
+                  const target =
+                    presetFormMode === 'edit'
+                      ? (editPresetButtonRef.current ?? closeButtonRef.current)
+                      : (savePresetButtonRef.current ?? closeButtonRef.current);
+                  setPresetFormMode(null);
+                  setPresetError(null);
+                  target?.focus();
+                }}
+                className="rounded-md px-2.5 py-1 text-xs"
+              >
+                Cancel
+              </OutlinedButton>
+              <ActionButton
+                type="submit"
+                disabled={createPreset.isPending || updatePreset.isPending}
+                className="rounded-md px-2.5 py-1 text-xs"
+              >
+                {presetFormMode === 'edit' ? 'Save changes' : 'Create preset'}
+              </ActionButton>
+            </div>
+          </form>
         )}
       </div>
+
+      {/* Action */}
+      <div className="space-y-1.5">
+        <label htmlFor={actionSelectId} className="block text-xs font-medium text-slate-700">
+          Action
+        </label>
+        <Select
+          id={actionSelectId}
+          disabled={!editable}
+          value={columnRule.action}
+          onChange={(e) => handleActionChange(e.target.value as ColumnAction)}
+          className="w-full rounded-md px-2.5 py-1.5 text-xs"
+        >
+          {POLICY_COLUMN_ACTIONS.map((a) => (
+            <option key={a} value={a}>
+              {a}
+            </option>
+          ))}
+        </Select>
+      </div>
+
+      {/* Key name (tokenize, fake, date_shift) */}
+      {actionSupportsKeyName(columnRule.action) && (
+        <div className="space-y-1.5">
+          <label htmlFor={keyInputId} className="block text-xs font-medium text-slate-700">
+            Key name
+          </label>
+          {canReadKeys ? (
+            <Select
+              id={keyInputId}
+              disabled={!editable}
+              value={columnRule.key_name ?? ''}
+              onChange={(e) =>
+                onUpdateColumn({ key_name: e.target.value || null, preset_id: null })
+              }
+              className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+            >
+              <option value="">Select key…</option>
+              {columnRule.key_name &&
+                !tokenizationKeys.some((k) => k.name === columnRule.key_name) && (
+                  <option value={columnRule.key_name}>{columnRule.key_name} (unregistered)</option>
+                )}
+              {tokenizationKeys.map((k) => (
+                <option key={k.id} value={k.name}>
+                  {k.name} (v{k.version})
+                </option>
+              ))}
+            </Select>
+          ) : (
+            <TextInput
+              id={keyInputId}
+              disabled={!editable}
+              value={columnRule.key_name ?? ''}
+              onChange={(e) =>
+                onUpdateColumn({ key_name: e.target.value || null, preset_id: null })
+              }
+              placeholder="patient-token-key"
+              className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+            />
+          )}
+        </div>
+      )}
+
+      {/* Action-specific parameters */}
+      {columnRule.action === 'redact' && (
+        <div className="space-y-3">
+          <FormField
+            label="Mask character"
+            hint="Single non-whitespace character"
+            className="space-y-1"
+          >
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                disabled={!editable}
+                maxLength={1}
+                value={params?.mask_char ?? ''}
+                onChange={(e) =>
+                  updateParams({
+                    ...params,
+                    mask_char: e.target.value || undefined,
+                  })
+                }
+                placeholder="*"
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+              />
+            )}
+          </FormField>
+          <FormField
+            label="Keep last characters"
+            hint={
+              isLowerEnvPhiDirect
+                ? '0–4 characters allowed for PHI in lower-env'
+                : '0–8 trailing characters preserved'
+            }
+            className="space-y-1"
+          >
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                disabled={!editable}
+                type="number"
+                min={0}
+                max={maxKeepLast}
+                placeholder="4"
+                value={params?.keep_last ?? ''}
+                onChange={(e) => {
+                  const parsed = Number.parseInt(e.target.value, 10);
+                  updateParams({
+                    ...params,
+                    keep_last: Number.isNaN(parsed) ? undefined : parsed,
+                  });
+                }}
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            )}
+          </FormField>
+        </div>
+      )}
+
+      {columnRule.action === 'tokenize' && (
+        <label className="flex items-start gap-2 pt-1 cursor-pointer">
+          <Checkbox
+            disabled={!editable}
+            checked={Boolean(params?.format_preserving)}
+            onChange={(e) =>
+              updateParams({
+                format_preserving: e.target.checked,
+              })
+            }
+            className="mt-0.5"
+          />
+          <span className="text-xs text-slate-700 leading-snug">
+            Format-preserving (Feistel FPE)
+          </span>
+        </label>
+      )}
+
+      {columnRule.action === 'fake' && (
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-slate-700">
+              Synthetic kind
+              <Select
+                disabled={!editable}
+                value={params?.kind ?? ''}
+                onChange={(e) =>
+                  updateParams({
+                    ...params,
+                    kind: e.target.value ? (e.target.value as FakeKind) : undefined,
+                  })
+                }
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+              >
+                <option value="">Auto (infer from column)</option>
+                {FAKE_KINDS.map((k) => (
+                  <option key={k} value={k}>
+                    {formatFakeKind(k)}
+                  </option>
+                ))}
+              </Select>
+            </label>
+          </div>
+
+          <div className="space-y-1.5">
+            <FormField label="Link group" error={linkGroupError} className="space-y-1">
+              {(controlProps) => (
+                <div className="relative mt-1">
+                  <TextInput
+                    {...controlProps}
+                    disabled={!editable}
+                    list={linkGroupDatalistId}
+                    value={linkGroupInputValue}
+                    maxLength={64}
+                    placeholder="e.g. patient_identity"
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      const trimmed = raw.trim();
+                      if (!trimmed) {
+                        setInvalidLinkGroupDraft(null);
+                        updateParams({ ...params, link_group: undefined });
+                        return;
+                      }
+                      if (validateLinkGroupName(trimmed) === null) {
+                        setInvalidLinkGroupDraft(null);
+                        updateParams({ ...params, link_group: trimmed });
+                      } else {
+                        setInvalidLinkGroupDraft({
+                          column: columnRule.column,
+                          value: raw,
+                        });
+                      }
+                    }}
+                    className="w-full rounded-md px-2.5 py-1.5 pr-8 font-mono text-xs"
+                  />
+                  {editable && linkGroupInputValue !== '' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInvalidLinkGroupDraft(null);
+                        updateParams({ ...params, link_group: undefined });
+                      }}
+                      aria-label="Clear link group"
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-700"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                  <datalist id={linkGroupDatalistId}>
+                    {existingLinkGroups.map((group) => (
+                      <option key={group} value={group} />
+                    ))}
+                  </datalist>
+                </div>
+              )}
+            </FormField>
+
+            {!linkGroupError && activeLinkGroup && siblingLinkedColumns.length > 0 && (
+              <div className="space-y-1.5" data-testid="link-group-siblings">
+                <p className="text-[11px] text-slate-600">
+                  Shares entity seed with {siblingLinkedColumns.length} other{' '}
+                  {siblingLinkedColumns.length === 1 ? 'column' : 'columns'} in{' '}
+                  <span className="font-mono">
+                    {tableRule.schema_name}.{tableRule.table_name}
+                  </span>
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {siblingLinkedColumns.map((sibling) => (
+                    <span
+                      key={sibling}
+                      className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-700"
+                    >
+                      {sibling}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {!linkGroupError && activeLinkGroup && siblingLinkedColumns.length === 0 && (
+              <p className="text-[11px] text-slate-500">
+                Assign{' '}
+                <code className="font-mono font-medium text-slate-700">{activeLinkGroup}</code> to
+                other fake columns in{' '}
+                <span className="font-mono">
+                  {tableRule.schema_name}.{tableRule.table_name}
+                </span>{' '}
+                to share an entity seed.
+              </p>
+            )}
+
+            {!linkGroupError && !activeLinkGroup && (
+              <p className="text-[11px] text-slate-500">
+                Optional. Columns with the same link group emit coherent synthetic identities per
+                row.
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {columnRule.action === 'date_shift' && (
+        <div className="space-y-3">
+          <FormField label="Max shift days" hint="Must be at least 1 day" className="space-y-1">
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                disabled={!editable}
+                type="number"
+                min={1}
+                placeholder="180"
+                value={params?.max_days ?? ''}
+                onChange={(e) => {
+                  const parsed = Number.parseInt(e.target.value, 10);
+                  updateParams({
+                    ...params,
+                    max_days: Number.isNaN(parsed) ? undefined : parsed,
+                  });
+                }}
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            )}
+          </FormField>
+          <label className="flex items-start gap-2 pt-0.5 cursor-pointer">
+            <Checkbox
+              disabled={!editable}
+              checked={Boolean(params?.generalize_over_89)}
+              onChange={(e) =>
+                updateParams({
+                  ...params,
+                  generalize_over_89: e.target.checked,
+                })
+              }
+              className="mt-0.5"
+            />
+            <span className="text-xs text-slate-700 leading-snug">
+              Generalize age &gt; 89 (HIPAA Safe Harbor)
+            </span>
+          </label>
+        </div>
+      )}
+
+      {columnRule.action === 'generalize' && (
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-slate-700">
+              Generalization mode
+              <Select
+                disabled={!editable}
+                value={gModeKey}
+                onChange={(e) => {
+                  const val = e.target.value as GeneralizeModeKey;
+                  if (!val) {
+                    updateParams(null);
+                  } else if (val === 'bucket') {
+                    updateParams({ mode: { bucket: currentBucketWidth } });
+                  } else {
+                    updateParams({ mode: val });
+                  }
+                }}
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+              >
+                <option value="">Auto (infer from column)</option>
+                <option value="zip3_safe_harbor">ZIP3 Safe Harbor</option>
+                <option value="year_only">Year only</option>
+                <option value="bucket">Numeric bucket</option>
+              </Select>
+            </label>
+          </div>
+          {gModeKey === 'bucket' && (
+            <FormField label="Bucket width" hint="Must be at least 2" className="space-y-1">
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  disabled={!editable}
+                  type="number"
+                  min={2}
+                  value={displayedBucketWidth}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setBucketWidthDraft({ source: draftSourceKey, value: raw });
+                    const trimmed = raw.trim();
+                    if (!/^\d+$/.test(trimmed)) return;
+                    const parsed = Number.parseInt(trimmed, 10);
+                    if (parsed >= 2 && parsed !== currentBucketWidth) {
+                      updateParams({ mode: { bucket: parsed } });
+                    }
+                  }}
+                  onBlur={() => {
+                    const parsed = parseIntegerDraft(displayedBucketWidth);
+                    setBucketWidthDraft(null);
+                    if (parsed === null) return;
+                    const clamped = Math.max(2, parsed);
+                    if (clamped !== currentBucketWidth) {
+                      updateParams({ mode: { bucket: clamped } });
+                    }
+                  }}
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+                />
+              )}
+            </FormField>
+          )}
+        </div>
+      )}
+
+      {columnRule.action === 'cast' && (
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-slate-700">
+              Target logical type
+              <Select
+                disabled={!editable}
+                value={cTypeKey}
+                onChange={(e) => {
+                  const val = e.target.value as CastTypeKey;
+                  if (!val) {
+                    updateParams(null);
+                  } else if (val === 'decimal') {
+                    updateParams({ target_type: { decimal: currentDecimal } });
+                  } else if (val === 'fixed_size_binary') {
+                    updateParams({ target_type: { fixed_size_binary: currentFixedLen } });
+                  } else {
+                    updateParams({ target_type: val });
+                  }
+                }}
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+              >
+                <option value="">Default (utf8)</option>
+                {SIMPLE_CAST_TYPES.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+                <option value="decimal">decimal(precision, scale)</option>
+                <option value="fixed_size_binary">fixed_size_binary(length)</option>
+              </Select>
+            </label>
+          </div>
+          {cTypeKey === 'decimal' && (
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block text-xs font-medium text-slate-700">
+                Precision
+                <TextInput
+                  disabled={!editable}
+                  type="number"
+                  min={1}
+                  max={38}
+                  value={displayedPrecision}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setPrecisionDraft({ source: draftSourceKey, value: raw });
+                    const trimmed = raw.trim();
+                    if (!/^\d+$/.test(trimmed)) return;
+                    const parsed = Number.parseInt(trimmed, 10);
+                    if (parsed >= 1 && parsed <= 38 && parsed !== currentDecimal.precision) {
+                      const nextScale = Math.min(currentDecimal.scale, parsed);
+                      if (nextScale !== currentDecimal.scale) {
+                        setScaleDraft(null);
+                      }
+                      updateParams({
+                        target_type: {
+                          decimal: {
+                            precision: parsed,
+                            scale: nextScale,
+                          },
+                        },
+                      });
+                    }
+                  }}
+                  onBlur={() => {
+                    const parsed = parseIntegerDraft(displayedPrecision);
+                    setPrecisionDraft(null);
+                    if (parsed === null) return;
+                    const clamped = Math.min(38, Math.max(1, parsed));
+                    const nextScale = Math.min(currentDecimal.scale, clamped);
+                    if (nextScale !== currentDecimal.scale) {
+                      setScaleDraft(null);
+                    }
+                    if (
+                      clamped !== currentDecimal.precision ||
+                      nextScale !== currentDecimal.scale
+                    ) {
+                      updateParams({
+                        target_type: {
+                          decimal: {
+                            precision: clamped,
+                            scale: nextScale,
+                          },
+                        },
+                      });
+                    }
+                  }}
+                  className="mt-1 w-full rounded-md px-2 py-1 text-xs"
+                />
+              </label>
+              <label className="block text-xs font-medium text-slate-700">
+                Scale
+                <TextInput
+                  disabled={!editable}
+                  type="number"
+                  min={0}
+                  max={currentDecimal.precision}
+                  value={displayedScale}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setScaleDraft({ source: draftSourceKey, value: raw });
+                    const trimmed = raw.trim();
+                    if (!/^\d+$/.test(trimmed)) return;
+                    const parsed = Number.parseInt(trimmed, 10);
+                    if (
+                      parsed >= 0 &&
+                      parsed <= currentDecimal.precision &&
+                      parsed !== currentDecimal.scale
+                    ) {
+                      updateParams({
+                        target_type: {
+                          decimal: {
+                            precision: currentDecimal.precision,
+                            scale: parsed,
+                          },
+                        },
+                      });
+                    }
+                  }}
+                  onBlur={() => {
+                    const parsed = parseIntegerDraft(displayedScale);
+                    setScaleDraft(null);
+                    if (parsed === null) return;
+                    const clamped = Math.min(currentDecimal.precision, Math.max(0, parsed));
+                    if (clamped !== currentDecimal.scale) {
+                      updateParams({
+                        target_type: {
+                          decimal: {
+                            precision: currentDecimal.precision,
+                            scale: clamped,
+                          },
+                        },
+                      });
+                    }
+                  }}
+                  className="mt-1 w-full rounded-md px-2 py-1 text-xs"
+                />
+              </label>
+            </div>
+          )}
+          {cTypeKey === 'fixed_size_binary' && (
+            <label className="block text-xs font-medium text-slate-700">
+              Byte length
+              <TextInput
+                disabled={!editable}
+                type="number"
+                min={1}
+                value={displayedFixedLen}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setFixedLenDraft({ source: draftSourceKey, value: raw });
+                  const trimmed = raw.trim();
+                  if (!/^\d+$/.test(trimmed)) return;
+                  const parsed = Number.parseInt(trimmed, 10);
+                  if (parsed >= 1 && parsed !== currentFixedLen) {
+                    updateParams({
+                      target_type: {
+                        fixed_size_binary: parsed,
+                      },
+                    });
+                  }
+                }}
+                onBlur={() => {
+                  const parsed = parseIntegerDraft(displayedFixedLen);
+                  setFixedLenDraft(null);
+                  if (parsed === null) return;
+                  const clamped = Math.max(1, parsed);
+                  if (clamped !== currentFixedLen) {
+                    updateParams({
+                      target_type: {
+                        fixed_size_binary: clamped,
+                      },
+                    });
+                  }
+                }}
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            </label>
+          )}
+        </div>
+      )}
+
+      {(columnRule.action === 'keep' ||
+        columnRule.action === 'null' ||
+        columnRule.action === 'drop') && (
+        <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+          No additional transform parameters for action{' '}
+          <code className="font-mono font-semibold text-slate-800">{columnRule.action}</code>.
+        </p>
+      )}
     </ModalDialog>
   );
 }

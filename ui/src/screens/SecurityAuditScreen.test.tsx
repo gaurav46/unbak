@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
@@ -1108,7 +1108,7 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     }
   });
 
-  it('displays actor_id and justification preview in collapsed rows and expands safely to show full metadata and hash details', async () => {
+  it('displays actor_id and justification preview in single-disclosure rows and opens full metadata and hash details in the side drawer', async () => {
     const user = userEvent.setup();
     const xssPayload = '<img src=x onerror="alert(1)">';
     const fullHash = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
@@ -1168,38 +1168,44 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     renderAppAs('morgan.approver', 'security');
     expect(await screen.findByText('sample.unmask', { selector: 'span' })).toBeInTheDocument();
 
-    // Collapsed row shows actor_id and one-line justification preview, hiding full hash until expanded.
+    // Row shows actor_id and one-line justification preview, with no duplicate inline Details button.
     expect(screen.getByText('morgan.approver-uuid-1234')).toBeInTheDocument();
     expect(screen.getByText('Verify SSN masking accuracy for Q4 compliance')).toBeInTheDocument();
     expect(screen.queryByText(fullHash)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^details$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^hide details$/i })).not.toBeInTheDocument();
 
-    const detailButtons = screen.getAllByRole('button', { name: /^details$/i });
-    expect(detailButtons[0]).toHaveAttribute('aria-expanded', 'false');
-    expect(detailButtons[0]).not.toHaveAttribute('aria-controls');
+    // Clicking the row opens the authoritative AuditEventDetailDrawer with full fields and safe XSS escaping.
+    const unmaskRowButton = screen.getByRole('button', { name: /sample\.unmask/i });
+    expect(unmaskRowButton).toHaveAttribute('aria-pressed', 'false');
+    await user.click(unmaskRowButton);
+    expect(unmaskRowButton).toHaveAttribute('aria-pressed', 'true');
 
-    await user.click(detailButtons[0]!);
-    const hideBtn = screen.getByRole('button', { name: /^hide details$/i });
-    expect(hideBtn).toHaveAttribute('aria-expanded', 'true');
-    const controlsId = hideBtn.getAttribute('aria-controls');
-    expect(controlsId).toBeTruthy();
+    const drawer = await screen.findByTestId('audit-event-detail-drawer');
+    expect(within(drawer).getByText(fullResourceId)).toBeInTheDocument();
+    expect(within(drawer).getByText(fullHash)).toBeInTheDocument();
+    const metadataJson = within(drawer).getByTestId('audit-event-metadata-json');
+    expect(metadataJson).toHaveTextContent('"column": "ssn"');
+    expect(metadataJson).toHaveTextContent(JSON.stringify(xssPayload));
+    expect(drawer.querySelector('img')).toBeNull();
 
-    const detailsPanel = document.getElementById(controlsId!);
-    expect(detailsPanel).not.toBeNull();
-    expect(within(detailsPanel!).getByText(fullResourceId)).toBeInTheDocument();
-    expect(within(detailsPanel!).getByText(fullHash)).toBeInTheDocument();
-    expect(within(detailsPanel!).getByText('{"column":"ssn","count":5}')).toBeInTheDocument();
-    expect(within(detailsPanel!).getByText(xssPayload)).toBeInTheDocument();
-    expect(detailsPanel!.querySelector('img')).toBeNull();
+    // Pressing Escape closes the drawer and restores keyboard focus to the triggering row button.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByTestId('audit-event-detail-drawer')).not.toBeInTheDocument();
+    expect(unmaskRowButton).toHaveFocus();
 
-    // Collapse back.
-    await user.click(hideBtn);
-    expect(screen.queryByText(fullHash)).not.toBeInTheDocument();
+    // Selecting a null-metadata entry renders safely and Close restores focus to that row button.
+    const systemRowButton = screen.getByRole('button', { name: /system\.noop/i });
+    await user.click(systemRowButton);
+    const systemDrawer = await screen.findByTestId('audit-event-detail-drawer');
+    expect(within(systemDrawer).getByText('sys-01')).toBeInTheDocument();
+    expect(within(systemDrawer).getByText(/no event metadata recorded/i)).toBeInTheDocument();
 
-    // Expand null-metadata entry safely without crashing.
-    const remainingDetailButtons = screen.getAllByRole('button', { name: /^details$/i });
-    await user.click(remainingDetailButtons[1]!);
-    expect(screen.getByText('sys-01')).toBeInTheDocument();
-    expect(screen.getAllByText('None').length).toBeGreaterThanOrEqual(2);
+    await user.click(
+      within(systemDrawer).getByRole('button', { name: /close audit event details/i }),
+    );
+    expect(screen.queryByTestId('audit-event-detail-drawer')).not.toBeInTheDocument();
+    expect(systemRowButton).toHaveFocus();
   });
 
   it('dismisses client and server verification banners without clearing active filters or pagination', async () => {
@@ -1597,6 +1603,167 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       createObjectUrlSpy.mockRestore();
       revokeObjectUrlSpy.mockRestore();
       anchorClickSpy.mockRestore();
+    }
+  });
+
+  it('pins AuditEventDetailDrawer below --app-header-offset with constrained viewport height and scrollable body', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    const auditSection = await screen.findByRole('region', {
+      name: /post-quantum signed audit log/i,
+    });
+    const bootstrapRow = await within(auditSection).findByRole('button', {
+      name: /system\.pqc\.bootstrap/i,
+    });
+    await user.click(bootstrapRow);
+
+    const stickyWrapper = await within(auditSection).findByTestId(
+      'audit-detail-drawer-sticky-wrapper',
+    );
+    expect(stickyWrapper).toHaveClass(
+      'lg:col-span-5',
+      'lg:sticky',
+      'lg:top-[calc(var(--app-header-offset,5rem)+1rem)]',
+    );
+    expect(stickyWrapper).not.toHaveClass('lg:top-4');
+
+    const drawer = within(stickyWrapper).getByTestId('audit-event-detail-drawer');
+    expect(drawer).toHaveClass(
+      'flex',
+      'flex-col',
+      'lg:max-h-[calc(100dvh-var(--app-header-offset,5rem)-2rem)]',
+    );
+
+    const drawerBody = within(drawer).getByRole('region', { name: 'Audit event details body' });
+    expect(drawerBody).toHaveAttribute('tabindex', '0');
+    expect(drawerBody).toHaveClass('overflow-y-auto', 'flex-1', 'min-h-0');
+  });
+
+  it('dynamically updates VirtualizedAuditEntriesList scrollMargin on ResizeObserver, banner changes, and window resize fallback', async () => {
+    const user = userEvent.setup();
+    const manyEntries = Array.from({ length: 45 }, (_, index) => ({
+      id: `audit-virt-${index + 1}`,
+      seq: 45 - index,
+      actor_id: '00000000-0000-4000-8000-000000000001',
+      actor_role: 'admin',
+      action: `policy.event.${index + 1}`,
+      resource_kind: 'policy',
+      resource_id: `pol-${index + 1}`,
+      metadata: { reason: `Virtual row ${index + 1}` },
+      prev_hash: '0'.repeat(64),
+      entry_hash: String(index + 1)
+        .padStart(64, 'a')
+        .slice(0, 64),
+      pqc_key_id: 'pqc-audit-v1',
+      pqc_algorithm: 'ML-DSA-65',
+      pqc_signature_b64: null,
+      occurred_at: '2026-12-07T09:00:00Z',
+    }));
+
+    server.use(
+      http.get(`${API_BASE}/audit`, () =>
+        HttpResponse.json({
+          chain_valid: true,
+          pqc_verified: true,
+          entries: manyEntries,
+          total: manyEntries.length,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+        }),
+      ),
+    );
+
+    const originalResizeObserver = globalThis.ResizeObserver;
+    let resizeCallbacks: Array<() => void> = [];
+    const observedElements: Element[] = [];
+
+    class MockResizeObserver {
+      private readonly cb: () => void;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = () => cb([], this);
+        resizeCallbacks.push(this.cb);
+      }
+      observe(target: Element) {
+        observedElements.push(target);
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+
+    let currentOffsetTop = 240;
+    const offsetTopSpy = vi
+      .spyOn(HTMLElement.prototype, 'offsetTop', 'get')
+      .mockImplementation(function (this: HTMLElement) {
+        return this.getAttribute('data-testid') === 'virtualized-audit-entries-list'
+          ? currentOffsetTop
+          : 0;
+      });
+
+    try {
+      globalThis.ResizeObserver = MockResizeObserver;
+
+      const rendered = renderAppAs('casey.admin', 'security');
+      const virtualList = await screen.findByTestId('virtualized-audit-entries-list');
+      expect(virtualList).toHaveAttribute('data-scroll-margin', '240');
+      expect(observedElements).toContain(virtualList);
+
+      // Simulate banner height growth observed by ResizeObserver.
+      currentOffsetTop = 336;
+      act(() => {
+        for (const cb of resizeCallbacks) {
+          cb();
+        }
+      });
+      await waitFor(() => {
+        expect(virtualList).toHaveAttribute('data-scroll-margin', '336');
+      });
+
+      // Toggling row selection switches grid to lg:grid-cols-12 and re-syncs offsetTop.
+      currentOffsetTop = 360;
+      const firstRowButton = await screen.findByRole('button', { name: /#45.*policy\.event\.1/i });
+      await user.click(firstRowButton);
+      expect(await screen.findByTestId('audit-event-detail-drawer')).toBeInTheDocument();
+      await waitFor(() => {
+        expect(virtualList).toHaveAttribute('data-scroll-margin', '360');
+      });
+
+      // Closing the drawer returns to single-column layout and restores focus.
+      currentOffsetTop = 336;
+      await user.keyboard('{Escape}');
+      expect(screen.queryByTestId('audit-event-detail-drawer')).not.toBeInTheDocument();
+      await waitFor(() => {
+        expect(virtualList).toHaveAttribute('data-scroll-margin', '336');
+      });
+      rendered.unmount();
+
+      // Verify graceful fallback when ResizeObserver is unavailable in the environment.
+      resizeCallbacks = [];
+      (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = undefined;
+      currentOffsetTop = 200;
+
+      renderAppAs('casey.admin', 'security');
+      const fallbackList = await screen.findByTestId('virtualized-audit-entries-list');
+      expect(fallbackList).toHaveAttribute('data-scroll-margin', '200');
+
+      currentOffsetTop = 290;
+      act(() => {
+        window.dispatchEvent(new Event('resize'));
+      });
+      await waitFor(() => {
+        expect(fallbackList).toHaveAttribute('data-scroll-margin', '290');
+      });
+
+      // Mounting a server verification banner updates scrollMargin via effect dependencies.
+      currentOffsetTop = 348;
+      await user.click(screen.getByRole('button', { name: /server verify/i }));
+      await waitFor(() => {
+        expect(fallbackList).toHaveAttribute('data-scroll-margin', '348');
+      });
+    } finally {
+      offsetTopSpy.mockRestore();
+      globalThis.ResizeObserver = originalResizeObserver;
     }
   });
 });

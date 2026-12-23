@@ -331,12 +331,13 @@ describe('ModalDialog', () => {
     expect(dialog).not.toHaveClass('overflow-hidden');
   });
 
-  it('pins header and footer slots around a scrollable body container', () => {
+  it('pins header and footer slots around a focusable ScrollableRegion body container', () => {
     render(
       <ModalDialog
         open
         onClose={() => {}}
         labelledBy="slotted-modal-title"
+        dialogTestId="slotted-modal-dialog"
         header={<h2 id="slotted-modal-title">Slotted Modal</h2>}
         bodyClassName="px-5 py-4"
         footer={<button type="button">Save</button>}
@@ -345,24 +346,112 @@ describe('ModalDialog', () => {
       </ModalDialog>,
     );
 
-    const dialog = screen.getByRole('dialog', { name: /slotted modal/i });
+    const dialog = screen.getByTestId('slotted-modal-dialog');
+    expect(dialog).toHaveRole('dialog');
+    expect(dialog).toHaveAccessibleName('Slotted Modal');
     expect(dialog).toHaveClass('flex', 'flex-col', 'max-h-[calc(100dvh-2rem)]', 'overflow-hidden');
     expect(dialog).not.toHaveClass('overflow-y-auto');
 
     const heading = screen.getByRole('heading', { name: /slotted modal/i });
     expect(heading.parentElement).toHaveClass('shrink-0');
 
-    const bodyText = screen.getByText('Scrollable content');
-    expect(bodyText.parentElement).toHaveClass(
+    const bodyRegion = screen.getByRole('region', { name: /slotted modal/i });
+    expect(bodyRegion).toHaveAttribute('tabindex', '0');
+    expect(bodyRegion).toHaveAttribute('aria-labelledby', 'slotted-modal-title');
+    expect(bodyRegion).not.toHaveAttribute('aria-label');
+    expect(bodyRegion).toHaveClass(
       'flex-1',
       'min-h-0',
       'overflow-y-auto',
+      'focus-visible:outline-offset-[-2px]',
       'px-5',
       'py-4',
     );
+    expect(bodyRegion).toContainElement(screen.getByText('Scrollable content'));
 
     const saveButton = screen.getByRole('button', { name: /^save$/i });
     expect(saveButton.parentElement).toHaveClass('shrink-0');
+  });
+
+  it('supports a custom bodyAriaLabel for the slotted ScrollableRegion', () => {
+    render(
+      <ModalDialog
+        open
+        onClose={() => {}}
+        labelledBy="custom-body-label-title"
+        bodyAriaLabel="Policy diff details"
+        header={<h2 id="custom-body-label-title">Review changes</h2>}
+      >
+        <p>Diff body</p>
+      </ModalDialog>,
+    );
+
+    const bodyRegion = screen.getByRole('region', { name: 'Policy diff details' });
+    expect(bodyRegion).toHaveAttribute('aria-label', 'Policy diff details');
+    expect(bodyRegion).not.toHaveAttribute('aria-labelledby');
+    expect(bodyRegion).toHaveAttribute('tabindex', '0');
+  });
+
+  it('prefers the first interactive control over ScrollableRegion for initial focus while keeping the body in the Tab loop', async () => {
+    const user = userEvent.setup();
+    render(
+      <ModalDialog
+        open
+        onClose={() => {}}
+        labelledBy="precedence-title"
+        header={<h2 id="precedence-title">Precedence Modal</h2>}
+        footer={<button type="button">Confirm</button>}
+      >
+        <p>Read-only summary</p>
+        <button type="button">Body Action</button>
+      </ModalDialog>,
+    );
+
+    const bodyRegion = screen.getByRole('region', { name: /precedence modal/i });
+    const bodyAction = screen.getByRole('button', { name: /^body action$/i });
+    const confirmButton = screen.getByRole('button', { name: /^confirm$/i });
+
+    // Initial focus skips the ScrollableRegion and lands on the first interactive control.
+    expect(bodyAction).toHaveFocus();
+
+    // Forward Tab reaches footer, then wraps to the ScrollableRegion body, then back to Body Action.
+    await user.keyboard('{Tab}');
+    expect(confirmButton).toHaveFocus();
+    await user.keyboard('{Tab}');
+    expect(bodyRegion).toHaveFocus();
+    await user.keyboard('{Tab}');
+    expect(bodyAction).toHaveFocus();
+
+    // Shift+Tab from Body Action moves directly to the ScrollableRegion body.
+    await user.keyboard('{Shift>}{Tab}{/Shift}');
+    expect(bodyRegion).toHaveFocus();
+  });
+
+  it('falls back to focusing the ScrollableRegion body when a slotted dialog has no interactive controls', async () => {
+    const user = userEvent.setup();
+    render(
+      <ModalDialog
+        open
+        onClose={() => {}}
+        labelledBy="readonly-slotted-title"
+        header={<h2 id="readonly-slotted-title">Read-only Slotted Modal</h2>}
+        footer={
+          <button type="button" disabled>
+            Disabled Footer Action
+          </button>
+        }
+      >
+        <p>Long read-only text with no focusable controls.</p>
+      </ModalDialog>,
+    );
+
+    const bodyRegion = screen.getByRole('region', { name: /read-only slotted modal/i });
+    expect(bodyRegion).toHaveFocus();
+
+    await user.keyboard('{Tab}');
+    expect(bodyRegion).toHaveFocus();
+    await user.keyboard('{Shift>}{Tab}{/Shift}');
+    expect(bodyRegion).toHaveFocus();
   });
 
   it('submits slotted form dialogs via both Enter key and pinned footer submit button', async () => {
@@ -400,15 +489,25 @@ describe('ModalDialog', () => {
         labelledBy="slide-over-title"
         backdropClassName="fixed inset-0 z-50 flex justify-end bg-slate-900/25"
         className="flex h-full w-full max-w-[480px] flex-col border-l border-slate-200 bg-white shadow-2xl"
+        header={
+          <div>
+            <h2 id="slide-over-title">Slide-over Drawer</h2>
+            <button type="button">Close</button>
+          </div>
+        }
+        footer={<div>Drawer footer</div>}
       >
-        <h2 id="slide-over-title">Slide-over Drawer</h2>
-        <button type="button">Close</button>
+        <p>Slide-over drawer body</p>
       </ModalDialog>,
     );
 
     const dialog = screen.getByRole('dialog', { name: /slide-over drawer/i });
-    expect(dialog).toHaveClass('h-full', 'flex', 'flex-col', 'max-w-[480px]');
+    expect(dialog).toHaveClass('h-full', 'flex', 'flex-col', 'max-w-[480px]', 'overflow-hidden');
     expect(dialog).not.toHaveClass('max-h-[calc(100dvh-2rem)]');
     expect(dialog).not.toHaveClass('overflow-y-auto');
+
+    const bodyRegion = screen.getByRole('region', { name: /slide-over drawer/i });
+    expect(bodyRegion).toHaveAttribute('tabindex', '0');
+    expect(bodyRegion).toHaveClass('flex-1', 'min-h-0', 'overflow-y-auto');
   });
 });
