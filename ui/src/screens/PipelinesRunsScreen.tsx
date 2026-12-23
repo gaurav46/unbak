@@ -37,7 +37,7 @@ import {
   useDryRunPipeline,
   usePipelines,
   usePolicies,
-  usePolicyVersions,
+  usePolicyVersionSummaries,
   useRetryFailedPartitions,
   useDownloadRunLogs,
   useRun,
@@ -2108,7 +2108,7 @@ function ClonePipelineModal({
     (p) => !p.archived_at || (source !== null && p.id === source.policy_id),
   );
   const selectedPolicy = availablePolicies.find((p) => p.id === policyId) ?? null;
-  const approvedVersionsQuery = usePolicyVersions(policyId || null, 'approved');
+  const approvedVersionsQuery = usePolicyVersionSummaries(policyId || null, 'approved');
   const approvedVersions = approvedVersionsQuery.data ?? [];
   const effectiveVersion =
     selectedVersion !== null && approvedVersions.some((v) => v.version === selectedVersion)
@@ -2362,7 +2362,7 @@ function ClonePipelineModal({
 
 function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: () => void }) {
   const update = useUpdatePipeline();
-  const approvedVersionsQuery = usePolicyVersions(pipeline.policy_id, 'approved');
+  const approvedVersionsQuery = usePolicyVersionSummaries(pipeline.policy_id, 'approved');
   const approvedVersions = approvedVersionsQuery.data ?? [];
 
   const [name, setName] = useState(pipeline.name);
@@ -2807,7 +2807,7 @@ function CreatePipelineForm({
 
   const missingPolicies = !policiesQuery.isLoading && policies.length === 0;
   const policy = policies.find((p) => p.id === policyId) ?? policies[0];
-  const approvedVersionsQuery = usePolicyVersions(policy?.id ?? null, 'approved');
+  const approvedVersionsQuery = usePolicyVersionSummaries(policy?.id ?? null, 'approved');
   const approvedVersions = approvedVersionsQuery.data ?? [];
   const effectiveVersion =
     selectedVersion !== null && approvedVersions.some((v) => v.version === selectedVersion)
