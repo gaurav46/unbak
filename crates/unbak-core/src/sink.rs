@@ -127,18 +127,23 @@ pub struct PostCommitSqlOutcome {
 pub const MAX_SANITIZED_SQL_ERROR_LEN: usize = 256;
 
 /// Sanitize a raw SQL execution error so logs, API responses, and UI banners never expose
-/// destination row values, single-quoted literals, credentials, or unbounded error text.
+/// destination row values, single- or double-quoted literals, credentials, or unbounded error text.
 #[must_use]
 pub fn sanitize_sql_error(raw: &str) -> String {
-    // 1. Replace single-quoted SQL literals ('...' including escaped '') with '<redacted>'.
+    // 1. Replace single-quoted ('...') and double-quoted ("...") SQL literals with redacted tokens.
     let mut scrubbed = String::with_capacity(raw.len().min(MAX_SANITIZED_SQL_ERROR_LEN));
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\'' {
-            scrubbed.push_str("'<redacted>'");
+        if ch == '\'' || ch == '"' {
+            let quote = ch;
+            scrubbed.push(quote);
+            scrubbed.push_str("<redacted>");
+            scrubbed.push(quote);
             while let Some(inner) = chars.next() {
-                if inner == '\'' {
-                    if chars.peek() == Some(&'\'') {
+                if inner == '\\' && quote == '"' {
+                    let _ = chars.next();
+                } else if inner == quote {
+                    if chars.peek() == Some(&quote) {
                         let _ = chars.next();
                     } else {
                         break;
@@ -152,16 +157,32 @@ pub fn sanitize_sql_error(raw: &str) -> String {
         }
     }
 
-    // 2. Redact credential-bearing tokens (URLs with userinfo, password=/token=/key=/secret=).
+    // 2. Redact credential-bearing tokens (URLs with userinfo, authorization headers, key=/password=/token=/secret=).
     let mut tokens: Vec<String> = Vec::new();
+    let mut redact_next: usize = 0;
     for token in scrubbed.split_whitespace() {
         let lower = token.to_ascii_lowercase();
-        if (lower.contains("://") && token.contains('@'))
+        if redact_next > 0 {
+            redact_next -= 1;
+            if lower == "bearer" || lower == "basic" {
+                redact_next = redact_next.max(1);
+            }
+            tokens.push("<redacted>".to_owned());
+            continue;
+        }
+        let is_header_label = lower == "authorization:" || lower == "x-clickhouse-key:";
+        if is_header_label {
+            redact_next = 1;
+            tokens.push("<redacted>".to_owned());
+        } else if (lower.contains("://") && token.contains('@'))
             || lower.starts_with("password=")
             || lower.starts_with("passwd=")
             || lower.starts_with("token=")
             || lower.starts_with("secret=")
             || lower.starts_with("api_key=")
+            || lower.starts_with("key=")
+            || lower.starts_with("authorization:")
+            || lower.starts_with("authorization=")
             || lower.starts_with("x-clickhouse-key")
         {
             tokens.push("<redacted>".to_owned());
@@ -713,15 +734,23 @@ mod tests {
 
     #[test]
     fn sanitize_sql_error_scrubs_literals_credentials_and_truncates() {
-        let raw = "Binder Error: Duplicate key 'alice@example.com' for '123-45-6789' on https://admin:topsecret@db.example.com:8123/default password=hunter2\nsecond line";
+        let raw = "Binder Error: Duplicate key 'alice@example.com' for \"123-45-6789\" on https://admin:topsecret@db.example.com:8123/default password=hunter2 key=rawkey42 Authorization: Bearer jwt-secret-val\nsecond line";
         let clean = sanitize_sql_error(raw);
         assert!(!clean.contains("alice@example.com"));
         assert!(!clean.contains("123-45-6789"));
         assert!(!clean.contains("topsecret"));
         assert!(!clean.contains("hunter2"));
+        assert!(!clean.contains("rawkey42"));
+        assert!(!clean.contains("jwt-secret-val"));
         assert!(!clean.contains('\n'));
         assert!(clean.contains("'<redacted>'"));
+        assert!(clean.contains("\"<redacted>\""));
         assert!(clean.contains("<redacted>"));
+
+        let inline_auth =
+            sanitize_sql_error("HTTP 401 authorization:BasicToken123 x-clickhouse-key: secret-hdr");
+        assert!(!inline_auth.contains("BasicToken123"));
+        assert!(!inline_auth.contains("secret-hdr"));
 
         let long = "x".repeat(MAX_SANITIZED_SQL_ERROR_LEN + 100);
         let truncated = sanitize_sql_error(&long);

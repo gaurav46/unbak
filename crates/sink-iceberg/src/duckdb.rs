@@ -10,7 +10,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use unbak_core::{Ctx, Error, PostCommitSqlOutcome, Result, sanitize_sql_error};
 
@@ -164,21 +164,38 @@ pub trait DuckDbSqlExecutor: Send + Sync {
     ) -> Result<PostCommitSqlOutcome>;
 }
 
+/// Maximum stderr bytes buffered from a `DuckDB` CLI invocation before truncation.
+const MAX_DUCKDB_STDERR_BYTES: u64 = 64 * 1024;
+
 /// Default [`DuckDbSqlExecutor`] invoking a configured local `duckdb` binary in isolated
 /// `:memory:` mode (`-bail`, no shell interpolation, `kill_on_drop(true)`).
+///
+/// By default, external access and extension auto-install/auto-load are disabled
+/// (`enable_external_access = false`) so scripts cannot read arbitrary host files or download
+/// remote extensions unless explicitly opted in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliDuckDbExecutor {
     binary_path: PathBuf,
+    enable_external_access: bool,
 }
 
 impl CliDuckDbExecutor {
     /// Construct a [`CliDuckDbExecutor`] targeting `binary_path` (for example `"duckdb"` or
-    /// `"/usr/bin/duckdb"`).
+    /// `"/usr/bin/duckdb"`), with external access disabled by default.
     #[must_use]
     pub fn new(binary_path: impl Into<PathBuf>) -> Self {
         Self {
             binary_path: binary_path.into(),
+            enable_external_access: false,
         }
+    }
+
+    /// Control whether `SET enable_external_access = false` is prepended (defaults to `false`,
+    /// i.e. external access is disabled).
+    #[must_use]
+    pub const fn with_enable_external_access(mut self, enabled: bool) -> Self {
+        self.enable_external_access = enabled;
+        self
     }
 
     /// Borrow the configured `DuckDB` binary path.
@@ -186,12 +203,72 @@ impl CliDuckDbExecutor {
     pub fn binary_path(&self) -> &std::path::Path {
         &self.binary_path
     }
+
+    /// Build the combined SQL payload sent to `DuckDB`'s stdin, prepending sandbox directives.
+    #[must_use]
+    pub fn build_payload(&self, views_sql: &str, script_sql: &str) -> String {
+        let mut combined = String::with_capacity(views_sql.len() + script_sql.len() + 192);
+        combined.push_str("SET autoinstall_known_extensions = false;\n");
+        combined.push_str("SET autoload_known_extensions = false;\n");
+        if !self.enable_external_access {
+            combined.push_str("SET enable_external_access = false;\n");
+        }
+        if !views_sql.trim().is_empty() {
+            combined.push_str(views_sql);
+            combined.push('\n');
+        }
+        combined.push_str(script_sql);
+        combined.push('\n');
+        combined
+    }
 }
 
 impl Default for CliDuckDbExecutor {
     fn default() -> Self {
         Self::new("duckdb")
     }
+}
+
+async fn run_duckdb_io(
+    mut child: tokio::process::Child,
+    payload: &[u8],
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let write_fut = async move {
+        if let Some(mut stdin) = stdin {
+            if let Err(err) = stdin.write_all(payload).await
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(err);
+            }
+            let _ = stdin.shutdown().await;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    let stdout_fut = async move {
+        if let Some(mut stdout) = stdout {
+            let mut sink = tokio::io::sink();
+            let _ = tokio::io::copy(&mut stdout, &mut sink).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    let stderr_fut = async move {
+        let mut buf = Vec::new();
+        if let Some(stderr) = stderr {
+            let mut limited = stderr.take(MAX_DUCKDB_STDERR_BYTES);
+            limited.read_to_end(&mut buf).await?;
+            let mut sink = tokio::io::sink();
+            let _ = tokio::io::copy(&mut limited.into_inner(), &mut sink).await;
+        }
+        Ok::<Vec<u8>, std::io::Error>(buf)
+    };
+
+    let ((), (), stderr_buf, status) =
+        tokio::try_join!(write_fut, stdout_fut, stderr_fut, child.wait())?;
+    Ok((status, stderr_buf))
 }
 
 #[async_trait]
@@ -207,15 +284,9 @@ impl DuckDbSqlExecutor for CliDuckDbExecutor {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let mut combined = String::with_capacity(views_sql.len() + script_sql.len() + 2);
-        if !views_sql.trim().is_empty() {
-            combined.push_str(views_sql);
-            combined.push('\n');
-        }
-        combined.push_str(script_sql);
-        combined.push('\n');
+        let combined = self.build_payload(views_sql, script_sql);
 
-        let mut child = Command::new(&self.binary_path)
+        let child = Command::new(&self.binary_path)
             .arg(":memory:")
             .arg("-bail")
             .stdin(Stdio::piped())
@@ -230,23 +301,15 @@ impl DuckDbSqlExecutor for CliDuckDbExecutor {
                 )
             })?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(combined.as_bytes())
-                .await
-                .map_err(Error::Io)?;
-            stdin.shutdown().await.map_err(Error::Io)?;
-        }
-
         let wait_fut = async {
             tokio::select! {
                 biased;
                 () = ctx.cancel().cancelled() => Err(Error::Cancelled),
-                output = child.wait_with_output() => output.map_err(Error::Io),
+                res = run_duckdb_io(child, combined.as_bytes()) => res.map_err(Error::Io),
             }
         };
 
-        let output = match tokio::time::timeout(timeout, wait_fut).await {
+        let (status, stderr_bytes) = match tokio::time::timeout(timeout, wait_fut).await {
             Ok(res) => res?,
             Err(_) => {
                 return Err(Error::transient(
@@ -256,8 +319,8 @@ impl DuckDbSqlExecutor for CliDuckDbExecutor {
             }
         };
 
-        if !output.status.success() {
-            let raw_err = String::from_utf8_lossy(&output.stderr);
+        if !status.success() {
+            let raw_err = String::from_utf8_lossy(&stderr_bytes);
             let sanitized = sanitize_sql_error(&raw_err);
             return Err(Error::data(CONTEXT, sanitized));
         }
@@ -363,5 +426,19 @@ CREATE OR REPLACE VIEW \"analytics_o_brien_patients\" AS SELECT * FROM iceberg_s
         assert_eq!(spec.namespace, "dbo");
         assert_eq!(spec.table, "events");
         assert_eq!(spec.metadata_location, "/lake/v1.metadata.json");
+    }
+
+    #[test]
+    fn cli_duckdb_executor_prepends_sandbox_directives_by_default() {
+        let exec = CliDuckDbExecutor::default();
+        let payload = exec.build_payload("CREATE VIEW v AS SELECT 1;", "SELECT * FROM v;");
+        assert!(payload.contains("SET autoinstall_known_extensions = false;"));
+        assert!(payload.contains("SET autoload_known_extensions = false;"));
+        assert!(payload.contains("SET enable_external_access = false;"));
+
+        let opt_in = CliDuckDbExecutor::default().with_enable_external_access(true);
+        let opt_in_payload = opt_in.build_payload("", "SELECT 1;");
+        assert!(opt_in_payload.contains("SET autoinstall_known_extensions = false;"));
+        assert!(!opt_in_payload.contains("SET enable_external_access = false;"));
     }
 }

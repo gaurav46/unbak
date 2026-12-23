@@ -1,4 +1,4 @@
--- Reverse 0018_pipeline_post_job_scripts.up.sql.
+-- Reverse 0020_pipeline_post_job_scripts.up.sql.
 
 DROP INDEX IF EXISTS idx_run_post_job_executions_run_ordinal;
 DROP TABLE IF EXISTS run_post_job_executions;

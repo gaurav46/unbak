@@ -122,6 +122,9 @@ pub struct ClickHouseConfig {
     /// Maximum number of concurrent HTTP `INSERT` flush requests kept in flight per partition
     /// write (minimum `1`, default [`DEFAULT_MAX_IN_FLIGHT_FLUSHES`]).
     pub max_in_flight_flushes: usize,
+    /// Explicit fail-closed opt-in for [`Sink::execute_post_commit_sql`] (defaults to `false`,
+    /// matching `sink-iceberg`'s `duckdb_post_job_enabled` guard).
+    pub post_job_sql_enabled: bool,
 }
 
 impl ClickHouseConfig {
@@ -138,7 +141,15 @@ impl ClickHouseConfig {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             non_replicated_deduplication_window: DEFAULT_DEDUP_WINDOW,
             max_in_flight_flushes: DEFAULT_MAX_IN_FLIGHT_FLUSHES,
+            post_job_sql_enabled: false,
         }
+    }
+
+    /// Enable or disable [`Sink::execute_post_commit_sql`] on this sink (default: `false`).
+    #[must_use]
+    pub const fn with_post_job_sql_enabled(mut self, enabled: bool) -> Self {
+        self.post_job_sql_enabled = enabled;
+        self
     }
 
     /// Attach least-privilege credentials for [`Sink::write`] inserts.
@@ -1410,6 +1421,12 @@ impl Sink for ClickHouseSink {
         request: &PostCommitSqlRequest,
     ) -> Result<PostCommitSqlOutcome> {
         const CONTEXT: &str = "sink-clickhouse::post_commit_sql";
+        if !self.config.post_job_sql_enabled {
+            return Err(Error::data(
+                CONTEXT,
+                "ClickHouse post-commit SQL execution is disabled; set ClickHouseConfig::post_job_sql_enabled = true to enable",
+            ));
+        }
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -2298,18 +2315,43 @@ SYSTEM REFRESH VIEW mv_two;
             }
         });
 
-        let cfg = ClickHouseConfig::new(format!("http://{addr}"), "staging_orders")
-            .with_commit_credentials(ClickHouseCredentials::new(
-                "unbak_committer",
-                "synthetic-commit-pass",
-            ));
-        let sink = ClickHouseSink::new(cfg).expect("sink");
+        let runtime_commit_pass = uuid::Uuid::new_v4().to_string();
+        // Default configuration must fail closed when post_job_sql_enabled is false.
+        let disabled_sink = ClickHouseSink::new(
+            ClickHouseConfig::new(format!("http://{addr}"), "staging_orders")
+                .with_commit_credentials(ClickHouseCredentials::new(
+                    "unbak_committer",
+                    runtime_commit_pass.clone(),
+                )),
+        )
+        .expect("disabled sink");
         let budget = Arc::new(ByteBudget::new(64 * 1024).expect("budget"));
         let ctx = Ctx::new(
             RunId::new("run-post-job"),
             Arc::clone(&budget),
             CancellationToken::new(),
         );
+        let disabled_err = disabled_sink
+            .execute_post_commit_sql(
+                &ctx,
+                &PostCommitSqlRequest {
+                    script_name: "Disabled Check".to_owned(),
+                    sql: "SELECT 1".to_owned(),
+                    timeout: Duration::from_secs(5),
+                    commit_id: "ch-exchange-1".to_owned(),
+                },
+            )
+            .await
+            .expect_err("disabled post-commit SQL must fail closed");
+        assert!(disabled_err.to_string().contains("disabled"));
+
+        let cfg = ClickHouseConfig::new(format!("http://{addr}"), "staging_orders")
+            .with_post_job_sql_enabled(true)
+            .with_commit_credentials(ClickHouseCredentials::new(
+                "unbak_committer",
+                runtime_commit_pass,
+            ));
+        let sink = ClickHouseSink::new(cfg).expect("sink");
 
         let outcome = sink
             .execute_post_commit_sql(

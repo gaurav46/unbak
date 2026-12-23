@@ -168,3 +168,15 @@ Explicitly unsupported in P0 (`TypeError::Unsupported`): `datetimeoffset`, `xml`
   than `nullable: bool`.
 - **`mlock`ed key buffers:** `unbak-keys` (P1) will back `KeyProvider` with envelope-encrypted
   secrets unwrapped into `mlock`ed zeroizing memory (ADR 0008).
+
+## Implementation Updates
+
+- **2026-12-23 · Governed post-commit SQL (`Sink::execute_post_commit_sql`)**: Added an additive,
+  default-implemented async method
+  `Sink::execute_post_commit_sql(&self, ctx: &Ctx, request: &PostCommitSqlRequest) -> Result<PostCommitSqlOutcome>`
+  alongside `PostCommitSqlRequest`, `PostCommitSqlOutcome`, and `sanitize_sql_error` in
+  `unbak-core`. The default implementation fails closed with `Error::InvalidInput` for sinks that
+  do not support post-commit SQL. Both `ClickHouseSink` (`post_job_sql_enabled`, default `false`)
+  and `IcebergSink` (`duckdb_post_job_enabled`, default `false`) require explicit opt-in and
+  sanitize all SQL error summaries before returning.
+

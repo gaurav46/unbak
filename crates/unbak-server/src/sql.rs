@@ -199,13 +199,13 @@ pub const MIGRATION_0017_UP: &str =
 pub const MIGRATION_0017_DOWN: &str =
     include_str!("../../../migrations/0017_discovery_jobs_cancelled_status.down.sql");
 
-/// Embedded SQL for `migrations/0018_pipeline_post_job_scripts.up.sql`.
-pub const MIGRATION_0018_UP: &str =
-    include_str!("../../../migrations/0018_pipeline_post_job_scripts.up.sql");
+/// Embedded SQL for `migrations/0020_pipeline_post_job_scripts.up.sql`.
+pub const MIGRATION_0020_UP: &str =
+    include_str!("../../../migrations/0020_pipeline_post_job_scripts.up.sql");
 
-/// Embedded SQL for `migrations/0018_pipeline_post_job_scripts.down.sql`.
-pub const MIGRATION_0018_DOWN: &str =
-    include_str!("../../../migrations/0018_pipeline_post_job_scripts.down.sql");
+/// Embedded SQL for `migrations/0020_pipeline_post_job_scripts.down.sql`.
+pub const MIGRATION_0020_DOWN: &str =
+    include_str!("../../../migrations/0020_pipeline_post_job_scripts.down.sql");
 
 /// List all persisted custom workspace transform presets in deterministic creation order.
 pub const LIST_TRANSFORM_PRESETS_SQL: &str = r#"
@@ -1177,12 +1177,12 @@ mod tests {
     }
 
     #[test]
-    fn migration_0018_defines_post_job_scripts_and_run_status() {
-        assert!(MIGRATION_0018_UP.contains("post_job_scripts"));
-        assert!(MIGRATION_0018_UP.contains("post_job"));
-        assert!(MIGRATION_0018_UP.contains("data_committed"));
-        assert!(MIGRATION_0018_UP.contains("run_post_job_executions"));
-        assert!(MIGRATION_0018_DOWN.contains("DROP COLUMN IF EXISTS post_job_scripts"));
-        assert!(MIGRATION_0018_DOWN.contains("DROP TABLE IF EXISTS run_post_job_executions"));
+    fn migration_0020_defines_post_job_scripts_and_run_status() {
+        assert!(MIGRATION_0020_UP.contains("post_job_scripts"));
+        assert!(MIGRATION_0020_UP.contains("post_job"));
+        assert!(MIGRATION_0020_UP.contains("data_committed"));
+        assert!(MIGRATION_0020_UP.contains("run_post_job_executions"));
+        assert!(MIGRATION_0020_DOWN.contains("DROP COLUMN IF EXISTS post_job_scripts"));
+        assert!(MIGRATION_0020_DOWN.contains("DROP TABLE IF EXISTS run_post_job_executions"));
     }
 }

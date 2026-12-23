@@ -1,6 +1,6 @@
 -- Add governed post-commit SQL script configuration to pipelines, post_job run status,
 -- data_committed provenance flag, and per-script execution history table.
--- Reversible via 0018_pipeline_post_job_scripts.down.sql.
+-- Reversible via 0020_pipeline_post_job_scripts.down.sql.
 
 ALTER TABLE pipelines
     ADD COLUMN IF NOT EXISTS post_job_scripts JSONB NOT NULL DEFAULT '[]'::jsonb;
