@@ -26,12 +26,12 @@ use common::{
     wrap_pages_in_mtf,
 };
 use futures::TryStreamExt;
+use source_mssql_bak::BakContainer;
 use source_mssql_bak::container::decompress_mssqlbak_v2_budgeted;
 use source_mssql_bak::lob::{COMPLEX_PTR_ROW_OVERFLOW, ROW_OVERFLOW_POINTER_SIZE};
 use source_mssql_bak::page::{PAGE_SIZE, PageLsn};
 use source_mssql_bak::reader::{BakReadAt, BakReader};
-use source_mssql_bak::source::{MssqlBakConfig, MssqlBakSource, decode_projected_from_mtf};
-use source_mssql_bak::{BakContainer, discover_catalog, extract_mqda_pages};
+use source_mssql_bak::source::{MssqlBakConfig, MssqlBakSource};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{ByteBudget, Ctx, Projection, ReadMode, RunId, Selection, Source, TableId};
 
@@ -295,6 +295,11 @@ async fn run_benchmark() {
     // Baseline simulation: full-file read + parse + full decompress + scan per partition.
     let before_budget = Arc::new(ByteBudget::new(32 * 1024 * 1024).expect("budget"));
     let cancel = CancellationToken::new();
+    let before_ctx = Ctx::new(
+        RunId::new("bench-baseline"),
+        Arc::clone(&before_budget),
+        cancel.clone(),
+    );
     let before_start = Instant::now();
     let mut before_bytes_read = 0u64;
     for _ in 0..num_parts {
@@ -308,19 +313,21 @@ async fn run_benchmark() {
                 .expect("decompress");
         drop(raw);
         drop(raw_permit);
-        let pages = extract_mqda_pages(&mtf).expect("pages");
-        let disc = discover_catalog(&pages).expect("disc");
-        let _batches = decode_projected_from_mtf(
-            &mtf,
-            &disc,
-            &backup.table_id,
-            &sel.projection,
-            4 * 1024 * 1024,
-            None,
-            &cancel,
-        )
-        .expect("decode");
-        drop(mtf);
+        let baseline_source = MssqlBakSource::from_bytes(mtf);
+        let baseline_plan = baseline_source
+            .plan(&before_ctx, &sel)
+            .await
+            .expect("baseline plan");
+        for part in &baseline_plan.partitions {
+            let _batches: Vec<RecordBatch> = baseline_source
+                .read(&before_ctx, part)
+                .await
+                .expect("baseline read")
+                .try_collect()
+                .await
+                .expect("baseline collect");
+        }
+        drop(baseline_source);
         drop(mtf_permit);
     }
     let before_elapsed = before_start.elapsed();
