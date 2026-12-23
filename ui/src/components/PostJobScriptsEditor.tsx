@@ -151,7 +151,7 @@ export function validatePostJobScripts(
       fieldErrors.name = 'Script name is required.';
       recordFirstInvalid(draft.clientKey, index, 'name');
     } else if (utf8ByteLength(trimmedName) > MAX_POST_JOB_SCRIPT_NAME_BYTES) {
-      fieldErrors.name = `Script name must be at most ${MAX_POST_JOB_SCRIPT_NAME_BYTES} characters.`;
+      fieldErrors.name = `Script name must be at most ${MAX_POST_JOB_SCRIPT_NAME_BYTES} UTF-8 bytes.`;
       recordFirstInvalid(draft.clientKey, index, 'name');
     } else {
       const normalized = trimmedName.toLowerCase();

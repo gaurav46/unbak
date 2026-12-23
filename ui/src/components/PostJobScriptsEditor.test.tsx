@@ -101,13 +101,15 @@ describe('PostJobScriptsEditor', () => {
       makeDraft({ clientKey: 'a', name: 'Refresh Views', timeout_secs: '0' }),
       makeDraft({ clientKey: 'b', name: 'refresh views', timeout_secs: '3601' }),
       makeDraft({ clientKey: 'c', name: 'A'.repeat(129), timeout_secs: '12.5' }),
+      makeDraft({ clientKey: 'd', name: 'é'.repeat(65) }),
     ]);
     expect(dupAndRange.isValid).toBe(false);
     expect(dupAndRange.byClientKey['a']?.timeout_secs).toMatch(/1 and 3600/i);
     expect(dupAndRange.byClientKey['b']?.name).toMatch(/duplicate/i);
     expect(dupAndRange.byClientKey['b']?.timeout_secs).toMatch(/1 and 3600/i);
-    expect(dupAndRange.byClientKey['c']?.name).toMatch(/128/);
+    expect(dupAndRange.byClientKey['c']?.name).toMatch(/128 UTF-8 bytes/i);
     expect(dupAndRange.byClientKey['c']?.timeout_secs).toMatch(/whole number/i);
+    expect(dupAndRange.byClientKey['d']?.name).toMatch(/128 UTF-8 bytes/i);
 
     // SQL exceeding 64 KiB.
     const oversizedSql = validatePostJobScripts([
