@@ -399,6 +399,15 @@ interface IndexedTableRule {
   columnsByName: Map<string, PolicyColumnRule>;
 }
 
+function getDiffPreviewKey(entryItem: PolicyDiffEntry): string | null {
+  if (entryItem.changeType === 'removed' || !entryItem.target.startsWith('column ')) {
+    return null;
+  }
+  const columnTarget = entryItem.target.slice('column '.length);
+  const columnName = columnTarget.split(' · ')[0] ?? columnTarget;
+  return `${entryItem.table}\0${columnName}`;
+}
+
 interface ApprovalCardProps {
   entry: ApprovalQueueEntry;
   currentUserId: string;
@@ -554,8 +563,13 @@ function ApprovalCard({
     }
   };
 
+  const activePreviewKey =
+    activePreview !== null
+      ? `${tableKey(activePreview.tableRule)}\0${activePreview.columnRule.column}`
+      : null;
+
   const renderDiffPreviewAction = useCallback(
-    (entryItem: PolicyDiffEntry) => {
+    (entryItem: PolicyDiffEntry, isSelected = false) => {
       if (entryItem.changeType === 'removed' || !entryItem.target.startsWith('column ')) {
         return null;
       }
@@ -565,10 +579,6 @@ function ApprovalCard({
       const columnRule = indexedTable?.columnsByName.get(columnName);
       if (!indexedTable || !columnRule) return null;
       const { tableRule } = indexedTable;
-      const isSelected =
-        activePreview !== null &&
-        tableKey(activePreview.tableRule) === entryItem.table &&
-        activePreview.columnRule.column === columnName;
       return (
         <OutlinedButton
           tone={isSelected ? 'primary' : 'neutral'}
@@ -587,7 +597,7 @@ function ApprovalCard({
         </OutlinedButton>
       );
     },
-    [tableIndexByKey, activePreview, onPreviewColumn, policy.id, version.id],
+    [tableIndexByKey, onPreviewColumn, policy.id, version.id],
   );
 
   return (
@@ -803,6 +813,8 @@ function ApprovalCard({
                 keyPrefix={version.id}
                 emptyMessage="No changes."
                 renderPreviewAction={canPreview ? renderDiffPreviewAction : undefined}
+                activePreviewKey={canPreview ? activePreviewKey : null}
+                getPreviewKey={canPreview ? getDiffPreviewKey : undefined}
               />
             )}
           </div>
@@ -822,8 +834,9 @@ function ApprovalCard({
                     <span className="font-semibold text-slate-900">Subsetting</span>
                     {subsetting ? (
                       <span className="font-mono text-[11px] text-slate-700">
-                        {subsetting.target_schema}.{subsetting.target_table} @{' '}
-                        {subsetting.sample_percent}%
+                        {subsetting.targets
+                          .map((t) => `${t.target_schema}.${t.target_table} @ ${t.sample_percent}%`)
+                          .join(', ')}
                       </span>
                     ) : (
                       <span className="text-[11px] text-slate-600">
@@ -833,12 +846,26 @@ function ApprovalCard({
                   </div>
                   {subsetting && (
                     <div className="space-y-2 px-3.5 py-2.5 text-xs text-slate-700">
+                      {subsetting.targets.length > 0 && (
+                        <ul className="space-y-1 font-mono text-[11px] text-slate-800">
+                          {subsetting.targets.map((t) => (
+                            <li
+                              key={`${t.target_schema}.${t.target_table}`}
+                              className="flex flex-wrap items-center gap-x-2"
+                            >
+                              <span>
+                                {t.target_schema}.{t.target_table} @ {t.sample_percent}%
+                              </span>
+                              {t.root_predicate && (
+                                <span className="text-slate-600">where {t.root_predicate}</span>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                       <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px]">
                         <span>seed={subsetting.seed_ref}</span>
                         <span>lookup={subsetting.lookup_mode ?? 'full'}</span>
-                        {subsetting.root_predicate && (
-                          <span>where {subsetting.root_predicate}</span>
-                        )}
                         {cycleBreaks.length > 0 && (
                           <span>
                             cycle_breaks=

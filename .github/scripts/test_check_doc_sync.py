@@ -218,7 +218,8 @@ def _create_valid_fixture(root: Path) -> None:
         "`GET /api/runs/{id}/logs/download`, `POST /api/worker/work/lease`, "
         "`POST /api/worker/partitions/{id}/logs`, "
         "`PATCH /api/keys/{id}`, `GET /api/connections/credential-keys`, "
-        "`GET /api/governance/readiness`.\n",
+        "`GET /api/governance/readiness`, `POST /api/runs/{id}/post-job`, "
+        "`POST /api/runs/{id}/post-job/results`.\n",
     )
     _write(
         root,
@@ -268,7 +269,9 @@ def _create_valid_fixture(root: Path) -> None:
         '        .route("/api/worker/partitions/{id}/logs", post(push_partition_logs))\n'
         '        .route("/api/keys/{id}", patch(update_key).delete(delete_key))\n'
         '        .route("/api/connections/credential-keys", get(list_connection_credential_keys))\n'
-        '        .route("/api/governance/readiness", get(get_governance_readiness));\n'
+        '        .route("/api/governance/readiness", get(get_governance_readiness))\n'
+        '        .route("/api/runs/{id}/post-job", post(start_run_post_job))\n'
+        '        .route("/api/runs/{id}/post-job/results", post(record_run_post_job_result));\n'
         "}\n"
         "fn auth_aads() {\n"
         '    let aad = format!("auth.login:{}", req.username);\n'
@@ -592,7 +595,7 @@ class CheckDocSyncTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
         self.assertIn("Doc-sync contract check passed", proc.stdout)
-        self.assertIn("21 migration(s)", proc.stdout)
+        self.assertIn("23 migration(s)", proc.stdout)
         self.assertIn("24 workspace benchmark(s)", proc.stdout)
 
     def test_valid_fixture_passes_cli(self) -> None:
@@ -614,7 +617,7 @@ class CheckDocSyncTest(unittest.TestCase):
             self.assertIn("4 PQC-challenged endpoint(s)", proc.stdout)
             self.assertIn("4 probe secret purpose(s)", proc.stdout)
             self.assertIn("1 webhook secret purpose(s)", proc.stdout)
-            self.assertIn("18 tracked server route(s)", proc.stdout)
+            self.assertIn("20 tracked server route(s)", proc.stdout)
             self.assertIn("1 deploy toolchain pin(s)", proc.stdout)
             self.assertIn("3 server flag(s)", proc.stdout)
             self.assertIn("3 worker flag(s)", proc.stdout)
@@ -1588,6 +1591,32 @@ struct SampleArgs {
                 msg=f"expected missing /api/connections/credential-keys error, got {errors}",
             )
 
+    def test_missing_post_job_routes_in_server_readme_fails(self) -> None:
+        for omitted_route in (
+            "/api/runs/{id}/post-job",
+            "/api/runs/{id}/post-job/results",
+        ):
+            with self.subTest(omitted_route=omitted_route):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    root = Path(tmpdir)
+                    _create_valid_fixture(root)
+                    readme_path = root / "crates" / "unbak-server" / "README.md"
+                    original = readme_path.read_text(encoding="utf-8")
+                    updated = original.replace(f"`POST {omitted_route}`", "`POST /api/removed`")
+                    self.assertNotEqual(original, updated)
+                    readme_path.write_text(updated, encoding="utf-8")
+
+                    count, errors = check_doc_sync.check_server_readme_routes(root)
+                    self.assertEqual(count, len(check_doc_sync.TRACKED_SERVER_README_ROUTES))
+                    self.assertTrue(
+                        any(
+                            "crates/unbak-server/README.md" in err
+                            and f"'{omitted_route}'" in err
+                            for err in errors
+                        ),
+                        msg=f"expected missing {omitted_route} error, got {errors}",
+                    )
+
     def test_pqc_endpoint_count_and_aad_prefix_drift_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -1850,7 +1879,7 @@ struct SampleArgs {
     def test_migrations_repo_passes(self) -> None:
         count, errors = check_doc_sync.check_migrations(REPO_ROOT)
         self.assertEqual(errors, [])
-        self.assertEqual(count, 21)
+        self.assertEqual(count, 23)
 
     def test_migrations_unpaired_up_or_down_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

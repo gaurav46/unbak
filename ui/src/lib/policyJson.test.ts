@@ -365,6 +365,13 @@ describe('parsePolicyImportJson', () => {
     );
     expect(valid.ok).toBe(true);
     if (valid.ok) {
+      expect(valid.definition.subsetting?.targets).toEqual([
+        {
+          target_schema: 'dbo',
+          target_table: 'customers',
+          sample_percent: 10,
+        },
+      ]);
       expect(valid.definition.subsetting?.virtual_foreign_keys).toEqual([
         {
           name: 'vfk_orders_customers',
@@ -377,6 +384,60 @@ describe('parsePolicyImportJson', () => {
         },
       ]);
     }
+
+    const multiTarget = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          { schema_name: 'dbo', table_name: 'customers', columns: [] },
+          { schema_name: 'dbo', table_name: 'orders', columns: [] },
+        ],
+        subsetting: {
+          targets: [
+            { target_schema: 'dbo', target_table: 'customers', sample_percent: 10 },
+            {
+              target_schema: 'dbo',
+              target_table: 'orders',
+              sample_percent: 50,
+              root_predicate: 'total_cents >= 5000',
+            },
+          ],
+          seed_ref: 'seed-multi',
+          lookup_mode: 'full',
+        },
+      }),
+    );
+    expect(multiTarget.ok).toBe(true);
+    if (multiTarget.ok) {
+      expect(multiTarget.definition.subsetting?.targets).toHaveLength(2);
+    }
+
+    const dupTargets = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [{ schema_name: 'dbo', table_name: 'customers', columns: [] }],
+        subsetting: {
+          targets: [
+            { target_schema: 'dbo', target_table: 'customers', sample_percent: 10 },
+            { target_schema: 'dbo', target_table: 'customers', sample_percent: 25 },
+          ],
+          seed_ref: 'seed-dup',
+        },
+      }),
+    );
+    expect(dupTargets.ok).toBe(false);
+
+    const mixedLegacy = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [{ schema_name: 'dbo', table_name: 'customers', columns: [] }],
+        subsetting: {
+          targets: [{ target_schema: 'dbo', target_table: 'customers', sample_percent: 10 }],
+          target_schema: 'dbo',
+          target_table: 'customers',
+          sample_percent: 10,
+          seed_ref: 'seed-mixed',
+        },
+      }),
+    );
+    expect(mixedLegacy.ok).toBe(false);
 
     const mismatched = parsePolicyImportJson(
       JSON.stringify({
@@ -559,6 +620,44 @@ describe('parsePolicyImportJson', () => {
     expect(bareJsonMask.ok).toBe(false);
     if (!bareJsonMask.ok) {
       expect(bareJsonMask.error).toMatch(/path_rules/i);
+    }
+  });
+
+  it('accepts preserve_destination table mode and rejects unknown modes with an updated error message', () => {
+    const valid = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'billing_archive',
+            mode: 'preserve_destination',
+            columns: [{ column: 'invoice_id', action: 'keep' }],
+          },
+        ],
+      }),
+    );
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.definition.tables[0]?.mode).toBe('preserve_destination');
+    }
+
+    const invalid = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'billing_archive',
+            mode: 'skip_all',
+            columns: [{ column: 'invoice_id', action: 'keep' }],
+          },
+        ],
+      }),
+    );
+    expect(invalid.ok).toBe(false);
+    if (!invalid.ok) {
+      expect(invalid.error).toBe(
+        'Invalid mode for table dbo.billing_archive: expected "de_identify", "truncate", or "preserve_destination".',
+      );
     }
   });
 });

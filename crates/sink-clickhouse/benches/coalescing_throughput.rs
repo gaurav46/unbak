@@ -425,6 +425,53 @@ async fn bench_utf8_small_batches_zero_rtt() {
     assert_eq!(budget.stats().in_use, 0);
 }
 
+async fn bench_high_batch_count_small_batches_zero_rtt() {
+    let server = MockClickHouseServer::start(Duration::ZERO).await;
+    let schema = int64_schema();
+    let rows_per_batch = 16usize;
+    let num_batches = 10_000usize;
+    let template = make_int64_batch(&schema, 0, rows_per_batch);
+    let batches: Vec<RecordBatch> = (0..num_batches).map(|_| template.clone()).collect();
+
+    let (part, handle) = bench_partition_and_handle();
+    let budget = Arc::new(ByteBudget::new(64 * 1024 * 1024).unwrap());
+    let ctx = Ctx::new(
+        RunId::new("run-bench-high-batch-count"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+
+    let sink = ClickHouseSink::new(
+        ClickHouseConfig::new(&server.endpoint, "analytics").with_target_insert_bytes(64 * 1024),
+    )
+    .unwrap();
+    let t0 = Instant::now();
+    let pw = sink
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(batches.into_iter().map(Ok))),
+        )
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+    let posts = server.request_count();
+    let us_per_batch = elapsed.as_secs_f64() * 1_000_000.0 / num_batches as f64;
+    let batches_per_sec = num_batches as f64 / elapsed.as_secs_f64();
+
+    println!(
+        "High-batch-count small-batch benchmark ({num_batches} x {rows_per_batch} rows, 64 KiB target, 0 RTT):\n  {posts} HTTP POSTs, {} bytes in {elapsed:?} ({us_per_batch:.2} us/batch, {batches_per_sec:.0} batches/s)",
+        pw.bytes_written
+    );
+    assert_eq!(
+        pw.rows_written,
+        u64::try_from(num_batches * rows_per_batch).unwrap()
+    );
+    assert_eq!(pw.artifact_ids.len(), posts);
+    assert_eq!(budget.stats().in_use, 0);
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -435,5 +482,6 @@ fn main() {
         bench_coalesced_vs_uncoalesced_with_simulated_rtt().await;
         bench_pipelined_vs_sequential_with_simulated_rtt().await;
         bench_utf8_small_batches_zero_rtt().await;
+        bench_high_batch_count_small_batches_zero_rtt().await;
     });
 }

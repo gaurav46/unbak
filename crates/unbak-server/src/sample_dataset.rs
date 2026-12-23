@@ -132,6 +132,7 @@ pub fn build_sample_discovery_job(now: Timestamp, actor_id: Option<Uuid>) -> Dis
         tables_discovered: SAMPLE_TABLES_COUNT,
         suggestions_registered: SAMPLE_SUGGESTIONS_COUNT,
         error_detail: None,
+        trigger_source: crate::models::DiscoveryJobTrigger::Manual,
         created_at: now,
         started_at: Some(now),
         finished_at: Some(now),

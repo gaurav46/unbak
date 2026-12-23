@@ -211,20 +211,25 @@ test.describe('sticky header scroll-padding-top & WCAG 2.4.11/2.4.12 focus visib
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.getByRole('link', { name: /catalog explorer/i }).click();
     await expect(page.getByRole('heading', { name: 'Catalog Explorer', level: 1 })).toBeVisible();
-    await expect(page.getByTestId('virtualized-column-grid')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'dbo.Patients' })).toBeVisible();
+    const grid = page.getByTestId('virtualized-column-grid');
+    await expect(grid).toBeVisible();
 
-    const gridMetrics = await page.getByTestId('virtualized-column-grid').evaluate((grid) => {
-      const stickyHeader = grid.querySelector('[role="row"]');
-      return {
-        scrollPaddingTop: Number.parseFloat(getComputedStyle(grid).scrollPaddingTop) || 0,
-        stickyHeaderHeight: stickyHeader ? stickyHeader.getBoundingClientRect().height : 0,
-      };
-    });
-
-    expect(gridMetrics.stickyHeaderHeight).toBeGreaterThan(0);
-    expect(gridMetrics.scrollPaddingTop).toBeGreaterThanOrEqual(
-      gridMetrics.stickyHeaderHeight + 16,
-    );
+    await expect
+      .poll(async () => {
+        const gridMetrics = await grid.evaluate((el) => {
+          const stickyHeader = el.querySelector('[role="row"]');
+          return {
+            scrollPaddingTop: Number.parseFloat(getComputedStyle(el).scrollPaddingTop) || 0,
+            stickyHeaderHeight: stickyHeader ? stickyHeader.getBoundingClientRect().height : 0,
+          };
+        });
+        return (
+          gridMetrics.stickyHeaderHeight > 0 &&
+          gridMetrics.scrollPaddingTop >= gridMetrics.stickyHeaderHeight + 16
+        );
+      })
+      .toBe(true);
   });
 
   for (const viewport of [
