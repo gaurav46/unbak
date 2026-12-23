@@ -91,7 +91,7 @@ impl CdDescriptor {
     }
 }
 
-/// Lazily sliced column payload from a [`ParsedCdRecord`].
+/// Lazily sliced column payload from a [`ParsedCdRecordRef`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CdColumnValue<'a> {
     /// Column is SQL `NULL`.
@@ -194,33 +194,7 @@ pub struct ParsedCdRecordRef<'a, 's> {
     allow_page_symbols: bool,
 }
 
-/// Owned-offset parsed representation of a single SQL Server `ROW`-compressed (`CD`) record.
-///
-/// Structural boundaries (header, column count, CD nibble array, short data region, and optional
-/// long data offset array) are validated once during [`parse_cd_record`]; individual projected
-/// columns are sliced lazily via [`Self::column_value`].
-///
-/// For hot loops, prefer [`parse_cd_record_into`] / [`parse_cd_record_page_into`] with a reusable
-/// [`CdRecordScratch`] to avoid per-row `Vec<u16>` allocations.
-#[derive(Debug, Clone)]
-pub struct ParsedCdRecord<'a> {
-    bytes: &'a [u8],
-    bit_columns: &'a [bool],
-    file_id: i16,
-    page_id: i32,
-    slot: u16,
-    header: u8,
-    num_columns: u16,
-    cd_array: &'a [u8],
-    col_offsets: Vec<u16>,
-    short_data_end: usize,
-    long_col_count: u16,
-    long_offsets_bytes: &'a [u8],
-    long_data_start: usize,
-    allow_page_symbols: bool,
-}
-
-/// Internal parsed metadata independent of whether `col_offsets` is owned or borrowed.
+/// Internal parsed metadata used to construct [`ParsedCdRecordRef`].
 struct ParsedCdMeta<'a> {
     bytes: &'a [u8],
     bit_columns: &'a [bool],
@@ -257,91 +231,6 @@ impl<'a> ParsedCdMeta<'a> {
             allow_page_symbols: self.allow_page_symbols,
         }
     }
-
-    #[inline]
-    fn with_owned_offsets(self, col_offsets: Vec<u16>) -> ParsedCdRecord<'a> {
-        ParsedCdRecord {
-            bytes: self.bytes,
-            bit_columns: self.bit_columns,
-            file_id: self.file_id,
-            page_id: self.page_id,
-            slot: self.slot,
-            header: self.header,
-            num_columns: self.num_columns,
-            cd_array: self.cd_array,
-            col_offsets,
-            short_data_end: self.short_data_end,
-            long_col_count: self.long_col_count,
-            long_offsets_bytes: self.long_offsets_bytes,
-            long_data_start: self.long_data_start,
-            allow_page_symbols: self.allow_page_symbols,
-        }
-    }
-}
-
-/// Parse a SQL Server `ROW`-compressed (`CD`) record from `record_bytes` with full-record
-/// validation, allocating an owned offset table.
-///
-/// `bit_columns` indicates which 0-based CD column ordinals have SQL type `bit` (since `bit`
-/// columns store `true` in the CD nibble `0x2` using 0 payload bytes in the Short Data Region).
-/// Any column ordinal `>= bit_columns.len()` is treated as non-`bit`.
-///
-/// For hot loops, prefer [`parse_cd_record_into`] with a reusable [`CdRecordScratch`].
-///
-/// # Errors
-/// Returns [`BakError::InvalidRecord`] if the CD header, column count, CD nibble array, short
-/// data region, or long offset array are truncated or malformed, or
-/// [`BakError::UnsupportedFeature`] if a `PAGE`-compression dictionary symbol (`0xB`) is present
-/// without using [`parse_cd_record_page`].
-pub fn parse_cd_record<'a>(
-    record_bytes: &'a [u8],
-    bit_columns: &'a [bool],
-    file_id: i16,
-    page_id: i32,
-    slot: u16,
-) -> BakResult<ParsedCdRecord<'a>> {
-    let mut scratch = CdRecordScratch::new();
-    let meta = parse_cd_record_into_scratch(
-        record_bytes,
-        bit_columns,
-        file_id,
-        page_id,
-        slot,
-        false,
-        None,
-        &mut scratch,
-    )?;
-    Ok(meta.with_owned_offsets(scratch.col_offsets))
-}
-
-/// Parse a SQL Server `PAGE`-compressed `CD` record that may contain `0xB` (`PageSymbol`)
-/// references resolved against a [`crate::page_compression::PageCompressionInfo`] structure,
-/// with full-record validation and an owned offset table.
-///
-/// For hot loops, prefer [`parse_cd_record_page_into`] with a reusable [`CdRecordScratch`].
-///
-/// # Errors
-/// Returns [`BakError::InvalidRecord`] if the CD header, column count, CD nibble array, short
-/// data region, or long/symbol offset array are truncated or malformed.
-pub fn parse_cd_record_page<'a>(
-    record_bytes: &'a [u8],
-    bit_columns: &'a [bool],
-    file_id: i16,
-    page_id: i32,
-    slot: u16,
-) -> BakResult<ParsedCdRecord<'a>> {
-    let mut scratch = CdRecordScratch::new();
-    let meta = parse_cd_record_into_scratch(
-        record_bytes,
-        bit_columns,
-        file_id,
-        page_id,
-        slot,
-        true,
-        None,
-        &mut scratch,
-    )?;
-    Ok(meta.with_owned_offsets(scratch.col_offsets))
 }
 
 /// Parse a SQL Server `ROW`-compressed (`CD`) record into a caller-owned [`CdRecordScratch`],
@@ -351,7 +240,7 @@ pub fn parse_cd_record_page<'a>(
 /// - Only columns `0..=(max_idx.min(num_columns - 1))` are written into `scratch`.
 /// - If `CD_FLAG_HAS_LONG_DATA` is clear or no column up to `max_idx` is [`CdDescriptor::Long`],
 ///   nibble decoding stops immediately after `max_idx` and **unprojected trailing nibbles are not
-///   validated** (unlike unbounded [`parse_cd_record`], which always validates the full record).
+///   validated** (unlike unbounded `max_col_idx = None`, which always validates the full record).
 /// - If `CD_FLAG_HAS_LONG_DATA` is set and at least one column up to `max_idx` is
 ///   [`CdDescriptor::Long`], trailing nibbles are scanned only to advance `short_offset` and
 ///   `expected_long_cols` so `short_data_end` and the Long Data Region stay exact without writing
@@ -392,7 +281,7 @@ pub fn parse_cd_record_into<'a, 's>(
 /// entries:
 /// - When `CD_FLAG_HAS_LONG_DATA` is clear or no column up to `max_idx` is `Long` or `PageSymbol`,
 ///   nibble decoding stops immediately after `max_idx` and **unprojected trailing nibbles are not
-///   validated** (unlike unbounded [`parse_cd_record_page`]).
+///   validated** (unlike unbounded `max_col_idx = None`).
 /// - When `CD_FLAG_HAS_LONG_DATA` is set and a column up to `max_idx` is `Long` or `PageSymbol`,
 ///   remaining nibbles are scanned only to locate `short_data_end` and validate the Long Data
 ///   Region without writing trailing `col_offsets` entries.
@@ -649,81 +538,6 @@ fn parse_cd_record_into_scratch<'a>(
         long_data_start,
         allow_page_symbols,
     })
-}
-
-impl<'a> ParsedCdRecord<'a> {
-    /// Borrow this parsed record as a zero-copy [`ParsedCdRecordRef`].
-    #[must_use]
-    #[inline]
-    pub fn as_ref(&self) -> ParsedCdRecordRef<'a, '_> {
-        ParsedCdRecordRef {
-            bytes: self.bytes,
-            bit_columns: self.bit_columns,
-            file_id: self.file_id,
-            page_id: self.page_id,
-            slot: self.slot,
-            header: self.header,
-            num_columns: self.num_columns,
-            cd_array: self.cd_array,
-            col_offsets: &self.col_offsets,
-            short_data_end: self.short_data_end,
-            long_col_count: self.long_col_count,
-            long_offsets_bytes: self.long_offsets_bytes,
-            long_data_start: self.long_data_start,
-            allow_page_symbols: self.allow_page_symbols,
-        }
-    }
-
-    /// Raw CD header byte (`@ +0`).
-    #[must_use]
-    pub fn header(&self) -> u8 {
-        self.header
-    }
-
-    /// Returns `true` if this is a live (non-ghost) CD data record.
-    #[must_use]
-    pub fn is_live_data(&self) -> bool {
-        (self.header & CD_FLAG_GHOST) == 0
-    }
-
-    /// Returns `true` if the CD record contains a Long Data Region (`header & 0x08 != 0`).
-    #[must_use]
-    pub fn has_long_data(&self) -> bool {
-        (self.header & CD_FLAG_HAS_LONG_DATA) != 0
-    }
-
-    /// Number of columns encoded in the CD nibble array.
-    #[must_use]
-    pub fn num_columns(&self) -> u16 {
-        self.num_columns
-    }
-
-    /// Number of entries in the Long Data Region offset array (`0` if absent).
-    #[must_use]
-    pub fn long_col_count(&self) -> u16 {
-        self.long_col_count
-    }
-
-    /// Return the decoded 4-bit [`CdDescriptor`] for zero-based column ordinal `col_idx`.
-    ///
-    /// Columns with `col_idx >= self.num_columns` are treated as trailing `NULL` (SQL Server omits
-    /// trailing NULL columns added by `ALTER TABLE`).
-    ///
-    /// # Errors
-    /// Returns [`BakError::InvalidRecord`] on an unrecognized descriptor nibble.
-    pub fn descriptor(&self, col_idx: usize) -> BakResult<CdDescriptor> {
-        self.as_ref().descriptor(col_idx)
-    }
-
-    /// Lazily slice the value for zero-based CD column ordinal `col_idx`.
-    ///
-    /// Unselected columns are never sliced or decoded (ADR 0006).
-    ///
-    /// # Errors
-    /// Returns [`BakError::InvalidRecord`] if short/long offsets are malformed or out of bounds.
-    pub fn column_value(&self, col_idx: usize) -> BakResult<CdColumnValue<'a>> {
-        self.as_ref().column_value(col_idx)
-    }
 }
 
 impl<'a> ParsedCdRecordRef<'a, '_> {
@@ -1460,7 +1274,9 @@ mod tests {
         rec.extend_from_slice(long_str);
 
         assert!(is_cd_record(&rec));
-        let parsed = parse_cd_record(&rec, &bit_mask, 1, 500, 0).expect("valid CD record");
+        let mut cd_scratch = CdRecordScratch::new();
+        let parsed = parse_cd_record_into(&rec, &bit_mask, 1, 500, 0, None, &mut cd_scratch)
+            .expect("valid CD record");
         assert!(parsed.is_live_data());
         assert!(parsed.has_long_data());
         assert_eq!(parsed.num_columns(), 8);
@@ -1530,7 +1346,9 @@ mod tests {
         rec.extend_from_slice(&(end | LONG_OFFSET_COMPLEX_FLAG).to_le_bytes());
         rec.extend_from_slice(&payload);
 
-        let parsed = parse_cd_record(&rec, &[], 1, 10, 0).expect("2-byte col count");
+        let mut cd_scratch = CdRecordScratch::new();
+        let parsed = parse_cd_record_into(&rec, &[], 1, 10, 0, None, &mut cd_scratch)
+            .expect("2-byte col count");
         assert_eq!(parsed.num_columns(), 130);
         let CdColumnValue::Long(v) = parsed.column_value(129).expect("col 129") else {
             panic!("expected long");
@@ -1542,20 +1360,21 @@ mod tests {
         let mut bad = rec.clone();
         bad[0] = CD_TAG_PRIMARY;
         assert!(matches!(
-            parse_cd_record(&bad, &[], 1, 10, 0),
+            parse_cd_record_into(&bad, &[], 1, 10, 0, None, &mut cd_scratch),
             Err(BakError::InvalidRecord { .. })
         ));
 
         // Reject PAGE dictionary symbol (0xB) cleanly as UnsupportedFeature.
         let page_sym_rec = [CD_TAG_PRIMARY, 1, 0x0b];
         assert!(matches!(
-            parse_cd_record(&page_sym_rec, &[], 1, 10, 0),
+            parse_cd_record_into(&page_sym_rec, &[], 1, 10, 0, None, &mut cd_scratch),
             Err(BakError::UnsupportedFeature { .. })
         ));
 
         // Ghost flag marks record as not live.
         let ghost_rec = [CD_TAG_PRIMARY | CD_FLAG_GHOST, 0];
-        let ghost = parse_cd_record(&ghost_rec, &[], 1, 10, 0).expect("ghost");
+        let ghost =
+            parse_cd_record_into(&ghost_rec, &[], 1, 10, 0, None, &mut cd_scratch).expect("ghost");
         assert!(!ghost.is_live_data());
     }
 
@@ -1630,7 +1449,9 @@ mod tests {
             row_rec.extend_from_slice(payload);
         }
 
-        let parsed = parse_cd_record(&row_rec, &bit_mask, 1, 42, 0).expect("4096-col ROW record");
+        let mut cd_scratch = CdRecordScratch::new();
+        let parsed = parse_cd_record_into(&row_rec, &bit_mask, 1, 42, 0, None, &mut cd_scratch)
+            .expect("4096-col ROW record");
         assert_eq!(parsed.num_columns(), 4096);
         assert_eq!(parsed.long_col_count(), 512);
 
@@ -1675,16 +1496,32 @@ mod tests {
 
         // Truncated nibble array, truncated short region, and truncated long offset array must fail.
         assert!(matches!(
-            parse_cd_record(&row_rec[..100], &bit_mask, 1, 42, 0),
+            parse_cd_record_into(&row_rec[..100], &bit_mask, 1, 42, 0, None, &mut cd_scratch),
             Err(BakError::InvalidRecord { .. })
         ));
         let short_end = 3 + MAX_CD_COLUMNS / 2 + short_region.len();
         assert!(matches!(
-            parse_cd_record(&row_rec[..short_end - 1], &bit_mask, 1, 42, 0),
+            parse_cd_record_into(
+                &row_rec[..short_end - 1],
+                &bit_mask,
+                1,
+                42,
+                0,
+                None,
+                &mut cd_scratch
+            ),
             Err(BakError::InvalidRecord { .. })
         ));
         assert!(matches!(
-            parse_cd_record(&row_rec[..long_data_start - 1], &bit_mask, 1, 42, 0),
+            parse_cd_record_into(
+                &row_rec[..long_data_start - 1],
+                &bit_mask,
+                1,
+                42,
+                0,
+                None,
+                &mut cd_scratch
+            ),
             Err(BakError::InvalidRecord { .. })
         ));
 
@@ -1727,12 +1564,13 @@ mod tests {
 
         // ROW parser rejects 0xB PageSymbol.
         assert!(matches!(
-            parse_cd_record(&page_rec, &bit_mask, 1, 42, 1),
+            parse_cd_record_into(&page_rec, &bit_mask, 1, 42, 1, None, &mut cd_scratch),
             Err(BakError::UnsupportedFeature { .. })
         ));
 
         let parsed_page =
-            parse_cd_record_page(&page_rec, &bit_mask, 1, 42, 1).expect("4096-col PAGE record");
+            parse_cd_record_page_into(&page_rec, &bit_mask, 1, 42, 1, None, &mut cd_scratch)
+                .expect("4096-col PAGE record");
         // Out-of-order checks on PageSymbol, Long, Short, Bit, and Null columns.
         for &col in &[
             4095usize, 4087, 4086, 4083, 4082, 4080, 15, 7, 6, 5, 4, 3, 2, 1, 0,
@@ -1858,10 +1696,13 @@ mod tests {
         is_page: bool,
         scratch: &mut CdRecordScratch,
     ) {
+        let mut full_scratch = CdRecordScratch::new();
         let full = if is_page {
-            parse_cd_record_page(rec, bit_mask, 1, 10, 0).expect("full page parse")
+            parse_cd_record_page_into(rec, bit_mask, 1, 10, 0, None, &mut full_scratch)
+                .expect("full page parse")
         } else {
-            parse_cd_record(rec, bit_mask, 1, 10, 0).expect("full row parse")
+            parse_cd_record_into(rec, bit_mask, 1, 10, 0, None, &mut full_scratch)
+                .expect("full row parse")
         };
 
         let bounds = [
@@ -1957,12 +1798,12 @@ mod tests {
             assert_eq!(scratch.col_offsets().as_ptr(), warm_ptr);
         }
 
-        // Also verify PageCompressionInfo::parse_ci_bytes_into reuses its anchor scratch buffer.
+        // Also verify PageCompressionInfoRef::parse_ci_bytes_into reuses its anchor scratch buffer.
         let (anchor_64, anchor_bits) = build_mixed_cd_record(64, false, false);
         let ci_bytes =
             crate::page_compression::build_ci_bytes(Some(&anchor_64), &[], 1).expect("ci bytes");
         let mut anchor_scratch = CdRecordScratch::new();
-        let _ = crate::page_compression::PageCompressionInfo::parse_ci_bytes_into(
+        let _ = crate::page_compression::PageCompressionInfoRef::parse_ci_bytes_into(
             &ci_bytes,
             &anchor_bits,
             1,
@@ -1974,7 +1815,7 @@ mod tests {
         let anchor_cap = anchor_scratch.capacity();
         let anchor_ptr = anchor_scratch.col_offsets().as_ptr();
         for bound in [None, Some(10), Some(3), Some(0)] {
-            let _ = crate::page_compression::PageCompressionInfo::parse_ci_bytes_into(
+            let _ = crate::page_compression::PageCompressionInfoRef::parse_ci_bytes_into(
                 &ci_bytes,
                 &anchor_bits,
                 1,
@@ -1994,13 +1835,13 @@ mod tests {
         // Corrupt nibble for column 12 (byte index 2 + 12/2 = 8, low nibble) to invalid 0xF.
         rec[2 + 6] = (rec[2 + 6] & 0xf0) | 0x0f;
 
+        let mut scratch = CdRecordScratch::new();
         // Unbounded full parse rejects the corrupted trailing nibble.
         assert!(matches!(
-            parse_cd_record(&rec, &bits, 1, 3, 0),
+            parse_cd_record_into(&rec, &bits, 1, 3, 0, None, &mut scratch),
             Err(BakError::InvalidRecord { .. })
         ));
 
-        let mut scratch = CdRecordScratch::new();
         // Bounded parse up to col 5 has no Long column in 0..=5 -> stops early and succeeds.
         let early = parse_cd_record_into(&rec, &bits, 1, 3, 0, Some(5), &mut scratch)
             .expect("bounded early stop should skip unprojected trailing nibble");

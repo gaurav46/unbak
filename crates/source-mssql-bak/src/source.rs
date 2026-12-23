@@ -43,7 +43,7 @@ use crate::lob::{
 };
 use crate::mtf::{MTF_CARRY_BUFFER_BYTES, MtfStreamParser};
 use crate::page::{PAGE_SIZE, Page, PageType, is_zeroed_page};
-use crate::page_compression::{PageCompressionInfo, is_page_compressed};
+use crate::page_compression::{PageCompressionInfoRef, is_page_compressed};
 use crate::reader::{
     BakReadAt, BakReader, ReadRange, max_coalesced_span_len_by, next_coalesced_span_by,
 };
@@ -1668,7 +1668,7 @@ impl DecodeContext {
         let hdr = page.header();
         let max_cd_col = self.builder.max_projected_cd_ordinal();
         let page_ci = if is_page_compressed(page) {
-            Some(PageCompressionInfo::parse_into(
+            Some(PageCompressionInfoRef::parse_into(
                 page,
                 &self.cd_bit_mask,
                 max_cd_col,
