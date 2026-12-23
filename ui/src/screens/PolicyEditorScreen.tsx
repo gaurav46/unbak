@@ -1460,7 +1460,16 @@ function PolicyVersionEditor({
   ]);
 
   const saveVersionAsync = useCallback(async (): Promise<void> => {
-    const created = await createVersion.mutateAsync(draft);
+    const normalizedDraft = draft.subsetting
+      ? {
+          ...draft,
+          subsetting: {
+            ...draft.subsetting,
+            root_predicate: draft.subsetting.root_predicate?.trim() || null,
+          },
+        }
+      : draft;
+    const created = await createVersion.mutateAsync(normalizedDraft);
     cancelPendingDraftSave();
     lastPersistedDraftRef.current = null;
     clearPolicyDraft(user.id, policy.id);
