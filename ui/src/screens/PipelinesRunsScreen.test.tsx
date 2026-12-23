@@ -313,7 +313,19 @@ describe('PipelinesRunsScreen', () => {
     expect(await screen.findByText('failed (corrupt_page)')).toBeInTheDocument();
     expect(screen.getByText('checksum mismatch')).toBeInTheDocument();
     expect(screen.getByText('worker-01')).toBeInTheDocument();
-    expect(await screen.findByText(/canary leak scan/i)).toHaveTextContent(/FAILED/);
+
+    const leakAlert = await screen.findByRole('alert');
+    expect(leakAlert).toHaveTextContent(/canary leak scan:\s*FAILED/i);
+    expect(leakAlert).toHaveClass('border-rose-300', 'bg-rose-50', 'text-rose-900');
+    expect(leakAlert.querySelector('svg.lucide-shield-alert')).toHaveClass('text-rose-600');
+    expect(leakAlert.querySelector('svg.lucide-shield-check')).toBeNull();
+
+    const complianceHeading = screen.getByRole('heading', { name: /compliance report/i });
+    expect(complianceHeading.querySelector('svg.lucide-shield-alert')).toHaveClass('text-rose-600');
+    const complianceSection = complianceHeading.closest('section');
+    expect(complianceSection).toHaveClass('print-compliance-failed', 'border-rose-300');
+    expect(complianceSection).not.toHaveClass('border-emerald-200');
+
     expect(screen.getByText(/key versions:/i)).toHaveTextContent('—');
   });
 
@@ -1856,6 +1868,78 @@ describe('PipelinesRunsScreen', () => {
     expect(screen.getByText('0 * * * * (Europe/London)')).toBeInTheDocument();
   });
 
+  it('blocks empty cron in Cron mode across InlineScheduleEditor, CreatePipelineForm, EditPipelineForm, and ClonePipelineModal', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+
+    // InlineScheduleEditor: empty or invalid cron in Cron mode blocks Save Schedule;
+    // switching to Manual re-enables clearing the schedule to schedule_cron: null.
+    await user.click(
+      screen.getByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+    const scheduleForm = screen.getByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    await user.click(within(scheduleForm).getByRole('tab', { name: /^cron$/i }));
+    const inlineCronInput = within(scheduleForm).getByLabelText(/cron expression/i);
+    await user.clear(inlineCronInput);
+    await user.click(inlineCronInput);
+    await user.paste('bad cron');
+    expect(within(scheduleForm).getByRole('button', { name: /^save schedule$/i })).toBeDisabled();
+
+    await user.clear(inlineCronInput);
+    expect(within(scheduleForm).getByRole('button', { name: /^save schedule$/i })).toBeDisabled();
+    await user.click(within(scheduleForm).getByRole('tab', { name: /^manual$/i }));
+    expect(within(scheduleForm).getByRole('button', { name: /^save schedule$/i })).toBeEnabled();
+    await user.click(within(scheduleForm).getByRole('button', { name: /^save schedule$/i }));
+    await waitFor(() => expect(screen.queryByText('0 2 * * * (UTC)')).not.toBeInTheDocument());
+
+    // CreatePipelineForm: empty cron in Cron mode blocks submission; switching to Manual re-enables it.
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = screen.getByRole('form', { name: /create pipeline/i });
+    await within(createForm).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    const createNameInput = within(createForm).getByLabelText(/pipeline name/i);
+    await user.click(createNameInput);
+    await user.paste('empty-cron-guard');
+    await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+    await waitFor(() =>
+      expect(within(createForm).getByLabelText(/policy version/i)).toHaveValue('2'),
+    );
+
+    await user.click(within(createForm).getByRole('tab', { name: /^cron$/i }));
+    expect(within(createForm).getByRole('button', { name: /^create pipeline$/i })).toBeDisabled();
+    const createCronInput = within(createForm).getByLabelText(/cron expression/i);
+    await user.click(createCronInput);
+    await user.paste('not valid');
+    expect(within(createForm).getByRole('button', { name: /^create pipeline$/i })).toBeDisabled();
+    await user.click(within(createForm).getByRole('tab', { name: /^manual$/i }));
+    expect(within(createForm).getByRole('button', { name: /^create pipeline$/i })).toBeEnabled();
+
+    // EditPipelineForm: empty cron in Cron mode blocks submission; switching to Manual re-enables it.
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm = screen.getByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(within(editForm).getByRole('tab', { name: /^cron$/i }));
+    expect(within(editForm).getByRole('button', { name: /^save changes$/i })).toBeDisabled();
+    await user.click(within(editForm).getByRole('tab', { name: /^manual$/i }));
+    expect(within(editForm).getByRole('button', { name: /^save changes$/i })).toBeEnabled();
+    await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
+
+    // ClonePipelineModal: empty cron in Cron mode blocks submission; switching to Manual re-enables it.
+    await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
+    const cloneDialog = await screen.findByRole('dialog');
+    await user.click(within(cloneDialog).getByRole('tab', { name: /^cron$/i }));
+    const cloneCronInput = within(cloneDialog).getByLabelText(/cron expression/i);
+    await user.clear(cloneCronInput);
+    expect(within(cloneDialog).getByRole('button', { name: /^clone pipeline$/i })).toBeDisabled();
+    await user.click(within(cloneDialog).getByRole('tab', { name: /^manual$/i }));
+    expect(within(cloneDialog).getByRole('button', { name: /^clone pipeline$/i })).toBeEnabled();
+    await user.click(within(cloneDialog).getByRole('button', { name: /^cancel$/i }));
+  });
+
   it('supports pause/resume, adding, editing, and clearing schedules inline', async () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator', 'pipelines');
@@ -2671,6 +2755,202 @@ describe('PipelinesRunsScreen', () => {
       within(main).queryByRole('region', { name: /bulk schedule actions/i }),
     ).not.toBeInTheDocument();
     expect(document.activeElement).not.toBe(document.body);
+    expect(within(main).getByLabelText(/search pipelines/i)).toHaveFocus();
+  });
+
+  it('prunes hidden selections when filters settle, announces cleared count, and scopes Select All Visible and submission payloads to visible pipelines', async () => {
+    const user = userEvent.setup();
+    const submittedPayloads: { pipeline_ids: string[]; schedule_enabled: boolean }[] = [];
+    server.use(
+      http.post(`${API_BASE}/pipelines/bulk-schedule`, async ({ request }) => {
+        const body = (await request.json()) as {
+          pipeline_ids: string[];
+          schedule_enabled: boolean;
+        };
+        submittedPayloads.push(body);
+        return HttpResponse.json({
+          updated: [],
+          skipped: [],
+          errors: [],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    const main = screen.getByRole('main');
+
+    // Select both visible pipelines.
+    await user.click(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i));
+    const toolbar = await within(main).findByRole('region', { name: /bulk schedule actions/i });
+    await user.click(within(toolbar).getByRole('button', { name: /select all visible/i }));
+    expect(within(toolbar).getByText(/2 pipelines selected/i)).toBeInTheDocument();
+    expect(within(toolbar).getByText(/scoped to visible pipelines/i)).toBeInTheDocument();
+
+    // Filtering to active schedules hides the manual-only clinical pipeline and prunes it once settled.
+    await user.selectOptions(
+      within(main).getByLabelText(/filter pipelines by schedule status/i),
+      'active',
+    );
+    await waitFor(() => {
+      expect(
+        within(main).queryByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+      ).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(within(toolbar).getByText(/1 pipeline selected/i)).toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+        /cleared 1 hidden selection after updating filters/i,
+      );
+    });
+
+    // Clearing the schedule filter shows the manual pipeline unchecked (pruned, not hidden).
+    await user.selectOptions(
+      within(main).getByLabelText(/filter pipelines by schedule status/i),
+      '',
+    );
+    await within(main).findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    expect(
+      within(main).getByLabelText(/select pipeline clinical-lowerenv-to-clickhouse/i),
+    ).not.toBeChecked();
+    expect(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i)).toBeChecked();
+
+    // Select both again, then search for "claims" and verify Select All Visible and submission stay visible-only.
+    await user.click(
+      within(main).getByLabelText(/select pipeline clinical-lowerenv-to-clickhouse/i),
+    );
+    expect(within(toolbar).getByText(/2 pipelines selected/i)).toBeInTheDocument();
+
+    await user.type(within(main).getByLabelText(/search pipelines/i), 'claims');
+    await waitFor(() => {
+      expect(
+        within(main).queryByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+      ).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(within(toolbar).getByText(/1 pipeline selected/i)).toBeInTheDocument();
+    });
+
+    await user.click(within(toolbar).getByRole('button', { name: /select all visible/i }));
+    expect(within(toolbar).getByText(/1 pipeline selected/i)).toBeInTheDocument();
+
+    await user.click(within(toolbar).getByRole('button', { name: /pause selected/i }));
+    await waitFor(() => expect(submittedPayloads).toHaveLength(1));
+    expect(submittedPayloads[0]).toEqual({
+      pipeline_ids: [PIPELINE_CLAIMS],
+      schedule_enabled: false,
+    });
+  });
+
+  it('retains only visible failed pipelines selected on partial bulk-schedule error for one-click retry', async () => {
+    const user = userEvent.setup();
+    const submittedPayloads: { pipeline_ids: string[]; schedule_enabled: boolean }[] = [];
+    let attempt = 0;
+
+    server.use(
+      http.post(`${API_BASE}/pipelines/bulk-schedule`, async ({ request }) => {
+        const body = (await request.json()) as {
+          pipeline_ids: string[];
+          schedule_enabled: boolean;
+        };
+        submittedPayloads.push(body);
+        attempt += 1;
+        if (attempt === 1) {
+          return HttpResponse.json({
+            updated: [{ id: PIPELINE_CLINICAL }],
+            skipped: [],
+            errors: [
+              {
+                pipeline_id: PIPELINE_CLAIMS,
+                code: 'conflict',
+                message: 'Schedule version conflict.',
+              },
+            ],
+          });
+        }
+        return HttpResponse.json({
+          updated: [{ id: PIPELINE_CLAIMS }],
+          skipped: [],
+          errors: [],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    const main = screen.getByRole('main');
+
+    await user.click(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i));
+    const toolbar = await within(main).findByRole('region', { name: /bulk schedule actions/i });
+    await user.click(within(toolbar).getByRole('button', { name: /select all visible/i }));
+    expect(within(toolbar).getByText(/2 pipelines selected/i)).toBeInTheDocument();
+
+    await user.click(within(toolbar).getByRole('button', { name: /pause selected/i }));
+
+    // Partial-failure alert banner renders with error emphasis and retry note.
+    const alertBanner = await within(main).findByRole('alert');
+    expect(alertBanner).toHaveTextContent(/bulk pause complete: 1 updated, 1 failed/i);
+    expect(alertBanner).toHaveTextContent(/claims-to-iceberg-lake: Schedule version conflict\./i);
+    expect(alertBanner).toHaveTextContent(/1 failed pipeline remains selected for retry\./i);
+
+    // Bulk toolbar stays visible with only the failed visible pipeline selected; focus is not moved to search.
+    expect(within(toolbar).getByText(/1 pipeline selected/i)).toBeInTheDocument();
+    expect(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i)).toBeChecked();
+    expect(
+      within(main).getByLabelText(/select pipeline clinical-lowerenv-to-clickhouse/i),
+    ).not.toBeChecked();
+    expect(within(main).getByLabelText(/search pipelines/i)).not.toHaveFocus();
+
+    // One-click retry submits only the failed pipeline and clears selection once it succeeds.
+    await user.click(within(toolbar).getByRole('button', { name: /pause selected/i }));
+    const successBanner = await within(main).findByRole('status');
+    expect(successBanner).toHaveTextContent(/bulk pause complete: 1 updated\./i);
+    expect(submittedPayloads).toHaveLength(2);
+    expect(submittedPayloads[1]).toEqual({
+      pipeline_ids: [PIPELINE_CLAIMS],
+      schedule_enabled: false,
+    });
+    expect(
+      within(main).queryByRole('region', { name: /bulk schedule actions/i }),
+    ).not.toBeInTheDocument();
+    expect(within(main).getByLabelText(/search pipelines/i)).toHaveFocus();
+  });
+
+  it('clears selection and restores focus when partial bulk-schedule errors only reference non-visible pipelines', async () => {
+    const user = userEvent.setup();
+    const missingPipelineId = '00000000-0000-4000-800b-999999999999';
+    server.use(
+      http.post(`${API_BASE}/pipelines/bulk-schedule`, () =>
+        HttpResponse.json({
+          updated: [],
+          skipped: [],
+          errors: [
+            {
+              pipeline_id: missingPipelineId,
+              code: 'not_found',
+              message: `pipeline \`${missingPipelineId}\` not found`,
+            },
+          ],
+        }),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    const main = screen.getByRole('main');
+
+    await user.click(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i));
+    const toolbar = await within(main).findByRole('region', { name: /bulk schedule actions/i });
+    await user.click(within(toolbar).getByRole('button', { name: /pause selected/i }));
+
+    const alertBanner = await within(main).findByRole('alert');
+    expect(alertBanner).toHaveTextContent(/bulk pause complete: 0 updated, 1 failed\./i);
+    expect(alertBanner).not.toHaveTextContent(/selected for retry/i);
+    expect(
+      within(main).queryByRole('region', { name: /bulk schedule actions/i }),
+    ).not.toBeInTheDocument();
     expect(within(main).getByLabelText(/search pipelines/i)).toHaveFocus();
   });
 
@@ -3886,6 +4166,105 @@ describe('PipelinesRunsScreen', () => {
     await user.click(within(dialog).getByRole('button', { name: /^clone pipeline$/i }));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(capturedCloneBody).toHaveProperty('target_mode', 'raw');
+  });
+
+  it('rejects empty cron input in InlineScheduleEditor Cron mode while still allowing Manual clearing', async () => {
+    const user = userEvent.setup();
+    let scheduleRequests = 0;
+    server.use(
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/schedule`, () => {
+        scheduleRequests += 1;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(
+      screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const scheduleForm = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+
+    await user.click(within(scheduleForm).getByRole('tab', { name: /^cron$/i }));
+    const cronInput = within(scheduleForm).getByLabelText(/cron expression/i);
+    await user.clear(cronInput);
+
+    const saveButton = within(scheduleForm).getByRole('button', { name: /^save schedule$/i });
+    expect(saveButton).toBeDisabled();
+
+    // Submitting programmatically while cron is empty focuses the cron field and sends no request.
+    fireEvent.submit(scheduleForm);
+    expect(cronInput).toHaveFocus();
+    expect(scheduleRequests).toBe(0);
+
+    // Providing a valid cron expression enables saving.
+    await user.type(cronInput, '0 4 * * *');
+    expect(saveButton).toBeEnabled();
+
+    // Switching to Manual mode keeps saving enabled so operators can still clear schedules.
+    await user.click(within(scheduleForm).getByRole('tab', { name: /^manual$/i }));
+    expect(saveButton).toBeEnabled();
+  });
+
+  it('binds value="" and disables submission while ClonePipelineModal loads approved policy versions', async () => {
+    const user = userEvent.setup();
+    let resolveVersions: (() => void) | null = null;
+    let cloneRequests = 0;
+    const versionsGate = new Promise<void>((resolve) => {
+      resolveVersions = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/policies/:id/versions`, async () => {
+        await versionsGate;
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8009-000000000001',
+            policy_id: POLICY_PROD,
+            version: 1,
+            state: 'approved',
+            created_at: '2026-12-01T00:00:00Z',
+          },
+        ]);
+      }),
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLAIMS}/clone`, () => {
+        cloneRequests += 1;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
+
+    const dialog = await screen.findByRole('dialog');
+    const versionSelect = within(dialog).getByLabelText(/policy version/i);
+    const loadingOption = within(versionSelect).getByRole('option', {
+      name: /loading approved versions/i,
+    });
+    const submitButton = within(dialog).getByRole('button', { name: /^clone pipeline$/i });
+
+    expect(versionSelect).toBeDisabled();
+    expect(versionSelect).toHaveValue('');
+    expect(loadingOption).toHaveAttribute('value', '');
+    expect(submitButton).toBeDisabled();
+
+    // Submitting programmatically while loading is ignored.
+    const form = dialog.querySelector('form');
+    expect(form).not.toBeNull();
+    fireEvent.submit(form!);
+    expect(cloneRequests).toBe(0);
+
+    // Resolving approved versions populates the select and enables submission.
+    act(() => {
+      resolveVersions?.();
+    });
+    await waitFor(() => expect(versionSelect).toHaveValue('1'));
+    expect(versionSelect).toBeEnabled();
+    expect(submitButton).toBeEnabled();
   });
 
   it('virtualizes large partition tables (< 40 mounted rows for 500 partitions) and updates visible rows on scroll', async () => {

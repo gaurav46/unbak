@@ -1,8 +1,8 @@
 //! Control-plane pre-flight validation, SSRF policy, and probe helpers for connection and sink tests.
 //!
 //! HTTP `/test` routes execute control-plane-only pre-flight checks
-//! ([`preflight_connection_probe`] and [`preflight_sink_probe`]) before dispatching live
-//! authenticated data-plane probes to `unbak-worker`:
+//! ([`preflight_connection_probe_for_user`] and [`preflight_sink_probe_for_user`]) before
+//! dispatching live authenticated data-plane probes to `unbak-worker`:
 //! 1. **Configuration schema & ADR 0008 check** — validates required connector fields and ensures
 //!    no plaintext credentials or embedded URL credentials appear in `config` / `object_store_url`.
 //! 2. **Secret reference verification** — verifies that `secret_id` (if provided) exists in the
@@ -81,22 +81,6 @@ pub struct PreflightOutcome {
     pub has_fatal: bool,
 }
 
-/// Run control-plane-only pre-flight checks for a source connection (configuration syntax,
-/// ADR 0008 inline-credential rejection, secret reference existence and credential purpose
-/// verification without unwrapping, worker discovery readiness, and SSRF hostname policy
-/// pre-check). Never opens data-plane sockets or reads local filesystems.
-///
-/// Omits secret metadata (`name`, `version`) from step messages (deny-by-default). Call
-/// [`preflight_connection_probe_for_user`] when the authenticated caller's `Permission::KeysRead`
-/// entitlement is known.
-pub async fn preflight_connection_probe(
-    store: &dyn MetadataStore,
-    req: &TestConnectionRequest,
-    policy: ProbePolicy,
-) -> PreflightOutcome {
-    preflight_connection_probe_for_user(store, req, policy, false).await
-}
-
 struct PreflightInput<'a> {
     target_kind: ProbeJobTargetKind,
     kind: &'a str,
@@ -161,8 +145,13 @@ async fn run_preflight_probe(
     }
 }
 
-/// Run control-plane-only pre-flight checks for a source connection, gating secret metadata
-/// (`name`, `version`) disclosure on `can_read_keys` (`Permission::KeysRead`).
+/// Run control-plane-only pre-flight checks for a source connection (configuration syntax,
+/// ADR 0008 inline-credential rejection, secret reference existence and credential purpose
+/// verification without unwrapping, worker discovery readiness, and SSRF hostname policy
+/// pre-check). Never opens data-plane sockets or reads local filesystems.
+///
+/// Gates secret metadata (`name`, `version`) disclosure in step messages on `can_read_keys`
+/// (`Permission::KeysRead`).
 pub async fn preflight_connection_probe_for_user(
     store: &dyn MetadataStore,
     req: &TestConnectionRequest,
@@ -192,19 +181,8 @@ pub async fn preflight_connection_probe_for_user(
 /// without unwrapping, and SSRF hostname policy pre-check). Never opens data-plane sockets or
 /// reads local filesystems.
 ///
-/// Omits secret metadata (`name`, `version`) from step messages (deny-by-default). Call
-/// [`preflight_sink_probe_for_user`] when the authenticated caller's `Permission::KeysRead`
-/// entitlement is known.
-pub async fn preflight_sink_probe(
-    store: &dyn MetadataStore,
-    req: &TestSinkRequest,
-    policy: ProbePolicy,
-) -> PreflightOutcome {
-    preflight_sink_probe_for_user(store, req, policy, false).await
-}
-
-/// Run control-plane-only pre-flight checks for a target sink, gating secret metadata
-/// (`name`, `version`) disclosure on `can_read_keys` (`Permission::KeysRead`).
+/// Gates secret metadata (`name`, `version`) disclosure in step messages on `can_read_keys`
+/// (`Permission::KeysRead`).
 pub async fn preflight_sink_probe_for_user(
     store: &dyn MetadataStore,
     req: &TestSinkRequest,
@@ -1434,7 +1412,9 @@ mod tests {
             }),
             secret_id: None,
         };
-        let pg_pre = preflight_connection_probe(&store, &pg_req, ProbePolicy::strict()).await;
+        let pg_pre =
+            preflight_connection_probe_for_user(&store, &pg_req, ProbePolicy::strict(), false)
+                .await;
         assert!(!pg_pre.has_fatal);
         let pg_disc = pg_pre
             .steps
@@ -1451,7 +1431,9 @@ mod tests {
             config: json!({ "uri": "s3://synthetic-backups/sample.bak" }),
             secret_id: None,
         };
-        let cloud_pre = preflight_connection_probe(&store, &cloud_req, ProbePolicy::strict()).await;
+        let cloud_pre =
+            preflight_connection_probe_for_user(&store, &cloud_req, ProbePolicy::strict(), false)
+                .await;
         assert!(!cloud_pre.has_fatal);
         let cloud_disc = cloud_pre
             .steps
@@ -1468,7 +1450,9 @@ mod tests {
             config: json!({ "uri": "sample.bak" }),
             secret_id: None,
         };
-        let local_pre = preflight_connection_probe(&store, &local_req, ProbePolicy::strict()).await;
+        let local_pre =
+            preflight_connection_probe_for_user(&store, &local_req, ProbePolicy::strict(), false)
+                .await;
         assert!(!local_pre.has_fatal);
         let local_disc = local_pre
             .steps

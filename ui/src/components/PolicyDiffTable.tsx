@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 import { MinusCircle, PlusCircle, RefreshCw } from 'lucide-react';
 import type { ChangeType, PolicyDiffEntry } from '../lib/policyDiff';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -41,7 +41,7 @@ export interface PolicyDiffTableProps {
   renderPreviewAction?: (entry: PolicyDiffEntry) => ReactNode;
 }
 
-export function PolicyDiffTable({
+function PolicyDiffTableInner({
   entries,
   ariaLabel,
   keyPrefix,
@@ -117,3 +117,6 @@ export function PolicyDiffTable({
     </ScrollableRegion>
   );
 }
+
+export const PolicyDiffTable = memo(PolicyDiffTableInner);
+PolicyDiffTable.displayName = 'PolicyDiffTable';
