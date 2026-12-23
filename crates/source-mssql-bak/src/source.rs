@@ -543,7 +543,6 @@ fn run_dispatched_decode(
     match dispatch {
         DecodeDispatch::SelectiveV2 {
             extent_range,
-            target_chunks,
             allowed_lob_aus,
             max_uncomp,
         } => {
@@ -551,7 +550,6 @@ fn run_dispatched_decode(
                 reader,
                 meta,
                 extent_range,
-                &target_chunks,
                 allowed_lob_aus,
                 max_uncomp,
                 decode_ctx,
@@ -641,7 +639,6 @@ struct StreamingV2Bounds {
 enum DecodeDispatch {
     SelectiveV2 {
         extent_range: ExtentRange,
-        target_chunks: Vec<usize>,
         allowed_lob_aus: Arc<HashSet<u64>>,
         max_uncomp: usize,
     },
@@ -789,19 +786,11 @@ fn resolve_decode_dispatch(
                 end_extent: *end_extent,
             };
             match meta.container.format {
-                ContainerFormat::MssqlBakV2 { .. } => {
-                    let target_chunks = meta.alloc_index.chunks_for_extent_range_cancellable(
-                        &meta.container,
-                        extent_range,
-                        cancel,
-                    )?;
-                    Ok(DecodeDispatch::SelectiveV2 {
-                        extent_range,
-                        target_chunks,
-                        allowed_lob_aus,
-                        max_uncomp,
-                    })
-                }
+                ContainerFormat::MssqlBakV2 { .. } => Ok(DecodeDispatch::SelectiveV2 {
+                    extent_range,
+                    allowed_lob_aus,
+                    max_uncomp,
+                }),
                 ContainerFormat::MtfUncompressed => Ok(DecodeDispatch::SelectiveUncompressed {
                     extent_range,
                     allowed_lob_aus,
@@ -2247,7 +2236,6 @@ where
 
 struct SelectiveV2Plan {
     plan: SelectedChunksPlan,
-    lob_cache_bytes: usize,
     lob_persistent_bytes: usize,
     lob_scratch_bytes: usize,
     batch_reserve_bytes: usize,
@@ -2256,8 +2244,11 @@ struct SelectiveV2Plan {
 
 #[derive(Clone, Copy)]
 struct V2PlanLobBudget {
-    cache_bytes: usize,
+    /// Bytes held outside the window permit (e.g. persistent `LazyLobResolver` LRU cache).
+    external_held_bytes: usize,
+    /// Bytes retained inside the window permit for per-window LOB decompression scratch.
     persistent_bytes: usize,
+    /// Bytes retained inside the window permit for LOB assembly scratch.
     scratch_bytes: usize,
     scratch_overflow_ctx: &'static str,
     batch_reserve_overflow_ctx: &'static str,
@@ -2268,10 +2259,15 @@ fn finalize_selective_v2_plan(
     lob: V2PlanLobBudget,
     ctx: &DecodeContext,
 ) -> BakResult<SelectiveV2Plan> {
-    let base_held = plan
+    let window_base = plan
         .total_uncomp
         .checked_add(lob.persistent_bytes)
         .and_then(|v| v.checked_add(lob.scratch_bytes))
+        .ok_or(BakError::Overflow {
+            context: lob.scratch_overflow_ctx,
+        })?;
+    let base_held = window_base
+        .checked_add(lob.external_held_bytes)
         .ok_or(BakError::Overflow {
             context: lob.scratch_overflow_ctx,
         })?;
@@ -2282,7 +2278,7 @@ fn finalize_selective_v2_plan(
         base_held,
     );
     let keep_after_decomp =
-        base_held
+        window_base
             .checked_add(batch_reserve_bytes)
             .ok_or(BakError::Overflow {
                 context: lob.batch_reserve_overflow_ctx,
@@ -2290,7 +2286,6 @@ fn finalize_selective_v2_plan(
     let combined_peak = plan.peak_bytes()?.max(keep_after_decomp);
     Ok(SelectiveV2Plan {
         plan,
-        lob_cache_bytes: lob.cache_bytes,
         lob_persistent_bytes: lob.persistent_bytes,
         lob_scratch_bytes: lob.scratch_bytes,
         batch_reserve_bytes,
@@ -2298,42 +2293,32 @@ fn finalize_selective_v2_plan(
     })
 }
 
-fn build_selective_v2_plan(
+fn build_selective_v2_window_plan(
     meta: &CachedBackupMetadata,
     data_chunks: &[usize],
-    has_lob_capability: bool,
+    lob_cache_bytes: usize,
+    lob_decomp_scratch: usize,
     max_uncomp: usize,
     ctx: &DecodeContext,
 ) -> BakResult<SelectiveV2Plan> {
+    let avail_for_windows = ctx.budget.capacity().saturating_sub(lob_cache_bytes);
     let plan = plan_selected_chunks(
         &meta.container,
         data_chunks,
         max_uncomp,
-        Some(ctx.budget.capacity()),
+        Some(avail_for_windows),
     )?;
-    let (lob_cache_bytes, lob_decomp_scratch) =
-        compute_lazy_lob_budget(has_lob_capability, true, meta, ctx, plan.total_uncomp)?;
-    let lob_persistent_bytes =
-        lob_cache_bytes
-            .checked_add(lob_decomp_scratch)
-            .ok_or(BakError::Overflow {
-                context: "selective_v2_lob_persistent",
-            })?;
-    let desired_lob_scratch = if has_lob_capability {
-        lob_cache_bytes.min(ctx.max_lob_bytes)
-    } else {
-        0
-    };
-    let post_decomp_headroom = ctx
-        .budget
-        .capacity()
-        .saturating_sub(plan.total_uncomp.saturating_add(lob_persistent_bytes));
+    let desired_lob_scratch = lob_cache_bytes.min(ctx.max_lob_bytes);
+    let post_decomp_base = lob_cache_bytes
+        .saturating_add(plan.total_uncomp)
+        .saturating_add(lob_decomp_scratch);
+    let post_decomp_headroom = ctx.budget.capacity().saturating_sub(post_decomp_base);
     let lob_scratch_bytes = desired_lob_scratch.min(post_decomp_headroom / 2);
     finalize_selective_v2_plan(
         plan,
         V2PlanLobBudget {
-            cache_bytes: lob_cache_bytes,
-            persistent_bytes: lob_persistent_bytes,
+            external_held_bytes: lob_cache_bytes,
+            persistent_bytes: lob_decomp_scratch,
             scratch_bytes: lob_scratch_bytes,
             scratch_overflow_ctx: "selective_v2_lob_scratch",
             batch_reserve_overflow_ctx: "selective_v2_batch_reserve",
@@ -2363,7 +2348,7 @@ fn build_sample_v2_plan(
     finalize_selective_v2_plan(
         plan,
         V2PlanLobBudget {
-            cache_bytes: 0,
+            external_held_bytes: 0,
             persistent_bytes: 0,
             scratch_bytes: lob_scratch_bytes,
             scratch_overflow_ctx: "sample_v2_lob_scratch",
@@ -2373,20 +2358,41 @@ fn build_sample_v2_plan(
     )
 }
 
+struct PersistentLobAcquire<'a, 'b> {
+    resolver: &'b mut Option<LazyLobResolver<'a>>,
+    stats: &'b mut LazyLobStats,
+    cfg: StreamingLobPermitConfig<'a, 'b>,
+}
+
 fn acquire_and_decompress_v2_plan(
     reader: &BakReader,
     container: &BakContainer,
     plan: &SelectiveV2Plan,
     ctx: &DecodeContext,
     keep_permit_overflow_ctx: &'static str,
+    persistent_lob: Option<PersistentLobAcquire<'_, '_>>,
 ) -> BakResult<(SelectiveV2Window, SelectiveReadStats)> {
-    let mut combined_permit = ctx
-        .rt_handle
-        .block_on(
-            ctx.budget
-                .acquire_cancellable(plan.combined_peak, &ctx.cancel),
-        )
-        .map_err(BakError::Core)?;
+    let mut combined_permit = match persistent_lob {
+        Some(lob) => {
+            if let Some(resolver) = lob.resolver.as_mut() {
+                resolver.clear_decomp_scratch();
+            }
+            acquire_streaming_window_permit(
+                lob.resolver,
+                lob.stats,
+                &lob.cfg,
+                plan.combined_peak,
+                ctx,
+            )?
+        }
+        None => ctx
+            .rt_handle
+            .block_on(
+                ctx.budget
+                    .acquire_cancellable(plan.combined_peak, &ctx.cancel),
+            )
+            .map_err(BakError::Core)?,
+    };
     let (runs, stats) = decompress_selected_chunks_with_permit(
         reader,
         container,
@@ -2410,7 +2416,6 @@ fn acquire_and_decompress_v2_plan(
     Ok((
         SelectiveV2Window {
             runs,
-            lob_cache_bytes: plan.lob_cache_bytes,
             lob_persistent_permit,
             lob_scratch_permit,
             batch_reserve,
@@ -2419,16 +2424,42 @@ fn acquire_and_decompress_v2_plan(
     ))
 }
 
+struct SelectiveTargetPage {
+    mtf_off: u64,
+    chunks: Vec<usize>,
+}
+
+struct ActiveSelectiveV2Window {
+    end_page_idx: usize,
+    page_idx: usize,
+    resume_slot: Option<u16>,
+    plan: SelectiveV2Plan,
+}
+
+fn collect_selective_window_chunks(pages: &[SelectiveTargetPage]) -> Vec<usize> {
+    let mut chunk_set = BTreeSet::new();
+    for page in pages {
+        for &c_idx in &page.chunks {
+            chunk_set.insert(c_idx);
+        }
+    }
+    chunk_set.into_iter().collect()
+}
+
 struct SelectiveV2Source<'a> {
     reader: &'a BakReader,
     meta: &'a CachedBackupMetadata,
-    target_pages: Vec<u64>,
+    target_pages: Vec<SelectiveTargetPage>,
     allowed_lob_aus: Arc<HashSet<u64>>,
+    lob_cache_bytes: usize,
+    lob_decomp_scratch: usize,
+    lob_resolver: Option<LazyLobResolver<'a>>,
     max_uncomp: usize,
-    plan: Option<SelectiveV2Plan>,
-    page_idx: usize,
-    resume_slot: Option<u16>,
-    last_stats: SelectiveReadStats,
+    avail_for_windows: usize,
+    window_target: usize,
+    next_page_idx: usize,
+    active_window: Option<ActiveSelectiveV2Window>,
+    stats: SelectiveReadStats,
     lob_stats: LazyLobStats,
 }
 
@@ -2437,34 +2468,43 @@ impl<'a> SelectiveV2Source<'a> {
         reader: &'a BakReader,
         meta: &'a CachedBackupMetadata,
         range: ExtentRange,
-        target_chunks: &[usize],
         allowed_lob_aus: Arc<HashSet<u64>>,
         max_uncomp: usize,
         ctx: &DecodeContext,
     ) -> BakResult<Self> {
-        let target_pages = collect_selective_target_pages(&meta.alloc_index, range)?;
-        let plan = if target_pages.is_empty() {
-            None
-        } else {
-            Some(build_selective_v2_plan(
-                meta,
-                target_chunks,
-                !allowed_lob_aus.is_empty(),
-                max_uncomp,
-                ctx,
-            )?)
-        };
+        let raw_pages = collect_selective_target_pages(&meta.alloc_index, range)?;
+        let mut target_pages = Vec::with_capacity(raw_pages.len());
+        for mtf_off in raw_pages {
+            if ctx.cancel.is_cancelled() {
+                return Err(BakError::Core(CoreError::Cancelled));
+            }
+            let chunks = chunks_overlapping_page(&meta.container, mtf_off);
+            target_pages.push(SelectiveTargetPage { mtf_off, chunks });
+        }
+
+        let has_lob = !allowed_lob_aus.is_empty();
+        let min_window = meta.v2_max_chunk_uncomp.max(PAGE_SIZE);
+        let (lob_cache_bytes, lob_decomp_scratch) =
+            compute_lazy_lob_budget(has_lob, true, meta, ctx, min_window)?;
+        let avail_for_windows = ctx.budget.capacity().saturating_sub(lob_cache_bytes);
+        let window_target = (avail_for_windows / 2)
+            .clamp(1, DEFAULT_STREAMING_WINDOW_BYTES)
+            .min(max_uncomp.max(1));
 
         Ok(Self {
             reader,
             meta,
             target_pages,
             allowed_lob_aus,
+            lob_cache_bytes,
+            lob_decomp_scratch,
+            lob_resolver: None,
             max_uncomp,
-            plan,
-            page_idx: 0,
-            resume_slot: None,
-            last_stats: SelectiveReadStats {
+            avail_for_windows,
+            window_target,
+            next_page_idx: 0,
+            active_window: None,
+            stats: SelectiveReadStats {
                 total_chunks: meta.container.chunks.len(),
                 chunks_decompressed: 0,
                 compressed_bytes_read: 0,
@@ -2474,54 +2514,182 @@ impl<'a> SelectiveV2Source<'a> {
         })
     }
 
-    /// Re-plan selective chunks for only the remaining unprocessed suffix `self.target_pages[self.page_idx..]`.
-    fn plan_remaining_suffix(&self, ctx: &DecodeContext) -> BakResult<Option<SelectiveV2Plan>> {
-        let Some(remaining_pages) = self.target_pages.get(self.page_idx..) else {
-            return Ok(None);
-        };
-        if remaining_pages.is_empty() {
-            return Ok(None);
+    fn window_exceeds_budget(
+        &self,
+        plan: &SelectiveV2Plan,
+        max_window_bytes: usize,
+    ) -> BakResult<bool> {
+        let peak = plan.plan.peak_bytes()?;
+        Ok(peak > max_window_bytes
+            || plan
+                .plan
+                .total_uncomp
+                .saturating_add(self.lob_decomp_scratch)
+                > self.avail_for_windows)
+    }
+
+    /// Partition the next bounded slice of `self.target_pages[self.next_page_idx..]` whose
+    /// combined uncompressed and scratch bytes fit within `DEFAULT_STREAMING_WINDOW_BYTES` and
+    /// available `ByteBudget` headroom, always advancing by at least one target page.
+    fn prepare_next_window(&mut self, ctx: &DecodeContext) -> BakResult<bool> {
+        let start_idx = self.next_page_idx;
+        if start_idx >= self.target_pages.len() {
+            return Ok(false);
         }
-        let mut chunk_set = BTreeSet::new();
-        for &mtf_off in remaining_pages {
+
+        let mut end_idx = start_idx;
+        let mut seen_chunks = HashSet::new();
+        let mut greedy_uncomp = 0usize;
+        let mut chunk_boundaries: Vec<usize> = Vec::new();
+
+        while let Some(page) = self.target_pages.get(end_idx) {
             if ctx.cancel.is_cancelled() {
                 return Err(BakError::Core(CoreError::Cancelled));
             }
-            for c_idx in chunks_overlapping_page(&self.meta.container, mtf_off) {
-                chunk_set.insert(c_idx);
+            let mut added_uncomp = 0usize;
+            for &c_idx in &page.chunks {
+                if !seen_chunks.contains(&c_idx) {
+                    let chunk = self.meta.container.chunks.get(c_idx).ok_or(
+                        BakError::InvalidContainer {
+                            offset: 0,
+                            detail: "selective window chunk index out of bounds",
+                        },
+                    )?;
+                    added_uncomp = added_uncomp.checked_add(chunk.uncompressed_len).ok_or(
+                        BakError::Overflow {
+                            context: "selective_window_uncomp",
+                        },
+                    )?;
+                }
             }
+            let next_uncomp =
+                greedy_uncomp
+                    .checked_add(added_uncomp)
+                    .ok_or(BakError::Overflow {
+                        context: "selective_window_uncomp",
+                    })?;
+            if end_idx > start_idx && added_uncomp > 0 && next_uncomp > self.window_target {
+                break;
+            }
+            if end_idx > start_idx && added_uncomp > 0 {
+                chunk_boundaries.push(end_idx);
+            }
+            for &c_idx in &page.chunks {
+                seen_chunks.insert(c_idx);
+            }
+            greedy_uncomp = next_uncomp;
+            end_idx += 1;
         }
-        let data_chunks: Vec<usize> = chunk_set.into_iter().collect();
-        Ok(Some(build_selective_v2_plan(
+
+        let max_window_bytes = self.avail_for_windows.min(DEFAULT_STREAMING_WINDOW_BYTES);
+        let mut data_chunks =
+            collect_selective_window_chunks(&self.target_pages[start_idx..end_idx]);
+        let mut win_plan = build_selective_v2_window_plan(
             self.meta,
             &data_chunks,
-            !self.allowed_lob_aus.is_empty(),
+            self.lob_cache_bytes,
+            self.lob_decomp_scratch,
             self.max_uncomp,
             ctx,
-        )?))
+        )?;
+
+        while self.window_exceeds_budget(&win_plan, max_window_bytes)? {
+            let Some(prev_end) = chunk_boundaries.pop() else {
+                break;
+            };
+            end_idx = prev_end;
+            data_chunks = collect_selective_window_chunks(&self.target_pages[start_idx..end_idx]);
+            win_plan = build_selective_v2_window_plan(
+                self.meta,
+                &data_chunks,
+                self.lob_cache_bytes,
+                self.lob_decomp_scratch,
+                self.max_uncomp,
+                ctx,
+            )?;
+        }
+
+        self.next_page_idx = end_idx;
+        self.active_window = Some(ActiveSelectiveV2Window {
+            end_page_idx: end_idx,
+            page_idx: start_idx,
+            resume_slot: None,
+            plan: win_plan,
+        });
+        Ok(true)
     }
-    fn acquire_and_decompress_selective_runs(
+
+    fn narrow_active_window(&mut self, ctx: &DecodeContext) -> BakResult<()> {
+        let Some(active) = self.active_window.as_mut() else {
+            return Ok(());
+        };
+        if active.page_idx >= active.end_page_idx {
+            self.active_window = None;
+            return Ok(());
+        }
+        let rem_pages = self
+            .target_pages
+            .get(active.page_idx..active.end_page_idx)
+            .unwrap_or(&[]);
+        let rem_chunks = collect_selective_window_chunks(rem_pages);
+        if rem_chunks.len() < active.plan.plan.unique_count {
+            active.plan = build_selective_v2_window_plan(
+                self.meta,
+                &rem_chunks,
+                self.lob_cache_bytes,
+                self.lob_decomp_scratch,
+                self.max_uncomp,
+                ctx,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn acquire_and_decompress_active_window(
         &mut self,
         ctx: &DecodeContext,
     ) -> BakResult<Option<SelectiveV2Window>> {
-        let Some(plan) = self.plan.as_ref() else {
+        if self.active_window.is_none() && !self.prepare_next_window(ctx)? {
             return Ok(None);
+        }
+        let Some(active) = self.active_window.as_ref() else {
+            return Ok(None);
+        };
+        let cfg = StreamingLobPermitConfig {
+            reader: self.reader,
+            meta: self.meta,
+            allowed_lob_aus: &self.allowed_lob_aus,
+            lob_cache_bytes: self.lob_cache_bytes,
+            max_lob_uncomp: self.max_uncomp,
+            overflow_ctx: "selective_v2_lob_plus_window",
         };
         let (window, stats) = acquire_and_decompress_v2_plan(
             self.reader,
             &self.meta.container,
-            plan,
+            &active.plan,
             ctx,
             "selective_v2_keep_permit",
+            Some(PersistentLobAcquire {
+                resolver: &mut self.lob_resolver,
+                stats: &mut self.lob_stats,
+                cfg,
+            }),
         )?;
-        self.last_stats = stats;
+        self.stats.chunks_decompressed = self
+            .stats
+            .chunks_decompressed
+            .saturating_add(stats.chunks_decompressed);
+        self.stats.compressed_bytes_read = self
+            .stats
+            .compressed_bytes_read
+            .saturating_add(stats.compressed_bytes_read);
+        self.stats.total_compressed_bytes = stats.total_compressed_bytes;
         Ok(Some(window))
     }
 }
 
 struct SelectiveV2Window {
     runs: Vec<DecompressedChunkRun>,
-    lob_cache_bytes: usize,
     lob_persistent_permit: BudgetPermit,
     lob_scratch_permit: BudgetPermit,
     batch_reserve: BudgetPermit,
@@ -2529,94 +2697,105 @@ struct SelectiveV2Window {
 
 impl PageWindowSource for SelectiveV2Source<'_> {
     fn has_more(&self) -> bool {
-        self.page_idx < self.target_pages.len()
+        self.active_window.is_some() || self.next_page_idx < self.target_pages.len()
     }
 
     fn decode_next_window(&mut self, ctx: &mut DecodeContext) -> BakResult<WindowOutcome> {
         let Some(SelectiveV2Window {
             runs,
-            lob_cache_bytes,
             lob_persistent_permit,
             lob_scratch_permit,
             mut batch_reserve,
-        }) = self.acquire_and_decompress_selective_runs(ctx)?
+        }) = self.acquire_and_decompress_active_window(ctx)?
         else {
             return Ok(WindowOutcome::Continue);
         };
 
+        let lob_held = self
+            .lob_resolver
+            .as_ref()
+            .map_or(0, LazyLobResolver::permit_bytes);
         let held_by_self = runs
             .iter()
             .map(DecompressedChunkRun::permit_bytes)
             .fold(0usize, usize::saturating_add)
+            .saturating_add(lob_held)
             .saturating_add(lob_persistent_permit.bytes())
             .saturating_add(lob_scratch_permit.bytes())
             .saturating_add(batch_reserve.bytes());
         let effective_batch_bytes = ctx.effective_batch_bytes(held_by_self);
 
-        let mut lazy_resolver = (!self.allowed_lob_aus.is_empty()).then(|| {
-            LazyLobResolver::new(
-                self.reader,
-                self.meta,
-                Arc::clone(&self.allowed_lob_aus),
-                ctx.cancel.clone(),
-                lob_cache_bytes,
-                self.max_uncomp,
-                lob_persistent_permit,
-            )
-        });
-
-        let mut backed = lazy_resolver.as_mut().map(|resolver| WindowBackedLazyLob {
-            resolver,
-            window: ActiveWindowSlice::Runs(&runs),
-        });
-        let lob_ref = backed
-            .as_mut()
-            .map(|r| LobStoreRef::Lazy(r as &mut dyn LazyLobPageFetcher));
+        let Some(active) = self.active_window.as_mut() else {
+            return Ok(WindowOutcome::Continue);
+        };
+        let end_page_idx = active.end_page_idx;
         let target_pages = &self.target_pages;
-        let outcome = decode_page_window(
-            ctx,
-            WindowDecodeParams {
-                lob_ref,
-                effective_batch_bytes,
-                lob_reserved_bytes: lob_scratch_permit.bytes(),
-            },
-            &mut batch_reserve,
-            &mut self.page_idx,
-            &mut self.resume_slot,
-            &mut [],
-            |idx, _| {
-                let Some(&mtf_off) = target_pages.get(idx) else {
-                    return Ok(WindowPage::End);
-                };
-                Ok(match slice_page_from_runs(&runs, mtf_off) {
-                    Some(raw_page) => WindowPage::Borrowed(raw_page),
-                    None => WindowPage::Skip,
-                })
-            },
-        )?;
-        if let Some(r) = lazy_resolver.as_ref() {
-            self.lob_stats.accumulate(r.stats());
+        let decode_result = {
+            let mut backed = self
+                .lob_resolver
+                .as_mut()
+                .map(|resolver| WindowBackedLazyLob {
+                    resolver,
+                    window: ActiveWindowSlice::Runs(&runs),
+                });
+            let lob_ref = backed
+                .as_mut()
+                .map(|r| LobStoreRef::Lazy(r as &mut dyn LazyLobPageFetcher));
+            decode_page_window(
+                ctx,
+                WindowDecodeParams {
+                    lob_ref,
+                    effective_batch_bytes,
+                    lob_reserved_bytes: lob_scratch_permit.bytes(),
+                },
+                &mut batch_reserve,
+                &mut active.page_idx,
+                &mut active.resume_slot,
+                &mut [],
+                |idx, _| {
+                    if idx >= end_page_idx {
+                        return Ok(WindowPage::End);
+                    }
+                    let Some(page) = target_pages.get(idx) else {
+                        return Ok(WindowPage::End);
+                    };
+                    Ok(match slice_page_from_runs(&runs, page.mtf_off) {
+                        Some(raw_page) => WindowPage::Borrowed(raw_page),
+                        None => WindowPage::Skip,
+                    })
+                },
+            )
+        };
+        if let Some(resolver) = self.lob_resolver.as_mut() {
+            resolver.clear_decomp_scratch();
         }
+        let outcome = decode_result?;
         match outcome {
             WindowLoopOutcome::Finished | WindowLoopOutcome::MaxRowsReached => {
+                self.active_window = None;
                 Ok(WindowOutcome::Continue)
             }
             WindowLoopOutcome::ReceiverClosed => Ok(WindowOutcome::ReceiverClosed),
             WindowLoopOutcome::NeedBlockingSend(batch) => {
-                self.plan = self.plan_remaining_suffix(ctx)?;
+                self.narrow_active_window(ctx)?;
                 Ok(WindowOutcome::NeedBlockingSend(batch))
             }
         }
     }
 
-    fn release_persistent_permits(&mut self) {}
+    fn release_persistent_permits(&mut self) {
+        if let Some(resolver) = self.lob_resolver.take() {
+            self.lob_stats.accumulate(resolver.stats());
+        }
+    }
 
     fn log_summary(&self, ctx: &DecodeContext) {
         tracing::debug!(
             table = %ctx.table_id,
             mode = "selective",
-            chunks_decompressed = self.last_stats.chunks_decompressed,
-            total_chunks = self.last_stats.total_chunks,
+            chunks_decompressed = self.stats.chunks_decompressed,
+            total_chunks = self.stats.total_chunks,
+            compressed_bytes_read = self.stats.compressed_bytes_read,
             lob_pages_read = self.lob_stats.pages_read,
             lob_cache_hits = self.lob_stats.cache_hits,
             lob_chunks_decompressed = self.lob_stats.chunks_decompressed,
@@ -2992,6 +3171,7 @@ impl<'a> SampleIndexedV2Source<'a> {
             &plan,
             ctx,
             "sample_v2_keep_permit",
+            None,
         )?;
         self.chunks_decompressed = self
             .chunks_decompressed
@@ -6063,7 +6243,11 @@ mod tests {
     /// Build a fixture with `data_page_count` data pages (in extent 6), `rows_per_page` rows
     /// each referencing a single LOB page (in extent 25), with `pad_pages_between` zeroed pages
     /// between each data page so each data page can sit in its own 64 KiB `MSSQLBAK` v2 chunk.
-    fn make_test_iam_page(page_id: i32, iam_obj: i32, ext: usize) -> [u8; PAGE_SIZE] {
+    fn make_test_iam_page_extents(
+        page_id: i32,
+        iam_obj: i32,
+        extents: &[usize],
+    ) -> [u8; PAGE_SIZE] {
         let mut p = [0u8; PAGE_SIZE];
         p[0] = 1;
         p[1] = 10;
@@ -6076,8 +6260,14 @@ mod tests {
         p[98..100].copy_from_slice(&94u16.to_le_bytes());
         p[96 + 44..96 + 46].copy_from_slice(&1i16.to_le_bytes());
         p[192..194].copy_from_slice(&7992u16.to_le_bytes());
-        p[194 + ext / 8] |= 1u8 << (ext % 8);
+        for &ext in extents {
+            p[194 + ext / 8] |= 1u8 << (ext % 8);
+        }
         p
+    }
+
+    fn make_test_iam_page(page_id: i32, iam_obj: i32, ext: usize) -> [u8; PAGE_SIZE] {
+        make_test_iam_page_extents(page_id, iam_obj, &[ext])
     }
 
     fn build_spaced_lob_fixture(
@@ -6161,7 +6351,8 @@ mod tests {
 
         let mut pages = build_four_mode_catalog_pages(obj_id, hobt_id, inrow_auid, lob_auid);
         pages.push(p_pfs);
-        pages.push(make_test_iam_page(30, inrow_au_obj, 6));
+        let inrow_extents: Vec<usize> = (6..6 + data_page_count.div_ceil(8).max(1)).collect();
+        pages.push(make_test_iam_page_extents(30, inrow_au_obj, &inrow_extents));
         pages.push(make_test_iam_page(31, lob_au_obj, 25));
         for page in data_pages {
             for _ in 0..pad_pages_between {
@@ -7422,5 +7613,312 @@ mod tests {
 
         assert!(reused_ptrs_same, "all three v2 buffers should be reused");
         assert_eq!(final_in_use, 0, "permit released on drop");
+    }
+
+    #[tokio::test]
+    async fn selective_v2_bounded_windows_prevent_quadratic_re_decompression_under_backpressure() {
+        use futures::TryStreamExt as _;
+
+        // 16 data pages separated by 8 pad pages (64 KiB) each -> 16 distinct 64 KiB data chunks
+        // (~1 MiB total selective chunks) in a single selective partition, 4 rows/page = 64 rows,
+        // each referencing an off-row LOB page.
+        let fixture = build_spaced_lob_fixture(16, 4, 8, 128);
+        let sel = Selection::new(
+            fixture.table_id.clone(),
+            Projection::for_table(&fixture.table_id, vec!["id".to_owned(), "note".to_owned()])
+                .expect("projection"),
+        );
+
+        // Reference unconstrained read.
+        let ref_source =
+            MssqlBakSource::from_bytes(fixture.v2.clone()).with_config(MssqlBakConfig {
+                read_mode: Some(ReadMode::Selective),
+                extents_per_selective_partition: 64,
+                ..MssqlBakConfig::default()
+            });
+        let ref_ctx = Ctx::new(
+            RunId::new("selective-bounded-ref"),
+            Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+        let ref_plan = ref_source.plan(&ref_ctx, &sel).await.expect("ref plan");
+        assert_eq!(ref_plan.mode, ReadMode::Selective);
+        assert_eq!(ref_plan.partitions.len(), 1);
+        let ref_batches: Vec<RecordBatch> = ref_source
+            .read(&ref_ctx, &ref_plan.partitions[0])
+            .await
+            .expect("ref read")
+            .try_collect()
+            .await
+            .expect("ref collect");
+        let expected_rows = collect_id_note_rows(&ref_batches);
+        assert_eq!(expected_rows, fixture.expected);
+
+        // Constrained read with tight ByteBudget (384 KiB < 1 MiB partition), tiny batch target,
+        // and channel_capacity=1 to trigger repeated NeedBlockingSend pauses across windows.
+        let counting = Arc::new(CountingBakReader::new(fixture.v2.clone()));
+        let reader_dyn: Arc<dyn BakReadAt> = Arc::clone(&counting) as Arc<dyn BakReadAt>;
+        let tight_source = MssqlBakSource::from_reader(reader_dyn).with_config(MssqlBakConfig {
+            read_mode: Some(ReadMode::Selective),
+            extents_per_selective_partition: 64,
+            target_batch_bytes: 1,
+            channel_capacity: 1,
+            ..MssqlBakConfig::default()
+        });
+        let plan_ctx = Ctx::new(
+            RunId::new("selective-bounded-plan"),
+            Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+        let tight_plan = tight_source
+            .plan(&plan_ctx, &sel)
+            .await
+            .expect("tight plan");
+        assert_eq!(tight_plan.mode, ReadMode::Selective);
+        assert_eq!(tight_plan.partitions.len(), 1);
+
+        let tight_cap = 384 * 1024;
+        let tight_budget = Arc::new(ByteBudget::new(tight_cap).expect("tight budget"));
+        let read_ctx = Ctx::new(
+            RunId::new("selective-bounded-read"),
+            Arc::clone(&tight_budget),
+            CancellationToken::new(),
+        );
+        counting.reset_reads();
+        let stream = tight_source
+            .read(&read_ctx, &tight_plan.partitions[0])
+            .await
+            .expect("tight read");
+        let batches = with_timeout(
+            Duration::from_secs(5),
+            stream.try_collect::<Vec<RecordBatch>>(),
+        )
+        .await
+        .expect("must not deadlock under tight budget")
+        .expect("collect tight batches");
+
+        assert!(
+            batches.len() >= 16,
+            "expected many batches under target_batch_bytes=1, got {}",
+            batches.len()
+        );
+        assert_eq!(
+            collect_id_note_rows(&batches),
+            expected_rows,
+            "bounded selective windows must match unconstrained read row-for-row"
+        );
+        let stats = tight_budget.stats();
+        assert_eq!(stats.in_use, 0, "all ByteBudget permits must be released");
+        assert!(
+            stats.peak_in_use <= tight_cap,
+            "peak budget ({}) must stay within tight window budget ({tight_cap})",
+            stats.peak_in_use
+        );
+
+        let total_bytes_read: usize = counting.read_ranges().iter().map(|(_, len)| *len).sum();
+        let single_pass_bytes = 17 * 65_536; // 16 data chunks + 1 LOB chunk
+        // Quadratic full-partition replanning across 64 batches / 16 chunks would read > 20x.
+        assert!(
+            total_bytes_read <= single_pass_bytes * 6,
+            "bytes read ({total_bytes_read}) must stay bounded near single-pass ({single_pass_bytes}) instead of scaling quadratically"
+        );
+    }
+
+    fn build_test_selective_decode_ctx(
+        meta: &CachedBackupMetadata,
+        sel: &Selection,
+        budget: Arc<ByteBudget>,
+        cancel: CancellationToken,
+        tx: mpsc::Sender<CoreResult<(RecordBatch, BudgetPermit)>>,
+        target_batch_bytes: usize,
+        channel_cap: usize,
+    ) -> (DecodeContext, Arc<HashSet<u64>>) {
+        let layout = meta.discovered.layouts.get(&sel.table).expect("layout");
+        let table_meta = meta
+            .discovered
+            .catalog
+            .table(&sel.table)
+            .expect("table_meta");
+        let projected_schema = table_meta
+            .projected_arrow_schema(&sel.projection)
+            .expect("schema");
+        let projected_cols =
+            resolve_projected_columns(layout, &sel.projection).expect("projected_cols");
+        let target_aus: HashSet<u64> = layout.allocation_unit_ids.iter().copied().collect();
+        let allowed_lob_aus: Arc<HashSet<u64>> =
+            Arc::new(layout.lob_allocation_unit_ids.iter().copied().collect());
+        let decode_ctx = DecodeContext {
+            target_aus,
+            cd_bit_mask: layout.cd_bit_column_mask(),
+            max_lob_bytes: DEFAULT_MAX_LOB_BYTES,
+            lob_cache_bytes: DEFAULT_LOB_CACHE_BYTES,
+            target_batch_bytes,
+            channel_cap,
+            max_rows: None,
+            table_id: sel.table.clone(),
+            budget,
+            cancel,
+            rt_handle: tokio::runtime::Handle::current(),
+            tx,
+            builder: ProjectedBatchBuilder::new(projected_schema, &projected_cols)
+                .expect("builder"),
+            cd_row_scratch: CdRecordScratch::new(),
+            cd_anchor_scratch: CdRecordScratch::new(),
+            emitted_rows: 0,
+            batches_sent: 0,
+            receiver_closed: false,
+        };
+        (decode_ctx, allowed_lob_aus)
+    }
+
+    fn run_selective_v2_cursor_loop(
+        reader: &BakReader,
+        meta: &CachedBackupMetadata,
+        range: ExtentRange,
+        allowed_lob_aus: Arc<HashSet<u64>>,
+        decode_ctx: &mut DecodeContext,
+        budget: &ByteBudget,
+    ) -> (usize, usize, usize, u64, usize) {
+        let mut source = SelectiveV2Source::new(
+            reader,
+            meta,
+            range,
+            allowed_lob_aus,
+            MAX_TOTAL_UNCOMPRESSED_BYTES,
+            decode_ctx,
+        )
+        .expect("SelectiveV2Source::new");
+
+        let mut windows_run = 0usize;
+        let mut max_chunks_per_window = 0usize;
+        while source.has_more() {
+            let before_chunks = source.stats.chunks_decompressed;
+            let outcome = source
+                .decode_next_window(decode_ctx)
+                .expect("decode_next_window");
+            let delta = source.stats.chunks_decompressed - before_chunks;
+            max_chunks_per_window = max_chunks_per_window.max(delta);
+            windows_run += 1;
+            match outcome {
+                WindowOutcome::Continue => {
+                    assert!(
+                        source.lob_resolver.is_some(),
+                        "LazyLobResolver should persist across uncontended windows"
+                    );
+                }
+                WindowOutcome::NeedBlockingSend(batch) => {
+                    source.release_persistent_permits();
+                    assert!(source.lob_resolver.is_none());
+                    assert_eq!(budget.stats().in_use, 0);
+                    assert!(decode_ctx.send_batch_blocking(batch).expect("send"));
+                }
+                WindowOutcome::ReceiverClosed => break,
+            }
+        }
+        source.release_persistent_permits();
+        assert_eq!(budget.stats().in_use, 0);
+        decode_ctx.flush_final_batch().expect("flush");
+        (
+            windows_run,
+            max_chunks_per_window,
+            source.stats.chunks_decompressed,
+            source.stats.compressed_bytes_read,
+            source.lob_stats.cache_hits,
+        )
+    }
+
+    #[tokio::test]
+    async fn selective_v2_window_cursor_bounds_chunks_per_window_and_reuses_lob_cache() {
+        // 12 data pages separated by 8 pad pages -> 12 distinct 64 KiB data chunks in 1 partition.
+        let fixture = build_spaced_lob_fixture(12, 2, 8, 128);
+        let sel = Selection::new(
+            fixture.table_id.clone(),
+            Projection::for_table(&fixture.table_id, vec!["id".to_owned(), "note".to_owned()])
+                .expect("projection"),
+        );
+
+        let bak_source =
+            MssqlBakSource::from_bytes(fixture.v2.clone()).with_config(MssqlBakConfig {
+                read_mode: Some(ReadMode::Selective),
+                extents_per_selective_partition: 64,
+                ..MssqlBakConfig::default()
+            });
+        let meta_ctx = Ctx::new(
+            RunId::new("selective-cursor-meta"),
+            Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+        let meta = bak_source.ensure_metadata(&meta_ctx).await.expect("meta");
+        let plan = bak_source.plan(&meta_ctx, &sel).await.expect("plan");
+        let PartitionSpec::Selective {
+            file_id,
+            start_extent,
+            end_extent,
+        } = plan.partitions[0].spec
+        else {
+            panic!("expected Selective partition");
+        };
+        let range = ExtentRange {
+            file_id,
+            start_extent,
+            end_extent,
+        };
+        let expected_unique_chunks = meta
+            .alloc_index
+            .chunks_for_extent_range_cancellable(&meta.container, range, None)
+            .expect("chunks_for_extent_range_cancellable")
+            .len();
+        assert!(expected_unique_chunks >= 12);
+
+        // Budget of 512 KiB -> window_target ~ 224 KiB -> at most 3 chunks per window (< 12 total).
+        let budget = Arc::new(ByteBudget::new(512 * 1024).expect("budget"));
+        let (tx, mut rx) = mpsc::channel::<CoreResult<(RecordBatch, BudgetPermit)>>(16);
+        let (mut decode_ctx, allowed_lob_aus) = build_test_selective_decode_ctx(
+            &meta,
+            &sel,
+            Arc::clone(&budget),
+            CancellationToken::new(),
+            tx,
+            DEFAULT_TARGET_BATCH_BYTES,
+            16,
+        );
+        let reader = BakReader::from_bytes(Arc::from(fixture.v2.as_slice()));
+        let budget_task = Arc::clone(&budget);
+
+        let drain = tokio::spawn(async move {
+            let mut batches = Vec::new();
+            while let Some(item) = rx.recv().await {
+                let (batch, permit) = item.expect("batch ok");
+                drop(permit);
+                batches.push(batch);
+            }
+            batches
+        });
+
+        let (windows_run, max_chunks_per_window, total_chunks_decomp, total_bytes, lob_hits) =
+            tokio::task::spawn_blocking(move || {
+                run_selective_v2_cursor_loop(
+                    &reader,
+                    &meta,
+                    range,
+                    allowed_lob_aus,
+                    &mut decode_ctx,
+                    &budget_task,
+                )
+            })
+            .await
+            .expect("decode task");
+
+        let batches = drain.await.expect("drain");
+        assert_eq!(collect_id_note_rows(&batches), fixture.expected);
+        assert!(windows_run >= 4, "expected >= 4 windows, got {windows_run}");
+        assert!(
+            max_chunks_per_window <= 4,
+            "each decode_next_window must decompress at most one bounded window, got {max_chunks_per_window}"
+        );
+        assert_eq!(total_chunks_decomp, expected_unique_chunks);
+        assert!(total_bytes > 0, "compressed_bytes_read must accumulate");
+        assert!(lob_hits > 0, "persistent LazyLobResolver should hit cache");
+        assert_eq!(budget.stats().in_use, 0);
     }
 }

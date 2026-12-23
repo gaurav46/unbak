@@ -50,3 +50,7 @@ harness = false
 [[bench]]
 name = "metadata_scan"
 harness = false
+
+[[bench]]
+name = "selective_windowed_backpressure"
+harness = false
