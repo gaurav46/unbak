@@ -1,4 +1,4 @@
-import type { ReactNode, RefObject } from 'react';
+import { useRef, type ReactNode, type RefObject } from 'react';
 import type { VirtualItem } from '@tanstack/react-virtual';
 import { KeyRound, Search } from 'lucide-react';
 import type {
@@ -29,6 +29,7 @@ import {
   applyRuleActionChange,
   summarizeColumnParams,
 } from '../lib/transformParams';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 export function defaultColumnAction(
   label: ClassificationLabel | null,
@@ -52,6 +53,7 @@ interface PolicyColumnFilterBarProps {
   afterSelectsControls?: ReactNode;
   hasActiveFilters: boolean;
   onClearFilters: () => void;
+  clearFocusReturnRef?: RefObject<HTMLElement | null>;
   onOpenKeys?: () => void;
 }
 
@@ -66,12 +68,25 @@ export function PolicyColumnFilterBar({
   afterSelectsControls,
   hasActiveFilters,
   onClearFilters,
+  clearFocusReturnRef,
   onOpenKeys,
 }: PolicyColumnFilterBarProps) {
+  const defaultClearFocusRef = useRef<HTMLSelectElement | null>(null);
+  const armClearFocusRestore = useDismissFocusRestore({
+    isVisible: hasActiveFilters,
+    returnFocusRef: clearFocusReturnRef ?? defaultClearFocusRef,
+  });
+
+  const handleClearFilters = () => {
+    armClearFocusRestore();
+    onClearFilters();
+  };
+
   return (
     <div className="flex flex-wrap items-center gap-2">
       {leadingControls}
       <Select
+        ref={defaultClearFocusRef}
         aria-label="Filter by classification"
         value={classificationFilter}
         onChange={(e) => onChangeClassificationFilter(e.target.value as ClassificationFilterValue)}
@@ -113,7 +128,7 @@ export function PolicyColumnFilterBar({
       {hasActiveFilters && (
         <button
           type="button"
-          onClick={onClearFilters}
+          onClick={handleClearFilters}
           className="text-xs font-medium text-indigo-800 hover:underline px-1 py-1"
         >
           Clear filters

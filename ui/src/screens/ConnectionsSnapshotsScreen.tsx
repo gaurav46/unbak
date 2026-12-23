@@ -186,6 +186,8 @@ export function ConnectionsSnapshotsScreen({
   });
 
   const snapshotsSectionRef = useRef<HTMLElement | null>(null);
+  const sourcesHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const loadSampleButtonRef = useRef<HTMLButtonElement | null>(null);
   const [dismissedUserIds, setDismissedUserIds] = useState<ReadonlySet<string>>(() => new Set());
   const [dismissedAnonymous, setDismissedAnonymous] = useState(false);
   const userId = user?.id ?? null;
@@ -200,6 +202,15 @@ export function ConnectionsSnapshotsScreen({
     sinks.some((sink) => sink.is_sample === true);
   const isSampleBusy = seedSampleDataset.isPending || deleteSampleDataset.isPending;
 
+  const armRemoveSampleFocusRestore = useDismissFocusRestore({
+    isVisible: hasSampleData,
+    returnFocusRef: loadSampleButtonRef,
+  });
+  const armEmptyStateSampleFocusRestore = useDismissFocusRestore({
+    isVisible: !hasConnections,
+    returnFocusRef: sourcesHeadingRef,
+  });
+
   const handleLoadSampleDataset = () => {
     setSampleActionError(null);
     seedSampleDataset.mutate(undefined, {
@@ -207,7 +218,13 @@ export function ConnectionsSnapshotsScreen({
     });
   };
 
+  const handleLoadSampleDatasetFromEmptyState = () => {
+    armEmptyStateSampleFocusRestore();
+    handleLoadSampleDataset();
+  };
+
   const handleRemoveSampleDataset = () => {
+    armRemoveSampleFocusRestore();
     setSampleActionError(null);
     deleteSampleDataset.mutate(undefined, {
       onError: (err) => setSampleActionError(errorMessage(err)),
@@ -535,7 +552,6 @@ export function ConnectionsSnapshotsScreen({
 
   const isDeleting = deleteConnection.isPending || deleteSink.isPending;
 
-  const sourcesHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const armOnboardingFocusRestore = useDismissFocusRestore({
     isVisible: showOnboarding,
     returnFocusRef: sourcesHeadingRef,
@@ -697,6 +713,7 @@ export function ConnectionsSnapshotsScreen({
                     </ActionButton>
                   )}
                   <ActionButton
+                    ref={loadSampleButtonRef}
                     tone="primary"
                     disabled={isSampleBusy}
                     pending={seedSampleDataset.isPending}
@@ -868,7 +885,7 @@ export function ConnectionsSnapshotsScreen({
                 disabled={isSampleBusy}
                 pending={seedSampleDataset.isPending}
                 pendingLabel="Loading…"
-                onClick={handleLoadSampleDataset}
+                onClick={handleLoadSampleDatasetFromEmptyState}
                 icon={<Sparkles className="h-3.5 w-3.5" aria-hidden="true" />}
                 className="rounded-full px-4 py-2 text-xs font-semibold"
               >
