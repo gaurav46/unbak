@@ -1,0 +1,198 @@
+import { Virtualizer, type Rect } from '@tanstack/react-virtual';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { observeElementRectWithFallback } from './virtualizer';
+
+function makeElementWithRect(width: number, height: number): HTMLDivElement {
+  const element = document.createElement('div');
+  vi.spyOn(element, 'getBoundingClientRect').mockImplementation(
+    () =>
+      ({
+        width,
+        height,
+        top: 0,
+        right: width,
+        bottom: height,
+        left: 0,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) satisfies DOMRect,
+  );
+  return element;
+}
+
+function makeVirtualizer(
+  element: HTMLDivElement | null,
+  initialRect?: Rect,
+): Virtualizer<HTMLDivElement, HTMLElement> {
+  const instance = new Virtualizer<HTMLDivElement, HTMLElement>({
+    count: 0,
+    getScrollElement: () => element,
+    estimateSize: () => 48,
+    scrollToFn: () => undefined,
+    observeElementRect: observeElementRectWithFallback,
+    observeElementOffset: () => undefined,
+    initialRect,
+  });
+  instance.scrollElement = element;
+  return instance;
+}
+
+interface FakeResizeObserverRecord {
+  observer: ResizeObserver;
+  callback: ResizeObserverCallback;
+  observed: Element[];
+  disconnected: boolean;
+}
+
+function installFakeResizeObserver(): FakeResizeObserverRecord[] {
+  const records: FakeResizeObserverRecord[] = [];
+  class FakeResizeObserver implements ResizeObserver {
+    private readonly record: FakeResizeObserverRecord;
+
+    constructor(callback: ResizeObserverCallback) {
+      this.record = { observer: this, callback, observed: [], disconnected: false };
+      records.push(this.record);
+    }
+
+    observe(target: Element): void {
+      this.record.observed.push(target);
+    }
+
+    unobserve(): void {}
+
+    disconnect(): void {
+      this.record.disconnected = true;
+    }
+  }
+  vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+  return records;
+}
+
+describe('observeElementRectWithFallback', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('returns early without emitting or observing when scrollElement is null', () => {
+    const records = installFakeResizeObserver();
+    const cb = vi.fn<(rect: Rect) => void>();
+    const instance = makeVirtualizer(null, { width: 800, height: 420 });
+
+    const cleanup = observeElementRectWithFallback(instance, cb);
+
+    expect(cleanup).toBeUndefined();
+    expect(cb).not.toHaveBeenCalled();
+    expect(records).toHaveLength(0);
+  });
+
+  it('emits measured positive dimensions immediately', () => {
+    installFakeResizeObserver();
+    const cb = vi.fn<(rect: Rect) => void>();
+    const element = makeElementWithRect(1280, 640);
+    const instance = makeVirtualizer(element, { width: 1080, height: 520 });
+
+    const cleanup = observeElementRectWithFallback(instance, cb);
+
+    expect(cb).toHaveBeenCalledTimes(1);
+    expect(cb).toHaveBeenLastCalledWith({ width: 1280, height: 640 });
+    expect(typeof cleanup).toBe('function');
+  });
+
+  it('falls back per axis to initialRect when width or height is zero or non-positive', () => {
+    installFakeResizeObserver();
+
+    const bothZeroCb = vi.fn<(rect: Rect) => void>();
+    observeElementRectWithFallback(
+      makeVirtualizer(makeElementWithRect(0, 0), { width: 1080, height: 520 }),
+      bothZeroCb,
+    );
+    expect(bothZeroCb).toHaveBeenCalledWith({ width: 1080, height: 520 });
+
+    const zeroWidthCb = vi.fn<(rect: Rect) => void>();
+    observeElementRectWithFallback(
+      makeVirtualizer(makeElementWithRect(0, 310), { width: 920, height: 460 }),
+      zeroWidthCb,
+    );
+    expect(zeroWidthCb).toHaveBeenCalledWith({ width: 920, height: 310 });
+
+    const zeroHeightCb = vi.fn<(rect: Rect) => void>();
+    observeElementRectWithFallback(
+      makeVirtualizer(makeElementWithRect(640, 0), { width: 760, height: 320 }),
+      zeroHeightCb,
+    );
+    expect(zeroHeightCb).toHaveBeenCalledWith({ width: 640, height: 320 });
+  });
+
+  it('defaults fallback dimensions to 0 when initialRect is omitted', () => {
+    installFakeResizeObserver();
+    const cb = vi.fn<(rect: Rect) => void>();
+    const element = makeElementWithRect(0, 0);
+    const instance = makeVirtualizer(element);
+
+    observeElementRectWithFallback(instance, cb);
+
+    expect(cb).toHaveBeenCalledTimes(1);
+    expect(cb).toHaveBeenCalledWith({ width: 0, height: 0 });
+  });
+
+  it('emits initial rect and returns undefined when ResizeObserver is unavailable', () => {
+    vi.stubGlobal('ResizeObserver', undefined);
+    const cb = vi.fn<(rect: Rect) => void>();
+    const element = makeElementWithRect(0, 0);
+    const instance = makeVirtualizer(element, { width: 800, height: 720 });
+
+    const cleanup = observeElementRectWithFallback(instance, cb);
+
+    expect(cb).toHaveBeenCalledTimes(1);
+    expect(cb).toHaveBeenCalledWith({ width: 800, height: 720 });
+    expect(cleanup).toBeUndefined();
+  });
+
+  it('subscribes with ResizeObserver, emits updates on resize, and disconnects on cleanup', () => {
+    const records = installFakeResizeObserver();
+    const cb = vi.fn<(rect: Rect) => void>();
+    const element = document.createElement('div');
+    let currentWidth = 0;
+    let currentHeight = 0;
+    vi.spyOn(element, 'getBoundingClientRect').mockImplementation(
+      () =>
+        ({
+          width: currentWidth,
+          height: currentHeight,
+          top: 0,
+          right: currentWidth,
+          bottom: currentHeight,
+          left: 0,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        }) satisfies DOMRect,
+    );
+    const instance = makeVirtualizer(element, { width: 760, height: 280 });
+
+    const cleanup = observeElementRectWithFallback(instance, cb);
+
+    expect(cb).toHaveBeenCalledTimes(1);
+    expect(cb).toHaveBeenLastCalledWith({ width: 760, height: 280 });
+    expect(records).toHaveLength(1);
+    const record = records[0];
+    expect(record).toBeDefined();
+    expect(record?.observed).toEqual([element]);
+    expect(record?.disconnected).toBe(false);
+
+    currentWidth = 1024;
+    currentHeight = 512;
+    if (record) {
+      record.callback([], record.observer);
+    }
+
+    expect(cb).toHaveBeenCalledTimes(2);
+    expect(cb).toHaveBeenLastCalledWith({ width: 1024, height: 512 });
+
+    expect(cleanup).toBeTypeOf('function');
+    cleanup?.();
+    expect(record?.disconnected).toBe(true);
+  });
+});

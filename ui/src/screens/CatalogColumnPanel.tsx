@@ -11,6 +11,7 @@ import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatNumber } from '../lib/format';
 import { formatClassificationLabel } from '../lib/presentation';
+import { observeElementRectWithFallback } from '../lib/virtualizer';
 import {
   buildCatalogTableColumns,
   CATALOG_TABLE_FEATURES,
@@ -64,22 +65,7 @@ function CatalogVirtualizedGrid({
     estimateSize: () => 52,
     overscan: 8,
     initialRect: { width: 1080, height: 520 },
-    observeElementRect: (instance, cb) => {
-      const element = instance.scrollElement;
-      if (!element) return;
-      const emit = () => {
-        const rect = element.getBoundingClientRect();
-        cb({
-          width: rect.width > 0 ? rect.width : 1080,
-          height: rect.height > 0 ? rect.height : 520,
-        });
-      };
-      emit();
-      if (typeof ResizeObserver === 'undefined') return;
-      const observer = new ResizeObserver(emit);
-      observer.observe(element);
-      return () => observer.disconnect();
-    },
+    observeElementRect: observeElementRectWithFallback,
   });
 
   const virtualRows = rowVirtualizer.getVirtualItems();
