@@ -73,8 +73,8 @@ use crate::models::{
     MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS, NotificationChannel,
     NotificationChannelKind, NotificationDelivery, PartitionStatus, Permission, PermissionEffect,
     PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode,
-    Policy, PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion,
-    PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy, PostJobScript,
+    Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
+    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy, PostJobScript,
     PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse,
     PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob,
     ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
@@ -1786,6 +1786,47 @@ fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> bool 
     AsciiCaseInsensitiveFinder::new(needle_lower).is_match(haystack)
 }
 
+/// Immutable hash-based lookup index of allow-listed `(schema, table)` and
+/// `(schema, table, column)` targets for a single stored [`PolicyVersion`].
+struct PolicyTargetIndex {
+    /// Maps `schema_name -> table_name -> allow-listed column names`.
+    columns_by_table: HashMap<String, HashMap<String, HashSet<String>>>,
+}
+
+impl PolicyTargetIndex {
+    fn from_definition(definition: &PolicyDefinition) -> Self {
+        let mut columns_by_table: HashMap<String, HashMap<String, HashSet<String>>> =
+            HashMap::new();
+        for table in &definition.tables {
+            let cols = columns_by_table
+                .entry(table.schema_name.clone())
+                .or_default()
+                .entry(table.table_name.clone())
+                .or_default();
+            for col in &table.columns {
+                cols.insert(col.column.clone());
+            }
+        }
+        Self { columns_by_table }
+    }
+
+    /// Matches the exact table and `(table, column)` semantics of
+    /// [`policy_definition_references_change`] in O(1) time with zero allocations.
+    fn references_change(&self, change: &SchemaChange) -> bool {
+        let Some(cols) = self
+            .columns_by_table
+            .get(change.schema_name.as_str())
+            .and_then(|tables| tables.get(change.table_name.as_str()))
+        else {
+            return false;
+        };
+        match change.column_name.as_deref() {
+            Some(col) => cols.contains(col),
+            None => true,
+        }
+    }
+}
+
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
@@ -1813,6 +1854,7 @@ struct StoreInner {
     catalog_tables: BTreeMap<Uuid, Arc<Vec<CatalogTableDto>>>,
     schema_changes: BTreeMap<Uuid, SchemaChange>,
     unresolved_schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
+    unresolved_breaking_schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
     schema_changes_by_snapshot: BTreeMap<Uuid, BTreeSet<Uuid>>,
     schema_changes_ordered: BTreeSet<SchemaChangeOrderKey>,
     schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<SchemaChangeOrderKey>>,
@@ -1829,6 +1871,7 @@ struct StoreInner {
     entity_types: Vec<EntityType>,
     policies: BTreeMap<Uuid, Policy>,
     policy_versions: BTreeMap<(Uuid, u32), PolicyVersion>,
+    policy_version_targets: HashMap<Uuid, PolicyTargetIndex>,
     approvals: BTreeMap<Uuid, Vec<ApprovalRecord>>,
     pipelines: BTreeMap<Uuid, Pipeline>,
     pipelines_by_policy: BTreeMap<Uuid, BTreeSet<Uuid>>,
@@ -1956,6 +1999,7 @@ impl StoreInner {
             catalog_tables: BTreeMap::new(),
             schema_changes: BTreeMap::new(),
             unresolved_schema_changes_by_connection: BTreeMap::new(),
+            unresolved_breaking_schema_changes_by_connection: BTreeMap::new(),
             schema_changes_by_snapshot: BTreeMap::new(),
             schema_changes_ordered: BTreeSet::new(),
             schema_changes_by_connection: BTreeMap::new(),
@@ -1972,6 +2016,7 @@ impl StoreInner {
             entity_types,
             policies: BTreeMap::new(),
             policy_versions: BTreeMap::new(),
+            policy_version_targets: HashMap::new(),
             approvals: BTreeMap::new(),
             pipelines: BTreeMap::new(),
             pipelines_by_policy: BTreeMap::new(),
@@ -2512,11 +2557,37 @@ impl StoreInner {
         }
     }
 
+    fn insert_policy_version(&mut self, pv: PolicyVersion) {
+        let key = (pv.policy_id, pv.version);
+        let pv_id = pv.id;
+        let target_index = PolicyTargetIndex::from_definition(&pv.definition);
+        if let Some(prev) = self.policy_versions.insert(key, pv) {
+            self.policy_version_targets.remove(&prev.id);
+        }
+        self.policy_version_targets.insert(pv_id, target_index);
+    }
+
+    fn references_change_with_index(
+        target_index: Option<&PolicyTargetIndex>,
+        pv: &PolicyVersion,
+        change: &SchemaChange,
+    ) -> bool {
+        match target_index {
+            Some(index) => index.references_change(change),
+            None => policy_definition_references_change(&pv.definition, change),
+        }
+    }
+
+    fn policy_version_references_change(&self, pv: &PolicyVersion, change: &SchemaChange) -> bool {
+        Self::references_change_with_index(self.policy_version_targets.get(&pv.id), pv, change)
+    }
+
     fn insert_schema_change(&mut self, change: SchemaChange) {
         let id = change.id;
         let connection_id = change.connection_id;
         let snapshot_id = change.snapshot_id;
         let status = change.status;
+        let severity = change.severity;
         let order_key = schema_change_order_key(&change);
 
         if let Some(prev) = self.schema_changes.insert(id, change) {
@@ -2538,15 +2609,27 @@ impl StoreInner {
                     self.schema_changes_by_snapshot.remove(&prev.snapshot_id);
                 }
             }
-            if prev.status == SchemaChangeStatus::Unresolved
-                && let Some(unresolved) = self
+            if prev.status == SchemaChangeStatus::Unresolved {
+                if let Some(unresolved) = self
                     .unresolved_schema_changes_by_connection
                     .get_mut(&prev.connection_id)
-            {
-                unresolved.remove(&prev.id);
-                if unresolved.is_empty() {
-                    self.unresolved_schema_changes_by_connection
-                        .remove(&prev.connection_id);
+                {
+                    unresolved.remove(&prev.id);
+                    if unresolved.is_empty() {
+                        self.unresolved_schema_changes_by_connection
+                            .remove(&prev.connection_id);
+                    }
+                }
+                if prev.severity == SchemaChangeSeverity::Breaking
+                    && let Some(unresolved_breaking) = self
+                        .unresolved_breaking_schema_changes_by_connection
+                        .get_mut(&prev.connection_id)
+                {
+                    unresolved_breaking.remove(&prev.id);
+                    if unresolved_breaking.is_empty() {
+                        self.unresolved_breaking_schema_changes_by_connection
+                            .remove(&prev.connection_id);
+                    }
                 }
             }
         }
@@ -2565,6 +2648,12 @@ impl StoreInner {
                 .entry(connection_id)
                 .or_default()
                 .insert(id);
+            if severity == SchemaChangeSeverity::Breaking {
+                self.unresolved_breaking_schema_changes_by_connection
+                    .entry(connection_id)
+                    .or_default()
+                    .insert(id);
+            }
         }
     }
 
@@ -2578,6 +2667,7 @@ impl StoreInner {
     ) -> Option<SchemaChange> {
         let change = self.schema_changes.get_mut(&change_id)?;
         let connection_id = change.connection_id;
+        let is_breaking = change.severity == SchemaChangeSeverity::Breaking;
         change.status = status;
         change.resolved_by = resolved_by;
         change.resolved_at = resolved_at;
@@ -2591,14 +2681,33 @@ impl StoreInner {
                 .entry(connection_id)
                 .or_default()
                 .insert(change_id);
-        } else if let Some(unresolved) = self
-            .unresolved_schema_changes_by_connection
-            .get_mut(&connection_id)
-        {
-            unresolved.remove(&change_id);
-            if unresolved.is_empty() {
-                self.unresolved_schema_changes_by_connection
-                    .remove(&connection_id);
+            if is_breaking {
+                self.unresolved_breaking_schema_changes_by_connection
+                    .entry(connection_id)
+                    .or_default()
+                    .insert(change_id);
+            }
+        } else {
+            if let Some(unresolved) = self
+                .unresolved_schema_changes_by_connection
+                .get_mut(&connection_id)
+            {
+                unresolved.remove(&change_id);
+                if unresolved.is_empty() {
+                    self.unresolved_schema_changes_by_connection
+                        .remove(&connection_id);
+                }
+            }
+            if is_breaking
+                && let Some(unresolved_breaking) = self
+                    .unresolved_breaking_schema_changes_by_connection
+                    .get_mut(&connection_id)
+            {
+                unresolved_breaking.remove(&change_id);
+                if unresolved_breaking.is_empty() {
+                    self.unresolved_breaking_schema_changes_by_connection
+                        .remove(&connection_id);
+                }
             }
         }
 
@@ -2607,6 +2716,8 @@ impl StoreInner {
 
     fn remove_schema_changes_for_connection(&mut self, connection_id: Uuid) {
         self.unresolved_schema_changes_by_connection
+            .remove(&connection_id);
+        self.unresolved_breaking_schema_changes_by_connection
             .remove(&connection_id);
         if let Some(keys) = self.schema_changes_by_connection.remove(&connection_id) {
             for key in keys {
@@ -2868,28 +2979,68 @@ impl StoreInner {
     }
 
     fn blocking_schema_change_ids(&self, pipeline: &Pipeline, pv: &PolicyVersion) -> Vec<Uuid> {
-        if pipeline.drift_policy == DriftPolicy::Warn {
-            return Vec::new();
+        match pipeline.drift_policy {
+            DriftPolicy::Warn => Vec::new(),
+            DriftPolicy::BlockAll => self
+                .unresolved_schema_changes_by_connection
+                .get(&pipeline.connection_id)
+                .map(|unresolved_ids| {
+                    unresolved_ids
+                        .iter()
+                        .filter_map(|id| self.schema_changes.get(id))
+                        .map(|c| c.id)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            DriftPolicy::BlockBreaking => {
+                let Some(unresolved_breaking_ids) = self
+                    .unresolved_breaking_schema_changes_by_connection
+                    .get(&pipeline.connection_id)
+                else {
+                    return Vec::new();
+                };
+                let target_index = self.policy_version_targets.get(&pv.id);
+                unresolved_breaking_ids
+                    .iter()
+                    .filter_map(|id| self.schema_changes.get(id))
+                    .filter(|c| {
+                        c.severity == SchemaChangeSeverity::Breaking
+                            && (c.affected_policy_ids.contains(&pipeline.policy_id)
+                                || Self::references_change_with_index(target_index, pv, c))
+                    })
+                    .map(|c| c.id)
+                    .collect()
+            }
         }
-        let Some(unresolved_ids) = self
+    }
+
+    fn dry_run_drift_warnings(&self, pipeline: &Pipeline, pv: &PolicyVersion) -> Vec<String> {
+        let target_index = self.policy_version_targets.get(&pv.id);
+        let mut drift_changes: Vec<&SchemaChange> = self
             .unresolved_schema_changes_by_connection
             .get(&pipeline.connection_id)
-        else {
-            return Vec::new();
-        };
-        unresolved_ids
-            .iter()
-            .filter_map(|id| self.schema_changes.get(id))
-            .filter(|c| match pipeline.drift_policy {
-                DriftPolicy::Warn => false,
-                DriftPolicy::BlockBreaking => {
-                    c.severity == SchemaChangeSeverity::Breaking
-                        && (policy_definition_references_change(&pv.definition, c)
-                            || c.affected_policy_ids.contains(&pipeline.policy_id))
-                }
-                DriftPolicy::BlockAll => true,
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| self.schema_changes.get(id))
+                    .filter(|c| {
+                        pipeline.drift_policy == DriftPolicy::BlockAll
+                            || c.affected_policy_ids.contains(&pipeline.policy_id)
+                            || Self::references_change_with_index(target_index, pv, c)
+                    })
+                    .collect()
             })
-            .map(|c| c.id)
+            .unwrap_or_default();
+        drift_changes.sort_by(|a, b| {
+            schema_change_severity_rank(a.severity)
+                .cmp(&schema_change_severity_rank(b.severity))
+                .then_with(|| a.schema_name.cmp(&b.schema_name))
+                .then_with(|| a.table_name.cmp(&b.table_name))
+                .then_with(|| a.column_name.cmp(&b.column_name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        drift_changes
+            .into_iter()
+            .map(format_schema_drift_warning)
             .collect()
     }
 
@@ -4738,7 +4889,7 @@ impl InMemoryStore {
                 if i == num_pipelines - 1 && v == last_version {
                     target_pv = Some(pv.clone());
                 }
-                guard.policy_versions.insert((policy_id, v), pv);
+                guard.insert_policy_version(pv);
             }
 
             let pipeline = Pipeline {
@@ -8486,7 +8637,7 @@ impl MetadataStore for InMemoryStore {
                         submitted_at: None,
                         finalized_at: None,
                     };
-                    guard.policy_versions.insert((new_policy_id, 1), pv);
+                    guard.insert_policy_version(pv);
                     (1, Some(PolicyVersionState::Draft), Some(source_ver))
                 } else {
                     (0, None, None)
@@ -8712,9 +8863,7 @@ impl MetadataStore for InMemoryStore {
                     submitted_at: None,
                     finalized_at: None,
                 };
-                guard
-                    .policy_versions
-                    .insert((policy_id, next_ver), pv.clone());
+                guard.insert_policy_version(pv.clone());
                 let enriched_pv = guard.enrich_policy_version(&pv);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
@@ -8918,10 +9067,7 @@ impl MetadataStore for InMemoryStore {
                                 SchemaChangeKind::TableRemoved
                                 | SchemaChangeKind::ColumnRemoved => {
                                     change.affected_policy_ids.contains(&policy_id)
-                                        && !policy_definition_references_change(
-                                            &updated.definition,
-                                            change,
-                                        )
+                                        && !guard.policy_version_references_change(&updated, change)
                                 }
                                 SchemaChangeKind::TypeChanged
                                 | SchemaChangeKind::NullabilityChanged
@@ -8929,7 +9075,7 @@ impl MetadataStore for InMemoryStore {
                                     change.affected_policy_ids.contains(&policy_id)
                                 }
                                 SchemaChangeKind::TableAdded | SchemaChangeKind::ColumnAdded => {
-                                    policy_definition_references_change(&updated.definition, change)
+                                    guard.policy_version_references_change(&updated, change)
                                 }
                             }
                         }
@@ -10796,32 +10942,7 @@ impl MetadataStore for InMemoryStore {
             .saturating_mul(1000);
         let estimated_bytes = estimated_rows.saturating_mul(256);
 
-        let mut drift_changes: Vec<&SchemaChange> = guard
-            .unresolved_schema_changes_by_connection
-            .get(&pipeline.connection_id)
-            .map(|ids| {
-                ids.iter()
-                    .filter_map(|id| guard.schema_changes.get(id))
-                    .filter(|c| {
-                        pipeline.drift_policy == DriftPolicy::BlockAll
-                            || policy_definition_references_change(&pv.definition, c)
-                            || c.affected_policy_ids.contains(&pipeline.policy_id)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        drift_changes.sort_by(|a, b| {
-            schema_change_severity_rank(a.severity)
-                .cmp(&schema_change_severity_rank(b.severity))
-                .then_with(|| a.schema_name.cmp(&b.schema_name))
-                .then_with(|| a.table_name.cmp(&b.table_name))
-                .then_with(|| a.column_name.cmp(&b.column_name))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let warnings: Vec<String> = drift_changes
-            .into_iter()
-            .map(format_schema_drift_warning)
-            .collect();
+        let warnings = guard.dry_run_drift_warnings(pipeline, pv);
 
         Ok(DryRunResponse {
             pipeline_id,
@@ -24187,6 +24308,7 @@ mod tests {
         let mut expected_by_conn: BTreeMap<Uuid, BTreeSet<SchemaChangeOrderKey>> = BTreeMap::new();
         let mut expected_by_snap: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
         let mut expected_unresolved: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+        let mut expected_unresolved_breaking: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
 
         for change in guard.schema_changes.values() {
             let key = schema_change_order_key(change);
@@ -24204,6 +24326,12 @@ mod tests {
                     .entry(change.connection_id)
                     .or_default()
                     .insert(change.id);
+                if change.severity == SchemaChangeSeverity::Breaking {
+                    expected_unresolved_breaking
+                        .entry(change.connection_id)
+                        .or_default()
+                        .insert(change.id);
+                }
             }
         }
 
@@ -24222,6 +24350,10 @@ mod tests {
         assert_eq!(
             guard.unresolved_schema_changes_by_connection, expected_unresolved,
             "unresolved_schema_changes_by_connection out of sync"
+        );
+        assert_eq!(
+            guard.unresolved_breaking_schema_changes_by_connection, expected_unresolved_breaking,
+            "unresolved_breaking_schema_changes_by_connection out of sync"
         );
     }
 
@@ -29731,5 +29863,1030 @@ mod tests {
             .expect("partition immediately leaseable");
         assert_eq!(immediate.id, backed_off.partition.id);
         assert_eq!(immediate.attempts, 2);
+    }
+
+    fn mk_synthetic_schema_change(
+        id: Uuid,
+        connection_id: Uuid,
+        snapshot_id: Uuid,
+        target: (&str, &str, Option<&str>),
+        severity: SchemaChangeSeverity,
+        status: SchemaChangeStatus,
+        affected_policy_ids: Vec<Uuid>,
+    ) -> SchemaChange {
+        let (schema_name, table_name, column_name) = target;
+        let change_kind = match (severity, column_name.is_some()) {
+            (SchemaChangeSeverity::Breaking, true) => SchemaChangeKind::ColumnRemoved,
+            (SchemaChangeSeverity::Breaking, false) => SchemaChangeKind::TableRemoved,
+            (SchemaChangeSeverity::NonBreaking, true) => SchemaChangeKind::ColumnAdded,
+            (SchemaChangeSeverity::NonBreaking, false) => SchemaChangeKind::TableAdded,
+        };
+        SchemaChange {
+            id,
+            connection_id,
+            previous_snapshot_id: snapshot_id,
+            snapshot_id,
+            schema_name: schema_name.to_owned(),
+            table_name: table_name.to_owned(),
+            column_name: column_name.map(str::to_owned),
+            change_kind,
+            severity,
+            status,
+            previous_native_type: None,
+            new_native_type: Some("int".to_owned()),
+            previous_logical_type: None,
+            new_logical_type: Some("int64".to_owned()),
+            previous_nullable: None,
+            new_nullable: Some(true),
+            previous_is_primary_key: None,
+            new_is_primary_key: Some(false),
+            details: format!("synthetic drift on {schema_name}.{table_name}"),
+            affected_policy_ids,
+            affected_policies: Vec::new(),
+            detected_at: Timestamp::now(),
+            resolved_by: None,
+            resolved_at: None,
+            resolution_note: None,
+        }
+    }
+
+    fn build_multi_table_policy_def(num_tables: usize, cols_per_table: usize) -> PolicyDefinition {
+        use crate::models::TableMode;
+        let tables = (0..num_tables)
+            .map(|t| PolicyTableRule {
+                mode: TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: format!("tbl_{t:04}"),
+                entity_type: None,
+                entity_key_column: None,
+                columns: (0..cols_per_table)
+                    .map(|c| PolicyColumnRule {
+                        column: format!("col_{c:02}"),
+                        classification: None,
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    })
+                    .collect(),
+                rows: Vec::new(),
+            })
+            .collect();
+        PolicyDefinition {
+            subsetting: None,
+            tables,
+        }
+    }
+
+    fn legacy_blocking_schema_change_ids(
+        guard: &StoreInner,
+        pipeline: &Pipeline,
+        pv: &PolicyVersion,
+    ) -> Vec<Uuid> {
+        if pipeline.drift_policy == DriftPolicy::Warn {
+            return Vec::new();
+        }
+        let Some(unresolved_ids) = guard
+            .unresolved_schema_changes_by_connection
+            .get(&pipeline.connection_id)
+        else {
+            return Vec::new();
+        };
+        unresolved_ids
+            .iter()
+            .filter_map(|id| guard.schema_changes.get(id))
+            .filter(|c| match pipeline.drift_policy {
+                DriftPolicy::Warn => false,
+                DriftPolicy::BlockBreaking => {
+                    c.severity == SchemaChangeSeverity::Breaking
+                        && (policy_definition_references_change(&pv.definition, c)
+                            || c.affected_policy_ids.contains(&pipeline.policy_id))
+                }
+                DriftPolicy::BlockAll => true,
+            })
+            .map(|c| c.id)
+            .collect()
+    }
+
+    fn legacy_dry_run_warnings(
+        guard: &StoreInner,
+        pipeline: &Pipeline,
+        pv: &PolicyVersion,
+    ) -> Vec<String> {
+        let mut drift_changes: Vec<&SchemaChange> = guard
+            .unresolved_schema_changes_by_connection
+            .get(&pipeline.connection_id)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| guard.schema_changes.get(id))
+                    .filter(|c| {
+                        pipeline.drift_policy == DriftPolicy::BlockAll
+                            || policy_definition_references_change(&pv.definition, c)
+                            || c.affected_policy_ids.contains(&pipeline.policy_id)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        drift_changes.sort_by(|a, b| {
+            schema_change_severity_rank(a.severity)
+                .cmp(&schema_change_severity_rank(b.severity))
+                .then_with(|| a.schema_name.cmp(&b.schema_name))
+                .then_with(|| a.table_name.cmp(&b.table_name))
+                .then_with(|| a.column_name.cmp(&b.column_name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        drift_changes
+            .into_iter()
+            .map(format_schema_drift_warning)
+            .collect()
+    }
+
+    #[test]
+    fn policy_target_index_matches_linear_semantics_and_fallback() {
+        use crate::models::TableMode;
+        let conn_id = Uuid::new_v4();
+        let snap_id = Uuid::new_v4();
+        let def = PolicyDefinition {
+            subsetting: None,
+            tables: vec![
+                PolicyTableRule {
+                    mode: TableMode::DeIdentify,
+                    schema_name: "dbo".to_owned(),
+                    table_name: "patients".to_owned(),
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "id".to_owned(),
+                        classification: None,
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    }],
+                    rows: Vec::new(),
+                },
+                // Duplicate (schema, table) entry with a disjoint column.
+                PolicyTableRule {
+                    mode: TableMode::DeIdentify,
+                    schema_name: "dbo".to_owned(),
+                    table_name: "patients".to_owned(),
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "status".to_owned(),
+                        classification: None,
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    }],
+                    rows: Vec::new(),
+                },
+                // Table rule with empty columns list.
+                PolicyTableRule {
+                    mode: TableMode::DeIdentify,
+                    schema_name: "analytics".to_owned(),
+                    table_name: "empty_cols".to_owned(),
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                },
+            ],
+        };
+        let index = PolicyTargetIndex::from_definition(&def);
+
+        let probes = [
+            ("dbo", "patients", Some("id")),
+            ("dbo", "patients", Some("status")),
+            ("dbo", "patients", Some("missing_col")),
+            ("dbo", "patients", None),
+            ("analytics", "empty_cols", None),
+            ("analytics", "empty_cols", Some("any_col")),
+            ("dbo", "other_table", None),
+            ("other_schema", "patients", Some("id")),
+        ];
+
+        let unindexed_pv = PolicyVersion {
+            id: Uuid::new_v4(),
+            policy_id: Uuid::new_v4(),
+            version: 1,
+            state: PolicyVersionState::Approved,
+            author_id: Uuid::new_v4(),
+            author_display_name: None,
+            author_username: None,
+            definition: def.clone(),
+            definition_hash: "unindexed-hash".to_owned(),
+            created_at: Timestamp::now(),
+            submitted_at: None,
+            finalized_at: None,
+        };
+        let inner = StoreInner::new();
+
+        for (schema, table, col) in probes {
+            let change = mk_synthetic_schema_change(
+                Uuid::new_v4(),
+                conn_id,
+                snap_id,
+                (schema, table, col),
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                Vec::new(),
+            );
+            let expected = policy_definition_references_change(&def, &change);
+            assert_eq!(
+                index.references_change(&change),
+                expected,
+                "index mismatch for {schema}.{table}.{col:?}"
+            );
+            // Fallback path when PolicyVersion is not in policy_version_targets.
+            assert_eq!(
+                inner.policy_version_references_change(&unindexed_pv, &change),
+                expected,
+                "fallback mismatch for {schema}.{table}.{col:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_breaking_index_consistent_across_lifecycle() {
+        let store = InMemoryStore::new();
+        let conn_a = Uuid::new_v4();
+        let conn_b = Uuid::new_v4();
+        let snap_id = Uuid::new_v4();
+        let resolver_id = Uuid::new_v4();
+
+        let id_breaking = Uuid::from_u128(10);
+        let id_non_breaking = Uuid::from_u128(20);
+        let id_conn_b = Uuid::from_u128(30);
+
+        // 1. Inserts (breaking + non-breaking across two connections).
+        {
+            let mut guard = store.write().expect("write");
+            guard.insert_schema_change(mk_synthetic_schema_change(
+                id_breaking,
+                conn_a,
+                snap_id,
+                ("dbo", "tbl_a", Some("col_1")),
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                Vec::new(),
+            ));
+            guard.insert_schema_change(mk_synthetic_schema_change(
+                id_non_breaking,
+                conn_a,
+                snap_id,
+                ("dbo", "tbl_a", Some("col_2")),
+                SchemaChangeSeverity::NonBreaking,
+                SchemaChangeStatus::Unresolved,
+                Vec::new(),
+            ));
+            guard.insert_schema_change(mk_synthetic_schema_change(
+                id_conn_b,
+                conn_b,
+                snap_id,
+                ("dbo", "tbl_b", None),
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                Vec::new(),
+            ));
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        // 2. Resolve breaking change -> removed from unresolved_breaking index.
+        {
+            let mut guard = store.write().expect("write");
+            guard.set_schema_change_status(
+                id_breaking,
+                SchemaChangeStatus::Resolved,
+                Some(resolver_id),
+                Some(Timestamp::now()),
+                Some("resolved".to_owned()),
+            );
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        // 3. Reopen breaking change -> re-added to unresolved_breaking index.
+        {
+            let mut guard = store.write().expect("write");
+            guard.set_schema_change_status(
+                id_breaking,
+                SchemaChangeStatus::Unresolved,
+                None,
+                None,
+                None,
+            );
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        // 4. Overwrite breaking change with NonBreaking via insert_schema_change.
+        {
+            let mut guard = store.write().expect("write");
+            guard.insert_schema_change(mk_synthetic_schema_change(
+                id_breaking,
+                conn_a,
+                snap_id,
+                ("dbo", "tbl_a", Some("col_1")),
+                SchemaChangeSeverity::NonBreaking,
+                SchemaChangeStatus::Unresolved,
+                Vec::new(),
+            ));
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        // 5. Remove all schema changes for conn_b -> pruned from both indexes.
+        {
+            let mut guard = store.write().expect("write");
+            guard.remove_schema_changes_for_connection(conn_b);
+        }
+        assert_schema_change_indexes_consistent(&store);
+        {
+            let guard = store.read().expect("read");
+            assert!(
+                !guard
+                    .unresolved_breaking_schema_changes_by_connection
+                    .contains_key(&conn_b)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn blocking_and_dry_run_match_legacy_scan_across_drift_policies() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "parity-op", vec![Role::Operator]).await;
+        let author = mk_fast_user(&store, "parity-author", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "parity-approver", vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "parity-conn".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "parity-sink".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        // Record schema changes BEFORE creating the policy (simulating empty affected_policy_ids).
+        let snap_id = Uuid::new_v4();
+        let policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "parity-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        let pv1 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: build_multi_table_policy_def(5, 4),
+                },
+            )
+            .await
+            .expect("create pv1");
+        store
+            .submit_policy_version(&author, policy.id, pv1.version)
+            .await
+            .expect("submit pv1");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv1.version,
+                ApprovalDecisionRequest {
+                    comment: "approve".to_owned(),
+                },
+            )
+            .await
+            .expect("approve pv1");
+
+        // Seed diverse schema changes covering all matching combinations.
+        {
+            let mut guard = store.write().expect("write");
+            let cases = [
+                // Breaking, referenced by policy definition only (empty affected_policy_ids).
+                (
+                    1u128,
+                    "tbl_0001",
+                    Some("col_02"),
+                    SchemaChangeSeverity::Breaking,
+                    SchemaChangeStatus::Unresolved,
+                    Vec::new(),
+                ),
+                // Breaking, tagged via affected_policy_ids only (unreferenced table).
+                (
+                    2,
+                    "removed_tbl",
+                    None,
+                    SchemaChangeSeverity::Breaking,
+                    SchemaChangeStatus::Unresolved,
+                    vec![policy.id],
+                ),
+                // Breaking, unrelated to policy.
+                (
+                    3,
+                    "unrelated_tbl",
+                    Some("col_00"),
+                    SchemaChangeSeverity::Breaking,
+                    SchemaChangeStatus::Unresolved,
+                    Vec::new(),
+                ),
+                // Non-breaking, referenced by policy definition only.
+                (
+                    4,
+                    "tbl_0002",
+                    Some("col_01"),
+                    SchemaChangeSeverity::NonBreaking,
+                    SchemaChangeStatus::Unresolved,
+                    Vec::new(),
+                ),
+                // Non-breaking, tagged via affected_policy_ids only.
+                (
+                    5,
+                    "extra_tbl",
+                    Some("col_99"),
+                    SchemaChangeSeverity::NonBreaking,
+                    SchemaChangeStatus::Unresolved,
+                    vec![policy.id],
+                ),
+                // Non-breaking, unrelated.
+                (
+                    6,
+                    "other_tbl",
+                    Some("col_00"),
+                    SchemaChangeSeverity::NonBreaking,
+                    SchemaChangeStatus::Unresolved,
+                    Vec::new(),
+                ),
+                // Resolved breaking change (must be ignored everywhere).
+                (
+                    7,
+                    "tbl_0000",
+                    Some("col_00"),
+                    SchemaChangeSeverity::Breaking,
+                    SchemaChangeStatus::Resolved,
+                    vec![policy.id],
+                ),
+            ];
+            for (id_num, tbl, col, sev, status, affected) in cases {
+                guard.insert_schema_change(mk_synthetic_schema_change(
+                    Uuid::from_u128(id_num),
+                    conn.id,
+                    snap_id,
+                    ("dbo", tbl, col),
+                    sev,
+                    status,
+                    affected,
+                ));
+            }
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        for (idx, drift_policy) in [
+            DriftPolicy::Warn,
+            DriftPolicy::BlockBreaking,
+            DriftPolicy::BlockAll,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pipeline = store
+                .create_pipeline(
+                    &op,
+                    CreatePipelineRequest {
+                        name: format!("parity-pipe-{idx}"),
+                        connection_id: conn.id,
+                        sink_id: sink.id,
+                        policy_id: policy.id,
+                        policy_version: pv1.version,
+                        target_mode: TargetMode::Lake,
+                        schedule_cron: None,
+                        schedule_timezone: None,
+                        drift_policy: Some(drift_policy),
+                        post_job_scripts: Vec::new(),
+                        retry_max_attempts: None,
+                        retry_initial_delay_secs: None,
+                        retry_max_delay_secs: None,
+                        retry_backoff_multiplier: None,
+                    },
+                )
+                .await
+                .expect("create pipeline");
+
+            let dry_run = store.dry_run_pipeline(pipeline.id).await.expect("dry run");
+            let guard = store.read().expect("read");
+            let stored_pv = guard
+                .policy_versions
+                .get(&(policy.id, pv1.version))
+                .expect("stored pv");
+
+            let indexed_blocking = guard.blocking_schema_change_ids(&pipeline, stored_pv);
+            let legacy_blocking = legacy_blocking_schema_change_ids(&guard, &pipeline, stored_pv);
+            assert_eq!(
+                indexed_blocking, legacy_blocking,
+                "blocking_schema_change_ids mismatch for {drift_policy:?}"
+            );
+
+            let legacy_warnings = legacy_dry_run_warnings(&guard, &pipeline, stored_pv);
+            assert_eq!(
+                dry_run.warnings, legacy_warnings,
+                "dry_run warnings mismatch for {drift_policy:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn drift_gate_and_dry_run_500_changes_500_tables_speedup() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "perf-op", vec![Role::Operator]).await;
+        let author = mk_fast_user(&store, "perf-author", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "perf-approver", vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "perf-conn".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "perf-sink".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "perf-500-table-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        let pv1 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: build_multi_table_policy_def(500, 10),
+                },
+            )
+            .await
+            .expect("create pv1");
+        store
+            .submit_policy_version(&author, policy.id, pv1.version)
+            .await
+            .expect("submit pv1");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv1.version,
+                ApprovalDecisionRequest {
+                    comment: "approve".to_owned(),
+                },
+            )
+            .await
+            .expect("approve pv1");
+        let pipeline = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "perf-500-pipe".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv1.version,
+                    target_mode: TargetMode::Lake,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    drift_policy: Some(DriftPolicy::BlockBreaking),
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                },
+            )
+            .await
+            .expect("create pipeline");
+
+        // Seed 500 unresolved schema changes (250 breaking, 250 non-breaking).
+        let snap_id = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("write 500 changes");
+            for i in 0..500u128 {
+                let is_breaking = i % 2 == 0;
+                let severity = if is_breaking {
+                    SchemaChangeSeverity::Breaking
+                } else {
+                    SchemaChangeSeverity::NonBreaking
+                };
+                // Half target tables near the end of the 500-table policy (worst case for linear scan),
+                // half target unreferenced tables.
+                let (tbl, col, affected) = if i % 4 == 0 {
+                    (
+                        format!("tbl_{:04}", 400 + (i % 100)),
+                        Some("col_09"),
+                        Vec::new(),
+                    )
+                } else if i % 4 == 1 {
+                    (
+                        format!("tbl_{:04}", 450 + (i % 50)),
+                        Some("col_08"),
+                        vec![policy.id],
+                    )
+                } else {
+                    (format!("unreferenced_{i:04}"), Some("col_00"), Vec::new())
+                };
+                guard.insert_schema_change(mk_synthetic_schema_change(
+                    Uuid::from_u128(10_000 + i),
+                    conn.id,
+                    snap_id,
+                    ("dbo", &tbl, col),
+                    severity,
+                    SchemaChangeStatus::Unresolved,
+                    affected,
+                ));
+            }
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        const ITERS: usize = 25;
+        let mut legacy_block_samples = Vec::with_capacity(ITERS);
+        let mut indexed_block_samples = Vec::with_capacity(ITERS);
+        let mut legacy_dry_samples = Vec::with_capacity(ITERS);
+        let mut indexed_dry_samples = Vec::with_capacity(ITERS);
+
+        {
+            let guard = store.read().expect("read");
+            let stored_pv = guard
+                .policy_versions
+                .get(&(policy.id, pv1.version))
+                .expect("stored pv");
+            let expected_blocking = legacy_blocking_schema_change_ids(&guard, &pipeline, stored_pv);
+            let actual_blocking = guard.blocking_schema_change_ids(&pipeline, stored_pv);
+            assert_eq!(actual_blocking, expected_blocking);
+            assert_eq!(actual_blocking.len(), 125);
+
+            for _ in 0..ITERS {
+                let t0 = std::time::Instant::now();
+                let res = legacy_blocking_schema_change_ids(&guard, &pipeline, stored_pv);
+                legacy_block_samples.push(t0.elapsed());
+                assert_eq!(res.len(), expected_blocking.len());
+
+                let t1 = std::time::Instant::now();
+                let res = guard.blocking_schema_change_ids(&pipeline, stored_pv);
+                indexed_block_samples.push(t1.elapsed());
+                assert_eq!(res.len(), expected_blocking.len());
+
+                let t2 = std::time::Instant::now();
+                let w = legacy_dry_run_warnings(&guard, &pipeline, stored_pv);
+                legacy_dry_samples.push(t2.elapsed());
+                assert_eq!(w.len(), 250);
+
+                let t3 = std::time::Instant::now();
+                let w_indexed = guard.dry_run_drift_warnings(&pipeline, stored_pv);
+                indexed_dry_samples.push(t3.elapsed());
+                assert_eq!(w_indexed.len(), 250);
+            }
+        }
+
+        let dry_run = store.dry_run_pipeline(pipeline.id).await.expect("dry run");
+        {
+            let guard = store.read().expect("read");
+            let stored_pv = guard
+                .policy_versions
+                .get(&(policy.id, pv1.version))
+                .expect("stored pv");
+            assert_eq!(
+                dry_run.warnings,
+                legacy_dry_run_warnings(&guard, &pipeline, stored_pv)
+            );
+        }
+
+        legacy_block_samples.sort();
+        indexed_block_samples.sort();
+        legacy_dry_samples.sort();
+        indexed_dry_samples.sort();
+
+        let p95_idx = (ITERS * 95) / 100;
+        let legacy_block_p95 = legacy_block_samples[p95_idx];
+        let indexed_block_p95 = indexed_block_samples[p95_idx];
+        let legacy_dry_p95 = legacy_dry_samples[p95_idx];
+        let indexed_dry_p95 = indexed_dry_samples[p95_idx];
+
+        eprintln!(
+            "[drift_target_index_benchmark] 500_changes x 500_tables: blocking_p95 legacy={legacy_block_p95:?} indexed={indexed_block_p95:?}; dry_run_p95 legacy={legacy_dry_p95:?} indexed={indexed_dry_p95:?}"
+        );
+        assert!(
+            indexed_block_p95 < legacy_block_p95,
+            "expected indexed blocking_schema_change_ids p95 ({indexed_block_p95:?}) to beat legacy linear scan ({legacy_block_p95:?})"
+        );
+        assert!(
+            indexed_dry_p95 < legacy_dry_p95,
+            "expected indexed dry_run_pipeline p95 ({indexed_dry_p95:?}) to beat legacy linear scan ({legacy_dry_p95:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn drift_gate_scales_with_unresolved_breaking_changes_not_policy_columns() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "scale-op", vec![Role::Operator]).await;
+        let author = mk_fast_user(&store, "scale-author", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "scale-approver", vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "scale-conn".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "scale-sink".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        // Build a small policy (10 tables x 10 cols = 100 cols) and a 50x larger policy (500 tables x 10 cols = 5,000 cols).
+        let small_pol = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "small-pol".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("small pol");
+        let small_pv = store
+            .create_policy_version(
+                &author,
+                small_pol.id,
+                CreatePolicyVersionRequest {
+                    definition: build_multi_table_policy_def(10, 10),
+                },
+            )
+            .await
+            .expect("small pv");
+        store
+            .submit_policy_version(&author, small_pol.id, small_pv.version)
+            .await
+            .expect("submit small");
+        store
+            .approve_policy_version(
+                &approver,
+                small_pol.id,
+                small_pv.version,
+                ApprovalDecisionRequest {
+                    comment: "ok".to_owned(),
+                },
+            )
+            .await
+            .expect("approve small");
+
+        let large_pol = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "large-pol".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("large pol");
+        let large_pv = store
+            .create_policy_version(
+                &author,
+                large_pol.id,
+                CreatePolicyVersionRequest {
+                    definition: build_multi_table_policy_def(500, 10),
+                },
+            )
+            .await
+            .expect("large pv");
+        store
+            .submit_policy_version(&author, large_pol.id, large_pv.version)
+            .await
+            .expect("submit large");
+        store
+            .approve_policy_version(
+                &approver,
+                large_pol.id,
+                large_pv.version,
+                ApprovalDecisionRequest {
+                    comment: "ok".to_owned(),
+                },
+            )
+            .await
+            .expect("approve large");
+
+        let small_pipe = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "small-pipe".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: small_pol.id,
+                    policy_version: small_pv.version,
+                    target_mode: TargetMode::Lake,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    drift_policy: Some(DriftPolicy::BlockBreaking),
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                },
+            )
+            .await
+            .expect("small pipe");
+        let large_pipe = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "large-pipe".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: large_pol.id,
+                    policy_version: large_pv.version,
+                    target_mode: TargetMode::Lake,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    drift_policy: Some(DriftPolicy::BlockBreaking),
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                },
+            )
+            .await
+            .expect("large pipe");
+
+        // Seed 500 unresolved non-breaking changes + 5 unresolved breaking changes.
+        let snap_id = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("write");
+            for i in 0..500u128 {
+                let tbl = format!("nb_tbl_{i:04}");
+                guard.insert_schema_change(mk_synthetic_schema_change(
+                    Uuid::from_u128(50_000 + i),
+                    conn.id,
+                    snap_id,
+                    ("dbo", &tbl, Some("col_00")),
+                    SchemaChangeSeverity::NonBreaking,
+                    SchemaChangeStatus::Unresolved,
+                    Vec::new(),
+                ));
+            }
+            for i in 0..5u128 {
+                let tbl = format!("tbl_{i:04}");
+                guard.insert_schema_change(mk_synthetic_schema_change(
+                    Uuid::from_u128(60_000 + i),
+                    conn.id,
+                    snap_id,
+                    ("dbo", &tbl, Some("col_09")),
+                    SchemaChangeSeverity::Breaking,
+                    SchemaChangeStatus::Unresolved,
+                    Vec::new(),
+                ));
+            }
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        const ITERS: usize = 100;
+        let guard = store.read().expect("read");
+        let stored_small_pv = guard
+            .policy_versions
+            .get(&(small_pol.id, small_pv.version))
+            .expect("small pv");
+        let stored_large_pv = guard
+            .policy_versions
+            .get(&(large_pol.id, large_pv.version))
+            .expect("large pv");
+
+        // Confirm unresolved breaking set holds only the 5 breaking changes (skipping 500 non-breaking).
+        assert_eq!(
+            guard
+                .unresolved_breaking_schema_changes_by_connection
+                .get(&conn.id)
+                .map(BTreeSet::len),
+            Some(5)
+        );
+        assert_eq!(
+            guard
+                .unresolved_schema_changes_by_connection
+                .get(&conn.id)
+                .map(BTreeSet::len),
+            Some(505)
+        );
+
+        let t_small = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let ids = guard.blocking_schema_change_ids(&small_pipe, stored_small_pv);
+            assert_eq!(ids.len(), 5);
+        }
+        let small_elapsed = t_small.elapsed();
+
+        let t_large = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let ids = guard.blocking_schema_change_ids(&large_pipe, stored_large_pv);
+            assert_eq!(ids.len(), 5);
+        }
+        let large_elapsed = t_large.elapsed();
+
+        let t_legacy_large = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let ids = legacy_blocking_schema_change_ids(&guard, &large_pipe, stored_large_pv);
+            assert_eq!(ids.len(), 5);
+        }
+        let legacy_large_elapsed = t_legacy_large.elapsed();
+
+        eprintln!(
+            "[drift_gate_scaling] 5_breaking + 500_non_breaking ({ITERS} iters): small_100_cols={small_elapsed:?}, large_5000_cols={large_elapsed:?}, legacy_large_5000_cols={legacy_large_elapsed:?}"
+        );
+        assert!(
+            large_elapsed < legacy_large_elapsed,
+            "expected indexed 5000-col drift gate ({large_elapsed:?}) to beat legacy linear scan ({legacy_large_elapsed:?})"
+        );
+        // 50x more policy columns should remain near-constant time (well under 10x of the 100-col policy).
+        assert!(
+            large_elapsed
+                < small_elapsed
+                    .saturating_mul(10)
+                    .max(std::time::Duration::from_millis(5)),
+            "expected 50x policy column growth not to cause linear slowdown: small={small_elapsed:?}, large={large_elapsed:?}"
+        );
     }
 }
