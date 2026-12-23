@@ -15,6 +15,7 @@ export type CreateApiTokenRequest = Schemas['CreateApiTokenRequest'];
 export type CreateApiTokenResponse = Schemas['CreateApiTokenResponse'];
 export type ChangePasswordRequest = Schemas['ChangePasswordRequest'];
 export type ChangePasswordResponse = Schemas['ChangePasswordResponse'];
+export type ActiveSessionSummary = Schemas['ActiveSessionSummary'];
 
 export type Connection = Schemas['Connection'];
 export type CreateConnectionRequest = Schemas['CreateConnectionRequest'];
@@ -77,6 +78,7 @@ export type TableMode = Schemas['TableMode'];
 export type LookupTableMode = Schemas['LookupTableMode'];
 export type PolicyCycleBreakEdge = Schemas['PolicyCycleBreakEdge'];
 export type PolicyVirtualForeignKey = Schemas['PolicyVirtualForeignKey'];
+export type PolicySubsetTarget = Schemas['PolicySubsetTarget'];
 export type PolicySubsettingConfig = Schemas['PolicySubsettingConfig'];
 export type ColumnAction = Schemas['ColumnAction'];
 export type ParseErrorFallback = Schemas['ParseErrorFallback'];
@@ -109,6 +111,8 @@ export type ApprovalRecord = Schemas['ApprovalRecord'];
 export type ApprovalDecisionRequest = Schemas['ApprovalDecisionRequest'];
 
 export type Pipeline = Schemas['Pipeline'];
+export type DestinationNamespaceMode = Schemas['DestinationNamespaceMode'];
+export type RunDestinationTarget = Schemas['RunDestinationTarget'];
 export type PostJobFailurePolicy = Schemas['PostJobFailurePolicy'];
 export type PostJobScript = Schemas['PostJobScript'];
 export type PostJobScriptInput = Schemas['PostJobScriptInput'];

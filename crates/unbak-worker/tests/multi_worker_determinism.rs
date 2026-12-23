@@ -371,6 +371,7 @@ async fn run_with_workers(worker_count: usize) -> (CommitInfo, Vec<u8>, Vec<Reco
         table,
         arrow_schema: PartitionedSyntheticSource::schema(),
         primary_key: vec!["patient_id".to_owned()],
+        destination_naming: None,
     };
     let stage = sink
         .prepare(&ctx, &target_schema, WriteMode::Lake)
@@ -704,6 +705,7 @@ async fn run_mssql_lob_pool(
             Field::new("note", arrow_schema::DataType::Utf8, true),
         ])),
         primary_key: vec!["id".to_owned()],
+        destination_naming: None,
     };
     let stage = sink
         .prepare(&ctx, &target_schema, WriteMode::Raw)

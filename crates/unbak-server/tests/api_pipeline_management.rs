@@ -18,8 +18,10 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use unbak_core::DestinationNamespaceMode;
 use unbak_server::models::{
     AuditListResponse, BulkPipelineScheduleResponse, DriftPolicy, LoginResponse, Pipeline, Role,
+    Run,
 };
 use unbak_server::{
     AppState, EventHub, InMemoryStore, MetadataStore, NewUser, RealtimeEventKind, build_router,
@@ -1358,4 +1360,373 @@ async fn clickhouse_post_job_scripts_http_rejects_dangerous_sql_and_allows_maint
         StatusCode::UNPROCESSABLE_ENTITY,
         "PATCH with external table function must be rejected with 422: {body}"
     );
+}
+
+#[tokio::test]
+async fn destination_naming_persists_defaults_validates_and_clones() {
+    let fx = setup_fixture().await;
+
+    // 1. ClickHouse sink defaults to destination_defined when omitted.
+    let ch_pipe = create_test_pipeline(&fx, "ch-default-naming", None).await;
+    assert_eq!(
+        ch_pipe.destination_namespace_mode,
+        DestinationNamespaceMode::DestinationDefined
+    );
+    assert_eq!(ch_pipe.destination_namespace_format, None);
+    assert_eq!(ch_pipe.destination_table_prefix, None);
+
+    // 2. Iceberg sink defaults to source_defined when omitted.
+    let (st, iceberg_sink_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "iceberg-naming-sink",
+            "kind": "iceberg",
+            "object_store_url": "s3://synthetic-bucket/warehouse",
+            "config": { "namespace": "lake_default" }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create iceberg sink: {iceberg_sink_body}"
+    );
+    let iceberg_sink_id: Uuid =
+        serde_json::from_value(iceberg_sink_body["id"].clone()).expect("iceberg sink id");
+
+    let (st, ice_policy_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/policies",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "iceberg-naming-policy",
+            "description": "Synthetic policy for Iceberg destination naming default test",
+            "environment": "lower-env",
+            "connection_id": fx.connection_id,
+            "sink_id": iceberg_sink_id,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create iceberg policy: {ice_policy_body}"
+    );
+    let ice_policy_id: Uuid =
+        serde_json::from_value(ice_policy_body["id"].clone()).expect("ice policy id");
+
+    let (st, pv_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{ice_policy_id}/versions"),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "sales",
+                    "table_name": "orders",
+                    "columns": [{ "column": "id", "action": "keep", "classification": "public" }],
+                    "row_rules": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create ice policy version: {pv_body}"
+    );
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{ice_policy_id}/versions/1/submit"),
+        Some(&fx.operator_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{ice_policy_id}/versions/1/approve"),
+        Some(&fx.approver_tok),
+        Some(json!({ "decision": "approve", "comment": "approved" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, ice_pipe_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "iceberg-default-naming",
+            "connection_id": fx.connection_id,
+            "sink_id": iceberg_sink_id,
+            "policy_id": ice_policy_id,
+            "policy_version": 1,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create iceberg pipeline: {ice_pipe_body}"
+    );
+    let ice_pipe: Pipeline = serde_json::from_value(ice_pipe_body).expect("iceberg pipeline");
+    assert_eq!(
+        ice_pipe.destination_namespace_mode,
+        DestinationNamespaceMode::SourceDefined
+    );
+
+    // 3. Create pipeline with custom namespace template + table prefix.
+    let (st, custom_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "ch-custom-naming",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "destination_namespace_mode": "custom",
+            "destination_namespace_format": "analytics_${SOURCE_NAMESPACE}",
+            "destination_table_prefix": "stg_"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create custom pipeline: {custom_body}"
+    );
+    let custom_pipe: Pipeline = serde_json::from_value(custom_body).expect("custom pipeline");
+    assert_eq!(
+        custom_pipe.destination_namespace_mode,
+        DestinationNamespaceMode::Custom
+    );
+    assert_eq!(
+        custom_pipe.destination_namespace_format.as_deref(),
+        Some("analytics_${SOURCE_NAMESPACE}")
+    );
+    assert_eq!(
+        custom_pipe.destination_table_prefix.as_deref(),
+        Some("stg_")
+    );
+
+    // 4. Clone inherits naming by default, and accepts overrides.
+    let (st, cloned_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", custom_pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "name": "ch-custom-naming-clone" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "clone pipeline: {cloned_body}");
+    let cloned: Pipeline = serde_json::from_value(cloned_body).expect("cloned pipeline");
+    assert_eq!(
+        cloned.destination_namespace_mode,
+        DestinationNamespaceMode::Custom
+    );
+    assert_eq!(
+        cloned.destination_namespace_format.as_deref(),
+        Some("analytics_${SOURCE_NAMESPACE}")
+    );
+    assert_eq!(cloned.destination_table_prefix.as_deref(), Some("stg_"));
+
+    // 5. Invalid SQL/path characters and oversized resolved names fail with HTTP 400.
+    let oversized_prefix = "p".repeat(250);
+    let invalid_payloads = vec![
+        json!({
+            "name": "bad-traversal",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "destination_namespace_mode": "custom",
+            "destination_namespace_format": "../etc"
+        }),
+        json!({
+            "name": "bad-sql-chars",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "destination_namespace_mode": "custom",
+            "destination_namespace_format": "analytics; DROP TABLE x"
+        }),
+        json!({
+            "name": "bad-missing-format",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "destination_namespace_mode": "custom"
+        }),
+        json!({
+            "name": "bad-oversized-table",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "destination_table_prefix": oversized_prefix
+        }),
+    ];
+
+    for payload in invalid_payloads {
+        let (st, err_body) = send_json(
+            &fx.app,
+            Method::POST,
+            "/api/pipelines",
+            Some(&fx.operator_tok),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected HTTP 400 for invalid destination naming: {err_body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn destination_naming_blocks_active_run_edits_and_snapshots_run_targets() {
+    let fx = setup_fixture().await;
+
+    let (st, pipe_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "snapshot-naming-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "destination_namespace_mode": "custom",
+            "destination_namespace_format": "audit_${SOURCE_NAMESPACE}",
+            "destination_table_prefix": "v1_"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create pipeline: {pipe_body}");
+    let pipe: Pipeline = serde_json::from_value(pipe_body).expect("pipeline");
+
+    // Start a run and verify destination_targets are snapshotted at run start.
+    let (st, run_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "partition_count": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "start run: {run_body}");
+    let run: Run = serde_json::from_value(run_body).expect("run");
+    assert_eq!(
+        run.destination_namespace_mode,
+        Some(DestinationNamespaceMode::Custom)
+    );
+    assert_eq!(
+        run.destination_namespace_format.as_deref(),
+        Some("audit_${SOURCE_NAMESPACE}")
+    );
+    assert_eq!(run.destination_table_prefix.as_deref(), Some("v1_"));
+    assert!(
+        !run.destination_targets.is_empty(),
+        "expected non-empty destination_targets snapshot"
+    );
+    let initial_targets = run.destination_targets.clone();
+    assert!(
+        initial_targets
+            .iter()
+            .all(|t| t.destination_namespace.starts_with("audit_")
+                && t.destination_table.starts_with("v1_")),
+        "unexpected snapshotted targets: {initial_targets:?}"
+    );
+
+    // Editing pipeline destination naming while run is active fails with HTTP 409 Conflict.
+    let (st, conflict_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "destination_namespace_format": "v2_${SOURCE_NAMESPACE}",
+            "destination_table_prefix": "v2_"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "active run must block naming edits: {conflict_body}"
+    );
+
+    // Abort the run so the pipeline becomes idle, then edit naming.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/runs/{}/abort", run.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "reason": "test cleanup" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, updated_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "destination_namespace_format": "v2_${SOURCE_NAMESPACE}",
+            "destination_table_prefix": "v2_"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "idle pipeline naming edit: {updated_body}"
+    );
+    let updated: Pipeline = serde_json::from_value(updated_body).expect("updated pipeline");
+    assert_eq!(
+        updated.destination_namespace_format.as_deref(),
+        Some("v2_${SOURCE_NAMESPACE}")
+    );
+    assert_eq!(updated.destination_table_prefix.as_deref(), Some("v2_"));
+
+    // Historical run still reports the original snapshotted destination_targets.
+    let (st, hist_body) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/runs/{}", run.id),
+        Some(&fx.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "fetch historical run: {hist_body}");
+    let hist_run: Run = serde_json::from_value(hist_body).expect("historical run");
+    assert_eq!(hist_run.destination_targets, initial_targets);
+    assert_eq!(hist_run.destination_table_prefix.as_deref(), Some("v1_"));
 }
