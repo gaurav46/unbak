@@ -46,3 +46,7 @@ harness = false
 [[bench]]
 name = "multi_partition_range_read"
 harness = false
+
+[[bench]]
+name = "metadata_scan"
+harness = false

@@ -328,10 +328,10 @@ impl MssqlBakSource {
         }
     }
 
-    /// Index the container and perform a single-pass, bounded-window MTF metadata scan backed by
-    /// [`BakReader`], accounting for all header, scratch, window, and MTF carry buffers under
-    /// `ctx.budget()` with a single upfront permit per window and cooperative cancellation.
-    #[allow(clippy::too_many_lines)]
+    /// Index the container and perform a single-pass, bounded-window MTF metadata scan and
+    /// finalization backed by [`BakReader`], executing Phase 2 window scanning and Phase 3
+    /// finalization in one blocking task with reused scratch/window buffers, strict `ByteBudget`
+    /// accounting, and cooperative cancellation.
     async fn scan_metadata_windowed(&self, ctx: &Ctx) -> CoreResult<CachedBackupMetadata> {
         if ctx.is_cancelled() {
             return Err(CoreError::Cancelled);
@@ -354,195 +354,60 @@ impl MssqlBakSource {
         .map_err(|_| CoreError::transient("source_mssql_bak", "container parse task aborted"))?
         .map_err(CoreError::from)?;
 
-        // Phase 2: Stream MTF windows through the incremental parser into fused page accumulators.
-        let mut scan_state = Box::new(MetadataScanState::new());
-        let container = match container.format {
-            ContainerFormat::MssqlBakV2 { algorithm, .. } => {
-                let container_arc = Arc::new(container);
-                let max_chunk_cap = algorithm.max_chunk_output();
-                let window_uncomp_cap =
-                    DEFAULT_STREAMING_WINDOW_BYTES.min(self.config.max_uncompressed_bytes);
-                let budget_cap = ctx.budget().capacity();
-                let mut w_start = 0usize;
-
-                while w_start < container_arc.chunks.len() {
-                    if ctx.is_cancelled() {
-                        return Err(CoreError::Cancelled);
-                    }
-
-                    let plan = plan_metadata_v2_window(
-                        &container_arc,
-                        w_start,
-                        max_chunk_cap,
-                        self.config.max_uncompressed_bytes,
-                        window_uncomp_cap,
-                        budget_cap,
-                    )
-                    .map_err(CoreError::from)?;
-
-                    let window_permit = ctx
-                        .budget()
-                        .acquire_cancellable(plan.permit_bytes, ctx.cancel())
-                        .await?;
-
-                    let reader_win = Arc::clone(&reader);
-                    let container_win = Arc::clone(&container_arc);
-                    let cancel_win = ctx.cancel().clone();
-                    let mut state = scan_state;
-
-                    scan_state = tokio::task::spawn_blocking(
-                        move || -> BakResult<Box<MetadataScanState>> {
-                            let _permit = window_permit;
-                            if cancel_win.is_cancelled() {
-                                return Err(BakError::Core(CoreError::Cancelled));
-                            }
-
-                            let mut comp_scratch = Vec::with_capacity(plan.comp_scratch_bytes);
-                            let mut uncomp_scratch = Vec::with_capacity(plan.max_chunk_uncomp);
-                            let mut window_buf = Vec::with_capacity(plan.window_uncomp);
-
-                            container_win.decompress_chunk_range_from_reader_with_cap(
-                                reader_win.as_ref(),
-                                plan.w_start,
-                                plan.w_end,
-                                plan.window_uncomp,
-                                plan.comp_scratch_bytes,
-                                &mut state.xpress_decoder,
-                                &mut state.zstd_decoder,
-                                &mut comp_scratch,
-                                &mut uncomp_scratch,
-                                &mut window_buf,
-                                Some(&cancel_win),
-                            )?;
-
-                            drop(comp_scratch);
-                            drop(uncomp_scratch);
-
-                            if cancel_win.is_cancelled() {
-                                return Err(BakError::Core(CoreError::Cancelled));
-                            }
-
-                            let _ = state
-                                .mtf_parser
-                                .push(window_buf.as_slice(), &mut |off, raw_page| {
-                                    state.acc.observe_page(off, raw_page)
-                                })?;
-                            drop(window_buf);
-                            Ok(state)
-                        },
-                    )
-                    .await
-                    .map_err(|_| {
-                        CoreError::transient("source_mssql_bak", "metadata window task aborted")
-                    })?
-                    .map_err(CoreError::from)?;
-
-                    w_start = plan.w_end;
-                }
-
-                Arc::try_unwrap(container_arc).unwrap_or_else(|arc| (*arc).clone())
-            }
-            ContainerFormat::MtfUncompressed => {
-                let total_len = reader.len();
-                let max_budget_window = ctx
-                    .budget()
-                    .capacity()
-                    .saturating_sub(MTF_CARRY_BUFFER_BYTES);
-                let aligned_window =
-                    (DEFAULT_UNCOMPRESSED_READ_WINDOW_BYTES.min(max_budget_window) / PAGE_SIZE)
-                        * PAGE_SIZE;
-                let window_read_bytes = aligned_window.max(PAGE_SIZE);
-                let window_read_u64 = u64::try_from(window_read_bytes).map_err(|_| {
-                    CoreError::data("source_mssql_bak", "window read size exceeds u64")
-                })?;
-
-                let mut off = 0u64;
-                while off < total_len {
-                    if ctx.is_cancelled() {
-                        return Err(CoreError::Cancelled);
-                    }
-
-                    let remaining = total_len.saturating_sub(off);
-                    let read_len =
-                        usize::try_from(remaining.min(window_read_u64)).map_err(|_| {
-                            CoreError::data("source_mssql_bak", "window length exceeds usize")
-                        })?;
-                    let permit_bytes =
-                        read_len
-                            .checked_add(MTF_CARRY_BUFFER_BYTES)
-                            .ok_or_else(|| {
-                                CoreError::from(BakError::Overflow {
-                                    context: "mtf_metadata_window_permit",
-                                })
-                            })?;
-
-                    let window_permit = ctx
-                        .budget()
-                        .acquire_cancellable(permit_bytes, ctx.cancel())
-                        .await?;
-
-                    let reader_win = Arc::clone(&reader);
-                    let cancel_win = ctx.cancel().clone();
-                    let mut state = scan_state;
-
-                    scan_state = tokio::task::spawn_blocking(
-                        move || -> BakResult<Box<MetadataScanState>> {
-                            let _permit = window_permit;
-                            if cancel_win.is_cancelled() {
-                                return Err(BakError::Core(CoreError::Cancelled));
-                            }
-
-                            let mut window_buf = vec![0u8; read_len];
-                            reader_win.read_range_checked(
-                                off,
-                                window_buf.as_mut_slice(),
-                                "mtf_metadata_window",
-                            )?;
-
-                            if cancel_win.is_cancelled() {
-                                return Err(BakError::Core(CoreError::Cancelled));
-                            }
-
-                            let _ = state.mtf_parser.push(
-                                window_buf.as_slice(),
-                                &mut |page_off, raw_page| {
-                                    state.acc.observe_page(page_off, raw_page)
-                                },
-                            )?;
-                            drop(window_buf);
-                            Ok(state)
-                        },
-                    )
-                    .await
-                    .map_err(|_| {
-                        CoreError::transient("source_mssql_bak", "metadata window task aborted")
-                    })?
-                    .map_err(CoreError::from)?;
-
-                    let read_u64 = u64::try_from(read_len).map_err(|_| {
-                        CoreError::from(BakError::Overflow {
-                            context: "mtf_metadata_window_advance",
-                        })
-                    })?;
-                    off = off.checked_add(read_u64).ok_or_else(|| {
-                        CoreError::from(BakError::Overflow {
-                            context: "mtf_metadata_window_off",
-                        })
-                    })?;
-                }
-
-                container
-            }
-        };
-
         if ctx.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
 
-        // Phase 3: Finalize MTF framing and resolve catalog, fuzzy report, and allocation index.
-        let state = *scan_state;
-        state.mtf_parser.finish().map_err(CoreError::from)?;
-        state.acc.finish(container).map_err(CoreError::from)
+        let rt_handle = tokio::runtime::Handle::current();
+        let budget = Arc::clone(ctx.budget());
+        let cancel = ctx.cancel().clone();
+        let max_uncompressed_bytes = self.config.max_uncompressed_bytes;
+
+        tokio::task::spawn_blocking(move || -> BakResult<CachedBackupMetadata> {
+            if cancel.is_cancelled() {
+                return Err(BakError::Core(CoreError::Cancelled));
+            }
+
+            let mut scan_state = Box::new(MetadataScanState::new());
+            let rt = MetadataScanRuntime {
+                budget: budget.as_ref(),
+                rt_handle: &rt_handle,
+                cancel: &cancel,
+            };
+
+            // Phase 2: Stream MTF windows through the incremental parser into fused page
+            // accumulators, reusing scratch/window buffers across windows and dropping all
+            // window buffers and permits before Phase 3 finalization.
+            match container.format {
+                ContainerFormat::MssqlBakV2 { algorithm, .. } => {
+                    scan_metadata_v2_windows(
+                        reader.as_ref(),
+                        &container,
+                        algorithm.max_chunk_output(),
+                        max_uncompressed_bytes,
+                        &rt,
+                        &mut scan_state,
+                    )?;
+                }
+                ContainerFormat::MtfUncompressed => {
+                    scan_metadata_uncompressed_windows(reader.as_ref(), &rt, &mut scan_state)?;
+                }
+            }
+
+            if cancel.is_cancelled() {
+                return Err(BakError::Core(CoreError::Cancelled));
+            }
+
+            // Phase 3: Finalize MTF framing and resolve catalog, fuzzy report, and allocation
+            // index on this blocking thread after all scratch/window buffers and permits are
+            // released.
+            let state = *scan_state;
+            state.mtf_parser.finish()?;
+            state.acc.finish(container)
+        })
+        .await
+        .map_err(|_| CoreError::transient("source_mssql_bak", "metadata scan task aborted"))?
+        .map_err(CoreError::from)
     }
 
     /// Discover and cache immutable catalog, IAM/PFS allocation index, and fuzzy-LSN metadata.
@@ -4604,6 +4469,306 @@ impl MetadataScanState {
     }
 }
 
+/// Runtime handles shared across Phase 2 metadata scan windows inside the single blocking task.
+struct MetadataScanRuntime<'a> {
+    budget: &'a ByteBudget,
+    rt_handle: &'a tokio::runtime::Handle,
+    cancel: &'a CancellationToken,
+}
+
+fn ensure_capacity_exact(buf: &mut Vec<u8>, target: usize) {
+    buf.clear();
+    if buf.capacity() < target {
+        buf.reserve_exact(target);
+    }
+}
+
+/// Attempt to adjust an active `BudgetPermit` to cover `retained_bytes` without blocking.
+///
+/// Returns `Ok(true)` if the existing permit now covers `retained_bytes` (via `release` if
+/// shrinking or non-blocking `try_acquire` + `merge` if growing), or `Ok(false)` if no permit
+/// is held, `retained_bytes` exceeds `budget.capacity()`, or `try_acquire` encountered contention
+/// (requiring the caller to drop all buffers and the permit before blocking on
+/// `acquire_cancellable`).
+fn try_adjust_retained_permit(
+    permit: &mut Option<BudgetPermit>,
+    retained_bytes: Option<usize>,
+    budget: &ByteBudget,
+) -> BakResult<bool> {
+    let Some(target_bytes) = retained_bytes else {
+        return Ok(false);
+    };
+    let Some(active) = permit.as_mut() else {
+        return Ok(false);
+    };
+    if target_bytes > budget.capacity() {
+        return Ok(false);
+    }
+    let held = active.bytes();
+    if held >= target_bytes {
+        let excess = held - target_bytes;
+        if excess > 0 {
+            active.release(excess).map_err(BakError::Core)?;
+        }
+        return Ok(true);
+    }
+    let delta = target_bytes - held;
+    match budget.try_acquire(delta).map_err(BakError::Core)? {
+        Some(extra) => {
+            active.merge(extra).map_err(BakError::Core)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// Reused scratch and output buffers for `MSSQLBAK` v2 metadata window scanning.
+///
+/// Fields are ordered so all buffers drop before `permit` is released back to `ByteBudget`.
+struct MetadataV2ScratchBuffers {
+    comp_scratch: Vec<u8>,
+    uncomp_scratch: Vec<u8>,
+    window_buf: Vec<u8>,
+    permit: Option<BudgetPermit>,
+}
+
+impl MetadataV2ScratchBuffers {
+    fn new() -> Self {
+        Self {
+            comp_scratch: Vec::new(),
+            uncomp_scratch: Vec::new(),
+            window_buf: Vec::new(),
+            permit: None,
+        }
+    }
+
+    fn release_all(&mut self) {
+        self.comp_scratch = Vec::new();
+        self.uncomp_scratch = Vec::new();
+        self.window_buf = Vec::new();
+        self.permit = None;
+    }
+
+    fn prepare_window(
+        &mut self,
+        plan: &MetadataV2WindowPlan,
+        rt: &MetadataScanRuntime<'_>,
+    ) -> BakResult<()> {
+        let retained_comp = self.comp_scratch.capacity().max(plan.comp_scratch_bytes);
+        let retained_uncomp = self.uncomp_scratch.capacity().max(plan.max_chunk_uncomp);
+        let retained_window = self.window_buf.capacity().max(plan.window_uncomp);
+        let retained_permit_bytes = retained_comp
+            .checked_add(retained_uncomp)
+            .and_then(|v| v.checked_add(retained_window))
+            .and_then(|v| v.checked_add(MTF_CARRY_BUFFER_BYTES));
+
+        if try_adjust_retained_permit(&mut self.permit, retained_permit_bytes, rt.budget)? {
+            ensure_capacity_exact(&mut self.comp_scratch, retained_comp);
+            ensure_capacity_exact(&mut self.uncomp_scratch, retained_uncomp);
+            ensure_capacity_exact(&mut self.window_buf, retained_window);
+            return Ok(());
+        }
+
+        // Release all retained buffers and permit before awaiting `ByteBudget` to prevent
+        // hold-and-wait deadlock under contention.
+        self.release_all();
+        let new_permit = rt
+            .rt_handle
+            .block_on(rt.budget.acquire_cancellable(plan.permit_bytes, rt.cancel))
+            .map_err(BakError::Core)?;
+        self.permit = Some(new_permit);
+        self.comp_scratch = Vec::with_capacity(plan.comp_scratch_bytes);
+        self.uncomp_scratch = Vec::with_capacity(plan.max_chunk_uncomp);
+        self.window_buf = Vec::with_capacity(plan.window_uncomp);
+        Ok(())
+    }
+}
+
+/// Reused window buffer for uncompressed `TAPE` MTF metadata scanning.
+///
+/// Fields are ordered so `window_buf` drops before `permit` is released back to `ByteBudget`.
+struct MetadataUncompressedBuffer {
+    window_buf: Vec<u8>,
+    permit: Option<BudgetPermit>,
+}
+
+impl MetadataUncompressedBuffer {
+    fn new() -> Self {
+        Self {
+            window_buf: Vec::new(),
+            permit: None,
+        }
+    }
+
+    fn release_all(&mut self) {
+        self.window_buf = Vec::new();
+        self.permit = None;
+    }
+
+    fn prepare_window(
+        &mut self,
+        read_len: usize,
+        permit_bytes: usize,
+        rt: &MetadataScanRuntime<'_>,
+    ) -> BakResult<()> {
+        let retained_window = self.window_buf.capacity().max(read_len);
+        let retained_permit_bytes = retained_window.checked_add(MTF_CARRY_BUFFER_BYTES);
+
+        if try_adjust_retained_permit(&mut self.permit, retained_permit_bytes, rt.budget)? {
+            if self.window_buf.capacity() < retained_window {
+                self.window_buf.clear();
+                self.window_buf.reserve_exact(retained_window);
+            }
+            if read_len <= self.window_buf.len() {
+                self.window_buf.truncate(read_len);
+            } else {
+                self.window_buf.resize(read_len, 0);
+            }
+            return Ok(());
+        }
+
+        self.release_all();
+        let new_permit = rt
+            .rt_handle
+            .block_on(rt.budget.acquire_cancellable(permit_bytes, rt.cancel))
+            .map_err(BakError::Core)?;
+        self.permit = Some(new_permit);
+        self.window_buf = vec![0u8; read_len];
+        Ok(())
+    }
+}
+
+fn scan_metadata_v2_windows(
+    reader: &BakReader,
+    container: &BakContainer,
+    max_chunk_cap: usize,
+    max_uncompressed_bytes: usize,
+    rt: &MetadataScanRuntime<'_>,
+    state: &mut MetadataScanState,
+) -> BakResult<()> {
+    let window_uncomp_cap = DEFAULT_STREAMING_WINDOW_BYTES.min(max_uncompressed_bytes);
+    let budget_cap = rt.budget.capacity();
+    let mut buffers = MetadataV2ScratchBuffers::new();
+    let mut w_start = 0usize;
+
+    while w_start < container.chunks.len() {
+        if rt.cancel.is_cancelled() {
+            return Err(BakError::Core(CoreError::Cancelled));
+        }
+
+        let plan = plan_metadata_v2_window(
+            container,
+            w_start,
+            max_chunk_cap,
+            max_uncompressed_bytes,
+            window_uncomp_cap,
+            budget_cap,
+        )?;
+
+        buffers.prepare_window(&plan, rt)?;
+
+        if rt.cancel.is_cancelled() {
+            return Err(BakError::Core(CoreError::Cancelled));
+        }
+
+        container.decompress_chunk_range_from_reader_with_cap(
+            reader,
+            plan.w_start,
+            plan.w_end,
+            plan.window_uncomp,
+            plan.comp_scratch_bytes,
+            &mut state.xpress_decoder,
+            &mut state.zstd_decoder,
+            &mut buffers.comp_scratch,
+            &mut buffers.uncomp_scratch,
+            &mut buffers.window_buf,
+            Some(rt.cancel),
+        )?;
+
+        if rt.cancel.is_cancelled() {
+            return Err(BakError::Core(CoreError::Cancelled));
+        }
+
+        let _ = state
+            .mtf_parser
+            .push(buffers.window_buf.as_slice(), &mut |off, raw_page| {
+                state.acc.observe_page(off, raw_page)
+            })?;
+
+        w_start = plan.w_end;
+    }
+
+    Ok(())
+}
+
+fn scan_metadata_uncompressed_windows(
+    reader: &BakReader,
+    rt: &MetadataScanRuntime<'_>,
+    state: &mut MetadataScanState,
+) -> BakResult<()> {
+    let total_len = reader.len();
+    let max_budget_window = rt.budget.capacity().saturating_sub(MTF_CARRY_BUFFER_BYTES);
+    let aligned_window =
+        (DEFAULT_UNCOMPRESSED_READ_WINDOW_BYTES.min(max_budget_window) / PAGE_SIZE) * PAGE_SIZE;
+    let window_read_bytes = aligned_window.max(PAGE_SIZE);
+    let window_read_u64 = u64::try_from(window_read_bytes).map_err(|_| {
+        BakError::Core(CoreError::data(
+            "source_mssql_bak",
+            "window read size exceeds u64",
+        ))
+    })?;
+
+    let mut buffer = MetadataUncompressedBuffer::new();
+    let mut off = 0u64;
+
+    while off < total_len {
+        if rt.cancel.is_cancelled() {
+            return Err(BakError::Core(CoreError::Cancelled));
+        }
+
+        let remaining = total_len.saturating_sub(off);
+        let read_len = usize::try_from(remaining.min(window_read_u64)).map_err(|_| {
+            BakError::Core(CoreError::data(
+                "source_mssql_bak",
+                "window length exceeds usize",
+            ))
+        })?;
+        let permit_bytes =
+            read_len
+                .checked_add(MTF_CARRY_BUFFER_BYTES)
+                .ok_or(BakError::Overflow {
+                    context: "mtf_metadata_window_permit",
+                })?;
+
+        buffer.prepare_window(read_len, permit_bytes, rt)?;
+
+        if rt.cancel.is_cancelled() {
+            return Err(BakError::Core(CoreError::Cancelled));
+        }
+
+        reader.read_range_checked(off, buffer.window_buf.as_mut_slice(), "mtf_metadata_window")?;
+
+        if rt.cancel.is_cancelled() {
+            return Err(BakError::Core(CoreError::Cancelled));
+        }
+
+        let _ = state
+            .mtf_parser
+            .push(buffer.window_buf.as_slice(), &mut |page_off, raw_page| {
+                state.acc.observe_page(page_off, raw_page)
+            })?;
+
+        let read_u64 = u64::try_from(read_len).map_err(|_| BakError::Overflow {
+            context: "mtf_metadata_window_advance",
+        })?;
+        off = off.checked_add(read_u64).ok_or(BakError::Overflow {
+            context: "mtf_metadata_window_off",
+        })?;
+    }
+
+    Ok(())
+}
+
 fn resolve_projected_columns(
     layout: &TablePhysicalLayout,
     projection: &Projection,
@@ -7172,5 +7337,90 @@ mod tests {
                 "expected Overflow({total_ctx}), got {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn try_adjust_retained_permit_handles_grow_shrink_contention_and_over_capacity() {
+        let budget = ByteBudget::new(1_024).expect("budget");
+        let mut permit = Some(budget.acquire(400).await.expect("initial permit"));
+        assert_eq!(budget.stats().in_use, 400);
+
+        // Growing via non-blocking try_acquire + merge.
+        let ok = try_adjust_retained_permit(&mut permit, Some(700), &budget).expect("grow");
+        assert!(ok);
+        assert_eq!(permit.as_ref().map(BudgetPermit::bytes), Some(700));
+        assert_eq!(budget.stats().in_use, 700);
+
+        // Shrinking via BudgetPermit::release.
+        let ok = try_adjust_retained_permit(&mut permit, Some(500), &budget).expect("shrink");
+        assert!(ok);
+        assert_eq!(permit.as_ref().map(BudgetPermit::bytes), Some(500));
+        assert_eq!(budget.stats().in_use, 500);
+
+        // Contention on growth returns Ok(false) without blocking or mutating the active permit.
+        let blocker = budget.acquire(400).await.expect("blocker");
+        assert_eq!(budget.stats().in_use, 900);
+        let ok = try_adjust_retained_permit(&mut permit, Some(700), &budget).expect("contended");
+        assert!(!ok);
+        assert_eq!(permit.as_ref().map(BudgetPermit::bytes), Some(500));
+        drop(blocker);
+
+        // Request exceeding budget capacity returns Ok(false) so caller drops buffers and re-plans.
+        let ok =
+            try_adjust_retained_permit(&mut permit, Some(2_048), &budget).expect("over capacity");
+        assert!(!ok);
+        assert_eq!(permit.as_ref().map(BudgetPermit::bytes), Some(500));
+
+        drop(permit);
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[tokio::test]
+    async fn metadata_v2_scratch_buffers_reuse_allocations_across_windows() {
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("1 MiB budget"));
+        let cancel = CancellationToken::new();
+        let rt_handle = tokio::runtime::Handle::current();
+
+        let (reused_ptrs_same, final_in_use) = tokio::task::spawn_blocking(move || {
+            let rt = MetadataScanRuntime {
+                budget: budget.as_ref(),
+                rt_handle: &rt_handle,
+                cancel: &cancel,
+            };
+            let mut buffers = MetadataV2ScratchBuffers::new();
+            let plan1 = MetadataV2WindowPlan {
+                w_start: 0,
+                w_end: 4,
+                window_uncomp: 256 * 1024,
+                comp_scratch_bytes: 64 * 1024,
+                max_chunk_uncomp: 64 * 1024,
+                permit_bytes: 256 * 1024 + 64 * 1024 + 64 * 1024 + MTF_CARRY_BUFFER_BYTES,
+            };
+            buffers.prepare_window(&plan1, &rt).expect("window 1");
+            let comp_ptr = buffers.comp_scratch.as_ptr();
+            let uncomp_ptr = buffers.uncomp_scratch.as_ptr();
+            let win_ptr = buffers.window_buf.as_ptr();
+
+            // Second window of equal or smaller size must reuse all three allocations in place.
+            let plan2 = MetadataV2WindowPlan {
+                w_start: 4,
+                w_end: 6,
+                window_uncomp: 128 * 1024,
+                comp_scratch_bytes: 32 * 1024,
+                max_chunk_uncomp: 64 * 1024,
+                permit_bytes: 128 * 1024 + 32 * 1024 + 64 * 1024 + MTF_CARRY_BUFFER_BYTES,
+            };
+            buffers.prepare_window(&plan2, &rt).expect("window 2");
+            let same = buffers.comp_scratch.as_ptr() == comp_ptr
+                && buffers.uncomp_scratch.as_ptr() == uncomp_ptr
+                && buffers.window_buf.as_ptr() == win_ptr;
+            drop(buffers);
+            (same, budget.stats().in_use)
+        })
+        .await
+        .expect("blocking task");
+
+        assert!(reused_ptrs_same, "all three v2 buffers should be reused");
+        assert_eq!(final_in_use, 0, "permit released on drop");
     }
 }
