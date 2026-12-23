@@ -39,7 +39,9 @@ use crate::entity::{
     ENTITY_KEY_PRESENT_TAG, EntityKeyColumn, EntityLinkMap, FramedHmacPrefix,
 };
 use crate::error::{DeidError, Result};
-use crate::fake::format_fake_into;
+#[cfg(test)]
+use crate::fake::FakeSeedLookupStats;
+use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey, format_fake_into};
 use crate::redact::{generalize_zip3_safe_harbor, redact_str};
 use crate::tokenize::{FpeScratch, fpe_tokenize_str_into, tokenize_str_into};
 
@@ -157,7 +159,9 @@ enum CompiledLeafRule {
         present_prefix: FramedHmacPrefix,
         absent_val: String,
         scope_bytes: Vec<u8>,
-        linked: bool,
+        entity_type: EntityType,
+        key_ref: String,
+        link_group: Option<String>,
     },
     DateShift {
         prefixes: DateShiftPrefixes,
@@ -211,8 +215,9 @@ impl CompiledLeafRule {
             } => {
                 let key = lookup_key(keys, key_ref)?;
                 let entity_tag = column_entity_type.domain_tag().as_bytes();
-                let (domain, scope_bytes, linked) = match link_group.as_deref() {
-                    Some(group) => (DOMAIN_FAKE_LINKED, group.trim().as_bytes().to_vec(), true),
+                let trimmed_group = link_group.as_deref().map(|g| g.trim().to_owned());
+                let (domain, scope_bytes, linked) = match trimmed_group.as_deref() {
+                    Some(group) => (DOMAIN_FAKE_LINKED, group.as_bytes().to_vec(), true),
                     None => (DOMAIN_FAKE, column.as_bytes().to_vec(), false),
                 };
                 let fake_prefix = FramedHmacPrefix::new(key, domain).with_part(entity_tag);
@@ -226,7 +231,9 @@ impl CompiledLeafRule {
                     present_prefix,
                     absent_val,
                     scope_bytes,
-                    linked,
+                    entity_type: column_entity_type.clone(),
+                    key_ref: key_ref.clone(),
+                    link_group: trimmed_group,
                 })
             }
             ColumnRule::DateShift {
@@ -363,10 +370,15 @@ pub fn mask_semi_structured_array(
         CompiledSemiStructuredPlan::compile(column, format, path_rules, entity_type, keys)?;
     let date_shift_ref = DateShiftRef::from_reference_date_days(date_ref);
     let mut local_date_offsets = BTreeMap::new();
-    let (ek_col_name, date_offsets_opt) = if key_col.is_some() {
-        (Some(""), Some(&mut local_date_offsets))
+    let mut local_linked_fake_seeds = BTreeMap::new();
+    let (ek_col_name, date_offsets_opt, linked_fake_seeds_opt) = if key_col.is_some() {
+        (
+            Some(""),
+            Some(&mut local_date_offsets),
+            Some(&mut local_linked_fake_seeds),
+        )
     } else {
-        (None, None)
+        (None, None, None)
     };
     mask_semi_structured_array_compiled(
         column,
@@ -380,6 +392,9 @@ pub fn mask_semi_structured_array(
         date_shift_ref,
         entity_links,
         date_offsets_opt,
+        linked_fake_seeds_opt,
+        #[cfg(test)]
+        None,
         #[cfg(test)]
         None,
     )
@@ -398,7 +413,9 @@ pub(crate) fn mask_semi_structured_array_compiled<'a>(
     date_ref: DateShiftRef,
     entity_links: Option<&EntityLinkMap>,
     date_offsets: Option<&mut BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>>,
+    linked_fake_seeds: Option<&mut BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>>,
     #[cfg(test)] date_shift_stats: Option<&mut DateShiftLookupStats>,
+    #[cfg(test)] fake_seed_stats: Option<&mut FakeSeedLookupStats>,
 ) -> Result<ArrayRef> {
     let n = array.len();
     if let Some(ek) = entity_keys {
@@ -426,8 +443,11 @@ pub(crate) fn mask_semi_structured_array_compiled<'a>(
             date_ref,
             entity_links,
             date_offsets,
+            linked_fake_seeds,
             #[cfg(test)]
             date_shift_stats,
+            #[cfg(test)]
+            fake_seed_stats,
         ),
         DataType::LargeUtf8 => mask_string_array::<i64>(
             column,
@@ -441,8 +461,11 @@ pub(crate) fn mask_semi_structured_array_compiled<'a>(
             date_ref,
             entity_links,
             date_offsets,
+            linked_fake_seeds,
             #[cfg(test)]
             date_shift_stats,
+            #[cfg(test)]
+            fake_seed_stats,
         ),
         other => Err(DeidError::UnsupportedType {
             column: column.to_owned(),
@@ -464,9 +487,12 @@ struct RowTransformCtx<'a, 'b> {
     date_ref: DateShiftRef,
     entity_links: Option<&'b EntityLinkMap>,
     date_offsets: Option<&'b mut BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>>,
+    linked_fake_seeds: Option<&'b mut BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>>,
     scratch: &'b mut SemiStructuredScratch,
     #[cfg(test)]
     date_shift_stats: Option<&'b mut DateShiftLookupStats>,
+    #[cfg(test)]
+    fake_seed_stats: Option<&'b mut FakeSeedLookupStats>,
 }
 
 enum DocumentMaskOutcome {
@@ -488,7 +514,9 @@ fn mask_string_array<'a, O: OffsetSizeTrait>(
     date_ref: DateShiftRef,
     entity_links: Option<&EntityLinkMap>,
     mut date_offsets: Option<&mut BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>>,
+    mut linked_fake_seeds: Option<&mut BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>>,
     #[cfg(test)] mut date_shift_stats: Option<&mut DateShiftLookupStats>,
+    #[cfg(test)] mut fake_seed_stats: Option<&mut FakeSeedLookupStats>,
 ) -> Result<ArrayRef> {
     let format = compiled.format();
     let op = match format {
@@ -519,9 +547,12 @@ fn mask_string_array<'a, O: OffsetSizeTrait>(
             date_ref,
             entity_links,
             date_offsets: date_offsets.as_deref_mut(),
+            linked_fake_seeds: linked_fake_seeds.as_deref_mut(),
             scratch: &mut scratch,
             #[cfg(test)]
             date_shift_stats: date_shift_stats.as_deref_mut(),
+            #[cfg(test)]
+            fake_seed_stats: fake_seed_stats.as_deref_mut(),
         };
 
         let mut budget = TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, format, i);
@@ -602,19 +633,33 @@ fn apply_leaf_rule<'a>(
             present_prefix,
             absent_val,
             scope_bytes,
-            linked,
+            entity_type,
+            key_ref,
+            link_group,
         } => {
-            if let Some(ekey) = ctx.entity_key {
-                let seed = present_prefix.finalize_with(&[ekey.as_bytes(), scope_bytes]);
-                if let Some(static_val) =
-                    format_fake_into(*kind, &seed, *linked, &mut ctx.scratch.out_buf)
-                {
-                    Ok(LeafActionResult::ReplaceStr(static_val))
-                } else {
-                    Ok(LeafActionResult::ReplaceOutBuf)
-                }
+            let Some(ekey) = ctx.entity_key else {
+                return Ok(LeafActionResult::ReplaceStr(absent_val.as_str()));
+            };
+            let linked = link_group.is_some();
+            let seed = if let Some(group) = link_group.as_deref() {
+                resolve_cached_linked_fake_seed(
+                    present_prefix,
+                    ekey,
+                    scope_bytes,
+                    entity_type,
+                    key_ref.as_str(),
+                    group,
+                    ctx,
+                )
             } else {
-                Ok(LeafActionResult::ReplaceStr(absent_val.as_str()))
+                present_prefix.finalize_with(&[ekey.as_bytes(), scope_bytes])
+            };
+            if let Some(static_val) =
+                format_fake_into(*kind, &seed, linked, &mut ctx.scratch.out_buf)
+            {
+                Ok(LeafActionResult::ReplaceStr(static_val))
+            } else {
+                Ok(LeafActionResult::ReplaceOutBuf)
             }
         }
         CompiledLeafRule::DateShift {
@@ -682,6 +727,50 @@ fn shift_iso_date_into<'a>(
     ctx.scratch.out_buf.reserve(10 + suffix.len());
     let _ = write!(ctx.scratch.out_buf, "{sy:04}-{sm:02}-{sd:02}{suffix}");
     Ok(LeafActionResult::ReplaceOutBuf)
+}
+
+fn resolve_cached_linked_fake_seed<'a>(
+    present_prefix: &FramedHmacPrefix,
+    entity_key: &str,
+    scope_bytes: &[u8],
+    entity_type: &'a EntityType,
+    key_ref: &'a str,
+    link_group: &'a str,
+    ctx: &mut RowTransformCtx<'a, '_>,
+) -> [u8; 32] {
+    if let (Some(key_col), Some(cache_map)) =
+        (ctx.entity_key_column, ctx.linked_fake_seeds.as_deref_mut())
+    {
+        let cache_key = LinkedFakeSeedCacheKey {
+            entity_key_column: key_col,
+            entity_type,
+            key_ref,
+            link_group,
+        };
+        let batch_rows = ctx.batch_rows;
+        let cache = cache_map
+            .entry(cache_key)
+            .or_insert_with(|| LinkedFakeSeedCache::new(batch_rows));
+        if let Some(seed) = cache.get(ctx.key_row) {
+            #[cfg(test)]
+            if let Some(stats) = ctx.fake_seed_stats.as_deref_mut() {
+                stats.cache_hits += 1;
+            }
+            return seed;
+        }
+        let seed = present_prefix.finalize_with(&[entity_key.as_bytes(), scope_bytes]);
+        cache.insert(ctx.key_row, seed);
+        #[cfg(test)]
+        if let Some(stats) = ctx.fake_seed_stats.as_deref_mut() {
+            stats.computations += 1;
+        }
+        return seed;
+    }
+    #[cfg(test)]
+    if let Some(stats) = ctx.fake_seed_stats.as_deref_mut() {
+        stats.computations += 1;
+    }
+    present_prefix.finalize_with(&[entity_key.as_bytes(), scope_bytes])
 }
 
 fn resolve_cached_date_offset<'a>(
