@@ -20,6 +20,7 @@ import {
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import type { AppRoute } from '../lib/router';
 import { QueryErrorBanner } from './QueryErrorBanner';
+import { ScrollableRegion } from './ScrollableRegion';
 
 export function formatWorkerUptime(uptimeSecs: number): string {
   if (!Number.isFinite(uptimeSecs) || uptimeSecs <= 0) return '0s';
@@ -284,8 +285,10 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
               </div>
             )
           ) : (
-            <div
-              className={`divide-y divide-slate-200 max-h-72 overflow-y-auto ${hasError ? 'mt-3' : ''}`}
+            <ScrollableRegion
+              axis="y"
+              ariaLabel="Tracked unbak-worker instances"
+              className={`divide-y divide-slate-200 max-h-72 ${hasError ? 'mt-3' : ''}`}
             >
               {workers.map((worker) => {
                 const badge = workerHealthBadgeMeta(worker.status);
@@ -330,7 +333,7 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
                   </div>
                 );
               })}
-            </div>
+            </ScrollableRegion>
           )}
 
           {!systemStatusQuery.isError && display.fleet.staleCount > 0 && (
