@@ -677,9 +677,7 @@ describe('buildSubsetGraphPreview', () => {
     expect(decodeSubsettingTablesKey(encoded)).toEqual(summaries);
 
     const preview = buildSubsetGraphPreview(summaries, catalog, {
-      target_schema: 'dbo',
-      target_table: 'customers',
-      sample_percent: 10,
+      targets: [{ target_schema: 'dbo', target_table: 'customers', sample_percent: 10 }],
       seed_ref: 'seed-preserve',
       lookup_mode: 'full',
       cycle_break_edges: [],

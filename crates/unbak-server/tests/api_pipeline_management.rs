@@ -18,8 +18,10 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use unbak_core::DestinationNamespaceMode;
 use unbak_server::models::{
     AuditListResponse, BulkPipelineScheduleResponse, DriftPolicy, LoginResponse, Pipeline, Role,
+    Run,
 };
 use unbak_server::{
     AppState, EventHub, InMemoryStore, MetadataStore, NewUser, RealtimeEventKind, build_router,

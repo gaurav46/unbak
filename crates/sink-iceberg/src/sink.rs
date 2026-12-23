@@ -11,9 +11,9 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use unbak_core::{
     CommitInfo, Ctx, DestinationNamingConfig, DestinationSinkKind, Error, MAX_BUDGET_CAPACITY,
-    Partition, PartitionId, PartitionWrite, PostCommitSqlOutcome, PostCommitSqlRequest,
-    ResolvedDestination, Result, RunId, SendableBatchStream, Sink, StageHandle, TableId,
-    TargetSchema, TypeMapper, WriteMode, resolve_destination_target, validate_commit_writes,
+    Partition, PartitionId, PartitionWrite, PostCommitSqlOutcome, PostCommitSqlRequest, Result,
+    SendableBatchStream, Sink, StageHandle, TableId, TargetSchema, TypeMapper, WriteMode,
+    resolve_destination_target, validate_commit_writes, validate_post_commit_sql,
 };
 use unbak_types::LOGICAL_TYPE_METADATA_KEY;
 

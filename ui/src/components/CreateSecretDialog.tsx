@@ -55,6 +55,9 @@ const SECRET_PURPOSES = [
   {
     value: 'ssh_tunnel_credential',
     label: 'SSH tunnel credential (private key or password)',
+    serverGenerated: false,
+  },
+  {
     value: 'tls_client_cert',
     label: 'TLS client certificate (mTLS, envelope-encrypted)',
     serverGenerated: false,
@@ -128,7 +131,10 @@ export function CreateSecretDialog({
   const isSubmitting = createKey.isPending || sealing;
   const selectedMeta = availablePurposes.find((p) => p.value === purpose);
   const isServerGenerated = selectedMeta?.serverGenerated ?? false;
-  const isMultiLineSecret = purpose === 'backup_cert' || purpose === 'ssh_tunnel_credential' || purpose === 'tls_client_cert';
+  const isMultiLineSecret =
+    purpose === 'backup_cert' ||
+    purpose === 'ssh_tunnel_credential' ||
+    purpose === 'tls_client_cert';
 
   const handleClose = () => {
     setName('');
@@ -373,7 +379,7 @@ export function CreateSecretDialog({
                     ? '-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----\n(or bastion SSH password)'
                     : purpose === 'tls_client_cert'
                       ? '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----'
-                    : '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'
+                      : '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'
                 }
                 className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
               />

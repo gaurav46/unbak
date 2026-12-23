@@ -41,25 +41,25 @@ use crate::models::{
     FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest,
     FakeKind, GeneralizeMode, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
     LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
-    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse,
-    NotificationChannel, NotificationDelivery, Permission, PermissionOverride, Pipeline,
-    PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
-    PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    RecordPostJobResultRequest, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
-    Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SecretRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest,
-    StartRunRequest, TransformParams, TransformPresetRecord, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
-    UpsertDocRequest, UserProfile, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
-    WorkerStatus, WorkspaceSmtpSettings,
+    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutOtherSessionsResponse,
+    LogoutResponse, NotificationChannel, NotificationDelivery, Permission, PermissionOverride,
+    Pipeline, PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob,
+    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, PushPartitionLogsRequest,
+    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
+    RunLogLevel, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
+    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    TransformParams, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
+    WorkerFleetSummary, WorkerFleetTransition, WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -132,6 +132,7 @@ pub const ALLOWED_SSH_TUNNEL_SECRET_PURPOSES: &[&str] = &["ssh_tunnel_credential
 pub fn is_allowed_ssh_tunnel_secret_purpose(purpose: &str) -> bool {
     let trimmed = purpose.trim();
     ALLOWED_SSH_TUNNEL_SECRET_PURPOSES.contains(&trimmed)
+}
 
 /// Explicit allow-list of secret `purpose` tags permitted for PostgreSQL mTLS client
 /// certificates and private keys (`config.tls_client_secret_id`, ADR 0008).
@@ -3169,6 +3170,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     "subsetting target table `{target_key}` cannot use `truncate` mode"
                 )));
             }
+            if target_rule.mode == crate::models::TableMode::PreserveDestination {
+                return Err(ServerError::Validation(format!(
+                    "subsetting target table `{target_key}` cannot use `preserve_destination` mode"
+                )));
+            }
             if let Some(raw_pred) = target.root_predicate.as_deref().map(str::trim)
                 && !raw_pred.is_empty()
             {
@@ -3178,11 +3184,6 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     ))
                 })?;
             }
-        }
-        if target_rule.mode == crate::models::TableMode::PreserveDestination {
-            return Err(ServerError::Validation(format!(
-                "subsetting target table `{target_key}` cannot use `preserve_destination` mode"
-            )));
         }
         for edge in &sub.cycle_break_edges {
             if edge.from_schema.trim().is_empty()

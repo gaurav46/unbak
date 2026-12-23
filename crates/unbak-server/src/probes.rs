@@ -131,7 +131,9 @@ async fn run_preflight_probe(
         target,
     } = input;
 
-    let mut steps = Vec::with_capacity(4 + usize::from(discovery_step.is_some()) + usize::from(tls_client_secret_id.is_some()));
+    let mut steps = Vec::with_capacity(
+        4 + usize::from(discovery_step.is_some()) + usize::from(tls_client_secret_id.is_some()),
+    );
     config_step.name = "Configuration".to_owned();
     let mut config_fatal = config_step.status == ProbeStepStatus::Fatal;
     steps.push(config_step);

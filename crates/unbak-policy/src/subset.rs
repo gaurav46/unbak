@@ -534,11 +534,15 @@ fn validate_subsetting_config(
             target_policy.mode,
             TableMode::Truncate | TableMode::PreserveDestination
         ) {
+            let mode_name = match target_policy.mode {
+                TableMode::Truncate => "truncate",
+                TableMode::PreserveDestination => "preserve_destination",
+                TableMode::DeIdentify => "de_identify",
+            };
             return Err(PolicyError::InvalidSubsetting {
                 reason: format!(
-                    "target table `{}` cannot be in `{}` mode",
+                    "target table `{}` cannot be in `{mode_name}` mode",
                     target.target_table,
-                    target_policy.mode.as_str()
                 ),
             });
         }

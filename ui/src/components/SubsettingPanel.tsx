@@ -1286,7 +1286,12 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                           {!isEligible && (
                             <option value={rowTargetKey} disabled>
                               {rowTargetKey} (invalid —{' '}
-                              {invalidReason === 'truncated' ? 'truncated' : invalidReason === 'preserved' ? 'preserved' : 'removed'})
+                              {invalidReason === 'truncated'
+                                ? 'truncated'
+                                : invalidReason === 'preserved'
+                                  ? 'preserved'
+                                  : 'removed'}
+                              )
                             </option>
                           )}
                           {eligibleTargets.length === 0 && (

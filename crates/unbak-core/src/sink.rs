@@ -1385,7 +1385,9 @@ mod tests {
                 "expected unsafe SQL `{sql}` to be rejected"
             );
         }
+    }
 
+    #[test]
     fn resolve_destination_target_preserves_legacy_defaults() {
         let ch_same = resolve_destination_target(
             &TableId::new("analytics", "orders"),

@@ -1296,7 +1296,6 @@ impl ClickHouseSink {
 
         let target_db = self.resolve_handle_database(handle)?;
         let insert_base_url = self.build_insert_base_url(&target_db, &handle.stage_id)?;
-        let primary_key: Arc<[String]> = Arc::from(self.lookup_stage_pk(&handle.stage_id));
         let part_hex = part.id.to_hex();
         let budget_capacity = ctx.budget().capacity();
         // Flush boundaries depend solely on fixed sink configuration and input blocks (never on
@@ -1936,6 +1935,9 @@ async fn check_http_response_inner(
                 }
                 CredentialRole::Insert => {
                     "insert_credentials lack required INSERT grants on database"
+                }
+                CredentialRole::PostCommit => {
+                    "post_commit_credentials lack required grants on database"
                 }
             };
             format!(
@@ -3695,12 +3697,12 @@ SYSTEM REFRESH VIEW mv_two;
             ClickHouseConfig::new(format!("http://{addr}"), "default").with_commit_credentials(
                 ClickHouseCredentials::new("unbak_committer", {
                     format!(
-                "ch-test-{}",
-                std::hash::BuildHasher::hash_one(
-                    &std::collections::hash_map::RandomState::new(),
-                    std::time::SystemTime::now()
-                )
-            )
+                        "ch-test-{}",
+                        std::hash::BuildHasher::hash_one(
+                            &std::collections::hash_map::RandomState::new(),
+                            std::time::SystemTime::now()
+                        )
+                    )
                 }),
             ),
         )

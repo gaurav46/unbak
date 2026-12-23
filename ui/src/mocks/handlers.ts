@@ -3861,6 +3861,7 @@ export const handlers: HttpHandler[] = [
         tables_discovered: 4,
         suggestions_registered: 5,
         error_detail: null,
+        trigger_source: 'manual',
         created_at: now,
         started_at: now,
         finished_at: now,

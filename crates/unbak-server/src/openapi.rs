@@ -1831,7 +1831,10 @@ fn insert_pipeline_core_properties(props: &mut serde_json::Map<String, Value>) {
             ("policy_version", json!({ "type": "integer", "minimum": 1 })),
             ("target_mode", ref_schema("TargetMode")),
             ("drift_policy", ref_schema("DriftPolicy")),
-            ("pre_run_freshness_check_enabled", json!({ "type": "boolean" })),
+            (
+                "pre_run_freshness_check_enabled",
+                json!({ "type": "boolean" }),
+            ),
             (
                 "pre_run_freshness_limit_secs",
                 json!({ "type": "integer", "minimum": 60, "maximum": 86400 }),
@@ -2839,7 +2842,7 @@ fn build_schemas() -> Value {
                 "job": ref_schema("ProbeJob"),
                 "target": ref_schema("ProbeJobTargetSpec"),
                 "wrapped_secret": { "type": ["object", "null"], "additionalProperties": true },
-                "wrapped_ssh_tunnel_secret": { "type": ["object", "null"], "additionalProperties": true }
+                "wrapped_ssh_tunnel_secret": { "type": ["object", "null"], "additionalProperties": true },
                 "wrapped_tls_secret": { "type": ["object", "null"], "additionalProperties": true }
             }
         }),

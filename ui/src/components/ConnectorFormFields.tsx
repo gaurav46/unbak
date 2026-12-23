@@ -55,6 +55,8 @@ function parseSshTunnelMethod(value: unknown): SshTunnelMethod {
   if (normalized === 'ssh_key') return 'ssh_key';
   if (normalized === 'password') return 'password';
   return 'none';
+}
+
 const PRIVATE_KEY_PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i;
 const CERT_PEM_BEGIN = '-----BEGIN CERTIFICATE-----';
 const CERT_PEM_END = '-----END CERTIFICATE-----';
@@ -316,7 +318,6 @@ function validateAndApplySshTunnelConfig(
 }
 
 export type ConnectionFieldKey =
-  'name' | 'uri' | 'host' | 'port' | 'database' | 'advancedJson' | 'secretId' | SshTunnelFieldKey;
   | 'name'
   | 'uri'
   | 'host'
@@ -325,7 +326,8 @@ export type ConnectionFieldKey =
   | 'caCertificate'
   | 'tlsClientSecretId'
   | 'advancedJson'
-  | 'secretId';
+  | 'secretId'
+  | SshTunnelFieldKey;
 
 export type ConnectionFieldErrors = Partial<Record<ConnectionFieldKey, string>>;
 

@@ -867,7 +867,8 @@ fn preserve_destination_table_compiles_without_helpers_excludes_fk_graph_and_rej
 
     // Setting a PreserveDestination table as the subsetting root is rejected.
     let mut bad_root = policy.clone();
-    bad_root.subsetting.as_mut().unwrap().target_table = TableId::new("dbo", "audit_logs");
+    bad_root.subsetting.as_mut().unwrap().targets[0].target_table =
+        TableId::new("dbo", "audit_logs");
     let err = PolicyCompiler::compile_policy(&bad_root, &catalog, &cls)
         .expect_err("preserve_destination root must fail");
     assert!(
@@ -886,6 +887,7 @@ fn preserve_destination_table_compiles_without_helpers_excludes_fk_graph_and_rej
         .find(|s| s.table == TableId::new("dbo", "audit_logs"))
         .expect("audit_logs step");
     assert_eq!(step_no_sub.role, SubsetTableRole::PreserveDestination);
+}
 
 #[test]
 fn legacy_single_target_json_and_yaml_deserialize_and_compile_identically() {

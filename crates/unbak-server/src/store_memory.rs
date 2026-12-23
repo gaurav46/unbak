@@ -65,38 +65,39 @@ use crate::models::{
     DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
     DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
-    DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DiscoveryJobTrigger, DocEntry,
-    DocObjectKind, DriftPolicy, DryRunResponse, EntityType, FailDiscoveryJobRequest,
-    FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest, GovernanceReadiness,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
+    DiscoveryJobTrigger, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType,
+    FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest,
+    GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
-    LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse, MAX_POST_JOB_SCRIPT_SQL_BYTES,
-    MAX_POST_JOB_SCRIPT_TIMEOUT_SECS, MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
+    LeasedProbeJob, LeasedWork, LineageEdge, LogoutOtherSessionsResponse, LogoutResponse,
+    MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
+    MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_PRE_RUN_FRESHNESS_LIMIT_SECS,
     MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS, MAX_RETRY_MAX_ATTEMPTS,
-    MAX_RETRY_MAX_DELAY_SECS, MIN_RETRY_BACKOFF_MULTIPLIER, MIN_RETRY_INITIAL_DELAY_SECS,
-    MIN_RETRY_MAX_ATTEMPTS, NotificationChannel, NotificationChannelKind, NotificationDelivery,
-    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline,
-    PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode, Policy, PolicyDecisionResponse,
-    PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
-    PolicyVersionSummary, PostJobFailurePolicy, PostJobScript, PostJobScriptExecution,
-    PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
-    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogItem,
-    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
-    ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
-    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogsResponse,
-    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef, SeedSampleDatasetResponse,
-    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TargetMode,
-    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
-    WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
-    WorkspaceSmtpSettings,
+    MAX_RETRY_MAX_DELAY_SECS, MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER,
+    MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS, NotificationChannel,
+    NotificationChannelKind, NotificationDelivery, PartitionStatus, Permission, PermissionEffect,
+    PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode,
+    Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
+    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy, PostJobScript,
+    PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob,
+    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
+    RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
+    RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome,
+    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SecretUsageRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest,
+    StartRunRequest, SuggestionStatus, TargetMode, TransformPresetRecord, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest, UserProfile, WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary,
+    WorkerFleetTransition, WorkerHealthStatus, WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::sample_dataset::{
@@ -125,13 +126,19 @@ use crate::store::{
     format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
     is_allowed_credential_secret_purpose, is_allowed_credential_secret_purpose_for_target,
     is_allowed_smtp_secret_purpose, is_allowed_ssh_tunnel_secret_purpose,
-    is_allowed_tls_client_secret_purpose, parse_ssh_tunnel_config,
-    reject_credential_keys_in_config, resolve_effective_transform_params,
-    validate_connection_config, validate_notification_url, validate_object_store_url,
-    validate_password_strength, validate_pem_ca_certificate, validate_pem_client_bundle,
-    validate_policy_definition, validate_role_name, validate_role_permissions,
-    validate_sink_config, validate_smtp_relay_config, validate_transform_params,
-    validate_transform_preset_name,
+    is_allowed_tls_client_secret_purpose, is_allowed_webhook_secret_purpose,
+    is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_server_generated_secret_purpose,
+    parse_ssh_tunnel_config, policy_definition_references_change, reject_credential_keys_in_config,
+    render_duckdb_views_sql, sanitize_client_ip, sanitize_error_detail,
+    sanitize_text_bounded_bytes, summarize_user_agent, target_endpoint_changed,
+    validate_api_token_request, validate_api_token_scopes, validate_connection_config,
+    validate_custom_rule_pack, validate_custom_transform_preset, validate_email_address,
+    validate_notification_channel_name, validate_notification_email_recipients,
+    validate_notification_environments, validate_notification_events,
+    validate_notification_pipeline_ids, validate_notification_webhook_url,
+    validate_object_store_url, validate_password_strength, validate_policy_definition,
+    validate_policy_definition_with_lookup, validate_role_slug, validate_smtp_host,
+    validate_smtp_port, validate_smtp_username, validate_username,
 };
 
 struct CredentialSecretRefCheck<'a> {
@@ -706,9 +713,13 @@ fn compute_secrets_used_by(guard: &StoreInner, secrets: &mut [SecretRef]) {
 
         for conn in guard.connections.values() {
             let tls_client_secret_id = extract_tls_client_secret_id(&conn.config).ok().flatten();
-            for secret_id in [conn.secret_id, conn.ssh_tunnel_secret_id, tls_client_secret_id]
-                .into_iter()
-                .flatten()
+            for secret_id in [
+                conn.secret_id,
+                conn.ssh_tunnel_secret_id,
+                tls_client_secret_id,
+            ]
+            .into_iter()
+            .flatten()
             {
                 if let Some(&idx) = index_by_id.get(&secret_id) {
                     secrets[idx].used_by.push(SecretUsageRef {
@@ -4028,6 +4039,8 @@ impl StoreInner {
         )?;
 
         let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
+        let sink = self.sinks.get(&pipeline_snapshot.sink_id);
+        let destination_targets = resolve_run_destination_targets(sink, pipeline_snapshot, pv)?;
         let run = Run {
             id: run_id,
             pipeline_id: Some(pipeline_id),
@@ -4049,6 +4062,10 @@ impl StoreInner {
             partitions_completed: 0,
             data_committed: false,
             post_job_results: Vec::new(),
+            destination_namespace_mode: Some(pipeline_snapshot.destination_namespace_mode),
+            destination_namespace_format: pipeline_snapshot.destination_namespace_format.clone(),
+            destination_table_prefix: pipeline_snapshot.destination_table_prefix.clone(),
+            destination_targets,
             partitions: planned.partitions,
         };
         self.insert_run(run.clone());
@@ -4490,7 +4507,7 @@ impl StoreInner {
                                 Some(wrapped.expose_secret().clone())
                             }
                             StoredSecretMaterial::Envelope(_)
-                            | StoredSecretMaterial::PreWrapped { .. } => None,
+                            | StoredSecretMaterial::PreWrapped => None,
                         })
                 })
         } else {
@@ -11989,6 +12006,7 @@ impl MetadataStore for InMemoryStore {
                     req.retry_max_delay_secs,
                     req.retry_backoff_multiplier,
                     Some(&existing),
+                )?;
                 let sink = guard
                     .sinks
                     .get(&next_sink_id)
@@ -12020,25 +12038,6 @@ impl MetadataStore for InMemoryStore {
                     Some(next_mode),
                     next_format,
                     next_prefix,
-                )?;
-
-                let next_retry_max_attempts = req
-                    .retry_max_attempts
-                    .unwrap_or(existing.retry_max_attempts);
-                let next_retry_initial_delay_secs = req
-                    .retry_initial_delay_secs
-                    .unwrap_or(existing.retry_initial_delay_secs);
-                let next_retry_max_delay_secs = req
-                    .retry_max_delay_secs
-                    .unwrap_or(existing.retry_max_delay_secs);
-                let next_retry_backoff_multiplier = req
-                    .retry_backoff_multiplier
-                    .unwrap_or(existing.retry_backoff_multiplier);
-                validate_retry_policy(
-                    next_retry_max_attempts,
-                    next_retry_initial_delay_secs,
-                    next_retry_max_delay_secs,
-                    next_retry_backoff_multiplier,
                 )?;
                 let next_post_job_scripts = validated_incoming_scripts
                     .clone()
@@ -33137,12 +33136,17 @@ mod tests {
                         policy_version: pv.version,
                         target_mode: TargetMode::Raw,
                         drift_policy: Some(DriftPolicy::Warn),
+                        pre_run_freshness_check_enabled: None,
+                        pre_run_freshness_limit_secs: None,
                         schedule_cron: None,
                         schedule_timezone: None,
                         retry_max_attempts: None,
                         retry_initial_delay_secs: None,
                         retry_max_delay_secs: None,
                         retry_backoff_multiplier: None,
+                        destination_namespace_mode: None,
+                        destination_namespace_format: None,
+                        destination_table_prefix: None,
                         post_job_scripts: vec![PostJobScriptInput {
                             id: None,
                             name: "Bad Script".to_owned(),
@@ -33177,12 +33181,17 @@ mod tests {
                     policy_version: pv.version,
                     target_mode: TargetMode::Raw,
                     drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                     post_job_scripts: Vec::new(),
                 },
             )
@@ -34675,6 +34684,7 @@ mod tests {
             assert_eq!(normalized.len(), 1);
             assert_eq!(normalized[0].sql, sql);
         }
+    }
 
     #[tokio::test]
     async fn interactive_session_last_seen_at_updates_are_throttled() {
@@ -34714,7 +34724,7 @@ mod tests {
             .authenticate_token(&token_hash)
             .await
             .expect("authenticate within throttle window");
-        assert_eq!(authed.id, user_id);
+        assert_eq!(authed.profile.id, user_id);
         let after_fast_auth = store
             .list_user_sessions(user_id, &token_hash)
             .await
@@ -34739,7 +34749,7 @@ mod tests {
             .authenticate_token(&token_hash)
             .await
             .expect("authenticate after throttle window");
-        assert_eq!(authed_stale.id, user_id);
+        assert_eq!(authed_stale.profile.id, user_id);
         let refreshed = store
             .list_user_sessions(user_id, &token_hash)
             .await

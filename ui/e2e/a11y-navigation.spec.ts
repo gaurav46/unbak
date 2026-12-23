@@ -282,9 +282,7 @@ test.describe('Accessibility: skip link, document titles, landmarks, and live an
     if (!(await enableSubsetting.isChecked())) {
       await enableSubsetting.check();
     }
-    await expect(
-      subsettingPanel.getByRole('spinbutton', { name: 'Sample %' }),
-    ).toBeVisible();
+    await expect(subsettingPanel.getByRole('spinbutton', { name: 'Sample %' })).toBeVisible();
     await expect(
       subsettingPanel.getByRole('textbox', { name: 'Deterministic seed ref' }),
     ).toBeVisible();

@@ -4185,6 +4185,8 @@ describe('ConnectionsSnapshotsScreen', () => {
         within(onboarding).queryByRole('button', { name: /remove sample data/i }),
       ).not.toBeInTheDocument();
       expect(within(onboarding).getByText(/load or remove sample data/i)).toBeInTheDocument();
+    });
+  });
 
   it('conditionally renders PostgreSQL CA PEM input and optional mTLS disclosure for verify-ca/verify-full with PEM validation and PEM summary', async () => {
     const user = userEvent.setup();
@@ -4308,6 +4310,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       ca_certificate: validCaPem,
       tls_client_secret_id: tlsSecretId,
     });
+  });
 
   it('attributes scheduler-initiated discovery jobs to System scheduler in DiscoveryStatusStrip', async () => {
     const connId = '00000000-0000-4000-8002-000000000960';

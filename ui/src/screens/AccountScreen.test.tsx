@@ -1195,7 +1195,7 @@ describe('AccountScreen', () => {
 
     await screen.findByTestId('one-time-token-banner');
 
-    const table = screen.getByRole('table');
+    const table = screen.getByRole('table', { name: 'Personal API tokens' });
     const row = within(table).getByText('readonly-ci').closest('tr')!;
     const trigger = within(row).getByRole('button', { name: /^5 scopes$/i });
 
@@ -1221,6 +1221,7 @@ describe('AccountScreen', () => {
     ).not.toBeInTheDocument();
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
     expect(trigger).toHaveFocus();
+  });
 
   it('displays Active Sessions with current session badge and disables Sign out other devices when only current session exists', async () => {
     server.use(

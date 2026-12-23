@@ -140,7 +140,9 @@ pub async fn run_scheduler_tick(
     }
 
     let outcomes = store.evaluate_scheduled_pipelines(now).await?;
-    for outcome in &outcomes {
+    publish_scheduled_tick_outcomes(events, &outcomes);
+    Ok(outcomes)
+}
 
 /// Publish real-time control-plane events for a batch of scheduled pipeline outcomes.
 pub fn publish_scheduled_tick_outcomes(events: &EventHub, outcomes: &[ScheduledTickOutcome]) {
@@ -285,34 +287,6 @@ pub fn publish_scheduled_tick_outcomes(events: &EventHub, outcomes: &[ScheduledT
             }
         }
     }
-}
-
-/// Evaluate all due pipelines at `now` and publish corresponding real-time events.
-pub async fn run_scheduler_tick(
-    store: &dyn MetadataStore,
-    events: &EventHub,
-    now: Timestamp,
-) -> Result<Vec<ScheduledTickOutcome>> {
-    let reaped_discovery_jobs = store.reap_expired_pending_discovery_jobs(now).await?;
-    for job in reaped_discovery_jobs {
-        events.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::DiscoveryJobUpdated,
-            actor_id: None,
-            actor_username: "system:scheduler".to_owned(),
-            actor_role: "system:scheduler".to_owned(),
-            resource_kind: "discovery_job".to_owned(),
-            resource_id: job.id.to_string(),
-            parent_id: Some(job.connection_id.to_string()),
-            route_context: None,
-            summary: "Discovery scan timed out waiting for an active worker".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Warning,
-        });
-    }
-
-    let outcomes = store.evaluate_scheduled_pipelines(now).await?;
-    publish_scheduled_tick_outcomes(events, &outcomes);
-    Ok(outcomes)
 }
 
 /// Spawn the background Tokio cron scheduler loop.
