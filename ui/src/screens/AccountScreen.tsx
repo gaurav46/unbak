@@ -9,18 +9,31 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type SubmitEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type SubmitEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
 import { errorMessage } from '../api/client';
-import { useApiTokens, useCreateApiToken, useRevokeApiToken } from '../api/hooks';
+import { useApiTokens, useCreateApiToken, usePermissions, useRevokeApiToken } from '../api/hooks';
 import type {
   ApiTokenStatus,
   ApiTokenSummary,
   CreateApiTokenResponse,
   Permission,
+  PermissionInfo,
 } from '../api/types';
 import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
+  Checkbox,
   FormErrorSummary,
   FormField,
   OutlinedButton,
@@ -36,6 +49,7 @@ import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import type { RegisterDirtyGuard } from '../lib/dirtyGuard';
+import { groupPermissions } from './user-management/shared';
 
 const TTL_PRESETS = [
   { days: 7, label: '7 days' },
@@ -51,41 +65,6 @@ const MS_PER_HOUR = 60 * MS_PER_MINUTE;
 const MS_PER_DAY = 24 * MS_PER_HOUR;
 const EXPIRING_SOON_DAYS = 14;
 
-const PERMISSION_DOMAIN_GROUPS: ReadonlyArray<{
-  readonly label: string;
-  readonly permissions: readonly Permission[];
-}> = [
-  {
-    label: 'Pipelines & Execution',
-    permissions: ['runs:execute', 'pipelines:manage', 'pipelines:dry_run'],
-  },
-  {
-    label: 'Catalog & Sources',
-    permissions: ['catalog:read', 'connections:manage', 'docs:write'],
-  },
-  {
-    label: 'Classification & Samples',
-    permissions: [
-      'classifications:review',
-      'classifications:rules_manage',
-      'samples:view_masked',
-      'samples:unmask',
-    ],
-  },
-  {
-    label: 'Governance & Policies',
-    permissions: ['policies:author', 'policies:approve'],
-  },
-  {
-    label: 'Keys & Audit',
-    permissions: ['keys:read', 'keys:manage', 'audit:read', 'notifications:manage'],
-  },
-  {
-    label: 'Administration',
-    permissions: ['users:manage', 'roles:manage'],
-  },
-];
-
 const WORKER_PRESET_PERMISSIONS: readonly Permission[] = ['runs:execute'];
 
 const READ_ONLY_PRESET_PERMISSIONS: readonly Permission[] = [
@@ -95,6 +74,11 @@ const READ_ONLY_PRESET_PERMISSIONS: readonly Permission[] = [
   'samples:view_masked',
   'pipelines:dry_run',
 ];
+
+type ScopePreset = 'worker' | 'read_only' | 'all';
+
+const POPOVER_VIEWPORT_MARGIN = 8;
+const POPOVER_GAP = 6;
 
 function setsEqual(a: readonly Permission[], b: readonly Permission[]): boolean {
   if (a.length !== b.length) return false;
@@ -144,10 +128,105 @@ export function formatLastUsed(iso: string | null | undefined, nowMs = Date.now(
 function TokenScopesBadge({
   scopes,
   isInactive,
+  tokenName,
+  catalogByPermission,
 }: {
   scopes: readonly Permission[] | null | undefined;
   isInactive: boolean;
+  tokenName: string;
+  catalogByPermission: ReadonlyMap<Permission, PermissionInfo>;
 }) {
+  const [open, setOpen] = useState(false);
+  const popoverId = useId();
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  const close = useCallback(() => {
+    setOpen(false);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const triggerEl = triggerRef.current;
+    const popoverEl = popoverRef.current;
+    if (!triggerEl || !popoverEl) return;
+
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const popoverRect = popoverEl.getBoundingClientRect();
+    const popoverWidth = popoverRect.width > 0 ? popoverRect.width : 300;
+    const popoverHeight = popoverRect.height > 0 ? popoverRect.height : 140;
+
+    const preferredLeft =
+      triggerRect.right - popoverWidth >= POPOVER_VIEWPORT_MARGIN &&
+      triggerRect.left + popoverWidth > window.innerWidth - POPOVER_VIEWPORT_MARGIN
+        ? triggerRect.right - popoverWidth
+        : triggerRect.left;
+    const maxLeft = Math.max(
+      POPOVER_VIEWPORT_MARGIN,
+      window.innerWidth - popoverWidth - POPOVER_VIEWPORT_MARGIN,
+    );
+    const left = Math.min(Math.max(POPOVER_VIEWPORT_MARGIN, preferredLeft), maxLeft);
+
+    const belowTop = triggerRect.bottom + POPOVER_GAP;
+    const aboveTop = triggerRect.top - popoverHeight - POPOVER_GAP;
+    const maxTop = Math.max(
+      POPOVER_VIEWPORT_MARGIN,
+      window.innerHeight - popoverHeight - POPOVER_VIEWPORT_MARGIN,
+    );
+    const top =
+      belowTop + popoverHeight <= window.innerHeight - POPOVER_VIEWPORT_MARGIN
+        ? belowTop
+        : aboveTop >= POPOVER_VIEWPORT_MARGIN
+          ? aboveTop
+          : Math.min(belowTop, maxTop);
+
+    popoverEl.style.left = `${left}px`;
+    popoverEl.style.top = `${top}px`;
+  }, [open, scopes]);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+        triggerRef.current?.focus();
+      }
+    };
+
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) {
+        return;
+      }
+      close();
+    };
+
+    const initialScrollX = window.scrollX;
+    const initialScrollY = window.scrollY;
+    const handleScroll = () => {
+      if (window.scrollX === initialScrollX && window.scrollY === initialScrollY) {
+        return;
+      }
+      close();
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    window.addEventListener('resize', close, { passive: true });
+
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('scroll', handleScroll);
+      window.removeEventListener('resize', close);
+    };
+  }, [open, close]);
+
   if (!scopes) {
     return (
       <span
@@ -155,10 +234,17 @@ function TokenScopesBadge({
         className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap ${
           isInactive
             ? 'border-outline-variant bg-surface-container-low text-on-surface-variant'
-            : 'border-amber-200 bg-amber-100 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/60 dark:text-amber-200'
+            : 'border-amber-200 bg-amber-100 text-amber-900'
         }`}
       >
         All permissions
+      </span>
+    );
+  }
+  if (scopes.length === 0) {
+    return (
+      <span className="inline-flex items-center rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 font-mono text-xs text-on-surface-variant whitespace-nowrap">
+        0 scopes
       </span>
     );
   }
@@ -174,13 +260,69 @@ function TokenScopesBadge({
       </span>
     );
   }
+
   return (
-    <span
-      title={scopes.join(', ')}
-      className="inline-flex items-center rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 font-mono text-xs text-on-surface-variant whitespace-nowrap"
-    >
-      {scopes.length} scopes
-    </span>
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-expanded={open}
+        aria-controls={open ? popoverId : undefined}
+        onClick={() => setOpen((prev) => !prev)}
+        className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-xs whitespace-nowrap transition-colors ${
+          open
+            ? 'border-primary bg-surface-container-high text-primary'
+            : isInactive
+              ? 'border-outline bg-surface-container-low text-slate-500 hover:text-on-surface'
+              : 'border-outline bg-surface-container-low text-on-surface-variant hover:bg-surface-container hover:text-on-surface'
+        }`}
+      >
+        <span>{scopes.length} scopes</span>
+        <ChevronDown
+          className={`h-3.5 w-3.5 shrink-0 transition-transform ${open ? 'rotate-180' : ''}`}
+          aria-hidden="true"
+        />
+      </button>
+      {open &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            id={popoverId}
+            role="dialog"
+            aria-label={`Granted scopes for ${tokenName}`}
+            style={{
+              position: 'fixed',
+              top: POPOVER_VIEWPORT_MARGIN,
+              left: POPOVER_VIEWPORT_MARGIN,
+            }}
+            className="z-50 w-80 max-w-[calc(100vw-16px)] rounded-xl border border-outline-variant bg-surface-container-high p-3 text-left shadow-lg"
+          >
+            <div className="border-b border-outline-variant pb-1.5 text-xs font-semibold text-on-surface-variant">
+              Granted scopes ({scopes.length})
+            </div>
+            <ul className="mt-2 max-h-60 space-y-2 overflow-y-auto text-xs">
+              {scopes.map((scope) => {
+                const info = catalogByPermission.get(scope);
+                return (
+                  <li key={scope} className="flex items-baseline justify-between gap-3">
+                    {info ? (
+                      <>
+                        <span className="font-medium text-on-surface">{info.label}</span>
+                        <code className="shrink-0 font-mono text-[11px] text-on-surface-variant">
+                          {scope}
+                        </code>
+                      </>
+                    ) : (
+                      <code className="font-mono text-xs text-on-surface">{scope}</code>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </div>,
+          document.body,
+        )}
+    </>
   );
 }
 
@@ -574,6 +716,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
   const canExecuteRuns = hasPermission('runs:execute');
   const announce = useLiveAnnounce();
   const tokensQuery = useApiTokens();
+  const permissionsQuery = usePermissions();
   const createToken = useCreateApiToken();
   const revokeToken = useRevokeApiToken();
 
@@ -582,6 +725,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
   const [tokenNameError, setTokenNameError] = useState<string | null>(null);
   const [expiresInDays, setExpiresInDays] = useState<(typeof TTL_PRESETS)[number]['days']>(90);
   const [selectedScopes, setSelectedScopes] = useState<Permission[]>([]);
+  const [lastSelectedPreset, setLastSelectedPreset] = useState<ScopePreset | null>(null);
   const [scopesError, setScopesError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<CreateApiTokenResponse | null>(null);
@@ -799,24 +943,65 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
     selection.addRange(range);
   }
 
-  const availablePermissionSet = new Set<Permission>(user.permissions);
-  const availableDomainGroups = PERMISSION_DOMAIN_GROUPS.map((group) => ({
-    label: group.label,
-    permissions: group.permissions.filter((p) => availablePermissionSet.has(p)),
-  })).filter((group) => group.permissions.length > 0);
+  const permissionsData = permissionsQuery.data;
+  const catalogByPermission = useMemo(() => {
+    const map = new Map<Permission, PermissionInfo>();
+    for (const info of permissionsData ?? []) {
+      map.set(info.permission, info);
+    }
+    return map;
+  }, [permissionsData]);
+
+  const userPermissions = user.permissions;
+  const availablePermissionSet = useMemo(
+    () => new Set<Permission>(userPermissions),
+    [userPermissions],
+  );
+  const availableDomainGroups = useMemo(() => {
+    const catalogEntries = (permissionsData ?? []).filter((info) =>
+      availablePermissionSet.has(info.permission),
+    );
+    const grouped = groupPermissions(catalogEntries);
+    const uncataloged = userPermissions.filter((perm) => !catalogByPermission.has(perm));
+    if (uncataloged.length > 0) {
+      grouped.push([
+        'Other',
+        uncataloged.map((perm) => ({
+          permission: perm,
+          category: 'Other',
+          label: perm,
+          description: '',
+          high_risk: false,
+        })),
+      ]);
+    }
+    return grouped;
+  }, [availablePermissionSet, catalogByPermission, permissionsData, userPermissions]);
+
   const workerPresetScopes = WORKER_PRESET_PERMISSIONS.filter((p) => availablePermissionSet.has(p));
   const readOnlyPresetScopes = READ_ONLY_PRESET_PERMISSIONS.filter((p) =>
     availablePermissionSet.has(p),
   );
   const allMyScopes = user.permissions;
-  const activePreset: 'worker' | 'read_only' | 'all' | 'custom' =
-    workerPresetScopes.length > 0 && setsEqual(selectedScopes, workerPresetScopes)
-      ? 'worker'
-      : readOnlyPresetScopes.length > 0 && setsEqual(selectedScopes, readOnlyPresetScopes)
-        ? 'read_only'
-        : allMyScopes.length > 0 && setsEqual(selectedScopes, allMyScopes)
-          ? 'all'
-          : 'custom';
+  const matchesPreset = (preset: ScopePreset): boolean => {
+    if (preset === 'all') {
+      return allMyScopes.length > 0 && setsEqual(selectedScopes, allMyScopes);
+    }
+    if (preset === 'worker') {
+      return workerPresetScopes.length > 0 && setsEqual(selectedScopes, workerPresetScopes);
+    }
+    return readOnlyPresetScopes.length > 0 && setsEqual(selectedScopes, readOnlyPresetScopes);
+  };
+  const activePreset: ScopePreset | 'custom' =
+    lastSelectedPreset && matchesPreset(lastSelectedPreset)
+      ? lastSelectedPreset
+      : matchesPreset('all')
+        ? 'all'
+        : matchesPreset('worker')
+          ? 'worker'
+          : matchesPreset('read_only')
+            ? 'read_only'
+            : 'custom';
 
   function openCreateDialog() {
     setFormError(null);
@@ -825,6 +1010,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
     setTokenName('');
     setExpiresInDays(90);
     setSelectedScopes([...user.permissions]);
+    setLastSelectedPreset(user.permissions.length > 0 ? 'all' : null);
     setCreateOpen(true);
   }
 
@@ -838,13 +1024,15 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
 
   function toggleScope(perm: Permission) {
     setScopesError(null);
+    setLastSelectedPreset(null);
     setSelectedScopes((prev) =>
       prev.includes(perm) ? prev.filter((p) => p !== perm) : [...prev, perm],
     );
   }
 
-  function applyPreset(scopes: readonly Permission[]) {
+  function applyPreset(preset: ScopePreset, scopes: readonly Permission[]) {
     setScopesError(null);
+    setLastSelectedPreset(preset);
     setSelectedScopes([...scopes]);
   }
 
@@ -1490,15 +1678,26 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                 </div>
               )}
 
-              {!canExecuteRuns && (
+              {!revealedCanExecuteRuns && (
                 <p
                   data-testid="worker-permission-notice"
                   className="rounded-lg border border-emerald-200 bg-white px-3 py-2 text-xs text-on-surface-variant"
                 >
-                  Running <code className="font-mono text-[11px]">unbak-worker</code> requires the{' '}
-                  <code className="font-mono text-[11px]">runs:execute</code> permission (Operator
-                  or Admin role). This token can still authenticate REST API requests permitted by
-                  your role.
+                  {canExecuteRuns ? (
+                    <>
+                      Running <code className="font-mono text-[11px]">unbak-worker</code> requires{' '}
+                      <code className="font-mono text-[11px]">runs:execute</code>. This scoped token
+                      omits <code className="font-mono text-[11px]">runs:execute</code> and can
+                      authenticate permitted REST API requests only.
+                    </>
+                  ) : (
+                    <>
+                      Running <code className="font-mono text-[11px]">unbak-worker</code> requires
+                      the <code className="font-mono text-[11px]">runs:execute</code> permission
+                      (Operator or Admin role). This token can still authenticate REST API requests
+                      permitted by your role.
+                    </>
+                  )}
                 </p>
               )}
 
@@ -1611,7 +1810,12 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                           {tok.name}
                         </td>
                         <td className="py-4 px-4">
-                          <TokenScopesBadge scopes={tok.scopes} isInactive={isInactive} />
+                          <TokenScopesBadge
+                            scopes={tok.scopes}
+                            isInactive={isInactive}
+                            tokenName={tok.name}
+                            catalogByPermission={catalogByPermission}
+                          />
                         </td>
                         <td className="py-4 px-4 whitespace-nowrap text-xs">
                           {lastUsed.exactUtc && tok.last_used_at ? (
@@ -1625,9 +1829,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                           ) : (
                             <span
                               className={
-                                isInactive
-                                  ? 'text-slate-500'
-                                  : 'font-medium text-amber-800 dark:text-amber-300'
+                                isInactive ? 'text-slate-500' : 'font-medium text-amber-800'
                               }
                             >
                               {lastUsed.label}
@@ -1820,7 +2022,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                       ? 'Requires runs:execute permission'
                       : 'Select only runs:execute for unbak-worker'
                   }
-                  onClick={() => applyPreset(workerPresetScopes)}
+                  onClick={() => applyPreset('worker', workerPresetScopes)}
                   className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                     activePreset === 'worker'
                       ? 'bg-primary text-on-primary'
@@ -1838,7 +2040,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                       ? 'No read-only permissions available on your account'
                       : 'Select read-only permissions from your account'
                   }
-                  onClick={() => applyPreset(readOnlyPresetScopes)}
+                  onClick={() => applyPreset('read_only', readOnlyPresetScopes)}
                   className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                     activePreset === 'read_only'
                       ? 'bg-primary text-on-primary'
@@ -1851,7 +2053,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                   type="button"
                   aria-pressed={activePreset === 'all'}
                   disabled={createToken.isPending}
-                  onClick={() => applyPreset(allMyScopes)}
+                  onClick={() => applyPreset('all', allMyScopes)}
                   className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                     activePreset === 'all'
                       ? 'bg-primary text-on-primary'
@@ -1869,32 +2071,56 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-lg border border-outline-variant bg-surface-container-low/60 p-4">
-                {availableDomainGroups.map((group) => (
-                  <div key={group.label} className="flex flex-col gap-2">
+                {availableDomainGroups.map(([category, items]) => (
+                  <div key={category} className="flex flex-col gap-2">
                     <span className="text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant">
-                      {group.label}
+                      {category}
                     </span>
-                    {group.permissions.map((perm) => {
-                      const checked = selectedScopes.includes(perm);
+                    {items.map((item) => {
+                      const checked = selectedScopes.includes(item.permission);
+                      const hasCatalogLabel = item.label !== item.permission;
+                      const inputId = `${modalTitleId}-scope-${item.permission}`;
                       return (
-                        <label
-                          key={perm}
-                          className="flex items-center gap-2.5 cursor-pointer select-none"
+                        <div
+                          key={item.permission}
+                          className="flex items-start gap-2.5 rounded-lg p-1.5 text-xs hover:bg-surface"
                         >
-                          <input
-                            type="checkbox"
+                          <Checkbox
+                            id={inputId}
                             checked={checked}
-                            onChange={() => toggleScope(perm)}
-                            className="h-4 w-4 rounded border-outline-variant text-primary accent-primary focus:ring-primary"
+                            onChange={() => toggleScope(item.permission)}
+                            className="mt-0.5 shrink-0"
                           />
-                          <span
-                            className={`rounded-full border border-outline-variant bg-surface px-2.5 py-0.5 font-mono text-xs ${
-                              checked ? 'text-on-surface font-medium' : 'text-on-surface-variant'
-                            }`}
-                          >
-                            {perm}
-                          </span>
-                        </label>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <label
+                                htmlFor={inputId}
+                                className={`cursor-pointer select-none ${
+                                  hasCatalogLabel
+                                    ? 'font-medium text-on-surface'
+                                    : 'font-mono text-on-surface'
+                                }`}
+                              >
+                                {item.label}
+                              </label>
+                              {hasCatalogLabel && (
+                                <code className="font-mono text-[11px] text-on-surface-variant">
+                                  {item.permission}
+                                </code>
+                              )}
+                              {item.high_risk && (
+                                <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                                  High risk
+                                </span>
+                              )}
+                            </div>
+                            {item.description && (
+                              <p className="mt-0.5 text-[11px] text-on-surface-variant">
+                                {item.description}
+                              </p>
+                            )}
+                          </div>
+                        </div>
                       );
                     })}
                   </div>

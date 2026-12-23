@@ -1085,11 +1085,18 @@ describe('AccountScreen', () => {
       'true',
     );
     expect(within(dialog).getByText('1 scope selected')).toBeInTheDocument();
-    expect(within(dialog).getByLabelText('runs:execute')).toBeChecked();
-    expect(within(dialog).getByLabelText('users:manage')).not.toBeChecked();
+    expect(await within(dialog).findByLabelText('Execute Runs & Workers')).toBeChecked();
+    expect(within(dialog).getByLabelText('Manage Users & Sessions')).not.toBeChecked();
+    expect(within(dialog).getByText('runs:execute')).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(
+        /start, commit, and abort runs and lease\/heartbeat\/complete worker partitions/i,
+      ),
+    ).toBeInTheDocument();
+    expect(within(dialog).getAllByText('High risk').length).toBeGreaterThan(0);
 
     // Unchecking the last scope and submitting triggers inline validation error.
-    await user.click(within(dialog).getByLabelText('runs:execute'));
+    await user.click(within(dialog).getByLabelText('Execute Runs & Workers'));
     expect(within(dialog).getByText('0 scopes selected')).toBeInTheDocument();
     await user.type(within(dialog).getByLabelText(/token name/i), 'worker-eu-2');
     await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
@@ -1119,8 +1126,171 @@ describe('AccountScreen', () => {
     const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
 
     expect(within(dialog).getByRole('button', { name: /^worker$/i })).toBeDisabled();
+    expect(await within(dialog).findByLabelText('Read Catalog')).toBeChecked();
+    expect(within(dialog).queryByLabelText('Execute Runs & Workers')).not.toBeInTheDocument();
+    expect(within(dialog).queryByLabelText('Manage Users & Sessions')).not.toBeInTheDocument();
+  });
+
+  it('renders All permissions badge and Never used text with remapped amber classes and no dark: overrides', async () => {
+    server.use(
+      http.get(`${API_BASE}/auth/tokens`, () =>
+        HttpResponse.json([
+          {
+            id: 'tok-unscoped-active',
+            name: 'prod-admin-cli',
+            pqc_key_id: 'pqc-token-v1',
+            created_at: '2026-12-01T00:00:00Z',
+            expires_at: '2027-06-01T00:00:00Z',
+            revoked_at: null,
+            status: 'active',
+            scopes: null,
+            last_used_at: null,
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'account');
+    const table = await screen.findByRole('table');
+    const row = within(table).getByText('prod-admin-cli').closest('tr')!;
+
+    const allPermBadge = within(row).getByText('All permissions');
+    expect(allPermBadge).toHaveClass('border-amber-200', 'bg-amber-100', 'text-amber-900');
+    expect(allPermBadge.className).not.toContain('dark:');
+
+    const neverUsed = within(row).getByText('Never used');
+    expect(neverUsed).toHaveClass('text-amber-800');
+    expect(neverUsed.className).not.toContain('dark:');
+  });
+
+  it('shows scope-based worker-permission-notice for Operator/Admin when a revealed scoped token omits runs:execute', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'account');
+    await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
+
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
+    await user.type(within(dialog).getByLabelText(/token name/i), 'ci-audit-reader');
+    await user.click(within(dialog).getByRole('button', { name: /^read-only$/i }));
+    await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
+
+    const banner = await screen.findByTestId('one-time-token-banner');
+    expect(
+      within(banner).queryByRole('button', { name: /copy worker snippet/i }),
+    ).not.toBeInTheDocument();
+    const notice = within(banner).getByTestId('worker-permission-notice');
+    expect(notice).toHaveTextContent(/running unbak-worker requires runs:execute/i);
+    expect(notice).toHaveTextContent(/this scoped token omits runs:execute/i);
+    expect(notice).not.toHaveTextContent(/operator or admin role/i);
+  });
+
+  it('opens an accessible multi-scope popover with catalog labels and slugs, closing on Escape or outside click', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/auth/tokens`, () =>
+        HttpResponse.json([
+          {
+            id: 'tok-multi',
+            name: 'ci-audit-reader',
+            pqc_key_id: 'pqc-token-v1',
+            created_at: '2026-12-01T00:00:00Z',
+            expires_at: '2027-06-01T00:00:00Z',
+            revoked_at: null,
+            status: 'active',
+            scopes: ['catalog:read', 'audit:read', 'samples:view_masked', 'pipelines:dry_run'],
+            last_used_at: null,
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'account');
+    const table = await screen.findByRole('table');
+    const row = within(table).getByText('ci-audit-reader').closest('tr')!;
+    const trigger = within(row).getByRole('button', { name: /4 scopes/i });
+
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).not.toHaveAttribute('aria-controls');
+
+    // Open via click / activation.
+    await user.click(trigger);
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    const controlsId = trigger.getAttribute('aria-controls');
+    expect(controlsId).toBeTruthy();
+
+    const popover = screen.getByRole('dialog', { name: /granted scopes for ci-audit-reader/i });
+    expect(popover).toHaveAttribute('id', controlsId!);
+    expect(within(popover).getByText('Granted scopes (4)')).toBeVisible();
+    expect(await within(popover).findByText('Read Catalog')).toBeVisible();
+    expect(within(popover).getByText('catalog:read')).toBeVisible();
+    expect(within(popover).getByText('audit:read')).toBeVisible();
+    expect(within(popover).getByText('samples:view_masked')).toBeVisible();
+    expect(within(popover).getByText('pipelines:dry_run')).toBeVisible();
+
+    // Escape closes the popover and restores focus to the trigger.
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /granted scopes for ci-audit-reader/i }),
+    ).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+
+    // Re-open via keyboard Enter and dismiss via outside click.
+    await user.keyboard('{Enter}');
+    expect(
+      screen.getByRole('dialog', { name: /granted scopes for ci-audit-reader/i }),
+    ).toBeVisible();
+    await user.click(screen.getByRole('heading', { name: 'Personal API Tokens', level: 2 }));
+    expect(
+      screen.queryByRole('dialog', { name: /granted scopes for ci-audit-reader/i }),
+    ).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('keeps aria-pressed on All my permissions even when user permissions match Read-only preset', async () => {
+    const user = userEvent.setup();
+    renderAppAs('pat.viewer', 'account');
+    await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
+
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
+
+    const readOnlyBtn = within(dialog).getByRole('button', { name: /^read-only$/i });
+    const allBtn = within(dialog).getByRole('button', { name: /^all my permissions$/i });
+
+    // Defaults to All my permissions on open even though Viewer's permissions equal Read-only.
+    expect(allBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(readOnlyBtn).toHaveAttribute('aria-pressed', 'false');
+
+    // Clicking Read-only highlights Read-only.
+    await user.click(readOnlyBtn);
+    expect(readOnlyBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(allBtn).toHaveAttribute('aria-pressed', 'false');
+
+    // Clicking All my permissions highlights All my permissions again.
+    await user.click(allBtn);
+    expect(allBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(readOnlyBtn).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('places uncataloged permissions in Other and falls back gracefully when GET /api/permissions fails', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/permissions`, () =>
+        HttpResponse.json(
+          { error: { code: 'internal', message: 'catalog unavailable' } },
+          { status: 500 },
+        ),
+      ),
+    );
+
+    renderAppAs('pat.viewer', 'account');
+    await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
+
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
+
+    expect(within(dialog).getByText('Other')).toBeVisible();
     expect(within(dialog).getByLabelText('catalog:read')).toBeChecked();
-    expect(within(dialog).queryByLabelText('runs:execute')).not.toBeInTheDocument();
-    expect(within(dialog).queryByLabelText('users:manage')).not.toBeInTheDocument();
   });
 });
