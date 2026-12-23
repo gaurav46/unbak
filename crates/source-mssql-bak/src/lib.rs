@@ -62,8 +62,7 @@ pub use columnstore::{
 };
 pub use container::{
     BakContainer, CONTAINER_HEADER_READ_BUF_BYTES, CompressedChunkDesc, CompressionAlgorithm,
-    ContainerFormat, MAX_TOTAL_UNCOMPRESSED_BYTES, SeekIndexEntry, decompress_mssqlbak_v2,
-    detect_format,
+    ContainerFormat, MAX_TOTAL_UNCOMPRESSED_BYTES, SeekIndexEntry, detect_format,
 };
 pub use crypto::{
     AES_256_KEY_LEN, AES_BLOCK_LEN, BackupCipherMode, BackupStreamDecryptor,
