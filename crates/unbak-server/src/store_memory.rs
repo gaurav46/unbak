@@ -878,15 +878,6 @@ fn map_key_error(err: KeyError) -> ServerError {
     }
 }
 
-struct StoredSampleAccess {
-    _id: Uuid,
-    _suggestion_id: Uuid,
-    _accessor_id: Uuid,
-    _reason: String,
-    _audit_entry_id: Uuid,
-    _accessed_at: Timestamp,
-}
-
 #[derive(Debug)]
 struct VerifiedPqcChallenge {
     nonce: [u8; PQC_CHALLENGE_NONCE_BYTES],
@@ -1530,7 +1521,6 @@ struct StoreInner {
     classifications: BTreeMap<Uuid, Vec<ClassificationRecord>>,
     custom_rule_packs: BTreeMap<Uuid, ClassificationRulePackRecord>,
     custom_transform_presets: BTreeMap<Uuid, TransformPresetRecord>,
-    sample_accesses: Vec<StoredSampleAccess>,
     entity_types: Vec<EntityType>,
     policies: BTreeMap<Uuid, Policy>,
     policy_versions: BTreeMap<(Uuid, u32), PolicyVersion>,
@@ -1650,7 +1640,6 @@ impl StoreInner {
             classifications: BTreeMap::new(),
             custom_rule_packs: BTreeMap::new(),
             custom_transform_presets: BTreeMap::new(),
-            sample_accesses: Vec::new(),
             entity_types,
             policies: BTreeMap::new(),
             policy_versions: BTreeMap::new(),
@@ -6634,17 +6623,6 @@ impl MetadataStore for InMemoryStore {
             .await?;
 
         let accessed_at = Timestamp::now();
-        {
-            let mut guard = self.write()?;
-            guard.sample_accesses.push(StoredSampleAccess {
-                _id: Uuid::new_v4(),
-                _suggestion_id: suggestion_id,
-                _accessor_id: actor.id(),
-                _reason: req.reason,
-                _audit_entry_id: audit_entry.id,
-                _accessed_at: accessed_at,
-            });
-        }
 
         Ok(UnmaskSampleResponse {
             sample_id: suggestion_id,
@@ -8214,7 +8192,7 @@ impl MetadataStore for InMemoryStore {
             }
 
             let mut column_samples: BTreeMap<String, ColumnCachedSamples> = BTreeMap::new();
-            let mut unmasked_access_records: Vec<(Uuid, String, usize)> = Vec::new();
+            let mut unmasked_access_records: Vec<(String, usize)> = Vec::new();
             if let Some(sid) = snapshot_id {
                 // Collect and deterministically sort matching suggestions by descending confidence
                 // score, tie-broken by suggestion ID, so sample selection never depends on map order.
@@ -8248,11 +8226,8 @@ impl MetadataStore for InMemoryStore {
                             .cloned()
                             .collect();
                         if !vals.is_empty() {
-                            unmasked_access_records.push((
-                                suggestion.id,
-                                suggestion.column_name.clone(),
-                                vals.len(),
-                            ));
+                            unmasked_access_records
+                                .push((suggestion.column_name.clone(), vals.len()));
                             column_samples.insert(
                                 suggestion.column_name.clone(),
                                 ColumnCachedSamples {
@@ -8295,9 +8270,9 @@ impl MetadataStore for InMemoryStore {
             let reason = req.reason.as_deref().map(str::trim).unwrap_or_default();
             let accessed_columns: Vec<&str> = unmasked_access_records
                 .iter()
-                .map(|(_, col, _)| col.as_str())
+                .map(|(col, _)| col.as_str())
                 .collect();
-            let total_samples: usize = unmasked_access_records.iter().map(|(_, _, n)| *n).sum();
+            let total_samples: usize = unmasked_access_records.iter().map(|(_, n)| *n).sum();
             // Audit metadata records identifiers, counts, and reason — NEVER sample inputs or outputs!
             let audit_entry = self
                 .append_audit_event(AuditEvent {
@@ -8315,20 +8290,6 @@ impl MetadataStore for InMemoryStore {
                 })
                 .await?;
 
-            let accessed_at = Timestamp::now();
-            if !unmasked_access_records.is_empty() {
-                let mut guard = self.write()?;
-                for (suggestion_id, _, _) in unmasked_access_records {
-                    guard.sample_accesses.push(StoredSampleAccess {
-                        _id: Uuid::new_v4(),
-                        _suggestion_id: suggestion_id,
-                        _accessor_id: actor.id(),
-                        _reason: reason.to_owned(),
-                        _audit_entry_id: audit_entry.id,
-                        _accessed_at: accessed_at,
-                    });
-                }
-            }
             Some(audit_entry.id)
         } else {
             None
