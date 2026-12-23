@@ -34,7 +34,6 @@ use uuid::Uuid;
 
 use crate::audit::{
     AuditEvent, GENESIS_PREV_HASH, build_signed_entry, verify_chain_segment_with_pqc_decoded,
-    verify_chain_with_pqc_decoded,
 };
 use crate::auth::{
     Argon2Limiter, AuthUser, ZeroizingSecret, dummy_password_hash_async, enforce_four_eyes,
@@ -4283,6 +4282,71 @@ impl InMemoryStore {
                 "audit verification concurrency limit reached; retry shortly".to_owned(),
             )),
         }
+    }
+
+    async fn verify_audit_segment_and_update_checkpoint(
+        &self,
+        permit: OwnedSemaphorePermit,
+        entries: Vec<AuditEntry>,
+        checkpoint: AuditVerifyCheckpoint,
+        captured_epoch: u64,
+    ) -> Result<(AuditVerifyResponse, bool, bool)> {
+        let keys = {
+            let pqc = self.pqc_read()?;
+            pqc.audit_verifying_keys()
+        };
+        let start_seq = u64::try_from(checkpoint.verified_len)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| ServerError::Internal("audit sequence overflow".to_owned()))?;
+        let start_prev_hash = checkpoint.last_entry_hash;
+        let new_last_hash = entries
+            .last()
+            .map(|e| e.entry_hash.clone())
+            .unwrap_or_else(|| start_prev_hash.clone());
+        let new_verified_len = checkpoint.verified_len.saturating_add(entries.len());
+        #[cfg(test)]
+        let gate = self
+            .audit_verify_blocking_gate
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+
+        let verify = tokio::task::spawn_blocking(move || {
+            // Keep the permit alive for the full duration of the blocking
+            // ML-DSA-65 verification even if the caller's future is dropped.
+            let _permit = permit;
+            #[cfg(test)]
+            if let Some((entered, release)) = gate {
+                entered.wait();
+                release.wait();
+            }
+            verify_chain_segment_with_pqc_decoded(&entries, start_seq, &start_prev_hash, &keys)
+        })
+        .await
+        .map_err(|e| ServerError::Internal(format!("audit verification task failed: {e}")))?;
+
+        let combined_chain_valid = checkpoint.chain_valid && verify.chain_valid;
+        let combined_pqc_verified =
+            combined_chain_valid && checkpoint.pqc_verified && verify.pqc_signatures_valid;
+
+        {
+            let mut log = self.audit_write()?;
+            if log.mutation_epoch == captured_epoch
+                && log.entries.len() >= new_verified_len
+                && (log.checkpoint.verified_len > log.entries.len()
+                    || log.checkpoint.verified_len < new_verified_len)
+            {
+                log.checkpoint = AuditVerifyCheckpoint {
+                    verified_len: new_verified_len,
+                    last_entry_hash: new_last_hash,
+                    chain_valid: combined_chain_valid,
+                    pqc_verified: combined_pqc_verified,
+                };
+            }
+        }
+
+        Ok((verify, combined_chain_valid, combined_pqc_verified))
     }
 
     fn read(&self) -> Result<RwLockReadGuard<'_, StoreInner>> {
@@ -11758,61 +11822,14 @@ impl MetadataStore for InMemoryStore {
             (checkpoint.chain_valid, checkpoint.pqc_verified)
         } else {
             let permit = self.acquire_audit_verify_permit().await?;
-            let keys = {
-                let pqc = self.pqc_read()?;
-                pqc.audit_verifying_keys()
-            };
-            let start_seq = u64::try_from(checkpoint.verified_len)
-                .ok()
-                .and_then(|n| n.checked_add(1))
-                .ok_or_else(|| ServerError::Internal("audit sequence overflow".to_owned()))?;
-            let start_prev_hash = checkpoint.last_entry_hash.clone();
-            let new_last_hash = suffix
-                .last()
-                .map(|e| e.entry_hash.clone())
-                .unwrap_or_else(|| start_prev_hash.clone());
-            let new_verified_len = checkpoint.verified_len.saturating_add(suffix.len());
-            #[cfg(test)]
-            let gate = self
-                .audit_verify_blocking_gate
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
-
-            let verify = tokio::task::spawn_blocking(move || {
-                // Keep the permit alive for the full duration of the blocking
-                // ML-DSA-65 verification even if the caller's future is dropped.
-                let _permit = permit;
-                #[cfg(test)]
-                if let Some((entered, release)) = gate {
-                    entered.wait();
-                    release.wait();
-                }
-                verify_chain_segment_with_pqc_decoded(&suffix, start_seq, &start_prev_hash, &keys)
-            })
-            .await
-            .map_err(|e| ServerError::Internal(format!("audit verification task failed: {e}")))?;
-
-            let combined_chain_valid = checkpoint.chain_valid && verify.chain_valid;
-            let combined_pqc_verified =
-                combined_chain_valid && checkpoint.pqc_verified && verify.pqc_signatures_valid;
-
-            {
-                let mut log = self.audit_write()?;
-                if log.mutation_epoch == captured_epoch
-                    && log.entries.len() >= new_verified_len
-                    && (log.checkpoint.verified_len > log.entries.len()
-                        || log.checkpoint.verified_len < new_verified_len)
-                {
-                    log.checkpoint = AuditVerifyCheckpoint {
-                        verified_len: new_verified_len,
-                        last_entry_hash: new_last_hash,
-                        chain_valid: combined_chain_valid,
-                        pqc_verified: combined_pqc_verified,
-                    };
-                }
-            }
-
+            let (_, combined_chain_valid, combined_pqc_verified) = self
+                .verify_audit_segment_and_update_checkpoint(
+                    permit,
+                    suffix,
+                    checkpoint,
+                    captured_epoch,
+                )
+                .await?;
             (combined_chain_valid, combined_pqc_verified)
         };
 
@@ -11870,52 +11887,14 @@ impl MetadataStore for InMemoryStore {
             let log = self.audit_read()?;
             (log.entries.clone(), log.mutation_epoch)
         };
-        let keys = {
-            let pqc = self.pqc_read()?;
-            pqc.audit_verifying_keys()
-        };
-
-        let checked_len = entries.len();
-        let last_hash = entries
-            .last()
-            .map(|e| e.entry_hash.clone())
-            .unwrap_or_else(|| GENESIS_PREV_HASH.to_owned());
-        #[cfg(test)]
-        let gate = self
-            .audit_verify_blocking_gate
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone());
-
-        let verify = tokio::task::spawn_blocking(move || {
-            // Keep the permit alive for the full duration of the blocking
-            // ML-DSA-65 verification even if the caller's future is dropped.
-            let _permit = permit;
-            #[cfg(test)]
-            if let Some((entered, release)) = gate {
-                entered.wait();
-                release.wait();
-            }
-            verify_chain_with_pqc_decoded(&entries, &keys)
-        })
-        .await
-        .map_err(|e| ServerError::Internal(format!("audit verification task failed: {e}")))?;
-
-        {
-            let mut log = self.audit_write()?;
-            if log.mutation_epoch == captured_epoch
-                && log.entries.len() >= checked_len
-                && (log.checkpoint.verified_len > log.entries.len()
-                    || log.checkpoint.verified_len < checked_len)
-            {
-                log.checkpoint = AuditVerifyCheckpoint {
-                    verified_len: checked_len,
-                    last_entry_hash: last_hash,
-                    chain_valid: verify.chain_valid,
-                    pqc_verified: verify.pqc_signatures_valid,
-                };
-            }
-        }
+        let (verify, _, _) = self
+            .verify_audit_segment_and_update_checkpoint(
+                permit,
+                entries,
+                AuditVerifyCheckpoint::default(),
+                captured_epoch,
+            )
+            .await?;
 
         Ok(verify)
     }
