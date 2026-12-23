@@ -3804,7 +3804,7 @@ const RunPartitionRow = memo(function RunPartitionRow({
             onClick={() => onRetryPartition(p.partition_id)}
             aria-label={
               isRetrying
-                ? `Retry partition ${p.partition_id} now`
+                ? `Retry Now for partition ${p.partition_id}`
                 : `Retry partition ${p.partition_id}`
             }
             className="rounded-full px-2.5 py-1 text-xs font-semibold"

@@ -6370,7 +6370,7 @@ describe('PipelinesRunsScreen', () => {
     expect(leasedBadge).toHaveClass('bg-indigo-100', 'text-indigo-900');
 
     const retryNowBtn = within(flatTable).getByRole('button', {
-      name: /retry partition dbo\.Patients#0 now/i,
+      name: /retry now for partition dbo\.Patients#0/i,
     });
     expect(retryNowBtn).toHaveTextContent('Retry Now');
     expect(
@@ -6470,7 +6470,7 @@ describe('PipelinesRunsScreen', () => {
     const detail = await screen.findByRole('article', { name: `Run ${runId}` });
     expect(within(detail).getByText('40s')).toBeInTheDocument();
     expect(
-      within(detail).queryByRole('button', { name: /retry partition/i }),
+      within(detail).queryByRole('button', { name: /retry (?:now for )?partition/i }),
     ).not.toBeInTheDocument();
 
     // Switch to flat All partitions view: duration is also capped at 40s and Retry Now is suppressed.
@@ -6478,7 +6478,7 @@ describe('PipelinesRunsScreen', () => {
     const flatTable = await within(detail).findByRole('table', { name: 'Run partitions' });
     expect(within(flatTable).getByText('40s')).toBeInTheDocument();
     expect(
-      within(flatTable).queryByRole('button', { name: /retry partition/i }),
+      within(flatTable).queryByRole('button', { name: /retry (?:now for )?partition/i }),
     ).not.toBeInTheDocument();
   });
 });
