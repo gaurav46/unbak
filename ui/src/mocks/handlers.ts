@@ -1803,9 +1803,14 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
   if (run.status !== 'running') return 'unchanged';
   const next = run.partitions.find((p) => p.status !== 'completed');
   if (next) {
-    const rows = 25_000 + run.partitions.indexOf(next) * 1_250;
+    const idx = run.partitions.indexOf(next);
+    const rows = 25_000 + idx * 1_250;
+    const finishedMs = Date.now();
+    const durationMs = 18_000 + idx * 4_500;
     next.status = 'completed';
-    next.attempts = 1;
+    next.attempts = Math.max(1, next.attempts);
+    next.started_at = next.started_at ?? new Date(finishedMs - durationMs).toISOString();
+    next.finished_at = new Date(finishedMs).toISOString();
     next.write_manifest = {
       partition_id: next.partition_id,
       rows_in: rows,
@@ -6102,6 +6107,8 @@ export const handlers: HttpHandler[] = [
         error_kind: null,
         error_detail: null,
         write_manifest: null,
+        started_at: null,
+        finished_at: null,
       }));
       const keyNames = new Set(
         pv.definition.tables.flatMap((t) => t.columns.map((c) => c.key_name).filter(Boolean)),
@@ -6308,6 +6315,7 @@ export const handlers: HttpHandler[] = [
       part.lease_expires_at = null;
       part.error_kind = null;
       part.error_detail = null;
+      part.finished_at = null;
       part.max_attempts += additionalAttempts;
     }
     run.status = 'running';

@@ -5439,6 +5439,13 @@
               "null"
             ]
           },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -5468,6 +5475,13 @@
             "type": "string"
           },
           "spec": {},
+          "started_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "status": {
             "$ref": "#/components/schemas/PartitionStatus"
           },

@@ -3353,6 +3353,12 @@ pub struct RunPartition {
     pub error_kind: Option<String>,
     /// Value-free error detail on failure.
     pub error_detail: Option<String>,
+    /// UTC timestamp when a worker first leased this partition.
+    #[serde(default)]
+    pub started_at: Option<Timestamp>,
+    /// UTC timestamp when this partition completed or permanently failed.
+    #[serde(default)]
+    pub finished_at: Option<Timestamp>,
 }
 
 /// Pipeline run record.

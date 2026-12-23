@@ -207,6 +207,14 @@ pub const MIGRATION_0018_UP: &str =
 pub const MIGRATION_0018_DOWN: &str =
     include_str!("../../../migrations/0018_api_token_scopes_and_last_used.down.sql");
 
+/// Embedded SQL for `migrations/0019_run_partition_timing.up.sql`.
+pub const MIGRATION_0019_UP: &str =
+    include_str!("../../../migrations/0019_run_partition_timing.up.sql");
+
+/// Embedded SQL for `migrations/0019_run_partition_timing.down.sql`.
+pub const MIGRATION_0019_DOWN: &str =
+    include_str!("../../../migrations/0019_run_partition_timing.down.sql");
+
 /// List all persisted custom workspace transform presets in deterministic creation order.
 pub const LIST_TRANSFORM_PRESETS_SQL: &str = r#"
 SELECT id, name, description, action, key_name, transform_params,
@@ -341,6 +349,8 @@ SET status = 'leased',
     lease_owner = $1,
     lease_expires_at = now() + make_interval(secs => $2),
     attempts = rp.attempts + 1,
+    started_at = COALESCE(rp.started_at, now()),
+    finished_at = NULL,
     updated_at = now()
 FROM candidate
 WHERE rp.id = candidate.id
@@ -378,6 +388,7 @@ SET status = 'completed',
     write_manifest = $3,
     lease_owner = NULL,
     lease_expires_at = NULL,
+    finished_at = COALESCE(finished_at, now()),
     updated_at = now()
 WHERE id = $1
   AND (
@@ -406,6 +417,10 @@ SET status = CASE
     lease_expires_at = NULL,
     error_kind = $4,
     error_detail = $5,
+    finished_at = CASE
+        WHEN $3 AND attempts < max_attempts THEN finished_at
+        ELSE COALESCE(finished_at, now())
+    END,
     updated_at = now()
 WHERE id = $1
   AND status = 'leased'
@@ -1074,6 +1089,16 @@ mod tests {
         assert!(MIGRATION_0018_DOWN.contains("DROP CONSTRAINT IF EXISTS api_tokens_scopes_non_empty"));
         assert!(MIGRATION_0018_DOWN.contains("DROP COLUMN IF EXISTS last_used_at"));
         assert!(MIGRATION_0018_DOWN.contains("DROP COLUMN IF EXISTS scopes;"));
+
+        // Migration 0019: partition execution timing columns.
+        assert!(MIGRATION_0019_UP.contains("ALTER TABLE run_partitions"));
+        assert!(MIGRATION_0019_UP.contains("ADD COLUMN started_at TIMESTAMPTZ"));
+        assert!(MIGRATION_0019_UP.contains("ADD COLUMN finished_at TIMESTAMPTZ"));
+        assert!(MIGRATION_0019_DOWN.contains("DROP COLUMN IF EXISTS finished_at"));
+        assert!(MIGRATION_0019_DOWN.contains("DROP COLUMN IF EXISTS started_at"));
+        assert!(LEASE_NEXT_PARTITION_SQL.contains("started_at = COALESCE(rp.started_at, now())"));
+        assert!(COMPLETE_PARTITION_SQL.contains("finished_at = COALESCE(finished_at, now())"));
+        assert!(FAIL_PARTITION_SQL.contains("finished_at = CASE"));
     }
 
     #[test]
