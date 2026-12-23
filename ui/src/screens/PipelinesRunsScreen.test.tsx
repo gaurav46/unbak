@@ -2672,6 +2672,202 @@ describe('PipelinesRunsScreen', () => {
     expect(within(main).getByLabelText(/search pipelines/i)).toHaveFocus();
   });
 
+  it('prunes hidden selections when filters settle, announces cleared count, and scopes Select All Visible and submission payloads to visible pipelines', async () => {
+    const user = userEvent.setup();
+    const submittedPayloads: { pipeline_ids: string[]; schedule_enabled: boolean }[] = [];
+    server.use(
+      http.post(`${API_BASE}/pipelines/bulk-schedule`, async ({ request }) => {
+        const body = (await request.json()) as {
+          pipeline_ids: string[];
+          schedule_enabled: boolean;
+        };
+        submittedPayloads.push(body);
+        return HttpResponse.json({
+          updated: [],
+          skipped: [],
+          errors: [],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    const main = screen.getByRole('main');
+
+    // Select both visible pipelines.
+    await user.click(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i));
+    const toolbar = await within(main).findByRole('region', { name: /bulk schedule actions/i });
+    await user.click(within(toolbar).getByRole('button', { name: /select all visible/i }));
+    expect(within(toolbar).getByText(/2 pipelines selected/i)).toBeInTheDocument();
+    expect(within(toolbar).getByText(/scoped to visible pipelines/i)).toBeInTheDocument();
+
+    // Filtering to active schedules hides the manual-only clinical pipeline and prunes it once settled.
+    await user.selectOptions(
+      within(main).getByLabelText(/filter pipelines by schedule status/i),
+      'active',
+    );
+    await waitFor(() => {
+      expect(
+        within(main).queryByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+      ).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(within(toolbar).getByText(/1 pipeline selected/i)).toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+        /cleared 1 hidden selection after updating filters/i,
+      );
+    });
+
+    // Clearing the schedule filter shows the manual pipeline unchecked (pruned, not hidden).
+    await user.selectOptions(
+      within(main).getByLabelText(/filter pipelines by schedule status/i),
+      '',
+    );
+    await within(main).findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    expect(
+      within(main).getByLabelText(/select pipeline clinical-lowerenv-to-clickhouse/i),
+    ).not.toBeChecked();
+    expect(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i)).toBeChecked();
+
+    // Select both again, then search for "claims" and verify Select All Visible and submission stay visible-only.
+    await user.click(
+      within(main).getByLabelText(/select pipeline clinical-lowerenv-to-clickhouse/i),
+    );
+    expect(within(toolbar).getByText(/2 pipelines selected/i)).toBeInTheDocument();
+
+    await user.type(within(main).getByLabelText(/search pipelines/i), 'claims');
+    await waitFor(() => {
+      expect(
+        within(main).queryByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+      ).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(within(toolbar).getByText(/1 pipeline selected/i)).toBeInTheDocument();
+    });
+
+    await user.click(within(toolbar).getByRole('button', { name: /select all visible/i }));
+    expect(within(toolbar).getByText(/1 pipeline selected/i)).toBeInTheDocument();
+
+    await user.click(within(toolbar).getByRole('button', { name: /pause selected/i }));
+    await waitFor(() => expect(submittedPayloads).toHaveLength(1));
+    expect(submittedPayloads[0]).toEqual({
+      pipeline_ids: [PIPELINE_CLAIMS],
+      schedule_enabled: false,
+    });
+  });
+
+  it('retains only visible failed pipelines selected on partial bulk-schedule error for one-click retry', async () => {
+    const user = userEvent.setup();
+    const submittedPayloads: { pipeline_ids: string[]; schedule_enabled: boolean }[] = [];
+    let attempt = 0;
+
+    server.use(
+      http.post(`${API_BASE}/pipelines/bulk-schedule`, async ({ request }) => {
+        const body = (await request.json()) as {
+          pipeline_ids: string[];
+          schedule_enabled: boolean;
+        };
+        submittedPayloads.push(body);
+        attempt += 1;
+        if (attempt === 1) {
+          return HttpResponse.json({
+            updated: [{ id: PIPELINE_CLINICAL }],
+            skipped: [],
+            errors: [
+              {
+                pipeline_id: PIPELINE_CLAIMS,
+                code: 'conflict',
+                message: 'Schedule version conflict.',
+              },
+            ],
+          });
+        }
+        return HttpResponse.json({
+          updated: [{ id: PIPELINE_CLAIMS }],
+          skipped: [],
+          errors: [],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    const main = screen.getByRole('main');
+
+    await user.click(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i));
+    const toolbar = await within(main).findByRole('region', { name: /bulk schedule actions/i });
+    await user.click(within(toolbar).getByRole('button', { name: /select all visible/i }));
+    expect(within(toolbar).getByText(/2 pipelines selected/i)).toBeInTheDocument();
+
+    await user.click(within(toolbar).getByRole('button', { name: /pause selected/i }));
+
+    // Partial-failure alert banner renders with error emphasis and retry note.
+    const alertBanner = await within(main).findByRole('alert');
+    expect(alertBanner).toHaveTextContent(/bulk pause complete: 1 updated, 1 failed/i);
+    expect(alertBanner).toHaveTextContent(/claims-to-iceberg-lake: Schedule version conflict\./i);
+    expect(alertBanner).toHaveTextContent(/1 failed pipeline remains selected for retry\./i);
+
+    // Bulk toolbar stays visible with only the failed visible pipeline selected; focus is not moved to search.
+    expect(within(toolbar).getByText(/1 pipeline selected/i)).toBeInTheDocument();
+    expect(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i)).toBeChecked();
+    expect(
+      within(main).getByLabelText(/select pipeline clinical-lowerenv-to-clickhouse/i),
+    ).not.toBeChecked();
+    expect(within(main).getByLabelText(/search pipelines/i)).not.toHaveFocus();
+
+    // One-click retry submits only the failed pipeline and clears selection once it succeeds.
+    await user.click(within(toolbar).getByRole('button', { name: /pause selected/i }));
+    const successBanner = await within(main).findByRole('status');
+    expect(successBanner).toHaveTextContent(/bulk pause complete: 1 updated\./i);
+    expect(submittedPayloads).toHaveLength(2);
+    expect(submittedPayloads[1]).toEqual({
+      pipeline_ids: [PIPELINE_CLAIMS],
+      schedule_enabled: false,
+    });
+    expect(
+      within(main).queryByRole('region', { name: /bulk schedule actions/i }),
+    ).not.toBeInTheDocument();
+    expect(within(main).getByLabelText(/search pipelines/i)).toHaveFocus();
+  });
+
+  it('clears selection and restores focus when partial bulk-schedule errors only reference non-visible pipelines', async () => {
+    const user = userEvent.setup();
+    const missingPipelineId = '00000000-0000-4000-800b-999999999999';
+    server.use(
+      http.post(`${API_BASE}/pipelines/bulk-schedule`, () =>
+        HttpResponse.json({
+          updated: [],
+          skipped: [],
+          errors: [
+            {
+              pipeline_id: missingPipelineId,
+              code: 'not_found',
+              message: `pipeline \`${missingPipelineId}\` not found`,
+            },
+          ],
+        }),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    const main = screen.getByRole('main');
+
+    await user.click(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i));
+    const toolbar = await within(main).findByRole('region', { name: /bulk schedule actions/i });
+    await user.click(within(toolbar).getByRole('button', { name: /pause selected/i }));
+
+    const alertBanner = await within(main).findByRole('alert');
+    expect(alertBanner).toHaveTextContent(/bulk pause complete: 0 updated, 1 failed\./i);
+    expect(alertBanner).not.toHaveTextContent(/selected for retry/i);
+    expect(
+      within(main).queryByRole('region', { name: /bulk schedule actions/i }),
+    ).not.toBeInTheDocument();
+    expect(within(main).getByLabelText(/search pipelines/i)).toHaveFocus();
+  });
+
   it('disables clone buttons and multi-select checkboxes for read-only viewers', async () => {
     renderAppAs('pat.viewer', 'pipelines');
 

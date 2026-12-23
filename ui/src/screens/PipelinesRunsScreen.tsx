@@ -1,4 +1,4 @@
-import { useRef, useState, type SubmitEvent } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -131,6 +131,7 @@ const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
 ];
 
 const RUNS_PAGE_SIZE = 50;
+const EMPTY_SELECTED_PIPELINE_IDS: ReadonlySet<string> = new Set();
 
 function formatRunDuration(run: Pick<Run, 'started_at' | 'finished_at'>): string {
   if (!run.finished_at) return 'In progress';
@@ -261,8 +262,49 @@ export function PipelinesRunsScreen({
     q: debouncedPipelineSearch || undefined,
     schedule_status: pipelineScheduleFilter || undefined,
   });
-  const filteredPipelines = filteredPipelinesQuery.data ?? [];
+  const filteredPipelines = useMemo(
+    () => filteredPipelinesQuery.data ?? [],
+    [filteredPipelinesQuery.data],
+  );
   const hasPipelineFilters = Boolean(trimmedPipelineSearch || pipelineScheduleFilter);
+  const visiblePipelineIds = useMemo(
+    () => new Set(filteredPipelines.map((pipe) => pipe.id)),
+    [filteredPipelines],
+  );
+  const visiblePipelineIdsRef = useRef<ReadonlySet<string>>(visiblePipelineIds);
+  useEffect(() => {
+    visiblePipelineIdsRef.current = visiblePipelineIds;
+  }, [visiblePipelineIds]);
+  const visibleSelectedPipelineIds = useMemo(() => {
+    if (selectedPipelineIds.size === 0 || visiblePipelineIds.size === 0) {
+      return EMPTY_SELECTED_PIPELINE_IDS;
+    }
+    const visibleSelected = new Set<string>();
+    for (const id of selectedPipelineIds) {
+      if (visiblePipelineIds.has(id)) {
+        visibleSelected.add(id);
+      }
+    }
+    return visibleSelected;
+  }, [selectedPipelineIds, visiblePipelineIds]);
+  const isFilteredPipelinesSettled =
+    filteredPipelinesQuery.isSuccess &&
+    !filteredPipelinesQuery.isFetching &&
+    !filteredPipelinesQuery.isPlaceholderData &&
+    trimmedPipelineSearch === debouncedPipelineSearch;
+  const hiddenSelectedCount = selectedPipelineIds.size - visibleSelectedPipelineIds.size;
+  const [lastPrunedSelection, setLastPrunedSelection] = useState<{
+    id: number;
+    count: number;
+  } | null>(null);
+  const lastAnnouncedPruneIdRef = useRef(0);
+  if (isFilteredPipelinesSettled && hiddenSelectedCount > 0) {
+    setSelectedPipelineIds(new Set(visibleSelectedPipelineIds));
+    setLastPrunedSelection((prev) => ({
+      id: (prev?.id ?? 0) + 1,
+      count: hiddenSelectedCount,
+    }));
+  }
 
   const policiesQuery = usePolicies(canReadCatalog);
   const policies = policiesQuery.data ?? [];
@@ -274,6 +316,15 @@ export function PipelinesRunsScreen({
   const updateSchedule = useUpdatePipelineSchedule();
   const bulkSchedule = useBulkUpdatePipelineSchedule();
   const announce = useLiveAnnounce();
+  useEffect(() => {
+    if (!lastPrunedSelection || lastPrunedSelection.id === lastAnnouncedPruneIdRef.current) {
+      return;
+    }
+    lastAnnouncedPruneIdRef.current = lastPrunedSelection.id;
+    announce(
+      `Cleared ${lastPrunedSelection.count} hidden ${lastPrunedSelection.count === 1 ? 'selection' : 'selections'} after updating filters.`,
+    );
+  }, [lastPrunedSelection, announce]);
   const { copiedValue: copiedId, copy } = useCopyFeedback();
   const copyRunId = (value: string) => {
     void copy(value);
@@ -538,17 +589,11 @@ export function PipelinesRunsScreen({
   };
 
   const handleSelectAllVisible = () => {
-    setSelectedPipelineIds((prev) => {
-      const next = new Set(prev);
-      for (const pipe of filteredPipelines) {
-        next.add(pipe.id);
-      }
-      return next;
-    });
+    setSelectedPipelineIds(new Set(filteredPipelines.map((pipe) => pipe.id)));
   };
 
   const pipelineSearchRef = useRef<HTMLInputElement | null>(null);
-  const isBulkScheduleBarVisible = canCreate && selectedPipelineIds.size > 0;
+  const isBulkScheduleBarVisible = canCreate && visibleSelectedPipelineIds.size > 0;
   const armBulkFocusRestore = useDismissFocusRestore({
     isVisible: isBulkScheduleBarVisible,
     returnFocusRef: pipelineSearchRef,
@@ -560,21 +605,31 @@ export function PipelinesRunsScreen({
   };
 
   const handleBulkSchedule = (scheduleEnabled: boolean) => {
-    if (selectedPipelineIds.size === 0) return;
+    if (visibleSelectedPipelineIds.size === 0) return;
     const action = scheduleEnabled ? 'resume' : 'pause';
     setActionError(null);
     setBulkScheduleResult(null);
     setPendingBulkAction(action);
     bulkSchedule.mutate(
       {
-        pipeline_ids: Array.from(selectedPipelineIds),
+        pipeline_ids: Array.from(visibleSelectedPipelineIds),
         schedule_enabled: scheduleEnabled,
       },
       {
         onSuccess: (response) => {
           setBulkScheduleResult({ action, response });
-          armBulkFocusRestore();
-          setSelectedPipelineIds(new Set());
+          const retainedFailedIds = new Set<string>();
+          for (const err of response.errors) {
+            if (visiblePipelineIdsRef.current.has(err.pipeline_id)) {
+              retainedFailedIds.add(err.pipeline_id);
+            }
+          }
+          if (retainedFailedIds.size > 0) {
+            setSelectedPipelineIds(retainedFailedIds);
+          } else {
+            armBulkFocusRestore();
+            setSelectedPipelineIds(new Set());
+          }
           const verb = scheduleEnabled ? 'Resumed' : 'Paused';
           const parts = [
             `${verb} ${response.updated.length} pipeline ${response.updated.length === 1 ? 'schedule' : 'schedules'}`,
@@ -585,7 +640,11 @@ export function PipelinesRunsScreen({
           if (response.errors.length > 0) {
             parts.push(`${response.errors.length} failed`);
           }
-          announce(`${parts.join(', ')}.`);
+          const retryNote =
+            retainedFailedIds.size > 0
+              ? ` ${retainedFailedIds.size} failed ${retainedFailedIds.size === 1 ? 'pipeline remains' : 'pipelines remain'} selected for retry.`
+              : '';
+          announce(`${parts.join(', ')}.${retryNote}`);
         },
         onError: (err) => setActionError(errorMessage(err)),
         onSettled: () => setPendingBulkAction(null),
@@ -709,10 +768,13 @@ export function PipelinesRunsScreen({
                   aria-label="Bulk schedule actions"
                   className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-3.5 py-2.5 text-xs"
                 >
-                  <span className="font-semibold text-indigo-950">
-                    {selectedPipelineIds.size}{' '}
-                    {selectedPipelineIds.size === 1 ? 'pipeline' : 'pipelines'} selected
-                  </span>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span className="font-semibold text-indigo-950">
+                      {visibleSelectedPipelineIds.size}{' '}
+                      {visibleSelectedPipelineIds.size === 1 ? 'pipeline' : 'pipelines'} selected
+                    </span>
+                    <span className="text-indigo-900/80">Scoped to visible pipelines</span>
+                  </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <OutlinedButton
                       onClick={handleSelectAllVisible}
@@ -767,50 +829,84 @@ export function PipelinesRunsScreen({
           )}
         </InlineDisclosure>
 
-        {bulkScheduleResult && (
-          <div
-            role="status"
-            className="flex items-start justify-between gap-3 rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-3 text-xs text-indigo-950"
-          >
-            <div className="space-y-1">
-              <p className="font-semibold">
-                {bulkScheduleResult.action === 'pause' ? 'Bulk pause' : 'Bulk resume'} complete:{' '}
-                {bulkScheduleResult.response.updated.length} updated
-                {bulkScheduleResult.response.skipped.length > 0
-                  ? `, ${bulkScheduleResult.response.skipped.length} skipped`
-                  : ''}
-                {bulkScheduleResult.response.errors.length > 0
-                  ? `, ${bulkScheduleResult.response.errors.length} failed`
-                  : ''}
-                .
-              </p>
-              {bulkScheduleResult.response.skipped.length > 0 && (
-                <p className="text-slate-700">
-                  Skipped:{' '}
-                  {bulkScheduleResult.response.skipped
-                    .map((s) => `${nameOf(pipelines, s.pipeline_id)} (${s.reason})`)
-                    .join('; ')}
-                </p>
-              )}
-              {bulkScheduleResult.response.errors.length > 0 && (
-                <p className="text-rose-800">
-                  Errors:{' '}
-                  {bulkScheduleResult.response.errors
-                    .map((e) => `${nameOf(pipelines, e.pipeline_id)}: ${e.message}`)
-                    .join('; ')}
-                </p>
-              )}
-            </div>
-            <button
-              type="button"
-              aria-label="Dismiss bulk schedule summary"
-              onClick={() => setBulkScheduleResult(null)}
-              className="rounded p-1 text-slate-600 hover:bg-indigo-100 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-            >
-              <X className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          </div>
-        )}
+        {bulkScheduleResult &&
+          (() => {
+            const hasErrors = bulkScheduleResult.response.errors.length > 0;
+            const retainedFailedCount = hasErrors
+              ? bulkScheduleResult.response.errors.filter((err) =>
+                  visibleSelectedPipelineIds.has(err.pipeline_id),
+                ).length
+              : 0;
+            return (
+              <div
+                role={hasErrors ? 'alert' : 'status'}
+                className={`flex items-start justify-between gap-3 rounded-lg border px-4 py-3 text-xs ${
+                  hasErrors
+                    ? 'border-rose-200 bg-rose-50 text-rose-900'
+                    : 'border-indigo-200 bg-indigo-50 text-indigo-950'
+                }`}
+              >
+                <div className="flex items-start gap-2.5">
+                  {hasErrors && (
+                    <AlertTriangle
+                      className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <div className="space-y-1">
+                    <p className="font-semibold">
+                      {bulkScheduleResult.action === 'pause' ? 'Bulk pause' : 'Bulk resume'}{' '}
+                      complete: {bulkScheduleResult.response.updated.length} updated
+                      {bulkScheduleResult.response.skipped.length > 0
+                        ? `, ${bulkScheduleResult.response.skipped.length} skipped`
+                        : ''}
+                      {hasErrors ? `, ${bulkScheduleResult.response.errors.length} failed` : ''}.
+                    </p>
+                    {bulkScheduleResult.response.skipped.length > 0 && (
+                      <p className={hasErrors ? 'text-rose-800' : 'text-slate-700'}>
+                        Skipped:{' '}
+                        {bulkScheduleResult.response.skipped
+                          .map((s) => `${nameOf(pipelines, s.pipeline_id)} (${s.reason})`)
+                          .join('; ')}
+                      </p>
+                    )}
+                    {hasErrors && (
+                      <p className="text-rose-800">
+                        Errors:{' '}
+                        {bulkScheduleResult.response.errors.map((e, idx) => (
+                          <Fragment key={`${e.pipeline_id}-${e.code}`}>
+                            {idx > 0 ? '; ' : ''}
+                            <span className="font-mono">
+                              {nameOf(pipelines, e.pipeline_id)}
+                            </span>: {e.message}
+                          </Fragment>
+                        ))}
+                      </p>
+                    )}
+                    {retainedFailedCount > 0 && (
+                      <p className="text-rose-800">
+                        {retainedFailedCount} failed{' '}
+                        {retainedFailedCount === 1 ? 'pipeline remains' : 'pipelines remain'}{' '}
+                        selected for retry.
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Dismiss bulk schedule summary"
+                  onClick={() => setBulkScheduleResult(null)}
+                  className={`rounded p-1 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 ${
+                    hasErrors
+                      ? 'text-rose-700 hover:bg-rose-100 focus-visible:outline-rose-600'
+                      : 'text-slate-600 hover:bg-indigo-100 focus-visible:outline-indigo-600'
+                  }`}
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            );
+          })()}
 
         {actionError && (
           <div
@@ -911,7 +1007,7 @@ export function PipelinesRunsScreen({
                 showWarningStreak &&
                 (Boolean(pipe.failure_warning_sent_at) ||
                   pipe.consecutive_failures >= (pipe.failure_warning_count ?? 0));
-              const isSelected = selectedPipelineIds.has(pipe.id);
+              const isSelected = visibleSelectedPipelineIds.has(pipe.id);
               return (
                 <InlineDisclosure
                   key={pipe.id}
