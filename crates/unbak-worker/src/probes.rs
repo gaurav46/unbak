@@ -17,8 +17,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::pem::PemObject as _;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use sha2::{Digest, Sha256};
 use source_mssql_bak::{BakReadAt as _, BakReader};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -258,6 +261,88 @@ impl WorkerProbeRuntime {
                 Ok(Arc::new(cfg))
             })
             .clone()
+    }
+
+    fn build_postgres_tls_config(
+        &self,
+        sslmode: &str,
+        ca_certificate_pem: Option<&str>,
+        client_auth: Option<&TlsClientAuthMaterial>,
+    ) -> std::result::Result<Arc<ClientConfig>, String> {
+        let is_verify_ca = sslmode == "verify-ca";
+        if !is_verify_ca && ca_certificate_pem.is_none() && client_auth.is_none() {
+            return self.build_tls_config();
+        }
+
+        let roots = if let Some(pem) = ca_certificate_pem {
+            let mut roots = RootCertStore::empty();
+            let mut added = 0usize;
+            for parsed in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+                let cert = parsed.map_err(|err| {
+                    format!(
+                        "invalid PEM CA certificate: {}",
+                        sanitize_error(&err.to_string())
+                    )
+                })?;
+                roots.add(cert).map_err(|err| {
+                    format!(
+                        "invalid X.509 CA certificate: {}",
+                        sanitize_error(&err.to_string())
+                    )
+                })?;
+                added += 1;
+            }
+            if added == 0 {
+                return Err("CA certificate PEM contained no valid X.509 certificates".to_owned());
+            }
+            for cert in &self.custom_root_certs {
+                roots
+                    .add(cert.clone())
+                    .map_err(|err| format!("invalid custom root certificate: {err}"))?;
+            }
+            Arc::new(roots)
+        } else if self.custom_root_certs.is_empty() {
+            shared_webpki_root_store()
+        } else {
+            let mut roots = (*shared_webpki_root_store()).clone();
+            for cert in &self.custom_root_certs {
+                roots
+                    .add(cert.clone())
+                    .map_err(|err| format!("invalid custom root certificate: {err}"))?;
+            }
+            Arc::new(roots)
+        };
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|err| format!("failed to configure TLS protocol versions: {err}"))?;
+
+        let with_verifier = if is_verify_ca {
+            let inner = WebPkiServerVerifier::builder_with_provider(roots, provider)
+                .build()
+                .map_err(|err| format!("failed to configure CA verifier: {err}"))?;
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(VerifyCaServerCertVerifier { inner }))
+        } else {
+            builder.with_root_certificates(roots)
+        };
+
+        let cfg = if let Some(auth) = client_auth {
+            with_verifier
+                .with_client_auth_cert(auth.cert_chain.clone(), auth.private_key.clone_key())
+                .map_err(|err| {
+                    format!(
+                        "failed to configure mTLS client certificate: {}",
+                        sanitize_error(&err.to_string())
+                    )
+                })?
+        } else {
+            with_verifier.with_no_client_auth()
+        };
+
+        Ok(Arc::new(cfg))
     }
 
     fn build_http_client(&self) -> std::result::Result<reqwest::Client, String> {
@@ -734,6 +819,19 @@ async fn run_worker_stages(
         }
     };
 
+    let tls_client_auth = match unwrap_lease_tls_client_auth(lease, runtime).await {
+        Ok(auth) => auth,
+        Err(step) => {
+            drop(creds);
+            steps.push(step);
+            steps.push(skipped_stage(stage2_name));
+            if let Some(session) = ssh_session {
+                session.close().await;
+            }
+            return steps;
+        }
+    };
+
     let forwarder_cancel = CancellationToken::new();
     let clickhouse_forwarder = if lease.job.target_kind == ProbeJobTargetKind::Sink
         && lease.target.connector_kind == "clickhouse"
@@ -747,6 +845,7 @@ async fn run_worker_stages(
                 steps.push(step);
                 steps.push(skipped_stage(stage2_name));
                 drop(creds);
+                drop(tls_client_auth);
                 session.close().await;
                 return steps;
             }
@@ -758,11 +857,13 @@ async fn run_worker_stages(
     let stage1 = execute_stage_one(
         lease,
         creds.as_ref(),
+        tls_client_auth.as_ref(),
         runtime,
         ssh_session.as_ref(),
         clickhouse_forwarder.as_ref(),
     )
     .await;
+    drop(tls_client_auth);
     let stage1_ok = stage1.step.status == ProbeStepStatus::Pass;
     steps.push(stage1.step);
     if let Some((client, worker_id)) = progress {
@@ -1071,6 +1172,226 @@ async fn unwrap_wrapped_secret(
         .map_err(|err| sanitize_error(&err.to_string()))
 }
 
+/// Custom `rustls` server certificate verifier for PostgreSQL `sslmode=verify-ca`:
+/// verifies the full X.509 certificate chain against the configured CA root store and
+/// validates TLS handshake signatures, while skipping only the hostname SAN/CN match.
+#[derive(Debug)]
+struct VerifyCaServerCertVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+}
+
+impl ServerCertVerifier for VerifyCaServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(verified) => Ok(verified),
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName
+                | rustls::CertificateError::NotValidForNameContext { .. },
+            )) => Ok(ServerCertVerified::assertion()),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// Parsed mTLS client certificate chain and private key held briefly in memory for a single probe.
+struct TlsClientAuthMaterial {
+    cert_chain: Vec<CertificateDer<'static>>,
+    private_key: PrivateKeyDer<'static>,
+}
+
+impl TlsClientAuthMaterial {
+    fn from_secret_bytes(bytes: &SecretBytes) -> std::result::Result<Self, String> {
+        let raw_text = Zeroizing::new(
+            std::str::from_utf8(bytes.expose_secret())
+                .map_err(|_| "mTLS secret payload must be valid UTF-8 PEM or JSON".to_owned())?
+                .to_owned(),
+        );
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() {
+            return Err("mTLS secret payload is empty".to_owned());
+        }
+
+        if trimmed.starts_with('{') {
+            let parsed: serde_json::Value = serde_json::from_str(trimmed)
+                .map_err(|_| "mTLS secret JSON payload is malformed".to_owned())?;
+            let obj = parsed
+                .as_object()
+                .ok_or_else(|| "mTLS secret JSON payload must be an object".to_owned())?;
+            let cert_pem = Zeroizing::new(
+                obj.get("client_certificate")
+                    .or_else(|| obj.get("certificate"))
+                    .or_else(|| obj.get("cert"))
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        "mTLS secret JSON must include `client_certificate` PEM".to_owned()
+                    })?
+                    .to_owned(),
+            );
+            let key_pem = Zeroizing::new(
+                obj.get("client_key")
+                    .or_else(|| obj.get("private_key"))
+                    .or_else(|| obj.get("key"))
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| "mTLS secret JSON must include `client_key` PEM".to_owned())?
+                    .to_owned(),
+            );
+            return Self::from_pem_slices(cert_pem.as_bytes(), key_pem.as_bytes());
+        }
+
+        Self::from_pem_slices(trimmed.as_bytes(), trimmed.as_bytes())
+    }
+
+    fn from_pem_slices(cert_pem: &[u8], key_pem: &[u8]) -> std::result::Result<Self, String> {
+        let mut cert_chain = Vec::new();
+        for parsed in CertificateDer::pem_slice_iter(cert_pem) {
+            let cert = parsed.map_err(|_| {
+                "mTLS secret contains an invalid PEM client certificate block".to_owned()
+            })?;
+            cert_chain.push(cert);
+        }
+        if cert_chain.is_empty() {
+            return Err(
+                "mTLS secret must contain at least one `-----BEGIN CERTIFICATE-----` PEM block"
+                    .to_owned(),
+            );
+        }
+        let private_key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|_| {
+            "mTLS secret must contain a valid PEM private key (`PRIVATE KEY`, `RSA PRIVATE KEY`, or `EC PRIVATE KEY`)"
+                .to_owned()
+        })?;
+        Ok(Self {
+            cert_chain,
+            private_key,
+        })
+    }
+}
+
+async fn unwrap_lease_tls_client_auth(
+    lease: &LeasedProbeJob,
+    runtime: &WorkerProbeRuntime,
+) -> std::result::Result<Option<TlsClientAuthMaterial>, ProbeStepResult> {
+    let started = Instant::now();
+    let configured_tls_secret_id = if lease.job.target_kind == ProbeJobTargetKind::Connection
+        && lease
+            .target
+            .connector_kind
+            .trim()
+            .eq_ignore_ascii_case("postgres")
+    {
+        unbak_server::store::extract_tls_client_secret_id(&lease.target.config)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    match (&lease.wrapped_tls_secret, configured_tls_secret_id) {
+        (Some(wrapped), _) => {
+            if !unbak_server::store::is_allowed_tls_client_secret_purpose(&wrapped.purpose) {
+                return Err(ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: "Attached mTLS secret envelope purpose is not `tls_client_cert`"
+                        .to_owned(),
+                    hint: Some(
+                        "Attach a secret with purpose `tls_client_cert` for PostgreSQL mTLS."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(started)),
+                });
+            }
+            let Some(kek) = runtime.kek_provider.as_ref() else {
+                return Err(ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: "Worker has no KEK provider configured to unwrap mTLS credentials"
+                        .to_owned(),
+                    hint: Some(
+                        "Configure both unbak-worker (--kek-file or UNBAK_KEK_FILE) and unbak-server (UNBAK_KEK_FILE) with the same KEK file (ADR 0008)."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(started)),
+                });
+            };
+            let secret_bytes = unwrap_wrapped_secret(kek, wrapped).await.map_err(|err| {
+                ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!("Failed to unwrap KEK-protected mTLS envelope: {err}"),
+                    hint: Some(
+                        "Verify that unbak-server and unbak-worker share the same KEK file matching this mTLS secret's kek_id."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(started)),
+                }
+            })?;
+            let auth =
+                TlsClientAuthMaterial::from_secret_bytes(&secret_bytes).map_err(|err| {
+                    ProbeStepResult {
+                        name: "TLS & Credentials".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: format!("Unwrapped mTLS client certificate payload is invalid: {err}"),
+                        hint: Some(
+                            "Paste both the PEM client certificate (`-----BEGIN CERTIFICATE-----`) and PEM private key (`-----BEGIN PRIVATE KEY-----`) into the `tls_client_cert` secret."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(elapsed_ms(started)),
+                    }
+                })?;
+            drop(secret_bytes);
+            Ok(Some(auth))
+        }
+        (None, Some(tls_secret_id)) => Err(ProbeStepResult {
+            name: "TLS & Credentials".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: format!(
+                "mTLS secret `{tls_secret_id}` does not have a KEK-wrapped envelope available for worker unwrapping"
+            ),
+            hint: Some(
+                "Re-store or rotate this `tls_client_cert` secret using envelope encryption so the worker can unwrap it (ADR 0008)."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(started)),
+        }),
+        (None, None) => Ok(None),
+    }
+}
+
 struct StageOneResult {
     step: ProbeStepResult,
     pg_session: Option<PgStream>,
@@ -1079,6 +1400,7 @@ struct StageOneResult {
 async fn execute_stage_one(
     lease: &LeasedProbeJob,
     creds: Option<&ProbeCredentials>,
+    tls_client_auth: Option<&TlsClientAuthMaterial>,
     runtime: &WorkerProbeRuntime,
     ssh_session: Option<&SshTunnelSession>,
     clickhouse_forwarder: Option<&SshLoopbackForwarder>,
@@ -1086,7 +1408,7 @@ async fn execute_stage_one(
     let spec = &lease.target;
     match (lease.job.target_kind, spec.connector_kind.as_str()) {
         (ProbeJobTargetKind::Connection, "postgres") => {
-            probe_postgres_auth(&spec.config, creds, runtime, ssh_session).await
+            probe_postgres_auth(&spec.config, creds, tls_client_auth, runtime, ssh_session).await
         }
         (ProbeJobTargetKind::Connection, "mssql-bak") => StageOneResult {
             step: probe_mssql_bak_stage1(&spec.config, creds, runtime).await,
@@ -1404,6 +1726,7 @@ fn pg_parse_error_response(payload: &[u8]) -> (Option<String>, String) {
 async fn probe_postgres_auth(
     config: &serde_json::Value,
     creds: Option<&ProbeCredentials>,
+    tls_client_auth: Option<&TlsClientAuthMaterial>,
     runtime: &WorkerProbeRuntime,
     ssh_session: Option<&SshTunnelSession>,
 ) -> StageOneResult {
@@ -1571,7 +1894,16 @@ async fn probe_postgres_auth(
         }
         match resp_byte[0] {
             b'S' => {
-                let tls_cfg = match runtime.build_tls_config() {
+                let ca_certificate_pem = config
+                    .get("ca_certificate")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let tls_cfg = match runtime.build_postgres_tls_config(
+                    &sslmode,
+                    ca_certificate_pem,
+                    tls_client_auth,
+                ) {
                     Ok(c) => c,
                     Err(err) => {
                         return StageOneResult {
@@ -1579,7 +1911,10 @@ async fn probe_postgres_auth(
                                 name: "TLS & Credentials".to_owned(),
                                 status: ProbeStepStatus::Fatal,
                                 message: err,
-                                hint: None,
+                                hint: Some(
+                                    "Verify the CA Certificate PEM bundle and optional mTLS client certificate secret."
+                                        .to_owned(),
+                                ),
                                 latency_ms: Some(elapsed_ms(started)),
                             },
                             pg_session: None,
@@ -3535,6 +3870,7 @@ mod tests {
             },
             wrapped_secret: Some(wrapped),
             wrapped_ssh_tunnel_secret: None,
+            wrapped_tls_secret: None,
         }
     }
 
@@ -3991,6 +4327,7 @@ mod tests {
             },
             wrapped_secret: None,
             wrapped_ssh_tunnel_secret: None,
+            wrapped_tls_secret: None,
         }
     }
 

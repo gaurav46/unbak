@@ -578,6 +578,7 @@ async fn end_to_end_contract_pipeline_enforces_all_invariants() {
         table: table.id.clone(),
         arrow_schema: out_schema,
         primary_key: vec!["row_id".to_owned()],
+        destination_naming: None,
     };
     let handle = dst
         .prepare(&ctx, &target_schema, WriteMode::Raw)
