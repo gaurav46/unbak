@@ -3,10 +3,12 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import * as hooksModule from '../api/hooks';
 import { setRunPollIntervalMs } from '../api/hooks';
 import type { ComplianceReport, LineageEdge, Pipeline, Run, RunPartition } from '../api/types';
 import * as FormControlsModule from '../components/FormControls';
 import { publishMockRealtimePacket } from '../lib/realtime/mockRealtimeBus';
+import * as runMetricsModule from '../lib/runMetrics';
 import * as runPartitionsModule from '../lib/runPartitions';
 import { PIPELINE_CLAIMS, PIPELINE_CLINICAL, POLICY_CLINICAL, POLICY_PROD } from '../mocks/data';
 import { server } from '../mocks/server';
@@ -6185,5 +6187,303 @@ describe('PipelinesRunsScreen', () => {
     expect(seenRunDetails).not.toContain(runCancelOnly.id);
     expect(screen.queryByText(/searching full run history for/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/multiple runs|no runs match/i)).not.toBeInTheDocument();
+  });
+
+  it('isolates 1-second live-clock ticks to leaf components without re-rendering RunDetail, RunAbortControls, JobLogPanel, or recomputing static table rollups', async () => {
+    const user = userEvent.setup();
+    setRunPollIntervalMs(60_000);
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    const baseNowMs = Date.parse('2026-12-23T10:02:00.000Z');
+    vi.setSystemTime(baseNowMs);
+
+    const runId = '00000000-0000-4000-800d-000000009701';
+    const activeRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      status: 'running',
+      read_mode: 'selective',
+      partitions_total: 3,
+      partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
+      rows_in: 120_000,
+      rows_out: 120_000,
+      bytes_written: 12 * 1024 * 1024,
+      key_versions: { hmac: 3 },
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-23T10:00:00.000Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage-9701',
+      partitions: [
+        {
+          id: '00000000-0000-4000-8008-000000009701',
+          run_id: runId,
+          partition_id: 'dbo.Orders#0',
+          table_schema: 'dbo',
+          table_name: 'Orders',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:00:00.000Z',
+          finished_at: '2026-12-23T10:00:45.000Z',
+          write_manifest: {
+            partition_id: 'dbo.Orders#0',
+            rows_in: 60_000,
+            rows_out: 60_000,
+            bytes_written: 6 * 1024 * 1024,
+            artifact_ids: ['ord-0'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-8008-000000009702',
+          run_id: runId,
+          partition_id: 'dbo.Claims#0',
+          table_schema: 'dbo',
+          table_name: 'Claims',
+          spec: {},
+          status: 'leased',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:01:30.000Z',
+          finished_at: null,
+          write_manifest: {
+            partition_id: 'dbo.Claims#0',
+            rows_in: 60_000,
+            rows_out: 60_000,
+            bytes_written: 6 * 1024 * 1024,
+            artifact_ids: ['clm-0'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-8008-000000009703',
+          run_id: runId,
+          partition_id: 'dbo.Claims#1',
+          table_schema: 'dbo',
+          table_name: 'Claims',
+          spec: {},
+          status: 'pending',
+          attempts: 2,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: '2026-12-23T10:02:25.000Z',
+          checkpoint: null,
+          error_kind: 'transient',
+          error_detail: 'S3 503 SlowDown',
+          started_at: null,
+          finished_at: null,
+          write_manifest: null,
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([activeRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(activeRun)),
+      http.get(`${API_BASE}/runs/${runId}/logs`, () =>
+        HttpResponse.json({
+          run_id: runId,
+          entries: [
+            {
+              seq: 1,
+              ts: '2026-12-23T10:01:30.000Z',
+              level: 'info',
+              partition_id: 'dbo.Claims#0',
+              attempt: 1,
+              message: 'Leased partition dbo.Claims#0',
+            },
+          ],
+          total_matching: 1,
+          next_cursor: null,
+          truncated: false,
+          available_partitions: ['dbo.Claims#0', 'dbo.Claims#1', 'dbo.Orders#0'],
+          available_attempts: [1, 2],
+        }),
+      ),
+    );
+
+    const useRunSpy = vi.spyOn(hooksModule, 'useRun');
+    const useAbortRunSpy = vi.spyOn(hooksModule, 'useAbortRun');
+    const useRunLogsSpy = vi.spyOn(hooksModule, 'useRunLogs');
+    const buildStaticRollupsSpy = vi.spyOn(runMetricsModule, 'buildStaticTableRollups');
+
+    try {
+      renderAppAs('riley.operator', 'pipelines');
+
+      const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+      await within(detail).findByText('dbo.Claims#0');
+      expect(within(detail).getByText(/retrying · in 25s \(transient\)/i)).toBeInTheDocument();
+      expect(within(detail).getByText('2m')).toBeInTheDocument();
+
+      const claimsRow = within(detail)
+        .getByRole('button', { name: /collapse dbo\.claims/i })
+        .closest('tr');
+      const ordersRow = within(detail)
+        .getByRole('button', { name: /expand dbo\.orders/i })
+        .closest('tr');
+      const claimsPartRow = within(detail).getByText('dbo.Claims#0').closest('tr');
+      expect(claimsRow).not.toBeNull();
+      expect(ordersRow).not.toBeNull();
+      expect(claimsPartRow).not.toBeNull();
+      expect(within(claimsRow!).getByText('30s')).toBeInTheDocument();
+      expect(within(ordersRow!).getByText('45s')).toBeInTheDocument();
+      expect(within(claimsPartRow!).getByText('30s')).toBeInTheDocument();
+
+      // Static rollup aggregation ran once for the initial partitions reference.
+      expect(buildStaticRollupsSpy).toHaveBeenCalledTimes(1);
+
+      useRunSpy.mockClear();
+      useAbortRunSpy.mockClear();
+      useRunLogsSpy.mockClear();
+      buildStaticRollupsSpy.mockClear();
+
+      // Advance 5 seconds: live leaves update in lockstep; RunDetail, RunAbortControls, and rollups do not re-run.
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+
+      expect(within(detail).getByText('2m 5s')).toBeInTheDocument();
+      expect(within(claimsRow!).getByText('35s')).toBeInTheDocument();
+      expect(within(ordersRow!).getByText('45s')).toBeInTheDocument();
+      expect(within(claimsPartRow!).getByText('35s')).toBeInTheDocument();
+      expect(within(detail).getByText(/retrying · in 20s \(transient\)/i)).toBeInTheDocument();
+
+      expect(useRunSpy).not.toHaveBeenCalled();
+      expect(useAbortRunSpy).not.toHaveBeenCalled();
+      expect(buildStaticRollupsSpy).not.toHaveBeenCalled();
+
+      // Switching to Job Log tab must not recompute table rollups, and ticks must not re-render JobLogPanel.
+      await user.click(within(detail).getByRole('tab', { name: /job log/i }));
+      await within(detail).findByLabelText(/filter logs by partition/i);
+      expect(buildStaticRollupsSpy).not.toHaveBeenCalled();
+
+      useRunSpy.mockClear();
+      useAbortRunSpy.mockClear();
+      useRunLogsSpy.mockClear();
+      buildStaticRollupsSpy.mockClear();
+
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+
+      expect(within(detail).getByText('2m 10s')).toBeInTheDocument();
+      expect(useRunSpy).not.toHaveBeenCalled();
+      expect(useAbortRunSpy).not.toHaveBeenCalled();
+      expect(useRunLogsSpy).not.toHaveBeenCalled();
+      expect(buildStaticRollupsSpy).not.toHaveBeenCalled();
+
+      // Switching to Post-Job Scripts tab and toggling to flat view must not recompute table rollups.
+      await user.click(within(detail).getByRole('tab', { name: /post-job scripts/i }));
+      expect(buildStaticRollupsSpy).not.toHaveBeenCalled();
+
+      await user.click(within(detail).getByRole('tab', { name: /tables.*partitions/i }));
+      await user.click(within(detail).getByRole('button', { name: /all partitions/i }));
+      expect(buildStaticRollupsSpy).not.toHaveBeenCalled();
+    } finally {
+      useRunSpy.mockRestore();
+      useAbortRunSpy.mockRestore();
+      useRunLogsSpy.mockRestore();
+      buildStaticRollupsSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('subscribes to zero 1-second intervals for completed runs, tables, and partitions', async () => {
+    const user = userEvent.setup();
+    setRunPollIntervalMs(60_000);
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    vi.setSystemTime(Date.parse('2026-12-23T10:05:00.000Z'));
+
+    const runId = '00000000-0000-4000-800d-000000009702';
+    const completedRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      status: 'committed',
+      read_mode: 'selective',
+      partitions_total: 1,
+      partitions_completed: 1,
+      data_committed: true,
+      post_job_results: [],
+      rows_in: 60_000,
+      rows_out: 60_000,
+      bytes_written: 6 * 1024 * 1024,
+      key_versions: { hmac: 3 },
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-23T10:00:00.000Z',
+      finished_at: '2026-12-23T10:01:00.000Z',
+      commit_id: 'commit-9702',
+      stage_id: 'stage-9702',
+      partitions: [
+        {
+          id: '00000000-0000-4000-8008-000000009710',
+          run_id: runId,
+          partition_id: 'dbo.Orders#0',
+          table_schema: 'dbo',
+          table_name: 'Orders',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:00:00.000Z',
+          finished_at: '2026-12-23T10:00:45.000Z',
+          write_manifest: {
+            partition_id: 'dbo.Orders#0',
+            rows_in: 60_000,
+            rows_out: 60_000,
+            bytes_written: 6 * 1024 * 1024,
+            artifact_ids: ['ord-0'],
+          },
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([completedRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(completedRun)),
+    );
+
+    const setIntervalSpy = vi.spyOn(window, 'setInterval');
+    try {
+      renderAppAs('riley.operator', 'pipelines');
+
+      const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+      const expandOrdersBtn = await within(detail).findByRole('button', {
+        name: /expand dbo\.orders/i,
+      });
+      await user.click(expandOrdersBtn);
+      expect(await within(detail).findByText('dbo.Orders#0')).toBeInTheDocument();
+
+      const oneSecondIntervals = setIntervalSpy.mock.calls.filter(([, delay]) => delay === 1_000);
+      expect(oneSecondIntervals).toHaveLength(0);
+    } finally {
+      setIntervalSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

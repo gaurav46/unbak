@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { RunPartition } from '../api/types';
 import {
+  buildStaticTableRollups,
   buildTableRollups,
   computeElapsedSeconds,
+  evaluateTableRollupMetrics,
   formatElapsedDuration,
   formatRunThroughput,
 } from './runMetrics';
@@ -191,5 +193,80 @@ describe('runMetrics', () => {
     expect(rollups[0]!.elapsedSeconds).toBeNull();
     expect(rollups[0]!.rowsPerSec).toBeNull();
     expect(rollups[0]!.mbPerSec).toBeNull();
+  });
+
+  it('separates static rollup aggregation from live clock evaluation with identical results to buildTableRollups', () => {
+    const partitions: RunPartition[] = [
+      makePartition({
+        id: 's-1',
+        partition_id: 'orders-0',
+        table_schema: 'public',
+        table_name: 'orders',
+        status: 'completed',
+        started_at: '2026-12-23T10:00:00Z',
+        finished_at: '2026-12-23T10:01:00Z',
+        write_manifest: {
+          partition_id: 'orders-0',
+          rows_in: 600_000,
+          rows_out: 600_000,
+          bytes_written: 60 * 1024 * 1024,
+          artifact_ids: ['a1'],
+        },
+      }),
+      makePartition({
+        id: 's-2',
+        partition_id: 'cust-0',
+        table_schema: 'public',
+        table_name: 'customers',
+        status: 'leased',
+        lease_owner: 'worker-01',
+        started_at: '2026-12-23T10:01:30Z',
+        finished_at: null,
+        write_manifest: {
+          partition_id: 'cust-0',
+          rows_in: 30_000,
+          rows_out: 30_000,
+          bytes_written: 30 * 1024 * 1024,
+          artifact_ids: ['c1'],
+        },
+      }),
+      makePartition({
+        id: 's-3',
+        partition_id: 'cust-1',
+        table_schema: 'public',
+        table_name: 'customers',
+        status: 'pending',
+        next_attempt_at: '2026-12-23T10:02:20Z',
+        started_at: null,
+        finished_at: null,
+      }),
+    ];
+
+    const staticRollups = buildStaticTableRollups(partitions);
+    expect(staticRollups.map((r) => r.tableKey)).toEqual(['public.customers', 'public.orders']);
+    expect(staticRollups[0]!.allTerminal).toBe(false);
+    expect(staticRollups[0]!.hasRetryingPartitions).toBe(true);
+    expect(staticRollups[1]!.allTerminal).toBe(true);
+    expect(staticRollups[1]!.hasRetryingPartitions).toBe(false);
+
+    const t1 = Date.parse('2026-12-23T10:02:00Z');
+    const t2 = Date.parse('2026-12-23T10:02:05Z');
+
+    // Terminal table metrics do not depend on nowMs.
+    expect(evaluateTableRollupMetrics(staticRollups[1]!, t1)).toEqual(
+      evaluateTableRollupMetrics(staticRollups[1]!, t2),
+    );
+    expect(evaluateTableRollupMetrics(staticRollups[1]!, t1).elapsedSeconds).toBe(60);
+
+    // Active table metrics advance with nowMs and match buildTableRollups.
+    const activeT1 = evaluateTableRollupMetrics(staticRollups[0]!, t1);
+    const activeT2 = evaluateTableRollupMetrics(staticRollups[0]!, t2);
+    expect(activeT1.elapsedSeconds).toBe(30);
+    expect(activeT2.elapsedSeconds).toBe(35);
+
+    const fullAtT2 = buildTableRollups(partitions, t2);
+    expect(fullAtT2[0]!.elapsedSeconds).toBe(activeT2.elapsedSeconds);
+    expect(fullAtT2[0]!.rowsPerSec).toBe(activeT2.rowsPerSec);
+    expect(fullAtT2[0]!.mbPerSec).toBe(activeT2.mbPerSec);
   });
 });
