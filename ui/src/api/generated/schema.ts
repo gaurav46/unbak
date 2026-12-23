@@ -123,6 +123,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/logout-all": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Revoke all active interactive sessions owned by the caller except the current bearer token while preserving personal API tokens, and record an auth.sessions_revoked_other audit event */
+        post: operations["logoutOtherSessions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/auth/me": {
         parameters: {
             query?: never;
@@ -135,6 +152,40 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List active interactive sessions owned by the authenticated user (excluding personal API tokens; raw tokens and hashes are never returned) */
+        get: operations["listSessions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/sessions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke a single active interactive session owned by the authenticated user without affecting other sessions or personal API tokens, and record an auth.session_revoked audit event */
+        delete: operations["revokeSession"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1888,6 +1939,22 @@ export interface components {
         AbortRunRequest: {
             reason: string;
         };
+        ActiveSessionSummary: {
+            /** @description Sanitized client IP address recorded at sign-in, if available */
+            client_ip: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** @description Sanitized browser/device summary derived from the User-Agent header */
+            device: string;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uuid */
+            id: string;
+            /** @description True when this session corresponds to the caller's current bearer token */
+            is_current: boolean;
+            /** Format: date-time */
+            last_seen_at: string;
+        };
         AffectedPolicyRef: {
             /** Format: uuid */
             policy_id: string;
@@ -2106,11 +2173,16 @@ export interface components {
         ClonePipelineRequest: {
             /** Format: uuid */
             connection_id?: string;
+            destination_namespace_format?: string | null;
+            destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
+            destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
             name: string;
             /** Format: uuid */
             policy_id?: string;
             policy_version?: number;
+            pre_run_freshness_check_enabled?: boolean;
+            pre_run_freshness_limit_secs?: number;
             schedule_cron?: string | null;
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;
@@ -2297,12 +2369,17 @@ export interface components {
         CreatePipelineRequest: {
             /** Format: uuid */
             connection_id: string;
+            destination_namespace_format?: string | null;
+            destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
+            destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
             name: string;
             /** Format: uuid */
             policy_id: string;
             policy_version: number;
             post_job_scripts?: components["schemas"]["PostJobScriptInput"][];
+            pre_run_freshness_check_enabled?: boolean;
+            pre_run_freshness_limit_secs?: number;
             retry_backoff_multiplier?: number;
             retry_initial_delay_secs?: number;
             retry_max_attempts?: number;
@@ -2417,6 +2494,8 @@ export interface components {
             /** Format: uuid */
             user_id: string;
         };
+        /** @enum {string} */
+        DestinationNamespaceMode: "destination_defined" | "source_defined" | "custom";
         DiscoveryJob: {
             /** Format: uuid */
             connection_id: string;
@@ -2439,9 +2518,12 @@ export interface components {
             status: components["schemas"]["DiscoveryJobStatus"];
             suggestions_registered: number;
             tables_discovered: number;
+            trigger_source: components["schemas"]["DiscoveryJobTrigger"];
         };
         /** @enum {string} */
         DiscoveryJobStatus: "pending" | "leased" | "completed" | "failed" | "cancelled";
+        /** @enum {string} */
+        DiscoveryJobTrigger: "manual" | "scheduler";
         DocEntry: {
             description: string;
             /** Format: uuid */
@@ -2568,6 +2650,9 @@ export interface components {
             wrapped_ssh_tunnel_secret?: {
                 [key: string]: unknown;
             } | null;
+            wrapped_tls_secret?: {
+                [key: string]: unknown;
+            } | null;
         };
         LeasedWork: {
             /** @enum {string} */
@@ -2623,6 +2708,9 @@ export interface components {
             token_signature_algorithm: string;
             token_type: string;
             user: components["schemas"]["UserProfile"];
+        };
+        LogoutOtherSessionsResponse: {
+            revoked_count: number;
         };
         LogoutResponse: {
             logged_out: boolean;
@@ -2718,6 +2806,9 @@ export interface components {
             created_at: string;
             /** Format: uuid */
             created_by: string;
+            destination_namespace_format?: string | null;
+            destination_namespace_mode: components["schemas"]["DestinationNamespaceMode"];
+            destination_table_prefix?: string | null;
             drift_policy: components["schemas"]["DriftPolicy"];
             failure_auto_disable_count?: number | null;
             failure_auto_disable_window_hours: number;
@@ -2735,9 +2826,17 @@ export interface components {
             /** Format: date-time */
             next_run_at?: string | null;
             /** Format: uuid */
+            pending_freshness_discovery_job_id?: string | null;
+            /** Format: date-time */
+            pending_freshness_scheduled_for?: string | null;
+            /** Format: date-time */
+            pending_freshness_snapshot_at?: string | null;
+            /** Format: uuid */
             policy_id: string;
             policy_version: number;
             post_job_scripts: components["schemas"]["PostJobScript"][];
+            pre_run_freshness_check_enabled: boolean;
+            pre_run_freshness_limit_secs: number;
             retry_backoff_multiplier: number;
             retry_initial_delay_secs: number;
             retry_max_attempts: number;
@@ -2884,14 +2983,17 @@ export interface components {
             total_source_rows: number | null;
             wave_count: number;
         };
+        PolicySubsetTarget: {
+            root_predicate?: string | null;
+            sample_percent: number;
+            target_schema: string;
+            target_table: string;
+        };
         PolicySubsettingConfig: {
             cycle_break_edges?: components["schemas"]["PolicyCycleBreakEdge"][];
             lookup_mode?: components["schemas"]["LookupTableMode"];
-            root_predicate?: string | null;
-            sample_percent: number;
             seed_ref: string;
-            target_schema: string;
-            target_table: string;
+            targets: components["schemas"]["PolicySubsetTarget"][];
             virtual_foreign_keys?: components["schemas"]["PolicyVirtualForeignKey"][];
         };
         PolicyTableRule: {
@@ -3208,6 +3310,11 @@ export interface components {
             revoked_at: string;
             status: components["schemas"]["ApiTokenStatus"];
         };
+        RevokeSessionResponse: {
+            /** Format: uuid */
+            id: string;
+            revoked: boolean;
+        };
         RevokeSessionsResponse: {
             revoked_count: number;
             /** Format: uuid */
@@ -3256,6 +3363,10 @@ export interface components {
             bytes_written: number;
             commit_id?: string | null;
             data_committed: boolean;
+            destination_namespace_format?: string | null;
+            destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"] | null;
+            destination_table_prefix?: string | null;
+            destination_targets: components["schemas"]["RunDestinationTarget"][];
             /** Format: date-time */
             finished_at?: string | null;
             /** Format: uuid */
@@ -3283,6 +3394,12 @@ export interface components {
             status: components["schemas"]["RunStatus"];
             /** Format: uuid */
             triggered_by: string;
+        };
+        RunDestinationTarget: {
+            destination_namespace: string;
+            destination_table: string;
+            source_schema: string;
+            source_table: string;
         };
         RunListResponse: {
             has_more: boolean;
@@ -3472,7 +3589,7 @@ export interface components {
         /** @enum {string} */
         SubsetEstimateProvenance: "catalog_heuristic" | "run_calibrated";
         /** @enum {string} */
-        SubsetEstimateRole: "root" | "downstream" | "upstream_lookup" | "full" | "truncate";
+        SubsetEstimateRole: "root" | "downstream" | "upstream_lookup" | "full" | "truncate" | "preserve_destination";
         /** @enum {string} */
         SuggestionStatus: "pending" | "accepted" | "rejected" | "overridden";
         SystemStatusResponse: {
@@ -3486,7 +3603,7 @@ export interface components {
             storage_mode: string;
         };
         /** @enum {string} */
-        TableMode: "de_identify" | "truncate";
+        TableMode: "de_identify" | "truncate" | "preserve_destination";
         TablePrivacySummary: {
             at_risk_column_names: string[];
             at_risk_columns: number;
@@ -3608,12 +3725,17 @@ export interface components {
         UpdatePipelineRequest: {
             /** Format: uuid */
             connection_id?: string;
+            destination_namespace_format?: string | null;
+            destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
+            destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
             name?: string;
             /** Format: uuid */
             policy_id?: string;
             policy_version?: number;
             post_job_scripts?: components["schemas"]["PostJobScriptInput"][];
+            pre_run_freshness_check_enabled?: boolean;
+            pre_run_freshness_limit_secs?: number;
             retry_backoff_multiplier?: number;
             retry_initial_delay_secs?: number;
             retry_max_attempts?: number;
@@ -4368,6 +4490,78 @@ export interface operations {
             };
         };
     };
+    logoutOtherSessions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LogoutOtherSessionsResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     getMe: {
         parameters: {
             query?: never;
@@ -4384,6 +4578,153 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    listSessions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActiveSessionSummary"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    revokeSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RevokeSessionResponse"];
                 };
             };
             /** @description Unauthorized */

@@ -380,13 +380,10 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     for rolling upgrades.
   - **Probe secret hardening (ADR 0008):** only secrets whose `purpose` is in
     `ALLOWED_CREDENTIAL_SECRET_PURPOSES` (`connection_credential`, `sink_credential`,
-    `backup_cert`, `connection_auth`, `ssh_tunnel_credential`) may be attached to connections,
-    sinks, or probes (blocking de-identification and signing keys), and
-    `is_allowed_credential_secret_purpose_for_target` narrows that further per target
-    (`backup_cert` only on `mssql-bak` source connections; `sink_credential` only on target sinks;
-    `ssh_tunnel_credential` only for `ssh_tunnel_secret_id` on `postgres` connections and
-    `clickhouse` sinks; `connection_credential` and `connection_auth` on both). Attaching a secret
-    to a draft probe
+    `backup_cert`, `connection_auth`, `ssh_tunnel_credential`, `tls_client_cert`) may be attached to
+    connections, sinks, or probe jobs (`tls_client_cert` is valid only for PostgreSQL mTLS client
+    authentication; `ssh_tunnel_credential` is valid only for SSH bastion tunneling; `smtp_credential`
+    is valid only for workspace SMTP relay settings; `notify_signing` is valid only for notification channels).
     (`POST /api/connections/test`, `POST /api/sinks/test`) requires `keys:manage` unless the secret
     is already bound to a saved connection or sink with the same kind and canonical target endpoint
     (`extract_secret_target_binding`), and connection/sink updates that alter target-directing

@@ -177,6 +177,7 @@ interface PolicyColumnGridProps {
   someVisibleSelected: boolean;
   onToggleSelectAllVisible: () => void;
   editable: boolean;
+  parametersDisabled?: boolean;
   environment: PolicyEnvironment;
   canPreview: boolean;
   presetsById: ReadonlyMap<string, TransformPresetRecord>;
@@ -226,6 +227,7 @@ export function PolicyColumnGrid({
   someVisibleSelected,
   onToggleSelectAllVisible,
   editable,
+  parametersDisabled = false,
   environment,
   canPreview,
   presetsById,
@@ -535,9 +537,10 @@ export function PolicyColumnGrid({
                             type="button"
                             aria-label={`Configure parameters for ${ariaLabelName}: ${paramsSummary}`}
                             aria-pressed={isConfiguring}
+                            disabled={parametersDisabled}
                             title={paramsSummary}
                             onClick={(e) => onConfigureColumn?.(tKey, name, e.currentTarget)}
-                            className={`inline-flex max-w-full items-center truncate rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                            className={`inline-flex max-w-full items-center truncate rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                               isConfiguring
                                 ? 'border-primary bg-indigo-100 text-indigo-950'
                                 : 'border-outline bg-slate-100 text-slate-700 hover:border-primary hover:bg-indigo-50 hover:text-indigo-900'

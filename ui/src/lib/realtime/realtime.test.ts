@@ -1010,11 +1010,12 @@ describe('canUserReceiveEvent RBAC parity', () => {
     expect(canUserReceiveEvent(adminPerms, pqcEvent)).toBe(true);
   });
 
-  it('invalidates personal API tokens cache on user_sessions_revoked events', () => {
+  it('invalidates personal API tokens and active sessions caches on user_sessions_revoked events', () => {
     const targets = resolveRealtimeInvalidations(
       makeEvent({ kind: 'user_sessions_revoked', screen: 'users', resource_kind: 'user' }),
     );
     expect(targets.map((t) => t.filter.queryKey)).toContainEqual(['auth', 'tokens']);
+    expect(targets.map((t) => t.filter.queryKey)).toContainEqual(['auth', 'sessions']);
   });
 
   it('gates notification realtime events on notifications:manage and resolves channel/delivery invalidations', () => {

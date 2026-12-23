@@ -458,6 +458,7 @@ mod tests {
             table: TableId::new("dbo", "patients"),
             arrow_schema: Arc::new(Schema::new(fields)),
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
 
         let raw = mapper
@@ -573,6 +574,7 @@ mod tests {
             table: TableId::new("dbo", "empty"),
             arrow_schema: Arc::new(Schema::empty()),
             primary_key: vec![],
+            destination_naming: None,
         };
         assert!(mapper.build_iceberg_schema(&empty, WriteMode::Raw).is_err());
 
@@ -584,6 +586,7 @@ mod tests {
                 LogicalType::Int64.to_arrow_field("id", true).expect("id2"),
             ])),
             primary_key: vec![],
+            destination_naming: None,
         };
         assert!(
             mapper
@@ -598,6 +601,7 @@ mod tests {
                 LogicalType::Int64.to_arrow_field("id", false).expect("id"),
             ])),
             primary_key: vec!["missing_pk".to_owned()],
+            destination_naming: None,
         };
         assert!(matches!(
             mapper.build_iceberg_schema(&unknown_pk, WriteMode::Raw),
@@ -614,6 +618,7 @@ mod tests {
                 LogicalType::Int64.to_arrow_field("id", false).expect("id"),
             ])),
             primary_key: vec!["id".to_owned(), "id".to_owned()],
+            destination_naming: None,
         };
         assert!(
             mapper
@@ -628,6 +633,7 @@ mod tests {
                 LogicalType::Int64.to_arrow_field("id", true).expect("id"),
             ])),
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
         let built = mapper
             .build_iceberg_schema(&nullable_pk, WriteMode::Lake)

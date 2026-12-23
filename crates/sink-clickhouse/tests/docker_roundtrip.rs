@@ -325,6 +325,7 @@ async fn smoke_clickhouse_native_roundtrip() {
         table: target_table.clone(),
         arrow_schema: Arc::clone(&arrow_schema),
         primary_key: vec!["id".to_owned()],
+        destination_naming: None,
     };
 
     let sink = ClickHouseSink::new(
