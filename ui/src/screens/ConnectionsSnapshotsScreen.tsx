@@ -19,6 +19,8 @@ import {
   Loader2,
   RefreshCw,
   Server,
+  Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
 import { apiCall, errorMessage } from '../api/client';
@@ -31,11 +33,13 @@ import {
   useCreateSink,
   useCredentialKeys,
   useDeleteConnection,
+  useDeleteSampleDataset,
   useDeleteSink,
   useDiscoveryJobs,
   useKeys,
   usePipelines,
   usePolicies,
+  useSeedSampleDataset,
   useSinks,
   useSnapshots,
   useSystemStatus,
@@ -63,6 +67,7 @@ import {
   validateAndBuildSinkPayload,
 } from '../components/ConnectorFormFields';
 import { ConnectorResourceSection } from '../components/ConnectorResourceSection';
+import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
 import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
@@ -72,6 +77,7 @@ import { ActionButton, OutlinedButton } from '../components/FormControls';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { StageHandoffBar } from '../components/StageHandoffBar';
+import { SampleBadge } from '../components/StatusBadge';
 import { StepStatusIndicator } from '../components/StepStatusIndicator';
 import { useConnectorResourceCrud } from '../components/useConnectorResourceCrud';
 import { useSession } from '../context/SessionContext';
@@ -146,6 +152,10 @@ export function ConnectionsSnapshotsScreen({
   const testSink = useTestSink();
   const testSinkById = useTestSinkById();
 
+  const seedSampleDataset = useSeedSampleDataset();
+  const deleteSampleDataset = useDeleteSampleDataset();
+  const [sampleActionError, setSampleActionError] = useState<string | null>(null);
+
   const connections = useMemo(
     () => connectionsQuery.data ?? overviewQuery.data?.map((entry) => entry.connection) ?? [],
     [connectionsQuery.data, overviewQuery.data],
@@ -185,6 +195,24 @@ export function ConnectionsSnapshotsScreen({
 
   const hasConnections = connections.length > 0;
   const hasSinks = sinks.length > 0;
+  const hasSampleData =
+    connections.some((conn) => conn.is_sample === true) ||
+    sinks.some((sink) => sink.is_sample === true);
+  const isSampleBusy = seedSampleDataset.isPending || deleteSampleDataset.isPending;
+
+  const handleLoadSampleDataset = () => {
+    setSampleActionError(null);
+    seedSampleDataset.mutate(undefined, {
+      onError: (err) => setSampleActionError(errorMessage(err)),
+    });
+  };
+
+  const handleRemoveSampleDataset = () => {
+    setSampleActionError(null);
+    deleteSampleDataset.mutate(undefined, {
+      onError: (err) => setSampleActionError(errorMessage(err)),
+    });
+  };
   const hasSnapshots = snapshotQueries.some((q) => (q.data?.length ?? 0) > 0);
   const hasPolicies = policies.length > 0;
   const hasPipelines = pipelines.length > 0;
@@ -312,6 +340,7 @@ export function ConnectionsSnapshotsScreen({
         kind: built.kind,
         config: built.config,
         secret_id: built.secret_id,
+        ssh_tunnel_secret_id: built.ssh_tunnel_secret_id,
       };
       return {
         create: payload,
@@ -320,6 +349,7 @@ export function ConnectionsSnapshotsScreen({
           kind: built.kind,
           config: built.config,
           secret_id: built.secret_id,
+          ssh_tunnel_secret_id: built.ssh_tunnel_secret_id,
         },
       };
     },
@@ -352,6 +382,7 @@ export function ConnectionsSnapshotsScreen({
         config: built.config,
         object_store_url: built.object_store_url,
         secret_id: built.secret_id,
+        ssh_tunnel_secret_id: built.ssh_tunnel_secret_id,
       };
       return {
         create: payload,
@@ -361,6 +392,7 @@ export function ConnectionsSnapshotsScreen({
           config: built.config,
           object_store_url: built.object_store_url,
           secret_id: built.secret_id,
+          ssh_tunnel_secret_id: built.ssh_tunnel_secret_id,
         },
       };
     },
@@ -449,8 +481,22 @@ export function ConnectionsSnapshotsScreen({
 
   // Shared inline "+ New Secret" dialog target
   const [secretDialogTarget, setSecretDialogTarget] = useState<
-    'add-connection' | 'edit-connection' | 'add-sink' | 'edit-sink' | null
+    | 'add-connection'
+    | 'edit-connection'
+    | 'add-connection-ssh'
+    | 'edit-connection-ssh'
+    | 'add-sink'
+    | 'edit-sink'
+    | 'add-sink-ssh'
+    | 'edit-sink-ssh'
+    | null
   >(null);
+
+  const isSshSecretDialog =
+    secretDialogTarget === 'add-connection-ssh' ||
+    secretDialogTarget === 'edit-connection-ssh' ||
+    secretDialogTarget === 'add-sink-ssh' ||
+    secretDialogTarget === 'edit-sink-ssh';
 
   const secretDialogAllowedPurposes = (() => {
     switch (secretDialogTarget) {
@@ -462,6 +508,11 @@ export function ConnectionsSnapshotsScreen({
         return creatableConnectorSecretPurposes('sink', sinkCrud.addForm.kind);
       case 'edit-sink':
         return creatableConnectorSecretPurposes('sink', sinkCrud.editForm.kind);
+      case 'add-connection-ssh':
+      case 'edit-connection-ssh':
+      case 'add-sink-ssh':
+      case 'edit-sink-ssh':
+        return ['ssh_tunnel_credential'] as const;
       case null:
         return creatableConnectorSecretPurposes('connection', '');
     }
@@ -517,6 +568,9 @@ export function ConnectionsSnapshotsScreen({
 
   const handleOnboardingAction = (action: OnboardingStepAction) => {
     switch (action.kind) {
+      case 'load-sample-dataset':
+        handleLoadSampleDataset();
+        break;
       case 'add-source':
         connCrud.setShowForm(true);
         break;
@@ -598,6 +652,14 @@ export function ConnectionsSnapshotsScreen({
             : undefined
         }
       />
+      <WorkerOfflineBanner
+        workflowContext="connection tests and snapshot discovery scans"
+        onOpenSystemStatus={
+          onNavigate
+            ? () => onNavigate({ screen: 'security', params: { tab: 'system' } })
+            : undefined
+        }
+      />
       {!canRegister && (
         <PermissionNotice title="Read-only connections view" badge="View only">
           Registering, editing, testing, deleting, and scanning sources or sinks requires the
@@ -609,7 +671,7 @@ export function ConnectionsSnapshotsScreen({
           aria-labelledby="getting-started-heading"
           className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
         >
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-baseline gap-2.5">
               <h2 id="getting-started-heading" className="text-sm font-semibold text-slate-900">
                 Getting Started
@@ -618,15 +680,57 @@ export function ConnectionsSnapshotsScreen({
                 {onboarding.completedCount} of {onboarding.totalCount} complete
               </span>
             </div>
-            <button
-              type="button"
-              aria-label="Dismiss Getting Started"
-              onClick={handleDismissOnboarding}
-              className="rounded-md p-1 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700"
-            >
-              <X className="h-4 w-4" aria-hidden="true" />
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {canRegister ? (
+                <>
+                  {hasSampleData && (
+                    <ActionButton
+                      tone="outlined"
+                      disabled={isSampleBusy}
+                      pending={deleteSampleDataset.isPending}
+                      pendingLabel="Removing…"
+                      onClick={handleRemoveSampleDataset}
+                      icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                      className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                    >
+                      Remove Sample Data
+                    </ActionButton>
+                  )}
+                  <ActionButton
+                    tone="primary"
+                    disabled={isSampleBusy}
+                    pending={seedSampleDataset.isPending}
+                    pendingLabel="Loading…"
+                    onClick={handleLoadSampleDataset}
+                    icon={<Sparkles className="h-3.5 w-3.5" aria-hidden="true" />}
+                    className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                  >
+                    {hasSampleData ? 'Reload Sample Dataset' : 'Load Sample Dataset'}
+                  </ActionButton>
+                </>
+              ) : (
+                <span className="text-[11px] text-slate-500">
+                  {formatRbacRequirement('connections:manage', 'load or remove sample data')}
+                </span>
+              )}
+              <button
+                type="button"
+                aria-label="Dismiss Getting Started"
+                onClick={handleDismissOnboarding}
+                className="rounded-md p-1 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
           </div>
+          {sampleActionError && (
+            <div
+              role="alert"
+              className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+            >
+              {sampleActionError}
+            </div>
+          )}
           {isEphemeralStorage && (
             <div
               data-testid="getting-started-ephemeral-note"
@@ -758,6 +862,19 @@ export function ConnectionsSnapshotsScreen({
             readOnlyDescription: 'No source connections have been registered yet.',
             actionLabel: 'Register First Source',
             actionVariant: 'primary',
+            secondaryAction: (
+              <ActionButton
+                tone="outlined"
+                disabled={isSampleBusy}
+                pending={seedSampleDataset.isPending}
+                pendingLabel="Loading…"
+                onClick={handleLoadSampleDataset}
+                icon={<Sparkles className="h-3.5 w-3.5" aria-hidden="true" />}
+                className="rounded-full px-4 py-2 text-xs font-semibold"
+              >
+                Load Sample Dataset
+              </ActionButton>
+            ),
           }}
           items={connections}
           isLoading={connectionsLoading}
@@ -768,7 +885,14 @@ export function ConnectionsSnapshotsScreen({
           keysById={keysById}
           crud={connCrud}
           selectedItemId={selectedConnectionId}
-          renderFields={({ idPrefix, value, onChange, fieldErrors, onCreateSecret }) => (
+          renderFields={({
+            idPrefix,
+            value,
+            onChange,
+            fieldErrors,
+            onCreateSecret,
+            onCreateSshTunnelSecret,
+          }) => (
             <ConnectionStructuredFields
               idPrefix={idPrefix}
               value={value}
@@ -778,6 +902,7 @@ export function ConnectionsSnapshotsScreen({
               canManageKeys={canManageKeys}
               keys={connectorKeys}
               onCreateSecret={onCreateSecret}
+              onCreateSshTunnelSecret={onCreateSshTunnelSecret}
             />
           )}
           onRequestDelete={(conn) => {
@@ -786,6 +911,9 @@ export function ConnectionsSnapshotsScreen({
           }}
           onCreateSecret={(mode) =>
             setSecretDialogTarget(mode === 'add' ? 'add-connection' : 'edit-connection')
+          }
+          onCreateSshTunnelSecret={(mode) =>
+            setSecretDialogTarget(mode === 'add' ? 'add-connection-ssh' : 'edit-connection-ssh')
           }
         />
 
@@ -822,7 +950,14 @@ export function ConnectionsSnapshotsScreen({
           canRegister={canRegister}
           keysById={keysById}
           crud={sinkCrud}
-          renderFields={({ idPrefix, value, onChange, fieldErrors, onCreateSecret }) => (
+          renderFields={({
+            idPrefix,
+            value,
+            onChange,
+            fieldErrors,
+            onCreateSecret,
+            onCreateSshTunnelSecret,
+          }) => (
             <SinkStructuredFields
               idPrefix={idPrefix}
               value={value}
@@ -832,6 +967,7 @@ export function ConnectionsSnapshotsScreen({
               canManageKeys={canManageKeys}
               keys={connectorKeys}
               onCreateSecret={onCreateSecret}
+              onCreateSshTunnelSecret={onCreateSshTunnelSecret}
             />
           )}
           renderRowExtra={(sink) =>
@@ -847,6 +983,9 @@ export function ConnectionsSnapshotsScreen({
           }}
           onCreateSecret={(mode) =>
             setSecretDialogTarget(mode === 'add' ? 'add-sink' : 'edit-sink')
+          }
+          onCreateSshTunnelSecret={(mode) =>
+            setSecretDialogTarget(mode === 'add' ? 'add-sink-ssh' : 'edit-sink-ssh')
           }
         />
       </div>
@@ -934,19 +1073,27 @@ export function ConnectionsSnapshotsScreen({
 
       <CreateSecretDialog
         open={secretDialogTarget !== null}
-        defaultPurpose="connection_credential"
+        defaultPurpose={isSshSecretDialog ? 'ssh_tunnel_credential' : 'connection_credential'}
         allowedPurposes={secretDialogAllowedPurposes}
-        title="New Credential Secret"
+        title={isSshSecretDialog ? 'New SSH Tunnel Secret' : 'New Credential Secret'}
         onClose={() => setSecretDialogTarget(null)}
         onCreated={(created) => {
           if (secretDialogTarget === 'add-connection') {
             connCrud.setAddSecretId(created.id);
           } else if (secretDialogTarget === 'edit-connection') {
             connCrud.setEditSecretId(created.id);
+          } else if (secretDialogTarget === 'add-connection-ssh') {
+            connCrud.setAddSshTunnelSecretId(created.id);
+          } else if (secretDialogTarget === 'edit-connection-ssh') {
+            connCrud.setEditSshTunnelSecretId(created.id);
           } else if (secretDialogTarget === 'add-sink') {
             sinkCrud.setAddSecretId(created.id);
           } else if (secretDialogTarget === 'edit-sink') {
             sinkCrud.setEditSecretId(created.id);
+          } else if (secretDialogTarget === 'add-sink-ssh') {
+            sinkCrud.setAddSshTunnelSecretId(created.id);
+          } else if (secretDialogTarget === 'edit-sink-ssh') {
+            sinkCrud.setEditSshTunnelSecretId(created.id);
           }
           setSecretDialogTarget(null);
         }}
@@ -1309,11 +1456,12 @@ function ConnectionSnapshots({
   return (
     <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4">
       <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
           <Database className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
           <h3 ref={headingRef} tabIndex={-1} className="text-sm font-semibold text-slate-900">
             {connection.name}
           </h3>
+          {connection.is_sample && <SampleBadge />}
           <span className="text-xs text-slate-500">
             ({snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'})
           </span>
@@ -1333,8 +1481,12 @@ function ConnectionSnapshots({
           <ActionButton
             ref={scanTriggerRef}
             data-scan-trigger="true"
-            disabled={!canScan}
-            disabledReason="Scanning sources requires the Operator or Admin role."
+            disabled={!canScan || connection.is_sample === true}
+            disabledReason={
+              connection.is_sample === true
+                ? 'Sample dataset snapshots are pre-populated locally and do not run worker discovery.'
+                : 'Scanning sources requires the Operator or Admin role.'
+            }
             pending={isActiveJob || triggerDiscovery.isPending}
             pendingLabel="Scanning…"
             onClick={() => triggerDiscovery.mutate()}

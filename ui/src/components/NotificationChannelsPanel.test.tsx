@@ -759,4 +759,159 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     expect(toggleBtn).not.toHaveAttribute('aria-controls');
     expect(toggleBtn).toHaveFocus();
   });
+
+  it('displays workspace SMTP relay status, updates settings with inline smtp_credential secret, and supports Clear SMTP', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
+    expect(await within(smtpRegion).findByText(/^configured$/i)).toBeInTheDocument();
+    expect(
+      within(smtpRegion).getByText(
+        /smtp\.corp\.example\.com:587 \(STARTTLS\) · alerts@unbak\.example\.com/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Open Configure SMTP modal
+    await user.click(within(smtpRegion).getByRole('button', { name: /configure smtp/i }));
+    const modal = await screen.findByRole('dialog', { name: /configure workspace smtp relay/i });
+
+    const hostInput = within(modal).getByLabelText(/smtp host/i);
+    const portInput = within(modal).getByLabelText(/^port$/i);
+    const tlsSelect = within(modal).getByLabelText(/tls mode/i);
+    const fromInput = within(modal).getByLabelText(/from address/i);
+
+    await user.clear(hostInput);
+    await user.type(hostInput, 'relay.internal.example.com');
+    await user.clear(portInput);
+    await user.type(portInput, '465');
+    await user.selectOptions(tlsSelect, 'tls');
+    await user.clear(fromInput);
+    await user.type(fromInput, 'governance@unbak.example.com');
+
+    // Create an inline smtp_credential secret and verify it is preselected
+    await user.click(within(modal).getByRole('button', { name: /\+ new secret/i }));
+    const secretDialog = await screen.findByRole('dialog', {
+      name: /new smtp relay credential secret/i,
+    });
+    expect(within(secretDialog).getByLabelText(/^purpose$/i)).toHaveValue('smtp_credential');
+    await user.type(within(secretDialog).getByLabelText(/secret name/i), 'smtp-relay-prod-pass');
+    await user.type(within(secretDialog).getByLabelText(/secret value/i), 'super-secret-smtp-pass');
+    await user.click(within(secretDialog).getByRole('button', { name: /save secret/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /new smtp relay credential secret/i }),
+      ).not.toBeInTheDocument();
+    });
+    const smtpSecretSelect = within(modal).getByLabelText(/password secret/i);
+    await waitFor(() => {
+      const createdOpt = within(smtpSecretSelect).getByRole<HTMLOptionElement>('option', {
+        name: /smtp-relay-prod-pass/i,
+      });
+      expect(smtpSecretSelect).toHaveValue(createdOpt.value);
+    });
+
+    await user.click(within(modal).getByRole('button', { name: /save smtp settings/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /configure workspace smtp relay/i }),
+      ).not.toBeInTheDocument();
+    });
+
+    expect(
+      await within(smtpRegion).findByText(
+        /relay\.internal\.example\.com:465 \(TLS\) · governance@unbak\.example\.com/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Reopen modal and Clear SMTP
+    await user.click(within(smtpRegion).getByRole('button', { name: /configure smtp/i }));
+    const clearModal = await screen.findByRole('dialog', {
+      name: /configure workspace smtp relay/i,
+    });
+    await user.click(within(clearModal).getByRole('button', { name: /clear smtp/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /configure workspace smtp relay/i }),
+      ).not.toBeInTheDocument();
+    });
+
+    expect(await within(smtpRegion).findByText(/^not configured$/i)).toBeInTheDocument();
+  });
+
+  it('creates an email channel with recipient chips, validates RFC 5322 addresses, and sends an SMTP test delivery', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    const deliveriesRegion = screen.getByRole('region', {
+      name: /^recent notification deliveries$/i,
+    });
+
+    // Seeded email channel and 250 OK delivery are displayed
+    expect(await within(channelsRegion).findByText('On-Call Data Ops Email')).toBeInTheDocument();
+    expect(
+      within(channelsRegion).getByText('data-oncall@example.com, sre-alerts@example.com'),
+    ).toBeInTheDocument();
+    expect(await within(deliveriesRegion).findByText('250 OK')).toBeInTheDocument();
+
+    // Switch Target type to Email in New Alert Channel form
+    const formRegion = screen.getByRole('region', { name: /new alert channel/i });
+    await user.click(within(formRegion).getByRole('button', { name: /^email$/i }));
+    expect(within(formRegion).getByRole('button', { name: /^email$/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(within(formRegion).queryByLabelText(/endpoint url/i)).not.toBeInTheDocument();
+
+    await user.type(within(formRegion).getByLabelText(/^name$/i), 'Compliance Email Digest');
+
+    // Invalid recipient is rejected with validation feedback
+    const recipientsInput = within(formRegion).getByLabelText(/^recipients$/i);
+    await user.type(recipientsInput, 'not-an-email{Enter}');
+    expect(
+      await within(formRegion).findByText(/is not a valid email address/i),
+    ).toBeInTheDocument();
+
+    // Add valid recipients via Enter and comma, and test chip removal
+    await user.clear(recipientsInput);
+    await user.type(recipientsInput, 'secops@example.com{Enter}');
+    await user.type(recipientsInput, 'temp@example.com,compliance@example.com{Enter}');
+
+    expect(within(formRegion).getByText('secops@example.com')).toBeInTheDocument();
+    expect(within(formRegion).getByText('temp@example.com')).toBeInTheDocument();
+    expect(within(formRegion).getByText('compliance@example.com')).toBeInTheDocument();
+
+    await user.click(within(formRegion).getByRole('button', { name: /remove temp@example\.com/i }));
+    expect(within(formRegion).queryByText('temp@example.com')).not.toBeInTheDocument();
+
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+    expect(
+      await within(formRegion).findByText(/saved alert channel "compliance email digest"/i),
+    ).toBeInTheDocument();
+
+    const newCardHeading = await within(channelsRegion).findByText('Compliance Email Digest');
+    const newCard = newCardHeading.closest('li')!;
+    expect(within(newCard).getByText('Email')).toBeInTheDocument();
+    expect(
+      within(newCard).getByText('secops@example.com, compliance@example.com'),
+    ).toBeInTheDocument();
+
+    // Send test on the new email channel -> SMTP 250 feedback
+    await user.click(
+      within(newCard).getByRole('button', { name: /^send test for compliance email digest$/i }),
+    );
+    expect(
+      await within(channelsRegion).findByText(
+        /test notification delivered to "compliance email digest" \(smtp 250\)/i,
+      ),
+    ).toBeInTheDocument();
+  });
 });
