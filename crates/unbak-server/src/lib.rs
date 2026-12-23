@@ -63,15 +63,16 @@ pub use store::{
     AuditListParams, AuditSortOrder, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
     DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
     MAX_AUDIT_PAGE_LIMIT, MAX_ERROR_DETAIL_CHARS, MAX_RUNS_PAGE_LIMIT,
-    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser,
-    RunListParams, SecretTargetBinding, allowed_credential_secret_purposes_for_target,
-    extract_secret_target_binding, has_full_admin_permissions, hash_policy_definition,
-    is_allowed_credential_secret_purpose, is_allowed_credential_secret_purpose_for_target,
-    is_allowed_webhook_secret_purpose, is_valid_object_store_bucket,
-    reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_error_detail,
-    target_endpoint_changed, validate_connection_config, validate_object_store_url,
-    validate_password_strength, validate_policy_definition,
+    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewUser, RunListParams, SecretTargetBinding,
+    allowed_credential_secret_purposes_for_target, extract_secret_target_binding,
+    has_full_admin_permissions, hash_policy_definition, is_allowed_credential_secret_purpose,
+    is_allowed_credential_secret_purpose_for_target, is_allowed_webhook_secret_purpose,
+    is_valid_object_store_bucket, reject_credential_keys_in_config, render_duckdb_views_sql,
+    sanitize_error_detail, target_endpoint_changed, validate_connection_config,
+    validate_object_store_url, validate_password_strength, validate_policy_definition,
     validate_policy_definition_with_catalog, validate_role_slug, validate_sql_ident,
     validate_username,
 };
 pub use store_memory::InMemoryStore;
+#[cfg(any(test, feature = "test-support"))]
+pub use store_memory::NewClassificationSuggestion;

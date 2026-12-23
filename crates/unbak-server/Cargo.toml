@@ -10,6 +10,10 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 argon2.workspace = true
@@ -50,6 +54,7 @@ uuid.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 tokio-tungstenite.workspace = true
+unbak-server = { path = ".", features = ["test-support"] }
 
 [[bench]]
 name = "list_runs_latency"

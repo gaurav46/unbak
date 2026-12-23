@@ -103,9 +103,9 @@ use crate::store::{
     MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
     MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, MAX_RUN_LOG_BYTES_PER_RUN,
     MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
-    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser,
-    PasswordChangeRevocations, PipelineListParams, RunListParams, RunLogListParams,
-    SchemaChangeListParams, SecretTargetBinding, allowed_credential_secret_purposes_for_target,
+    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewUser, PasswordChangeRevocations,
+    PipelineListParams, RunListParams, RunLogListParams, SchemaChangeListParams,
+    SecretTargetBinding, allowed_credential_secret_purposes_for_target,
     builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
     extract_secret_target_binding, format_schema_drift_warning, has_full_admin_permissions,
     hash_policy_definition, is_allowed_credential_secret_purpose,
@@ -4163,6 +4163,33 @@ impl Default for InMemoryStore {
     }
 }
 
+/// Parameters for seeding a classification suggestion with masked and redacted sample previews
+/// in tests.
+#[cfg(any(test, feature = "test-support"))]
+pub struct NewClassificationSuggestion {
+    /// Snapshot ID.
+    pub snapshot_id: Uuid,
+    /// Column ID.
+    pub column_id: Uuid,
+    /// Schema-qualified table name (`dbo.patients`).
+    pub table_ref: String,
+    /// Column name.
+    pub column_name: String,
+    /// Suggested sensitivity label.
+    pub suggested_label: ClassificationLabel,
+    /// Detector or value profiler identifier.
+    pub detector: String,
+    /// Confidence score in `[0.0, 1.0]`.
+    pub score: f64,
+    /// Optional sample match rate in `[0.0, 1.0]`.
+    pub match_rate: Option<f64>,
+    /// Masked sample previews safe for DataSteward display.
+    pub masked_samples: Vec<String>,
+    /// Unmasked sample values wrapped in [`Sensitive`]<[`Zeroizing`]>, accessible only via
+    /// Approver-audited unmask.
+    pub unmasked_samples: Sensitive<Zeroizing<Vec<String>>>,
+}
+
 impl InMemoryStore {
     /// Create a fresh empty store seeded with built-in roles, permissions, entity types, and
     /// NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`) keypairs using an ephemeral in-memory
@@ -4400,6 +4427,115 @@ impl InMemoryStore {
         if let Ok(mut guard) = self.audit_log.write() {
             guard.tamper_action(index, new_action);
         }
+    }
+
+    /// Test helper: directly seed a SHA-256 hashed bearer token for `user_id` without PQC
+    /// issuance or audit logging.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn store_token(
+        &self,
+        user_id: Uuid,
+        token_hash: [u8; 32],
+        expires_at: Timestamp,
+    ) -> Result<()> {
+        let mut guard = self.write()?;
+        if !guard.users.contains_key(&user_id) {
+            return Err(ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            });
+        }
+        guard.insert_token_locked(
+            token_hash,
+            StoredToken {
+                user_id,
+                expires_at,
+                personal_token_id: None,
+                scopes: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Test helper: directly seed a discovered snapshot and its catalog tables without running
+    /// the discovery job lifecycle.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn register_snapshot(
+        &self,
+        connection_id: Uuid,
+        snapshot_key: String,
+        database_name: Option<String>,
+        backup_lsn: Option<String>,
+        tables: Vec<CatalogTableDto>,
+    ) -> Result<SourceSnapshot> {
+        let mut guard = self.write()?;
+        if !guard.connections.contains_key(&connection_id) {
+            return Err(ServerError::NotFound {
+                resource: "connection",
+                id: connection_id.to_string(),
+            });
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(connection_id.as_bytes());
+        hasher.update(snapshot_key.as_bytes());
+        let content_hash = hex::encode(hasher.finalize());
+
+        let snapshot = SourceSnapshot {
+            id: Uuid::new_v4(),
+            connection_id,
+            snapshot_key,
+            database_name,
+            backup_lsn,
+            content_hash: Some(content_hash),
+            discovered_at: Timestamp::now(),
+        };
+        guard.insert_snapshot(snapshot.clone());
+        guard.index_snapshot_catalog(&snapshot, &tables);
+        guard.catalog_tables.insert(snapshot.id, Arc::new(tables));
+        Ok(snapshot)
+    }
+
+    /// Test helper: directly seed a classification suggestion with optional unmasked samples
+    /// without running the discovery job lifecycle.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn register_classification_suggestion(
+        &self,
+        suggestion: NewClassificationSuggestion,
+    ) -> Result<ClassificationSuggestion> {
+        let mut guard = self.write()?;
+        if !guard.snapshots.contains_key(&suggestion.snapshot_id) {
+            return Err(ServerError::NotFound {
+                resource: "snapshot",
+                id: suggestion.snapshot_id.to_string(),
+            });
+        }
+        let id = Uuid::new_v4();
+        let mut hasher = Sha256::new();
+        hasher.update(suggestion.snapshot_id.as_bytes());
+        hasher.update(suggestion.column_id.as_bytes());
+        hasher.update(suggestion.detector.as_bytes());
+        hasher.update(suggestion.suggested_label.as_str().as_bytes());
+        let evidence_hash = hex::encode(hasher.finalize());
+
+        let record = ClassificationSuggestion {
+            id,
+            snapshot_id: suggestion.snapshot_id,
+            column_id: suggestion.column_id,
+            table_ref: suggestion.table_ref,
+            column_name: suggestion.column_name,
+            suggested_label: suggestion.suggested_label,
+            recommended_action: unbak_classify::recommended_v1_action(suggestion.suggested_label)
+                .to_owned(),
+            detector: suggestion.detector,
+            score: suggestion.score,
+            match_rate: suggestion.match_rate,
+            evidence_hash,
+            masked_samples: suggestion.masked_samples,
+            status: SuggestionStatus::Pending,
+            approved_classification: None,
+        };
+        guard.insert_suggestion(record.clone(), suggestion.unmasked_samples);
+        Ok(record)
     }
 
     /// Test helper: directly seed a large dataset of policies, policy versions, pipelines
@@ -5483,32 +5619,6 @@ impl MetadataStore for InMemoryStore {
                 }
             }
         }
-    }
-
-    async fn store_token(
-        &self,
-        user_id: Uuid,
-        _name: &str,
-        token_hash: [u8; 32],
-        expires_at: Timestamp,
-    ) -> Result<()> {
-        let mut guard = self.write()?;
-        if !guard.users.contains_key(&user_id) {
-            return Err(ServerError::NotFound {
-                resource: "user",
-                id: user_id.to_string(),
-            });
-        }
-        guard.insert_token_locked(
-            token_hash,
-            StoredToken {
-                user_id,
-                expires_at,
-                personal_token_id: None,
-                scopes: None,
-            },
-        );
-        Ok(())
     }
 
     async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<UserProfile> {
@@ -6706,41 +6816,6 @@ impl MetadataStore for InMemoryStore {
         .await
     }
 
-    async fn register_snapshot(
-        &self,
-        connection_id: Uuid,
-        snapshot_key: String,
-        database_name: Option<String>,
-        backup_lsn: Option<String>,
-        tables: Vec<CatalogTableDto>,
-    ) -> Result<SourceSnapshot> {
-        let mut guard = self.write()?;
-        if !guard.connections.contains_key(&connection_id) {
-            return Err(ServerError::NotFound {
-                resource: "connection",
-                id: connection_id.to_string(),
-            });
-        }
-        let mut hasher = Sha256::new();
-        hasher.update(connection_id.as_bytes());
-        hasher.update(snapshot_key.as_bytes());
-        let content_hash = hex::encode(hasher.finalize());
-
-        let snapshot = SourceSnapshot {
-            id: Uuid::new_v4(),
-            connection_id,
-            snapshot_key,
-            database_name,
-            backup_lsn,
-            content_hash: Some(content_hash),
-            discovered_at: Timestamp::now(),
-        };
-        guard.insert_snapshot(snapshot.clone());
-        guard.index_snapshot_catalog(&snapshot, &tables);
-        guard.catalog_tables.insert(snapshot.id, Arc::new(tables));
-        Ok(snapshot)
-    }
-
     async fn list_snapshots(&self, connection_id: Uuid) -> Result<Vec<SourceSnapshot>> {
         let guard = self.read()?;
         if !guard.connections.contains_key(&connection_id) {
@@ -7424,46 +7499,6 @@ impl MetadataStore for InMemoryStore {
             Ok((entry, audit_event))
         })
         .await
-    }
-
-    async fn register_classification_suggestion(
-        &self,
-        suggestion: NewClassificationSuggestion,
-    ) -> Result<ClassificationSuggestion> {
-        let mut guard = self.write()?;
-        if !guard.snapshots.contains_key(&suggestion.snapshot_id) {
-            return Err(ServerError::NotFound {
-                resource: "snapshot",
-                id: suggestion.snapshot_id.to_string(),
-            });
-        }
-        let id = Uuid::new_v4();
-        let mut hasher = Sha256::new();
-        hasher.update(suggestion.snapshot_id.as_bytes());
-        hasher.update(suggestion.column_id.as_bytes());
-        hasher.update(suggestion.detector.as_bytes());
-        hasher.update(suggestion.suggested_label.as_str().as_bytes());
-        let evidence_hash = hex::encode(hasher.finalize());
-
-        let record = ClassificationSuggestion {
-            id,
-            snapshot_id: suggestion.snapshot_id,
-            column_id: suggestion.column_id,
-            table_ref: suggestion.table_ref,
-            column_name: suggestion.column_name,
-            suggested_label: suggestion.suggested_label,
-            recommended_action: unbak_classify::recommended_v1_action(suggestion.suggested_label)
-                .to_owned(),
-            detector: suggestion.detector,
-            score: suggestion.score,
-            match_rate: suggestion.match_rate,
-            evidence_hash,
-            masked_samples: suggestion.masked_samples,
-            status: SuggestionStatus::Pending,
-            approved_classification: None,
-        };
-        guard.insert_suggestion(record.clone(), suggestion.unmasked_samples);
-        Ok(record)
     }
 
     async fn list_classifications(
@@ -17141,7 +17176,7 @@ mod tests {
 
         let expires = Timestamp::now() + SignedDuration::from_secs(3600);
         store
-            .store_token(user.id(), "primary", valid_hash, expires)
+            .store_token(user.id(), valid_hash, expires)
             .await
             .expect("store token");
 
@@ -17176,20 +17211,20 @@ mod tests {
         let h_other = synthetic_token_hash(13);
 
         store
-            .store_token(target.id(), "t1", h1, future)
+            .store_token(target.id(), h1, future)
             .await
             .expect("t1");
         store
-            .store_token(target.id(), "t2", h2, future)
+            .store_token(target.id(), h2, future)
             .await
             .expect("t2");
         store
-            .store_token(other.id(), "other", h_other, future)
+            .store_token(other.id(), h_other, future)
             .await
             .expect("other");
         // Insert the expired token last so it is still present before revocation.
         store
-            .store_token(target.id(), "expired", h_expired, past)
+            .store_token(target.id(), h_expired, past)
             .await
             .expect("expired");
 
@@ -17240,7 +17275,7 @@ mod tests {
 
         let expired_hash = synthetic_token_hash(20);
         store
-            .store_token(u1.id(), "old", expired_hash, past)
+            .store_token(u1.id(), expired_hash, past)
             .await
             .expect("store expired");
 
@@ -17254,7 +17289,7 @@ mod tests {
         // A subsequent token write prunes expired entries and removes empty user_tokens sets.
         let fresh_hash = synthetic_token_hash(21);
         store
-            .store_token(u2.id(), "fresh", fresh_hash, future)
+            .store_token(u2.id(), fresh_hash, future)
             .await
             .expect("store fresh");
 
@@ -17282,11 +17317,11 @@ mod tests {
         let dup_hash = synthetic_token_hash(30);
 
         store
-            .store_token(u1.id(), "first", dup_hash, t1)
+            .store_token(u1.id(), dup_hash, t1)
             .await
             .expect("first");
         store
-            .store_token(u2.id(), "replacement", dup_hash, t2)
+            .store_token(u2.id(), dup_hash, t2)
             .await
             .expect("replacement");
 
@@ -17372,7 +17407,7 @@ mod tests {
         for i in 0..5_000u64 {
             let hash = synthetic_token_hash(100_000 + i);
             store
-                .store_token(revoked_user.id(), "rev", hash, future)
+                .store_token(revoked_user.id(), hash, future)
                 .await
                 .expect("seed revoked token");
         }
@@ -17464,7 +17499,7 @@ mod tests {
         // Trigger automatic expiry pruning via a normal token write.
         let post_prune_hash = synthetic_token_hash(400_000);
         store
-            .store_token(active_user.id(), "trigger-prune", post_prune_hash, future)
+            .store_token(active_user.id(), post_prune_hash, future)
             .await
             .expect("trigger prune");
 
