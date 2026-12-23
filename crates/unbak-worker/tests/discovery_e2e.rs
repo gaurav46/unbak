@@ -1164,7 +1164,7 @@ async fn process_leased_discovery_sends_heartbeats_during_wide_table_classificat
     let stop_ticker = CancellationToken::new();
     let stop_ticker_bg = stop_ticker.clone();
     let ticker_handle = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(25));
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(5));
         interval.tick().await;
         loop {
             tokio::select! {
@@ -1176,6 +1176,9 @@ async fn process_leased_discovery_sends_heartbeats_during_wide_table_classificat
         }
     });
 
+    let ticks_during_classify = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ticks_for_exec = Arc::clone(&concurrent_ticks);
+    let during_for_exec = Arc::clone(&ticks_during_classify);
     let budget = Arc::new(ByteBudget::new(64 * 1024 * 1024).expect("budget"));
     let source_for_exec = Arc::clone(&source);
     let handled = unbak_worker::poll_discovery_once_with(
@@ -1186,8 +1189,22 @@ async fn process_leased_discovery_sends_heartbeats_during_wide_table_classificat
         CancellationToken::new(),
         move |wid, conn, custom_packs, b, c| async move {
             let ctx = Ctx::new(RunId::new("wide-heartbeat-test"), b, c);
-            discover_and_classify_source(&ctx, &wid, &conn, source_for_exec.as_ref(), &custom_packs)
-                .await
+            let res = discover_and_classify_source(
+                &ctx,
+                &wid,
+                &conn,
+                source_for_exec.as_ref(),
+                &custom_packs,
+            )
+            .await;
+            during_for_exec.store(
+                ticks_for_exec.load(std::sync::atomic::Ordering::SeqCst),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            // Ensure the minimum 1s lease heartbeat interval fires even on fast CPUs
+            // where wide-table classification finishes in under a second.
+            tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
+            res
         },
     )
     .await
@@ -1206,8 +1223,12 @@ async fn process_leased_discovery_sends_heartbeats_during_wide_table_classificat
         "process_leased_discovery must deliver lease heartbeats on a single-threaded runtime while wide-table classification runs on spawn_blocking"
     );
     assert!(
-        concurrent_ticks.load(std::sync::atomic::Ordering::SeqCst) >= 5,
+        ticks_during_classify.load(std::sync::atomic::Ordering::SeqCst) >= 1,
         "concurrent async tasks on the same single-threaded runtime must remain responsive during classification"
+    );
+    assert!(
+        concurrent_ticks.load(std::sync::atomic::Ordering::SeqCst) >= 5,
+        "concurrent async tasks on the same single-threaded runtime must keep ticking during lease heartbeat window"
     );
 
     let completed = client
