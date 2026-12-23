@@ -736,11 +736,12 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     const formRegion = screen.getByRole('region', { name: /new alert channel/i });
     const toggleBtn = within(formRegion).getByRole('button', { name: /show more events/i });
     expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
-    const controlsId = toggleBtn.getAttribute('aria-controls');
-    expect(controlsId).toBeTruthy();
+    expect(toggleBtn).not.toHaveAttribute('aria-controls');
 
     await user.click(toggleBtn);
     expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+    const controlsId = toggleBtn.getAttribute('aria-controls');
+    expect(controlsId).toBeTruthy();
     const additionalContainer = document.getElementById(controlsId!);
     expect(additionalContainer).not.toBeNull();
     expect(
@@ -750,6 +751,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     // Pressing Escape collapses the disclosure and restores focus to the trigger button.
     await user.keyboard('{Escape}');
     expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(toggleBtn).not.toHaveAttribute('aria-controls');
     expect(toggleBtn).toHaveFocus();
   });
 });

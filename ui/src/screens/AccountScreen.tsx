@@ -857,7 +857,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
           <button
             type="button"
             aria-expanded={permissionsExpanded}
-            aria-controls={permissionsListId}
+            aria-controls={permissionsExpanded ? permissionsListId : undefined}
             onClick={() => setPermissionsExpanded((open) => !open)}
             className="w-full flex items-center justify-between gap-2 text-left text-xs font-medium text-on-surface-variant hover:text-on-surface transition-colors"
           >

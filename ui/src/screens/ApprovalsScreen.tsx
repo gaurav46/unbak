@@ -743,7 +743,7 @@ function ApprovalCard({
             type="button"
             role="tab"
             aria-selected={activeTab === 'changes'}
-            aria-controls={changesPanelId}
+            aria-controls={activeTab === 'changes' ? changesPanelId : undefined}
             tabIndex={activeTab === 'changes' ? 0 : -1}
             onClick={() => setActiveTab('changes')}
             onKeyDown={handleTabKeyDown}
@@ -767,7 +767,7 @@ function ApprovalCard({
             type="button"
             role="tab"
             aria-selected={activeTab === 'full'}
-            aria-controls={fullPanelId}
+            aria-controls={activeTab === 'full' ? fullPanelId : undefined}
             tabIndex={activeTab === 'full' ? 0 : -1}
             onClick={() => setActiveTab('full')}
             onKeyDown={handleTabKeyDown}
@@ -958,7 +958,7 @@ function ApprovalCard({
           <button
             type="button"
             aria-expanded={auditOpen}
-            aria-controls={auditPanelId}
+            aria-controls={auditOpen ? auditPanelId : undefined}
             onClick={() => setAuditOpen((prev) => !prev)}
             className="w-full flex items-center justify-between gap-2 rounded-lg border border-outline bg-slate-50/70 hover:bg-slate-100/80 px-3 py-1.5 text-left transition-colors"
           >

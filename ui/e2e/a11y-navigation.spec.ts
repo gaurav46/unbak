@@ -350,4 +350,127 @@ test.describe('Accessibility: skip link, document titles, landmarks, and live an
     await expect(expandBtn).toHaveAttribute('aria-expanded', 'false');
     await expectZeroLabelNameMismatch('RecommendedRulesDrawer collapsed');
   });
+
+  test('every [aria-controls] attribute resolves to an existing DOM element across collapsed and expanded states', async ({
+    page,
+  }) => {
+    test.setTimeout(90_000);
+
+    async function expectValidAriaControls(context: string) {
+      const broken = await page.evaluate(() => {
+        const violations: Array<{
+          tag: string;
+          text: string;
+          ariaControls: string;
+          missingIds: string[];
+        }> = [];
+        for (const el of document.querySelectorAll<HTMLElement>('[aria-controls]')) {
+          const raw = el.getAttribute('aria-controls') ?? '';
+          const ids = raw.trim().split(/\s+/).filter(Boolean);
+          const missingIds =
+            ids.length === 0 ? ['<empty>'] : ids.filter((id) => !document.getElementById(id));
+          if (missingIds.length > 0) {
+            violations.push({
+              tag: el.tagName.toLowerCase(),
+              text: (el.textContent ?? '').trim().slice(0, 60),
+              ariaControls: raw,
+              missingIds,
+            });
+          }
+        }
+        return violations;
+      });
+      expect(
+        broken,
+        `Expected every [aria-controls] to resolve to a mounted DOM element on ${context}`,
+      ).toEqual([]);
+    }
+
+    // 1. Unauthenticated Sign-in screen: collapsed and expanded Security details.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await expect(page).toHaveTitle('Sign in - unbak');
+    await expectValidAriaControls('Sign in (collapsed)');
+
+    const securityDetailsBtn = page.getByRole('button', { name: /security details/i });
+    await expect(securityDetailsBtn).toBeVisible();
+    await expect(securityDetailsBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(securityDetailsBtn).not.toHaveAttribute('aria-controls');
+    await securityDetailsBtn.click();
+    await expect(securityDetailsBtn).toHaveAttribute('aria-expanded', 'true');
+    await expect(securityDetailsBtn).toHaveAttribute('aria-controls', 'login-security-details');
+    await expect(page.locator('#login-security-details')).toBeVisible();
+    await expectValidAriaControls('Sign in (security details expanded)');
+    await securityDetailsBtn.click();
+    await expect(securityDetailsBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(securityDetailsBtn).not.toHaveAttribute('aria-controls');
+    await expectValidAriaControls('Sign in (security details re-collapsed)');
+
+    // 2. Desktop AppShell user menu: collapsed, expanded, and dismissed.
+    await signIn(page, 'casey.admin');
+    const desktopMenuBtn = page.getByRole('button', { name: /^casey\.admin account menu$/i });
+    await expect(desktopMenuBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(desktopMenuBtn).not.toHaveAttribute('aria-controls');
+    await expectValidAriaControls('AppShell desktop menu (collapsed)');
+
+    await desktopMenuBtn.click();
+    await expect(desktopMenuBtn).toHaveAttribute('aria-expanded', 'true');
+    await expect(desktopMenuBtn).toHaveAttribute('aria-controls', 'desktop-user-menu');
+    await expect(page.locator('#desktop-user-menu')).toBeVisible();
+    await expectValidAriaControls('AppShell desktop menu (expanded)');
+
+    await page.keyboard.press('Escape');
+    await expect(desktopMenuBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(desktopMenuBtn).not.toHaveAttribute('aria-controls');
+    await expectValidAriaControls('AppShell desktop menu (re-collapsed)');
+
+    // 3. All 9 primary navigation screens.
+    for (const screenSpec of EXPECTED_SCREENS) {
+      await page
+        .getByRole('navigation', { name: 'Primary navigation' })
+        .getByRole('link', { name: screenSpec.button })
+        .click();
+      await expect(page).toHaveTitle(screenSpec.title);
+      await expectValidAriaControls(screenSpec.title);
+    }
+
+    // 4. Account Settings screen via desktop account menu.
+    await desktopMenuBtn.click();
+    await page
+      .getByRole('menu', { name: /^account menu$/i })
+      .getByRole('menuitem', { name: /account & api tokens/i })
+      .click();
+    await expect(page).toHaveTitle('Account Settings - unbak');
+    await expectValidAriaControls('Account Settings (collapsed)');
+
+    const permissionsBtn = page.getByRole('button', { name: /tokens inherit your/i });
+    await expect(permissionsBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(permissionsBtn).not.toHaveAttribute('aria-controls');
+    await permissionsBtn.click();
+    await expect(permissionsBtn).toHaveAttribute('aria-expanded', 'true');
+    const permissionsPanelId = await permissionsBtn.getAttribute('aria-controls');
+    expect(permissionsPanelId).toBeTruthy();
+    await expect(page.locator(`#${permissionsPanelId}`)).toBeVisible();
+    await expectValidAriaControls('Account Settings (permissions expanded)');
+
+    // 5. Mobile AppShell user menu: collapsed, expanded, and dismissed.
+    await page.setViewportSize({ width: 375, height: 812 });
+    const mobileMenuBtn = page.getByRole('button', {
+      name: /account and theme menu for casey\.admin/i,
+    });
+    await expect(mobileMenuBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(mobileMenuBtn).not.toHaveAttribute('aria-controls');
+    await expectValidAriaControls('AppShell mobile menu (collapsed)');
+
+    await mobileMenuBtn.click();
+    await expect(mobileMenuBtn).toHaveAttribute('aria-expanded', 'true');
+    await expect(mobileMenuBtn).toHaveAttribute('aria-controls', 'mobile-user-menu');
+    await expect(page.locator('#mobile-user-menu')).toBeVisible();
+    await expectValidAriaControls('AppShell mobile menu (expanded)');
+
+    await page.keyboard.press('Escape');
+    await expect(mobileMenuBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(mobileMenuBtn).not.toHaveAttribute('aria-controls');
+    await expectValidAriaControls('AppShell mobile menu (re-collapsed)');
+  });
 });
