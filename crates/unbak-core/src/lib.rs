@@ -21,6 +21,7 @@ pub mod classification;
 pub mod ctx;
 pub mod error;
 pub mod plan;
+pub mod post_commit_sql;
 pub mod registry;
 pub mod sensitive;
 pub mod sink;
@@ -35,13 +36,14 @@ pub use error::{Error, ErrorKind, Result};
 pub use plan::{
     Partition, PartitionId, PartitionSpec, Projection, ReadMode, ReadPlan, SampleRequest, Selection,
 };
+pub use post_commit_sql::{split_sql_statements, validate_clickhouse_post_commit_sql};
 pub use registry::ConnectorRegistry;
 pub use sensitive::{SecretBytes, Sensitive, secret_bytes};
 pub use sink::{
     CommitInfo, CommitTally, MAX_IDENT_LEN, MAX_RUN_ID_SEGMENT_LEN, MAX_SANITIZED_SQL_ERROR_LEN,
     PartitionWrite, PostCommitSqlOutcome, PostCommitSqlRequest, RunIdHyphenPolicy, StageHandle,
     TargetSchema, ValidatedTargetSchema, WriteMode, sanitize_run_id_segment, sanitize_sql_error,
-    validate_commit_writes, validate_ident, validate_target_schema,
+    validate_commit_writes, validate_ident, validate_post_commit_sql, validate_target_schema,
 };
 pub use traits::{SendableBatchStream, Sink, Source, Transform};
 pub use unbak_types::TypeMapper;

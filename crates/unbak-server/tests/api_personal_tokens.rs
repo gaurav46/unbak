@@ -30,14 +30,14 @@ use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt as _;
 use unbak_keys::PQC_SIG_ALGORITHM;
 use unbak_server::models::{
-    ApiTokenStatus, ApiTokenSummary, AuditListResponse, AuditVerifyResponse,
+    ApiTokenStatus, ApiTokenSummary, AuditListResponse, AuditVerifyResponse, CreateApiTokenRequest,
     CreateApiTokenResponse, Permission, PermissionEffect, PermissionOverride,
     RevokeApiTokenResponse, Role,
 };
 use unbak_server::{
-    AppState, EventHub, InMemoryStore, MetadataStore, NewUser, PQC_TOKEN_PREFIX,
-    WS_CLOSE_UNAUTHORIZED, WsClientFrame, WsServerFrame, build_router, hash_password,
-    secret_string,
+    AppState, AuthUser, EventHub, InMemoryStore, MetadataStore, NewUser, PQC_TOKEN_PREFIX,
+    ServerError, WS_CLOSE_UNAUTHORIZED, WsClientFrame, WsServerFrame, build_router,
+    hash_bearer_token, hash_password, secret_string,
 };
 use uuid::Uuid;
 
@@ -939,7 +939,7 @@ async fn scoped_token_enforces_subset_records_audit_and_rejects_invalid_scopes()
     assert_eq!(st_me, StatusCode::OK);
     assert_eq!(me_val["permissions"], json!(["runs:execute"]));
 
-    // 8. Scoped token cannot escalate by minting an unscoped or broader token.
+    // 8. Personal API tokens cannot manage tokens (including minting unscoped or broader tokens).
     let (st_esc_none, _) = send_json(
         &fx.app,
         Method::POST,
@@ -948,7 +948,7 @@ async fn scoped_token_enforces_subset_records_audit_and_rejects_invalid_scopes()
         Some(json!({ "name": "escalate-unscoped", "expires_in_days": 7 })),
     )
     .await;
-    assert_eq!(st_esc_none, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(st_esc_none, StatusCode::FORBIDDEN);
 
     let (st_esc_broader, _) = send_json(
         &fx.app,
@@ -962,7 +962,7 @@ async fn scoped_token_enforces_subset_records_audit_and_rejects_invalid_scopes()
         })),
     )
     .await;
-    assert_eq!(st_esc_broader, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(st_esc_broader, StatusCode::FORBIDDEN);
 
     // 9. GET /api/auth/tokens shows scopes and populated last_used_at.
     let (st_list, list_val) = send_json(
@@ -1125,4 +1125,309 @@ async fn last_used_at_updates_are_throttled_within_five_minute_window() {
         .find(|t| t.id == created.token.id)
         .expect("throttled token");
     assert!(rec.last_used_at.is_some());
+}
+
+#[tokio::test]
+async fn personal_api_tokens_cannot_list_create_extend_or_revoke_tokens() {
+    let fx = setup_fixture().await;
+    let admin_session = login(&fx.app, "admin.tokens", &fx.admin_password).await;
+    let viewer_session = login(&fx.app, "morgan.viewer", &fx.viewer_password).await;
+
+    // 1. Mint a 7-day catalog:read scoped token (T1), a second token (T2), and an unscoped token (U1).
+    let (st_t1, val_t1) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&admin_session),
+        Some(json!({
+            "name": "scoped-7d-t1",
+            "expires_in_days": 7,
+            "scopes": ["catalog:read"]
+        })),
+    )
+    .await;
+    assert_eq!(st_t1, StatusCode::CREATED, "t1 failed: {val_t1}");
+    let t1: CreateApiTokenResponse = serde_json::from_value(val_t1).expect("parse t1");
+
+    let (st_t2, val_t2) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&admin_session),
+        Some(json!({
+            "name": "other-token-t2",
+            "expires_in_days": 30,
+            "scopes": ["runs:execute"]
+        })),
+    )
+    .await;
+    assert_eq!(st_t2, StatusCode::CREATED, "t2 failed: {val_t2}");
+    let t2: CreateApiTokenResponse = serde_json::from_value(val_t2).expect("parse t2");
+
+    let (st_u1, val_u1) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&admin_session),
+        Some(json!({
+            "name": "unscoped-u1",
+            "expires_in_days": 30
+        })),
+    )
+    .await;
+    assert_eq!(st_u1, StatusCode::CREATED, "u1 failed: {val_u1}");
+    let u1: CreateApiTokenResponse = serde_json::from_value(val_u1).expect("parse u1");
+
+    // 2. Scoped 7-day token T1 cannot self-extend lifetime to 365 days, list tokens, or revoke T2/T1.
+    let (st_extend, extend_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&t1.access_token),
+        Some(json!({
+            "name": "extended-365d-marker",
+            "expires_in_days": 365,
+            "scopes": ["catalog:read"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_extend,
+        StatusCode::FORBIDDEN,
+        "scoped token must not mint 365-day token: {extend_body}"
+    );
+
+    let (st_list_t1, list_t1_body) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/auth/tokens",
+        Some(&t1.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_list_t1,
+        StatusCode::FORBIDDEN,
+        "scoped token must not list tokens: {list_t1_body}"
+    );
+
+    let (st_del_t2, del_t2_body) = send_json(
+        &fx.app,
+        Method::DELETE,
+        &format!("/api/auth/tokens/{}", t2.token.id),
+        Some(&t1.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_del_t2,
+        StatusCode::FORBIDDEN,
+        "scoped token must not revoke unrelated token T2: {del_t2_body}"
+    );
+
+    let (st_del_self, del_self_body) = send_json(
+        &fx.app,
+        Method::DELETE,
+        &format!("/api/auth/tokens/{}", t1.token.id),
+        Some(&t1.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_del_self,
+        StatusCode::FORBIDDEN,
+        "personal token must not use DELETE /api/auth/tokens/{{id}}: {del_self_body}"
+    );
+
+    // T2 remains active and usable after the rejected revocation attempt.
+    let (st_t2_me, _) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&t2.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_t2_me, StatusCode::OK);
+
+    // 3. Unscoped personal API token U1 is also rejected on GET, POST, and DELETE /api/auth/tokens.
+    let (st_u1_list, _) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/auth/tokens",
+        Some(&u1.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_u1_list, StatusCode::FORBIDDEN);
+
+    let (st_u1_create, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&u1.access_token),
+        Some(json!({ "name": "unscoped-child", "expires_in_days": 7 })),
+    )
+    .await;
+    assert_eq!(st_u1_create, StatusCode::FORBIDDEN);
+
+    let (st_u1_del, _) = send_json(
+        &fx.app,
+        Method::DELETE,
+        &format!("/api/auth/tokens/{}", t2.token.id),
+        Some(&u1.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_u1_del, StatusCode::FORBIDDEN);
+
+    // 4. Viewer token V1 pinned to scopes=["catalog:read"] (equal to Viewer's full role permissions)
+    // cannot mint an unscoped token or manage tokens.
+    let (st_v1, val_v1) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&viewer_session),
+        Some(json!({
+            "name": "viewer-pinned-v1",
+            "expires_in_days": 30,
+            "scopes": ["catalog:read"]
+        })),
+    )
+    .await;
+    assert_eq!(st_v1, StatusCode::CREATED, "v1 failed: {val_v1}");
+    let v1: CreateApiTokenResponse = serde_json::from_value(val_v1).expect("parse v1");
+
+    let (st_v1_unscoped, v1_unscoped_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&v1.access_token),
+        Some(json!({
+            "name": "viewer-unscoped-marker",
+            "expires_in_days": 30
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_v1_unscoped,
+        StatusCode::FORBIDDEN,
+        "pinned viewer token must not mint unscoped token: {v1_unscoped_body}"
+    );
+
+    let (st_v1_list, _) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/auth/tokens",
+        Some(&v1.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_v1_list, StatusCode::FORBIDDEN);
+
+    let (st_v1_del, _) = send_json(
+        &fx.app,
+        Method::DELETE,
+        &format!("/api/auth/tokens/{}", v1.token.id),
+        Some(&v1.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_v1_del, StatusCode::FORBIDDEN);
+
+    // 5. Interactive sessions still list and revoke tokens normally; none of the marker tokens exist.
+    let (st_admin_list, admin_list_val) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/auth/tokens",
+        Some(&admin_session),
+        None,
+    )
+    .await;
+    assert_eq!(st_admin_list, StatusCode::OK);
+    let admin_tokens: Vec<ApiTokenSummary> =
+        serde_json::from_value(admin_list_val).expect("parse admin tokens");
+    assert_eq!(admin_tokens.len(), 3);
+    assert!(
+        admin_tokens
+            .iter()
+            .all(|t| t.name != "extended-365d-marker" && t.name != "unscoped-child")
+    );
+
+    let (st_viewer_revoke, _) = send_json(
+        &fx.app,
+        Method::DELETE,
+        &format!("/api/auth/tokens/{}", v1.token.id),
+        Some(&viewer_session),
+        None,
+    )
+    .await;
+    assert_eq!(st_viewer_revoke, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn store_personal_token_mutations_reject_personal_token_actor_directly() {
+    let store = InMemoryStore::new();
+    let password = runtime_test_password();
+    let admin = store
+        .create_user(NewUser {
+            username: "defense.admin".to_owned(),
+            display_name: "Defense Admin".to_owned(),
+            password_hash: hash_password(&secret_string(&password)).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+    let interactive_actor = AuthUser::interactive(admin);
+
+    let created = store
+        .create_personal_api_token(
+            &interactive_actor,
+            CreateApiTokenRequest {
+                name: "direct-pat".to_owned(),
+                expires_in_days: 7,
+                scopes: Some(vec![Permission::CatalogRead]),
+            },
+        )
+        .await
+        .expect("interactive actor can mint personal API token");
+
+    let token_hash = hash_bearer_token(&secret_string(&created.access_token));
+    let authenticated = store
+        .authenticate_token(&token_hash)
+        .await
+        .expect("personal token authenticates");
+    assert_eq!(authenticated.personal_token_id, Some(created.token.id));
+    assert_eq!(
+        authenticated.explicit_scopes,
+        Some(vec![Permission::CatalogRead])
+    );
+    assert_eq!(authenticated.expires_at, created.token.expires_at);
+
+    let pat_actor = AuthUser::from_authenticated_token(authenticated);
+    assert!(pat_actor.is_personal_api_token());
+    assert!(matches!(
+        pat_actor.require_interactive_session(),
+        Err(ServerError::Forbidden(_))
+    ));
+
+    // Defense in depth: store methods reject personal API token actors even if called directly.
+    let create_err = store
+        .create_personal_api_token(
+            &pat_actor,
+            CreateApiTokenRequest {
+                name: "should-fail".to_owned(),
+                expires_in_days: 365,
+                scopes: Some(vec![Permission::CatalogRead]),
+            },
+        )
+        .await
+        .expect_err("store create_personal_api_token must reject personal API token actor");
+    assert!(matches!(create_err, ServerError::Forbidden(_)));
+
+    let revoke_err = store
+        .revoke_personal_api_token(&pat_actor, created.token.id)
+        .await
+        .expect_err("store revoke_personal_api_token must reject personal API token actor");
+    assert!(matches!(revoke_err, ServerError::Forbidden(_)));
 }

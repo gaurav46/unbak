@@ -1048,3 +1048,314 @@ async fn update_pipeline_supports_optional_drift_policy_and_audits_it() {
         "mismatched target_mode should fail with 422: {err_body}"
     );
 }
+
+#[tokio::test]
+async fn create_and_update_pipeline_reject_unsafe_post_job_scripts() {
+    let fx = setup_fixture().await;
+
+    // Create a dedicated Iceberg sink + approved policy so DuckDB/general post-commit SQL
+    // validation is exercised independently of ClickHouse's stricter maintenance-only allowlist.
+    let (st, ice_sink) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "synth-iceberg-post-job",
+            "kind": "iceberg",
+            "object_store_url": "file:///tmp/synthetic-iceberg-warehouse",
+            "config": {}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create iceberg sink: {ice_sink}");
+    let iceberg_sink_id: Uuid =
+        serde_json::from_value(ice_sink["id"].clone()).expect("iceberg sink_id");
+
+    let (st, ice_pol) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/policies",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "synth-iceberg-post-job-policy",
+            "description": "Synthetic policy for Iceberg post-job SQL validation",
+            "connection_id": fx.connection_id,
+            "sink_id": iceberg_sink_id,
+            "environment": "lower-env",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create iceberg policy: {ice_pol}");
+    let iceberg_policy_id: Uuid =
+        serde_json::from_value(ice_pol["id"].clone()).expect("iceberg policy_id");
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{iceberg_policy_id}/versions"),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "Patients",
+                    "columns": [
+                        { "column": "PatientId", "action": "keep", "classification": "public" },
+                        { "column": "Mrn", "action": "drop", "classification": "phi.direct" }
+                    ],
+                    "row_rules": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{iceberg_policy_id}/versions/1/submit"),
+        Some(&fx.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{iceberg_policy_id}/versions/1/approve"),
+        Some(&fx.approver_tok),
+        Some(json!({ "comment": "Approved for synthetic tests" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let unsafe_scripts = [
+        ".shell touch /tmp/marker\nSELECT 1;",
+        "  .system id",
+        ".read /etc/passwd",
+        "COPY (SELECT 1) TO '/tmp/out.csv';",
+        "INSTALL httpfs;",
+        "LOAD httpfs;",
+        "SET enable_external_access = true;",
+        "PRAGMA database_list;",
+        "ATTACH '/tmp/evil.db' AS evil;",
+        "EXPORT DATABASE '/tmp/dump';",
+    ];
+
+    for (idx, sql) in unsafe_scripts.iter().enumerate() {
+        let (st, body) = send_json(
+            &fx.app,
+            Method::POST,
+            "/api/pipelines",
+            Some(&fx.operator_tok),
+            Some(json!({
+                "name": format!("unsafe-create-pipe-{idx}"),
+                "connection_id": fx.connection_id,
+                "sink_id": iceberg_sink_id,
+                "policy_id": iceberg_policy_id,
+                "policy_version": 1,
+                "target_mode": "raw",
+                "post_job_scripts": [{
+                    "name": "bad-script",
+                    "sql": sql,
+                    "enabled": true,
+                    "timeout_secs": 30,
+                    "on_failure": "fail_run"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "POST /api/pipelines must reject unsafe SQL `{sql}`: {body}"
+        );
+        assert_eq!(body["error"]["code"], "validation_error");
+    }
+
+    // Legitimate read-only validation queries succeed on POST /api/pipelines for Iceberg/DuckDB.
+    let (st, created_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "safe-post-job-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": iceberg_sink_id,
+            "policy_id": iceberg_policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "post_job_scripts": [
+                {
+                    "name": "check-count",
+                    "sql": "SELECT count(*) FROM dbo_orders;",
+                    "enabled": true,
+                    "timeout_secs": 30,
+                    "on_failure": "fail_run"
+                },
+                {
+                    "name": "inspect-schema",
+                    "sql": "WITH s AS (SELECT 1 AS ok) SELECT * FROM s;",
+                    "enabled": true,
+                    "timeout_secs": 30,
+                    "on_failure": "warn_continue"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "valid read-only post-job scripts should succeed: {created_body}"
+    );
+    let pipeline: Pipeline = serde_json::from_value(created_body).expect("created pipeline");
+
+    // PATCH /api/pipelines/{id} must also reject unsafe SQL scripts.
+    for sql in unsafe_scripts {
+        let (st, body) = send_json(
+            &fx.app,
+            Method::PATCH,
+            &format!("/api/pipelines/{}", pipeline.id),
+            Some(&fx.operator_tok),
+            Some(json!({
+                "post_job_scripts": [{
+                    "name": "bad-patch-script",
+                    "sql": sql,
+                    "enabled": true,
+                    "timeout_secs": 30,
+                    "on_failure": "fail_run"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "PATCH /api/pipelines/{{id}} must reject unsafe SQL `{sql}`: {body}"
+        );
+        assert_eq!(body["error"]["code"], "validation_error");
+    }
+}
+
+#[tokio::test]
+async fn clickhouse_post_job_scripts_http_rejects_dangerous_sql_and_allows_maintenance() {
+    let fx = setup_fixture().await;
+
+    // 1. POST /api/pipelines as operator (pipelines:manage) with destructive DDL + url() must be
+    //    rejected with HTTP 422 instead of HTTP 201.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "ch-sqli-http-reject",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "post_job_scripts": [{
+                "name": "Exploit attempt",
+                "sql": "SELECT 'unbak_clickhouse_marker'; DROP TABLE IF EXISTS unbak_nonexistent_marker_tbl; SELECT * FROM url('http://127.0.0.1:1/unbak-marker', 'RawBLOB');",
+                "enabled": true,
+                "timeout_secs": 60,
+                "on_failure": "fail_run"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "dangerous ClickHouse post-job SQL must be rejected with 422: {body}"
+    );
+
+    // 2. Cross-database maintenance statement must also be rejected with HTTP 422.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "ch-cross-db-http-reject",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "post_job_scripts": [{
+                "name": "Cross-db refresh",
+                "sql": "SYSTEM REFRESH VIEW other_db.mv_orders;",
+                "enabled": true,
+                "timeout_secs": 60,
+                "on_failure": "fail_run"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "cross-database ClickHouse post-job SQL must be rejected with 422: {body}"
+    );
+
+    // 3. Valid allowlisted ClickHouse maintenance SQL scoped to synth_db succeeds with HTTP 201.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "ch-valid-http-post-job",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "post_job_scripts": [{
+                "name": "Refresh views",
+                "sql": "SYSTEM REFRESH VIEW synth_db.mv_orders;",
+                "enabled": true,
+                "timeout_secs": 60,
+                "on_failure": "fail_run"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "allowlisted ClickHouse post-job SQL should succeed: {body}"
+    );
+    let created: Pipeline = serde_json::from_value(body).expect("created pipeline");
+
+    // 4. PATCH /api/pipelines/{id} with dangerous SQL must be rejected with HTTP 422.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", created.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "post_job_scripts": [{
+                "name": "Exfil attempt",
+                "sql": "SELECT * FROM s3('https://example.invalid/data.parquet');",
+                "enabled": true,
+                "timeout_secs": 60,
+                "on_failure": "fail_run"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "PATCH with external table function must be rejected with 422: {body}"
+    );
+}
