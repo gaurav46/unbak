@@ -1191,7 +1191,7 @@ async fn governance_readiness_enforces_auth_and_tracks_connection_and_snapshot_l
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // 1. Empty workspace -> (false, false).
+    // 1. Empty workspace (no Approver yet) -> (false, false, false).
     let (status, body) = send_json(
         &app,
         Method::GET,
@@ -1208,6 +1208,7 @@ async fn governance_readiness_enforces_auth_and_tracks_connection_and_snapshot_l
         GovernanceReadiness {
             has_connections: false,
             has_snapshots: false,
+            has_approver: false,
         }
     );
     let encoded_len = serde_json::to_vec(&readiness).expect("encode").len();
@@ -1216,7 +1217,7 @@ async fn governance_readiness_enforces_auth_and_tracks_connection_and_snapshot_l
         "expected fixed-size payload under 128 bytes, got {encoded_len}"
     );
 
-    // 2. After creating a connection -> (true, false).
+    // 2. After creating a connection -> (true, false, false).
     let (status, conn_body) = send_json(
         &app,
         Method::POST,
@@ -1249,10 +1250,11 @@ async fn governance_readiness_enforces_auth_and_tracks_connection_and_snapshot_l
         GovernanceReadiness {
             has_connections: true,
             has_snapshots: false,
+            has_approver: false,
         }
     );
 
-    // 3. After completing snapshot discovery -> (true, true).
+    // 3. After completing snapshot discovery -> (true, true, false).
     let (status, job_body) = send_json(
         &app,
         Method::POST,
@@ -1329,6 +1331,36 @@ async fn governance_readiness_enforces_auth_and_tracks_connection_and_snapshot_l
         GovernanceReadiness {
             has_connections: true,
             has_snapshots: true,
+            has_approver: false,
+        }
+    );
+
+    // 4. After provisioning an active Approver user -> (true, true, true).
+    let _approver_tok = create_and_login(
+        &app,
+        &store,
+        "approver.readiness",
+        &test_pw,
+        vec![Role::Approver],
+    )
+    .await;
+    let (status, body) = send_json(
+        &app,
+        Method::GET,
+        "/api/governance/readiness",
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let readiness: GovernanceReadiness =
+        serde_json::from_value(body).expect("governance readiness");
+    assert_eq!(
+        readiness,
+        GovernanceReadiness {
+            has_connections: true,
+            has_snapshots: true,
+            has_approver: true,
         }
     );
 }

@@ -1414,6 +1414,7 @@ export function useCreateUser() {
       void queryClient.invalidateQueries({ queryKey: ['users'] });
       void queryClient.invalidateQueries({ queryKey: ['roles'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
     },
   });
 }
@@ -1427,6 +1428,7 @@ export function useUpdateUser() {
       void queryClient.invalidateQueries({ queryKey: ['users'] });
       void queryClient.invalidateQueries({ queryKey: ['roles'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
     },
   });
 }
@@ -1463,6 +1465,7 @@ export function useDeleteUser() {
       void queryClient.invalidateQueries({ queryKey: ['users'] });
       void queryClient.invalidateQueries({ queryKey: ['roles'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
     },
   });
 }
@@ -1495,6 +1498,7 @@ export function useUpdateRole() {
       void queryClient.invalidateQueries({ queryKey: ['roles'] });
       void queryClient.invalidateQueries({ queryKey: ['users'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
     },
   });
 }
@@ -1506,6 +1510,7 @@ export function useDeleteRole() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['roles'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
     },
   });
 }

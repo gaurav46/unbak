@@ -5358,4 +5358,42 @@ describe('PipelinesRunsScreen', () => {
       printSpy.mockRestore();
     }
   });
+
+  it('shows zero-Approver guidance and Open Users & Access button in the unapproved-policy notice when has_approver is false', async () => {
+    const user = userEvent.setup();
+    let usersCalls = 0;
+    server.use(
+      http.get(`${API_BASE}/governance/readiness`, () =>
+        HttpResponse.json({
+          has_connections: true,
+          has_snapshots: true,
+          has_approver: false,
+        }),
+      ),
+      http.get(`${API_BASE}/policies/:id/versions`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/users`, () => {
+        usersCalls += 1;
+        return HttpResponse.json([], { status: 403 });
+      }),
+    );
+
+    // Operator without users:manage sees plain admin escalation note with zero /api/users calls.
+    const opView = renderAppAs('riley.operator', 'pipelines');
+    await user.click(await screen.findByRole('button', { name: /new pipeline/i }));
+    const opNote = await screen.findByTestId('pipeline-no-approver-note');
+    expect(opNote).toHaveTextContent(/no active approver account exists/i);
+    expect(opNote).toHaveTextContent(/ask an admin to provision an approver account/i);
+    expect(screen.queryByRole('button', { name: /open users & access/i })).not.toBeInTheDocument();
+    expect(usersCalls).toBe(0);
+    opView.unmount();
+
+    // Admin sees Open Users & Access button that navigates directly to Users & Access.
+    renderAppAs('casey.admin', 'pipelines');
+    await user.click(await screen.findByRole('button', { name: /new pipeline/i }));
+    await screen.findByTestId('pipeline-no-approver-note');
+    await user.click(screen.getByRole('button', { name: /open users & access/i }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /users & access/i }),
+    ).toBeInTheDocument();
+  });
 });

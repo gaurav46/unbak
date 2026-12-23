@@ -2369,6 +2369,7 @@ export interface components {
             bucket: number;
         };
         GovernanceReadiness: {
+            has_approver: boolean;
             has_connections: boolean;
             has_snapshots: boolean;
         };
