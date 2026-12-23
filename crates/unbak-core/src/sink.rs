@@ -665,6 +665,319 @@ pub fn validate_commit_writes(
     })
 }
 
+/// Validate a user-supplied post-commit SQL script before saving it in the control plane or
+/// executing it against a destination sink (such as `DuckDB`).
+///
+/// Rejects:
+/// - empty or whitespace-only scripts,
+/// - embedded NUL (`\0`) bytes,
+/// - any line whose leading non-whitespace character is `.` (blocking `DuckDB` CLI dot-commands
+///   such as `.shell`, `.system`, `.read`, `.output`, and `.open`),
+/// - disallowed administrative or external-access SQL statements (`ATTACH`, `COPY`, `INSTALL`,
+///   `FORCE INSTALL`, `LOAD`, `SET`, `RESET`, `PRAGMA`, `EXPORT DATABASE`, `IMPORT DATABASE`),
+///   including when nested after multiple `;`-delimited statements, SQL comments, or `EXPLAIN`
+///   prefixes.
+///
+/// # Errors
+/// Returns [`Error::InvalidInput`] with a value-free explanation if the script violates any rule
+/// above.
+pub fn validate_post_commit_sql(sql: &str) -> Result<()> {
+    const CONTEXT: &str = "validate_post_commit_sql";
+
+    if sql.trim().is_empty() {
+        return Err(Error::data(
+            CONTEXT,
+            "post-commit SQL script must not be empty",
+        ));
+    }
+    if sql.as_bytes().contains(&0) {
+        return Err(Error::data(
+            CONTEXT,
+            "post-commit SQL script must not contain NUL bytes",
+        ));
+    }
+
+    for line in sql.lines() {
+        let trimmed = line.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
+        if trimmed.starts_with('.') {
+            return Err(Error::data(
+                CONTEXT,
+                "CLI dot-commands (lines beginning with '.') are not allowed in post-commit SQL",
+            ));
+        }
+    }
+
+    for statement_tokens in extract_sql_statement_heads(sql) {
+        validate_statement_head(&statement_tokens, CONTEXT)?;
+    }
+
+    Ok(())
+}
+
+/// Validate the leading tokens of a single top-level SQL statement.
+fn validate_statement_head(tokens: &[SqlHeadToken], context: &'static str) -> Result<()> {
+    let mut idx = 0usize;
+
+    // Unwrap `EXPLAIN [ANALYZE] [(options...)] <inner statement>` so `EXPLAIN ANALYZE COPY ...`
+    // cannot bypass statement-level restrictions.
+    if matches!(tokens.get(idx), Some(SqlHeadToken::Word(w)) if w == "EXPLAIN") {
+        idx = idx.saturating_add(1);
+        loop {
+            match tokens.get(idx) {
+                Some(SqlHeadToken::Word(w)) if w == "ANALYZE" => {
+                    idx = idx.saturating_add(1);
+                }
+                Some(SqlHeadToken::ParenGroup) => {
+                    idx = idx.saturating_add(1);
+                }
+                _ => break,
+            }
+        }
+    }
+
+    let first = match tokens.get(idx) {
+        Some(SqlHeadToken::Word(w)) => w.as_str(),
+        _ => return Ok(()),
+    };
+    let second = match tokens.get(idx.saturating_add(1)) {
+        Some(SqlHeadToken::Word(w)) => Some(w.as_str()),
+        _ => None,
+    };
+
+    let disallowed: Option<&'static str> = match (first, second) {
+        ("ATTACH", _) => Some("ATTACH"),
+        ("COPY", _) => Some("COPY"),
+        ("INSTALL", _) => Some("INSTALL"),
+        ("FORCE", Some("INSTALL")) => Some("FORCE INSTALL"),
+        ("LOAD", _) => Some("LOAD"),
+        ("SET", _) => Some("SET"),
+        ("RESET", _) => Some("RESET"),
+        ("PRAGMA", _) => Some("PRAGMA"),
+        ("EXPORT", Some("DATABASE")) => Some("EXPORT DATABASE"),
+        ("IMPORT", Some("DATABASE")) => Some("IMPORT DATABASE"),
+        _ => None,
+    };
+
+    if let Some(stmt) = disallowed {
+        return Err(Error::data(
+            context,
+            format!("disallowed SQL statement `{stmt}` in post-commit SQL"),
+        ));
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SqlHeadToken {
+    Word(String),
+    ParenGroup,
+    Other,
+}
+
+/// Tokenize the leading head tokens of each top-level `;`-delimited SQL statement while properly
+/// skipping single-quoted strings, double-quoted identifiers, dollar-quoted strings, `--` line
+/// comments, and nested `/* ... */` block comments.
+fn extract_sql_statement_heads(sql: &str) -> Vec<Vec<SqlHeadToken>> {
+    const MAX_HEAD_TOKENS: usize = 6;
+
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut paren_depth = 0usize;
+    let mut statements: Vec<Vec<SqlHeadToken>> = Vec::new();
+    let mut current: Vec<SqlHeadToken> = Vec::new();
+
+    while pos < len {
+        let Some(&b) = bytes.get(pos) else {
+            break;
+        };
+
+        // Whitespace
+        if b.is_ascii_whitespace() {
+            pos = pos.saturating_add(1);
+            continue;
+        }
+
+        // Line comment: -- ... \n
+        if b == b'-' && bytes.get(pos.saturating_add(1)) == Some(&b'-') {
+            pos = pos.saturating_add(2);
+            while let Some(&cb) = bytes.get(pos) {
+                pos = pos.saturating_add(1);
+                if cb == b'\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // Nested block comment: /* ... */
+        if b == b'/' && bytes.get(pos.saturating_add(1)) == Some(&b'*') {
+            pos = pos.saturating_add(2);
+            let mut depth = 1usize;
+            while pos < len && depth > 0 {
+                if bytes.get(pos) == Some(&b'/') && bytes.get(pos.saturating_add(1)) == Some(&b'*')
+                {
+                    depth = depth.saturating_add(1);
+                    pos = pos.saturating_add(2);
+                } else if bytes.get(pos) == Some(&b'*')
+                    && bytes.get(pos.saturating_add(1)) == Some(&b'/')
+                {
+                    depth = depth.saturating_sub(1);
+                    pos = pos.saturating_add(2);
+                } else {
+                    pos = pos.saturating_add(1);
+                }
+            }
+            continue;
+        }
+
+        // Single-quoted string literal: '...' (with '' escaping)
+        if b == b'\'' {
+            if paren_depth == 0 && current.len() < MAX_HEAD_TOKENS {
+                current.push(SqlHeadToken::Other);
+            }
+            pos = pos.saturating_add(1);
+            while let Some(&sb) = bytes.get(pos) {
+                pos = pos.saturating_add(1);
+                if sb == b'\'' {
+                    if bytes.get(pos) == Some(&b'\'') {
+                        pos = pos.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Double-quoted identifier: "..." (with "" escaping)
+        if b == b'"' {
+            if paren_depth == 0 && current.len() < MAX_HEAD_TOKENS {
+                current.push(SqlHeadToken::Other);
+            }
+            pos = pos.saturating_add(1);
+            while let Some(&db) = bytes.get(pos) {
+                pos = pos.saturating_add(1);
+                if db == b'"' {
+                    if bytes.get(pos) == Some(&b'"') {
+                        pos = pos.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Dollar-quoted string: $tag$...$tag$ or $$...$$
+        if b == b'$'
+            && let Some((tag_end, tag)) = parse_dollar_quote_tag(bytes, pos)
+        {
+            if paren_depth == 0 && current.len() < MAX_HEAD_TOKENS {
+                current.push(SqlHeadToken::Other);
+            }
+            pos = tag_end;
+            let tag_len = tag.len();
+            let mut found_end = false;
+            while pos.saturating_add(tag_len) <= len {
+                if bytes.get(pos..pos.saturating_add(tag_len)) == Some(tag) {
+                    pos = pos.saturating_add(tag_len);
+                    found_end = true;
+                    break;
+                }
+                pos = pos.saturating_add(1);
+            }
+            if !found_end {
+                pos = len;
+            }
+            continue;
+        }
+
+        // Top-level statement delimiter
+        if b == b';' && paren_depth == 0 {
+            if !current.is_empty() {
+                statements.push(std::mem::take(&mut current));
+            }
+            pos = pos.saturating_add(1);
+            continue;
+        }
+
+        // Parentheses
+        if b == b'(' {
+            if paren_depth == 0 && current.len() < MAX_HEAD_TOKENS {
+                current.push(SqlHeadToken::ParenGroup);
+            }
+            paren_depth = paren_depth.saturating_add(1);
+            pos = pos.saturating_add(1);
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            pos = pos.saturating_add(1);
+            continue;
+        }
+
+        // Unquoted ASCII word / keyword
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = pos;
+            pos = pos.saturating_add(1);
+            while let Some(&wb) = bytes.get(pos) {
+                if wb.is_ascii_alphanumeric() || wb == b'_' {
+                    pos = pos.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            if paren_depth == 0
+                && current.len() < MAX_HEAD_TOKENS
+                && let Some(slice) = sql.get(start..pos)
+            {
+                current.push(SqlHeadToken::Word(slice.to_ascii_uppercase()));
+            }
+            continue;
+        }
+
+        if paren_depth == 0 && current.len() < MAX_HEAD_TOKENS {
+            current.push(SqlHeadToken::Other);
+        }
+        pos = pos.saturating_add(1);
+    }
+
+    if !current.is_empty() {
+        statements.push(current);
+    }
+
+    statements
+}
+
+fn parse_dollar_quote_tag(bytes: &[u8], start: usize) -> Option<(usize, &[u8])> {
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let mut pos = start.saturating_add(1);
+    if bytes.get(pos) == Some(&b'$') {
+        let end = pos.saturating_add(1);
+        return bytes.get(start..end).map(|tag| (end, tag));
+    }
+    let first = *bytes.get(pos)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    pos = pos.saturating_add(1);
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'$' {
+            let end = pos.saturating_add(1);
+            return bytes.get(start..end).map(|tag| (end, tag));
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        pos = pos.saturating_add(1);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1201,5 +1514,69 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn validate_post_commit_sql_allows_safe_queries_and_clickhouse_ops() {
+        let allowed = [
+            "SELECT count(*) FROM dbo_orders;",
+            "WITH totals AS (SELECT count(*) AS n FROM dbo_orders) SELECT * FROM totals;",
+            "DESCRIBE dbo_orders;",
+            "EXPLAIN SELECT count(*) FROM dbo_orders;",
+            "EXPLAIN (FORMAT JSON) SELECT count(*) FROM dbo_orders;",
+            "SELECT 'SET enable_external_access = true; INSTALL httpfs;' AS note FROM dbo_orders;",
+            "SELECT $$ATTACH '/tmp/x.db'; COPY t TO '/tmp/y'$$ AS lit;",
+            "SELECT \"set\", \"load\", \"attach\" FROM dbo_orders;",
+            "-- leading comment mentioning INSTALL and SET\nSELECT 1;",
+            "/* block /* nested */ comment mentioning PRAGMA */\nSELECT 1;",
+            "REFRESH MATERIALIZED VIEW analytics.mv_orders;",
+            "GRANT SELECT ON analytics.* TO bi_readers;",
+            "SYSTEM RELOAD DICTIONARIES;",
+        ];
+        for sql in allowed {
+            validate_post_commit_sql(sql).unwrap_or_else(|err| {
+                panic!("expected safe SQL `{sql}` to pass, got error: {err}")
+            });
+        }
+    }
+
+    #[test]
+    fn validate_post_commit_sql_rejects_dot_commands_and_unsafe_statements() {
+        let disallowed = [
+            "",
+            "   \n\t  ",
+            "SELECT 1;\0",
+            ".shell touch /tmp/pwn\nSELECT 1;",
+            "   .system whoami",
+            "\t.read /etc/passwd",
+            "SELECT 1;\n  .output /tmp/out.txt",
+            "\u{feff}.open /etc/passwd",
+            "ATTACH '/tmp/evil.db' AS evil;",
+            "SELECT 1; attach '/tmp/evil.db' AS evil;",
+            "COPY (SELECT * FROM dbo_orders) TO '/tmp/leak.csv';",
+            "copy dbo_orders to '/tmp/leak.parquet' (FORMAT PARQUET);",
+            "COPY dbo_orders FROM '/etc/passwd';",
+            "INSTALL httpfs;",
+            "FORCE INSTALL httpfs;",
+            "LOAD httpfs;",
+            "LOAD '/tmp/evil.so';",
+            "SET enable_external_access = true;",
+            "RESET enable_external_access;",
+            "PRAGMA database_list;",
+            "EXPORT DATABASE '/tmp/dump';",
+            "IMPORT DATABASE '/tmp/dump';",
+            "/* comment */ INSTALL httpfs;",
+            "-- comment\nSET enable_external_access = true;",
+            "SELECT 1; /* sneaky */ PRAGMA platform;",
+            "EXPLAIN ANALYZE COPY (SELECT 1) TO '/tmp/pwn';",
+            "EXPLAIN (ANALYZE) COPY (SELECT 1) TO '/tmp/pwn';",
+            "EXPORT\n  DATABASE '/tmp/dump';",
+        ];
+        for sql in disallowed {
+            assert!(
+                validate_post_commit_sql(sql).is_err(),
+                "expected unsafe SQL `{sql}` to be rejected"
+            );
+        }
     }
 }

@@ -231,6 +231,14 @@ pub const MIGRATION_0021_UP: &str =
 pub const MIGRATION_0021_DOWN: &str =
     include_str!("../../../migrations/0021_partition_retry_backoff.down.sql");
 
+/// Embedded SQL for `migrations/0022_pipeline_destination_naming.up.sql`.
+pub const MIGRATION_0022_UP: &str =
+    include_str!("../../../migrations/0022_pipeline_destination_naming.up.sql");
+
+/// Embedded SQL for `migrations/0022_pipeline_destination_naming.down.sql`.
+pub const MIGRATION_0022_DOWN: &str =
+    include_str!("../../../migrations/0022_pipeline_destination_naming.down.sql");
+
 /// List all persisted custom workspace transform presets in deterministic creation order.
 pub const LIST_TRANSFORM_PRESETS_SQL: &str = r#"
 SELECT id, name, description, action, key_name, transform_params,
@@ -1168,6 +1176,16 @@ mod tests {
         assert!(LEASE_NEXT_PARTITION_SQL.contains("next_attempt_at = NULL"));
         assert!(FAIL_PARTITION_SQL.contains("next_attempt_at = CASE"));
         assert!(FAIL_PARTITION_SQL.contains("POWER(policy.multiplier"));
+
+        // Migration 0022: pipeline destination namespace modes, table prefix, and run target snapshots.
+        assert!(MIGRATION_0022_UP.contains("ADD COLUMN IF NOT EXISTS destination_namespace_mode"));
+        assert!(
+            MIGRATION_0022_UP.contains("ADD COLUMN IF NOT EXISTS destination_namespace_format")
+        );
+        assert!(MIGRATION_0022_UP.contains("ADD COLUMN IF NOT EXISTS destination_table_prefix"));
+        assert!(MIGRATION_0022_UP.contains("ADD COLUMN IF NOT EXISTS destination_targets JSONB"));
+        assert!(MIGRATION_0022_DOWN.contains("DROP COLUMN IF EXISTS destination_targets"));
+        assert!(MIGRATION_0022_DOWN.contains("DROP COLUMN IF EXISTS destination_namespace_mode"));
     }
 
     #[test]

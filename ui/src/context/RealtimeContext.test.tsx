@@ -540,7 +540,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
 
     // Verify 99+ formatting in both the accessible sr-only label and the hidden visual badge.
     const { unmount } = render(
-      <RealtimeActionsContext.Provider
+      <RealtimeActionsContext
         value={{
           markRead: vi.fn(),
           markAllRead: vi.fn(),
@@ -552,16 +552,14 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
           retryConnection: vi.fn(),
         }}
       >
-        <RealtimeConnectionContext.Provider
+        <RealtimeConnectionContext
           value={{ connectionState: 'connected', transportKind: 'mock-bus' }}
         >
-          <RealtimeFeedContext.Provider
-            value={{ feed: [], unreadCount: 105, persistToasts: false }}
-          >
+          <RealtimeFeedContext value={{ feed: [], unreadCount: 105, persistToasts: false }}>
             <RealtimeHeaderControls onNavigate={vi.fn()} />
-          </RealtimeFeedContext.Provider>
-        </RealtimeConnectionContext.Provider>
-      </RealtimeActionsContext.Provider>,
+          </RealtimeFeedContext>
+        </RealtimeConnectionContext>
+      </RealtimeActionsContext>,
     );
     const bellOverflow = screen.getByRole('button', {
       name: /live notifications \(99\+ unread\)/i,

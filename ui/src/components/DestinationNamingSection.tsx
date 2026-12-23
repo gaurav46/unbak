@@ -143,7 +143,7 @@ export function DestinationNamingSection({
                     className={`rounded-lg border px-2.5 py-2 text-center text-xs font-medium transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 disabled:opacity-50 ${
                       selected
                         ? 'border-emerald-600 bg-emerald-50 text-emerald-800 shadow-2xs'
-                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                     }`}
                   >
                     {opt.label}

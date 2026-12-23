@@ -409,9 +409,7 @@ async fn websocket_revalidates_session_on_lagged_broadcast_before_resync() {
     // buffer synchronously so the subscriber hits `RecvError::Lagged` without receiving the
     // revocation event itself.
     let admin_profile = srv.store.get_user(srv.admin_id).await.expect("get admin");
-    let admin_actor = AuthUser {
-        profile: admin_profile,
-    };
+    let admin_actor = AuthUser::interactive(admin_profile);
     srv.store
         .revoke_user_sessions(&admin_actor, srv.viewer_id)
         .await
@@ -457,13 +455,12 @@ async fn websocket_revalidates_token_on_ping_and_periodic_recheck() {
         WsServerFrame::Authenticated { .. }
     ));
 
-    let admin_actor = AuthUser {
-        profile: srv
-            .store
+    let admin_actor = AuthUser::interactive(
+        srv.store
             .get_user(srv.admin_id)
             .await
             .expect("admin profile"),
-    };
+    );
     srv.store
         .revoke_user_sessions(&admin_actor, srv.viewer_id)
         .await
@@ -501,13 +498,13 @@ async fn websocket_revalidates_token_on_ping_and_periodic_recheck() {
         WsServerFrame::Authenticated { .. }
     ));
 
-    let admin_actor_2 = AuthUser {
-        profile: srv_periodic
+    let admin_actor_2 = AuthUser::interactive(
+        srv_periodic
             .store
             .get_user(srv_periodic.admin_id)
             .await
             .expect("admin profile"),
-    };
+    );
     srv_periodic
         .store
         .revoke_user_sessions(&admin_actor_2, srv_periodic.viewer_id)
@@ -801,7 +798,7 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
     assert_eq!(inner.pqc_verify_count(), 2);
 
     // Revoking the rotated session is enforced immediately on the very next Ping without PQC verify.
-    let admin_actor = AuthUser { profile: admin };
+    let admin_actor = AuthUser::interactive(admin);
     inner
         .revoke_user_sessions(&admin_actor, viewer.id)
         .await
@@ -1617,13 +1614,12 @@ async fn catalog_doc_classification_review_and_sample_unmask_emit_typed_route_co
     let steward_tok = login(&srv.app, "ws.steward", "steward-pass-123").await;
     let approver_tok = login(&srv.app, "ws.approver", "approver-pass-123").await;
 
-    let admin_actor = AuthUser {
-        profile: srv
-            .store
+    let admin_actor = AuthUser::interactive(
+        srv.store
             .get_user(srv.admin_id)
             .await
             .expect("admin profile"),
-    };
+    );
     let conn = srv
         .store
         .create_connection(

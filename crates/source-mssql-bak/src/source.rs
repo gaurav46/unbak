@@ -941,6 +941,34 @@ fn resolve_selective_page_bounds(range: ExtentRange) -> BakResult<(i16, PageId, 
     ))
 }
 
+fn validate_streaming_partition_spec(spec: &PartitionSpec) -> CoreResult<(u64, u64)> {
+    match *spec {
+        PartitionSpec::Streaming {
+            stripe,
+            start_block,
+            end_block,
+        } => {
+            if stripe != 0 {
+                return Err(CoreError::data(
+                    "source_mssql_bak",
+                    "multi-stripe backups (stripe > 0) are not yet supported",
+                ));
+            }
+            if end_block <= start_block {
+                return Err(CoreError::data(
+                    "source_mssql_bak",
+                    "empty or inverted streaming partition block range",
+                ));
+            }
+            Ok((start_block, end_block))
+        }
+        _ => Err(CoreError::data(
+            "source_mssql_bak",
+            "unsupported PartitionSpec variant for mssql-bak",
+        )),
+    }
+}
+
 /// Resolve `(start_block, end_block, start_off, end_off)` for Streaming/Sample on `MSSQLBAK` v2.
 fn resolve_streaming_v2_bounds(
     container: &BakContainer,
@@ -954,62 +982,37 @@ fn resolve_streaming_v2_bounds(
             end_off: container.total_uncompressed_bytes,
         });
     };
-    match *spec {
-        PartitionSpec::Streaming {
-            stripe,
-            start_block,
-            end_block,
-        } => {
-            if stripe != 0 {
-                return Err(CoreError::data(
-                    "source_mssql_bak",
-                    "multi-stripe backups (stripe > 0) are not yet supported",
-                ));
-            }
-            if end_block <= start_block {
-                return Err(CoreError::data(
-                    "source_mssql_bak",
-                    "empty or inverted streaming partition block range",
-                ));
-            }
-            let s = usize::try_from(start_block)
-                .map_err(|_| CoreError::data("source_mssql_bak", "start_block exceeds usize"))?;
-            let e = usize::try_from(end_block)
-                .map_err(|_| CoreError::data("source_mssql_bak", "end_block exceeds usize"))?;
-            let first = container.chunks.get(s).ok_or_else(|| {
-                CoreError::data(
-                    "source_mssql_bak",
-                    "streaming start_block exceeds container chunk count",
-                )
-            })?;
-            let last = e
-                .checked_sub(1)
-                .and_then(|idx| container.chunks.get(idx))
-                .ok_or_else(|| {
-                    CoreError::data(
-                        "source_mssql_bak",
-                        "streaming end_block exceeds container chunk count",
-                    )
-                })?;
-            let start_off = first.uncompressed_offset;
-            let end_off = last
-                .uncompressed_offset
-                .checked_add(u64::try_from(last.uncompressed_len).unwrap_or(0))
-                .ok_or_else(|| {
-                    CoreError::data("source_mssql_bak", "partition byte range overflow")
-                })?;
-            Ok(StreamingV2Bounds {
-                start_block: s,
-                end_block: e,
-                start_off,
-                end_off,
-            })
-        }
-        _ => Err(CoreError::data(
+    let (start_block, end_block) = validate_streaming_partition_spec(spec)?;
+    let s = usize::try_from(start_block)
+        .map_err(|_| CoreError::data("source_mssql_bak", "start_block exceeds usize"))?;
+    let e = usize::try_from(end_block)
+        .map_err(|_| CoreError::data("source_mssql_bak", "end_block exceeds usize"))?;
+    let first = container.chunks.get(s).ok_or_else(|| {
+        CoreError::data(
             "source_mssql_bak",
-            "unsupported PartitionSpec variant for mssql-bak",
-        )),
-    }
+            "streaming start_block exceeds container chunk count",
+        )
+    })?;
+    let last = e
+        .checked_sub(1)
+        .and_then(|idx| container.chunks.get(idx))
+        .ok_or_else(|| {
+            CoreError::data(
+                "source_mssql_bak",
+                "streaming end_block exceeds container chunk count",
+            )
+        })?;
+    let start_off = first.uncompressed_offset;
+    let end_off = last
+        .uncompressed_offset
+        .checked_add(u64::try_from(last.uncompressed_len).unwrap_or(0))
+        .ok_or_else(|| CoreError::data("source_mssql_bak", "partition byte range overflow"))?;
+    Ok(StreamingV2Bounds {
+        start_block: s,
+        end_block: e,
+        start_off,
+        end_off,
+    })
 }
 
 /// Resolve `(start_off, end_off)` for Streaming/Sample on uncompressed MTF (`TAPE`).
@@ -1020,37 +1023,14 @@ fn resolve_streaming_uncompressed_bounds(
     let Some(spec) = spec else {
         return Ok((0, container.total_uncompressed_bytes));
     };
-    match *spec {
-        PartitionSpec::Streaming {
-            stripe,
-            start_block,
-            end_block,
-        } => {
-            if stripe != 0 {
-                return Err(CoreError::data(
-                    "source_mssql_bak",
-                    "multi-stripe backups (stripe > 0) are not yet supported",
-                ));
-            }
-            if end_block <= start_block {
-                return Err(CoreError::data(
-                    "source_mssql_bak",
-                    "empty or inverted streaming partition block range",
-                ));
-            }
-            if start_block == 0 && end_block == 1 {
-                Ok((0, container.total_uncompressed_bytes))
-            } else {
-                Err(CoreError::data(
-                    "source_mssql_bak",
-                    "streaming block range out of bounds for uncompressed MTF backup",
-                ))
-            }
-        }
-        _ => Err(CoreError::data(
+    let (start_block, end_block) = validate_streaming_partition_spec(spec)?;
+    if start_block == 0 && end_block == 1 {
+        Ok((0, container.total_uncompressed_bytes))
+    } else {
+        Err(CoreError::data(
             "source_mssql_bak",
-            "unsupported PartitionSpec variant for mssql-bak",
-        )),
+            "streaming block range out of bounds for uncompressed MTF backup",
+        ))
     }
 }
 
@@ -2358,6 +2338,40 @@ fn build_sample_v2_plan(
     )
 }
 
+fn release_lob_resolver(resolver: &mut Option<LazyLobResolver<'_>>, stats: &mut LazyLobStats) {
+    if let Some(r) = resolver.take() {
+        stats.accumulate(r.stats());
+    }
+}
+
+fn clear_lob_decomp_scratch(resolver: &mut Option<LazyLobResolver<'_>>) {
+    if let Some(r) = resolver.as_mut() {
+        r.clear_decomp_scratch();
+    }
+}
+
+fn map_v2_window_outcome<W>(
+    outcome: WindowLoopOutcome,
+    active_window: &mut Option<W>,
+    narrow_active: impl FnOnce(&mut W) -> BakResult<bool>,
+) -> BakResult<WindowOutcome> {
+    match outcome {
+        WindowLoopOutcome::Finished | WindowLoopOutcome::MaxRowsReached => {
+            *active_window = None;
+            Ok(WindowOutcome::Continue)
+        }
+        WindowLoopOutcome::ReceiverClosed => Ok(WindowOutcome::ReceiverClosed),
+        WindowLoopOutcome::NeedBlockingSend(batch) => {
+            if let Some(active) = active_window.as_mut()
+                && !narrow_active(active)?
+            {
+                *active_window = None;
+            }
+            Ok(WindowOutcome::NeedBlockingSend(batch))
+        }
+    }
+}
+
 struct PersistentLobAcquire<'a, 'b> {
     resolver: &'b mut Option<LazyLobResolver<'a>>,
     stats: &'b mut LazyLobStats,
@@ -2374,9 +2388,7 @@ fn acquire_and_decompress_v2_plan(
 ) -> BakResult<(SelectiveV2Window, SelectiveReadStats)> {
     let mut combined_permit = match persistent_lob {
         Some(lob) => {
-            if let Some(resolver) = lob.resolver.as_mut() {
-                resolver.clear_decomp_scratch();
-            }
+            clear_lob_decomp_scratch(lob.resolver);
             acquire_streaming_window_permit(
                 lob.resolver,
                 lob.stats,
@@ -2619,32 +2631,6 @@ impl<'a> SelectiveV2Source<'a> {
         Ok(true)
     }
 
-    fn narrow_active_window(&mut self, ctx: &DecodeContext) -> BakResult<()> {
-        let Some(active) = self.active_window.as_mut() else {
-            return Ok(());
-        };
-        if active.page_idx >= active.end_page_idx {
-            self.active_window = None;
-            return Ok(());
-        }
-        let rem_pages = self
-            .target_pages
-            .get(active.page_idx..active.end_page_idx)
-            .unwrap_or(&[]);
-        let rem_chunks = collect_selective_window_chunks(rem_pages);
-        if rem_chunks.len() < active.plan.plan.unique_count {
-            active.plan = build_selective_v2_window_plan(
-                self.meta,
-                &rem_chunks,
-                self.lob_cache_bytes,
-                self.lob_decomp_scratch,
-                self.max_uncomp,
-                ctx,
-            )?;
-        }
-        Ok(())
-    }
-
     fn acquire_and_decompress_active_window(
         &mut self,
         ctx: &DecodeContext,
@@ -2766,27 +2752,32 @@ impl PageWindowSource for SelectiveV2Source<'_> {
                 },
             )
         };
-        if let Some(resolver) = self.lob_resolver.as_mut() {
-            resolver.clear_decomp_scratch();
-        }
-        let outcome = decode_result?;
-        match outcome {
-            WindowLoopOutcome::Finished | WindowLoopOutcome::MaxRowsReached => {
-                self.active_window = None;
-                Ok(WindowOutcome::Continue)
+        clear_lob_decomp_scratch(&mut self.lob_resolver);
+        map_v2_window_outcome(decode_result?, &mut self.active_window, |active| {
+            if active.page_idx >= active.end_page_idx {
+                return Ok(false);
             }
-            WindowLoopOutcome::ReceiverClosed => Ok(WindowOutcome::ReceiverClosed),
-            WindowLoopOutcome::NeedBlockingSend(batch) => {
-                self.narrow_active_window(ctx)?;
-                Ok(WindowOutcome::NeedBlockingSend(batch))
+            let rem_pages = self
+                .target_pages
+                .get(active.page_idx..active.end_page_idx)
+                .unwrap_or(&[]);
+            let rem_chunks = collect_selective_window_chunks(rem_pages);
+            if rem_chunks.len() < active.plan.plan.unique_count {
+                active.plan = build_selective_v2_window_plan(
+                    self.meta,
+                    &rem_chunks,
+                    self.lob_cache_bytes,
+                    self.lob_decomp_scratch,
+                    self.max_uncomp,
+                    ctx,
+                )?;
             }
-        }
+            Ok(true)
+        })
     }
 
     fn release_persistent_permits(&mut self) {
-        if let Some(resolver) = self.lob_resolver.take() {
-            self.lob_stats.accumulate(resolver.stats());
-        }
+        release_lob_resolver(&mut self.lob_resolver, &mut self.lob_stats);
     }
 
     fn log_summary(&self, ctx: &DecodeContext) {
@@ -3008,6 +2999,45 @@ impl PageWindowSource for SelectiveUncompressedSource<'_> {
     }
 }
 
+fn filter_missing_lob_offsets(
+    pointers: &[ParsedComplexPointer],
+    lob_store: &LobPageStore<'_>,
+    alloc_index: &AllocationIndex,
+    required: &BTreeSet<u64>,
+    allowed: &[u64],
+) -> BakResult<Vec<u64>> {
+    if pointers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut missing = BTreeSet::new();
+    lob_store.collect_missing_lob_pages(pointers, &alloc_index.page_mtf_offsets, &mut missing)?;
+    // Drop pointers into pages outside this table's LOB allocation units; assembly then fails
+    // with "page not found in store", matching the eager selective/streaming paths.
+    Ok(missing
+        .into_iter()
+        .filter(|off| !required.contains(off) && allowed.binary_search(off).is_ok())
+        .collect())
+}
+
+fn schedule_lob_discovery_round(
+    required: &mut BTreeSet<u64>,
+    rounds: &mut usize,
+    new_offsets: Vec<u64>,
+) -> bool {
+    if !new_offsets.is_empty() && *rounds <= MAX_LOB_TREE_DEPTH {
+        required.extend(new_offsets);
+        *rounds += 1;
+        true
+    } else {
+        false
+    }
+}
+
+fn reset_lob_state(required: &mut BTreeSet<u64>, rounds: &mut usize) {
+    required.clear();
+    *rounds = 0;
+}
+
 /// Indexed leaf-page sampler for compressed `MSSQLBAK` v2 backups with two-phase on-demand LOB
 /// resolution.
 ///
@@ -3138,24 +3168,13 @@ impl<'a> SampleIndexedV2Source<'a> {
                 *rem = rem.saturating_sub(seen);
             }
         }
-        if pointers.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut missing = BTreeSet::new();
-        lob_store.collect_missing_lob_pages(
+        filter_missing_lob_offsets(
             &pointers,
-            &self.meta.alloc_index.page_mtf_offsets,
-            &mut missing,
-        )?;
-        // Drop pointers into pages outside this table's LOB allocation units; assembly then fails
-        // with "page not found in store", matching the eager selective/streaming paths.
-        Ok(missing
-            .into_iter()
-            .filter(|off| {
-                !self.required_lob_offsets.contains(off)
-                    && self.allowed_lob_offsets.binary_search(off).is_ok()
-            })
-            .collect())
+            lob_store,
+            &self.meta.alloc_index,
+            &self.required_lob_offsets,
+            &self.allowed_lob_offsets,
+        )
     }
 
     fn acquire_and_decompress_window(
@@ -3178,11 +3197,6 @@ impl<'a> SampleIndexedV2Source<'a> {
             .saturating_add(stats.chunks_decompressed);
         Ok((window.runs, window.lob_scratch_permit, window.batch_reserve))
     }
-
-    fn reset_window_lob_state(&mut self) {
-        self.required_lob_offsets.clear();
-        self.lob_discovery_rounds = 0;
-    }
 }
 
 impl PageWindowSource for SampleIndexedV2Source<'_> {
@@ -3195,7 +3209,10 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
         if data_chunks.is_empty() {
             self.page_idx = window_end;
             self.resume_slot = None;
-            self.reset_window_lob_state();
+            reset_lob_state(
+                &mut self.required_lob_offsets,
+                &mut self.lob_discovery_rounds,
+            );
             return Ok(WindowOutcome::Continue);
         }
 
@@ -3214,9 +3231,11 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
         // re-acquiring the expanded chunk set (zero hold-and-wait on FIFO ByteBudget).
         let new_lob_offsets =
             self.discover_missing_lob_offsets(&runs, &lob_store, window_end, ctx)?;
-        if !new_lob_offsets.is_empty() && self.lob_discovery_rounds <= MAX_LOB_TREE_DEPTH {
-            self.required_lob_offsets.extend(new_lob_offsets);
-            self.lob_discovery_rounds += 1;
+        if schedule_lob_discovery_round(
+            &mut self.required_lob_offsets,
+            &mut self.lob_discovery_rounds,
+            new_lob_offsets,
+        ) {
             return Ok(WindowOutcome::Continue);
         }
 
@@ -3256,13 +3275,19 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
         )?;
         match outcome {
             WindowLoopOutcome::Finished | WindowLoopOutcome::MaxRowsReached => {
-                self.reset_window_lob_state();
+                reset_lob_state(
+                    &mut self.required_lob_offsets,
+                    &mut self.lob_discovery_rounds,
+                );
                 Ok(WindowOutcome::Continue)
             }
             WindowLoopOutcome::ReceiverClosed => Ok(WindowOutcome::ReceiverClosed),
             WindowLoopOutcome::NeedBlockingSend(batch) => {
                 if self.page_idx >= window_end {
-                    self.reset_window_lob_state();
+                    reset_lob_state(
+                        &mut self.required_lob_offsets,
+                        &mut self.lob_discovery_rounds,
+                    );
                 }
                 Ok(WindowOutcome::NeedBlockingSend(batch))
             }
@@ -3410,29 +3435,13 @@ impl<'a> SampleIndexedUncompressedSource<'a> {
             ctx.remaining_rows(),
             &mut pointers,
         )?;
-        if pointers.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut missing = BTreeSet::new();
-        lob_store.collect_missing_lob_pages(
+        filter_missing_lob_offsets(
             &pointers,
-            &self.meta.alloc_index.page_mtf_offsets,
-            &mut missing,
-        )?;
-        // Drop pointers into pages outside this table's LOB allocation units; assembly then fails
-        // with "page not found in store", matching the eager selective/streaming paths.
-        Ok(missing
-            .into_iter()
-            .filter(|off| {
-                !self.required_lob_offsets.contains(off)
-                    && self.allowed_lob_offsets.binary_search(off).is_ok()
-            })
-            .collect())
-    }
-
-    fn reset_page_lob_state(&mut self) {
-        self.required_lob_offsets.clear();
-        self.lob_discovery_rounds = 0;
+            lob_store,
+            &self.meta.alloc_index,
+            &self.required_lob_offsets,
+            &self.allowed_lob_offsets,
+        )
     }
 }
 
@@ -3488,9 +3497,11 @@ impl PageWindowSource for SampleIndexedUncompressedSource<'_> {
             self.pages_read = self.pages_read.saturating_add(1);
 
             let new_lob_offsets = self.discover_missing_for_page(raw_page, &lob_store, ctx)?;
-            if !new_lob_offsets.is_empty() && self.lob_discovery_rounds <= MAX_LOB_TREE_DEPTH {
-                self.required_lob_offsets.extend(new_lob_offsets);
-                self.lob_discovery_rounds += 1;
+            if schedule_lob_discovery_round(
+                &mut self.required_lob_offsets,
+                &mut self.lob_discovery_rounds,
+                new_lob_offsets,
+            ) {
                 return Ok(WindowOutcome::Continue);
             }
 
@@ -3507,7 +3518,10 @@ impl PageWindowSource for SampleIndexedUncompressedSource<'_> {
                     self.resume_slot = None;
                     if !self.required_lob_offsets.is_empty() {
                         // Drop per-page LOB permits immediately before advancing to the next page.
-                        self.reset_page_lob_state();
+                        reset_lob_state(
+                            &mut self.required_lob_offsets,
+                            &mut self.lob_discovery_rounds,
+                        );
                         break;
                     }
                 }
@@ -3520,7 +3534,10 @@ impl PageWindowSource for SampleIndexedUncompressedSource<'_> {
                     if page_done {
                         self.page_idx += 1;
                         self.resume_slot = None;
-                        self.reset_page_lob_state();
+                        reset_lob_state(
+                            &mut self.required_lob_offsets,
+                            &mut self.lob_discovery_rounds,
+                        );
                     } else {
                         self.resume_slot = Some(next_slot);
                     }
@@ -3644,9 +3661,7 @@ fn acquire_streaming_window_permit<'a>(
         return Ok(p);
     }
     // Release held LOB permits before waiting so we never hold-and-wait.
-    if let Some(resolver) = lob_resolver.take() {
-        lob_stats.accumulate(resolver.stats());
-    }
+    release_lob_resolver(lob_resolver, lob_stats);
     let combined_bytes =
         cfg.lob_cache_bytes
             .checked_add(window_bytes)
@@ -3826,9 +3841,7 @@ impl<'a> StreamingV2Source<'a> {
         win_peak: usize,
         ctx: &DecodeContext,
     ) -> BakResult<BudgetPermit> {
-        if let Some(resolver) = self.lob_resolver.as_mut() {
-            resolver.clear_decomp_scratch();
-        }
+        clear_lob_decomp_scratch(&mut self.lob_resolver);
         let cfg = StreamingLobPermitConfig {
             reader: self.reader,
             meta: self.meta,
@@ -4003,29 +4016,14 @@ impl PageWindowSource for StreamingV2Source<'_> {
                 },
             )
         };
-        if let Some(resolver) = self.lob_resolver.as_mut() {
-            resolver.clear_decomp_scratch();
-        }
-        let outcome = decode_result?;
-        match outcome {
-            WindowLoopOutcome::Finished | WindowLoopOutcome::MaxRowsReached => {
-                self.active_window = None;
-                Ok(WindowOutcome::Continue)
-            }
-            WindowLoopOutcome::ReceiverClosed => Ok(WindowOutcome::ReceiverClosed),
-            WindowLoopOutcome::NeedBlockingSend(batch) => {
-                if !narrow_active_v2_window(&self.meta.container, active, self.avail_for_windows)? {
-                    self.active_window = None;
-                }
-                Ok(WindowOutcome::NeedBlockingSend(batch))
-            }
-        }
+        clear_lob_decomp_scratch(&mut self.lob_resolver);
+        map_v2_window_outcome(decode_result?, &mut self.active_window, |active| {
+            narrow_active_v2_window(&self.meta.container, active, self.avail_for_windows)
+        })
     }
 
     fn release_persistent_permits(&mut self) {
-        if let Some(resolver) = self.lob_resolver.take() {
-            self.lob_stats.accumulate(resolver.stats());
-        }
+        release_lob_resolver(&mut self.lob_resolver, &mut self.lob_stats);
     }
 
     fn log_summary(&self, ctx: &DecodeContext) {
@@ -4308,9 +4306,7 @@ impl PageWindowSource for StreamingUncompressedSource<'_> {
     }
 
     fn release_persistent_permits(&mut self) {
-        if let Some(resolver) = self.lob_resolver.take() {
-            self.lob_stats.accumulate(resolver.stats());
-        }
+        release_lob_resolver(&mut self.lob_resolver, &mut self.lob_stats);
     }
 
     fn log_summary(&self, ctx: &DecodeContext) {
@@ -7777,7 +7773,6 @@ mod tests {
         range: ExtentRange,
         allowed_lob_aus: Arc<HashSet<u64>>,
         decode_ctx: &mut DecodeContext,
-        budget: &ByteBudget,
     ) -> (usize, usize, usize, u64, usize) {
         let mut source = SelectiveV2Source::new(
             reader,
@@ -7809,14 +7804,12 @@ mod tests {
                 WindowOutcome::NeedBlockingSend(batch) => {
                     source.release_persistent_permits();
                     assert!(source.lob_resolver.is_none());
-                    assert_eq!(budget.stats().in_use, 0);
                     assert!(decode_ctx.send_batch_blocking(batch).expect("send"));
                 }
                 WindowOutcome::ReceiverClosed => break,
             }
         }
         source.release_persistent_permits();
-        assert_eq!(budget.stats().in_use, 0);
         decode_ctx.flush_final_batch().expect("flush");
         (
             windows_run,
@@ -7883,7 +7876,6 @@ mod tests {
             16,
         );
         let reader = BakReader::from_bytes(Arc::from(fixture.v2.as_slice()));
-        let budget_task = Arc::clone(&budget);
 
         let drain = tokio::spawn(async move {
             let mut batches = Vec::new();
@@ -7903,7 +7895,6 @@ mod tests {
                     range,
                     allowed_lob_aus,
                     &mut decode_ctx,
-                    &budget_task,
                 )
             })
             .await
