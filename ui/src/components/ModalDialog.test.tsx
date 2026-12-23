@@ -300,4 +300,115 @@ describe('ModalDialog', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(menuButton).toHaveFocus();
   });
+
+  it('caps default centered dialogs to the dynamic viewport with flex-col and fallback vertical scroll', () => {
+    render(
+      <ModalDialog open onClose={() => {}} labelledBy="viewport-cap-title">
+        <h2 id="viewport-cap-title">Viewport Capped Modal</h2>
+        <p>Long body content</p>
+      </ModalDialog>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /viewport capped modal/i });
+    expect(dialog).toHaveClass('flex', 'flex-col', 'max-h-[calc(100dvh-2rem)]', 'overflow-y-auto');
+  });
+
+  it('adds viewport height cap and fallback vertical scroll to custom-styled centered dialogs without height overrides', () => {
+    render(
+      <ModalDialog
+        open
+        onClose={() => {}}
+        labelledBy="custom-centered-title"
+        className="w-full max-w-md rounded-2xl border border-outline bg-white p-5 shadow-xl space-y-4"
+      >
+        <h2 id="custom-centered-title">Custom Centered Modal</h2>
+        <p>Body content</p>
+      </ModalDialog>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /custom centered modal/i });
+    expect(dialog).toHaveClass('max-h-[calc(100dvh-2rem)]', 'overflow-y-auto');
+    expect(dialog).not.toHaveClass('overflow-hidden');
+  });
+
+  it('pins header and footer slots around a scrollable body container', () => {
+    render(
+      <ModalDialog
+        open
+        onClose={() => {}}
+        labelledBy="slotted-modal-title"
+        header={<h2 id="slotted-modal-title">Slotted Modal</h2>}
+        bodyClassName="px-5 py-4"
+        footer={<button type="button">Save</button>}
+      >
+        <p>Scrollable content</p>
+      </ModalDialog>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /slotted modal/i });
+    expect(dialog).toHaveClass('flex', 'flex-col', 'max-h-[calc(100dvh-2rem)]', 'overflow-hidden');
+    expect(dialog).not.toHaveClass('overflow-y-auto');
+
+    const heading = screen.getByRole('heading', { name: /slotted modal/i });
+    expect(heading.parentElement).toHaveClass('shrink-0');
+
+    const bodyText = screen.getByText('Scrollable content');
+    expect(bodyText.parentElement).toHaveClass(
+      'flex-1',
+      'min-h-0',
+      'overflow-y-auto',
+      'px-5',
+      'py-4',
+    );
+
+    const saveButton = screen.getByRole('button', { name: /^save$/i });
+    expect(saveButton.parentElement).toHaveClass('shrink-0');
+  });
+
+  it('submits slotted form dialogs via both Enter key and pinned footer submit button', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn((e: React.SubmitEvent<HTMLFormElement>) => e.preventDefault());
+
+    render(
+      <ModalDialog
+        open
+        onClose={() => {}}
+        labelledBy="slotted-form-title"
+        header={<h2 id="slotted-form-title">Slotted Form Modal</h2>}
+        formProps={{ onSubmit, 'aria-label': 'Slotted form' }}
+        footer={<button type="submit">Submit form</button>}
+      >
+        <label htmlFor="slotted-input">Name</label>
+        <input id="slotted-input" type="text" defaultValue="alpha" />
+      </ModalDialog>,
+    );
+
+    const input = screen.getByLabelText('Name');
+    await user.click(input);
+    await user.keyboard('{Enter}');
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: /submit form/i }));
+    expect(onSubmit).toHaveBeenCalledTimes(2);
+  });
+
+  it('preserves full-height slide-over drawer overrides without adding centered viewport caps', () => {
+    render(
+      <ModalDialog
+        open
+        onClose={() => {}}
+        labelledBy="slide-over-title"
+        backdropClassName="fixed inset-0 z-50 flex justify-end bg-slate-900/25"
+        className="flex h-full w-full max-w-[480px] flex-col border-l border-slate-200 bg-white shadow-2xl"
+      >
+        <h2 id="slide-over-title">Slide-over Drawer</h2>
+        <button type="button">Close</button>
+      </ModalDialog>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /slide-over drawer/i });
+    expect(dialog).toHaveClass('h-full', 'flex', 'flex-col', 'max-w-[480px]');
+    expect(dialog).not.toHaveClass('max-h-[calc(100dvh-2rem)]');
+    expect(dialog).not.toHaveClass('overflow-y-auto');
+  });
 });
