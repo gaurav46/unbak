@@ -616,6 +616,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000301',
@@ -735,6 +736,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000311',
@@ -845,6 +847,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000321',
@@ -983,6 +986,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000331',
@@ -1062,6 +1066,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000341',
@@ -2372,6 +2377,8 @@ describe('PipelinesRunsScreen', () => {
         sink_id: '00000000-0000-4000-8003-000000000001',
         target_mode: 'raw',
         drift_policy: 'block_breaking',
+        pre_run_freshness_check_enabled: true,
+        pre_run_freshness_limit_secs: 900,
         schedule_cron: '0 * * * *',
         schedule_enabled: false,
         next_run_at: null,
@@ -2392,6 +2399,7 @@ describe('PipelinesRunsScreen', () => {
         retry_initial_delay_secs: 10,
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
+        destination_namespace_mode: 'destination_defined',
         created_at: '2026-11-19T09:00:00Z',
       },
       {
@@ -2403,6 +2411,8 @@ describe('PipelinesRunsScreen', () => {
         sink_id: '00000000-0000-4000-8003-000000000002',
         target_mode: 'lake',
         drift_policy: 'warn',
+        pre_run_freshness_check_enabled: false,
+        pre_run_freshness_limit_secs: 900,
         schedule_cron: '0 2 * * *',
         schedule_enabled: true,
         next_run_at: '2026-12-22T02:00:00Z',
@@ -2422,6 +2432,7 @@ describe('PipelinesRunsScreen', () => {
         retry_initial_delay_secs: 10,
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
+        destination_namespace_mode: 'destination_defined',
         created_at: '2026-11-14T09:00:00Z',
       },
     ];
@@ -2540,6 +2551,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 3,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000401',
@@ -3062,6 +3074,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 2,
       triggered_by: 'riley.operator',
       started_at: '2026-12-15T03:36:30Z',
@@ -3590,6 +3603,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 4,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [],
       rows_in: 1000,
       rows_out: 1000,
@@ -3708,6 +3722,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 4,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [],
       rows_in: 100,
       rows_out: 100,
@@ -4112,6 +4127,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -4267,6 +4283,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -4435,6 +4452,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -4599,6 +4617,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -4722,6 +4741,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -5024,6 +5044,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 288,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 500,
       rows_in: 144_000,
       rows_out: 144_000,
@@ -5091,6 +5112,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 0,
       rows_in: 50_000,
       rows_out: 50_000,
@@ -5253,6 +5275,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 4,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 12,
       rows_in: 4000,
       rows_out: 4000,
@@ -5315,6 +5338,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 0,
       rows_in: 50_000,
       rows_out: 50_000,
@@ -5473,6 +5497,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 2,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000701',
@@ -5622,6 +5647,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000711',
@@ -5819,6 +5845,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_total: 1,
       partitions_completed: 1,
       data_committed: true,
+      destination_targets: [],
       post_job_results: [
         {
           script_id: '00000000-0000-4000-8000-000000009101',
@@ -5993,6 +6020,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       rows_in: 12_500,
       rows_out: 12_500,
       bytes_written: 1_200_000,
@@ -6096,6 +6124,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 2,
       data_committed: true,
       post_job_results: [],
+      destination_targets: [],
       rows_in: 1000,
       rows_out: 1000,
       bytes_written: 64_000,
@@ -6315,6 +6344,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 97,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       rows_in: 220_800,
       rows_out: 220_800,
       bytes_written: 12_000_000,
@@ -6483,6 +6513,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       rows_in: 10_000,
       rows_out: 10_000,
       bytes_written: 1_048_576,
@@ -6585,6 +6616,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       rows_in: 120_000,
       rows_out: 120_000,
       bytes_written: 12 * 1024 * 1024,
@@ -6800,6 +6832,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 1,
       data_committed: true,
       post_job_results: [],
+      destination_targets: [],
       rows_in: 60_000,
       rows_out: 60_000,
       bytes_written: 6 * 1024 * 1024,
@@ -6917,6 +6950,7 @@ describe('PipelinesRunsScreen', () => {
       partitions_completed: 0,
       data_committed: false,
       post_job_results: [],
+      destination_targets: [],
       partitions_total: 1,
       key_versions: {},
       triggered_by: '00000000-0000-4000-8001-000000000005',
@@ -7190,6 +7224,7 @@ describe('PipelinesRunsScreen', () => {
         partitions_completed: 1,
         data_committed: false,
         post_job_results: [],
+        destination_targets: [],
         partitions: [
           {
             id: '00000000-0000-4000-800d-000000000901',
@@ -7314,5 +7349,109 @@ describe('PipelinesRunsScreen', () => {
       rectSpy.mockRestore();
       vi.unstubAllGlobals();
     }
+  });
+
+  it('displays Checking schema… badge, deferred freshness banner, and updates pre-run freshness settings in EditPipelineForm', async () => {
+    const user = userEvent.setup();
+    const patchPayloads: Array<Record<string, unknown>> = [];
+    const staleSnapshotAt = new Date(Date.now() - (3 * 60 + 12) * 60_000).toISOString();
+    let pipelines: Pipeline[] = [
+      {
+        id: PIPELINE_CLAIMS,
+        name: 'nightly-billing-mask',
+        connection_id: '00000000-0000-4000-8002-000000000002',
+        policy_id: POLICY_CLINICAL,
+        policy_version: 2,
+        sink_id: '00000000-0000-4000-8003-000000000002',
+        target_mode: 'lake',
+        drift_policy: 'block_breaking',
+        destination_namespace_mode: 'source_defined',
+        pre_run_freshness_check_enabled: true,
+        pre_run_freshness_limit_secs: 900,
+        pending_freshness_discovery_job_id: '00000000-0000-4000-8009-000000000099',
+        pending_freshness_scheduled_for: '2026-12-23T02:00:00Z',
+        pending_freshness_snapshot_at: staleSnapshotAt,
+        schedule_cron: '0 2 * * *',
+        schedule_timezone: null,
+        schedule_enabled: true,
+        next_run_at: '2026-12-23T02:00:00Z',
+        last_scheduled_at: null,
+        consecutive_failures: 0,
+        first_failure_at: null,
+        failure_warning_sent_at: null,
+        auto_disabled_at: null,
+        auto_disable_reason: null,
+        failure_warning_count: 20,
+        failure_warning_window_hours: 96,
+        failure_auto_disable_count: 30,
+        failure_auto_disable_window_hours: 168,
+        post_job_scripts: [],
+        retry_max_attempts: 5,
+        retry_initial_delay_secs: 10,
+        retry_max_delay_secs: 300,
+        retry_backoff_multiplier: 2,
+        created_by: '00000000-0000-4000-8001-000000000002',
+        created_at: '2026-11-19T09:00:00Z',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(pipelines)),
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLAIMS}`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        patchPayloads.push(body);
+        pipelines = pipelines.map((p) =>
+          p.id === PIPELINE_CLAIMS
+            ? {
+                ...p,
+                pre_run_freshness_check_enabled:
+                  typeof body.pre_run_freshness_check_enabled === 'boolean'
+                    ? body.pre_run_freshness_check_enabled
+                    : p.pre_run_freshness_check_enabled,
+                pre_run_freshness_limit_secs:
+                  typeof body.pre_run_freshness_limit_secs === 'number'
+                    ? body.pre_run_freshness_limit_secs
+                    : p.pre_run_freshness_limit_secs,
+              }
+            : p,
+        );
+        return HttpResponse.json(pipelines[0]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    expect(
+      await screen.findByTestId(`pipeline-checking-schema-${PIPELINE_CLAIMS}`),
+    ).toHaveTextContent('Checking schema…');
+    expect(screen.getByTestId(`pipeline-freshness-meta-${PIPELINE_CLAIMS}`)).toHaveTextContent(
+      /Pre-run check: 15m/i,
+    );
+    expect(screen.getByTestId(`pipeline-freshness-banner-${PIPELINE_CLAIMS}`)).toHaveTextContent(
+      /Pre-run freshness check queued \(snapshot 3h 12m old, limit 15m\)\. Run will start once unbak-worker completes scan\./i,
+    );
+
+    // Open EditPipelineForm, change freshness limit to 1 hour (3600s), and toggle off then on.
+    await user.click(screen.getByRole('button', { name: /edit nightly-billing-mask/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline nightly-billing-mask/i,
+    });
+    const limitSelect = within(editForm).getByLabelText(/freshness limit/i);
+    await user.selectOptions(limitSelect, '3600');
+    const toggle = within(editForm).getByRole('switch', { name: /pre-run schema check/i });
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+    expect(limitSelect).toBeDisabled();
+
+    await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
+    await waitFor(() => expect(patchPayloads).toHaveLength(1));
+    expect(patchPayloads[0]).toMatchObject({
+      pre_run_freshness_check_enabled: false,
+      pre_run_freshness_limit_secs: 3600,
+    });
+    expect(
+      await screen.findByTestId(`pipeline-freshness-meta-${PIPELINE_CLAIMS}`),
+    ).toHaveTextContent(/Pre-run check: Off/i);
   });
 });
