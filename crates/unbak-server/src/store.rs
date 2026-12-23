@@ -225,6 +225,25 @@ fn normalize_http_target_origin(raw: &str) -> Option<String> {
     ))
 }
 
+/// Returns `true` if `bucket` is a valid object-store bucket or container segment.
+///
+/// Accepts only non-empty ASCII alphanumeric characters, `.`, `-`, and `_`, with no leading or
+/// trailing `.` or `-` and no `..` sequence. This rejects query/fragment delimiters (`?`, `#`),
+/// percent-encoded delimiters (`%3F`, `%23`), embedded credentials (`@`), port separators (`:`),
+/// path separators (`/` and `\`), whitespace, and control characters.
+#[must_use]
+pub fn is_valid_object_store_bucket(bucket: &str) -> bool {
+    !bucket.is_empty()
+        && !bucket.starts_with('.')
+        && !bucket.ends_with('.')
+        && !bucket.starts_with('-')
+        && !bucket.ends_with('-')
+        && !bucket.contains("..")
+        && bucket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 fn normalize_uri_target(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -238,6 +257,21 @@ fn normalize_uri_target(raw: &str) -> Option<String> {
         }
         if scheme_lower == "file" {
             return Some(format!("file:{}", rest.trim_end_matches('/')));
+        }
+        if ALLOWED_MSSQL_BAK_REMOTE_SCHEMES.contains(&scheme_lower.as_str()) {
+            if rest.contains(['?', '#', '@', '\\'])
+                || rest.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return None;
+            }
+            let authority = rest.split('/').next().unwrap_or("");
+            if !is_valid_object_store_bucket(authority) {
+                return None;
+            }
+            return Some(format!(
+                "{scheme_lower}://{}",
+                authority.to_ascii_lowercase()
+            ));
         }
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
         if authority.is_empty() {
@@ -2807,6 +2841,27 @@ fn validate_mssql_bak_location(
             };
             (true, stripped)
         } else if ALLOWED_MSSQL_BAK_REMOTE_SCHEMES.contains(&scheme.as_str()) {
+            if rest.contains('?') || rest.contains('#') {
+                return Err(ServerError::Validation(format!(
+                    "mssql-bak config `{field_name}` must not contain query parameters or fragments; store credentials in `secrets` and reference via `secret_id` (ADR 0008)"
+                )));
+            }
+            if rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(ServerError::Validation(format!(
+                    "mssql-bak config `{field_name}` must not contain whitespace or control characters"
+                )));
+            }
+            let (raw_bucket, _) = rest.split_once('/').unwrap_or((rest, ""));
+            if raw_bucket.contains('@') {
+                return Err(ServerError::Validation(format!(
+                    "mssql-bak config `{field_name}` must not contain embedded URL credentials; store credentials in `secrets` and reference via `secret_id` (ADR 0008)"
+                )));
+            }
+            if !is_valid_object_store_bucket(raw_bucket) {
+                return Err(ServerError::Validation(format!(
+                    "mssql-bak config `{field_name}` must specify a valid object-store bucket or container name"
+                )));
+            }
             let decoded = percent_decode_local_path(rest)?;
             if decoded.contains('\\')
                 || Path::new(&decoded)
@@ -2878,7 +2933,7 @@ pub fn validate_connection_config(
     let Some(obj) = config.as_object() else {
         return Ok(());
     };
-    for key in ["uri", "path"] {
+    for key in ["uri", "backup_uri", "backup_path", "path"] {
         if let Some(val) = obj.get(key) {
             if val.is_null() {
                 continue;
@@ -5086,6 +5141,84 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn validate_mssql_bak_remote_uri_rejects_query_fragment_and_invalid_buckets() {
+        for ok_uri in [
+            "s3://backups.example.com/nightly/clinic.bak",
+            "s3://backups.example.com",
+            "s3a://synthetic-bucket/prefix/file.bak",
+            "gs://bucket_1/prefix/file.bak",
+            "gcs://synthetic-bucket/file.bak",
+            "az://prod-container/prefix/file.bak",
+            "abfs://prod-container/prefix/file.bak",
+            "abfss://prod-container/prefix/file.bak",
+        ] {
+            validate_connection_config("mssql-bak", &json!({"uri": ok_uri}), None)
+                .unwrap_or_else(|e| panic!("expected `{ok_uri}` to pass: {e}"));
+            assert!(
+                normalize_uri_target(ok_uri).is_some(),
+                "expected normalize_uri_target(`{ok_uri}`) to return Some"
+            );
+        }
+
+        for bad_uri in [
+            "s3://backups.example.com?probe",
+            "s3://backups.example.com#frag",
+            "s3://backups.example.com/file.bak?probe=1",
+            "s3://backups.example.com/file.bak#frag",
+            "az://prod-container?restype=service",
+            "az://prod-container?restype=service&comp=properties&",
+            "gs://bucket?alt=media",
+            "gcs://bucket#frag",
+            "s3://127.0.0.1:8080?probe",
+            "s3://127.0.0.1:8080/file.bak",
+            "s3://user@backups.example.com/file.bak",
+            "s3://backups.example.com%3Fprobe/file.bak",
+            "s3://backups.example.com%23frag/file.bak",
+            "s3://backups.example.com%3fprobe",
+            "s3://backups.example.com%23frag",
+            "s3://bucket with space/file.bak",
+            "s3://bucket/file with space.bak",
+            "s3:///missing-bucket.bak",
+            "s3://.leading-dot/file.bak",
+            "s3://trailing-dot./file.bak",
+            "s3://-leading-dash/file.bak",
+            "s3://trailing-dash-/file.bak",
+            "s3://double..dot/file.bak",
+            "s3://bucket\\evil/file.bak",
+            "abfs://container@account.dfs.core.windows.net/file.bak",
+            "abfss://container@account.dfs.core.windows.net/file.bak",
+        ] {
+            let err = validate_connection_config("mssql-bak", &json!({"uri": bad_uri}), None)
+                .expect_err(&format!("expected `{bad_uri}` to be rejected"));
+            let msg = err.to_string();
+            assert!(
+                !msg.contains(bad_uri),
+                "validation error must not echo raw URI: {msg}"
+            );
+            assert!(
+                validate_connection_config("mssql-bak", &json!({"backup_uri": bad_uri}), None)
+                    .is_err(),
+                "expected backup_uri `{bad_uri}` to be rejected"
+            );
+            assert_eq!(
+                normalize_uri_target(bad_uri),
+                None,
+                "expected normalize_uri_target(`{bad_uri}`) to fail closed (None)"
+            );
+            assert_eq!(
+                extract_secret_target_binding(
+                    ProbeJobTargetKind::Connection,
+                    "mssql-bak",
+                    None,
+                    &json!({"uri": bad_uri}),
+                ),
+                None,
+                "expected extract_secret_target_binding(`{bad_uri}`) to fail closed (None)"
+            );
+        }
     }
 
     fn test_column(
