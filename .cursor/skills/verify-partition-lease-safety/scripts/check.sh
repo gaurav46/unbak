@@ -18,6 +18,12 @@ fi
 
 mkdir -p "${CACHE_DIR}"
 
+cleanup() {
+  rm -rf "${METADIR}"
+  rm -f "${PARTIAL}"
+}
+trap cleanup EXIT
+
 jar_ok() {
   [[ -f "${JAR}" ]] && echo "${JAR_SHA256}  ${JAR}" | sha256sum -c --status
 }
@@ -30,12 +36,6 @@ if ! jar_ok; then
 fi
 
 echo "${JAR_SHA256}  ${JAR}" | sha256sum -c -
-
-cleanup() {
-  rm -rf "${METADIR}"
-  rm -f "${PARTIAL}"
-}
-trap cleanup EXIT
 
 java -XX:+UseParallelGC -cp "${JAR}" tlc2.TLC \
   -workers 1 \
