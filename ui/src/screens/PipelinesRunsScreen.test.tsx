@@ -1012,6 +1012,120 @@ describe('PipelinesRunsScreen', () => {
     }
   });
 
+  it('keeps Retry Failed Partitions visible text and accessible name aligned across idle and pending states (WCAG 2.5.3)', async () => {
+    const failedRunId = '9f4a21c8-0000-4000-800c-0000000003ed';
+    let currentRun: Run = {
+      id: failedRunId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions_total: 2,
+      partitions_completed: 0,
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000341',
+          run_id: failedRunId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'failed',
+          attempts: 3,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: 'transient_io',
+          error_detail: 'timeout',
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000342',
+          run_id: failedRunId,
+          partition_id: 'dbo.Encounters#1',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'failed',
+          attempts: 3,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: 'transient_io',
+          error_detail: 'timeout',
+          write_manifest: null,
+        },
+      ],
+      rows_in: 0,
+      rows_out: 0,
+      bytes_written: 0,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-21T21:41:15Z',
+      finished_at: '2026-12-21T21:45:00Z',
+      commit_id: null,
+      stage_id: 'stage_active',
+    };
+
+    let resolveRetry: (() => void) | undefined;
+    const retryDeferred = new Promise<void>((resolve) => {
+      resolveRetry = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([currentRun]))),
+      http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(currentRun)),
+      http.post(`${API_BASE}/runs/${failedRunId}/retry-failed`, async () => {
+        await retryDeferred;
+        currentRun = {
+          ...currentRun,
+          status: 'running',
+          finished_at: null,
+          partitions: currentRun.partitions.map((p) => ({
+            ...p,
+            status: 'pending',
+            error_kind: null,
+            error_detail: null,
+            max_attempts: p.max_attempts + 3,
+          })),
+        };
+        return HttpResponse.json(currentRun);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
+    const retryButton = within(detail).getByRole('button', {
+      name: 'Retry Failed Partitions (2)',
+    });
+    expect(retryButton).not.toHaveAttribute('aria-label');
+    expect(retryButton).toHaveTextContent('Retry Failed Partitions (2)');
+    expect(retryButton).toHaveAccessibleName('Retry Failed Partitions (2)');
+
+    await user.click(retryButton);
+
+    await waitFor(() => {
+      expect(retryButton).toHaveTextContent('Retrying…');
+      expect(retryButton).toHaveAccessibleName('Retrying…');
+      expect(retryButton).toHaveAttribute('aria-busy', 'true');
+      expect(retryButton).toBeDisabled();
+    });
+
+    resolveRetry?.();
+
+    await waitFor(() => {
+      expect(
+        within(detail).queryByRole('button', { name: /retrying|retry failed partitions/i }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
   it('resets local RunDetail form and alert state when switching selected runs', async () => {
     const user = userEvent.setup();
     setRunPollIntervalMs(60_000);

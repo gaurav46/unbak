@@ -3308,11 +3308,10 @@ function RunDetail({
                 pending={retryFailed.isPending && retryingPartitionId === null}
                 pendingLabel="Retrying…"
                 onClick={handleRetryAllFailed}
-                aria-label={`Retry Failed Partitions (${failedPartitions.length})`}
                 icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
                 className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
               >
-                Retry Failed ({failedPartitions.length})
+                Retry Failed Partitions ({failedPartitions.length})
               </ActionButton>
             )}
           </div>
