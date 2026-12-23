@@ -39,6 +39,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiCall, errorMessage } from '../api/client';
+import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
 import {
   isRunActive,
   useAbortRun,
@@ -810,6 +811,14 @@ export function PipelinesRunsScreen({
         completedStages={governanceReadiness.completedStages}
         onSelectStage={handleSelectStage}
         action={stageAction}
+      />
+      <WorkerOfflineBanner
+        workflowContext="pipeline runs"
+        onOpenSystemStatus={
+          onNavigate
+            ? () => onNavigate({ screen: 'security', params: { tab: 'system' } })
+            : undefined
+        }
       />
       {accessNotice && (
         <PermissionNotice

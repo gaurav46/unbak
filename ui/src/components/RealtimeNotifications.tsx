@@ -46,6 +46,7 @@ function routeDestinationLabel(route: AppRoute): string {
     if (route.params.tab === 'pqc') return 'PQC Key Management';
     if (route.params.tab === 'audit') return 'Audit Log';
     if (route.params.tab === 'notifications') return 'Alert Channels & Webhooks';
+    if (route.params.tab === 'system') return 'System Status';
   }
   if (route.screen === 'users' && route.params.tab === 'roles') {
     return 'Roles & Permissions';

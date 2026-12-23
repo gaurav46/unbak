@@ -19,8 +19,9 @@ use unbak_core::Zeroizing;
 use unbak_server::models::{Role, SystemStatusResponse};
 use unbak_server::notifications::{NotificationDispatcherConfig, spawn_notification_dispatcher};
 use unbak_server::{
-    AppState, DEFAULT_SCHEDULER_TICK_INTERVAL, EventHub, InMemoryStore, MetadataStore, NewUser,
-    ProbePolicy, build_router, dummy_password_hash_async, secret_string, spawn_scheduler,
+    AppState, DEFAULT_SCHEDULER_TICK_INTERVAL, DEFAULT_WORKER_SWEEP_INTERVAL, EventHub,
+    InMemoryStore, MetadataStore, NewUser, ProbePolicy, build_router, dummy_password_hash_async,
+    secret_string, spawn_scheduler, spawn_worker_fleet_sweeper,
 };
 
 /// Default timeout for reading HTTP/1 request headers before closing stalled connections.
@@ -471,6 +472,12 @@ async fn main() -> anyhow::Result<()> {
             NotificationDispatcherConfig::production(built.probe_policy),
         )
     });
+    let worker_sweep_handle = spawn_worker_fleet_sweeper(
+        Arc::clone(&built.store),
+        built.events.clone(),
+        shutdown_token.clone(),
+        DEFAULT_WORKER_SWEEP_INTERVAL,
+    );
     let scheduler_handle = spawn_scheduler(
         built.store,
         built.events,
@@ -485,6 +492,9 @@ async fn main() -> anyhow::Result<()> {
     )
     .await;
     shutdown_token.cancel();
+    if let Err(err) = worker_sweep_handle.await {
+        tracing::warn!(error = %err, "worker fleet sweeper task join failed");
+    }
     if let Err(err) = scheduler_handle.await {
         tracing::warn!(error = %err, "pipeline cron scheduler task join failed");
     }

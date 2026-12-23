@@ -66,6 +66,7 @@ use crate::models::{
     UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
     UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
     UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    WorkerActivityKind, WorkerStatus,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, publish_delivery_recorded_event, replay_notification_delivery,
@@ -76,6 +77,7 @@ use crate::probes::{
     ProbePolicy, finalize_response_with_meta, partial_leased_timeout_response,
     partial_timeout_response, preflight_connection_probe_for_user, preflight_sink_probe_for_user,
 };
+use crate::scheduler::publish_worker_fleet_transition;
 use crate::store::{
     AuditListParams, AuditSortOrder, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
     MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore, PipelineListParams, RunListParams, RunLogListParams,
@@ -487,6 +489,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/api/openapi.json", get(get_openapi))
         .route("/api/system/status", get(get_system_status))
+        .route("/api/system/workers", get(list_system_workers))
         .route("/api/crypto/pqc-keys", get(get_pqc_keys))
         .route("/api/crypto/pqc-keys/rotate", post(rotate_pqc_keys))
         .route("/api/auth/me", get(get_me))
@@ -750,8 +753,34 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
 async fn get_system_status(
     _user: AuthUser,
     State(state): State<AppState>,
-) -> Json<SystemStatusResponse> {
-    Json(state.storage_status.clone())
+) -> Result<Json<SystemStatusResponse>> {
+    let fleet = state.store.worker_fleet_summary(Timestamp::now()).await?;
+    Ok(Json(state.storage_status.with_worker_fleet(fleet)))
+}
+
+async fn list_system_workers(
+    _user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<WorkerStatus>>> {
+    let workers = state.store.list_workers(Timestamp::now()).await?;
+    Ok(Json(workers))
+}
+
+async fn record_worker_heartbeat_and_publish(
+    state: &AppState,
+    worker_id: &str,
+    activity_kind: WorkerActivityKind,
+    active_job_id: Option<String>,
+    now: Timestamp,
+) -> Result<()> {
+    if let Some(transition) = state
+        .store
+        .record_worker_activity(worker_id, activity_kind, active_job_id, now)
+        .await?
+    {
+        publish_worker_fleet_transition(&state.events, &transition);
+    }
+    Ok(())
 }
 
 async fn get_openapi() -> Result<impl IntoResponse> {
@@ -3357,7 +3386,23 @@ async fn lease_work(
     ApiJson(req): ApiJson<LeaseWorkRequest>,
 ) -> Result<Json<LeasedWork>> {
     user.require_permission(Permission::RunsExecute)?;
-    let work = state.store.lease_next_work(req, Timestamp::now()).await?;
+    let now = Timestamp::now();
+    let worker_id = req.worker_id.clone();
+    let work = state.store.lease_next_work(req, now).await?;
+    let (activity_kind, active_job_id) = match &work {
+        LeasedWork::Probe { lease } => (WorkerActivityKind::Probe, Some(lease.job.id.to_string())),
+        LeasedWork::Discovery { lease } => (
+            WorkerActivityKind::Discovery,
+            Some(lease.job.id.to_string()),
+        ),
+        LeasedWork::Partition { partition } => (
+            WorkerActivityKind::Partition,
+            Some(partition.id.to_string()),
+        ),
+        LeasedWork::None => (WorkerActivityKind::Idle, None),
+    };
+    record_worker_heartbeat_and_publish(&state, &worker_id, activity_kind, active_job_id, now)
+        .await?;
     match &work {
         LeasedWork::Probe { lease } => {
             emit_event(
@@ -3421,9 +3466,14 @@ async fn lease_partition(
     ApiJson(req): ApiJson<LeasePartitionRequest>,
 ) -> Result<Json<LeasePartitionResponse>> {
     user.require_permission(Permission::RunsExecute)?;
-    let partition = state
-        .store
-        .lease_next_partition(req, Timestamp::now())
+    let now = Timestamp::now();
+    let worker_id = req.worker_id.clone();
+    let partition = state.store.lease_next_partition(req, now).await?;
+    let (activity_kind, active_job_id) = match &partition {
+        Some(leased) => (WorkerActivityKind::Partition, Some(leased.id.to_string())),
+        None => (WorkerActivityKind::Idle, None),
+    };
+    record_worker_heartbeat_and_publish(&state, &worker_id, activity_kind, active_job_id, now)
         .await?;
     if let Some(ref leased) = partition {
         emit_event(
@@ -3452,12 +3502,21 @@ async fn heartbeat_partition(
     ApiJson(req): ApiJson<HeartbeatRequest>,
 ) -> Result<Json<RunPartition>> {
     user.require_permission(Permission::RunsExecute)?;
-    Ok(Json(
-        state
-            .store
-            .heartbeat_partition(partition_row_id, req, Timestamp::now())
-            .await?,
-    ))
+    let now = Timestamp::now();
+    let worker_id = req.worker_id.clone();
+    let partition = state
+        .store
+        .heartbeat_partition(partition_row_id, req, now)
+        .await?;
+    record_worker_heartbeat_and_publish(
+        &state,
+        &worker_id,
+        WorkerActivityKind::Partition,
+        Some(partition.id.to_string()),
+        now,
+    )
+    .await?;
+    Ok(Json(partition))
 }
 
 async fn complete_partition(
@@ -3609,12 +3668,21 @@ async fn heartbeat_discovery_job(
     ApiJson(req): ApiJson<HeartbeatDiscoveryJobRequest>,
 ) -> Result<Json<DiscoveryJob>> {
     user.require_permission(Permission::RunsExecute)?;
-    Ok(Json(
-        state
-            .store
-            .heartbeat_discovery_job(job_id, req, Timestamp::now())
-            .await?,
-    ))
+    let now = Timestamp::now();
+    let worker_id = req.worker_id.clone();
+    let job = state
+        .store
+        .heartbeat_discovery_job(job_id, req, now)
+        .await?;
+    record_worker_heartbeat_and_publish(
+        &state,
+        &worker_id,
+        WorkerActivityKind::Discovery,
+        Some(job.id.to_string()),
+        now,
+    )
+    .await?;
+    Ok(Json(job))
 }
 
 async fn complete_discovery_job(
@@ -3748,10 +3816,17 @@ async fn report_probe_progress(
     ApiJson(req): ApiJson<ReportProbeProgressRequest>,
 ) -> Result<Json<ProbeJob>> {
     user.require_permission(Permission::RunsExecute)?;
-    let job = state
-        .store
-        .report_probe_progress(job_id, req, Timestamp::now())
-        .await?;
+    let now = Timestamp::now();
+    let worker_id = req.worker_id.clone();
+    let job = state.store.report_probe_progress(job_id, req, now).await?;
+    record_worker_heartbeat_and_publish(
+        &state,
+        &worker_id,
+        WorkerActivityKind::Probe,
+        Some(job.id.to_string()),
+        now,
+    )
+    .await?;
     emit_event(
         &state,
         &user,

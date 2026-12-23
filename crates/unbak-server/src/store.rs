@@ -52,12 +52,26 @@ use crate::models::{
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
     UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    UpsertDocRequest, UserProfile, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
+    WorkerStatus,
 };
 use crate::notifications::ResolvedEventScope;
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
 const MAX_SQL_IDENT_LEN: usize = 128;
+
+/// Maximum number of tracked worker entries retained in the bounded in-memory worker registry.
+pub const MAX_TRACKED_WORKERS: usize = 512;
+
+/// Maximum age in seconds since a worker's last poll/heartbeat to be considered `online`.
+pub const WORKER_ONLINE_THRESHOLD_SECS: i64 = 15;
+
+/// Maximum age in seconds since a worker's last poll/heartbeat to be considered `stale`
+/// before transitioning to `offline`.
+pub const WORKER_STALE_THRESHOLD_SECS: i64 = 60;
+
+/// Retention TTL in seconds (`24 hours`) before an `offline` worker is evicted from memory.
+pub const WORKER_EVICTION_TTL_SECS: i64 = 24 * 60 * 60;
 
 /// Allowed object-store URI schemes for Iceberg warehouse URLs in generated DuckDB views.
 const ALLOWED_WAREHOUSE_SCHEMES: &[&str] = &[
@@ -1264,6 +1278,26 @@ pub trait MetadataStore: Send + Sync {
         &self,
         now: Timestamp,
     ) -> Result<Vec<DiscoveryJob>>;
+
+    /// Passively record an authenticated worker poll or heartbeat at `now`, returning a
+    /// [`WorkerFleetTransition`] only when the worker joined or recovered from `stale`/`offline`.
+    async fn record_worker_activity(
+        &self,
+        worker_id: &str,
+        activity_kind: WorkerActivityKind,
+        active_job_id: Option<String>,
+        now: Timestamp,
+    ) -> Result<Option<WorkerFleetTransition>>;
+
+    /// Compute the aggregate worker fleet health summary at `now`.
+    async fn worker_fleet_summary(&self, now: Timestamp) -> Result<WorkerFleetSummary>;
+
+    /// Return all tracked non-evicted workers with computed health state and uptime at `now`.
+    async fn list_workers(&self, now: Timestamp) -> Result<Vec<WorkerStatus>>;
+
+    /// Reconcile worker health transitions (`online` -> `stale` -> `offline`) and evict expired
+    /// offline workers at `now`, returning each state transition once.
+    async fn reconcile_worker_fleet(&self, now: Timestamp) -> Result<Vec<WorkerFleetTransition>>;
 
     /// Atomically lease the next pending or expired-lease discovery job for a worker.
     async fn lease_next_discovery_job(
