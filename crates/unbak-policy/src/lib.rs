@@ -9,6 +9,7 @@ pub mod error;
 pub mod model;
 pub mod path;
 pub mod predicate;
+pub mod semi_structured;
 pub mod subset;
 
 pub use compiler::{
@@ -29,6 +30,12 @@ pub use path::{
 pub use predicate::{
     CompareOp, CompiledInList, CompiledRegex, Literal, MAX_PREDICATE_BYTES, MAX_PREDICATE_DEPTH,
     MAX_PREDICATE_TOKENS, MAX_RLIKE_REGEX_BYTES, PredicateExpr, RowPredicate,
+};
+pub use semi_structured::{
+    SemiStructuredFormat, SemiStructuredLeafAction, SemiStructuredValidationError,
+    validate_lower_env_parse_error_fallback, validate_lower_env_semi_structured_rule,
+    validate_lower_env_semi_structured_sub_rule, validate_semi_structured_path_entry,
+    validate_semi_structured_path_rules, validate_semi_structured_path_rules_bounds,
 };
 pub use subset::{
     CompiledPolicyPlan, ExecutionWave, ForeignKeyFilter, KeySetExport, KeySetId, SubsetTableRole,
