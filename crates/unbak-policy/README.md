@@ -7,10 +7,13 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
 ## Purpose
 
 - Defines the canonical policy model (`PolicySpec`, `TablePolicy`, `TableMode` (`de_identify`,
-  `truncate`), `ColumnPolicy`, `ColumnRule`, `RowRule`, `EntityBinding`, `EnvironmentTag`,
-  `EntityType`, `PolicyState`, `SubsettingConfig`, `LookupTableMode` (`full`, `referenced_only`),
-  and `CycleBreakEdge`) and re-exports `ClassificationLabel` from `unbak-core`, with deterministic
-  JSON and YAML serialization.
+  `truncate`), `ColumnPolicy`, `ColumnRule` including `ColumnRule::Fake { link_group, .. }`,
+  `ColumnRule::JsonMask`, and `ColumnRule::XmlMask`, `PathMaskRule`, `ParseErrorFallback`,
+  `RowRule`, `EntityBinding`, `EnvironmentTag`, `EntityType`, `PolicyState`, `SubsettingConfig`,
+  `LookupTableMode` (`full`, `referenced_only`), `CycleBreakEdge`, and `VirtualForeignKey`) and
+  re-exports `ClassificationLabel` from `unbak-core`, with deterministic JSON and YAML serialization.
+- Implements bounded semi-structured path parsing (`path.rs`: `JsonPath` and `XPath`) for
+  path-targeted `ColumnRule::JsonMask` and `ColumnRule::XmlMask` rules.
 - Implements a bounded, recursive-descent `RowPredicate` parser and Arrow `RecordBatch` evaluator
   supporting `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`,
   `IN (...)`, `NOT IN (...)`, and ReDoS-safe `RLIKE 'regex'` (finite-automaton `regex` with strict
@@ -19,8 +22,8 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   with the minimal `unbak_core::Selection` required from the source) and multi-table FK-graph
   subsetting compilation (`subset.rs`: `PolicyCompiler::compile_policy` for `PolicyState::Approved`
   policies and `PolicyCompiler::compile_policy_preview` for preview/validation regardless of state),
-  producing a `CompiledPolicyPlan` with ordered topological `ExecutionWave`s derived from
-  discovered foreign keys.
+  producing a `CompiledPolicyPlan` with ordered topological `ExecutionWave`s derived by merging
+  policy-scoped `virtual_foreign_keys` with discovered catalog foreign keys.
 
 ## Invariants
 
@@ -36,6 +39,10 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `ClassificationLabel::FreeTextPossiblePhi` columns, and rejects `ColumnRule::Keep`,
   `ColumnRule::Cast(_)`, `ColumnRule::Redact { .. }`, and `ColumnRule::Generalize { .. }` on
   `ClassificationLabel::Secret` columns — both directly and inside `RowRule::ConditionalColumn`.
+  For `ColumnRule::JsonMask` and `ColumnRule::XmlMask`, `is_lower_env_semi_structured_forbidden`
+  enforces the same posture on `on_parse_error` (`ParseErrorFallback::Keep` forbidden on
+  `PhiDirect`/`FreeTextPossiblePhi`/`Secret`, and `ParseErrorFallback::Redact` additionally
+  forbidden on `Secret`) and on each leaf `PathMaskRule`.
 - **Hidden helper columns**: entity key columns and row-predicate columns not explicitly selected
   for output are added to `Selection::projection` for transform execution and recorded in
   `CompiledTablePlan::hidden_columns` so the transform drops them before emitting.

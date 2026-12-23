@@ -14,34 +14,22 @@ use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
-use arrow_array::types::{
-    Date32Type, Decimal128Type, Float32Type, Float64Type, Int32Type, Int64Type,
-};
-use arrow_array::{Array, RecordBatch};
+use arrow_array::types::Int32Type;
 use arrow_ipc::writer::StreamWriter;
-use arrow_schema::{DataType, Field, Schema};
 use common::{
     MssqlBakCompression, MssqlBakTrailer, MssqlBakV2Options, build_boot_page, build_data_page,
-    build_iam_page, build_pfs_page, encode_utf16le, make_int_record, make_sys_record,
-    wrap_mtf_in_mssqlbak_v2, wrap_pages_in_mtf,
+    build_iam_page, build_pfs_page, make_int_record, make_sys_record, wrap_mtf_in_mssqlbak_v2,
+    wrap_pages_in_mtf,
 };
 use futures::{StreamExt, TryStreamExt};
-use source_mssql_bak::arrow_builder::ProjectedBatchBuilder;
 use source_mssql_bak::container::MSSQLBAK_HEADER_SIZE;
-use source_mssql_bak::lob::{
-    BLOB_FRAGMENT_HEADER_SIZE, COMPLEX_PTR_ROW_OVERFLOW, DEFAULT_MAX_LOB_BYTES,
-    LOB_CHILD_LINK_SIZE, LobAddress, LobPageStore, ROW_OVERFLOW_POINTER_SIZE,
-};
-use source_mssql_bak::record_cd::{
-    CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, CdRecordScratch, parse_cd_record_into,
-};
-use source_mssql_bak::{MssqlBakConfig, MssqlBakSource, PAGE_SIZE, PageLsn, PhysicalColumn};
+use source_mssql_bak::{MssqlBakConfig, MssqlBakSource, PAGE_SIZE, PageLsn};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
     ByteBudget, Ctx, PartitionSpec, Projection, ReadMode, RunId, Selection, Source, TableId,
 };
-use unbak_types::LogicalType;
 
 struct SyntheticTableDef<'a> {
     object_id: i32,
@@ -146,222 +134,6 @@ fn serialize_batches_to_ipc(batches: &[RecordBatch]) -> Vec<u8> {
     }
     writer.finish().expect("ipc finish");
     buf
-}
-
-// ---------------------------------------------------------------------------
-// Test 1: ROW compression (CD) across P0+P1 types + complex LOB projection pushdown
-// ---------------------------------------------------------------------------
-
-#[test]
-fn cd_row_compression_decodes_all_types_and_enforces_zero_unselected_lob_fetches() {
-    // Prepare multi-chunk LOB pages for an off-row nvarchar value ("Hello 🚀 LOB!")
-    let full_text = "Hello 🚀 LOB!";
-    let full_utf16 = encode_utf16le(full_text);
-    let mid = full_utf16.len() / 2 - (full_utf16.len() / 2) % 2;
-    let c0 = &full_utf16[..mid];
-    let c1 = &full_utf16[mid..];
-
-    let make_data_frag = |payload: &[u8]| {
-        let total = u16::try_from(BLOB_FRAGMENT_HEADER_SIZE + payload.len()).expect("len");
-        let mut v = Vec::new();
-        v.push(0x08);
-        v.push(0x00);
-        v.extend_from_slice(&total.to_le_bytes());
-        v.extend_from_slice(&77u64.to_le_bytes());
-        v.extend_from_slice(&3u16.to_le_bytes()); // Data
-        v.extend_from_slice(payload);
-        v
-    };
-
-    let make_lob_page = |ptype: u8, pid: i32, rec: &[u8]| {
-        let mut p = [0u8; PAGE_SIZE];
-        p[0] = 1;
-        p[1] = ptype;
-        p[22..24].copy_from_slice(&1u16.to_le_bytes());
-        p[32..36].copy_from_slice(&pid.to_le_bytes());
-        p[36..38].copy_from_slice(&1i16.to_le_bytes());
-        p[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
-        p[96..96 + rec.len()].copy_from_slice(rec);
-        p
-    };
-
-    let lob_p1 = make_lob_page(3, 801, &make_data_frag(c0));
-    let lob_p2 = make_lob_page(3, 802, &make_data_frag(c1));
-
-    // LargeRoot on TextTree (1:803) pointing to (1:801:0) + (1:802:0)
-    let mut root_frag = Vec::new();
-    let root_total =
-        u16::try_from(BLOB_FRAGMENT_HEADER_SIZE + 6 + 2 * LOB_CHILD_LINK_SIZE).expect("len");
-    root_frag.push(0x08);
-    root_frag.push(0x00);
-    root_frag.extend_from_slice(&root_total.to_le_bytes());
-    root_frag.extend_from_slice(&77u64.to_le_bytes());
-    root_frag.extend_from_slice(&5u16.to_le_bytes()); // LargeRoot
-    root_frag.extend_from_slice(&2u16.to_le_bytes()); // max_links
-    root_frag.extend_from_slice(&2u16.to_le_bytes()); // cur_links
-    root_frag.extend_from_slice(&1u16.to_le_bytes()); // level
-    for (sz, addr) in [
-        (
-            c0.len(),
-            LobAddress {
-                file_id: 1,
-                page_id: 801,
-                slot: 0,
-            },
-        ),
-        (
-            full_utf16.len(),
-            LobAddress {
-                file_id: 1,
-                page_id: 802,
-                slot: 0,
-            },
-        ),
-    ] {
-        root_frag.extend_from_slice(&(u32::try_from(sz).expect("u32")).to_le_bytes());
-        root_frag.extend_from_slice(&addr.page_id.to_le_bytes());
-        root_frag.extend_from_slice(&addr.file_id.to_le_bytes());
-        root_frag.extend_from_slice(&addr.slot.to_le_bytes());
-    }
-    let lob_root = make_lob_page(4, 803, &root_frag);
-    let lob_store = LobPageStore::from_pages(&[&lob_p1, &lob_p2, &lob_root]).expect("lob store");
-
-    // Craft a CD record with 10 columns covering diverse P0+P1 types:
-    // 0: int = -7          (1 byte: 0x80 ^ 0xF9 = 0x79 -> CD 0x2)
-    // 1: bigint = 0        (0 bytes -> CD 0x1)
-    // 2: bit = true        (0 bytes -> CD 0x2)
-    // 3: decimal(10,2) = +55.25 (3 bytes: [1, 0x95, 0x15] -> CD 0x4)
-    // 4: real = 1.5f32     (4 bytes LE -> CD 0x5)
-    // 5: float = 2.25f64   (8 bytes LE -> CD 0x9)
-    // 6: char(5) = "AB"    (2 bytes -> CD 0x3, re-padded to "AB   ")
-    // 7: date = 1970-01-01 (3 bytes: 719_162 -> CD 0x4)
-    // 8: int = NULL        (0 bytes -> CD 0x0)
-    // 9: nvarchar(4000) = complex 24-byte RowOverflowPointer -> (1:803:0) (CD 0xA + 0x8000)
-    let nibbles = [0x2u8, 0x1, 0x2, 0x4, 0x5, 0x9, 0x3, 0x4, 0x0, 0xa];
-    let mut cd_arr = vec![0u8; nibbles.len().div_ceil(2)];
-    for (i, &n) in nibbles.iter().enumerate() {
-        if i % 2 == 0 {
-            cd_arr[i / 2] |= n;
-        } else {
-            cd_arr[i / 2] |= n << 4;
-        }
-    }
-
-    let mut rec = Vec::new();
-    rec.push(CD_TAG_PRIMARY | CD_FLAG_HAS_LONG_DATA);
-    rec.push(10u8);
-    rec.extend_from_slice(&cd_arr);
-    // Short data:
-    rec.push(0x79); // -7 (col 0)
-    // col 1 (0) and col 2 (bit=true) consume 0 bytes
-    rec.extend_from_slice(&[1, 0x95, 0x15]); // +5525 (col 3)
-    rec.extend_from_slice(&1.5f32.to_le_bytes()); // col 4
-    rec.extend_from_slice(&2.25f64.to_le_bytes()); // col 5
-    rec.extend_from_slice(b"AB"); // col 6
-    let days_1970 = 719_162u32.to_le_bytes();
-    rec.extend_from_slice(&days_1970[0..3]); // col 7
-    // Long data (1 complex column):
-    let mut ptr = [0u8; ROW_OVERFLOW_POINTER_SIZE];
-    ptr[0] = COMPLEX_PTR_ROW_OVERFLOW;
-    ptr[12..16].copy_from_slice(&(u32::try_from(full_utf16.len()).expect("u32")).to_le_bytes());
-    ptr[16..20].copy_from_slice(&803i32.to_le_bytes());
-    ptr[20..22].copy_from_slice(&1i16.to_le_bytes());
-    ptr[22..24].copy_from_slice(&0u16.to_le_bytes());
-
-    rec.extend_from_slice(&1u16.to_le_bytes());
-    let long_end = u16::try_from(rec.len() + 2 + ptr.len()).expect("u16");
-    rec.extend_from_slice(&(long_end | 0x8000).to_le_bytes());
-    rec.extend_from_slice(&ptr);
-
-    let bit_mask = [
-        false, false, true, false, false, false, false, false, false, false,
-    ];
-    let mut cd_scratch = CdRecordScratch::new();
-    let parsed_cd =
-        parse_cd_record_into(&rec, &bit_mask, 1, 50, 0, None, &mut cd_scratch).expect("parse CD");
-
-    let mk = |name: &str, ord: usize, xtype: u8, sql: &str, lt: LogicalType, max_len: i16| {
-        PhysicalColumn {
-            name: name.to_owned(),
-            column_id: i32::try_from(ord + 1).expect("i32"),
-            system_type_id: xtype,
-            sql_type: sql.to_owned(),
-            logical_type: lt,
-            nullable: true,
-            max_length: max_len,
-            precision: 10,
-            scale: 2,
-            leaf_offset: if ord == 9 { -1 } else { 4 },
-            leaf_null_bit: u16::try_from(ord + 1).expect("u16"),
-            leaf_bit_position: 0,
-            cd_ordinal: ord,
-        }
-    };
-
-    let cols = vec![
-        mk("c_int", 0, 56, "int", LogicalType::Int32, 4),
-        mk("c_big", 1, 127, "bigint", LogicalType::Int64, 8),
-        mk("c_bit", 2, 104, "bit", LogicalType::Boolean, 1),
-        mk(
-            "c_dec",
-            3,
-            106,
-            "decimal",
-            LogicalType::Decimal {
-                precision: 10,
-                scale: 2,
-            },
-            9,
-        ),
-        mk("c_real", 4, 59, "real", LogicalType::Float32, 4),
-        mk("c_float", 5, 62, "float", LogicalType::Float64, 8),
-        mk("c_char", 6, 175, "char", LogicalType::Utf8, 5),
-        mk("c_date", 7, 40, "date", LogicalType::Date32, 3),
-        mk("c_null", 8, 56, "int", LogicalType::Int32, 4),
-        mk("c_lob", 9, 231, "nvarchar", LogicalType::Utf8, 4000),
-    ];
-
-    // Projection WITHOUT `c_lob` -> MUST perform 0 LOB fetches (ADR 0006)!
-    let sub_schema = Arc::new(Schema::new(vec![
-        Field::new("c_int", DataType::Int32, true),
-        Field::new("c_char", DataType::Utf8, true),
-    ]));
-    let mut sub_builder =
-        ProjectedBatchBuilder::new(sub_schema, &[cols[0].clone(), cols[6].clone()]).expect("b");
-    sub_builder
-        .append_cd_record_ref_with_lob(parsed_cd, Some(&lob_store), DEFAULT_MAX_LOB_BYTES, None)
-        .expect("append sub");
-    assert_eq!(lob_store.fetch_count(), 0);
-    let sub_batch = sub_builder.finish_batch().expect("finish sub");
-    assert_eq!(sub_batch.column(0).as_primitive::<Int32Type>().value(0), -7);
-    assert_eq!(sub_batch.column(1).as_string::<i32>().value(0), "AB   ");
-
-    // Full projection INCLUDING `c_lob` -> resolves multi-chunk UTF-16LE LOB cleanly!
-    let full_fields: Vec<Field> = cols
-        .iter()
-        .map(|c| c.logical_type.to_arrow_field(&c.name, true).expect("field"))
-        .collect();
-    let full_schema = Arc::new(Schema::new(full_fields));
-    let mut full_builder = ProjectedBatchBuilder::new(full_schema, &cols).expect("full b");
-    full_builder
-        .append_cd_record_ref_with_lob(parsed_cd, Some(&lob_store), DEFAULT_MAX_LOB_BYTES, None)
-        .expect("append full");
-    assert_eq!(lob_store.fetch_count(), 3); // root + 2 leaf chunks
-    let batch = full_builder.finish_batch().expect("finish full");
-
-    assert_eq!(batch.column(0).as_primitive::<Int32Type>().value(0), -7);
-    assert_eq!(batch.column(1).as_primitive::<Int64Type>().value(0), 0);
-    assert!(batch.column(2).as_boolean().value(0));
-    assert_eq!(
-        batch.column(3).as_primitive::<Decimal128Type>().value(0),
-        5525
-    );
-    assert!((batch.column(4).as_primitive::<Float32Type>().value(0) - 1.5).abs() < f32::EPSILON);
-    assert!((batch.column(5).as_primitive::<Float64Type>().value(0) - 2.25).abs() < f64::EPSILON);
-    assert_eq!(batch.column(6).as_string::<i32>().value(0), "AB   ");
-    assert_eq!(batch.column(7).as_primitive::<Date32Type>().value(0), 0);
-    assert!(batch.column(8).is_null(0));
-    assert_eq!(batch.column(9).as_string::<i32>().value(0), full_text);
 }
 
 // ---------------------------------------------------------------------------

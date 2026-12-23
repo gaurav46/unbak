@@ -66,6 +66,10 @@ name = "kept_key_store_spilled_reads"
 harness = false
 
 [[bench]]
+name = "probe_runtime_setup"
+harness = false
+
+[[bench]]
 name = "subset_hot_path"
 harness = false
 

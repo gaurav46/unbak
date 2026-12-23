@@ -1250,7 +1250,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
 
     assert!(
         store
-            .store_token(Uuid::new_v4(), "missing", [0u8; 32], jiff::Timestamp::now())
+            .store_token(Uuid::new_v4(), [0u8; 32], jiff::Timestamp::now())
             .await
             .is_err()
     );

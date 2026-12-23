@@ -54,44 +54,18 @@ pub const UNIFORM_LOCAL_SOURCE_ERROR: &str = "failed to read or decode source ba
 /// Lazily initialized shared [`Classifier`] for the built-in `hipaa-18` and `secrets` rule packs.
 static BUILTIN_CLASSIFIER: OnceCell<Arc<Classifier>> = OnceCell::const_new();
 
-/// Internal options for executing worker-driven snapshot discovery jobs.
+/// Options for executing worker-driven snapshot discovery jobs.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct DiscoveryOptions<'a> {
+pub struct DiscoveryOptions<'a> {
+    /// Optional root directory that local `mssql-bak` backup paths must be confined within.
+    ///
+    /// Local `mssql-bak` discovery fails closed when `None`.
     pub allowed_backup_dir: Option<&'a Path>,
+    /// Optional override for the maximum number of tables sampled and classified concurrently.
+    ///
+    /// When `None`, defaults to [`DEFAULT_DISCOVERY_TABLE_CONCURRENCY`] capped by host
+    /// parallelism and [`ByteBudget`] headroom.
     pub table_concurrency: Option<usize>,
-}
-
-/// Execute a leased discovery job against the registered source under `budget` and `cancel`,
-/// returning a [`CompleteDiscoveryJobRequest`] populated with catalog metadata and masked-only
-/// classification suggestions.
-///
-/// Local `mssql-bak` discovery requires an explicit `allowed_backup_dir` root and fails closed
-/// when `None`.
-///
-/// # Errors
-/// Returns [`WorkerError`] if the connection configuration is invalid, the backup path cannot be
-/// confined within `allowed_backup_dir`, the backup file cannot be read or decoded, or the
-/// `ByteBudget` / cancellation token aborts execution.
-pub async fn execute_discovery_job(
-    worker_id: &str,
-    connection: &Connection,
-    custom_rule_packs: &[RulePack],
-    budget: Arc<ByteBudget>,
-    cancel: CancellationToken,
-    allowed_backup_dir: Option<&Path>,
-) -> Result<CompleteDiscoveryJobRequest> {
-    execute_discovery_job_with_options(
-        worker_id,
-        connection,
-        custom_rule_packs,
-        budget,
-        cancel,
-        DiscoveryOptions {
-            allowed_backup_dir,
-            table_concurrency: None,
-        },
-    )
-    .await
 }
 
 pub(crate) async fn execute_discovery_job_with_options(
@@ -131,41 +105,6 @@ pub(crate) async fn execute_discovery_job_with_options(
             "unsupported source kind `{other}` for snapshot discovery"
         ))),
     }
-}
-
-/// Discover catalog metadata and run bounded [`Classifier`] + [`SampleMasker`] profiling over any
-/// [`Source`] implementation under `ctx.budget()`.
-///
-/// Built-in packs (`hipaa-18`, `secrets`) are always loaded alongside any enabled
-/// `custom_rule_packs` dispatched by `unbak-server`.
-///
-/// Table sampling and classification run concurrently up to [`DEFAULT_DISCOVERY_TABLE_CONCURRENCY`]
-/// (capped by host parallelism and [`ByteBudget`] headroom), preserving deterministic
-/// `catalog.tables` suggestion ordering.
-///
-/// Raw sample values are budgeted via [`ByteBudget`] permits while retained for classification and
-/// masking, dropped immediately after masking each table, and never included in the returned
-/// request.
-///
-/// # Errors
-/// Returns [`WorkerError`] on source discovery, sampling, budget exhaustion, cancellation, or
-/// classifier initialization failures.
-pub async fn discover_and_classify_source(
-    ctx: &Ctx,
-    worker_id: &str,
-    connection: &Connection,
-    source: &dyn Source,
-    custom_rule_packs: &[RulePack],
-) -> Result<CompleteDiscoveryJobRequest> {
-    discover_and_classify_source_with_concurrency(
-        ctx,
-        worker_id,
-        connection,
-        source,
-        custom_rule_packs,
-        default_discovery_table_concurrency(),
-    )
-    .await
 }
 
 /// Discover catalog metadata and run bounded concurrent [`Classifier`] + [`SampleMasker`]
@@ -578,8 +517,9 @@ fn classify_and_mask_table(
     Ok(reported)
 }
 
-/// Poll `client` once for a pending discovery job, execute it under `budget` and `cancel` with
-/// periodic lease heartbeats, and report completion or sanitized failure back to `unbak-server`.
+/// Poll `client` once for a pending discovery job, execute it under `budget`, `cancel`, and
+/// `options` with periodic lease heartbeats, and report completion or sanitized failure back to
+/// `unbak-server`.
 ///
 /// Returns `Ok(true)` if a discovery job was leased and processed (whether it completed, failed,
 /// or was interrupted by graceful cancellation), or `Ok(false)` when no discovery job was
@@ -588,29 +528,7 @@ fn classify_and_mask_table(
 /// # Errors
 /// Returns [`WorkerError`] only if control-plane HTTP communication fails while leasing or
 /// reporting completion.
-pub async fn poll_discovery_once<C: DiscoveryLeaseClient>(
-    client: &C,
-    worker_id: &str,
-    lease_ttl_secs: i64,
-    budget: Arc<ByteBudget>,
-    cancel: CancellationToken,
-    allowed_backup_dir: Option<&Path>,
-) -> Result<bool> {
-    poll_discovery_once_with_options(
-        client,
-        worker_id,
-        lease_ttl_secs,
-        budget,
-        cancel,
-        DiscoveryOptions {
-            allowed_backup_dir,
-            table_concurrency: None,
-        },
-    )
-    .await
-}
-
-pub(crate) async fn poll_discovery_once_with_options<C: DiscoveryLeaseClient>(
+pub async fn poll_discovery_once_with_options<C: DiscoveryLeaseClient>(
     client: &C,
     worker_id: &str,
     lease_ttl_secs: i64,
