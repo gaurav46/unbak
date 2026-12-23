@@ -79,3 +79,7 @@ harness = false
 [[bench]]
 name = "active_runs_latency"
 harness = false
+
+[[bench]]
+name = "retry_failed_partitions_latency"
+harness = false
