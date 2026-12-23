@@ -6,8 +6,10 @@ import { API_BASE } from '../api/client';
 import * as apiHooks from '../api/hooks';
 import type { ClassificationSuggestion } from '../api/types';
 import * as ProgressBarModule from '../components/ProgressBar';
+import * as SnapshotPickerModule from '../components/SnapshotPicker';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
+import * as ClassificationQueueScreenModule from './ClassificationQueueScreen';
 import { UNMASK_VISIBLE_MS } from './ClassificationQueueScreen';
 import * as filterModule from './classificationQueueFilters';
 
@@ -961,6 +963,44 @@ describe('ClassificationQueueScreen', () => {
       ).not.toBeInTheDocument();
     });
     expect(screen.getAllByRole('article').length).toBeLessThan(30);
+  });
+
+  it('does not re-render ClassificationQueueScreen or SnapshotPicker when scrolling the virtualized suggestion list', async () => {
+    const screenRenderSpy = vi.spyOn(ClassificationQueueScreenModule, 'ClassificationQueueScreen');
+    const snapshotPickerSpy = vi.spyOn(SnapshotPickerModule, 'SnapshotPicker');
+    const items = makeSyntheticSuggestions(500);
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () => HttpResponse.json(items)),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+    });
+
+    const scrollRegion = screen.getByTestId('classification-suggestion-list');
+    screenRenderSpy.mockClear();
+    snapshotPickerSpy.mockClear();
+
+    for (const scrollTop of [240 * 10, 240 * 30, 240 * 60, 240 * 120]) {
+      act(() => {
+        scrollRegion.scrollTop = scrollTop;
+        fireEvent.scroll(scrollRegion);
+      });
+    }
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('article', {
+          name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+        }),
+      ).not.toBeInTheDocument();
+    });
+    expect(screen.getAllByRole('article').length).toBeGreaterThan(0);
+
+    expect(screenRenderSpy).toHaveBeenCalledTimes(0);
+    expect(snapshotPickerSpy).toHaveBeenCalledTimes(0);
   });
 
   it('re-renders only the toggled SuggestionCard when clicking a checkbox', async () => {

@@ -1,4 +1,13 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+  type Ref,
+} from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertCircle,
@@ -369,7 +378,7 @@ export function ClassificationQueueScreen({
   const { mutateAsync: reviewMutateAsync } = useReviewClassifications(selection.snapshotId);
   const announce = useLiveAnnounce();
   const unmaskState = useSuggestionUnmaskState();
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const suggestionListRef = useRef<VirtualizedSuggestionListHandle | null>(null);
   const reviewRequestSeqRef = useRef(0);
 
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -462,64 +471,6 @@ export function ClassificationQueueScreen({
 
   const visibleIdSet = useMemo(() => new Set(suggestions.map((s) => s.id)), [suggestions]);
 
-  const getItemKey = useCallback((index: number) => suggestions[index]?.id ?? index, [suggestions]);
-
-  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
-  const rowVirtualizer = useVirtualizer({
-    count: suggestions.length,
-    getScrollElement: () => scrollContainerRef.current,
-    getItemKey,
-    estimateSize: () => ESTIMATED_CARD_HEIGHT,
-    gap: CARD_GAP_PX,
-    overscan: 8,
-    useFlushSync: false,
-    initialRect: INITIAL_QUEUE_RECT,
-    observeElementRect: (instance, cb) => {
-      const element = instance.scrollElement;
-      if (!element) return;
-      const emit = () => {
-        const rect = element.getBoundingClientRect();
-        cb({
-          width: rect.width > 0 ? rect.width : INITIAL_QUEUE_RECT.width,
-          height: rect.height > 0 ? rect.height : INITIAL_QUEUE_RECT.height,
-        });
-      };
-      emit();
-      if (typeof ResizeObserver === 'undefined') return;
-      const observer = new ResizeObserver(emit);
-      observer.observe(element);
-      return () => observer.disconnect();
-    },
-    measureElement: (element, entry, instance) => {
-      const box = entry?.borderBoxSize?.[0];
-      const fallbackOffset = element instanceof HTMLElement ? element.offsetHeight : 0;
-      const measured = box
-        ? Math.round(box.blockSize)
-        : Math.round(element.getBoundingClientRect().height || fallbackOffset);
-      return measured > 0
-        ? measured
-        : instance.options.estimateSize(instance.indexFromElement(element));
-    },
-    scrollToFn: (offset, options, instance) => {
-      const element = instance.scrollElement;
-      if (!element) return;
-      const adjustedOffset = offset + (options.adjustments ?? 0);
-      if (typeof element.scrollTo === 'function') {
-        element.scrollTo({ top: adjustedOffset, behavior: options.behavior });
-      } else {
-        element.scrollTop = adjustedOffset;
-        element.dispatchEvent(new Event('scroll'));
-      }
-    },
-  });
-
-  const virtualItems = rowVirtualizer.getVirtualItems();
-  const totalHeight = rowVirtualizer.getTotalSize();
-  const virtualRangeKey =
-    virtualItems.length > 0
-      ? `${virtualItems[0]?.index ?? -1}:${virtualItems[virtualItems.length - 1]?.index ?? -1}:${virtualItems.length}`
-      : 'empty';
-
   const isCurrentSnapshot = queueState.snapshotId === selection.snapshotId;
   const selectedIds = useMemo(() => {
     if (!isCurrentSnapshot || queueState.selectedIds.size === 0) return EMPTY_SELECTED_IDS;
@@ -549,108 +500,27 @@ export function ClassificationQueueScreen({
     labelFilter !== '' ||
     minScore > 0;
 
-  const focusHandoff = useFocusHandoff([suggestions, virtualRangeKey]);
-  const pendingScrollFocusRef = useRef<{
-    targetId: string;
-    candidates: readonly string[];
-    options?: { waitForRemoval?: readonly string[] };
-    lastScrolledIndex: number;
-  } | null>(null);
-  const [scrollFocusSeq, setScrollFocusSeq] = useState(0);
+  const {
+    register: registerFocusTarget,
+    requestFocus,
+    cancelFocus,
+  } = useFocusHandoff([suggestions]);
 
   const cancelQueueFocus = useCallback(() => {
-    pendingScrollFocusRef.current = null;
-    focusHandoff.cancelFocus();
-  }, [focusHandoff]);
-
-  const scrollToCardIndex = useCallback(
-    (index: number) => {
-      const element = scrollContainerRef.current;
-      if (element && element.scrollHeight === 0 && element.clientHeight === 0) {
-        const fallbackOffset = Math.max(0, index * (ESTIMATED_CARD_HEIGHT + CARD_GAP_PX));
-        element.scrollTop = fallbackOffset;
-        element.dispatchEvent(new Event('scroll'));
-        return;
-      }
-      rowVirtualizer.scrollToIndex(index, { align: 'auto' });
-    },
-    [rowVirtualizer],
-  );
+    suggestionListRef.current?.cancelPendingScrollFocus();
+    cancelFocus();
+  }, [cancelFocus]);
 
   const requestQueueFocus = useCallback(
     (candidates: readonly string[], options?: { waitForRemoval?: readonly string[] }) => {
-      const targetIndex = candidates.reduce<number>((found, key) => {
-        if (found >= 0) return found;
-        return suggestions.findIndex((s) => s.id === key);
-      }, -1);
-
-      if (targetIndex < 0) {
-        pendingScrollFocusRef.current = null;
-        focusHandoff.requestFocus(candidates, options);
+      if (suggestionListRef.current) {
+        suggestionListRef.current.requestSuggestionFocus(candidates, options);
         return;
       }
-
-      const targetSuggestion = suggestions[targetIndex];
-      if (!targetSuggestion) {
-        pendingScrollFocusRef.current = null;
-        focusHandoff.requestFocus(candidates, options);
-        return;
-      }
-
-      const isMounted = rowVirtualizer
-        .getVirtualItems()
-        .some((item) => suggestions[item.index]?.id === targetSuggestion.id);
-
-      if (isMounted) {
-        pendingScrollFocusRef.current = null;
-        focusHandoff.requestFocus(candidates, options);
-        return;
-      }
-
-      pendingScrollFocusRef.current = {
-        targetId: targetSuggestion.id,
-        candidates,
-        options,
-        lastScrolledIndex: targetIndex,
-      };
-      scrollToCardIndex(targetIndex);
-      setScrollFocusSeq((n) => n + 1);
+      requestFocus(candidates, options);
     },
-    [focusHandoff, rowVirtualizer, scrollToCardIndex, suggestions],
+    [requestFocus],
   );
-
-  useEffect(() => {
-    const pending = pendingScrollFocusRef.current;
-    if (!pending) return;
-
-    const currentIdx = suggestions.findIndex((s) => s.id === pending.targetId);
-    if (currentIdx === -1) {
-      pendingScrollFocusRef.current = null;
-      focusHandoff.requestFocus(pending.candidates, pending.options);
-      return;
-    }
-
-    const isMounted = rowVirtualizer
-      .getVirtualItems()
-      .some((item) => suggestions[item.index]?.id === pending.targetId);
-    if (isMounted) {
-      pendingScrollFocusRef.current = null;
-      focusHandoff.requestFocus(pending.candidates, pending.options);
-      return;
-    }
-
-    if (pending.lastScrolledIndex !== currentIdx) {
-      pending.lastScrolledIndex = currentIdx;
-      scrollToCardIndex(currentIdx);
-    }
-  }, [
-    focusHandoff,
-    rowVirtualizer,
-    scrollFocusSeq,
-    scrollToCardIndex,
-    suggestions,
-    virtualRangeKey,
-  ]);
 
   const viewGenRef = useRef(0);
   const visibleIdSetRef = useRef(visibleIdSet);
@@ -1196,7 +1066,7 @@ export function ClassificationQueueScreen({
                   />
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     <div
-                      ref={focusHandoff.register('filter-group')}
+                      ref={registerFocusTarget('filter-group')}
                       tabIndex={-1}
                       className="flex flex-wrap items-center gap-1.5 rounded-lg"
                       role="group"
@@ -1479,7 +1349,7 @@ export function ClassificationQueueScreen({
                     empty={
                       <EmptyState
                         headingAs="h2"
-                        headingRef={focusHandoff.register('empty-state')}
+                        headingRef={registerFocusTarget('empty-state')}
                         headingTabIndex={-1}
                         title="No suggestions for this snapshot and filter."
                         description={
@@ -1498,49 +1368,27 @@ export function ClassificationQueueScreen({
                       />
                     }
                   >
-                    <ScrollableRegion
-                      ref={scrollContainerRef}
-                      axis="y"
-                      data-testid="classification-suggestion-list"
-                      ariaLabel="Classification suggestion queue"
-                      className="max-h-[65vh] sm:max-h-[720px] rounded-xl px-0.5 py-0.5"
-                    >
-                      <div className="relative w-full" style={{ height: `${totalHeight}px` }}>
-                        {virtualItems.map((virtualItem) => {
-                          const sug = suggestions[virtualItem.index];
-                          if (!sug) return null;
-                          return (
-                            <div
-                              key={sug.id}
-                              data-index={virtualItem.index}
-                              ref={rowVirtualizer.measureElement}
-                              className="absolute top-0 left-0 w-full"
-                              style={{ transform: `translateY(${virtualItem.start}px)` }}
-                            >
-                              <SuggestionCard
-                                suggestion={sug}
-                                checked={selectedIds.has(sug.id)}
-                                onToggle={toggleSelect}
-                                canReview={canReview}
-                                canUnmask={canUnmask}
-                                pendingDecision={pendingCardDecisions.get(sug.id) ?? null}
-                                reviewError={failedReviewsById.get(sug.id) ?? null}
-                                onRetryReview={handleRetryCardReview}
-                                onDismissReviewError={handleDismissCardReviewError}
-                                headingRef={focusHandoff.register(sug.id)}
-                                onReview={handleCardReview}
-                                unmasked={unmaskState.unmaskedById.get(sug.id) ?? null}
-                                isUnmaskPending={unmaskState.pendingIds.has(sug.id)}
-                                unmaskError={unmaskState.errorsById.get(sug.id) ?? null}
-                                onUnmask={unmaskState.unmaskSample}
-                                onRemask={unmaskState.remaskSample}
-                                onClearUnmaskError={unmaskState.clearUnmaskError}
-                              />
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </ScrollableRegion>
+                    <VirtualizedSuggestionList
+                      ref={suggestionListRef}
+                      suggestions={suggestions}
+                      selectedIds={selectedIds}
+                      canReview={canReview}
+                      canUnmask={canUnmask}
+                      pendingCardDecisions={pendingCardDecisions}
+                      failedReviewsById={failedReviewsById}
+                      unmaskedById={unmaskState.unmaskedById}
+                      unmaskPendingIds={unmaskState.pendingIds}
+                      unmaskErrorsById={unmaskState.errorsById}
+                      onToggleSelect={toggleSelect}
+                      onReview={handleCardReview}
+                      onRetryReview={handleRetryCardReview}
+                      onDismissReviewError={handleDismissCardReviewError}
+                      onUnmask={unmaskState.unmaskSample}
+                      onRemask={unmaskState.remaskSample}
+                      onClearUnmaskError={unmaskState.clearUnmaskError}
+                      registerHeadingRef={registerFocusTarget}
+                      onFocusReady={requestFocus}
+                    />
                   </AsyncSection>
                 )}
               </div>
@@ -2128,6 +1976,284 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
     </div>
   );
 }
+
+interface VirtualizedSuggestionListHandle {
+  requestSuggestionFocus: (
+    candidates: readonly string[],
+    options?: { waitForRemoval?: readonly string[] },
+  ) => void;
+  cancelPendingScrollFocus: () => void;
+}
+
+interface VirtualizedSuggestionListProps {
+  ref?: Ref<VirtualizedSuggestionListHandle>;
+  suggestions: readonly ClassificationSuggestion[];
+  selectedIds: ReadonlySet<string>;
+  canReview: boolean;
+  canUnmask: boolean;
+  pendingCardDecisions: ReadonlyMap<string, ReviewDecision>;
+  failedReviewsById: ReadonlyMap<string, FailedReviewItem>;
+  unmaskedById: ReadonlyMap<string, UnmaskSampleResponse>;
+  unmaskPendingIds: ReadonlySet<string>;
+  unmaskErrorsById: ReadonlyMap<string, string>;
+  onToggleSelect: (id: string) => void;
+  onReview: (id: string, decision: ReviewDecision, label?: ClassificationLabel) => void;
+  onRetryReview: (id: string) => void;
+  onDismissReviewError: (id: string) => void;
+  onUnmask: (
+    suggestionId: string,
+    qualifiedName: string,
+    reason: string,
+    onSuccess?: () => void,
+  ) => void;
+  onRemask: (suggestionId: string, qualifiedName: string) => void;
+  onClearUnmaskError: (suggestionId: string) => void;
+  registerHeadingRef: (key: string) => (node: HTMLElement | null) => void;
+  onFocusReady: (
+    candidates: readonly string[],
+    options?: { waitForRemoval?: readonly string[] },
+  ) => void;
+}
+
+const VirtualizedSuggestionList = memo(function VirtualizedSuggestionList({
+  ref,
+  suggestions,
+  selectedIds,
+  canReview,
+  canUnmask,
+  pendingCardDecisions,
+  failedReviewsById,
+  unmaskedById,
+  unmaskPendingIds,
+  unmaskErrorsById,
+  onToggleSelect,
+  onReview,
+  onRetryReview,
+  onDismissReviewError,
+  onUnmask,
+  onRemask,
+  onClearUnmaskError,
+  registerHeadingRef,
+  onFocusReady,
+}: VirtualizedSuggestionListProps) {
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollFocusRef = useRef<{
+    targetId: string;
+    candidates: readonly string[];
+    options?: { waitForRemoval?: readonly string[] };
+    lastScrolledIndex: number;
+  } | null>(null);
+  const [scrollFocusSeq, setScrollFocusSeq] = useState(0);
+
+  const getItemKey = useCallback((index: number) => suggestions[index]?.id ?? index, [suggestions]);
+
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
+  const rowVirtualizer = useVirtualizer({
+    count: suggestions.length,
+    getScrollElement: () => scrollContainerRef.current,
+    getItemKey,
+    estimateSize: () => ESTIMATED_CARD_HEIGHT,
+    gap: CARD_GAP_PX,
+    overscan: 8,
+    useFlushSync: false,
+    initialRect: INITIAL_QUEUE_RECT,
+    observeElementRect: (instance, cb) => {
+      const element = instance.scrollElement;
+      if (!element) return;
+      const emit = () => {
+        const rect = element.getBoundingClientRect();
+        cb({
+          width: rect.width > 0 ? rect.width : INITIAL_QUEUE_RECT.width,
+          height: rect.height > 0 ? rect.height : INITIAL_QUEUE_RECT.height,
+        });
+      };
+      emit();
+      if (typeof ResizeObserver === 'undefined') return;
+      const observer = new ResizeObserver(emit);
+      observer.observe(element);
+      return () => observer.disconnect();
+    },
+    measureElement: (element, entry, instance) => {
+      const box = entry?.borderBoxSize?.[0];
+      const fallbackOffset = element instanceof HTMLElement ? element.offsetHeight : 0;
+      const measured = box
+        ? Math.round(box.blockSize)
+        : Math.round(element.getBoundingClientRect().height || fallbackOffset);
+      return measured > 0
+        ? measured
+        : instance.options.estimateSize(instance.indexFromElement(element));
+    },
+    scrollToFn: (offset, options, instance) => {
+      const element = instance.scrollElement;
+      if (!element) return;
+      const adjustedOffset = offset + (options.adjustments ?? 0);
+      if (typeof element.scrollTo === 'function') {
+        element.scrollTo({ top: adjustedOffset, behavior: options.behavior });
+      } else {
+        element.scrollTop = adjustedOffset;
+        element.dispatchEvent(new Event('scroll'));
+      }
+    },
+  });
+
+  const virtualItems = rowVirtualizer.getVirtualItems();
+  const totalHeight = rowVirtualizer.getTotalSize();
+  const virtualRangeKey =
+    virtualItems.length > 0
+      ? `${virtualItems[0]?.index ?? -1}:${virtualItems[virtualItems.length - 1]?.index ?? -1}:${virtualItems.length}`
+      : 'empty';
+
+  const scrollToCardIndex = useCallback(
+    (index: number) => {
+      const element = scrollContainerRef.current;
+      if (element && element.scrollHeight === 0 && element.clientHeight === 0) {
+        const fallbackOffset = Math.max(0, index * (ESTIMATED_CARD_HEIGHT + CARD_GAP_PX));
+        element.scrollTop = fallbackOffset;
+        element.dispatchEvent(new Event('scroll'));
+        return;
+      }
+      rowVirtualizer.scrollToIndex(index, { align: 'auto' });
+    },
+    [rowVirtualizer],
+  );
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      requestSuggestionFocus: (candidates, options) => {
+        const targetIndex = candidates.reduce<number>((found, key) => {
+          if (found >= 0) return found;
+          return suggestions.findIndex((s) => s.id === key);
+        }, -1);
+
+        if (targetIndex < 0) {
+          pendingScrollFocusRef.current = null;
+          onFocusReady(candidates, options);
+          return;
+        }
+
+        const targetSuggestion = suggestions[targetIndex];
+        if (!targetSuggestion) {
+          pendingScrollFocusRef.current = null;
+          onFocusReady(candidates, options);
+          return;
+        }
+
+        const isMounted = rowVirtualizer
+          .getVirtualItems()
+          .some((item) => suggestions[item.index]?.id === targetSuggestion.id);
+
+        if (isMounted) {
+          pendingScrollFocusRef.current = null;
+          onFocusReady(candidates, options);
+          return;
+        }
+
+        pendingScrollFocusRef.current = {
+          targetId: targetSuggestion.id,
+          candidates,
+          options,
+          lastScrolledIndex: targetIndex,
+        };
+        scrollToCardIndex(targetIndex);
+        setScrollFocusSeq((n) => n + 1);
+      },
+      cancelPendingScrollFocus: () => {
+        pendingScrollFocusRef.current = null;
+      },
+    }),
+    [onFocusReady, rowVirtualizer, scrollToCardIndex, suggestions],
+  );
+
+  useEffect(() => {
+    const pending = pendingScrollFocusRef.current;
+    if (!pending) return;
+
+    const currentIdx = suggestions.findIndex((s) => s.id === pending.targetId);
+    if (currentIdx === -1) {
+      pendingScrollFocusRef.current = null;
+      onFocusReady(pending.candidates, pending.options);
+      return;
+    }
+
+    const isMounted = rowVirtualizer
+      .getVirtualItems()
+      .some((item) => suggestions[item.index]?.id === pending.targetId);
+    if (isMounted) {
+      pendingScrollFocusRef.current = null;
+      onFocusReady(pending.candidates, pending.options);
+      return;
+    }
+
+    if (pending.lastScrolledIndex !== currentIdx) {
+      pending.lastScrolledIndex = currentIdx;
+      scrollToCardIndex(currentIdx);
+    }
+  }, [
+    onFocusReady,
+    rowVirtualizer,
+    scrollFocusSeq,
+    scrollToCardIndex,
+    suggestions,
+    virtualRangeKey,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      const pending = pendingScrollFocusRef.current;
+      if (pending) {
+        pendingScrollFocusRef.current = null;
+        onFocusReady(pending.candidates, pending.options);
+      }
+    };
+  }, [onFocusReady]);
+
+  return (
+    <ScrollableRegion
+      ref={scrollContainerRef}
+      axis="y"
+      data-testid="classification-suggestion-list"
+      ariaLabel="Classification suggestion queue"
+      className="max-h-[65vh] sm:max-h-[720px] rounded-xl px-0.5 py-0.5"
+    >
+      <div className="relative w-full" style={{ height: `${totalHeight}px` }}>
+        {virtualItems.map((virtualItem) => {
+          const sug = suggestions[virtualItem.index];
+          if (!sug) return null;
+          return (
+            <div
+              key={sug.id}
+              data-index={virtualItem.index}
+              ref={rowVirtualizer.measureElement}
+              className="absolute top-0 left-0 w-full"
+              style={{ transform: `translateY(${virtualItem.start}px)` }}
+            >
+              <SuggestionCard
+                suggestion={sug}
+                checked={selectedIds.has(sug.id)}
+                onToggle={onToggleSelect}
+                canReview={canReview}
+                canUnmask={canUnmask}
+                pendingDecision={pendingCardDecisions.get(sug.id) ?? null}
+                reviewError={failedReviewsById.get(sug.id) ?? null}
+                onRetryReview={onRetryReview}
+                onDismissReviewError={onDismissReviewError}
+                headingRef={registerHeadingRef(sug.id)}
+                onReview={onReview}
+                unmasked={unmaskedById.get(sug.id) ?? null}
+                isUnmaskPending={unmaskPendingIds.has(sug.id)}
+                unmaskError={unmaskErrorsById.get(sug.id) ?? null}
+                onUnmask={onUnmask}
+                onRemask={onRemask}
+                onClearUnmaskError={onClearUnmaskError}
+              />
+            </div>
+          );
+        })}
+      </div>
+    </ScrollableRegion>
+  );
+});
 
 interface SuggestionCardProps {
   suggestion: ClassificationSuggestion;
