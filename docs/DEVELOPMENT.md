@@ -233,17 +233,19 @@ RUST_LOG=unbak_worker=info cargo run -p unbak-worker -- --server-url http://127.
 
 Pass the same `--allowed-backup-dir` path to `unbak-server` if you register absolute `file:///` backup URIs (relative paths such as `sample.bak` are always resolved inside the worker's `--allowed-backup-dir`). In the Docker Compose dev stack (`deploy/docker-compose.yml`), `.dev-backups/` (overridable via `UNBAK_BACKUPS_DIR`) is mounted read-only at `/var/lib/unbak/backups` into `unbak-worker` only, and both `unbak-server` and `unbak-worker` are started with `--allowed-backup-dir /var/lib/unbak/backups`.
 
-It logs `starting lease loop` and polls until you press Ctrl-C. Worker flags: `--server-url`,
-`--worker-id`, authentication via either `--token-file` or paired `--username` + `--password-file`
-(exchanges credentials via `POST /api/auth/login` and re-authenticates automatically on HTTP 401;
-mutually exclusive with `--token-file`), `--memory-limit-bytes` (the worker's `ByteBudget`),
-`--poll-interval-ms` (default 500; how often an idle worker polls), `--allowed-backup-dir`
-(allowed root directory for local `mssql-bak` backup files; fails closed if omitted), `--kek-file`
-(KEK file path for unwrapping KEK-protected credentials during worker-side probes; falls back to
-`UNBAK_KEK_FILE` when unset), `--allow-private-probe-networks` (allows worker-side probes to
-reach RFC 1918, CGNAT, and IPv6 ULA private networks while keeping loopback, link-local, and cloud
-metadata addresses blocked), and `--allow-loopback-probes` (dev-only: allows worker-side probes to
-reach `127.0.0.0/8`, `::1`, and `localhost` when running natively against local services; pair with
+It logs `starting lease loop` and polls until you press Ctrl-C (`SIGINT`) or send Unix `SIGTERM`.
+Worker flags: `--server-url`, `--worker-id`, authentication via either `--token-file` or paired
+`--username` + `--password-file` (exchanges credentials via `POST /api/auth/login` and
+re-authenticates automatically on HTTP 401; mutually exclusive with `--token-file`),
+`--memory-limit-bytes` (the worker's `ByteBudget`), `--poll-interval-ms` (default 500; how often an
+idle worker polls), `--heartbeat-interval-ms` (optional partition lease heartbeat interval in
+milliseconds; must be > 0 and at most half the lease TTL), `--allowed-backup-dir` (allowed root
+directory for local `mssql-bak` backup files; fails closed if omitted), `--kek-file` (KEK file path
+for unwrapping KEK-protected credentials during worker-side probes; falls back to `UNBAK_KEK_FILE`
+when unset), `--allow-private-probe-networks` (allows worker-side probes to reach RFC 1918, CGNAT,
+and IPv6 ULA private networks while keeping loopback, link-local, and cloud metadata addresses
+blocked), and `--allow-loopback-probes` (dev-only: allows worker-side probes to reach `127.0.0.0/8`,
+`::1`, and `localhost` when running natively against local services; pair with
 `unbak-server --probe-allow-loopback` and never enable in production). `unbak-worker` defaults logging to `unbak_worker=info,warn`
 (overridable via `RUST_LOG`). Workers never open an inbound port. The
 standalone binary's partition handler is still a no-op (it acknowledges leased partitions without
