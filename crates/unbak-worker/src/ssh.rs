@@ -78,6 +78,70 @@ impl fmt::Debug for SshTunnelCredentials {
     }
 }
 
+#[derive(Default)]
+struct ZeroizingOptString(Option<Zeroizing<String>>);
+
+impl<'de> serde::Deserialize<'de> for ZeroizingOptString {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct OptStringVisitor;
+
+        impl serde::de::Visitor<'_> for OptStringVisitor {
+            type Value = ZeroizingOptString;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an optional string value")
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ZeroizingOptString(Some(Zeroizing::new(v.to_owned()))))
+            }
+
+            fn visit_string<E: serde::de::Error>(
+                self,
+                v: String,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ZeroizingOptString(Some(Zeroizing::new(v))))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ZeroizingOptString(None))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ZeroizingOptString(None))
+            }
+        }
+
+        deserializer.deserialize_any(OptStringVisitor)
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+struct SshTunnelSecretJson {
+    #[serde(default)]
+    private_key: ZeroizingOptString,
+    #[serde(default)]
+    ssh_key: ZeroizingOptString,
+    #[serde(default)]
+    pem: ZeroizingOptString,
+    #[serde(default)]
+    key: ZeroizingOptString,
+    #[serde(default)]
+    passphrase: ZeroizingOptString,
+    #[serde(default)]
+    key_passphrase: ZeroizingOptString,
+    #[serde(default)]
+    password: ZeroizingOptString,
+    #[serde(default)]
+    pass: ZeroizingOptString,
+}
+
 impl SshTunnelCredentials {
     /// Parse zeroizing SSH tunnel credentials from an unwrapped [`SecretBytes`] payload.
     ///
@@ -86,6 +150,9 @@ impl SshTunnelCredentials {
     ///   text (for [`SshTunnelMethod::Password`]), or
     /// - A JSON object containing `private_key` / `ssh_key` / `pem`, optional `passphrase`, or
     ///   `password`.
+    ///
+    /// JSON payloads are deserialized directly into [`Zeroizing<String>`] fields rather than an
+    /// intermediate `serde_json::Value` so plaintext secret material is zeroized on drop.
     pub fn from_secret_bytes(
         bytes: &SecretBytes,
         method: SshTunnelMethod,
@@ -110,20 +177,22 @@ impl SshTunnelCredentials {
 
         let mut creds = Self::default();
         if trimmed.starts_with('{')
-            && let Ok(serde_json::Value::Object(map)) =
-                serde_json::from_str::<serde_json::Value>(trimmed)
+            && let Ok(mut parsed) = serde_json::from_str::<SshTunnelSecretJson>(trimmed)
         {
-            let pick = |keys: &[&str]| -> Option<Zeroizing<String>> {
-                keys.iter().find_map(|k| {
-                    map.get(*k)
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| Zeroizing::new(s.to_owned()))
+            let pick = |candidates: &mut [&mut ZeroizingOptString]| -> Option<Zeroizing<String>> {
+                candidates.iter_mut().find_map(|slot| {
+                    let non_empty = slot.0.as_deref().is_some_and(|s| !s.trim().is_empty());
+                    if non_empty { slot.0.take() } else { None }
                 })
             };
-            creds.private_key_pem = pick(&["private_key", "ssh_key", "pem", "key"]);
-            creds.passphrase = pick(&["passphrase", "key_passphrase"]);
-            creds.password = pick(&["password", "pass"]);
+            creds.private_key_pem = pick(&mut [
+                &mut parsed.private_key,
+                &mut parsed.ssh_key,
+                &mut parsed.pem,
+                &mut parsed.key,
+            ]);
+            creds.passphrase = pick(&mut [&mut parsed.passphrase, &mut parsed.key_passphrase]);
+            creds.password = pick(&mut [&mut parsed.password, &mut parsed.pass]);
         } else {
             match method {
                 SshTunnelMethod::SshKey => {
@@ -511,5 +580,73 @@ fn sanitize_ssh_error(raw: &str) -> String {
         let mut out: String = trimmed.chars().take(MAX_LEN).collect();
         out.push_str("...");
         out
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::*;
+
+    #[test]
+    fn from_secret_bytes_parses_json_key_and_passphrase_aliases() {
+        let key_body = format!(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n-----END OPENSSH PRIVATE KEY-----",
+            Uuid::new_v4()
+        );
+        let passphrase = Uuid::new_v4().to_string();
+        let payload = json!({
+            "ssh_key": key_body,
+            "key_passphrase": passphrase,
+            "extra_number": 42,
+        })
+        .to_string();
+
+        let creds = SshTunnelCredentials::from_secret_bytes(
+            &SecretBytes::new(payload.into_bytes()),
+            SshTunnelMethod::SshKey,
+        )
+        .expect("parse ssh key json");
+
+        assert_eq!(
+            creds.private_key_pem.as_deref().map(String::as_str),
+            Some(key_body.as_str())
+        );
+        assert_eq!(
+            creds.passphrase.as_deref().map(String::as_str),
+            Some(passphrase.as_str())
+        );
+        assert!(creds.password.is_none());
+    }
+
+    #[test]
+    fn from_secret_bytes_parses_json_password_and_rejects_missing_password() {
+        let pw = Uuid::new_v4().to_string();
+        let payload = json!({
+            "password": null,
+            "pass": pw,
+        })
+        .to_string();
+
+        let creds = SshTunnelCredentials::from_secret_bytes(
+            &SecretBytes::new(payload.into_bytes()),
+            SshTunnelMethod::Password,
+        )
+        .expect("parse ssh password json");
+        assert_eq!(
+            creds.password.as_deref().map(String::as_str),
+            Some(pw.as_str())
+        );
+
+        let missing = json!({ "password": "   " }).to_string();
+        let err = SshTunnelCredentials::from_secret_bytes(
+            &SecretBytes::new(missing.into_bytes()),
+            SshTunnelMethod::Password,
+        )
+        .expect_err("whitespace-only password should fail");
+        assert!(err.message.contains("bastion password"));
     }
 }

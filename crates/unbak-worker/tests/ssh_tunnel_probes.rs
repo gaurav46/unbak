@@ -203,7 +203,8 @@ async fn spawn_test_bastion(
 // Minimal Mock PostgreSQL Server (plaintext cleartext auth + SELECT 1)
 // ---------------------------------------------------------------------------
 
-async fn spawn_mock_postgres(expected_password: &'static str) -> SocketAddr {
+async fn spawn_mock_postgres(expected_password: String) -> SocketAddr {
+    let expected_password = Arc::new(expected_password);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind mock pg");
@@ -211,6 +212,7 @@ async fn spawn_mock_postgres(expected_password: &'static str) -> SocketAddr {
 
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            let expected_password = Arc::clone(&expected_password);
             tokio::spawn(async move {
                 let mut len_buf = [0u8; 4];
                 if stream.read_exact(&mut len_buf).await.is_err() {
@@ -245,7 +247,7 @@ async fn spawn_mock_postgres(expected_password: &'static str) -> SocketAddr {
                 let pass = std::str::from_utf8(&pbuf)
                     .unwrap_or("")
                     .trim_end_matches('\0');
-                if pass != expected_password {
+                if pass != expected_password.as_str() {
                     return;
                 }
                 let _ = stream
@@ -293,37 +295,43 @@ async fn spawn_mock_postgres(expected_password: &'static str) -> SocketAddr {
 
 async fn spawn_mock_clickhouse(
     expected_user: &'static str,
-    expected_password: &'static str,
+    expected_password: String,
     recorded_hosts: Arc<Mutex<Vec<String>>>,
 ) -> SocketAddr {
+    let expected_password = Arc::new(expected_password);
     let app = Router::new()
         .route(
             "/",
             post(
                 move |State(hosts): State<Arc<Mutex<Vec<String>>>>,
                       headers: HeaderMap,
-                      body: String| async move {
-                    if let Some(h) = headers.get("host").and_then(|v| v.to_str().ok()) {
-                        hosts.lock().await.push(h.to_owned());
+                      body: String| {
+                    let expected_password = Arc::clone(&expected_password);
+                    async move {
+                        if let Some(h) = headers.get("host").and_then(|v| v.to_str().ok()) {
+                            hosts.lock().await.push(h.to_owned());
+                        }
+                        let u = headers
+                            .get("x-clickhouse-user")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let k = headers
+                            .get("x-clickhouse-key")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if !expected_user.is_empty()
+                            && (u != expected_user || k != expected_password.as_str())
+                        {
+                            return (StatusCode::UNAUTHORIZED, "unauthorized".to_owned());
+                        }
+                        if body.contains("SELECT 1") {
+                            return (StatusCode::OK, "1\n".to_owned());
+                        }
+                        if body.contains("system.databases") {
+                            return (StatusCode::OK, "analytics\n".to_owned());
+                        }
+                        (StatusCode::OK, String::new())
                     }
-                    let u = headers
-                        .get("x-clickhouse-user")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("");
-                    let k = headers
-                        .get("x-clickhouse-key")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("");
-                    if !expected_user.is_empty() && (u != expected_user || k != expected_password) {
-                        return (StatusCode::UNAUTHORIZED, "unauthorized".to_owned());
-                    }
-                    if body.contains("SELECT 1") {
-                        return (StatusCode::OK, "1\n".to_owned());
-                    }
-                    if body.contains("system.databases") {
-                        return (StatusCode::OK, "analytics\n".to_owned());
-                    }
-                    (StatusCode::OK, String::new())
                 },
             ),
         )
@@ -397,7 +405,8 @@ fn make_probe_lease(
 
 #[tokio::test]
 async fn postgres_probe_over_ssh_key_bastion_emits_ssh_step_before_tls() {
-    let pg_addr = spawn_mock_postgres("pg-secret-pw").await;
+    let pg_password = Uuid::new_v4().to_string();
+    let pg_addr = spawn_mock_postgres(pg_password.clone()).await;
 
     let client_key = generate_ed25519_key();
     let client_pem = client_key
@@ -417,12 +426,12 @@ async fn postgres_probe_over_ssh_key_bastion_emits_ssh_step_before_tls() {
     .await;
 
     let kek: Arc<dyn KekProvider> = Arc::new(StaticKekProvider::new("test-kek", 0x77));
-    let wrapped_pg = wrap_test_secret(
-        &kek,
-        "connection_credential",
-        r#"{"username":"unbak_ro","password":"pg-secret-pw"}"#,
-    )
-    .await;
+    let pg_cred_json = json!({
+        "username": "unbak_ro",
+        "password": pg_password,
+    })
+    .to_string();
+    let wrapped_pg = wrap_test_secret(&kek, "connection_credential", &pg_cred_json).await;
     let wrapped_ssh = wrap_test_secret(&kek, "ssh_tunnel_credential", &client_pem).await;
 
     let lease = make_probe_lease(
@@ -477,9 +486,15 @@ async fn postgres_probe_over_ssh_key_bastion_emits_ssh_step_before_tls() {
 
 #[tokio::test]
 async fn clickhouse_probe_and_sink_over_ssh_password_bastion() {
+    let ch_password = Uuid::new_v4().to_string();
+    let bastion_password = Uuid::new_v4().to_string();
     let recorded_hosts = Arc::new(Mutex::new(Vec::new()));
-    let ch_addr =
-        spawn_mock_clickhouse("ch_writer", "ch-secret-pw", Arc::clone(&recorded_hosts)).await;
+    let ch_addr = spawn_mock_clickhouse(
+        "ch_writer",
+        ch_password.clone(),
+        Arc::clone(&recorded_hosts),
+    )
+    .await;
 
     let mut target_map = HashMap::new();
     target_map.insert(("10.42.9.20".to_owned(), 8123), ch_addr);
@@ -487,19 +502,19 @@ async fn clickhouse_probe_and_sink_over_ssh_password_bastion() {
     let (bastion_addr, bastion_fp) = spawn_test_bastion(
         "bastion-ops",
         None,
-        Some("bastion-pass-123".to_owned()),
+        Some(bastion_password.clone()),
         target_map,
     )
     .await;
 
     let kek: Arc<dyn KekProvider> = Arc::new(StaticKekProvider::new("test-kek", 0x99));
-    let wrapped_ch = wrap_test_secret(
-        &kek,
-        "sink_credential",
-        r#"{"username":"ch_writer","password":"ch-secret-pw"}"#,
-    )
-    .await;
-    let wrapped_ssh = wrap_test_secret(&kek, "ssh_tunnel_credential", "bastion-pass-123").await;
+    let ch_cred_json = json!({
+        "username": "ch_writer",
+        "password": ch_password,
+    })
+    .to_string();
+    let wrapped_ch = wrap_test_secret(&kek, "sink_credential", &ch_cred_json).await;
+    let wrapped_ssh = wrap_test_secret(&kek, "ssh_tunnel_credential", &bastion_password).await;
 
     let cfg = json!({
         "endpoint": "http://10.42.9.20:8123",
@@ -552,7 +567,7 @@ async fn clickhouse_probe_and_sink_over_ssh_password_bastion() {
         .expect("parse ssh cfg")
         .expect("ssh enabled");
     let creds = SshTunnelCredentials::from_secret_bytes(
-        &SecretBytes::new(b"bastion-pass-123".to_vec()),
+        &SecretBytes::new(bastion_password.into_bytes()),
         parsed_ssh.method,
     )
     .expect("creds");
@@ -566,7 +581,7 @@ async fn clickhouse_probe_and_sink_over_ssh_password_bastion() {
         .expect("start forwarder");
 
     let sink_cfg = ClickHouseConfig::new("http://10.42.9.20:8123", "analytics")
-        .with_insert_credentials(ClickHouseCredentials::new("ch_writer", "ch-secret-pw"))
+        .with_insert_credentials(ClickHouseCredentials::new("ch_writer", ch_password))
         .with_tunnel_forward_addr(forwarder.local_addr());
     let sink = ClickHouseSink::new(sink_cfg).expect("construct tunneled ClickHouseSink");
     let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
@@ -599,11 +614,17 @@ async fn clickhouse_probe_and_sink_over_ssh_password_bastion() {
 
 #[tokio::test]
 async fn ssh_tunnel_rejects_mismatched_host_key_fingerprint() {
-    let (bastion_addr, _real_fp) =
-        spawn_test_bastion("unbak-tunnel", None, Some("pw".to_owned()), HashMap::new()).await;
+    let bastion_password = Uuid::new_v4().to_string();
+    let (bastion_addr, _real_fp) = spawn_test_bastion(
+        "unbak-tunnel",
+        None,
+        Some(bastion_password.clone()),
+        HashMap::new(),
+    )
+    .await;
 
     let kek: Arc<dyn KekProvider> = Arc::new(StaticKekProvider::new("test-kek", 0x33));
-    let wrapped_ssh = wrap_test_secret(&kek, "ssh_tunnel_credential", "pw").await;
+    let wrapped_ssh = wrap_test_secret(&kek, "ssh_tunnel_credential", &bastion_password).await;
 
     let lease = make_probe_lease(
         ProbeJobTargetKind::Connection,
@@ -638,8 +659,9 @@ async fn ssh_tunnel_rejects_mismatched_host_key_fingerprint() {
 
 #[tokio::test]
 async fn ssh_tunnel_enforces_strict_ssrf_policy_on_bastion_host() {
+    let bastion_password = Uuid::new_v4().to_string();
     let kek: Arc<dyn KekProvider> = Arc::new(StaticKekProvider::new("test-kek", 0x55));
-    let wrapped_ssh = wrap_test_secret(&kek, "ssh_tunnel_credential", "pw").await;
+    let wrapped_ssh = wrap_test_secret(&kek, "ssh_tunnel_credential", &bastion_password).await;
 
     let lease = make_probe_lease(
         ProbeJobTargetKind::Connection,
