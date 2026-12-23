@@ -1115,11 +1115,16 @@ async fn governance_readiness_enforces_auth_and_tracks_connection_and_snapshot_l
     let (status, _) = send_json(&app, Method::GET, "/api/governance/readiness", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
+    let admin_pw = format!("synth-admin-{}!Aa1", Uuid::new_v4());
+    let operator_pw = format!("synth-op-{}!Aa1", Uuid::new_v4());
+    let viewer_pw = format!("synth-vw-{}!Aa1", Uuid::new_v4());
+    let no_catalog_pw = format!("synth-nocat-{}!Aa1", Uuid::new_v4());
+
     let admin_tok = create_and_login(
         &app,
         &store,
         "admin.readiness",
-        "SyntheticPass!1234",
+        &admin_pw,
         vec![Role::Admin],
     )
     .await;
@@ -1127,7 +1132,7 @@ async fn governance_readiness_enforces_auth_and_tracks_connection_and_snapshot_l
         &app,
         &store,
         "operator.readiness",
-        "SyntheticPass!1234",
+        &operator_pw,
         vec![Role::Operator],
     )
     .await;
@@ -1135,7 +1140,7 @@ async fn governance_readiness_enforces_auth_and_tracks_connection_and_snapshot_l
         &app,
         &store,
         "viewer.readiness",
-        "SyntheticPass!1234",
+        &viewer_pw,
         vec![Role::Viewer],
     )
     .await;
@@ -1145,7 +1150,7 @@ async fn governance_readiness_enforces_auth_and_tracks_connection_and_snapshot_l
         &app,
         &store,
         "nocatalog.readiness",
-        "SyntheticPass!1234",
+        &no_catalog_pw,
         vec![Role::Viewer],
     )
     .await;
@@ -1179,7 +1184,7 @@ async fn governance_readiness_enforces_auth_and_tracks_connection_and_snapshot_l
         Method::POST,
         "/api/auth/login",
         None,
-        Some(json!({ "username": "nocatalog.readiness", "password": "SyntheticPass!1234" })),
+        Some(json!({ "username": "nocatalog.readiness", "password": no_catalog_pw })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
