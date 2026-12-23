@@ -4346,6 +4346,10 @@ function JobLogPanel({ run }: JobLogPanelProps) {
     filterKey: string;
     message: string;
   } | null>(null);
+  const [tailStatus, setTailStatus] = useState<{
+    filterKey: string;
+    message: string;
+  } | null>(null);
 
   const parsedAttempt = attemptFilter ? Number.parseInt(attemptFilter, 10) : undefined;
   const activeFilters = {
@@ -4364,17 +4368,21 @@ function JobLogPanel({ run }: JobLogPanelProps) {
     activeFilters.q ?? null,
   ]);
 
-  const logsQuery = useRunLogs(run.id, activeFilters, true, isRunActive(run));
+  const runIsActive = isRunActive(run);
+  const logsQuery = useRunLogs(run.id, activeFilters, true, runIsActive);
   const data = logsQuery.data;
 
   const activeAppendedPages =
     appendedPages && appendedPages.filterKey === activeFilterKey ? appendedPages : null;
   const activeLoadMoreError =
     loadMoreError && loadMoreError.filterKey === activeFilterKey ? loadMoreError.message : null;
+  const activeTailStatus =
+    tailStatus && tailStatus.filterKey === activeFilterKey ? tailStatus.message : null;
 
   const resetPagination = () => {
     setAppendedPages(null);
     setLoadMoreError(null);
+    setTailStatus(null);
   };
 
   const partitionOptions = (() => {
@@ -4411,16 +4419,24 @@ function JobLogPanel({ run }: JobLogPanelProps) {
     return merged;
   })();
 
+  const lastLoadedSeq = allEntries.reduce<number | null>(
+    (max, entry) => (max === null || entry.seq > max ? entry.seq : max),
+    null,
+  );
   const nextCursor = activeAppendedPages
     ? activeAppendedPages.nextCursor
     : (data?.next_cursor ?? null);
+  const effectiveCursor = nextCursor ?? lastLoadedSeq;
   const totalMatching = data?.total_matching ?? 0;
+  const hasKnownMoreLogs = nextCursor !== null || totalMatching > allEntries.length;
+  const showPaginationFooter = effectiveCursor !== null && (hasKnownMoreLogs || runIsActive);
 
   const handleLoadMore = async () => {
-    if (nextCursor === null || loadingMore) return;
+    if (effectiveCursor === null || loadingMore) return;
     const requestFilterKey = activeFilterKey;
     setLoadingMore(true);
     setLoadMoreError(null);
+    setTailStatus(null);
     try {
       const page = await apiCall('get', '/runs/{id}/logs', {
         path: { id: run.id },
@@ -4429,18 +4445,33 @@ function JobLogPanel({ run }: JobLogPanelProps) {
           attempt: activeFilters.attempt,
           level: activeFilters.level,
           q: activeFilters.q,
-          cursor: nextCursor,
+          cursor: effectiveCursor,
           limit: activeFilters.limit,
         },
       });
-      setAppendedPages((prev) => ({
-        filterKey: requestFilterKey,
-        entries:
+      if (page.entries.length === 0) {
+        setAppendedPages((prev) =>
           prev && prev.filterKey === requestFilterKey
-            ? [...prev.entries, ...page.entries]
-            : [...page.entries],
-        nextCursor: page.next_cursor ?? null,
-      }));
+            ? {
+                ...prev,
+                nextCursor: page.next_cursor ?? null,
+              }
+            : prev,
+        );
+        setTailStatus({
+          filterKey: requestFilterKey,
+          message: 'No newer log lines yet.',
+        });
+      } else {
+        setAppendedPages((prev) => ({
+          filterKey: requestFilterKey,
+          entries:
+            prev && prev.filterKey === requestFilterKey
+              ? [...prev.entries, ...page.entries]
+              : [...page.entries],
+          nextCursor: page.next_cursor ?? null,
+        }));
+      }
     } catch (err) {
       setLoadMoreError({ filterKey: requestFilterKey, message: errorMessage(err) });
     } finally {
@@ -4633,15 +4664,32 @@ function JobLogPanel({ run }: JobLogPanelProps) {
             </div>
           )}
 
-          {nextCursor !== null && (
-            <div className="flex justify-center">
+          {showPaginationFooter && (
+            <div className="flex flex-col items-center justify-center gap-1.5 pt-1">
               <OutlinedButton
                 disabled={loadingMore}
                 onClick={() => void handleLoadMore()}
                 className="rounded-full px-4 py-1.5 text-xs font-semibold"
               >
-                {loadingMore ? 'Loading more…' : 'Load more logs'}
+                {loadingMore
+                  ? hasKnownMoreLogs
+                    ? 'Loading more…'
+                    : 'Checking for newer logs…'
+                  : hasKnownMoreLogs
+                    ? 'Load more logs'
+                    : 'Check for newer logs'}
               </OutlinedButton>
+              <p className="text-[11px] text-slate-500 tabular-nums">
+                {totalMatching >= allEntries.length
+                  ? `Showing ${formatNumber(allEntries.length)} of ${formatNumber(totalMatching)} ${totalMatching === 1 ? 'line' : 'lines'}`
+                  : `Showing ${formatNumber(allEntries.length)} ${allEntries.length === 1 ? 'line' : 'lines'} (${formatNumber(totalMatching)} retained)`}
+                {runIsActive ? ' · Active run' : ''}
+              </p>
+              {!hasKnownMoreLogs && activeTailStatus && (
+                <p role="status" className="text-[11px] text-slate-500">
+                  {activeTailStatus}
+                </p>
+              )}
             </div>
           )}
         </>
