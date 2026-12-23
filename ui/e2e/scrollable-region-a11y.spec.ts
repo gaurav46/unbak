@@ -66,7 +66,10 @@ test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
     await expectNoScrollableRegionViolations(page, 'Keys & Secrets (375x812)');
 
     // 4. Policy Editor
-    await page.getByRole('link', { name: /policy editor/i }).click();
+    await page
+      .getByTestId('primary-nav-scroll-wrapper')
+      .getByRole('link', { name: /policy editor/i })
+      .click();
     await expect(page.getByRole('heading', { name: 'Policy Editor' })).toBeVisible();
     await expect(page.getByRole('region', { name: 'Virtualized column allow-list' })).toBeVisible();
     await expectNoScrollableRegionViolations(page, 'Policy Editor (375x812)');

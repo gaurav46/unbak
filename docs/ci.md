@@ -6,16 +6,16 @@
 |---|---|---|---|
 | `ci.yml` · **detect** | PR, push to `main`, merge queue | Finds which parts exist (`Cargo.toml`, `fuzz/`, `ui/`), discovers `fuzz/Cargo.toml` targets so CI stays green on a docs-only tree, and selects `GPXMacbookProMax` (macOS ARM64) for **rust** when online, idle, and trusted, falling back to `ubuntu-latest` otherwise and exposing `use_self_hosted` | Yes |
 | `ci.yml` · **rust** | same | `cargo fmt --check`, `clippy -D warnings` (root and `fuzz/`), `cargo test`, `cargo doc -D warnings` (all `--locked`, pinned to Rust `1.100.1`) | Yes |
-| `ci.yml` · **integration-smoke** | same | Docker-backed `#[ignore]` tests named `smoke_*` (factory smoke set, ClickHouse round-trip); uses the shared `rust-workspace` `Swatinem/rust-cache` with `save-if: ${{ needs.detect.outputs.use_self_hosted == 'true' }}` (refreshing the Linux x64 cache when **rust** runs on macOS and reusing **rust**'s cache without duplicate saves when **rust** runs on `ubuntu-latest`) and caches `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` | Yes |
+| `ci.yml` · **integration-smoke** | same | Runs in parallel with **rust** after `detect`; executes Docker-backed `#[ignore]` tests named `smoke_*` scoped to the `smoke_`-bearing crates (`-p sink-clickhouse -p unbak-testkit -p unbak-worker`, verified by `check_ignored_tests.py`); uses the shared `rust-workspace` `Swatinem/rust-cache` with `save-if: ${{ needs.detect.outputs.use_self_hosted == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}` (reading the warm `main` cache on PRs, refreshing the Linux x64 cache on `main` pushes when **rust** runs on macOS, and restoring read-only when **rust** runs on `ubuntu-latest`) and caches `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` | Yes |
 | `ci.yml` · **deny** | same | `cargo-deny` (root and `fuzz/`): licence allow-list (no GPL/AGPL), RustSec advisories, banned crates (`openssl`), crates.io only | Yes |
 | `ci.yml` · **fuzz-smoke-target** & **fuzz-smoke** | same | Runs each discovered `cargo-fuzz` target in a parallel `fail-fast: false` matrix for 60 s (`--target x86_64-unknown-linux-gnu`), uploading crash inputs per target as `fuzz-artifacts-<target>` (14-day retention), aggregated by the stable `Fuzz smoke (60 s per target)` summary check | Yes |
 | `ci.yml` · **ui-checks**, **ui-e2e** & **ui** | same | Runs **ui-checks** (`npm ci`, `npm run gen:api:check`, `npm run format:check`, `npm run lint`, `npm run check:unused`, `npm run typecheck`, `npm test`, `npm run build`) in parallel with **ui-e2e** (`npm ci`, cached Playwright Chromium install, `npm run test:e2e` with 2 CI workers, uploading `playwright-report` on failure with 14-day retention), aggregated by the stable `UI · lint, typecheck, test, build, e2e` summary check | Yes |
 | `ci.yml` · **docs** | same | Deck HTML matches `docs/deck/source/`; doc-sync contracts pass (`python3 .github/scripts/check_doc_sync.py`); relative Markdown links resolve (lychee, offline) | Yes |
 | `ci.yml` · **helm** | same | `deploy/helm/verify_render.py`: render/CLI contract checks, `NetworkPolicy` rendering, fail-closed guards, and `helm lint` for both opt-out and default-enabled configurations | Yes |
-| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action is pinned to a 40-character commit SHA, every external container image in `Dockerfile` and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest, Rust toolchain versions across `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, and non-nightly workflow steps match `rust-toolchain.toml` (and all `migrations/*.up.sql` files are mounted in Compose), release manifest versions (`Cargo.toml` `[workspace.package].version` and internal `crates/` `[workspace.dependencies]` pins, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`) stay consistent, `#[ignore]` tests are reserved for Docker/factory integration rather than manual benchmarks, and `.github/scripts` unit tests (`test_*.py`) pass | Yes |
+| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action is pinned to a 40-character commit SHA, every external container image in `Dockerfile` and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest, Rust toolchain versions across `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, and non-nightly workflow steps match `rust-toolchain.toml` (plus exact `X.Y.Z` pins on `mlugg/setup-zig` steps and all `migrations/*.up.sql` files mounted in Compose), release manifest versions (`Cargo.toml` `[workspace.package].version` and internal `crates/` `[workspace.dependencies]` pins, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`) stay consistent, `#[ignore]` tests are reserved for Docker/factory integration rather than manual benchmarks, and `.github/scripts` unit tests (`test_*.py`) pass | Yes |
 | `ci.yml` · **compose** | same | Validates `deploy/docker-compose.yml` across all profiles (`--profile app --profile ui config --quiet`), starts the default infrastructure services (`postgres`, `clickhouse`, `minio`) until healthy within 120 s (applying all SQL init migrations), runs `python3 .github/scripts/verify_migrations_roundtrip.py` (reverse `.down.sql` rollback, empty catalog check, forward `.up.sql` re-apply, and `pg_dump --schema-only` parity check), and dumps logs on failure before tearing down volumes | Yes |
 | `ci.yml` · **deploy-scripts** | same | Runs Python unit tests under `deploy/dev/` (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) | Yes |
-| `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) with `--locked` without pushing | Yes |
+| `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) with `--locked` without pushing; reads warm `ci-<target>` BuildKit GHA caches on all events and exports `cache-to` only on `main` pushes | Yes |
 | `pr-title.yml` · **pr-title** | PR (open, edit, reopen, sync), merge queue | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
 | `ci.yml` · **internal-terms** | PR from this repo, push, merge queue, manual | Runs `.github/scripts/check_internal_terms.py`: fails if any tracked file or commit message matches the secret pattern (printing matching file names only), fails closed on invalid regexes or `git`/`grep` errors, and skips when `INTERNAL_TERMS_REGEX` is unset | When the secret is set |
@@ -73,14 +73,25 @@ CI never hangs waiting for an unavailable runner.
   binary and uses GNU `install` flags), `deny` (`EmbarkStudios/cargo-deny-action` is a Linux-only
   Docker container action), `fuzz-smoke-target` (`--target x86_64-unknown-linux-gnu`),
   `fuzz-smoke`, `integration-smoke`, `compose`, and `containers` (Docker-backed jobs).
-- **Rust cache behavior**: `rust` guards `Swatinem/rust-cache` with
-  `if: needs.detect.outputs.use_self_hosted != 'true'`, so `GPXMacbookProMax` skips remote cache
-  restore and save while `ubuntu-latest` fallback runs restore and save the Linux x64
-  `rust-workspace` cache normally. Because `Swatinem/rust-cache` embeds runner OS and architecture
-  in cache keys and macOS `rust` builds skip remote caching, `integration-smoke` sets
-  `save-if: ${{ needs.detect.outputs.use_self_hosted == 'true' }}` so it populates and refreshes
-  the Linux x64 cache when `rust` runs on macOS and skips duplicate saves when `rust` runs on
-  `ubuntu-latest`.
+- **Rust and BuildKit cache behavior**: `integration-smoke` starts in parallel with `rust`
+  immediately after `detect` (`needs: detect`). CI writes Rust (`rust`, `integration-smoke`,
+  `fuzz-smoke-target`) and BuildKit (`containers`) caches only on `push` events to
+  `refs/heads/main`, while pull requests restore warm `main` caches without writing branch-scoped
+  entries (keeping repository cache usage safely below the 10 GiB quota so daily Nightly caches
+  survive beyond 24 hours). Specifically, `rust` guards `Swatinem/rust-cache` with
+  `if: needs.detect.outputs.use_self_hosted != 'true'` and
+  `save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}`, so
+  `GPXMacbookProMax` skips remote cache steps while `ubuntu-latest` fallback runs restore warm
+  `main` caches and refresh the Linux x64 `rust-workspace` cache on `main` pushes. Because
+  `Swatinem/rust-cache` embeds runner OS and architecture in cache keys and macOS `rust` builds
+  skip remote caching, `integration-smoke` sets
+  `save-if: ${{ needs.detect.outputs.use_self_hosted == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}`
+  so the two parallel jobs remain mutually exclusive cache writers across both runner modes
+  (refreshing the Linux x64 cache on `main` pushes when `rust` runs on macOS, and restoring
+  read-only with `save-if: false` when `rust` runs on `ubuntu-latest`). `fuzz-smoke-target`
+  likewise sets `save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}`,
+  and `containers` keeps `cache-from: type=gha,scope=ci-${{ matrix.target }}` for all events while
+  exporting `cache-to` only on `push` to `refs/heads/main`.
 - **Security on a public repo**: `select_runner.py` always routes fork PRs to `ubuntu-latest` and
   `ci.yml` withholds `RUNNER_CHECK_TOKEN` from them, but a fork PR can edit workflow files itself.
   Keep **Require approval for all outside collaborators** enabled under **Settings → Actions →
@@ -165,7 +176,7 @@ lychee --offline --no-progress './**/*.md'
 ### Docker-backed smoke tests and container builds (`integration-smoke` and `containers` jobs)
 
 ```bash
-cargo test --workspace --all-features --locked -- --ignored smoke_
+cargo test -p sink-clickhouse -p unbak-testkit -p unbak-worker --all-features --locked -- --ignored smoke_
 ```
 
 See [Release workflow and local container builds](#release-workflow-and-local-container-builds)
@@ -215,7 +226,7 @@ Do these in **Settings** on GitHub; they can't be committed.
   python3 .github/scripts/check_release_version.py 0.1.0    # match a planned release tag
   ```
 
-- **Read-only parallel builds (`build-binaries`, `sbom`, `build-containers`, `package-helm`)**: Binary archives (cross-compiled with `cargo-zigbuild` for Linux `x86_64`, Linux `aarch64`, and Windows `x86_64` CLI, and natively compiled on `macos-latest` for macOS `aarch64`), Rust CycloneDX SBOMs (`cargo-cyclonedx`), multi-arch (`linux/amd64`, `linux/arm64`) OCI layout archives + container SPDX SBOMs (`syft` scanning `oci-archive:`), and the Helm chart archive (`package-helm`, installing Helm `v3.17.2`, running `deploy/helm/verify_render.py` including `helm lint`, packaging `unbak-<version>.tgz` in memory via `helm package --version "$VERSION" --app-version "$VERSION"`, and uploading `helm-chart-unbak`) all build in parallel with read-only permissions (`contents: read`) and never push to GHCR.
+- **Read-only parallel builds (`build-binaries`, `sbom`, `build-containers`, `package-helm`)**: Binary archives (cross-compiled with `cargo-zigbuild` and Zig `0.17.0` for Linux `x86_64`, Linux `aarch64`, and Windows `x86_64` CLI, and natively compiled on `macos-latest` for macOS `aarch64`), Rust CycloneDX SBOMs (`cargo-cyclonedx`), multi-arch (`linux/amd64`, `linux/arm64`) OCI layout archives + container SPDX SBOMs (`syft` scanning `oci-archive:`), and the Helm chart archive (`package-helm`, installing Helm `v3.17.2`, running `deploy/helm/verify_render.py` including `helm lint`, packaging `unbak-<version>.tgz` in memory via `helm package --version "$VERSION" --app-version "$VERSION"`, and uploading `helm-chart-unbak`) all build in parallel with read-only permissions (`contents: read`) and never push to GHCR.
 - **Gated OCI promotion (`publish-containers`, `publish-helm-oci`)**: Both jobs run in parallel only on `v*` tags (`is_release == 'true'`) after `prepare`, `build-binaries`, `sbom`, `build-containers`, and `package-helm` all succeed. `publish-containers` downloads both OCI archives, pushes both multi-arch manifests to `ghcr.io/gaurav46/unbak-{server,worker}` (`<version>` and `sha-<short_sha>`) with `crane`, signs each pushed digest with keyless `cosign`, and attaches SLSA build provenance (`actions/attest-build-provenance`, `push-to-registry: true`). `publish-helm-oci` downloads `helm-chart-unbak`, pushes `unbak-<version>.tgz` to `oci://ghcr.io/gaurav46/charts`, resolves and validates the immutable `sha256` digest, signs `ghcr.io/gaurav46/charts/unbak@<digest>` with keyless `cosign`, and attaches SLSA build provenance (`push-to-registry: true`). If any build, SBOM, or chart validation job fails, zero container images and zero OCI charts are pushed to GHCR.
 - **Unified release publishing (`publish-release`)**: Runs only on `v*` tag pushes (`is_release == 'true'`) after `publish-containers` and `publish-helm-oci` succeed. Stages all binary archives (`*.tar.gz`, `*.zip`), the Helm chart archive (`unbak-<version>.tgz`), and all five SBOM files (`*.cdx.json`, `*-container.spdx.json`) flat into `dist/`, generates `dist/SHA256SUMS` covering every binary archive, the Helm chart archive, and all five SBOMs, signs `dist/SHA256SUMS` with keyless `cosign sign-blob`, attaches SLSA build provenance to every archive, the Helm chart, all five SBOMs, and `SHA256SUMS`, and publishes the GitHub Release.
 - **Dry-runs (`workflow_dispatch`)**: Runs `prepare` (consistency mode), `build-binaries`, `sbom`, `build-containers`, `package-helm` (producing `unbak-0.0.0-dryrun.<sha>.tgz` without modifying `Chart.yaml`), and read-only `bundle-dry-run` (`contents: read`, generating `SHA256SUMS` covering binaries, `unbak-0.0.0-dryrun.<sha>.tgz`, and all five SBOMs, and uploading `release-dry-run-bundle`) while skipping `publish-containers`, `publish-helm-oci`, and `publish-release` (all of which run only on `v*` tag pushes).

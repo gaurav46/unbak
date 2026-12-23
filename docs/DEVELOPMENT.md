@@ -75,7 +75,7 @@ rustc --version   # rustc 1.100.1
 | `crates/unbak-cli` | The `unbak` CLI |
 | `crates/unbak-testkit` | Factory cache, oracle diffing, canary scanner |
 | `ui/` | React + TypeScript + Vite console ([ui/README.md](../ui/README.md)) |
-| `migrations/` | Reversible Postgres schema (`0001_initial_schema` core governance, `0002_rbac_permissions_pqc` granular RBAC & PQC keys/audit, `0003_pipeline_policy_bindings` policy-pipeline bindings, `0004_lineage_edges_unique_index` lineage uniqueness, `0005_discovery_jobs` async snapshot discovery queue, `0006_audit_log_filter_indexes` B-tree filter indexes on `audit_log`, `0007_runs_list_indexes` runs list indexes, `0008_pipeline_delete_run_history` nullable `runs.pipeline_id` for preserved history, `0009_pipeline_schedule_state` UTC cron schedule state, `0010_schema_changes` schema drift change records, `0011_custom_rule_packs` custom classification rule packs, `0012_policy_archive` soft-archive metadata on `policies`, `0013_pipeline_failure_thresholds` failure streak tracking and auto-pause thresholds, `0014_pipeline_schedule_timezone` optional IANA schedule timezone, `0015_run_logs` bounded per-run structured logs, `0016_transform_presets` workspace custom transform presets, `0017_discovery_jobs_cancelled_status` `cancelled` terminal status on `discovery_jobs`) |
+| `migrations/` | Reversible Postgres schema (`0001_initial_schema` core governance, `0002_rbac_permissions_pqc` granular RBAC & PQC keys/audit, `0003_pipeline_policy_bindings` policy-pipeline bindings, `0004_lineage_edges_unique_index` lineage uniqueness, `0005_discovery_jobs` async snapshot discovery queue, `0006_audit_log_filter_indexes` B-tree filter indexes on `audit_log`, `0007_runs_list_indexes` runs list indexes, `0008_pipeline_delete_run_history` nullable `runs.pipeline_id` for preserved history, `0009_pipeline_schedule_state` UTC cron schedule state, `0010_schema_changes` schema drift change records, `0011_custom_rule_packs` custom classification rule packs, `0012_policy_archive` soft-archive metadata on `policies`, `0013_pipeline_failure_thresholds` failure streak tracking and auto-pause thresholds, `0014_pipeline_schedule_timezone` optional IANA schedule timezone, `0015_run_logs` bounded per-run structured logs, `0016_transform_presets` workspace custom transform presets, `0017_discovery_jobs_cancelled_status` `cancelled` terminal status on `discovery_jobs`, `0018_partition_retry_backoff` per-pipeline retry policy and partition exponential backoff scheduling) |
 | `deploy/` | Docker Compose dev stack and Helm chart ([deploy/README.md](../deploy/README.md)) |
 | `testdata/factory/` | Synthetic SQL Server backup factory and committed oracles ([testdata/README.md](../testdata/README.md)) |
 | `fuzz/` | `cargo-fuzz` targets (a separate workspace) |
@@ -428,11 +428,12 @@ specification are in [testdata/README.md](../testdata/README.md).
 
 ### 6.3 Docker-backed integration tests
 
-These are `#[ignore]` tests. The fast ones are named `smoke_*` and run on every PR; the nightly
-workflow runs all of them. They start their own containers with the `docker` CLI:
+These are `#[ignore]` tests. The fast ones are named `smoke_*` and run on every PR (in parallel
+with `rust`, scoped to the `smoke_`-bearing crates enforced by `.github/scripts/check_ignored_tests.py`);
+the nightly workflow runs all of them. They start their own containers with the `docker` CLI:
 
 ```bash
-cargo test --workspace --all-features --locked -- --ignored smoke_
+cargo test -p sink-clickhouse -p unbak-testkit -p unbak-worker --all-features --locked -- --ignored smoke_
 ```
 
 ```bash
@@ -465,7 +466,13 @@ cargo bench -p unbak-deid --bench deid_batch_throughput
 cargo bench -p unbak-deid --bench deid_throughput_50k
 cargo bench -p unbak-server --bench list_runs_latency
 cargo bench -p unbak-server --bench lease_partition_contention
+cargo bench -p unbak-server --bench run_logs_contention
+cargo bench -p unbak-server --bench complete_partition_contention
 cargo bench -p unbak-worker --bench deid_pipeline_overlap
+cargo bench -p unbak-worker --bench kept_key_store_spilled_reads
+cargo bench -p unbak-worker --bench subset_hot_path
+cargo bench -p unbak-worker --bench wave_shared_pool
+cargo bench -p unbak-worker --bench work_claim_roundtrips
 ```
 
 ### 6.6 UI end-to-end
@@ -484,7 +491,7 @@ If you edited `docs/deck/source/`, rebuild the deck and commit the result (CI ch
 python3 docs/deck/build.py
 ```
 
-Check doc-sync contracts (`.github/CODEOWNERS` paths, UI screen inventory and screen counts in `ui/README.md`, plan docs, and deck slides, classification labels, RBAC permissions, realtime event kinds, superseded engine/crate terms, deploy toolchain pins, stale probe wording, documented `unbak-server` / `unbak-worker` CLI flags, and UI CI commands across `.github/workflows/ci.yml`, `ui/package.json`, `docs/ci.md`, and `ui/README.md`) the way CI does:
+Check doc-sync contracts (`.github/CODEOWNERS` paths, UI screen inventory and screen counts in `ui/README.md`, plan docs, and deck slides, classification labels, RBAC permissions, realtime event kinds, superseded engine/crate terms, deploy toolchain pins, stale probe wording, documented `unbak-server` / `unbak-worker` CLI flags, UI CI commands across `.github/workflows/ci.yml`, `ui/package.json`, `docs/ci.md`, and `ui/README.md`, and workspace `[[bench]]` targets) the way CI does:
 
 ```bash
 python3 .github/scripts/check_doc_sync.py
