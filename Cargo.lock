@@ -3544,6 +3544,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "unbak-core",
+ "unbak-deid",
  "unbak-keys",
  "unbak-policy",
  "unbak-testkit",

@@ -10,6 +10,10 @@ repository = "https://github.com/gaurav46/unbak"
 [lints]
 workspace = true
 
+[features]
+default = []
+test-support = []
+
 [dependencies]
 arrow-array.workspace = true
 arrow-cast.workspace = true
@@ -27,6 +31,7 @@ zeroize.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+unbak-deid = { path = ".", features = ["test-support"] }
 unbak-keys.workspace = true
 unbak-testkit.workspace = true
 

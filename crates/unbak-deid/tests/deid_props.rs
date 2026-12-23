@@ -15,8 +15,8 @@ use unbak_deid::{
     DEFAULT_REFERENCE_DATE_DAYS, DOMAIN_DATE_SHIFT, DOMAIN_FAKE, DOMAIN_FPE, DOMAIN_TOKENIZE,
     DeidError, DeidTransform, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap,
     HIPAA_LOW_POP_ZIP3, civil_from_days, compute_entity_day_offset, compute_entity_day_offset_opt,
-    date_shift_array, days_from_civil, fake_array, generalize_zip3_safe_harbor, generate_fake,
-    generate_fake_opt, hmac_sha256_framed, redact_str, tokenize_str,
+    date_shift_array, days_from_civil, fake_array_with_link_group, generalize_zip3_safe_harbor,
+    generate_fake, generate_fake_opt, hmac_sha256_framed, redact_str, tokenize_str,
 };
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
 use unbak_policy::{
@@ -1104,12 +1104,13 @@ fn fake_and_date_shift_reject_mismatched_entity_key_lengths() {
     let short_keys = vec![Some(Sensitive::new("1".to_owned()))];
 
     assert!(matches!(
-        fake_array(
+        fake_array_with_link_group(
             "first_name",
             &str_arr,
             FakeKind::FirstName,
             &EntityType::Patient,
             &short_keys,
+            None,
             &key
         ),
         Err(DeidError::LengthMismatch {
