@@ -5365,7 +5365,7 @@ async fn connection_credential_keys_endpoint_enforces_rbac_and_filters_by_purpos
             items.iter().all(|item| {
                 item["purpose"]
                     .as_str()
-                    .is_some_and(unbak_server::is_allowed_credential_secret_purpose)
+                    .is_some_and(unbak_server::is_selectable_connector_secret_purpose)
             }),
             "{label} must only receive allowed connector credential entries: {val}"
         );

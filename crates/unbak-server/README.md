@@ -278,7 +278,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `DELETE /api/keys/{id}` (`keys:manage`) deletes unreferenced secrets and broadcasts
     `key_deleted`.
   - `GET /api/connections/credential-keys` (`connections:manage` or `keys:read`) lists only
-    credential-purpose secrets (`ALLOWED_CREDENTIAL_SECRET_PURPOSES`) so operators can bind
+    connector-selectable secrets (`is_selectable_connector_secret_purpose`: primary credentials in
+    `ALLOWED_CREDENTIAL_SECRET_PURPOSES`, SSH tunnel keys in `ALLOWED_SSH_TUNNEL_SECRET_PURPOSES`,
+    and mTLS client certificates in `ALLOWED_TLS_CLIENT_SECRET_PURPOSES`) so operators can bind
     connector credentials without full `keys:read` visibility into de-identification or signing
     keys.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres
@@ -390,10 +392,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     for rolling upgrades.
   - **Probe secret hardening (ADR 0008):** only secrets whose `purpose` is in
     `ALLOWED_CREDENTIAL_SECRET_PURPOSES` (`connection_credential`, `sink_credential`,
-    `backup_cert`, `connection_auth`, `ssh_tunnel_credential`, `tls_client_cert`) may be attached to
+    `backup_cert`, `connection_auth`) may be attached as primary `secret_id` credentials on
     connections, sinks, or probe jobs (`tls_client_cert` is valid only for PostgreSQL mTLS client
-    authentication; `ssh_tunnel_credential` is valid only for SSH bastion tunneling; `smtp_credential`
-    is valid only for workspace SMTP relay settings; `notify_signing` is valid only for notification channels).
+    authentication via `config.tls_client_secret_id`; `ssh_tunnel_credential` is valid only for SSH
+    bastion tunneling via `ssh_tunnel_secret_id`; `smtp_credential` is valid only for workspace SMTP
+    relay settings; `webhook_signing` is valid only for notification channels).
     (`POST /api/connections/test`, `POST /api/sinks/test`) requires `keys:manage` unless the secret
     is already bound to a saved connection or sink with the same kind and canonical target endpoint
     (`extract_secret_target_binding`), and connection/sink updates that alter target-directing

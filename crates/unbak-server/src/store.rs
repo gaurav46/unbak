@@ -101,19 +101,20 @@ const FORBIDDEN_CONFIG_CREDENTIAL_TOKENS: &[&str] = &[
     "connection_string",
 ];
 
-/// Explicit allow-list of secret `purpose` tags permitted for source connections, target sinks,
-/// and worker probe credential unwrapping (ADR 0008).
+/// Explicit allow-list of primary credential secret `purpose` tags permitted for source
+/// connections, target sinks, and worker probe primary credential unwrapping (ADR 0008).
 ///
-/// Non-credential purposes (such as `"tokenization"`, `"date_shift"`, `"fake_seed"`,
-/// `"webhook_signing"`, `"audit_signing"`, `"token_signing"`, and `"credential_kem"`) are strictly
-/// rejected so callers cannot attach de-identification or signing keys to outbound probes.
+/// Dedicated-role purposes (`"ssh_tunnel_credential"` for `ssh_tunnel_secret_id`,
+/// `"tls_client_cert"` for PostgreSQL `config.tls_client_secret_id`) and non-credential purposes
+/// (such as `"tokenization"`, `"date_shift"`, `"fake_seed"`, `"webhook_signing"`,
+/// `"audit_signing"`, `"token_signing"`, and `"credential_kem"`) are strictly rejected here so
+/// callers cannot attach mTLS/SSH private keys or de-identification/signing keys as primary
+/// `secret_id` credentials.
 pub const ALLOWED_CREDENTIAL_SECRET_PURPOSES: &[&str] = &[
     "connection_credential",
     "sink_credential",
     "backup_cert",
     "connection_auth",
-    "ssh_tunnel_credential",
-    "tls_client_cert",
 ];
 
 /// Returns `true` if `purpose` is in [`ALLOWED_CREDENTIAL_SECRET_PURPOSES`].
@@ -143,6 +144,17 @@ pub const ALLOWED_TLS_CLIENT_SECRET_PURPOSES: &[&str] = &["tls_client_cert"];
 pub fn is_allowed_tls_client_secret_purpose(purpose: &str) -> bool {
     let trimmed = purpose.trim();
     ALLOWED_TLS_CLIENT_SECRET_PURPOSES.contains(&trimmed)
+}
+
+/// Returns `true` if `purpose` is selectable in connector secret pickers
+/// (`GET /api/connections/credential-keys`), covering primary credentials, SSH tunnel keys,
+/// and PostgreSQL mTLS client certificates without widening primary `secret_id` validation
+/// (ADR 0008).
+#[must_use]
+pub fn is_selectable_connector_secret_purpose(purpose: &str) -> bool {
+    is_allowed_credential_secret_purpose(purpose)
+        || is_allowed_ssh_tunnel_secret_purpose(purpose)
+        || is_allowed_tls_client_secret_purpose(purpose)
 }
 
 /// Explicit allow-list of secret `purpose` tags permitted for outbound notification webhook
@@ -177,16 +189,16 @@ pub fn is_allowed_smtp_secret_purpose(purpose: &str) -> bool {
     ALLOWED_SMTP_SECRET_PURPOSES.contains(&trimmed)
 }
 
-/// Returns the explicit allow-list of credential secret `purpose` tags permitted for a given
-/// connector target kind and connector engine kind (ADR 0008).
+/// Returns the explicit allow-list of primary credential secret `purpose` tags permitted for a
+/// given connector target kind and connector engine kind (ADR 0008).
 ///
 /// - `mssql-bak` source connections accept `connection_credential`, `backup_cert`, and
 ///   `connection_auth`.
-/// - `postgres` source connections accept `connection_credential`, `connection_auth`, and
-///   `tls_client_cert`.
-/// - Other source connections accept `connection_credential` and `connection_auth`.
+/// - `postgres` and other source connections accept `connection_credential` and
+///   `connection_auth` (`tls_client_cert` is restricted to `config.tls_client_secret_id` and
+///   `ssh_tunnel_credential` is restricted to `ssh_tunnel_secret_id`).
 /// - Target sinks (`clickhouse`, `iceberg`) accept `connection_credential`, `sink_credential`,
-///   and `connection_auth`.
+///   and `connection_auth` (`ssh_tunnel_credential` is restricted to `ssh_tunnel_secret_id`).
 #[must_use]
 pub fn allowed_credential_secret_purposes_for_target(
     target_kind: ProbeJobTargetKind,
@@ -196,33 +208,15 @@ pub fn allowed_credential_secret_purposes_for_target(
         ProbeJobTargetKind::Connection => {
             if connector_kind.trim().eq_ignore_ascii_case("mssql-bak") {
                 &["connection_credential", "backup_cert", "connection_auth"]
-            } else if connector_kind.trim().eq_ignore_ascii_case("postgres") {
-                &[
-                    "connection_credential",
-                    "connection_auth",
-                    "ssh_tunnel_credential",
-                    "tls_client_cert",
-                ]
             } else {
                 &["connection_credential", "connection_auth"]
             }
         }
-        ProbeJobTargetKind::Sink => {
-            if connector_kind.trim().eq_ignore_ascii_case("clickhouse") {
-                &[
-                    "connection_credential",
-                    "sink_credential",
-                    "connection_auth",
-                    "ssh_tunnel_credential",
-                ]
-            } else {
-                &[
-                    "connection_credential",
-                    "sink_credential",
-                    "connection_auth",
-                ]
-            }
-        }
+        ProbeJobTargetKind::Sink => &[
+            "connection_credential",
+            "sink_credential",
+            "connection_auth",
+        ],
     }
 }
 
