@@ -47,7 +47,7 @@ use unbak_server::store::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::client::ProbeLeaseClient;
+use crate::client::{HttpLeaseClient, ProbeLeaseClient};
 use crate::error::{Result, WorkerError};
 use crate::local_path::{LocalPathError, LocalPathTarget, confine_local_path};
 use crate::ssh::{SshLoopbackForwarder, SshTunnelCredentials, SshTunnelSession};
@@ -730,7 +730,7 @@ pub async fn execute_probe_job(
     runtime: &WorkerProbeRuntime,
 ) -> ConnectionTestResponse {
     let started = Instant::now();
-    let steps = run_worker_stages(lease, runtime, None).await;
+    let steps = run_worker_stages(lease, runtime, None::<(&HttpLeaseClient, &str)>).await;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     finalize_response_with_meta(
         steps,
@@ -740,10 +740,10 @@ pub async fn execute_probe_job(
     )
 }
 
-async fn run_worker_stages(
+async fn run_worker_stages<C: ProbeLeaseClient>(
     lease: &LeasedProbeJob,
     runtime: &WorkerProbeRuntime,
-    progress: Option<(&dyn ProbeLeaseClient, &str)>,
+    progress: Option<(&C, &str)>,
 ) -> Vec<ProbeStepResult> {
     let mut steps = lease.job.steps.clone();
     let stage2_name = read_stage_name(&lease.target.connector_kind, lease.job.target_kind);
@@ -4260,7 +4260,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ProbeLeaseClient for MockProbeLeaseClient {
         async fn lease_next_probe(
             &self,

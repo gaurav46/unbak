@@ -105,7 +105,6 @@ impl ScriptedLeaseClient {
     }
 }
 
-#[async_trait]
 impl PartitionLeaseClient for ScriptedLeaseClient {
     async fn lease_next(
         &self,
@@ -198,7 +197,6 @@ impl PartitionLeaseClient for ScriptedLeaseClient {
     }
 }
 
-#[async_trait]
 impl DiscoveryLeaseClient for ScriptedLeaseClient {
     async fn lease_next_discovery(
         &self,
@@ -235,7 +233,6 @@ impl DiscoveryLeaseClient for ScriptedLeaseClient {
     }
 }
 
-#[async_trait]
 impl ProbeLeaseClient for ScriptedLeaseClient {
     async fn lease_next_probe(
         &self,
