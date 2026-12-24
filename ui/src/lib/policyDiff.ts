@@ -7,7 +7,7 @@ import type {
   PolicyTableRule,
   TransformParams,
 } from '../api/types';
-import { formatClassificationLabel, formatColumnAction } from './presentation';
+import { formatClassificationLabel, formatColumnAction, formatTableMode } from './presentation';
 import {
   formatPathRuleActionForDiff,
   formatRowOverrideSummary,
@@ -201,6 +201,7 @@ export function diffPolicyDefinitions(
 
   for (const [name, t] of afterTables) {
     const prev = beforeTables.get(name);
+    const nextMode = t.mode ?? 'de_identify';
     if (!prev) {
       entries.push({
         changeType: 'added',
@@ -209,16 +210,24 @@ export function diffPolicyDefinitions(
         before: null,
         after: `${t.columns.length} columns`,
       });
+      if (nextMode !== 'de_identify') {
+        entries.push({
+          changeType: 'added',
+          table: name,
+          target: 'table mode',
+          before: null,
+          after: formatTableMode(nextMode),
+        });
+      }
     } else {
       const prevMode = prev.mode ?? 'de_identify';
-      const nextMode = t.mode ?? 'de_identify';
       if (prevMode !== nextMode) {
         entries.push({
           changeType: 'changed',
           table: name,
           target: 'table mode',
-          before: prevMode,
-          after: nextMode,
+          before: formatTableMode(prevMode),
+          after: formatTableMode(nextMode),
         });
       }
     }
@@ -297,7 +306,7 @@ export function diffPolicyDefinitions(
 
     const prevBinding = prev ? describeEntityBinding(prev) : null;
     const nextBinding = describeEntityBinding(t);
-    if (prev && prevBinding !== nextBinding) {
+    if (prevBinding !== nextBinding) {
       entries.push({
         changeType: prevBinding && nextBinding ? 'changed' : nextBinding ? 'added' : 'removed',
         table: name,

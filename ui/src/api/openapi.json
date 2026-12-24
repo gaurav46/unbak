@@ -1116,6 +1116,98 @@
         ],
         "type": "object"
       },
+      "ColumnPrivacyStatus": {
+        "properties": {
+          "column_name": {
+            "type": "string"
+          },
+          "confidence_score": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "current_action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ColumnAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "detector": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClassificationLabel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "label_source": {
+            "enum": [
+              "approved",
+              "suggested",
+              "policy",
+              "none"
+            ],
+            "type": "string"
+          },
+          "logical_type": {
+            "type": "string"
+          },
+          "recommended_action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ColumnAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PrivacyStatus"
+          },
+          "table_included": {
+            "type": "boolean"
+          },
+          "table_name": {
+            "type": "string"
+          },
+          "table_ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table_name",
+          "table_ref",
+          "column_name",
+          "logical_type",
+          "table_included",
+          "status",
+          "label",
+          "label_source",
+          "current_action",
+          "recommended_action",
+          "detector",
+          "confidence_score"
+        ],
+        "type": "object"
+      },
       "ColumnRule": {
         "properties": {
           "base_score": {
@@ -2137,11 +2229,23 @@
           "deleted": {
             "type": "boolean"
           },
+          "pipelines_deleted": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "policies_deleted": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "sinks_deleted": {
             "minimum": 0,
             "type": "integer"
           },
           "snapshots_deleted": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "suggestions_deleted": {
             "minimum": 0,
             "type": "integer"
           }
@@ -2150,7 +2254,10 @@
           "deleted",
           "connections_deleted",
           "sinks_deleted",
-          "snapshots_deleted"
+          "snapshots_deleted",
+          "suggestions_deleted",
+          "policies_deleted",
+          "pipelines_deleted"
         ],
         "type": "object"
       },
@@ -3722,6 +3829,157 @@
         ],
         "type": "string"
       },
+      "PipelineSyncRunPoint": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes_written": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "duration_secs": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rows_in": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows_out": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RunStatus"
+          },
+          "tables_failed": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tables_synced": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tables_total": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "run_id",
+          "status",
+          "started_at",
+          "finished_at",
+          "duration_secs",
+          "rows_in",
+          "rows_out",
+          "bytes_written",
+          "tables_total",
+          "tables_synced",
+          "tables_failed"
+        ],
+        "type": "object"
+      },
+      "PipelineSyncSummaryResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "maximum": 30,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pipeline_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineSyncRunPoint"
+            },
+            "type": "array"
+          },
+          "tables": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineTableFreshness"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pipeline_id",
+          "limit",
+          "runs",
+          "tables"
+        ],
+        "type": "object"
+      },
+      "PipelineTableFreshness": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes_written": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_committed_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latest_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "latest_status": {
+            "$ref": "#/components/schemas/TableSyncStatus"
+          },
+          "rows_out": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "table_name": {
+            "type": "string"
+          },
+          "table_schema": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "table_schema",
+          "table_name",
+          "latest_status",
+          "last_committed_at",
+          "rows_out",
+          "bytes_written",
+          "error_kind",
+          "latest_run_id"
+        ],
+        "type": "object"
+      },
       "PlannedReadMode": {
         "enum": [
           "streaming",
@@ -4084,6 +4342,12 @@
           "at_risk_pct": {
             "type": "number"
           },
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/ColumnPrivacyStatus"
+            },
+            "type": "array"
+          },
           "environment": {
             "$ref": "#/components/schemas/PolicyEnvironment"
           },
@@ -4145,6 +4409,7 @@
           "protected_pct",
           "not_sensitive_pct",
           "tables",
+          "columns",
           "recommendation_groups",
           "total_recommendations"
         ],
@@ -4918,6 +5183,14 @@
           "catalog_masked",
           "catalog_unmasked",
           "synthetic"
+        ],
+        "type": "string"
+      },
+      "PrivacyStatus": {
+        "enum": [
+          "at_risk",
+          "protected",
+          "not_sensitive"
         ],
         "type": "string"
       },
@@ -5995,6 +6268,13 @@
               "null"
             ]
           },
+          "policy_tables_total": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "policy_version_id": {
             "format": "uuid",
             "type": "string"
@@ -6015,6 +6295,15 @@
           "rows_out": {
             "minimum": 0,
             "type": "integer"
+          },
+          "selected_tables": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "snapshot_id": {
             "format": "uuid",
@@ -6801,6 +7090,16 @@
               "null"
             ]
           },
+          "selected_tables": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "snapshot_id": {
             "format": "uuid",
             "type": [
@@ -7009,6 +7308,16 @@
           "calibrated"
         ],
         "type": "object"
+      },
+      "TableSyncStatus": {
+        "enum": [
+          "committed",
+          "failed",
+          "running",
+          "pending",
+          "aborted"
+        ],
+        "type": "string"
       },
       "TargetMode": {
         "enum": [
@@ -13147,6 +13456,18 @@
     "/api/onboarding/sample-dataset": {
       "delete": {
         "operationId": "deleteSampleDataset",
+        "parameters": [
+          {
+            "description": "When true, atomically delete sample-bound policies, policy versions, approvals, and pipelines along with sample snapshots, connections, and sinks (blocked with 409 Conflict if any dependent run is active).",
+            "in": "query",
+            "name": "cascade",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -13217,7 +13538,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Remove all synthetic sample dataset records while preserving user-created connections, sinks, snapshots, policies, and pipelines (connections:manage)",
+        "summary": "Remove synthetic sample dataset records while preserving user-created resources. Returns 409 Conflict if policies or pipelines still reference sample resources unless cascade=true (connections:manage; cascade=true also requires policies:author and pipelines:manage)",
         "tags": [
           "onboarding"
         ]
@@ -14337,6 +14658,108 @@
           }
         ],
         "summary": "Update a pipeline's 5-field UTC cron schedule and active/paused state (pipelines:manage)",
+        "tags": [
+          "pipelines"
+        ]
+      }
+    },
+    "/api/pipelines/{id}/sync-summary": {
+      "get": {
+        "operationId": "getPipelineSyncSummary",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Maximum number of recent runs to include (default 8, maximum 30)",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 8,
+              "maximum": 30,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PipelineSyncSummaryResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Return chronological recent run trend points and deduplicated per-table freshness for a pipeline (catalog:read)",
         "tags": [
           "pipelines"
         ]

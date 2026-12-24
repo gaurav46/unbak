@@ -195,6 +195,7 @@ async fn bench_case(table_count: usize, partitions_per_table: u32) {
             StartRunRequest {
                 snapshot_id: None,
                 partition_count: Some(8),
+                selected_tables: None,
             },
         )
         .await
@@ -214,6 +215,7 @@ async fn bench_case(table_count: usize, partitions_per_table: u32) {
             StartRunRequest {
                 snapshot_id: None,
                 partition_count: Some(partitions_per_table),
+                selected_tables: None,
             },
         )
         .await

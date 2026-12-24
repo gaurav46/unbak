@@ -627,6 +627,7 @@ function AuthenticatedWorkspaceContent({
           {activeScreen === 'connections' && (
             <ConnectionsSnapshotsScreen
               selectedConnectionId={route.params.connectionId ?? null}
+              selectedSinkId={route.params.sinkId ?? null}
               onInspectSnapshot={handleInspectSnapshot}
               onSelectScreen={handleSelectScreen}
               onNavigate={navigate}
@@ -756,6 +757,7 @@ function AuthenticatedWorkspaceContent({
               onSelectTab={handleSelectSecurityTab}
               onRegisterDirtyGuard={registerDirtyGuard}
               onRequestNavigation={requestNavigation}
+              onNavigate={navigate}
             />
           )}
           {activeScreen === 'account' && (

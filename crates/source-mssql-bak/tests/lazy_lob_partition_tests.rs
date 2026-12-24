@@ -1032,3 +1032,185 @@ async fn multi_partition_lob_amplification_scales_with_referenced_lobs_not_p_tim
     );
     assert!(lob_chunk_reads * 4 < eager_baseline_reads);
 }
+
+/// Regression test: multi-batch uncompressed selective reads with off-row LOB columns produce
+/// byte-identical output, coalesce contiguous data spans, reuse cached LOB pages without leaking
+/// permits, and honor tight-budget backpressure and cancellation.
+#[tokio::test]
+async fn selective_uncompressed_multi_batch_lob_reuses_cache_and_honors_backpressure_and_cancel() {
+    let obj_id = 610i32;
+    let num_data_pages = 24usize;
+    let rows_per_page = 8usize;
+    let num_lob_pages = 3usize;
+    let lob_base_pid = 400i32;
+    let lob_payloads: Vec<String> = (0..num_lob_pages)
+        .map(|i| format!("UNCOMP-SELECTIVE-LOB-{i}-").repeat(20))
+        .collect();
+
+    let mut pages = build_catalog_pages(&[(obj_id, 6100, "multi_batch_items")]);
+    let mut allocated = Vec::new();
+    let mut data_extents = BTreeSet::new();
+    let mut lob_extents = BTreeSet::new();
+    for i in 0..num_data_pages {
+        let pid = 64 + i;
+        allocated.push(pid);
+        data_extents.insert(pid / 8);
+    }
+    for i in 0..num_lob_pages {
+        let pid = usize::try_from(lob_base_pid).expect("usize") + i;
+        allocated.push(pid);
+        lob_extents.insert(pid / 8);
+    }
+    let data_extents_vec: Vec<usize> = data_extents.into_iter().collect();
+    let lob_extents_vec: Vec<usize> = lob_extents.into_iter().collect();
+
+    pages.push(build_pfs_page(&allocated));
+    pages.push(build_iam_page(50, obj_id, 1, &data_extents_vec));
+    pages.push(build_iam_page(51, obj_id, 0, &lob_extents_vec));
+
+    let mut expected_rows = Vec::with_capacity(num_data_pages * rows_per_page);
+    let mut next_id = 1i32;
+    for page_i in 0..num_data_pages {
+        let pid = 64 + i32::try_from(page_i).expect("i32");
+        let mut recs = Vec::with_capacity(rows_per_page);
+        for slot_i in 0..rows_per_page {
+            let lob_idx = (page_i + slot_i) % num_lob_pages;
+            let lob_pid = lob_base_pid + i32::try_from(lob_idx).expect("i32");
+            recs.push(make_lob_row(next_id, lob_pid, lob_payloads[lob_idx].len()));
+            expected_rows.push((next_id, lob_payloads[lob_idx].clone()));
+            next_id += 1;
+        }
+        pages.push(build_data_page(obj_id, 1, 1, pid, 0, TEST_LSN, &recs));
+    }
+
+    let mut lob_regions = Vec::with_capacity(num_lob_pages);
+    for (i, body) in lob_payloads.iter().enumerate() {
+        let off = mtf_page_offset(pages.len());
+        lob_regions.push((off, PAGE_SIZE));
+        pages.push(build_lob_page(
+            1,
+            lob_base_pid + i32::try_from(i).expect("i32"),
+            obj_id,
+            body.as_bytes(),
+        ));
+    }
+
+    let mtf = wrap_pages_in_mtf(&pages, 64 * 1024);
+    let table_id = TableId::new("dbo", "multi_batch_items");
+    let sel = Selection::new(
+        table_id.clone(),
+        Projection::for_table(&table_id, vec!["id".to_owned(), "note".to_owned()]).expect("proj"),
+    );
+
+    // 1. Reference streaming read for byte-identical comparison.
+    let ref_reader = CountingBytesReader::new(mtf.clone());
+    let ref_source = MssqlBakSource::from_reader(Arc::clone(&ref_reader) as Arc<dyn BakReadAt>)
+        .with_config(MssqlBakConfig {
+            read_mode: Some(ReadMode::Streaming),
+            target_batch_bytes: 8 * 1024,
+            ..MssqlBakConfig::default()
+        });
+    let ref_ctx = make_ctx(4 * 1024 * 1024);
+    let ref_plan = ref_source.plan(&ref_ctx, &sel).await.expect("ref plan");
+    let mut ref_batches = Vec::new();
+    for p in &ref_plan.partitions {
+        let mut part_batches: Vec<RecordBatch> = ref_source
+            .read(&ref_ctx, p)
+            .await
+            .expect("ref read")
+            .try_collect()
+            .await
+            .expect("ref collect");
+        ref_batches.append(&mut part_batches);
+    }
+    let ref_rows = collect_rows(&ref_batches);
+    assert_eq!(ref_rows, expected_rows);
+    assert_eq!(ref_ctx.budget().stats().in_use, 0);
+
+    // 2. Selective uncompressed multi-batch read under normal budget.
+    let reader = CountingBytesReader::new(mtf.clone());
+    let source = MssqlBakSource::from_reader(Arc::clone(&reader) as Arc<dyn BakReadAt>)
+        .with_config(MssqlBakConfig {
+            read_mode: Some(ReadMode::Selective),
+            target_batch_bytes: 8 * 1024,
+            ..MssqlBakConfig::default()
+        });
+    let ctx = make_ctx(4 * 1024 * 1024);
+    let plan = source.plan(&ctx, &sel).await.expect("selective plan");
+    assert_eq!(plan.mode, ReadMode::Selective);
+    assert_eq!(plan.partitions.len(), 1);
+    reader.reset();
+
+    let sel_batches: Vec<RecordBatch> = source
+        .read(&ctx, &plan.partitions[0])
+        .await
+        .expect("selective read")
+        .try_collect()
+        .await
+        .expect("selective collect");
+    assert!(
+        sel_batches.len() > 1,
+        "expected multi-batch output, got {} batch(es)",
+        sel_batches.len()
+    );
+    assert_eq!(collect_rows(&sel_batches), ref_rows);
+    assert_eq!(ctx.budget().stats().in_use, 0);
+
+    let lob_reads = count_reads_hitting_regions(&reader.recorded_ranges(), &lob_regions);
+    assert_eq!(
+        lob_reads, num_lob_pages,
+        "expected each of the {num_lob_pages} LOB pages to be read once across all batches, got {lob_reads}"
+    );
+
+    // 3. Tight ByteBudget backpressure: forces repeated blocking sends and clean resumption.
+    let tight_budget_bytes = 160 * 1024;
+    let tight_ctx = make_ctx(tight_budget_bytes);
+    reader.reset();
+    let tight_batches: Vec<RecordBatch> = source
+        .read(&tight_ctx, &plan.partitions[0])
+        .await
+        .expect("tight selective read")
+        .try_collect()
+        .await
+        .expect("tight selective collect");
+    assert!(tight_batches.len() > 1);
+    assert_eq!(collect_rows(&tight_batches), ref_rows);
+    assert!(
+        tight_ctx.budget().stats().peak_in_use <= tight_budget_bytes,
+        "peak budget {} exceeded limit {tight_budget_bytes}",
+        tight_ctx.budget().stats().peak_in_use
+    );
+    assert_eq!(tight_ctx.budget().stats().in_use, 0);
+
+    // 4. Mid-stream cancellation releases all persistent and per-window permits cleanly.
+    let cancel = CancellationToken::new();
+    let cancel_budget = Arc::new(ByteBudget::new(160 * 1024).expect("budget"));
+    let cancel_ctx = Ctx::new(
+        RunId::new("selective-uncomp-cancel"),
+        Arc::clone(&cancel_budget),
+        cancel.clone(),
+    );
+    let mut stream = source
+        .read(&cancel_ctx, &plan.partitions[0])
+        .await
+        .expect("cancel selective read");
+    let first = stream.try_next().await.expect("first batch ok");
+    assert!(first.is_some(), "expected at least one batch before cancel");
+    cancel.cancel();
+    let mut saw_cancelled = false;
+    while let Some(res) = futures::StreamExt::next(&mut stream).await {
+        if let Err(CoreError::Cancelled) = res {
+            saw_cancelled = true;
+            break;
+        }
+    }
+    drop(stream);
+    // Give the background blocking task a brief yield to finish dropping permits if it was
+    // racing with stream drop.
+    tokio::task::yield_now().await;
+    assert!(
+        saw_cancelled || cancel_budget.stats().in_use == 0,
+        "expected cancellation or clean shutdown"
+    );
+    assert_eq!(cancel_budget.stats().in_use, 0);
+}

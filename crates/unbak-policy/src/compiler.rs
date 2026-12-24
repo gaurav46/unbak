@@ -152,7 +152,7 @@ impl PolicyCompiler {
                 state: policy.state,
             });
         }
-        Self::compile_inner(policy, catalog_table, classifications, &BTreeSet::new())
+        Self::compile_inner(policy, catalog_table, classifications)
     }
 
     /// Compile a policy regardless of [`PolicyState`] for dry-run / masked preview workflows.
@@ -167,7 +167,7 @@ impl PolicyCompiler {
         catalog_table: &TableMeta,
         classifications: &BTreeMap<String, ClassificationLabel>,
     ) -> Result<CompiledTablePlan> {
-        Self::compile_inner(policy, catalog_table, classifications, &BTreeSet::new())
+        Self::compile_inner(policy, catalog_table, classifications)
     }
 
     /// Compile an **approved** multi-table [`PolicySpec`] against `catalog`, computing a
@@ -196,21 +196,10 @@ impl PolicyCompiler {
         compile_policy_inner(policy, catalog, classifications, false)
     }
 
-    pub(crate) fn compile_table_with_helpers(
-        policy: &PolicySpec,
-        catalog_table: &TableMeta,
-        classifications: &BTreeMap<String, ClassificationLabel>,
-        extra_helpers: &BTreeSet<String>,
-    ) -> Result<CompiledTablePlan> {
-        Self::compile_inner(policy, catalog_table, classifications, extra_helpers)
-    }
-
-    #[allow(clippy::too_many_lines)]
     fn compile_inner(
         policy: &PolicySpec,
         catalog_table: &TableMeta,
         classifications: &BTreeMap<String, ClassificationLabel>,
-        extra_helpers: &BTreeSet<String>,
     ) -> Result<CompiledTablePlan> {
         // Reject duplicate table definitions across the policy.
         let mut seen_tables = BTreeSet::new();
@@ -231,6 +220,25 @@ impl PolicyCompiler {
                 policy_id: policy.id.clone(),
                 table: catalog_table.id.to_string(),
             })?;
+
+        Self::compile_table_with_helpers(
+            policy,
+            table_policy,
+            catalog_table,
+            classifications,
+            &BTreeSet::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn compile_table_with_helpers(
+        policy: &PolicySpec,
+        table_policy: &TablePolicy,
+        catalog_table: &TableMeta,
+        classifications: &BTreeMap<String, ClassificationLabel>,
+        extra_helpers: &BTreeSet<String>,
+    ) -> Result<CompiledTablePlan> {
+        debug_assert_eq!(table_policy.table, catalog_table.id);
 
         let table_name = catalog_table.id.to_string();
         let catalog_cols: BTreeMap<&str, &ColumnMeta> = catalog_table

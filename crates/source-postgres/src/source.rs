@@ -44,7 +44,9 @@ use crate::copy_binary::{
     encode_copy_binary_header, encode_copy_binary_trailer, encode_copy_binary_tuples,
 };
 use crate::error::{PgResult, PgSourceError};
-use crate::query::{CopyQuery, KeyRangeFilter, ParsedPredicate, build_copy_query};
+use crate::query::{
+    BoundParsedPredicate, CopyQuery, KeyRangeFilter, ParsedPredicate, build_copy_query,
+};
 
 /// Default target number of deterministic key-range partitions per table.
 pub const DEFAULT_TARGET_PARTITIONS: usize = 4;
@@ -1412,6 +1414,12 @@ async fn stream_filtered_in_memory_pgcopy(
         },
     )?;
 
+    let bound_predicate = request
+        .parsed_predicate
+        .as_ref()
+        .map(|pred| pred.bind(full_schema.as_ref(), &request.table))
+        .transpose()?;
+
     let mut out_buf = Vec::with_capacity(chunk_bytes.min(256 * 1024));
     encode_copy_binary_header(&mut out_buf);
 
@@ -1434,6 +1442,7 @@ async fn stream_filtered_in_memory_pgcopy(
                 &projected_schema,
                 &proj_indices,
                 &request,
+                bound_predicate.as_ref(),
                 &mut remaining,
                 &mut out_buf,
                 chunk_bytes,
@@ -1457,6 +1466,7 @@ async fn stream_filtered_in_memory_pgcopy(
             &projected_schema,
             &proj_indices,
             &request,
+            bound_predicate.as_ref(),
             &mut remaining,
             &mut out_buf,
             chunk_bytes,
@@ -1479,6 +1489,7 @@ async fn emit_filtered_batch(
     projected_schema: &arrow_schema::SchemaRef,
     proj_indices: &[usize],
     request: &CopyRequest,
+    bound_predicate: Option<&BoundParsedPredicate>,
     remaining: &mut Option<usize>,
     out_buf: &mut Vec<u8>,
     chunk_bytes: usize,
@@ -1495,7 +1506,7 @@ async fn emit_filtered_batch(
     let filtered = apply_filters(
         batch,
         request.key_range.as_ref(),
-        request.parsed_predicate.as_ref(),
+        bound_predicate,
         &request.table,
     )?;
     if filtered.num_rows() == 0 {
@@ -1606,7 +1617,7 @@ fn update_integer_bounds(
 fn apply_filters(
     batch: &RecordBatch,
     key_range: Option<&KeyRangeFilter>,
-    predicate: Option<&ParsedPredicate>,
+    predicate: Option<&BoundParsedPredicate>,
     table: &TableId,
 ) -> PgResult<RecordBatch> {
     let mask = match (key_range, predicate) {
@@ -1625,6 +1636,9 @@ fn apply_filters(
 }
 
 fn and_masks(a: &BooleanArray, b: &BooleanArray) -> BooleanArray {
+    if a.len() == b.len() && a.null_count() == 0 && b.null_count() == 0 {
+        return BooleanArray::new(a.values() & b.values(), None);
+    }
     let n = a.len().min(b.len());
     let mut builder = BooleanBuilder::with_capacity(n);
     for i in 0..n {

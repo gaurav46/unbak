@@ -275,6 +275,210 @@ impl RealtimeEventKind {
                 | Self::RoleDeleted
         )
     }
+
+    /// Total number of [`RealtimeEventKind`] variants.
+    pub const COUNT: usize = 55;
+
+    /// Stable compact index in `0..Self::COUNT` for fixed-size bitmask and snapshot indexing.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::ConnectionCreated => 0,
+            Self::ConnectionUpdated => 1,
+            Self::ConnectionDeleted => 2,
+            Self::SinkCreated => 3,
+            Self::SinkUpdated => 4,
+            Self::SinkDeleted => 5,
+            Self::SnapshotDiscovered => 6,
+            Self::DiscoveryJobUpdated => 7,
+            Self::ProbeJobUpdated => 8,
+            Self::SchemaDriftDetected => 9,
+            Self::CatalogDocUpdated => 10,
+            Self::ClassificationReviewed => 11,
+            Self::ClassificationRulePackCreated => 12,
+            Self::ClassificationRulePackUpdated => 13,
+            Self::ClassificationRulePackDeleted => 14,
+            Self::TransformPresetCreated => 15,
+            Self::TransformPresetUpdated => 16,
+            Self::TransformPresetDeleted => 17,
+            Self::SampleUnmasked => 18,
+            Self::PolicyCreated => 19,
+            Self::PolicyUpdated => 20,
+            Self::PolicyArchived => 21,
+            Self::PolicyRestored => 22,
+            Self::PolicyVersionCreated => 23,
+            Self::PolicyVersionSubmitted => 24,
+            Self::PolicyVersionApproved => 25,
+            Self::PolicyVersionRejected => 26,
+            Self::PipelineCreated => 27,
+            Self::PipelineUpdated => 28,
+            Self::PipelineDeleted => 29,
+            Self::PipelineFailureWarning => 30,
+            Self::PipelineAutoDisabled => 31,
+            Self::RunStarted => 32,
+            Self::RunUpdated => 33,
+            Self::RunCommitted => 34,
+            Self::RunFailed => 35,
+            Self::RunAborted => 36,
+            Self::UserCreated => 37,
+            Self::UserUpdated => 38,
+            Self::UserDeleted => 39,
+            Self::UserPasswordReset => 40,
+            Self::UserSessionsRevoked => 41,
+            Self::RoleCreated => 42,
+            Self::RoleUpdated => 43,
+            Self::RoleDeleted => 44,
+            Self::KeyCreated => 45,
+            Self::KeyUpdated => 46,
+            Self::KeyDeleted => 47,
+            Self::KeyRotated => 48,
+            Self::PqcKeysRotated => 49,
+            Self::NotificationChannelCreated => 50,
+            Self::NotificationChannelUpdated => 51,
+            Self::NotificationChannelDeleted => 52,
+            Self::NotificationDeliveryRecorded => 53,
+            Self::WorkerFleetUpdated => 54,
+        }
+    }
+}
+
+/// Number of 64-bit words backing [`NotificationSubscriptionMask`] (128 bits total, supporting
+/// growth beyond 64 [`RealtimeEventKind`] variants).
+const NOTIFICATION_MASK_WORDS: usize = 2;
+
+/// Total bit capacity of [`NotificationSubscriptionMask`].
+const NOTIFICATION_MASK_BITS: usize = NOTIFICATION_MASK_WORDS * 64;
+
+const _: () = assert!(
+    RealtimeEventKind::COUNT <= NOTIFICATION_MASK_BITS,
+    "RealtimeEventKind::COUNT exceeds NotificationSubscriptionMask capacity; increase NOTIFICATION_MASK_WORDS"
+);
+
+/// Compact, fixed-size 128-bit bitmask tracking which [`RealtimeEventKind`] variants have at least
+/// one enabled outbound notification subscriber.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NotificationSubscriptionMask {
+    words: [u64; NOTIFICATION_MASK_WORDS],
+}
+
+impl NotificationSubscriptionMask {
+    /// Empty mask with no subscribed event kinds.
+    pub const EMPTY: Self = Self {
+        words: [0; NOTIFICATION_MASK_WORDS],
+    };
+
+    /// Mark `kind` as having at least one enabled subscriber.
+    pub const fn insert(&mut self, kind: RealtimeEventKind) {
+        self.insert_index(kind.index());
+    }
+
+    /// Mark raw bit `index` (in `0..128`) as set.
+    const fn insert_index(&mut self, index: usize) {
+        let word = index / 64;
+        let bit = 1u64 << (index % 64);
+        self.words[word] |= bit;
+    }
+
+    /// Returns `true` if `kind` has at least one enabled subscriber in this mask.
+    #[must_use]
+    pub const fn contains(self, kind: RealtimeEventKind) -> bool {
+        self.contains_index(kind.index())
+    }
+
+    /// Returns `true` if raw bit `index` (in `0..128`) is set.
+    #[must_use]
+    const fn contains_index(self, index: usize) -> bool {
+        let word = index / 64;
+        let bit = 1u64 << (index % 64);
+        (self.words[word] & bit) != 0
+    }
+
+    /// Returns `true` when no event kind is subscribed.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.words[0] == 0 && self.words[1] == 0
+    }
+
+    /// Raw underlying 64-bit words.
+    #[must_use]
+    pub const fn words(self) -> [u64; NOTIFICATION_MASK_WORDS] {
+        self.words
+    }
+}
+
+/// Lock-free atomic representation of [`NotificationSubscriptionMask`] shared between a store and
+/// [`EventHub`] for O(1) pre-enqueue filtering.
+#[derive(Debug)]
+pub struct AtomicNotificationSubscriptionMask {
+    words: [AtomicU64; NOTIFICATION_MASK_WORDS],
+}
+
+impl AtomicNotificationSubscriptionMask {
+    /// Create a new atomic mask initialized to `initial`.
+    #[must_use]
+    pub const fn new(initial: NotificationSubscriptionMask) -> Self {
+        Self {
+            words: [
+                AtomicU64::new(initial.words[0]),
+                AtomicU64::new(initial.words[1]),
+            ],
+        }
+    }
+
+    /// Replace the stored bitmask using `Release` ordering so readers observing a newly set bit
+    /// also observe the routing snapshot published beforehand.
+    pub fn store(&self, mask: NotificationSubscriptionMask) {
+        self.words[0].store(mask.words[0], Ordering::Release);
+        self.words[1].store(mask.words[1], Ordering::Release);
+    }
+
+    /// Check whether `kind` currently has at least one enabled subscriber using a single O(1)
+    /// `Acquire` atomic load.
+    #[must_use]
+    pub fn contains(&self, kind: RealtimeEventKind) -> bool {
+        let index = kind.index();
+        let word = index / 64;
+        let bit = 1u64 << (index % 64);
+        (self.words[word].load(Ordering::Acquire) & bit) != 0
+    }
+
+    /// Load a snapshot of the current bitmask words.
+    #[must_use]
+    pub fn load(&self) -> NotificationSubscriptionMask {
+        NotificationSubscriptionMask {
+            words: [
+                self.words[0].load(Ordering::Acquire),
+                self.words[1].load(Ordering::Acquire),
+            ],
+        }
+    }
+}
+
+/// Read-only, lock-free subscription filter handle attached to [`EventHub`] so `EventHub::publish`
+/// can skip cloning and queueing unsubscribed event kinds in O(1).
+#[derive(Debug, Clone)]
+pub struct NotificationSubscriptionFilter {
+    mask: Arc<AtomicNotificationSubscriptionMask>,
+}
+
+impl NotificationSubscriptionFilter {
+    /// Create a filter handle backed by a store-owned [`AtomicNotificationSubscriptionMask`].
+    #[must_use]
+    pub fn new(mask: Arc<AtomicNotificationSubscriptionMask>) -> Self {
+        Self { mask }
+    }
+
+    /// Returns `true` if at least one enabled notification channel currently subscribes to `kind`.
+    #[must_use]
+    pub fn is_subscribed(&self, kind: RealtimeEventKind) -> bool {
+        self.mask.contains(kind)
+    }
+
+    /// Load the current [`NotificationSubscriptionMask`].
+    #[must_use]
+    pub fn mask(&self) -> NotificationSubscriptionMask {
+        self.mask.load()
+    }
 }
 
 /// Visual severity hint for live UI notifications.
@@ -578,6 +782,7 @@ pub struct EventHub {
     sender: broadcast::Sender<Arc<BroadcastEvent>>,
     notification_tx: mpsc::Sender<RealtimeEvent>,
     notification_rx: Arc<Mutex<Option<mpsc::Receiver<RealtimeEvent>>>>,
+    notification_filter: Option<NotificationSubscriptionFilter>,
     next_seq: Arc<AtomicU64>,
     connections: Arc<Semaphore>,
     max_connections: usize,
@@ -593,6 +798,10 @@ impl fmt::Debug for EventHub {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EventHub")
             .field("subscribers", &self.sender.receiver_count())
+            .field(
+                "has_notification_filter",
+                &self.notification_filter.is_some(),
+            )
             .field("active_connections", &self.active_connections())
             .field("max_connections", &self.max_connections)
             .field(
@@ -622,6 +831,7 @@ impl EventHub {
             sender,
             notification_tx,
             notification_rx: Arc::new(Mutex::new(Some(notification_rx))),
+            notification_filter: None,
             next_seq: Arc::new(AtomicU64::new(1)),
             connections: Arc::new(Semaphore::new(DEFAULT_MAX_WS_CONNECTIONS)),
             max_connections: DEFAULT_MAX_WS_CONNECTIONS,
@@ -632,6 +842,15 @@ impl EventHub {
             shutdown: CancellationToken::new(),
             auth_recheck_interval: DEFAULT_WS_AUTH_RECHECK_INTERVAL,
         }
+    }
+
+    /// Attach a store-owned [`NotificationSubscriptionFilter`] so [`EventHub::publish`] checks the
+    /// atomic subscription bitmask in O(1) before cloning or enqueueing events onto the bounded
+    /// notification queue.
+    #[must_use]
+    pub fn with_notification_filter(mut self, filter: NotificationSubscriptionFilter) -> Self {
+        self.notification_filter = Some(filter);
+        self
     }
 
     /// Override the maximum number of simultaneous authenticated WebSocket connections accepted by
@@ -734,10 +953,17 @@ impl EventHub {
             });
             let _ = self.sender.send(shared);
         }
-        // Always forward every published event into the bounded notification dispatch queue even
-        // when zero WebSocket browser clients are connected, except delivery-recorded events to
-        // prevent recursive outbound delivery loops.
-        if event.kind != RealtimeEventKind::NotificationDeliveryRecorded
+        // Forward published events into the bounded notification dispatch queue even when zero
+        // WebSocket browser clients are connected, except delivery-recorded events (to prevent
+        // recursive outbound delivery loops). When a store-owned subscription filter is attached,
+        // skip cloning and enqueueing unsubscribed event kinds via an O(1) atomic mask lookup.
+        let should_enqueue_notification = event.kind
+            != RealtimeEventKind::NotificationDeliveryRecorded
+            && self
+                .notification_filter
+                .as_ref()
+                .is_none_or(|filter| filter.is_subscribed(event.kind));
+        if should_enqueue_notification
             && let Err(mpsc::error::TrySendError::Full(_)) =
                 self.notification_tx.try_send(event.clone())
         {
@@ -2029,5 +2255,157 @@ mod tests {
             sparse_a.frame_json.as_ref().map(Utf8Bytes::as_str),
             Some(expected_sparse.as_str())
         );
+    }
+
+    #[test]
+    fn subscription_mask_supports_both_words_and_unique_event_indices() {
+        let all_kinds = [
+            RealtimeEventKind::ConnectionCreated,
+            RealtimeEventKind::ConnectionUpdated,
+            RealtimeEventKind::ConnectionDeleted,
+            RealtimeEventKind::SinkCreated,
+            RealtimeEventKind::SinkUpdated,
+            RealtimeEventKind::SinkDeleted,
+            RealtimeEventKind::SnapshotDiscovered,
+            RealtimeEventKind::DiscoveryJobUpdated,
+            RealtimeEventKind::ProbeJobUpdated,
+            RealtimeEventKind::SchemaDriftDetected,
+            RealtimeEventKind::CatalogDocUpdated,
+            RealtimeEventKind::ClassificationReviewed,
+            RealtimeEventKind::ClassificationRulePackCreated,
+            RealtimeEventKind::ClassificationRulePackUpdated,
+            RealtimeEventKind::ClassificationRulePackDeleted,
+            RealtimeEventKind::TransformPresetCreated,
+            RealtimeEventKind::TransformPresetUpdated,
+            RealtimeEventKind::TransformPresetDeleted,
+            RealtimeEventKind::SampleUnmasked,
+            RealtimeEventKind::PolicyCreated,
+            RealtimeEventKind::PolicyUpdated,
+            RealtimeEventKind::PolicyArchived,
+            RealtimeEventKind::PolicyRestored,
+            RealtimeEventKind::PolicyVersionCreated,
+            RealtimeEventKind::PolicyVersionSubmitted,
+            RealtimeEventKind::PolicyVersionApproved,
+            RealtimeEventKind::PolicyVersionRejected,
+            RealtimeEventKind::PipelineCreated,
+            RealtimeEventKind::PipelineUpdated,
+            RealtimeEventKind::PipelineDeleted,
+            RealtimeEventKind::PipelineFailureWarning,
+            RealtimeEventKind::PipelineAutoDisabled,
+            RealtimeEventKind::RunStarted,
+            RealtimeEventKind::RunUpdated,
+            RealtimeEventKind::RunCommitted,
+            RealtimeEventKind::RunFailed,
+            RealtimeEventKind::RunAborted,
+            RealtimeEventKind::UserCreated,
+            RealtimeEventKind::UserUpdated,
+            RealtimeEventKind::UserDeleted,
+            RealtimeEventKind::UserPasswordReset,
+            RealtimeEventKind::UserSessionsRevoked,
+            RealtimeEventKind::RoleCreated,
+            RealtimeEventKind::RoleUpdated,
+            RealtimeEventKind::RoleDeleted,
+            RealtimeEventKind::KeyCreated,
+            RealtimeEventKind::KeyUpdated,
+            RealtimeEventKind::KeyDeleted,
+            RealtimeEventKind::KeyRotated,
+            RealtimeEventKind::PqcKeysRotated,
+            RealtimeEventKind::NotificationChannelCreated,
+            RealtimeEventKind::NotificationChannelUpdated,
+            RealtimeEventKind::NotificationChannelDeleted,
+            RealtimeEventKind::NotificationDeliveryRecorded,
+            RealtimeEventKind::WorkerFleetUpdated,
+        ];
+        assert_eq!(all_kinds.len(), RealtimeEventKind::COUNT);
+
+        let mut seen = [false; RealtimeEventKind::COUNT];
+        for kind in all_kinds {
+            let idx = kind.index();
+            assert!(idx < RealtimeEventKind::COUNT);
+            assert!(!seen[idx], "duplicate index {idx} for {kind:?}");
+            seen[idx] = true;
+        }
+        assert!(seen.into_iter().all(|v| v));
+
+        // Verify both 64-bit words work (including bit >= 64 for future variant growth).
+        let mut mask = NotificationSubscriptionMask::EMPTY;
+        assert!(mask.is_empty());
+        mask.insert(RealtimeEventKind::RunFailed);
+        mask.insert_index(64);
+        mask.insert_index(127);
+        assert!(!mask.is_empty());
+        assert!(mask.contains(RealtimeEventKind::RunFailed));
+        assert!(!mask.contains(RealtimeEventKind::RunUpdated));
+        assert!(mask.contains_index(64));
+        assert!(mask.contains_index(127));
+        assert!(!mask.contains_index(65));
+
+        let atomic = Arc::new(AtomicNotificationSubscriptionMask::new(
+            NotificationSubscriptionMask::EMPTY,
+        ));
+        let filter = NotificationSubscriptionFilter::new(Arc::clone(&atomic));
+        assert!(!filter.is_subscribed(RealtimeEventKind::RunFailed));
+        atomic.store(mask);
+        assert!(filter.is_subscribed(RealtimeEventKind::RunFailed));
+        assert!(!filter.is_subscribed(RealtimeEventKind::RunUpdated));
+        assert_eq!(filter.mask(), mask);
+    }
+
+    #[test]
+    fn event_hub_filters_unsubscribed_kinds_when_attached_and_passes_through_by_default() {
+        let mk_draft = |kind: RealtimeEventKind| RealtimeEventDraft {
+            kind,
+            actor_id: None,
+            actor_username: "system".to_owned(),
+            actor_role: "operator".to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: "run-1".to_owned(),
+            parent_id: None,
+            route_context: None,
+            summary: format!("event {kind:?}"),
+            affected_user_ids: None,
+            severity: EventSeverity::Info,
+        };
+
+        // 1. Default EventHub::new() keeps pass-through behavior (except NotificationDeliveryRecorded).
+        let unfiltered = EventHub::new();
+        let mut unfiltered_rx = unfiltered.take_notification_receiver().expect("rx");
+        unfiltered.publish(mk_draft(RealtimeEventKind::RunUpdated));
+        unfiltered.publish(mk_draft(RealtimeEventKind::NotificationDeliveryRecorded));
+        let received = unfiltered_rx
+            .try_recv()
+            .expect("unfiltered enqueues RunUpdated");
+        assert_eq!(received.kind, RealtimeEventKind::RunUpdated);
+        assert!(
+            unfiltered_rx.try_recv().is_err(),
+            "NotificationDeliveryRecorded must never be enqueued"
+        );
+
+        // 2. Filtered EventHub skips unsubscribed event kinds and only enqueues subscribed ones.
+        let mut mask = NotificationSubscriptionMask::EMPTY;
+        mask.insert(RealtimeEventKind::RunFailed);
+        mask.insert(RealtimeEventKind::NotificationDeliveryRecorded);
+        let atomic = Arc::new(AtomicNotificationSubscriptionMask::new(mask));
+        let filtered = EventHub::new()
+            .with_notification_filter(NotificationSubscriptionFilter::new(Arc::clone(&atomic)));
+        let mut filtered_rx = filtered.take_notification_receiver().expect("rx");
+
+        // Publish more than NOTIFICATION_QUEUE_CAPACITY unsubscribed events.
+        for _ in 0..(NOTIFICATION_QUEUE_CAPACITY * 2) {
+            filtered.publish(mk_draft(RealtimeEventKind::RunUpdated));
+            filtered.publish(mk_draft(RealtimeEventKind::WorkerFleetUpdated));
+        }
+        // Even if NotificationDeliveryRecorded bit were set, loop prevention still blocks it.
+        filtered.publish(mk_draft(RealtimeEventKind::NotificationDeliveryRecorded));
+        assert!(
+            filtered_rx.try_recv().is_err(),
+            "no unsubscribed or delivery-recorded events should be enqueued"
+        );
+
+        // Subscribed event is enqueued cleanly with full queue headroom.
+        filtered.publish(mk_draft(RealtimeEventKind::RunFailed));
+        let alert = filtered_rx.try_recv().expect("RunFailed must be enqueued");
+        assert_eq!(alert.kind, RealtimeEventKind::RunFailed);
+        assert!(filtered_rx.try_recv().is_err());
     }
 }

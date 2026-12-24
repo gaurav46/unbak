@@ -525,6 +525,107 @@ async fn build_semi_structured_transform(
         .expect("build semi-structured transform")
 }
 
+fn build_json_wildcard_array_batch(rows: usize) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "json_wildcard_array_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "patient_id", LogicalType::Utf8, false),
+            col_meta(1, "payload_json", LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("patient_id", DataType::Utf8, false),
+        Field::new("payload_json", DataType::Utf8, false),
+    ]));
+
+    let patient_ids: Vec<String> = (0..rows).map(|i| format!("PAT-{i:08}")).collect();
+    let json_docs: Vec<String> = (0..rows)
+        .map(|i| {
+            format!(
+                r#"{{"tags":["TAG-{i:06}-0","TAG-{i:06}-1","TAG-{i:06}-2","TAG-{i:06}-3","TAG-{i:06}-4","TAG-{i:06}-5","TAG-{i:06}-6","TAG-{i:06}-7"],"records":[["REC-{i:06}-A","REC-{i:06}-B","REC-{i:06}-C"],["REC-{i:06}-D","REC-{i:06}-E","REC-{i:06}-F"],{{"notes":["NOTE-{i:06}-1","NOTE-{i:06}-2","NOTE-{i:06}-3","NOTE-{i:06}-4"]}}]}}"#
+            )
+        })
+        .collect();
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(patient_ids)),
+            Arc::new(StringArray::from(json_docs)),
+        ],
+    )
+    .expect("json wildcard array bench batch");
+
+    (meta, batch)
+}
+
+async fn build_json_wildcard_array_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+) -> DeidTransform {
+    let table_id = meta.id.clone();
+    let policy = PolicySpec {
+        subsetting: None,
+        id: "pol-bench-json-wildcard-arrays".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: table_id.clone(),
+            columns: vec![
+                ColumnPolicy::new("patient_id", ColumnRule::Drop),
+                ColumnPolicy::new(
+                    "payload_json",
+                    ColumnRule::JsonMask {
+                        path_rules: vec![
+                            PathMaskRule {
+                                path: "$.tags[*]".to_owned(),
+                                rule: Box::new(ColumnRule::Redact {
+                                    mask_char: '*',
+                                    keep_last: 4,
+                                }),
+                            },
+                            PathMaskRule {
+                                path: "$.records..*".to_owned(),
+                                rule: Box::new(ColumnRule::Redact {
+                                    mask_char: '*',
+                                    keep_last: 4,
+                                }),
+                            },
+                        ],
+                        on_parse_error: ParseErrorFallback::FailRun,
+                    },
+                ),
+            ],
+            row_rules: vec![],
+            entity_binding: Some(EntityBinding {
+                table: table_id,
+                primary_entity: EntityType::Patient,
+                key_column: "patient_id".to_owned(),
+                link_entity: None,
+            }),
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let classifications = BTreeMap::from([
+        ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
+        ("payload_json".to_owned(), ClassificationLabel::PhiDirect),
+    ]);
+
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications).expect("compile policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build json wildcard array transform")
+}
+
 fn build_linked_fake_batch(rows: usize, include_json: bool) -> (TableMeta, RecordBatch) {
     let table_id = TableId::new("dbo", "linked_fake_bench");
     let mut meta_cols = vec![
@@ -931,6 +1032,15 @@ fn main() {
 
         let t_xml = build_semi_structured_transform(&meta_semi, &keys, false, true).await;
         bench_scenario("semi_structured_xml_multi_leaf", &t_xml, &batch_semi);
+
+        let (meta_wc_json, batch_wc_json) =
+            build_json_wildcard_array_batch(SEMI_STRUCTURED_ROWS_PER_BATCH);
+        let t_wc_json = build_json_wildcard_array_transform(&meta_wc_json, &keys).await;
+        bench_scenario(
+            "semi_structured_json_wildcard_arrays",
+            &t_wc_json,
+            &batch_wc_json,
+        );
 
         // 5. Linked fake-group workloads (columnar-only and columnar + JSON leaves sharing a group).
         let (meta_lf, batch_lf) = build_linked_fake_batch(ROWS_PER_BATCH, false);

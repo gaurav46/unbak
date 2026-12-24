@@ -28,8 +28,8 @@ pub use path::{
     MAX_RECURSIVE_DESCENT_SEGMENTS, XPath, XPathAxis, XPathNodeTest, XPathPredicate, XPathStep,
 };
 pub use predicate::{
-    CompareOp, CompiledInList, CompiledRegex, Literal, MAX_PREDICATE_BYTES, MAX_PREDICATE_DEPTH,
-    MAX_PREDICATE_TOKENS, MAX_RLIKE_REGEX_BYTES, PredicateExpr, RowPredicate,
+    BoundPredicate, CompareOp, CompiledInList, CompiledRegex, Literal, MAX_PREDICATE_BYTES,
+    MAX_PREDICATE_DEPTH, MAX_PREDICATE_TOKENS, MAX_RLIKE_REGEX_BYTES, PredicateExpr, RowPredicate,
 };
 pub use semi_structured::{
     SemiStructuredFormat, SemiStructuredLeafAction, SemiStructuredValidationError,

@@ -17,9 +17,10 @@ use unbak_classify::recommended_v1_action;
 use uuid::Uuid;
 
 use crate::models::{
-    CatalogTableDto, ClassificationLabel, ClassificationSuggestion, ColumnAction, PolicyDefinition,
-    PolicyEnvironment, PolicyPrivacySummaryResponse, RecommendedColumnRule,
-    SensitivityRecommendationGroup, SuggestionStatus, TablePrivacySummary,
+    CatalogTableDto, ClassificationLabel, ClassificationSuggestion, ColumnAction,
+    ColumnPrivacyStatus, PolicyDefinition, PolicyEnvironment, PolicyPrivacySummaryResponse,
+    PrivacyStatus, RecommendedColumnRule, SensitivityRecommendationGroup, SuggestionStatus,
+    TablePrivacySummary,
 };
 
 /// Returns `true` when `label` represents a sensitive classification that requires protection
@@ -241,6 +242,7 @@ pub fn compute_policy_privacy_summary(
     let mut not_sensitive_columns: u32 = 0;
 
     let mut table_summaries = Vec::with_capacity(input.catalog_tables.len());
+    let mut column_statuses = Vec::new();
     let mut grouped_items: BTreeMap<ClassificationLabel, Vec<RecommendedColumnRule>> =
         BTreeMap::new();
 
@@ -262,6 +264,7 @@ pub fn compute_policy_privacy_summary(
 
             let best_sug = best_suggestion_by_col.get(&col.id).copied();
             let active_rule = active_table.and_then(|cols| cols.get(col.name.as_str()).copied());
+            let current_action = active_rule.map(|(action, _)| action);
 
             let approved_label = input.approved_labels.get(&col.id).copied().or_else(|| {
                 col.classification_label
@@ -282,6 +285,21 @@ pub fn compute_policy_privacy_summary(
             let Some(label) = effective_label.filter(|l| is_sensitive_label(*l)) else {
                 tbl_not_sensitive = tbl_not_sensitive.saturating_add(1);
                 not_sensitive_columns = not_sensitive_columns.saturating_add(1);
+                column_statuses.push(ColumnPrivacyStatus {
+                    schema_name: table.schema_name.clone(),
+                    table_name: table.table_name.clone(),
+                    table_ref: table_ref.clone(),
+                    column_name: col.name.clone(),
+                    logical_type: col.logical_type.clone(),
+                    table_included: included,
+                    status: PrivacyStatus::NotSensitive,
+                    label: effective_label,
+                    label_source: label_source.to_owned(),
+                    current_action,
+                    recommended_action: None,
+                    detector: best_sug.map(|s| s.detector.clone()),
+                    confidence_score: best_sug.map(|s| s.score),
+                });
                 continue;
             };
 
@@ -289,10 +307,24 @@ pub fn compute_policy_privacy_summary(
                 // Deny-by-default (ADR 0006): columns in excluded tables are never emitted.
                 tbl_protected = tbl_protected.saturating_add(1);
                 protected_columns = protected_columns.saturating_add(1);
+                column_statuses.push(ColumnPrivacyStatus {
+                    schema_name: table.schema_name.clone(),
+                    table_name: table.table_name.clone(),
+                    table_ref: table_ref.clone(),
+                    column_name: col.name.clone(),
+                    logical_type: col.logical_type.clone(),
+                    table_included: false,
+                    status: PrivacyStatus::Protected,
+                    label: Some(label),
+                    label_source: label_source.to_owned(),
+                    current_action: None,
+                    recommended_action: None,
+                    detector: best_sug.map(|s| s.detector.clone()),
+                    confidence_score: best_sug.map(|s| s.score),
+                });
                 continue;
             }
 
-            let current_action = active_rule.map(|(action, _)| action);
             let is_at_risk = matches!(current_action, None | Some(ColumnAction::Keep));
 
             if is_at_risk {
@@ -315,6 +347,22 @@ pub fn compute_policy_privacy_summary(
                     input.environment,
                 );
 
+                column_statuses.push(ColumnPrivacyStatus {
+                    schema_name: table.schema_name.clone(),
+                    table_name: table.table_name.clone(),
+                    table_ref: table_ref.clone(),
+                    column_name: col.name.clone(),
+                    logical_type: col.logical_type.clone(),
+                    table_included: true,
+                    status: PrivacyStatus::AtRisk,
+                    label: Some(label),
+                    label_source: label_source.to_owned(),
+                    current_action,
+                    recommended_action: Some(recommended_action),
+                    detector: best_sug.map(|s| s.detector.clone()),
+                    confidence_score: best_sug.map(|s| s.score),
+                });
+
                 grouped_items
                     .entry(label)
                     .or_default()
@@ -336,6 +384,21 @@ pub fn compute_policy_privacy_summary(
             } else {
                 tbl_protected = tbl_protected.saturating_add(1);
                 protected_columns = protected_columns.saturating_add(1);
+                column_statuses.push(ColumnPrivacyStatus {
+                    schema_name: table.schema_name.clone(),
+                    table_name: table.table_name.clone(),
+                    table_ref: table_ref.clone(),
+                    column_name: col.name.clone(),
+                    logical_type: col.logical_type.clone(),
+                    table_included: true,
+                    status: PrivacyStatus::Protected,
+                    label: Some(label),
+                    label_source: label_source.to_owned(),
+                    current_action,
+                    recommended_action: None,
+                    detector: best_sug.map(|s| s.detector.clone()),
+                    confidence_score: best_sug.map(|s| s.score),
+                });
             }
         }
 
@@ -386,6 +449,12 @@ pub fn compute_policy_privacy_summary(
         .iter()
         .fold(0u32, |acc, g| acc.saturating_add(g.column_count));
 
+    column_statuses.sort_by(|a, b| {
+        a.table_ref
+            .cmp(&b.table_ref)
+            .then_with(|| a.column_name.cmp(&b.column_name))
+    });
+
     PolicyPrivacySummaryResponse {
         policy_id: input.policy_id,
         snapshot_id: input.snapshot_id,
@@ -398,6 +467,7 @@ pub fn compute_policy_privacy_summary(
         protected_pct: pct(protected_columns, total_columns),
         not_sensitive_pct: pct(not_sensitive_columns, total_columns),
         tables: table_summaries,
+        columns: column_statuses,
         recommendation_groups,
         total_recommendations,
     }
@@ -704,5 +774,235 @@ mod tests {
             summary.recommendation_groups[2].items[0].confidence_score,
             Some(0.94)
         );
+    }
+
+    #[test]
+    fn columns_inventory_covers_all_statuses_and_sorts_deterministically() {
+        let policy_id = Uuid::new_v4();
+        let snapshot_id = Uuid::new_v4();
+        let col_z_public = Uuid::new_v4();
+        let col_a_at_risk = Uuid::new_v4();
+        let col_m_protected = Uuid::new_v4();
+        let col_excl_sensitive = Uuid::new_v4();
+        let col_excl_unclassified = Uuid::new_v4();
+
+        // Intentionally insert tables and columns out of alphabetical order to verify sorting.
+        let catalog_tables = vec![
+            CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "zeta_patients".to_owned(),
+                primary_key: vec!["z_id".to_owned()],
+                estimated_rows: Some(50),
+                estimated_bytes: Some(4096),
+                columns: vec![
+                    CatalogColumnDto {
+                        id: col_z_public,
+                        ordinal: 0,
+                        name: "z_id".to_owned(),
+                        native_type: "bigint".to_owned(),
+                        logical_type: "int64".to_owned(),
+                        nullable: false,
+                        is_primary_key: true,
+                        unsupported_reason: None,
+                        classification_label: Some("public".to_owned()),
+                        description: None,
+                    },
+                    CatalogColumnDto {
+                        id: col_m_protected,
+                        ordinal: 1,
+                        name: "mrn".to_owned(),
+                        native_type: "nvarchar(64)".to_owned(),
+                        logical_type: "utf8".to_owned(),
+                        nullable: false,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: Some("phi.direct".to_owned()),
+                        description: None,
+                    },
+                    CatalogColumnDto {
+                        id: col_a_at_risk,
+                        ordinal: 2,
+                        name: "address".to_owned(),
+                        native_type: "nvarchar(200)".to_owned(),
+                        logical_type: "utf8".to_owned(),
+                        nullable: true,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: None,
+                        description: None,
+                    },
+                ],
+                foreign_keys: Vec::new(),
+                description: None,
+            },
+            CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "alpha_excluded".to_owned(),
+                primary_key: Vec::new(),
+                estimated_rows: Some(10),
+                estimated_bytes: Some(1024),
+                columns: vec![
+                    CatalogColumnDto {
+                        id: col_excl_sensitive,
+                        ordinal: 0,
+                        name: "ssn".to_owned(),
+                        native_type: "char(11)".to_owned(),
+                        logical_type: "utf8".to_owned(),
+                        nullable: true,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: Some("phi.direct".to_owned()),
+                        description: None,
+                    },
+                    CatalogColumnDto {
+                        id: col_excl_unclassified,
+                        ordinal: 1,
+                        name: "created_at".to_owned(),
+                        native_type: "datetime2".to_owned(),
+                        logical_type: "timestamp_us".to_owned(),
+                        nullable: false,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: None,
+                        description: None,
+                    },
+                ],
+                foreign_keys: Vec::new(),
+                description: None,
+            },
+        ];
+
+        let suggestions = vec![ClassificationSuggestion {
+            id: Uuid::new_v4(),
+            snapshot_id,
+            column_id: col_a_at_risk,
+            table_ref: "dbo.zeta_patients".to_owned(),
+            column_name: "address".to_owned(),
+            suggested_label: ClassificationLabel::Pii,
+            recommended_action: recommended_v1_action(ClassificationLabel::Pii).to_owned(),
+            detector: "pii.address".to_owned(),
+            score: 0.88,
+            match_rate: Some(0.92),
+            evidence_hash: "hash-addr".to_owned(),
+            masked_samples: vec!["*** Main St".to_owned()],
+            status: SuggestionStatus::Pending,
+            approved_classification: None,
+        }];
+
+        let definition = PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "zeta_patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "z_id".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                    PolicyColumnRule {
+                        column: "mrn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Tokenize,
+                        entity_type: None,
+                        key_name: Some("patient-hmac-v1".to_owned()),
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                ],
+                rows: Vec::new(),
+            }],
+            subsetting: None,
+        };
+
+        let approved_labels = BTreeMap::new();
+        let summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
+            policy_id,
+            snapshot_id: Some(snapshot_id),
+            environment: PolicyEnvironment::LowerEnv,
+            definition: &definition,
+            catalog_tables: &catalog_tables,
+            approved_labels: &approved_labels,
+            suggestions: &suggestions,
+        });
+
+        assert_eq!(summary.total_columns, 5);
+        assert_eq!(summary.columns.len(), 5);
+
+        let keys: Vec<(&str, &str)> = summary
+            .columns
+            .iter()
+            .map(|c| (c.table_ref.as_str(), c.column_name.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("dbo.alpha_excluded", "created_at"),
+                ("dbo.alpha_excluded", "ssn"),
+                ("dbo.zeta_patients", "address"),
+                ("dbo.zeta_patients", "mrn"),
+                ("dbo.zeta_patients", "z_id"),
+            ]
+        );
+
+        // 1. Excluded table, unclassified -> NotSensitive
+        assert!(!summary.columns[0].table_included);
+        assert_eq!(summary.columns[0].status, PrivacyStatus::NotSensitive);
+        assert_eq!(summary.columns[0].label, None);
+        assert_eq!(summary.columns[0].label_source, "none");
+        assert_eq!(summary.columns[0].current_action, None);
+        assert_eq!(summary.columns[0].recommended_action, None);
+
+        // 2. Excluded table, sensitive -> Protected (deny-by-default)
+        assert!(!summary.columns[1].table_included);
+        assert_eq!(summary.columns[1].status, PrivacyStatus::Protected);
+        assert_eq!(
+            summary.columns[1].label,
+            Some(ClassificationLabel::PhiDirect)
+        );
+        assert_eq!(summary.columns[1].label_source, "approved");
+        assert_eq!(summary.columns[1].current_action, None);
+        assert_eq!(summary.columns[1].recommended_action, None);
+
+        // 3. Included table, suggested PII without rule -> AtRisk with recommendation
+        assert!(summary.columns[2].table_included);
+        assert_eq!(summary.columns[2].status, PrivacyStatus::AtRisk);
+        assert_eq!(summary.columns[2].label, Some(ClassificationLabel::Pii));
+        assert_eq!(summary.columns[2].label_source, "suggested");
+        assert_eq!(summary.columns[2].current_action, None);
+        assert_eq!(
+            summary.columns[2].recommended_action,
+            Some(ColumnAction::Fake)
+        );
+        assert_eq!(summary.columns[2].detector.as_deref(), Some("pii.address"));
+        assert_eq!(summary.columns[2].confidence_score, Some(0.88));
+
+        // 4. Included table, tokenized -> Protected
+        assert!(summary.columns[3].table_included);
+        assert_eq!(summary.columns[3].status, PrivacyStatus::Protected);
+        assert_eq!(
+            summary.columns[3].label,
+            Some(ClassificationLabel::PhiDirect)
+        );
+        assert_eq!(
+            summary.columns[3].current_action,
+            Some(ColumnAction::Tokenize)
+        );
+        assert_eq!(summary.columns[3].recommended_action, None);
+
+        // 5. Included table, public -> NotSensitive
+        assert!(summary.columns[4].table_included);
+        assert_eq!(summary.columns[4].status, PrivacyStatus::NotSensitive);
+        assert_eq!(summary.columns[4].label, Some(ClassificationLabel::Public));
+        assert_eq!(summary.columns[4].current_action, Some(ColumnAction::Keep));
+        assert_eq!(summary.columns[4].recommended_action, None);
     }
 }

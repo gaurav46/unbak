@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
@@ -15,7 +15,7 @@ import * as policyDiff from '../lib/policyDiff';
 import * as policyDraftStorage from '../lib/policyDraftStorage';
 import { loadPolicyDraft, savePolicyDraft } from '../lib/policyDraftStorage';
 import * as privacySummaryLib from '../lib/privacySummary';
-import { POLICY_DRAFT_SAVE_DEBOUNCE_MS } from './PolicyEditorScreen';
+import { POLICY_DRAFT_SAVE_DEBOUNCE_MS, PolicyTableSidebarList } from './PolicyEditorScreen';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import {
   CONN_CLAIMS,
@@ -1112,7 +1112,7 @@ describe('PolicyEditorScreen', () => {
       await screen.findByText('v3');
 
       // Export clean v3 bundle.
-      await user.click(screen.getByRole('button', { name: /export json/i }));
+      await user.click(screen.getByRole('button', { name: /^export json$/i }));
       expect(downloadedBlobs).toHaveLength(1);
       const cleanExport = JSON.parse(await downloadedBlobs[0]!.text()) as PolicyExport;
       expect(cleanExport.export_version).toBe('1');
@@ -1132,7 +1132,7 @@ describe('PolicyEditorScreen', () => {
       await user.clear(entityType);
       await user.type(entityType, 'clinical_member');
 
-      await user.click(screen.getByRole('button', { name: /export json/i }));
+      await user.click(screen.getByRole('button', { name: /^export json$/i }));
       expect(downloadedBlobs).toHaveLength(2);
       const dirtyExport = JSON.parse(await downloadedBlobs[1]!.text()) as PolicyExport;
       const patientsTable = dirtyExport.version.definition.tables.find(
@@ -1243,7 +1243,7 @@ describe('PolicyEditorScreen', () => {
     renderAppAs('pat.viewer', 'policies');
     await screen.findByText('v3');
 
-    expect(screen.getByRole('button', { name: /export json/i })).toBeEnabled();
+    expect(screen.getByRole('button', { name: /^export json$/i })).toBeEnabled();
     const importBtn = screen.getByRole('button', { name: /import json/i });
     expect(importBtn).toBeDisabled();
     expect(importBtn).toHaveAccessibleDescription(
@@ -3331,6 +3331,16 @@ describe('PolicyEditorScreen', () => {
       /leaves existing destination rows untouched/i,
     );
     expect(screen.getByText(/locked in preserve destination mode/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/^read-only$/i)).toHaveLength(2);
+
+    const entitySection = screen.getByRole('region', { name: /entity binding · dbo\.patients/i });
+    const columnSection = screen.getByRole('region', { name: /^column allow-list/i });
+    const rowSection = screen.getByRole('region', { name: /^row rules$/i });
+    for (const section of [entitySection, columnSection, rowSection]) {
+      expect(section).not.toHaveClass('opacity-85');
+      expect(section).toHaveClass('border-dashed', 'border-slate-300', 'bg-slate-50');
+    }
+
     expect(entityTypeInput).toBeDisabled();
     expect(screen.getByLabelText(/key column/i)).toBeDisabled();
     expect(screen.getByRole('checkbox', { name: /allow column mrn/i })).toBeDisabled();
@@ -3342,6 +3352,11 @@ describe('PolicyEditorScreen', () => {
     await user.selectOptions(modeSelect, 'de_identify');
 
     expect(screen.queryByTestId('preserve-destination-notice')).not.toBeInTheDocument();
+    for (const section of [entitySection, columnSection, rowSection]) {
+      expect(section).not.toHaveClass('opacity-85');
+      expect(section).not.toHaveClass('border-dashed');
+      expect(section).toHaveClass('border-slate-200', 'bg-white');
+    }
     expect(entityTypeInput).not.toBeDisabled();
     expect(entityTypeInput.value).toBe(initialEntityType);
     expect(mrnActionSelect).not.toBeDisabled();
@@ -3607,6 +3622,7 @@ describe('PolicyEditorScreen', () => {
       not_sensitive_pct: 25,
       total_recommendations: 1,
       tables: [],
+      columns: [],
       recommendation_groups: [],
     });
 
@@ -3820,6 +3836,7 @@ describe('PolicyEditorScreen', () => {
       not_sensitive_pct: 0,
       total_recommendations: 0,
       tables: [],
+      columns: [],
       recommendation_groups: [],
     });
 
@@ -4204,5 +4221,269 @@ describe('PolicyEditorScreen', () => {
     });
     expect(subsetEstimatePosts).toHaveLength(1);
     expect(subsetEstimatePosts[0]?.snapshot_id).toBe(expectedSnapshotId);
+  });
+
+  it('renders distinct severity icons, visible labels, sr-only context, and wrapping layout for sidebar drift badges', () => {
+    const breakingKey = 'dbo.PatientsWithVeryLongClinicalTableName';
+    const nonBreakingKey = 'dbo.Encounters';
+    const pluralBreakingKey = 'dbo.LabResults';
+
+    render(
+      <PolicyTableSidebarList
+        filteredTableKeys={[breakingKey, nonBreakingKey, pluralBreakingKey]}
+        tableSearch=""
+        atRiskOnly={false}
+        includedTableModeByKey={
+          new Map([
+            [breakingKey, 'truncate'],
+            [nonBreakingKey, 'de_identify'],
+            [pluralBreakingKey, 'de_identify'],
+          ])
+        }
+        unresolvedDriftSummaryByTable={
+          new Map([
+            [breakingKey, { count: 1, hasBreaking: true }],
+            [nonBreakingKey, { count: 2, hasBreaking: false }],
+            [pluralBreakingKey, { count: 3, hasBreaking: true }],
+          ])
+        }
+        tablePrivacyByRef={
+          new Map([
+            [breakingKey, { atRisk: 2, atRiskColumns: new Set(['col_a', 'col_b']) }],
+            [nonBreakingKey, { atRisk: 0, atRiskColumns: new Set() }],
+            [pluralBreakingKey, { atRisk: 0, atRiskColumns: new Set() }],
+          ])
+        }
+        activeTableKey={breakingKey}
+        editable
+        onToggleTable={vi.fn()}
+        onSelectTable={vi.fn()}
+      />,
+    );
+
+    // Breaking singular drift row (combined with Truncate and at-risk badges)
+    const breakingBadge = screen.getByTestId(`table-drift-badge-${breakingKey}`);
+    expect(breakingBadge).toHaveAttribute('title', '1 unresolved schema change (breaking)');
+    expect(breakingBadge).toHaveClass('border-rose-200', 'bg-rose-100', 'text-rose-800');
+
+    const breakingIcon = breakingBadge.querySelector('svg');
+    expect(breakingIcon).not.toBeNull();
+    expect(breakingIcon).toHaveAttribute('aria-hidden', 'true');
+
+    const breakingVisibleLabel = within(breakingBadge).getByText('breaking');
+    expect(breakingVisibleLabel).toHaveAttribute('aria-hidden', 'true');
+
+    const breakingSrOnly = breakingBadge.querySelector('.sr-only');
+    expect(breakingSrOnly).not.toBeNull();
+    expect(breakingSrOnly).toHaveTextContent(/^unresolved schema change \(breaking\)$/);
+    expect(breakingSrOnly?.textContent).not.toMatch(/\b1\b/);
+
+    // Non-breaking plural drift row
+    const nonBreakingBadge = screen.getByTestId(`table-drift-badge-${nonBreakingKey}`);
+    expect(nonBreakingBadge).toHaveAttribute('title', '2 unresolved schema changes');
+    expect(nonBreakingBadge).toHaveClass('border-amber-200', 'bg-amber-100', 'text-amber-900');
+
+    const nonBreakingIcon = nonBreakingBadge.querySelector('svg');
+    expect(nonBreakingIcon).not.toBeNull();
+    expect(nonBreakingIcon).toHaveAttribute('aria-hidden', 'true');
+    // Breaking (AlertTriangle) and non-breaking (GitCompare) render distinct SVG icons.
+    expect(breakingIcon?.innerHTML).not.toBe(nonBreakingIcon?.innerHTML);
+
+    const nonBreakingVisibleLabel = within(nonBreakingBadge).getByText('drift');
+    expect(nonBreakingVisibleLabel).toHaveAttribute('aria-hidden', 'true');
+
+    const nonBreakingSrOnly = nonBreakingBadge.querySelector('.sr-only');
+    expect(nonBreakingSrOnly).not.toBeNull();
+    expect(nonBreakingSrOnly).toHaveTextContent(/^unresolved schema changes$/);
+    expect(nonBreakingSrOnly?.textContent).not.toMatch(/\b2\b/);
+
+    // Breaking plural drift row
+    const pluralBreakingBadge = screen.getByTestId(`table-drift-badge-${pluralBreakingKey}`);
+    expect(pluralBreakingBadge).toHaveAttribute('title', '3 unresolved schema changes (breaking)');
+    expect(pluralBreakingBadge.querySelector('.sr-only')).toHaveTextContent(
+      /^unresolved schema changes \(breaking\)$/,
+    );
+
+    // Table selection button allows wrapping when Truncate, at-risk, and drift badges appear together.
+    const breakingTableButton = screen.getByRole('button', { name: breakingKey });
+    expect(breakingTableButton).toHaveClass('min-w-0', 'wrap-break-word');
+  });
+
+  it('enforces per-row lock state in All Columns, skips preserved tables on bulk actions, and supports Hide preserved tables filter', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    await within(tableList).findByRole('checkbox', { name: /include table dbo\.Encounters/i });
+
+    // Switch dbo.Patients to preserve_destination mode.
+    const modeSelect = screen.getByRole('combobox', { name: /table mode for dbo\.patients/i });
+    await user.selectOptions(modeSelect, 'preserve_destination');
+
+    // Switch to All Columns mode.
+    await user.click(within(tableList).getByRole('button', { name: /^all columns$/i }));
+    const grid = screen.getByTestId('policy-all-columns-grid');
+
+    // Filter to patient_id across included tables (dbo.Patients is preserved, dbo.Encounters is editable).
+    const colFilter = screen.getByLabelText(/^filter columns$/i);
+    await user.click(colFilter);
+    await user.paste('mrn');
+    await user.click(screen.getByLabelText(/included tables only/i));
+
+    // Locked row dbo.Patients.mrn shows Preserved badge and disables Allow, Classification, Action, Key name, and Parameters.
+    const mrnRow = within(grid)
+      .getByRole('checkbox', { name: 'Allow column dbo.Patients.mrn' })
+      .closest('[role="row"]');
+    expect(mrnRow).not.toBeNull();
+    expect(within(mrnRow as HTMLElement).getByText('Preserved')).toBeInTheDocument();
+
+    const mrnAllow = within(grid).getByRole('checkbox', { name: 'Allow column dbo.Patients.mrn' });
+    const mrnClass = within(grid).getByLabelText('Classification for dbo.Patients.mrn');
+    const mrnAction = within(grid).getByLabelText('Action for dbo.Patients.mrn');
+    const mrnKey = within(grid).getByLabelText('Key name for dbo.Patients.mrn');
+    const mrnParams = within(grid).getByRole('button', {
+      name: /configure parameters for dbo\.patients\.mrn/i,
+    });
+    const mrnPreview = within(grid).getByRole('button', { name: 'Preview dbo.Patients.mrn' });
+
+    expect(mrnAllow).toBeDisabled();
+    expect(mrnAllow).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
+    expect(mrnClass).toBeDisabled();
+    expect(mrnClass).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
+    expect(mrnAction).toBeDisabled();
+    expect(mrnAction).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
+    expect(mrnKey).toBeDisabled();
+    expect(mrnKey).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
+    expect(mrnParams).toBeDisabled();
+    expect(mrnParams).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
+    // Preview button remains active on preserved tables.
+    expect(mrnPreview).toBeEnabled();
+
+    // Selecting only preserved row shows guardrail note and bulk Deny/Apply/Allow skip without mutating.
+    await user.click(
+      within(grid).getByRole('checkbox', { name: 'Select column dbo.Patients.mrn' }),
+    );
+    expect(screen.getByTestId('preserved-tables-guardrail-note')).toHaveTextContent(
+      /1 selected column belongs to preserved tables and will be skipped\./i,
+    );
+
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    const initialMrnAction = (mrnAction as HTMLSelectElement).value;
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk action/i), 'redact');
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+    expect(mrnAction).toHaveValue(initialMrnAction);
+
+    await user.click(within(bulkBar).getByRole('button', { name: /^deny$/i }));
+    expect(mrnAllow).toBeChecked();
+
+    await user.click(within(bulkBar).getByRole('button', { name: /^allow$/i }));
+    expect(mrnAllow).toBeChecked();
+
+    // Filter to patient_id (present in both preserved dbo.Patients and editable dbo.Encounters).
+    await user.clear(colFilter);
+    await user.click(colFilter);
+    await user.paste('patient_id');
+
+    const selectAllCb = within(grid).getByRole('checkbox', { name: /select all visible columns/i });
+    await user.click(selectAllCb);
+    expect(within(bulkBar).getByText('2 selected')).toBeInTheDocument();
+    expect(screen.getByTestId('preserved-tables-guardrail-note')).toHaveTextContent(
+      /1 selected column belongs to preserved tables and will be skipped\./i,
+    );
+
+    const patientsIdAction = within(grid).getByLabelText<HTMLSelectElement>(
+      'Action for dbo.Patients.patient_id',
+    );
+    const encountersIdAction = within(grid).getByLabelText<HTMLSelectElement>(
+      'Action for dbo.Encounters.patient_id',
+    );
+    const initialPatientsIdAction = patientsIdAction.value;
+
+    // Bulk Apply updates editable dbo.Encounters.patient_id but leaves preserved dbo.Patients.patient_id untouched.
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk action/i), 'redact');
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+    expect(patientsIdAction).toHaveValue(initialPatientsIdAction);
+    expect(encountersIdAction).toHaveValue('redact');
+
+    // Bulk Deny removes editable dbo.Encounters.patient_id while preserving dbo.Patients.patient_id.
+    await user.click(within(bulkBar).getByRole('button', { name: /^deny$/i }));
+    expect(
+      within(grid).getByRole('checkbox', { name: 'Allow column dbo.Patients.patient_id' }),
+    ).toBeChecked();
+    expect(
+      within(grid).getByRole('checkbox', { name: 'Allow column dbo.Encounters.patient_id' }),
+    ).not.toBeChecked();
+
+    // Bulk Allow re-allows editable dbo.Encounters.patient_id without mutating preserved dbo.Patients.
+    await user.click(within(bulkBar).getByRole('button', { name: /^allow$/i }));
+    expect(
+      within(grid).getByRole('checkbox', { name: 'Allow column dbo.Encounters.patient_id' }),
+    ).toBeChecked();
+    expect(patientsIdAction).toHaveValue(initialPatientsIdAction);
+
+    // Toggling Hide preserved tables filters out preserved rows and prunes them from selection.
+    const hidePreservedCb = screen.getByLabelText(/hide preserved tables/i);
+    await user.click(hidePreservedCb);
+    expect(
+      within(grid).queryByRole('checkbox', { name: 'Allow column dbo.Patients.patient_id' }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(grid).getByRole('checkbox', { name: 'Allow column dbo.Encounters.patient_id' }),
+    ).toBeInTheDocument();
+    expect(within(bulkBar).getByText('1 selected')).toBeInTheDocument();
+    expect(screen.queryByTestId('preserved-tables-guardrail-note')).not.toBeInTheDocument();
+
+    // Clear filters resets Hide preserved tables and restores preserved rows.
+    await user.click(screen.getByRole('button', { name: /^clear filters$/i }));
+    expect(hidePreservedCb).not.toBeChecked();
+    expect(
+      within(grid).getByRole('checkbox', { name: 'Allow column dbo.Patients.patient_id' }),
+    ).toBeInTheDocument();
+  });
+
+  it('displays View on conditional row overrides for preserve_destination tables and opens TransformPresetDrawer in read-only mode with lock banner', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    // Add a conditional row override on dbo.Patients first.
+    const rowRulesSection = screen.getByRole('region', { name: /^row rules$/i });
+    const ruleKindSelect = within(rowRulesSection).getByLabelText(/row rule kind/i);
+    await user.selectOptions(ruleKindSelect, 'when');
+    const predicateInput = within(rowRulesSection).getByLabelText(/row rule expression/i);
+    await user.click(predicateInput);
+    await user.paste("mrn LIKE 'VIP%'");
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
+    await user.click(within(rowRulesSection).getByRole('button', { name: /add rule/i }));
+
+    // Initially editable: button says Edit.
+    expect(
+      within(rowRulesSection).getByRole('button', { name: /^edit .* override in row rule/i }),
+    ).toBeInTheDocument();
+
+    // Switch table mode to preserve_destination.
+    const modeSelect = screen.getByRole('combobox', { name: /table mode for dbo\.patients/i });
+    await user.selectOptions(modeSelect, 'preserve_destination');
+
+    // Override button now says View instead of Edit.
+    expect(
+      within(rowRulesSection).queryByRole('button', { name: /^edit .* override in row rule/i }),
+    ).not.toBeInTheDocument();
+    const viewBtn = within(rowRulesSection).getByRole('button', {
+      name: /^view .* override in row rule/i,
+    });
+    expect(viewBtn).toHaveTextContent(/^View/);
+
+    // Clicking View opens TransformPresetDrawer in read-only mode with the preserved lock banner.
+    await user.click(viewBtn);
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByTestId('transform-preset-preserved-notice')).toHaveTextContent(
+      /rules are locked while table mode is set to preserve destination/i,
+    );
+    expect(within(dialog).getByLabelText('When condition')).toBeDisabled();
+    expect(within(dialog).getByLabelText(/workspace preset/i)).toBeDisabled();
+    expect(within(dialog).getByLabelText(/^action$/i)).toBeDisabled();
+    expect(within(dialog).queryByTestId('apply-override-button')).not.toBeInTheDocument();
   });
 });

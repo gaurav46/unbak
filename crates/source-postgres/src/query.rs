@@ -10,11 +10,11 @@
 
 use std::collections::BTreeSet;
 
-use arrow_array::builder::BooleanBuilder;
+use arrow_array::builder::{BooleanBufferBuilder, BooleanBuilder};
 use arrow_array::{Array, BooleanArray, Int16Array, Int32Array, Int64Array, RecordBatch};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Schema};
 use unbak_core::{Error as CoreError, Selection, TableId, TableMeta};
-use unbak_policy::{CompareOp, Literal, PredicateExpr, RowPredicate};
+use unbak_policy::{BoundPredicate, CompareOp, Literal, PredicateExpr, RowPredicate};
 
 use crate::error::{PgResult, PgSourceError};
 
@@ -306,6 +306,41 @@ impl ParsedPredicate {
         }
     }
 
+    /// Bind this predicate once to `schema` for repeated Arrow batch evaluation without
+    /// per-batch schema scans.
+    ///
+    /// # Errors
+    /// Returns [`PgSourceError::InvalidPredicate`] if any referenced column is missing from
+    /// `schema` or has an incompatible Arrow data type.
+    pub fn bind(&self, schema: &Schema, table: &TableId) -> PgResult<BoundParsedPredicate> {
+        let table_name = table.to_string();
+        match self {
+            Self::Include(pred) => {
+                let bound = pred
+                    .bind(schema)
+                    .map_err(|_| PgSourceError::InvalidPredicate {
+                        table: table_name,
+                        reason: "predicate binding failed against Arrow schema".to_owned(),
+                    })?;
+                Ok(BoundParsedPredicate::Include(bound))
+            }
+            Self::ExcludeConjunction(preds) => {
+                let mut bound = Vec::with_capacity(preds.len());
+                for pred in preds {
+                    bound.push(
+                        pred.bind(schema)
+                            .map_err(|_| PgSourceError::InvalidPredicate {
+                                table: table_name.clone(),
+                                reason: "exclude predicate binding failed against Arrow schema"
+                                    .to_owned(),
+                            })?,
+                    );
+                }
+                Ok(BoundParsedPredicate::ExcludeConjunction(bound))
+            }
+        }
+    }
+
     /// Evaluate this predicate over `batch`, returning a non-null [`BooleanArray`] keep mask.
     ///
     /// # Errors
@@ -322,7 +357,9 @@ impl ParsedPredicate {
             }
             Self::ExcludeConjunction(preds) => {
                 let n = batch.num_rows();
-                let mut keep = vec![true; n];
+                let mut keep_builder = BooleanBufferBuilder::new(n);
+                keep_builder.append_n(n, true);
+                let mut keep = keep_builder.finish();
                 for pred in preds {
                     let excluded =
                         pred.evaluate_mask(batch)
@@ -331,13 +368,55 @@ impl ParsedPredicate {
                                 reason: "exclude predicate evaluation failed on Arrow batch"
                                     .to_owned(),
                             })?;
-                    for (slot, i) in keep.iter_mut().zip(0..n) {
-                        if excluded.value(i) {
-                            *slot = false;
-                        }
-                    }
+                    keep = &keep & &(!excluded.values());
                 }
-                Ok(BooleanArray::from(keep))
+                Ok(BooleanArray::new(keep, None))
+            }
+        }
+    }
+}
+
+/// Schema-bound representation of [`ParsedPredicate`] for zero-scan Arrow batch filtering.
+#[derive(Debug, Clone)]
+pub enum BoundParsedPredicate {
+    /// Bound direct row predicate (`keep` when predicate evaluates to `TRUE`).
+    Include(BoundPredicate),
+    /// Bound exclusion conjunction (`keep` when none of the exclusion clauses match).
+    ExcludeConjunction(Vec<BoundPredicate>),
+}
+
+impl BoundParsedPredicate {
+    /// Evaluate this schema-bound predicate over `batch`, returning a non-null [`BooleanArray`]
+    /// keep mask.
+    ///
+    /// # Errors
+    /// Returns [`PgSourceError::InvalidPredicate`] if evaluation fails on `batch`.
+    pub fn evaluate_mask(&self, batch: &RecordBatch, table: &TableId) -> PgResult<BooleanArray> {
+        let table_name = table.to_string();
+        match self {
+            Self::Include(pred) => {
+                pred.evaluate_mask(batch)
+                    .map_err(|_| PgSourceError::InvalidPredicate {
+                        table: table_name,
+                        reason: "predicate evaluation failed on Arrow batch".to_owned(),
+                    })
+            }
+            Self::ExcludeConjunction(preds) => {
+                let n = batch.num_rows();
+                let mut keep_builder = BooleanBufferBuilder::new(n);
+                keep_builder.append_n(n, true);
+                let mut keep = keep_builder.finish();
+                for pred in preds {
+                    let excluded =
+                        pred.evaluate_mask(batch)
+                            .map_err(|_| PgSourceError::InvalidPredicate {
+                                table: table_name.clone(),
+                                reason: "exclude predicate evaluation failed on Arrow batch"
+                                    .to_owned(),
+                            })?;
+                    keep = &keep & &(!excluded.values());
+                }
+                Ok(BooleanArray::new(keep, None))
             }
         }
     }
@@ -1061,5 +1140,68 @@ mod tests {
 
         // Direct check of matches_keyword_and near end of string.
         assert!(!matches_keyword_and("AN", 0));
+    }
+
+    #[test]
+    fn bound_parsed_predicate_matches_unbound_across_batches_and_errors() {
+        use std::sync::Arc;
+
+        use arrow_schema::Field;
+
+        let table = sample_table();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("patient_id", DataType::Int32, false),
+            Field::new("zip_code", DataType::Utf8, true),
+            Field::new("notes", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(arrow_array::StringArray::from(vec![
+                    Some("10001"),
+                    Some("94107"),
+                    None,
+                    Some("10001"),
+                ])),
+                Arc::new(arrow_array::StringArray::from(vec![
+                    Some("ok"),
+                    Some("drop"),
+                    Some("ok"),
+                    None,
+                ])),
+            ],
+        )
+        .expect("batch");
+
+        let include =
+            ParsedPredicate::parse("patient_id >= 2 AND zip_code = '10001'", &table).expect("inc");
+        let bound_include = include.bind(schema.as_ref(), &table.id).expect("bind inc");
+        assert_eq!(
+            bound_include
+                .evaluate_mask(&batch, &table.id)
+                .expect("bound mask"),
+            include
+                .evaluate_mask(&batch, &table.id)
+                .expect("unbound mask")
+        );
+
+        let excl = ParsedPredicate::parse(
+            "NOT COALESCE((notes = 'drop'), FALSE) AND NOT COALESCE((patient_id = 1), FALSE)",
+            &table,
+        )
+        .expect("excl");
+        let bound_excl = excl.bind(schema.as_ref(), &table.id).expect("bind excl");
+        assert_eq!(
+            bound_excl
+                .evaluate_mask(&batch, &table.id)
+                .expect("bound excl mask"),
+            excl.evaluate_mask(&batch, &table.id)
+                .expect("unbound excl mask")
+        );
+
+        let missing_schema = Schema::new(vec![Field::new("other", DataType::Int32, false)]);
+        assert!(include.bind(&missing_schema, &table.id).is_err());
+        assert!(excl.bind(&missing_schema, &table.id).is_err());
     }
 }

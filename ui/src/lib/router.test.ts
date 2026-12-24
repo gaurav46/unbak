@@ -38,6 +38,20 @@ describe('router', () => {
     expect(isScreenId('unknown')).toBe(false);
 
     expect(parseRoute('/connections', '')).toEqual({ screen: 'connections', params: {} });
+    const sinkRoute = parseRoute('/connections', '?sinkId=sink-2&ignored=1');
+    expect(sinkRoute).toEqual({
+      screen: 'connections',
+      params: { sinkId: 'sink-2' },
+    });
+    expect(serializeRoute(sinkRoute)).toBe('/connections?sinkId=sink-2');
+    expect(parseRoute('/connections', `?sinkId=${'a'.repeat(257)}`)).toEqual({
+      screen: 'connections',
+      params: {},
+    });
+    expect(parseRoute('/connections', '?sinkId=bad%0Aid')).toEqual({
+      screen: 'connections',
+      params: {},
+    });
     expect(parseRoute('/', '')).toEqual({ screen: 'connections', params: {} });
     expect(parseRoute('/', '', 'security')).toEqual({ screen: 'security', params: {} });
     expect(parseRoute('/', '?ignored=1', 'account')).toEqual({ screen: 'account', params: {} });

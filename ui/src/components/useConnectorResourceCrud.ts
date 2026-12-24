@@ -495,12 +495,14 @@ export function useConnectorResourceCrud<
   const setAddSecretId = (secretId: string) => {
     setAddForm((prev) => ({ ...prev, secretId }));
     setAddError(null);
+    setAddFieldErrors({});
     setAddProbe(null);
   };
 
   const setEditSecretId = (secretId: string) => {
     setEditForm((prev) => ({ ...prev, secretId }));
     setEditError(null);
+    setEditFieldErrors({});
     setEditProbe(null);
   };
 

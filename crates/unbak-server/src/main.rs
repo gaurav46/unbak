@@ -413,8 +413,10 @@ where
         );
     }
 
-    let events = EventHub::new().with_shutdown_token(shutdown);
     let store_dyn: Arc<dyn MetadataStore> = store;
+    let events = EventHub::new()
+        .with_shutdown_token(shutdown)
+        .with_notification_filter(store_dyn.subscribe_notification_routing().filter());
     let probe_policy = ProbePolicy {
         allow_private_networks: args.probe_allow_private_networks,
         allow_loopback: args.probe_allow_loopback,

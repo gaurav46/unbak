@@ -35,11 +35,9 @@ import {
   Users,
   XCircle,
 } from 'lucide-react';
-import { useVirtualizer } from '@tanstack/react-virtual';
 import { errorMessage } from '../api/client';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
-import { observeElementRectWithFallback } from '../lib/virtualizer';
 import {
   latestSnapshot,
   useArchivePolicy,
@@ -122,10 +120,15 @@ import { ScrollableRegion } from '../components/ScrollableRegion';
 import { StageHandoffBar } from '../components/StageHandoffBar';
 import { PolicyStateBadge } from '../components/StatusBadge';
 import { SubsettingPanel } from '../components/SubsettingPanel';
+import { VirtualizedList, type VirtualizedListHandle } from '../components/VirtualizedList';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useCurrentUser, useSession } from '../context/SessionContext';
-import { triggerBlobDownload } from '../lib/export';
+import {
+  formatPrivacyReportCsv,
+  formatPrivacyReportJson,
+  triggerBlobDownload,
+} from '../lib/export';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
 import { pipelineHandoff } from '../lib/pipelineHandoff';
 import { formatNumber, formatTimestamp } from '../lib/format';
@@ -773,6 +776,15 @@ function CreatePolicyForm({
 const TABLE_SIDEBAR_ROW_ESTIMATE_PX = 36;
 const TABLE_SIDEBAR_ROW_GAP_PX = 4;
 const TABLE_SIDEBAR_INITIAL_RECT = { width: 320, height: 480 } as const;
+const TABLE_SIDEBAR_ITEM_CLASS_NAME =
+  'flex items-center gap-2 rounded-md px-2 py-1 hover:bg-slate-50';
+
+const getTableSidebarItemKey = (key: string): string => key;
+
+const measureTableSidebarRow = (element: HTMLLIElement): number => {
+  const height = element.getBoundingClientRect().height;
+  return height > 0 ? height : TABLE_SIDEBAR_ROW_ESTIMATE_PX;
+};
 
 interface TableDriftSummary {
   count: number;
@@ -786,8 +798,6 @@ interface TablePrivacySummary {
 
 interface PolicyTableSidebarRowProps {
   tableKey: string;
-  rowIndex: number;
-  start: number;
   included: boolean;
   isTruncate: boolean;
   isPreserved: boolean;
@@ -798,13 +808,10 @@ interface PolicyTableSidebarRowProps {
   editable: boolean;
   onToggleTable: (key: string, include: boolean) => void;
   onSelectTable: (key: string) => void;
-  measureRef: (node: HTMLLIElement | null) => void;
 }
 
 const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
   tableKey: key,
-  rowIndex,
-  start,
   included,
   isTruncate,
   isPreserved,
@@ -815,21 +822,16 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
   editable,
   onToggleTable,
   onSelectTable,
-  measureRef,
 }: PolicyTableSidebarRowProps) {
+  const driftSuffix =
+    driftCount > 0
+      ? `unresolved schema ${driftCount === 1 ? 'change' : 'changes'}${
+          hasBreakingDrift ? ' (breaking)' : ''
+        }`
+      : '';
+
   return (
-    <li
-      ref={measureRef}
-      data-index={rowIndex}
-      style={{
-        position: 'absolute',
-        top: 0,
-        left: 0,
-        width: '100%',
-        transform: `translateY(${start}px)`,
-      }}
-      className="flex items-center gap-2 rounded-md px-2 py-1 hover:bg-slate-50"
-    >
+    <>
       <Checkbox
         aria-label={`Include table ${key}`}
         checked={included}
@@ -840,7 +842,7 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
         type="button"
         aria-pressed={isActiveTable}
         onClick={() => onSelectTable(key)}
-        className={`flex-1 text-left font-mono text-xs ${
+        className={`min-w-0 flex-1 wrap-break-word text-left font-mono text-xs ${
           isActiveTable ? 'font-bold text-indigo-800' : 'text-slate-700'
         }`}
       >
@@ -867,15 +869,25 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
       )}
       {driftCount > 0 && (
         <span
-          title={`${driftCount} unresolved schema change(s)`}
-          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
-            hasBreakingDrift ? 'bg-rose-100 text-rose-800' : 'bg-amber-100 text-amber-900'
+          data-testid={`table-drift-badge-${key}`}
+          title={`${driftCount} ${driftSuffix}`}
+          className={`inline-flex items-center gap-1 shrink-0 whitespace-nowrap tabular-nums rounded-full border px-1.5 py-0.5 text-[10px] font-bold ${
+            hasBreakingDrift
+              ? 'border-rose-200 bg-rose-100 text-rose-800'
+              : 'border-amber-200 bg-amber-100 text-amber-900'
           }`}
         >
-          {driftCount}
+          {hasBreakingDrift ? (
+            <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+          ) : (
+            <GitCompare className="h-3 w-3 shrink-0" aria-hidden="true" />
+          )}
+          <span>{driftCount}</span>{' '}
+          <span aria-hidden="true">{hasBreakingDrift ? 'breaking' : 'drift'}</span>{' '}
+          <span className="sr-only">{driftSuffix}</span>
         </span>
       )}
-    </li>
+    </>
   );
 });
 
@@ -906,25 +918,10 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
   onToggleTable,
   onSelectTable,
 }: PolicyTableSidebarListProps) {
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<VirtualizedListHandle | null>(null);
   const prevFilterRef = useRef({ tableSearch, atRiskOnly });
   const lastInternalSelectedKeyRef = useRef<string | null>(null);
   const lastScrolledExternalKeyRef = useRef<string | null>(null);
-
-  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
-  const rowVirtualizer = useVirtualizer({
-    count: filteredTableKeys.length,
-    getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => TABLE_SIDEBAR_ROW_ESTIMATE_PX,
-    gap: TABLE_SIDEBAR_ROW_GAP_PX,
-    overscan: 8,
-    initialRect: TABLE_SIDEBAR_INITIAL_RECT,
-    measureElement: (element) => {
-      const height = element.getBoundingClientRect().height;
-      return height > 0 ? height : TABLE_SIDEBAR_ROW_ESTIMATE_PX;
-    },
-    observeElementRect: observeElementRectWithFallback,
-  });
 
   const handleRowSelect = useCallback(
     (key: string) => {
@@ -946,11 +943,9 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
     const prev = prevFilterRef.current;
     if (prev.tableSearch !== tableSearch || prev.atRiskOnly !== atRiskOnly) {
       prevFilterRef.current = { tableSearch, atRiskOnly };
-      if (scrollContainerRef.current) {
-        rowVirtualizer.scrollToOffset(0);
-      }
+      listRef.current?.scrollToOffset(0);
     }
-  }, [tableSearch, atRiskOnly, rowVirtualizer]);
+  }, [tableSearch, atRiskOnly]);
 
   useEffect(() => {
     if (!activeTableKey) {
@@ -969,9 +964,9 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
     const idx = filteredTableKeys.indexOf(activeTableKey);
     if (idx >= 0) {
       lastScrolledExternalKeyRef.current = activeTableKey;
-      rowVirtualizer.scrollToIndex(idx, { align: 'auto' });
+      listRef.current?.scrollToIndex(idx, { align: 'auto' });
     }
-  }, [activeTableKey, filteredTableKeys, rowVirtualizer]);
+  }, [activeTableKey, filteredTableKeys]);
 
   if (filteredTableKeys.length === 0) {
     return (
@@ -981,54 +976,45 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
     );
   }
 
-  const virtualRows = rowVirtualizer.getVirtualItems();
-  const totalHeight = rowVirtualizer.getTotalSize();
-
   return (
-    <ScrollableRegion
-      ref={scrollContainerRef}
+    <VirtualizedList
+      ref={listRef}
+      items={filteredTableKeys}
+      estimateSize={TABLE_SIDEBAR_ROW_ESTIMATE_PX}
+      gap={TABLE_SIDEBAR_ROW_GAP_PX}
+      overscan={8}
+      initialRect={TABLE_SIDEBAR_INITIAL_RECT}
+      measureElement={measureTableSidebarRow}
+      getItemKey={getTableSidebarItemKey}
       axis="y"
       ariaLabel="Filtered tables"
       className="max-h-[480px] p-2"
-    >
-      <ul
-        style={{
-          height: `${totalHeight}px`,
-          position: 'relative',
-        }}
-      >
-        {virtualRows.map((virtualRow) => {
-          const key = filteredTableKeys[virtualRow.index];
-          if (key === undefined) return null;
-          const tableMode = includedTableModeByKey.get(key);
-          const included = tableMode !== undefined;
-          const isTruncate = tableMode === 'truncate';
-          const isPreserved = tableMode === 'preserve_destination';
-          const driftSummary = unresolvedDriftSummaryByTable.get(key);
-          const atRiskCount = tablePrivacyByRef.get(key)?.atRisk ?? 0;
-          const isActiveTable = activeTableKey === key;
-          return (
-            <PolicyTableSidebarRow
-              key={key}
-              tableKey={key}
-              rowIndex={virtualRow.index}
-              start={virtualRow.start}
-              included={included}
-              isTruncate={isTruncate}
-              isPreserved={isPreserved}
-              atRiskCount={atRiskCount}
-              driftCount={driftSummary?.count ?? 0}
-              hasBreakingDrift={driftSummary?.hasBreaking ?? false}
-              isActiveTable={isActiveTable}
-              editable={editable}
-              onToggleTable={handleRowToggle}
-              onSelectTable={handleRowSelect}
-              measureRef={rowVirtualizer.measureElement}
-            />
-          );
-        })}
-      </ul>
-    </ScrollableRegion>
+      itemClassName={TABLE_SIDEBAR_ITEM_CLASS_NAME}
+      renderItem={(key) => {
+        const tableMode = includedTableModeByKey.get(key);
+        const included = tableMode !== undefined;
+        const isTruncate = tableMode === 'truncate';
+        const isPreserved = tableMode === 'preserve_destination';
+        const driftSummary = unresolvedDriftSummaryByTable.get(key);
+        const atRiskCount = tablePrivacyByRef.get(key)?.atRisk ?? 0;
+        const isActiveTable = activeTableKey === key;
+        return (
+          <PolicyTableSidebarRow
+            tableKey={key}
+            included={included}
+            isTruncate={isTruncate}
+            isPreserved={isPreserved}
+            atRiskCount={atRiskCount}
+            driftCount={driftSummary?.count ?? 0}
+            hasBreakingDrift={driftSummary?.hasBreaking ?? false}
+            isActiveTable={isActiveTable}
+            editable={editable}
+            onToggleTable={handleRowToggle}
+            onSelectTable={handleRowSelect}
+          />
+        );
+      }}
+    />
   );
 });
 
@@ -3139,6 +3125,42 @@ function PolicyVersionEditor({
         atRiskOnly={atRiskOnly}
         onToggleAtRiskOnly={() => setAtRiskOnly((v) => !v)}
         onOpenRecommendations={openRecommendationsDrawer}
+        onExportCsv={() => {
+          if (!privacySummary) return;
+          const isDraftSummary = !isViewingHistory && dirty;
+          const versionLabel = isDraftSummary
+            ? viewedVersionNumber > 0
+              ? `v${viewedVersionNumber}-draft`
+              : 'draft'
+            : `v${viewedVersionNumber}`;
+          triggerBlobDownload(
+            formatPrivacyReportCsv(privacySummary, {
+              policyName: policy.name,
+              versionLabel,
+              isDraft: isDraftSummary,
+            }),
+            `privacy-report-${policy.id.slice(0, 8)}-${versionLabel}.csv`,
+            'text/csv; charset=utf-8',
+          );
+        }}
+        onExportJson={() => {
+          if (!privacySummary) return;
+          const isDraftSummary = !isViewingHistory && dirty;
+          const versionLabel = isDraftSummary
+            ? viewedVersionNumber > 0
+              ? `v${viewedVersionNumber}-draft`
+              : 'draft'
+            : `v${viewedVersionNumber}`;
+          triggerBlobDownload(
+            formatPrivacyReportJson(privacySummary, {
+              policyName: policy.name,
+              versionLabel,
+              isDraft: isDraftSummary,
+            }),
+            `privacy-report-${policy.id.slice(0, 8)}-${versionLabel}.json`,
+            'application/json; charset=utf-8',
+          );
+        }}
         canAuthor={canAuthor}
       />
 
@@ -3350,14 +3372,15 @@ function PolicyVersionEditor({
           tableRule={paramRule}
           columnRule={activeParamColumn}
           presets={transformPresets}
-          editable={editable}
+          editable={editable && paramRule.mode !== 'preserve_destination'}
           canAuthor={canAuthor}
           canPreview={canPreview}
           onUpdateColumn={(patch) => {
+            if (!editable || paramRule.mode === 'preserve_destination') return;
             const targetTableKey = tableKey(paramRule);
             update((tables) =>
               tables.map((t) =>
-                tableKey(t) === targetTableKey
+                tableKey(t) === targetTableKey && t.mode !== 'preserve_destination'
                   ? {
                       ...t,
                       columns: t.columns.map((c) =>
@@ -3386,7 +3409,7 @@ function PolicyVersionEditor({
             tableRule={overrideRule}
             columnRule={activeOverrideColumn}
             presets={transformPresets}
-            editable={editable}
+            editable={editable && overrideRule.mode !== 'preserve_destination'}
             canAuthor={canAuthor}
             canPreview={canPreview}
             onUpdateColumn={() => {
@@ -3400,13 +3423,16 @@ function PolicyVersionEditor({
                 (col) => col !== overrideTarget.column,
               ),
               onApply: (nextPredicate: string, nextOverride: RowColumnOverrideSpec) => {
+                if (!editable || overrideRule.mode === 'preserve_destination') return;
                 const targetTableKey = tableKey(overrideRule);
                 const targetRowIdx = overrideTarget.rowRuleIndex;
                 const targetCol = overrideTarget.column;
                 const compacted: RowColumnOverride = compactRowOverride(nextOverride);
                 update((tables) =>
                   tables.map((t) => {
-                    if (tableKey(t) !== targetTableKey) return t;
+                    if (tableKey(t) !== targetTableKey || t.mode === 'preserve_destination') {
+                      return t;
+                    }
                     const nextRows = (t.rows ?? []).map((rr, i) => {
                       if (i !== targetRowIdx) return rr;
                       return {
@@ -3504,6 +3530,7 @@ interface CrossTableColumnRow extends ColumnRowView {
   rowKey: string;
   tableKey: string;
   tableIncluded: boolean;
+  tablePreserved: boolean;
   drift: SchemaChange | undefined;
 }
 
@@ -4026,6 +4053,11 @@ function TableRuleEditor({
   const isRowSelected = (name: string) => visibleNameSet.has(name) && selectedColumns.has(name);
   const isPreserved = rule.mode === 'preserve_destination';
   const rulesEditable = editable && !isPreserved;
+  const sectionSurfaceClass = isPreserved
+    ? 'border-dashed border-slate-300 bg-slate-50'
+    : 'border-slate-200 bg-white';
+  const preservedLockBadgeClass =
+    'inline-flex items-center gap-1 rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700';
 
   return (
     <>
@@ -4074,9 +4106,7 @@ function TableRuleEditor({
 
       <section
         aria-labelledby="entity-binding-heading"
-        className={`rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-2 ${
-          isPreserved ? 'opacity-85' : ''
-        }`}
+        className={`rounded-xl border p-4 shadow-xs space-y-2 ${sectionSurfaceClass}`}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 id="entity-binding-heading" className="flex items-center gap-2 text-sm font-semibold">
@@ -4084,7 +4114,7 @@ function TableRuleEditor({
             Entity binding · {tableKey(rule)}
           </h3>
           {isPreserved && (
-            <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700">
+            <span className={preservedLockBadgeClass}>
               <Lock className="h-3 w-3" aria-hidden="true" />
               Locked in Preserve destination mode
             </span>
@@ -4120,9 +4150,7 @@ function TableRuleEditor({
 
       <section
         aria-labelledby="column-rules-heading"
-        className={`rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden ${
-          isPreserved ? 'opacity-85' : ''
-        }`}
+        className={`rounded-xl border shadow-xs overflow-hidden ${sectionSurfaceClass}`}
       >
         {unresolvedChanges.length > 0 && (
           <div
@@ -4153,7 +4181,7 @@ function TableRuleEditor({
                 {formatNumber(rows.length)} allowed)
               </h3>
               {isPreserved && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700">
+                <span className={preservedLockBadgeClass}>
                   <Lock className="h-3 w-3" aria-hidden="true" />
                   Read-only
                 </span>
@@ -4166,7 +4194,7 @@ function TableRuleEditor({
           </div>
 
           {isPreserved && (
-            <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+            <div className="flex items-center gap-2 rounded-lg border border-slate-300 bg-slate-100 px-3 py-2 text-xs text-slate-700">
               <Info className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
               <span>
                 Saved column rules are preserved and locked while table mode is set to Preserve
@@ -4295,6 +4323,7 @@ function TableRuleEditor({
               rule: col,
               drift: driftByColumn.get(name.toLowerCase()),
               tableIncluded: true,
+              tablePreserved: isPreserved,
               selected: isRowSelected(name),
               isPreviewing: previewColumn === name,
               isConfiguring: activeParamColumn === name,
@@ -4322,9 +4351,7 @@ function TableRuleEditor({
 
       <section
         aria-labelledby="row-rules-heading"
-        className={`rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-3 ${
-          isPreserved ? 'opacity-85' : ''
-        }`}
+        className={`rounded-xl border p-4 shadow-xs space-y-3 ${sectionSurfaceClass}`}
       >
         <div className="space-y-0.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4337,7 +4364,7 @@ function TableRuleEditor({
               </span>
             </div>
             {isPreserved && (
-              <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700">
+              <span className={preservedLockBadgeClass}>
                 <Lock className="h-3 w-3" aria-hidden="true" />
                 Read-only
               </span>
@@ -4396,7 +4423,7 @@ function TableRuleEditor({
                         {overrideEntries.map(([colName, ov]) => {
                           const isColActive =
                             isRuleActive && activeOverrideTarget?.column === colName;
-                          const actionVerb = editable ? 'Edit' : 'View';
+                          const actionVerb = rulesEditable ? 'Edit' : 'View';
                           const visibleLabel =
                             overrideEntries.length > 1 ? `${actionVerb} ${colName}` : actionVerb;
                           const spec = normalizeRowOverride(ov);
@@ -4605,6 +4632,7 @@ function buildCrossTableRows(
     const tableRule = ruleByTable.get(tKey);
     const catalog = catalogByTable.get(tKey);
     const tableIncluded = Boolean(tableRule);
+    const tablePreserved = tableRule?.mode === 'preserve_destination';
     const driftByCol = new Map<string, SchemaChange>();
     for (const change of unresolvedDriftByTable.get(tKey) ?? []) {
       if (change.column_name) {
@@ -4622,6 +4650,7 @@ function buildCrossTableRows(
         rowKey: crossTableRowKey(tKey, col.name),
         tableKey: tKey,
         tableIncluded,
+        tablePreserved,
         drift: driftByCol.get(col.name.toLowerCase()),
       });
     }
@@ -4680,6 +4709,7 @@ function AllColumnsRuleEditor({
   const [allowStateFilter, setAllowStateFilter] = useState<AllowStateFilter>('all');
   const [actionFilter, setActionFilter] = useState<ActionFilterValue>('');
   const [includedTablesOnly, setIncludedTablesOnly] = useState(false);
+  const [hidePreservedTables, setHidePreservedTables] = useState(false);
 
   const [selectedRowKeys, setSelectedRowKeys] = useState<Set<string>>(() => new Set());
   const [bulkClassification, setBulkClassification] = useState<BulkClassificationValue>(UNCHANGED);
@@ -4717,6 +4747,7 @@ function AllColumnsRuleEditor({
         includedTablesOnly,
         atRiskOnly,
         isCrossTableRowAtRisk,
+        hidePreservedTables,
       ),
     [
       rows,
@@ -4728,6 +4759,7 @@ function AllColumnsRuleEditor({
       includedTablesOnly,
       atRiskOnly,
       isCrossTableRowAtRisk,
+      hidePreservedTables,
     ],
   );
 
@@ -4739,6 +4771,10 @@ function AllColumnsRuleEditor({
   const selectedCount = visibleSelectedRows.length;
   const selectedExcludedCount = useMemo(
     () => visibleSelectedRows.filter((r) => !r.tableIncluded).length,
+    [visibleSelectedRows],
+  );
+  const selectedPreservedCount = useMemo(
+    () => visibleSelectedRows.filter((r) => r.tablePreserved).length,
     [visibleSelectedRows],
   );
   const allVisibleSelected = visible.length > 0 && selectedCount === visible.length;
@@ -4753,7 +4789,8 @@ function AllColumnsRuleEditor({
     classificationFilter !== '' ||
     allowStateFilter !== 'all' ||
     actionFilter !== '' ||
-    includedTablesOnly;
+    includedTablesOnly ||
+    hidePreservedTables;
 
   const pruneSelectionToVisible = (nextVisible: ReadonlySet<string>) => {
     setSelectedRowKeys((prev) => {
@@ -4775,6 +4812,7 @@ function AllColumnsRuleEditor({
     nextAllow: AllowStateFilter,
     nextAct: ActionFilterValue,
     nextIncludedOnly: boolean,
+    nextHidePreserved: boolean,
   ) => {
     if (selectedRowKeys.size === 0) return;
     const nextVisible = new Set(
@@ -4788,6 +4826,7 @@ function AllColumnsRuleEditor({
         nextIncludedOnly,
         atRiskOnly,
         isCrossTableRowAtRisk,
+        nextHidePreserved,
       ).map((r) => r.rowKey),
     );
     pruneSelectionToVisible(nextVisible);
@@ -4812,6 +4851,7 @@ function AllColumnsRuleEditor({
         includedTablesOnly,
         atRiskOnly,
         isCrossTableRowAtRisk,
+        hidePreservedTables,
       ).map((r) => r.rowKey),
     );
     pruneSelectionToVisible(nextVisible);
@@ -4824,6 +4864,7 @@ function AllColumnsRuleEditor({
     setAllowStateFilter('all');
     setActionFilter('');
     setIncludedTablesOnly(false);
+    setHidePreservedTables(false);
   };
 
   const toggleSelectRow = (rowKey: string) => {
@@ -4840,8 +4881,10 @@ function AllColumnsRuleEditor({
   };
 
   const setColumnForTable = (tKey: string, colName: string, next: PolicyColumnRule | null) => {
+    const targetTable = tables.find((t) => tableKey(t) === tKey);
+    if (!editable || !targetTable || targetTable.mode === 'preserve_destination') return;
     const nextTables = tables.map((t) => {
-      if (tableKey(t) !== tKey) return t;
+      if (tableKey(t) !== tKey || t.mode === 'preserve_destination') return t;
       const others = t.columns.filter((c) => c.column !== colName);
       return { ...t, columns: next ? [...others, next] : others };
     });
@@ -4849,7 +4892,7 @@ function AllColumnsRuleEditor({
     onUpdateTables(
       (currentTables) =>
         currentTables.map((t) => {
-          if (tableKey(t) !== tKey) return t;
+          if (tableKey(t) !== tKey || t.mode === 'preserve_destination') return t;
           const others = t.columns.filter((c) => c.column !== colName);
           return { ...t, columns: next ? [...others, next] : others };
         }),
@@ -4858,8 +4901,10 @@ function AllColumnsRuleEditor({
   };
 
   const patchColumnForTable = (tKey: string, colName: string, patch: Partial<PolicyColumnRule>) => {
+    const targetTable = tables.find((t) => tableKey(t) === tKey);
+    if (!editable || !targetTable || targetTable.mode === 'preserve_destination') return;
     const nextTables = tables.map((t) => {
-      if (tableKey(t) !== tKey) return t;
+      if (tableKey(t) !== tKey || t.mode === 'preserve_destination') return t;
       return {
         ...t,
         columns: t.columns.map((c) => (c.column === colName ? { ...c, ...patch } : c)),
@@ -4869,7 +4914,7 @@ function AllColumnsRuleEditor({
     onUpdateTables(
       (currentTables) =>
         currentTables.map((t) => {
-          if (tableKey(t) !== tKey) return t;
+          if (tableKey(t) !== tKey || t.mode === 'preserve_destination') return t;
           return {
             ...t,
             columns: t.columns.map((c) => (c.column === colName ? { ...c, ...patch } : c)),
@@ -4879,15 +4924,32 @@ function AllColumnsRuleEditor({
     );
   };
 
+  const formatBulkSkippedSummary = (skippedPreserved: number, skippedExcluded: number): string => {
+    const parts: string[] = [];
+    if (skippedPreserved > 0) parts.push(`${skippedPreserved} in preserved tables`);
+    if (skippedExcluded > 0) parts.push(`${skippedExcluded} in excluded tables`);
+    return parts.length > 0 ? `${parts.join(' and ')} skipped` : '';
+  };
+
   const collectBulkTargets = () => {
-    const eligible = visibleSelectedRows.filter(
-      (r) => r.tableIncluded || autoIncludeExcludedTables,
-    );
-    const skippedExcluded = visibleSelectedRows.length - eligible.length;
+    const skippedPreserved = visibleSelectedRows.filter((r) => r.tablePreserved).length;
+    const nonPreserved = visibleSelectedRows.filter((r) => !r.tablePreserved);
+    const eligible = nonPreserved.filter((r) => r.tableIncluded || autoIncludeExcludedTables);
+    const skippedExcluded = nonPreserved.length - eligible.length;
     if (eligible.length === 0) {
-      announce(
-        `Skipped ${skippedExcluded} ${skippedExcluded === 1 ? 'column' : 'columns'} in excluded tables. Enable "Auto-include excluded tables" to include them.`,
-      );
+      if (skippedPreserved > 0 && skippedExcluded > 0) {
+        announce(
+          `Skipped ${skippedPreserved} ${skippedPreserved === 1 ? 'column' : 'columns'} in preserved tables and ${skippedExcluded} in excluded tables.`,
+        );
+      } else if (skippedPreserved > 0) {
+        announce(
+          `Skipped ${skippedPreserved} ${skippedPreserved === 1 ? 'column' : 'columns'} in preserved tables. Switch table mode to De-identify to edit them.`,
+        );
+      } else {
+        announce(
+          `Skipped ${skippedExcluded} ${skippedExcluded === 1 ? 'column' : 'columns'} in excluded tables. Enable "Auto-include excluded tables" to include them.`,
+        );
+      }
       return null;
     }
 
@@ -4898,7 +4960,7 @@ function AllColumnsRuleEditor({
       targetsByTable.set(row.tableKey, list);
     }
 
-    return { eligible, skippedExcluded, targetsByTable };
+    return { eligible, skippedExcluded, skippedPreserved, targetsByTable };
   };
 
   const buildAutoIncludedTables = (
@@ -4925,7 +4987,7 @@ function AllColumnsRuleEditor({
     if (!editable || visibleSelectedRows.length === 0) return;
     const bulkTargets = collectBulkTargets();
     if (!bulkTargets) return;
-    const { eligible, skippedExcluded, targetsByTable } = bulkTargets;
+    const { eligible, skippedExcluded, skippedPreserved, targetsByTable } = bulkTargets;
 
     const buildColumnRule = (row: CrossTableColumnRow): PolicyColumnRule => {
       const label = asLabel(row.catalogLabel);
@@ -4939,6 +5001,7 @@ function AllColumnsRuleEditor({
     const mutateTables = (currentTables: PolicyTableRule[]): PolicyTableRule[] => {
       const existingByKey = new Map(currentTables.map((t) => [tableKey(t), t]));
       const nextTables: PolicyTableRule[] = currentTables.map((t) => {
+        if (t.mode === 'preserve_destination') return t;
         const tKey = tableKey(t);
         const targets = targetsByTable.get(tKey);
         if (!targets) return t;
@@ -4976,18 +5039,29 @@ function AllColumnsRuleEditor({
       onUpdateTables(mutateTables, undoMessage);
     }
 
+    const skippedSummary = formatBulkSkippedSummary(skippedPreserved, skippedExcluded);
     announce(
-      skippedExcluded > 0
-        ? `Allowed ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} (${skippedExcluded} in excluded tables skipped).`
+      skippedSummary
+        ? `Allowed ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} (${skippedSummary}).`
         : `Allowed ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} across ${targetsByTable.size} ${targetsByTable.size === 1 ? 'table' : 'tables'}.`,
     );
   };
 
   const applyBulkDeny = () => {
     if (!editable || visibleSelectedRows.length === 0) return;
+    const skippedPreserved = visibleSelectedRows.filter((r) => r.tablePreserved).length;
+    const eligibleRows = visibleSelectedRows.filter((r) => r.tableIncluded && !r.tablePreserved);
+    if (eligibleRows.length === 0) {
+      if (skippedPreserved > 0) {
+        announce(
+          `Skipped ${skippedPreserved} ${skippedPreserved === 1 ? 'column' : 'columns'} in preserved tables. Switch table mode to De-identify to edit them.`,
+        );
+      }
+      return;
+    }
+
     const targetsByTable = new Map<string, Set<string>>();
-    for (const row of visibleSelectedRows) {
-      if (!row.tableIncluded) continue;
+    for (const row of eligibleRows) {
       const set = targetsByTable.get(row.tableKey) ?? new Set<string>();
       set.add(row.name);
       targetsByTable.set(row.tableKey, set);
@@ -4995,6 +5069,7 @@ function AllColumnsRuleEditor({
 
     const mutateTables = (currentTables: PolicyTableRule[]): PolicyTableRule[] =>
       currentTables.map((t) => {
+        if (t.mode === 'preserve_destination') return t;
         const targetSet = targetsByTable.get(tableKey(t));
         if (!targetSet) return t;
         const nextCols = t.columns.filter((c) => !targetSet.has(c.column));
@@ -5016,13 +5091,15 @@ function AllColumnsRuleEditor({
       pruneSelectionForNextTables(previewNext);
       const undoMessage =
         modifiedTables.size > 1
-          ? `Denied ${formatNumber(visibleSelectedRows.length)} ${visibleSelectedRows.length === 1 ? 'column' : 'columns'} across ${formatNumber(modifiedTables.size)} tables.`
+          ? `Denied ${formatNumber(eligibleRows.length)} ${eligibleRows.length === 1 ? 'column' : 'columns'} across ${formatNumber(modifiedTables.size)} tables.`
           : null;
       onUpdateTables(mutateTables, undoMessage);
     }
 
     announce(
-      `Denied ${visibleSelectedRows.length} ${visibleSelectedRows.length === 1 ? 'column' : 'columns'}.`,
+      skippedPreserved > 0
+        ? `Denied ${eligibleRows.length} ${eligibleRows.length === 1 ? 'column' : 'columns'} (${skippedPreserved} in preserved tables skipped).`
+        : `Denied ${visibleSelectedRows.length} ${visibleSelectedRows.length === 1 ? 'column' : 'columns'}.`,
     );
   };
 
@@ -5033,7 +5110,7 @@ function AllColumnsRuleEditor({
     if (!canApplyBulkAttributes) return;
     const bulkTargets = collectBulkTargets();
     if (!bulkTargets) return;
-    const { eligible, skippedExcluded, targetsByTable } = bulkTargets;
+    const { eligible, skippedExcluded, skippedPreserved, targetsByTable } = bulkTargets;
 
     const trimmedKey = bulkKeyName.trim();
     const buildAddedColumnRule = (row: CrossTableColumnRow): PolicyColumnRule => {
@@ -5057,6 +5134,7 @@ function AllColumnsRuleEditor({
     const mutateTables = (currentTables: PolicyTableRule[]): PolicyTableRule[] => {
       const existingByKey = new Map(currentTables.map((t) => [tableKey(t), t]));
       const nextTables: PolicyTableRule[] = currentTables.map((t) => {
+        if (t.mode === 'preserve_destination') return t;
         const tKey = tableKey(t);
         const targets = targetsByTable.get(tKey);
         if (!targets) return t;
@@ -5109,9 +5187,10 @@ function AllColumnsRuleEditor({
         : null;
     onUpdateTables(mutateTables, undoMessage);
 
+    const skippedSummary = formatBulkSkippedSummary(skippedPreserved, skippedExcluded);
     announce(
-      skippedExcluded > 0
-        ? `Updated ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} (${skippedExcluded} in excluded tables skipped).`
+      skippedSummary
+        ? `Updated ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} (${skippedSummary}).`
         : `Updated ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} across ${affectedTableCount} ${affectedTableCount === 1 ? 'table' : 'tables'}.`,
     );
   };
@@ -5162,6 +5241,7 @@ function AllColumnsRuleEditor({
                     allowStateFilter,
                     actionFilter,
                     includedTablesOnly,
+                    hidePreservedTables,
                   );
                 }}
                 placeholder="Filter columns…"
@@ -5181,6 +5261,7 @@ function AllColumnsRuleEditor({
                     allowStateFilter,
                     actionFilter,
                     includedTablesOnly,
+                    hidePreservedTables,
                   );
                 }}
                 placeholder="Filter tables…"
@@ -5198,6 +5279,7 @@ function AllColumnsRuleEditor({
               allowStateFilter,
               actionFilter,
               includedTablesOnly,
+              hidePreservedTables,
             );
           }}
           allowStateFilter={allowStateFilter}
@@ -5210,6 +5292,7 @@ function AllColumnsRuleEditor({
               next,
               actionFilter,
               includedTablesOnly,
+              hidePreservedTables,
             );
           }}
           actionFilter={actionFilter}
@@ -5222,27 +5305,50 @@ function AllColumnsRuleEditor({
               allowStateFilter,
               next,
               includedTablesOnly,
+              hidePreservedTables,
             );
           }}
           afterSelectsControls={
-            <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer whitespace-nowrap">
-              <Checkbox
-                checked={includedTablesOnly}
-                onChange={(e) => {
-                  const next = e.target.checked;
-                  setIncludedTablesOnly(next);
-                  pruneSelectionForFilters(
-                    filter,
-                    tableFilter,
-                    classificationFilter,
-                    allowStateFilter,
-                    actionFilter,
-                    next,
-                  );
-                }}
-              />
-              Included tables only
-            </label>
+            <>
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer whitespace-nowrap">
+                <Checkbox
+                  checked={includedTablesOnly}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setIncludedTablesOnly(next);
+                    pruneSelectionForFilters(
+                      filter,
+                      tableFilter,
+                      classificationFilter,
+                      allowStateFilter,
+                      actionFilter,
+                      next,
+                      hidePreservedTables,
+                    );
+                  }}
+                />
+                Included tables only
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer whitespace-nowrap">
+                <Checkbox
+                  checked={hidePreservedTables}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setHidePreservedTables(next);
+                    pruneSelectionForFilters(
+                      filter,
+                      tableFilter,
+                      classificationFilter,
+                      allowStateFilter,
+                      actionFilter,
+                      includedTablesOnly,
+                      next,
+                    );
+                  }}
+                />
+                Hide preserved tables
+              </label>
+            </>
           }
           hasActiveFilters={hasActiveFilters}
           onClearFilters={clearFilters}
@@ -5303,6 +5409,19 @@ function AllColumnsRuleEditor({
             and will be skipped unless &ldquo;Auto-include excluded tables&rdquo; is enabled.
           </p>
         )}
+        {selectedPreservedCount > 0 && (
+          <p
+            className="flex items-center gap-1.5 rounded-md border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] font-medium text-amber-900"
+            data-testid="preserved-tables-guardrail-note"
+          >
+            <Lock className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+            <span>
+              {formatNumber(selectedPreservedCount)} selected{' '}
+              {selectedPreservedCount === 1 ? 'column belongs' : 'columns belong'} to preserved
+              tables and will be skipped.
+            </span>
+          </p>
+        )}
       </div>
 
       {/* Virtualized cross-table column grid */}
@@ -5321,6 +5440,7 @@ function AllColumnsRuleEditor({
             rowKey,
             tableKey: tKey,
             tableIncluded,
+            tablePreserved,
             name,
             catalogLabel,
             rule: col,
@@ -5335,12 +5455,15 @@ function AllColumnsRuleEditor({
             rule: col,
             drift,
             tableIncluded,
+            tablePreserved,
             selected: isRowSelected(rowKey),
             isPreviewing: previewTarget?.tableKey === tKey && previewTarget?.column === name,
             isConfiguring: paramTarget?.tableKey === tKey && paramTarget?.column === name,
             allowDisabledTitle: !tableIncluded
               ? `${tKey} is excluded from the policy allow-list. Include the table in the sidebar or use bulk auto-include.`
-              : undefined,
+              : tablePreserved
+                ? `${tKey} is in Preserve destination mode. Saved column rules are read-only until you switch table mode.`
+                : undefined,
           };
         }}
         allVisibleSelected={allVisibleSelected}
