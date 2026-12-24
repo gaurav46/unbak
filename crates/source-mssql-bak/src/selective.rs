@@ -17,6 +17,7 @@ use crate::error::{BakError, BakResult};
 use crate::page::{PAGE_SIZE, Page, PageType};
 use crate::reader::BakReadAt;
 use crate::xpress::XpressHuffmanDecoder;
+use crate::zstd_codec::ZstdChunkDecoder;
 
 /// Number of 8 KiB SQL Server database pages in one uniform extent.
 pub const PAGES_PER_EXTENT: i32 = 8;
@@ -837,6 +838,97 @@ impl SelectedChunksPlan {
     }
 }
 
+/// Reusable decoders and `ByteBudget`-accounted scratch buffers for selective `MSSQLBAK` v2
+/// chunk decompression across streaming windows.
+///
+/// Fields are ordered so `comp_scratch` and `uncomp_scratch` drop before `scratch_permit` is
+/// released back to `ByteBudget`.
+pub(crate) struct SelectiveDecompressScratch {
+    comp_scratch: Vec<u8>,
+    uncomp_scratch: Vec<u8>,
+    xpress_decoder: XpressHuffmanDecoder,
+    zstd_decoder: Option<ZstdChunkDecoder>,
+    scratch_permit: Option<BudgetPermit>,
+}
+
+impl SelectiveDecompressScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            comp_scratch: Vec::new(),
+            uncomp_scratch: Vec::new(),
+            xpress_decoder: XpressHuffmanDecoder::new(),
+            zstd_decoder: None,
+            scratch_permit: None,
+        }
+    }
+
+    /// Release both scratch buffers and any retained `ByteBudget` scratch permit while keeping
+    /// the XPRESS and ZSTD decoders warm for subsequent windows.
+    pub(crate) fn release_scratch_buffers(&mut self) {
+        self.comp_scratch = Vec::new();
+        self.uncomp_scratch = Vec::new();
+        self.scratch_permit = None;
+    }
+
+    /// Ensure both scratch buffers have at least the requested capacities without shrinking
+    /// existing heap allocations, clearing any prior window bytes.
+    pub(crate) fn ensure_capacity(&mut self, comp_bytes: usize, uncomp_bytes: usize) {
+        self.comp_scratch.clear();
+        if self.comp_scratch.capacity() < comp_bytes {
+            self.comp_scratch.reserve_exact(comp_bytes);
+        }
+        self.uncomp_scratch.clear();
+        if self.uncomp_scratch.capacity() < uncomp_bytes {
+            self.uncomp_scratch.reserve_exact(uncomp_bytes);
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn comp_scratch_capacity(&self) -> usize {
+        self.comp_scratch.capacity()
+    }
+
+    #[must_use]
+    pub(crate) fn uncomp_scratch_capacity(&self) -> usize {
+        self.uncomp_scratch.capacity()
+    }
+
+    #[must_use]
+    pub(crate) fn scratch_capacity_bytes(&self) -> usize {
+        self.comp_scratch
+            .capacity()
+            .saturating_add(self.uncomp_scratch.capacity())
+    }
+
+    #[must_use]
+    pub(crate) fn permit_bytes(&self) -> usize {
+        self.scratch_permit.as_ref().map_or(0, BudgetPermit::bytes)
+    }
+
+    pub(crate) fn take_scratch_permit(&mut self) -> Option<BudgetPermit> {
+        self.scratch_permit.take()
+    }
+
+    pub(crate) fn set_scratch_permit(&mut self, permit: BudgetPermit) {
+        self.scratch_permit = Some(permit);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn comp_scratch_ptr(&self) -> *const u8 {
+        self.comp_scratch.as_ptr()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uncomp_scratch_ptr(&self) -> *const u8 {
+        self.uncomp_scratch.as_ptr()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_zstd_decoder(&self) -> bool {
+        self.zstd_decoder.is_some()
+    }
+}
+
 /// Compute the deduplicated contiguous chunk runs and exact `ByteBudget` requirements for
 /// `chunk_indices` without performing any I/O.
 pub(crate) fn plan_selected_chunks(
@@ -844,14 +936,8 @@ pub(crate) fn plan_selected_chunks(
     chunk_indices: &[usize],
     max_output_bytes: usize,
     budget_capacity: Option<usize>,
+    total_compressed_bytes: u64,
 ) -> BakResult<SelectedChunksPlan> {
-    let total_compressed_bytes: u64 = container
-        .chunks
-        .iter()
-        .filter(|c| c.kind != ChunkKind::Sfmb)
-        .map(|c| u64::try_from(c.payload_len).unwrap_or(0))
-        .fold(0u64, u64::saturating_add);
-
     let mut unique: Vec<usize> = chunk_indices.to_vec();
     unique.sort_unstable();
     unique.dedup();
@@ -944,6 +1030,7 @@ pub(crate) fn decompress_selected_chunks_with_permit<R: BakReadAt + ?Sized>(
     reader: &R,
     container: &BakContainer,
     plan: &SelectedChunksPlan,
+    scratch: &mut SelectiveDecompressScratch,
     mut permit: Option<&mut BudgetPermit>,
     cancel: Option<&CancellationToken>,
 ) -> BakResult<(Vec<DecompressedChunkRun>, SelectiveReadStats)> {
@@ -959,10 +1046,7 @@ pub(crate) fn decompress_selected_chunks_with_permit<R: BakReadAt + ?Sized>(
         ));
     }
 
-    let mut comp_scratch = Vec::with_capacity(plan.comp_scratch_bytes);
-    let mut uncomp_scratch = Vec::with_capacity(plan.max_chunk_uncomp);
-    let mut xpress_decoder = XpressHuffmanDecoder::new();
-    let mut zstd_decoder = None;
+    scratch.ensure_capacity(plan.comp_scratch_bytes, plan.max_chunk_uncomp);
     let mut out_runs = Vec::with_capacity(plan.runs.len());
     let mut compressed_bytes_read = 0u64;
 
@@ -1005,10 +1089,10 @@ pub(crate) fn decompress_selected_chunks_with_permit<R: BakReadAt + ?Sized>(
             end,
             run_uncomp,
             plan.comp_scratch_bytes,
-            &mut xpress_decoder,
-            &mut zstd_decoder,
-            &mut comp_scratch,
-            &mut uncomp_scratch,
+            &mut scratch.xpress_decoder,
+            &mut scratch.zstd_decoder,
+            &mut scratch.comp_scratch,
+            &mut scratch.uncomp_scratch,
             &mut buf,
             cancel,
         )?;
@@ -1020,9 +1104,9 @@ pub(crate) fn decompress_selected_chunks_with_permit<R: BakReadAt + ?Sized>(
         });
     }
 
-    // Release temporary compressed read & scratch buffers before returning.
-    drop(comp_scratch);
-    drop(uncomp_scratch);
+    // Clear logical contents while retaining heap capacity for subsequent windows.
+    scratch.comp_scratch.clear();
+    scratch.uncomp_scratch.clear();
 
     let stats = SelectiveReadStats {
         total_chunks: container.chunks.len(),
@@ -1032,6 +1116,109 @@ pub(crate) fn decompress_selected_chunks_with_permit<R: BakReadAt + ?Sized>(
     };
 
     Ok((out_runs, stats))
+}
+
+/// Metrics returned by [`bench_plan_and_decompress_windows`] for multi-window selective v2
+/// planning and decompression benchmarks.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy)]
+pub struct SelectiveWindowBenchMetrics {
+    /// Total chunks planned and decompressed across all windows.
+    pub chunks_decompressed: usize,
+    /// Total compressed bytes read across all windows.
+    pub compressed_bytes_read: u64,
+    /// Last reported `total_compressed_bytes`.
+    pub total_compressed_bytes: u64,
+    /// Number of scratch buffer allocations across all windows.
+    pub scratch_allocations: usize,
+}
+
+/// Plan and decompress `windows` against `container` and `reader`, optionally repeating
+/// `shrink_steps_per_window` extra planning passes per window to model tight-budget shrinking.
+///
+/// # Errors
+/// Returns any [`BakError`] produced by selective planning or chunk decompression.
+#[cfg(any(test, feature = "test-support"))]
+pub fn bench_plan_and_decompress_windows<R: BakReadAt + ?Sized>(
+    reader: &R,
+    container: &BakContainer,
+    windows: &[Vec<usize>],
+    max_output_bytes: usize,
+    budget_capacity: Option<usize>,
+    shrink_steps_per_window: usize,
+) -> BakResult<SelectiveWindowBenchMetrics> {
+    let cached_total_compressed: u64 = container
+        .chunks
+        .iter()
+        .filter(|c| c.kind != ChunkKind::Sfmb)
+        .map(|c| u64::try_from(c.payload_len).unwrap_or(0))
+        .fold(0u64, u64::saturating_add);
+
+    let mut scratch = SelectiveDecompressScratch::new();
+    let mut prev_comp: Option<(*const u8, usize)> = None;
+    let mut prev_uncomp: Option<(*const u8, usize)> = None;
+    let mut chunks_decompressed = 0usize;
+    let mut compressed_bytes_read = 0u64;
+    let mut total_compressed_bytes = 0u64;
+    let mut scratch_allocations = 0usize;
+
+    for window in windows {
+        let mut plan = plan_selected_chunks(
+            container,
+            window,
+            max_output_bytes,
+            budget_capacity,
+            cached_total_compressed,
+        )?;
+        for step in 1..=shrink_steps_per_window {
+            let trimmed_len = window.len().saturating_sub(step).max(1);
+            if let Some(sub) = window.get(..trimmed_len) {
+                plan = plan_selected_chunks(
+                    container,
+                    sub,
+                    max_output_bytes,
+                    budget_capacity,
+                    cached_total_compressed,
+                )?;
+            }
+        }
+        let (runs, stats) = decompress_selected_chunks_with_permit(
+            reader,
+            container,
+            &plan,
+            &mut scratch,
+            None,
+            None,
+        )?;
+        std::hint::black_box(runs);
+        chunks_decompressed = chunks_decompressed.saturating_add(stats.chunks_decompressed);
+        compressed_bytes_read = compressed_bytes_read.saturating_add(stats.compressed_bytes_read);
+        total_compressed_bytes = stats.total_compressed_bytes;
+
+        let comp_state = (
+            scratch.comp_scratch.as_ptr(),
+            scratch.comp_scratch.capacity(),
+        );
+        if comp_state.1 > 0 && prev_comp != Some(comp_state) {
+            scratch_allocations += 1;
+            prev_comp = Some(comp_state);
+        }
+        let uncomp_state = (
+            scratch.uncomp_scratch.as_ptr(),
+            scratch.uncomp_scratch.capacity(),
+        );
+        if uncomp_state.1 > 0 && prev_uncomp != Some(uncomp_state) {
+            scratch_allocations += 1;
+            prev_uncomp = Some(uncomp_state);
+        }
+    }
+
+    Ok(SelectiveWindowBenchMetrics {
+        chunks_decompressed,
+        compressed_bytes_read,
+        total_compressed_bytes,
+        scratch_allocations,
+    })
 }
 
 fn merge_contiguous_chunk_runs(sorted_unique: &[usize]) -> BakResult<Vec<(usize, usize)>> {
@@ -1472,26 +1659,253 @@ mod tests {
         };
         let reader = SliceReader(&bak_bytes);
 
-        let empty_plan = plan_selected_chunks(&container, &[], 65536, None).expect("empty plan");
-        let (empty_runs, empty_st) =
-            decompress_selected_chunks_with_permit(&reader, &container, &empty_plan, None, None)
-                .expect("empty");
+        let mut scratch = SelectiveDecompressScratch::new();
+        let empty_plan =
+            plan_selected_chunks(&container, &[], 65536, None, 16384).expect("empty plan");
+        let (empty_runs, empty_st) = decompress_selected_chunks_with_permit(
+            &reader,
+            &container,
+            &empty_plan,
+            &mut scratch,
+            None,
+            None,
+        )
+        .expect("empty");
         assert!(empty_runs.is_empty());
         assert_eq!(empty_st.chunks_decompressed, 0);
 
         assert!(matches!(
-            plan_selected_chunks(&container, &[0], 1000, None),
+            plan_selected_chunks(&container, &[0], 1000, None, 16384),
             Err(BakError::DecompressionBomb { .. })
         ));
 
         let multi_plan =
-            plan_selected_chunks(&container, &[0, 1, 3], 65536, None).expect("multi plan");
-        let (runs, st) =
-            decompress_selected_chunks_with_permit(&reader, &container, &multi_plan, None, None)
-                .expect("runs");
+            plan_selected_chunks(&container, &[0, 1, 3], 65536, None, 16384).expect("multi plan");
+        let (runs, st) = decompress_selected_chunks_with_permit(
+            &reader,
+            &container,
+            &multi_plan,
+            &mut scratch,
+            None,
+            None,
+        )
+        .expect("runs");
         assert_eq!(runs.len(), 2);
         assert_eq!(st.chunks_decompressed, 3);
         assert!(slice_page_from_runs(&runs, 0).is_some());
         assert!(slice_page_from_runs(&runs, 8192).is_none());
+    }
+
+    fn build_zstd_scratch_test_container() -> (BakContainer, Vec<u8>, [Vec<u8>; 3], u64) {
+        use crate::container::{
+            CompressedChunkDesc, CompressionAlgorithm, ContainerFormat, SeekIndexEntry,
+        };
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+        let plain0 = vec![0xA1u8; 4096];
+        let plain1 = vec![0xB2u8; 4096];
+        let plain2 = vec![0xC3u8; 8192];
+        let comp0 = compress_to_vec(plain0.as_slice(), CompressionLevel::Fastest);
+        let comp1 = compress_to_vec(plain1.as_slice(), CompressionLevel::Fastest);
+        let comp2 = compress_to_vec(plain2.as_slice(), CompressionLevel::Fastest);
+        let sfmb_pad = vec![0u8; 512];
+
+        let mut bak_bytes = Vec::new();
+        let mut chunks = Vec::new();
+        let mut seek_index = Vec::new();
+        let entries: [(ChunkKind, &[u8], usize); 4] = [
+            (ChunkKind::Compressed, &comp0, plain0.len()),
+            (ChunkKind::Compressed, &comp1, plain1.len()),
+            (ChunkKind::Compressed, &comp2, plain2.len()),
+            (ChunkKind::Sfmb, &sfmb_pad, sfmb_pad.len()),
+        ];
+        let mut uncomp_off = 0u64;
+        for (i, (kind, payload, uncomp_len)) in entries.into_iter().enumerate() {
+            let payload_offset = bak_bytes.len();
+            bak_bytes.extend_from_slice(payload);
+            chunks.push(CompressedChunkDesc {
+                index: i,
+                kind,
+                payload_offset,
+                payload_len: payload.len(),
+                uncompressed_offset: uncomp_off,
+                uncompressed_len: uncomp_len,
+            });
+            seek_index.push(SeekIndexEntry {
+                compressed_offset: u64::try_from(payload_offset).expect("u64"),
+                uncompressed_offset: uncomp_off,
+            });
+            uncomp_off = uncomp_off.saturating_add(u64::try_from(uncomp_len).expect("u64"));
+        }
+
+        let expected_total_comp = u64::try_from(comp0.len() + comp1.len() + comp2.len())
+            .expect("total compressed bytes fits u64");
+        let container = BakContainer {
+            format: ContainerFormat::MssqlBakV2 {
+                version: 2,
+                algorithm: CompressionAlgorithm::Zstd,
+            },
+            chunks,
+            seek_index,
+            total_uncompressed_bytes: uncomp_off,
+        };
+        (
+            container,
+            bak_bytes,
+            [plain0, plain1, plain2],
+            expected_total_comp,
+        )
+    }
+
+    #[test]
+    fn selective_decompress_scratch_reuses_buffers_and_releases_permits() {
+        use crate::reader::SliceReader;
+        use unbak_core::ByteBudget;
+
+        let (container, bak_bytes, [raw0, raw1, raw2], expected_total_comp) =
+            build_zstd_scratch_test_container();
+        let reader = SliceReader(&bak_bytes);
+        let budget = ByteBudget::new(1024 * 1024).expect("budget");
+        let mut scratch = SelectiveDecompressScratch::new();
+        assert!(!scratch.has_zstd_decoder());
+
+        // Window 1: chunk 0 (4096 bytes uncompressed).
+        let win_plan_0 =
+            plan_selected_chunks(&container, &[0], 65536, None, expected_total_comp).expect("p0");
+        let mut permit0 = budget
+            .try_acquire(win_plan_0.peak_bytes().expect("peak0"))
+            .expect("try_acquire")
+            .expect("permit0");
+        let (runs0, stats0) = decompress_selected_chunks_with_permit(
+            &reader,
+            &container,
+            &win_plan_0,
+            &mut scratch,
+            Some(&mut permit0),
+            None,
+        )
+        .expect("w0");
+        assert_eq!(runs0[0].bytes, raw0);
+        assert_eq!(stats0.total_compressed_bytes, expected_total_comp);
+        assert!(scratch.has_zstd_decoder());
+        let comp_ptr_0 = scratch.comp_scratch_ptr();
+        let uncomp_ptr_0 = scratch.uncomp_scratch_ptr();
+        drop((runs0, permit0));
+
+        // Window 2: chunk 1 (same uncompressed size) reuses scratch pointers without stale bytes.
+        let win_plan_1 =
+            plan_selected_chunks(&container, &[1], 65536, None, expected_total_comp).expect("p1");
+        let (runs1, stats1) = decompress_selected_chunks_with_permit(
+            &reader,
+            &container,
+            &win_plan_1,
+            &mut scratch,
+            None,
+            None,
+        )
+        .expect("w1");
+        assert_eq!(runs1[0].bytes, raw1);
+        assert_eq!(stats1.total_compressed_bytes, expected_total_comp);
+        assert_eq!(scratch.uncomp_scratch_ptr(), uncomp_ptr_0);
+        if win_plan_1.comp_scratch_bytes <= win_plan_0.comp_scratch_bytes {
+            assert_eq!(scratch.comp_scratch_ptr(), comp_ptr_0);
+        }
+        drop(runs1);
+
+        // Empty window preserves cached stats and scratch capacity.
+        let empty_plan =
+            plan_selected_chunks(&container, &[], 65536, None, expected_total_comp).expect("empty");
+        let (empty_runs, empty_stats) = decompress_selected_chunks_with_permit(
+            &reader,
+            &container,
+            &empty_plan,
+            &mut scratch,
+            None,
+            None,
+        )
+        .expect("empty decomp");
+        assert!(empty_runs.is_empty());
+        assert_eq!(empty_stats.chunks_decompressed, 0);
+        assert_eq!(empty_stats.total_compressed_bytes, expected_total_comp);
+        assert_eq!(scratch.uncomp_scratch_ptr(), uncomp_ptr_0);
+
+        // Window 3: larger chunk (8192 bytes) grows uncomp_scratch cleanly.
+        let win_plan_2 =
+            plan_selected_chunks(&container, &[2], 65536, None, expected_total_comp).expect("p2");
+        let (runs2, _) = decompress_selected_chunks_with_permit(
+            &reader,
+            &container,
+            &win_plan_2,
+            &mut scratch,
+            None,
+            None,
+        )
+        .expect("w2");
+        assert_eq!(runs2[0].bytes, raw2);
+        assert!(scratch.uncomp_scratch_capacity() >= 8192);
+        drop(runs2);
+
+        // release_scratch_buffers drops buffers + permit while keeping decoders warm.
+        let scratch_cap = scratch.scratch_capacity_bytes();
+        let sp = budget
+            .try_acquire(scratch_cap)
+            .expect("try_acquire")
+            .expect("scratch permit");
+        scratch.set_scratch_permit(sp);
+        assert_eq!(budget.stats().in_use, scratch_cap);
+        scratch.release_scratch_buffers();
+        assert_eq!(scratch.comp_scratch_capacity(), 0);
+        assert_eq!(scratch.uncomp_scratch_capacity(), 0);
+        assert_eq!(scratch.permit_bytes(), 0);
+        assert_eq!(budget.stats().in_use, 0);
+        assert!(scratch.has_zstd_decoder());
+    }
+
+    #[test]
+    fn selective_decompress_scratch_decodes_xpress_after_buffer_release() {
+        use crate::container::{CompressedChunkDesc, CompressionAlgorithm, ContainerFormat};
+        use crate::reader::SliceReader;
+
+        let mut scratch = SelectiveDecompressScratch::new();
+        scratch.ensure_capacity(1024, 4096);
+        scratch.release_scratch_buffers();
+        assert_eq!(scratch.scratch_capacity_bytes(), 0);
+
+        let mut xpress_payload = vec![0u8; 256 + (4096 / 8) + 4];
+        xpress_payload[0] = 1;
+        let xpress_container = BakContainer {
+            format: ContainerFormat::MssqlBakV2 {
+                version: 2,
+                algorithm: CompressionAlgorithm::Xpress,
+            },
+            chunks: vec![CompressedChunkDesc {
+                index: 0,
+                kind: ChunkKind::Compressed,
+                payload_offset: 0,
+                payload_len: xpress_payload.len(),
+                uncompressed_offset: 0,
+                uncompressed_len: 4096,
+            }],
+            seek_index: Vec::new(),
+            total_uncompressed_bytes: 4096,
+        };
+        let xplan = plan_selected_chunks(
+            &xpress_container,
+            &[0],
+            65536,
+            None,
+            u64::try_from(xpress_payload.len()).expect("u64"),
+        )
+        .expect("xplan");
+        let (xruns, _) = decompress_selected_chunks_with_permit(
+            &SliceReader(&xpress_payload),
+            &xpress_container,
+            &xplan,
+            &mut scratch,
+            None,
+            None,
+        )
+        .expect("xpress decomp");
+        assert_eq!(xruns[0].bytes, vec![0u8; 4096]);
     }
 }
