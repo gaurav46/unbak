@@ -4,6 +4,7 @@ import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { emitSimulatedRemotePacket, resetMockRealtimeBus } from '../lib/realtime/mockRealtimeBus';
+import { resolveDefaultServerUrl } from '../lib/workerCommand';
 import { resetMockState, setMockWorkers } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -11,6 +12,7 @@ import { renderAppAs } from '../test/renderApp';
 describe('WorkerFleetStatus and System Status', () => {
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     resetMockRealtimeBus();
     resetMockState();
@@ -164,8 +166,29 @@ describe('WorkerFleetStatus and System Status', () => {
     const systemTabOffline = await screen.findByRole('tab', { name: /system status/i });
     await user.click(systemTabOffline);
 
-    expect(await screen.findByTestId('worker-offline-remediation')).toBeInTheDocument();
-    expect(screen.getByText(/unbak-worker --server/i)).toBeInTheDocument();
+    const remediation = await screen.findByTestId('worker-offline-remediation');
+    expect(remediation).toBeInTheDocument();
+    const expectedServerUrl = resolveDefaultServerUrl();
+    expect(remediation).toHaveTextContent(
+      `unbak-worker --server-url ${expectedServerUrl} --worker-id worker-prod-1 --token-file /path/to/worker-token`,
+    );
+    expect(remediation).not.toHaveTextContent(/--api-token-file/);
+  });
+
+  it('uses VITE_WORKER_SERVER_URL in the System Status offline remediation command when configured', async () => {
+    vi.stubEnv('VITE_WORKER_SERVER_URL', 'https://control-plane.example.com/');
+    setMockWorkers([]);
+
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    const systemTab = await screen.findByRole('tab', { name: /system status/i });
+    await user.click(systemTab);
+
+    const remediation = await screen.findByTestId('worker-offline-remediation');
+    expect(remediation).toHaveTextContent(
+      'unbak-worker --server-url https://control-plane.example.com --worker-id worker-prod-1 --token-file /path/to/worker-token',
+    );
+    expect(remediation).not.toHaveTextContent(/--api-token-file/);
   });
 
   it('shows unreachable API, unavailable storage, rose pill, and working Retry when /system/status fails in both popover and System Status tab', async () => {
