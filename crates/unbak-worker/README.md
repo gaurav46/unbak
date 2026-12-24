@@ -98,7 +98,14 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   dev-only `--allow-loopback-probes` is explicitly passed, and always blocking link-local and cloud
   metadata addresses), and confines local `file://` backup and warehouse
   probes to `--allowed-backup-dir` (collapsing confinement and I/O failures into
-  `UNIFORM_LOCAL_PROBE_ERROR` to prevent filesystem existence oracles).
+  `UNIFORM_LOCAL_PROBE_ERROR` to prevent filesystem existence oracles). For `clickhouse` sinks, the
+  Stage 2 `"Write Access"` probe requires least-privilege grants of `SELECT` on `system.databases`
+  plus `CREATE TABLE`, `INSERT`, and `DROP TABLE` on `<database>.*` (`ClickHouseSink` additionally
+  requires `EXCHANGE TABLES` at run time). It creates a unique `<database>._unbak_probe_<uuid>`
+  table, inserts one `UInt8` row, and runs `DROP TABLE IF EXISTS` cleanup (including a bounded
+  best-effort cleanup on `CREATE TABLE` client timeouts); because probe tables carry no automatic
+  ClickHouse table TTL, operators can periodically drop any orphaned `_unbak_probe_*` tables left
+  behind by network partitions, worker crashes, or missing `DROP TABLE` privileges.
 - **Pure-Rust SSH bastion tunneling (`ssh.rs`):** `crates/unbak-worker/src/ssh.rs` (`russh` +
   `aws-lc-rs`, zero OpenSSL) provides bastion tunneling for `postgres` sources and `clickhouse`
   sinks: `SshTunnelCredentials` wraps zeroizing PEM private-key, passphrase, and password buffers

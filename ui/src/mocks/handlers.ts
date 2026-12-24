@@ -1737,7 +1737,7 @@ function runMockSinkProbe(
           latency_ms: 0,
         });
         steps.push({
-          name: 'Target Database',
+          name: 'Write Access',
           status: 'skipped',
           message: 'Skipped until authentication succeeds',
           hint: null,
@@ -1752,7 +1752,7 @@ function runMockSinkProbe(
           latency_ms: 3000,
         });
         steps.push({
-          name: 'Target Database',
+          name: 'Write Access',
           status: 'skipped',
           message: 'Skipped until authentication succeeds',
           hint: null,
@@ -1767,9 +1767,9 @@ function runMockSinkProbe(
           latency_ms: 36,
         });
         steps.push({
-          name: 'Target Database',
+          name: 'Write Access',
           status: 'pass',
-          message: `Target ClickHouse database \`${database}\` is visible`,
+          message: `Verified write access (CREATE, INSERT, DROP) in ClickHouse database \`${database}\``,
           hint: null,
           latency_ms: 11,
         });

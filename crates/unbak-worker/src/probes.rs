@@ -2892,6 +2892,12 @@ async fn probe_clickhouse_database(
             );
         }
         Err(err) => {
+            if err.is_timeout() {
+                let cleanup_sql = format!("DROP TABLE IF EXISTS {qualified_table}");
+                let cleanup_req = apply_clickhouse_auth(client.post(&request_url), config, creds)
+                    .body(cleanup_sql);
+                let _ = timeout(Duration::from_secs(2), cleanup_req.send()).await;
+            }
             return fatal_step(
                 STEP_NAME,
                 started,
