@@ -15107,6 +15107,7 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         session_id: Uuid,
     ) -> Result<RevokeSessionResponse> {
+        actor.require_interactive_session()?;
         let user_id = actor.id();
         self.audited_write(|guard| {
             let now = Timestamp::now();
@@ -15162,6 +15163,7 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         current_token_hash: &[u8; 32],
     ) -> Result<LogoutOtherSessionsResponse> {
+        actor.require_interactive_session()?;
         let user_id = actor.id();
         self.audited_write(|guard| {
             let now = Timestamp::now();

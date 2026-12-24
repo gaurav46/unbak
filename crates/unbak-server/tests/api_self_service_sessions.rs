@@ -712,3 +712,175 @@ fn user_agent_and_client_ip_sanitization_bounds_and_strips_unsafe_chars() {
     assert_eq!(sanitize_client_ip(Some("not-an-ip")), None);
     assert_eq!(sanitize_client_ip(Some(&"1".repeat(128))), None);
 }
+
+#[tokio::test]
+async fn personal_api_tokens_cannot_list_or_revoke_interactive_sessions() {
+    let fx = setup_fixture().await;
+
+    let session_1 = login_with_headers(
+        &fx.app,
+        "sess.admin",
+        &fx.admin_password,
+        Some("Mozilla/5.0 Chrome/131.0.0.0"),
+        Some("198.51.100.11"),
+    )
+    .await;
+    let session_2 = login_with_headers(
+        &fx.app,
+        "sess.admin",
+        &fx.admin_password,
+        Some("Mozilla/5.0 Firefox/133.0"),
+        Some("198.51.100.12"),
+    )
+    .await;
+
+    // Interactive session can list both active sessions.
+    let (status, sessions_val) = send_json_with_headers(
+        &fx.app,
+        Method::GET,
+        "/api/auth/sessions",
+        Some(&session_1),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let initial_sessions: Vec<ActiveSessionSummary> =
+        serde_json::from_value(sessions_val).expect("parse sessions");
+    assert_eq!(initial_sessions.len(), 2);
+    let other_session_id = initial_sessions
+        .iter()
+        .find(|s| !s.is_current)
+        .expect("second session")
+        .id;
+
+    // Mint both a scoped read-only (audit:read) PAT and an unscoped PAT.
+    let (st_scoped, scoped_val) = send_json_with_headers(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&session_1),
+        &[],
+        Some(json!({
+            "name": "readonly-audit",
+            "expires_in_days": 7,
+            "scopes": ["audit:read"]
+        })),
+    )
+    .await;
+    assert_eq!(st_scoped, StatusCode::CREATED);
+    let scoped_pat: CreateApiTokenResponse =
+        serde_json::from_value(scoped_val).expect("parse scoped PAT");
+
+    let (st_unscoped, unscoped_val) = send_json_with_headers(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&session_1),
+        &[],
+        Some(json!({
+            "name": "unscoped-pat",
+            "expires_in_days": 7
+        })),
+    )
+    .await;
+    assert_eq!(st_unscoped, StatusCode::CREATED);
+    let unscoped_pat: CreateApiTokenResponse =
+        serde_json::from_value(unscoped_val).expect("parse unscoped PAT");
+
+    // Both scoped and unscoped PATs must receive 403 Forbidden on all three session endpoints.
+    for pat_bearer in [&scoped_pat.access_token, &unscoped_pat.access_token] {
+        let (st_list, _) = send_json_with_headers(
+            &fx.app,
+            Method::GET,
+            "/api/auth/sessions",
+            Some(pat_bearer),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::FORBIDDEN);
+
+        let (st_revoke, _) = send_json_with_headers(
+            &fx.app,
+            Method::DELETE,
+            &format!("/api/auth/sessions/{other_session_id}"),
+            Some(pat_bearer),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st_revoke, StatusCode::FORBIDDEN);
+
+        let (st_logout_all, _) = send_json_with_headers(
+            &fx.app,
+            Method::POST,
+            "/api/auth/logout-all",
+            Some(pat_bearer),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st_logout_all, StatusCode::FORBIDDEN);
+    }
+
+    // Both interactive sessions must remain active.
+    for interactive_bearer in [&session_1, &session_2] {
+        let (st_me, _) = send_json_with_headers(
+            &fx.app,
+            Method::GET,
+            "/api/auth/me",
+            Some(interactive_bearer),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st_me, StatusCode::OK);
+    }
+
+    // Self-revocation via POST /api/auth/logout continues to work for Personal API Tokens.
+    let (st_pat_logout, _) = send_json_with_headers(
+        &fx.app,
+        Method::POST,
+        "/api/auth/logout",
+        Some(&scoped_pat.access_token),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st_pat_logout, StatusCode::OK);
+
+    let (st_pat_after, _) = send_json_with_headers(
+        &fx.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&scoped_pat.access_token),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st_pat_after, StatusCode::UNAUTHORIZED);
+
+    // Interactive sessions still work and can revoke other sessions normally.
+    let (st_revoke_ok, _) = send_json_with_headers(
+        &fx.app,
+        Method::DELETE,
+        &format!("/api/auth/sessions/{other_session_id}"),
+        Some(&session_1),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st_revoke_ok, StatusCode::OK);
+
+    let (st_s2_after, _) = send_json_with_headers(
+        &fx.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&session_2),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st_s2_after, StatusCode::UNAUTHORIZED);
+}
