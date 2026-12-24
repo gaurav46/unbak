@@ -171,16 +171,24 @@ describe('LiveStatusRegion', () => {
 });
 
 describe('LoadingStatus', () => {
-  it('exposes role="status" with polite live region attributes', () => {
-    const { rerender } = render(<LoadingStatus>Loading approval queue…</LoadingStatus>);
-    const divStatus = screen.getByRole('status');
+  it('exposes role="status" with polite live region attributes and optional testId', () => {
+    const { rerender } = render(
+      <LoadingStatus testId="queue-loading">Loading approval queue…</LoadingStatus>,
+    );
+    const divStatus = screen.getByTestId('queue-loading');
+    expect(divStatus).toHaveAttribute('role', 'status');
     expect(divStatus.tagName).toBe('DIV');
     expect(divStatus).toHaveAttribute('aria-live', 'polite');
     expect(divStatus).toHaveAttribute('aria-atomic', 'true');
     expect(divStatus).toHaveTextContent('Loading approval queue…');
 
-    rerender(<LoadingStatus as="p">Loading run…</LoadingStatus>);
-    const pStatus = screen.getByRole('status');
+    rerender(
+      <LoadingStatus as="p" testId="run-loading">
+        Loading run…
+      </LoadingStatus>,
+    );
+    const pStatus = screen.getByTestId('run-loading');
+    expect(pStatus).toHaveAttribute('role', 'status');
     expect(pStatus.tagName).toBe('P');
     expect(pStatus).toHaveTextContent('Loading run…');
   });
