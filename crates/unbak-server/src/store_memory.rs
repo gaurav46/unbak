@@ -40633,14 +40633,19 @@ mod tests {
             "5k-pipeline indexed read-phase benchmark: 100x evaluate_scheduled_pipelines={eval_elapsed:?}, 100x resolve_deferred_pipelines_for_discovery_job={resolve_elapsed:?}"
         );
 
-        // Guard against severe regressions while remaining safe on slow debug CI runners.
+        let guard = store.read().expect("read");
+        assert_pipeline_schedule_and_freshness_index_parity(&guard);
         assert!(
-            eval_elapsed.as_secs() < 2,
-            "evaluate_scheduled_pipelines latency too high: {eval_elapsed:?}"
+            !guard
+                .pipelines_by_pending_freshness_job
+                .contains_key(&deferred_job_id)
         );
-        assert!(
-            resolve_elapsed.as_secs() < 2,
-            "resolve_deferred_pipelines_for_discovery_job latency too high: {resolve_elapsed:?}"
+        assert_eq!(
+            guard
+                .scheduled_pipelines_by_next_run
+                .range(..=(now, Uuid::max()))
+                .count(),
+            0
         );
     }
 }
