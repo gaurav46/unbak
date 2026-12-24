@@ -948,7 +948,7 @@ export function ConnectionsSnapshotsScreen({
           role="alert"
           className="flex items-start justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800"
         >
-          <span className="min-w-0 break-words">{sampleActionError}</span>
+          <span className="min-w-0 wrap-break-word">{sampleActionError}</span>
           <button
             type="button"
             aria-label="Dismiss sample dataset error"
@@ -1100,7 +1100,7 @@ export function ConnectionsSnapshotsScreen({
           )}
           renderRowExtra={(sink) =>
             sink.object_store_url ? (
-              <div className="mt-1 text-xs font-mono text-slate-600 whitespace-normal break-words [overflow-wrap:anywhere]">
+              <div className="mt-1 text-xs font-mono text-slate-600 whitespace-normal wrap-anywhere">
                 {sink.object_store_url}
               </div>
             ) : null
@@ -1519,7 +1519,7 @@ function DiscoveryStatusStrip({
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
           <div className="inline-flex flex-wrap items-center gap-2 min-w-0">
             {triggerBadge}
-            <span role="alert" className="min-w-0 break-words">
+            <span role="alert" className="min-w-0 wrap-break-word">
               <strong className="font-semibold">Discovery scan failed:</strong>{' '}
               {job.error_detail ?? 'Worker reported an error while scanning this source.'}
             </span>
@@ -1672,7 +1672,7 @@ function ConnectionSnapshots({
           role="alert"
           className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
         >
-          <span className="min-w-0 break-words">
+          <span className="min-w-0 wrap-break-word">
             <strong className="font-semibold">Unable to check discovery scan status:</strong>{' '}
             {errorMessage(discoveryJobsQuery.error)}
           </span>

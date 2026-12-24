@@ -127,7 +127,7 @@ export function LiveStatusRegion({
             aria-live="polite"
             aria-atomic="true"
             data-testid={testId}
-            className={politeMessage ? 'break-words' : undefined}
+            className={politeMessage ? 'wrap-break-word' : undefined}
           >
             {politeMessage}
           </div>
@@ -164,7 +164,7 @@ export function LiveStatusRegion({
         >
           <div className="flex items-center gap-2.5 min-w-0">
             <ToneIcon tone="error" />
-            <span className="break-words">{alertMessage}</span>
+            <span className="wrap-break-word">{alertMessage}</span>
           </div>
           {(action || onDismiss) && (
             <div className="flex flex-wrap items-center gap-2 shrink-0">

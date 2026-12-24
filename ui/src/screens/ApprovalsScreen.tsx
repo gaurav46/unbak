@@ -669,7 +669,7 @@ function ApprovalCard({
                 className="inline-flex items-start gap-2 min-w-0 max-w-full rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900"
               >
                 <ShieldAlert className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span className="min-w-0 break-words">{blockReason}</span>
+                <span className="min-w-0 wrap-break-word">{blockReason}</span>
               </div>
             ) : (
               <div
@@ -678,7 +678,7 @@ function ApprovalCard({
                 className="inline-flex items-start gap-1.5 min-w-0 max-w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800"
               >
                 <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span className="min-w-0 break-words">Four-eyes eligible</span>
+                <span className="min-w-0 wrap-break-word">Four-eyes eligible</span>
               </div>
             ))}
         </div>

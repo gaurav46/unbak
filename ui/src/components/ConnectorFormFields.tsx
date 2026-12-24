@@ -996,7 +996,7 @@ function SshTunnelSection({
             >
               <div className="min-w-0 flex-1 space-y-0.5">
                 <div className="text-slate-500">Fetch SHA256 fingerprint:</div>
-                <code className="block font-mono text-slate-800 break-words">
+                <code className="block font-mono text-slate-800 wrap-break-word">
                   {sshKeyscanCommand}
                 </code>
               </div>

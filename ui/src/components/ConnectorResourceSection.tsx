@@ -203,7 +203,7 @@ function ConnectorResourceRow<
               </div>
               {renderRowExtra?.(item)}
               <div
-                className={`mt-1 text-xs font-mono whitespace-normal break-words [overflow-wrap:anywhere] ${configSummaryClassName}`}
+                className={`mt-1 text-xs font-mono whitespace-normal wrap-anywhere ${configSummaryClassName}`}
               >
                 {configSummary(item.config)}
               </div>

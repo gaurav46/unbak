@@ -267,7 +267,7 @@ export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: Sn
           className="flex flex-wrap items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
         >
           <AlertCircle className="h-3.5 w-3.5 text-rose-600 shrink-0" aria-hidden="true" />
-          <span className="min-w-0 flex-1 break-words">
+          <span className="min-w-0 flex-1 wrap-break-word">
             <strong className="font-semibold text-rose-900">{pickerError.label}</strong>{' '}
             {pickerError.detail}
           </span>
