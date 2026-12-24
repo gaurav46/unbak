@@ -37,6 +37,10 @@ function makePreviewResponse(overrides?: Partial<PolicyPreviewResponse>): Policy
     schema_name: 'dbo',
     table_name: 'Patients',
     audit_entry_id: null,
+    sample_source: 'catalog_masked',
+    total_cached_rows: 1,
+    matched_rows: 1,
+    rows: [],
     columns: [
       {
         column: 'mrn',

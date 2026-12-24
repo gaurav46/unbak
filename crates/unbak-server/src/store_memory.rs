@@ -104,7 +104,7 @@ use crate::sample_dataset::{
     SAMPLE_CONNECTION_ID, SAMPLE_CONNECTION_NAME, SAMPLE_DISCOVERY_JOB_ID, SAMPLE_SINK_ID,
     SAMPLE_SINK_NAME, SAMPLE_SNAPSHOT_ID, SAMPLE_SUGGESTIONS_COUNT, SAMPLE_TABLES_COUNT,
     build_sample_catalog_tables, build_sample_connection, build_sample_discovery_job,
-    build_sample_sink, build_sample_snapshot, build_sample_suggestions,
+    build_sample_sink, build_sample_snapshot, build_sample_suggestions, build_sample_table_rows,
 };
 use crate::store::{
     API_TOKEN_LAST_USED_THROTTLE_SECS, ActivePolicyContext, AuditExportResult, AuditListParams,
@@ -2328,6 +2328,20 @@ impl PolicyTargetIndex {
     }
 }
 
+struct StoredTableSampleRows {
+    columns: Vec<String>,
+    rows: Sensitive<Zeroizing<Vec<Vec<Option<String>>>>>,
+}
+
+impl std::fmt::Debug for StoredTableSampleRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredTableSampleRows")
+            .field("columns", &self.columns)
+            .field("row_count", &self.rows.expose_secret().len())
+            .finish()
+    }
+}
+
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
@@ -2366,6 +2380,8 @@ struct StoreInner {
     suggestions_by_snapshot: BTreeMap<Uuid, BTreeSet<SuggestionOrderKey>>,
     classification_sample_secret_ids: BTreeMap<Uuid, Uuid>,
     unmasked_samples: BTreeMap<Uuid, Sensitive<Zeroizing<Vec<String>>>>,
+    table_masked_samples: BTreeMap<(Uuid, String), StoredTableSampleRows>,
+    table_unmasked_samples: BTreeMap<(Uuid, String), StoredTableSampleRows>,
     classifications: BTreeMap<Uuid, Vec<ClassificationRecord>>,
     custom_rule_packs: BTreeMap<Uuid, ClassificationRulePackRecord>,
     custom_transform_presets: BTreeMap<Uuid, TransformPresetRecord>,
@@ -2660,6 +2676,8 @@ impl StoreInner {
             suggestions_by_snapshot: BTreeMap::new(),
             classification_sample_secret_ids: BTreeMap::new(),
             unmasked_samples: BTreeMap::new(),
+            table_masked_samples: BTreeMap::new(),
+            table_unmasked_samples: BTreeMap::new(),
             classifications: BTreeMap::new(),
             custom_rule_packs: BTreeMap::new(),
             custom_transform_presets: BTreeMap::new(),
@@ -6156,6 +6174,59 @@ impl InMemoryStore {
         Ok(snapshot)
     }
 
+    /// Test helper: directly seed row-aligned masked and/or unmasked sample tuples for a
+    /// discovered table without running the discovery job lifecycle.
+    /// Zeroized row-aligned table sample buffer.
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(clippy::type_complexity)]
+    pub async fn register_table_samples(
+        &self,
+        snapshot_id: Uuid,
+        table_ref: String,
+        columns: Vec<String>,
+        masked_rows: Vec<Vec<Option<String>>>,
+        unmasked_rows: Option<Sensitive<Zeroizing<Vec<Vec<Option<String>>>>>>,
+    ) -> Result<()> {
+        let mut guard = self.write()?;
+        if !guard.snapshots.contains_key(&snapshot_id) {
+            return Err(ServerError::NotFound {
+                resource: "snapshot",
+                id: snapshot_id.to_string(),
+            });
+        }
+        let capped_masked: Vec<Vec<Option<String>>> = masked_rows
+            .into_iter()
+            .take(crate::models::MAX_PREVIEW_ROWS)
+            .collect();
+        if !capped_masked.is_empty() {
+            guard.table_masked_samples.insert(
+                (snapshot_id, table_ref.clone()),
+                StoredTableSampleRows {
+                    columns: columns.clone(),
+                    rows: Sensitive::new(Zeroizing::new(capped_masked)),
+                },
+            );
+        }
+        if let Some(unmasked) = unmasked_rows {
+            let capped_unmasked: Vec<Vec<Option<String>>> = unmasked
+                .expose_secret()
+                .iter()
+                .take(crate::models::MAX_PREVIEW_ROWS)
+                .cloned()
+                .collect();
+            if !capped_unmasked.is_empty() {
+                guard.table_unmasked_samples.insert(
+                    (snapshot_id, table_ref),
+                    StoredTableSampleRows {
+                        columns,
+                        rows: Sensitive::new(Zeroizing::new(capped_unmasked)),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Test helper: directly seed a classification suggestion with optional unmasked samples
     /// without running the discovery job lifecycle.
     #[cfg(any(test, feature = "test-support"))]
@@ -7038,6 +7109,24 @@ impl InMemoryStore {
                 };
                 guard.insert_suggestion(record, Sensitive::new(Zeroizing::new(Vec::new())));
                 suggestions_registered = suggestions_registered.saturating_add(1);
+            }
+
+            for reported_rows in req.table_samples {
+                if reported_rows.columns.is_empty() || reported_rows.masked_rows.is_empty() {
+                    continue;
+                }
+                let capped: Vec<Vec<Option<String>>> = reported_rows
+                    .masked_rows
+                    .into_iter()
+                    .take(crate::models::MAX_PREVIEW_ROWS)
+                    .collect();
+                guard.table_masked_samples.insert(
+                    (snapshot.id, reported_rows.table_ref),
+                    StoredTableSampleRows {
+                        columns: reported_rows.columns,
+                        rows: Sensitive::new(Zeroizing::new(capped)),
+                    },
+                );
             }
 
             let (old_exp, created_at, job) = {
@@ -8009,11 +8098,28 @@ impl MetadataStore for InMemoryStore {
                 let snapshot = build_sample_snapshot(now);
                 let tables = build_sample_catalog_tables();
                 let suggestions = build_sample_suggestions(&tables);
+                let sample_table_rows = build_sample_table_rows(&tables);
                 guard.insert_snapshot(snapshot.clone());
                 guard.index_snapshot_catalog(&snapshot, &tables);
                 guard.catalog_tables.insert(snapshot.id, Arc::new(tables));
                 for (suggestion, unmasked) in suggestions {
                     guard.insert_suggestion(suggestion, unmasked);
+                }
+                for (table_ref, cols, masked_rows, unmasked_rows) in sample_table_rows {
+                    guard.table_masked_samples.insert(
+                        (snapshot.id, table_ref.clone()),
+                        StoredTableSampleRows {
+                            columns: cols.clone(),
+                            rows: Sensitive::new(Zeroizing::new(masked_rows)),
+                        },
+                    );
+                    guard.table_unmasked_samples.insert(
+                        (snapshot.id, table_ref),
+                        StoredTableSampleRows {
+                            columns: cols,
+                            rows: unmasked_rows,
+                        },
+                    );
                 }
                 created = true;
             }
@@ -8120,6 +8226,11 @@ impl MetadataStore for InMemoryStore {
 
                 if let Some(tables) = guard.catalog_tables.remove(snap_id) {
                     for table in tables.iter() {
+                        let tbl_ref = format!("{}.{}", table.schema_name, table.table_name);
+                        guard
+                            .table_masked_samples
+                            .remove(&(*snap_id, tbl_ref.clone()));
+                        guard.table_unmasked_samples.remove(&(*snap_id, tbl_ref));
                         for col in &table.columns {
                             guard.column_locations.remove(&col.id);
                             guard.classifications.remove(&col.id);
@@ -11197,8 +11308,10 @@ impl MetadataStore for InMemoryStore {
     ) -> Result<crate::preview::PolicyPreviewContext> {
         use std::collections::BTreeSet;
 
-        use crate::models::{MAX_PREVIEW_SAMPLES, PreviewSampleSource};
-        use crate::preview::{ColumnCachedSamples, PolicyPreviewContext, validate_preview_request};
+        use crate::models::{MAX_PREVIEW_ROWS, MAX_PREVIEW_SAMPLES, PreviewSampleSource};
+        use crate::preview::{
+            ColumnCachedSamples, PolicyPreviewContext, TableCachedRows, validate_preview_request,
+        };
 
         // Defense-in-depth RBAC enforcement inside the store boundary prior to any sample access
         // or audit append.
@@ -11237,6 +11350,7 @@ impl MetadataStore for InMemoryStore {
             catalog_columns,
             catalog_classifications,
             column_samples,
+            table_rows,
             unmasked_access_records,
         ) = {
             let guard = self.read()?;
@@ -11357,12 +11471,56 @@ impl MetadataStore for InMemoryStore {
                 }
             }
 
+            let mut table_rows: Option<TableCachedRows> = None;
+            if let Some(sid) = snapshot_id {
+                let table_key = (sid, table_ref.clone());
+                if req.use_unmasked
+                    && let Some(unmasked_tbl) = guard.table_unmasked_samples.get(&table_key)
+                    && !unmasked_tbl.rows.expose_secret().is_empty()
+                {
+                    let capped: Vec<Vec<Option<String>>> = unmasked_tbl
+                        .rows
+                        .expose_secret()
+                        .iter()
+                        .take(MAX_PREVIEW_ROWS)
+                        .cloned()
+                        .collect();
+                    let row_count = capped.len();
+                    for col_name in &unmasked_tbl.columns {
+                        if target_col_names.contains(col_name.as_str()) {
+                            unmasked_access_records.push((col_name.clone(), row_count));
+                        }
+                    }
+                    table_rows = Some(TableCachedRows {
+                        source: PreviewSampleSource::CatalogUnmasked,
+                        columns: unmasked_tbl.columns.clone(),
+                        rows: Sensitive::new(Zeroizing::new(capped)),
+                    });
+                } else if let Some(masked_tbl) = guard.table_masked_samples.get(&table_key)
+                    && !masked_tbl.rows.expose_secret().is_empty()
+                {
+                    let capped: Vec<Vec<Option<String>>> = masked_tbl
+                        .rows
+                        .expose_secret()
+                        .iter()
+                        .take(MAX_PREVIEW_ROWS)
+                        .cloned()
+                        .collect();
+                    table_rows = Some(TableCachedRows {
+                        source: PreviewSampleSource::CatalogMasked,
+                        columns: masked_tbl.columns.clone(),
+                        rows: Sensitive::new(Zeroizing::new(capped)),
+                    });
+                }
+            }
+
             (
                 policy.environment,
                 snapshot_id,
                 catalog_columns,
                 catalog_classifications,
                 column_samples,
+                table_rows,
                 unmasked_access_records,
             )
         };
@@ -11403,6 +11561,7 @@ impl MetadataStore for InMemoryStore {
             catalog_columns,
             catalog_classifications,
             column_samples,
+            table_rows,
             audit_entry_id,
         })
     }
@@ -22261,6 +22420,7 @@ mod tests {
                         match_rate: None,
                         masked_samples: Vec::new(),
                     }],
+                    table_samples: Vec::new(),
                 },
             )
             .await
@@ -24249,6 +24409,7 @@ mod tests {
             backup_lsn: None,
             tables: vec![],
             suggestions: vec![],
+            table_samples: Vec::new(),
         };
         let completed_first = store
             .complete_discovery_job(&op, j1.id, complete_req.clone())
@@ -24519,6 +24680,7 @@ mod tests {
                     backup_lsn: None,
                     tables: vec![],
                     suggestions: vec![],
+                    table_samples: Vec::new(),
                 },
             )
             .await
@@ -25081,6 +25243,7 @@ mod tests {
             },
             column: Some("email".to_owned()),
             row_rule_index: None,
+            row_filter: None,
             use_unmasked: false,
             reason: None,
         };
@@ -25135,6 +25298,7 @@ mod tests {
                     backup_lsn: None,
                     tables: vec![],
                     suggestions: vec![],
+                    table_samples: Vec::new(),
                 },
             )
             .await
@@ -25167,6 +25331,7 @@ mod tests {
                         match_rate: Some(0.9),
                         masked_samples: vec!["a***@example.test".to_owned()],
                     }],
+                    table_samples: Vec::new(),
                 },
             )
             .await
@@ -25525,6 +25690,7 @@ mod tests {
             },
             column: Some("email".to_owned()),
             row_rule_index: None,
+            row_filter: None,
             use_unmasked: false,
             reason: None,
         };
@@ -25568,6 +25734,7 @@ mod tests {
                         backup_lsn: None,
                         tables: vec![target_table.clone()],
                         suggestions: vec![],
+                        table_samples: Vec::new(),
                     },
                 )
                 .await
@@ -27337,6 +27504,7 @@ mod tests {
                     backup_lsn: None,
                     tables,
                     suggestions: Vec::new(),
+                    table_samples: Vec::new(),
                 },
             )
             .await
@@ -27486,6 +27654,7 @@ mod tests {
                     backup_lsn: None,
                     tables: tables_a2,
                     suggestions: Vec::new(),
+                    table_samples: Vec::new(),
                 },
             )
             .await
@@ -27839,6 +28008,7 @@ mod tests {
                     backup_lsn: None,
                     tables: tables_v2,
                     suggestions: Vec::new(),
+                    table_samples: Vec::new(),
                 },
                 || async {
                     store
@@ -27914,6 +28084,7 @@ mod tests {
                 vec![(Uuid::new_v4(), "id", Some("public"))],
             )],
             suggestions: Vec::new(),
+            table_samples: Vec::new(),
         };
 
         let mut audit_count_after_first = 0usize;
@@ -27985,6 +28156,7 @@ mod tests {
                     backup_lsn: None,
                     tables: Vec::new(),
                     suggestions: Vec::new(),
+                    table_samples: Vec::new(),
                 },
                 || async {
                     store
@@ -28028,6 +28200,7 @@ mod tests {
                     backup_lsn: None,
                     tables: Vec::new(),
                     suggestions: Vec::new(),
+                    table_samples: Vec::new(),
                 },
                 || async {
                     store

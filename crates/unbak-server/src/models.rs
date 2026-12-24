@@ -3024,11 +3024,17 @@ pub struct ApprovalQueueEntry {
 /// Maximum number of sample values evaluated per column in `POST /api/policies/{id}/preview`.
 pub const MAX_PREVIEW_SAMPLES: usize = 10;
 
+/// Maximum number of row-aligned sample tuples cached per table and returned by `POST /api/policies/{id}/preview`.
+pub const MAX_PREVIEW_ROWS: usize = 25;
+
 /// Maximum number of columns allowed in a single `POST /api/policies/{id}/preview` request.
 pub const MAX_PREVIEW_COLUMNS: usize = 64;
 
 /// Maximum byte length of `PolicyPreviewRequest.reason` to bound hash-chained audit metadata.
 pub const MAX_PREVIEW_REASON_BYTES: usize = 1024;
+
+/// Maximum byte length of `PolicyPreviewRequest.row_filter` predicate expression.
+pub const MAX_PREVIEW_ROW_FILTER_BYTES: usize = 1024;
 
 /// Maximum byte length of identifier and key reference fields in `PolicyPreviewRequest`.
 pub const MAX_PREVIEW_IDENTIFIER_BYTES: usize = 256;
@@ -3061,6 +3067,10 @@ pub struct PolicyPreviewRequest {
     /// evaluate against sample values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_rule_index: Option<usize>,
+    /// Optional `unbak-policy` `RowPredicate` expression applied to cached source rows before
+    /// transformations (for example, `state = 'CA'`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_filter: Option<String>,
     /// Opt in to transforming stored unmasked catalog samples (requires `samples:unmask` and `reason`).
     #[serde(default)]
     pub use_unmasked: bool,
@@ -3128,6 +3138,58 @@ impl fmt::Debug for ColumnPreviewResult {
     }
 }
 
+/// A single cell in a row-aligned multi-column preview record.
+///
+/// Custom [`fmt::Debug`] redacts both source and transformed values so sample data never leaks to logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreviewRowCell {
+    /// Source sample value prior to transformation (`None` for SQL `NULL`).
+    pub input: Option<String>,
+    /// Protected output value produced by `unbak-deid`, or `None` for `NULL` / dropped columns.
+    pub output: Option<String>,
+    /// `true` when a conditional `table_rule.rows` `when` override modified this cell's transform.
+    #[serde(default)]
+    pub overridden: bool,
+    /// `true` when the effective action for this cell is `drop`.
+    #[serde(default)]
+    pub dropped: bool,
+}
+
+impl fmt::Debug for PreviewRowCell {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreviewRowCell")
+            .field("input", &"<redacted>")
+            .field("output", &"<redacted>")
+            .field("overridden", &self.overridden)
+            .field("dropped", &self.dropped)
+            .finish()
+    }
+}
+
+/// A single row-aligned multi-column preview record.
+///
+/// Custom [`fmt::Debug`] redacts cell values so sample data never leaks to logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreviewRow {
+    /// 0-based index in the underlying cached/synthetic source row table prior to filtering.
+    pub row_index: usize,
+    /// `true` when a `table_rule.rows` `exclude_when` predicate matched this source row.
+    #[serde(default)]
+    pub excluded: bool,
+    /// Cell values keyed by column name.
+    pub cells: BTreeMap<String, PreviewRowCell>,
+}
+
+impl fmt::Debug for PreviewRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreviewRow")
+            .field("row_index", &self.row_index)
+            .field("excluded", &self.excluded)
+            .field("column_count", &self.cells.len())
+            .finish()
+    }
+}
+
 /// Response returned by `POST /api/policies/{id}/preview`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyPreviewResponse {
@@ -3139,6 +3201,15 @@ pub struct PolicyPreviewResponse {
     pub schema_name: String,
     /// Source table name.
     pub table_name: String,
+    /// Origin of the table-level row samples (`catalog_masked`, `catalog_unmasked`, or `synthetic`).
+    pub sample_source: PreviewSampleSource,
+    /// Total number of cached (or synthesized) source rows available prior to `row_filter`.
+    pub total_cached_rows: usize,
+    /// Number of source rows matching `row_filter` (equals `total_cached_rows` when unfiltered).
+    pub matched_rows: usize,
+    /// Row-aligned multi-column preview records (capped at [`MAX_PREVIEW_ROWS`]).
+    #[serde(default)]
+    pub rows: Vec<PreviewRow>,
     /// Preview results for each evaluated column.
     pub columns: Vec<ColumnPreviewResult>,
     /// Hash-chained audit entry ID recorded when `use_unmasked` accessed stored unmasked samples.
@@ -4803,6 +4874,30 @@ pub struct ReportedClassificationSuggestion {
     pub masked_samples: Vec<String>,
 }
 
+/// Row-aligned masked sample tuples reported by a worker for a discovered table.
+///
+/// Never carries raw unmasked PHI/PII. Custom [`fmt::Debug`] redacts cell contents.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReportedTableSampleRows {
+    /// Schema-qualified table name (`schema.table`).
+    pub table_ref: String,
+    /// Ordered column names corresponding to each tuple position in `masked_rows`.
+    pub columns: Vec<String>,
+    /// Up to [`MAX_PREVIEW_ROWS`] row-aligned masked sample tuples (`None` for SQL `NULL`).
+    #[serde(default)]
+    pub masked_rows: Vec<Vec<Option<String>>>,
+}
+
+impl fmt::Debug for ReportedTableSampleRows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReportedTableSampleRows")
+            .field("table_ref", &self.table_ref)
+            .field("columns", &self.columns)
+            .field("row_count", &self.masked_rows.len())
+            .finish()
+    }
+}
+
 /// Request body for `POST /api/worker/discovery/{job_id}/complete`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompleteDiscoveryJobRequest {
@@ -4819,6 +4914,9 @@ pub struct CompleteDiscoveryJobRequest {
     /// Masked classification suggestions derived from bounded worker sampling.
     #[serde(default)]
     pub suggestions: Vec<ReportedClassificationSuggestion>,
+    /// Row-aligned masked sample tuples captured per discovered table (capped at [`MAX_PREVIEW_ROWS`]).
+    #[serde(default)]
+    pub table_samples: Vec<ReportedTableSampleRows>,
 }
 
 /// Response returned by `POST /api/worker/discovery/{job_id}/complete`.

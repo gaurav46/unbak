@@ -841,6 +841,7 @@ async fn store_load_policy_preview_context_enforces_rbac_and_deterministic_sugge
         },
         column: Some("mrn".to_owned()),
         row_rule_index: None,
+        row_filter: None,
         use_unmasked: false,
         reason: None,
     };

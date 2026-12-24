@@ -2236,6 +2236,7 @@ export interface components {
             database_name?: string | null;
             snapshot_key: string;
             suggestions?: components["schemas"]["ReportedClassificationSuggestion"][];
+            table_samples?: components["schemas"]["ReportedTableSampleRows"][];
             tables: components["schemas"]["CatalogTableDto"][];
             worker_id: string;
         };
@@ -2909,6 +2910,7 @@ export interface components {
         PolicyPreviewRequest: {
             column?: string | null;
             reason?: string | null;
+            row_filter?: string | null;
             row_rule_index?: number | null;
             /** Format: uuid */
             snapshot_id?: string | null;
@@ -2919,12 +2921,16 @@ export interface components {
             /** Format: uuid */
             audit_entry_id: string | null;
             columns: components["schemas"]["ColumnPreviewResult"][];
+            matched_rows: number;
             /** Format: uuid */
             policy_id: string;
+            rows: components["schemas"]["PreviewRow"][];
+            sample_source: components["schemas"]["PreviewSampleSource"];
             schema_name: string;
             /** Format: uuid */
             snapshot_id: string | null;
             table_name: string;
+            total_cached_rows: number;
         };
         PolicyPrivacySummaryRequest: {
             definition?: components["schemas"]["PolicyDefinition"] | null;
@@ -3128,6 +3134,19 @@ export interface components {
             retired_signing_keys: components["schemas"]["PqcKeySummary"][];
             token_signing: components["schemas"]["PqcKeySummary"];
         };
+        PreviewRow: {
+            cells: {
+                [key: string]: components["schemas"]["PreviewRowCell"];
+            };
+            excluded: boolean;
+            row_index: number;
+        };
+        PreviewRowCell: {
+            dropped: boolean;
+            input: string | null;
+            output: string | null;
+            overridden: boolean;
+        };
         PreviewSamplePair: {
             input: string;
             output: string | null;
@@ -3281,6 +3300,11 @@ export interface components {
             rule: string;
             source_column: string;
             source_table: string;
+        };
+        ReportedTableSampleRows: {
+            columns: string[];
+            masked_rows?: (string | null)[][];
+            table_ref: string;
         };
         ResetPasswordRequest: {
             /** Format: password */

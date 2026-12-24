@@ -1221,6 +1221,12 @@
             },
             "type": "array"
           },
+          "table_samples": {
+            "items": {
+              "$ref": "#/components/schemas/ReportedTableSampleRows"
+            },
+            "type": "array"
+          },
           "tables": {
             "items": {
               "$ref": "#/components/schemas/CatalogTableDto"
@@ -3977,6 +3983,13 @@
               "null"
             ]
           },
+          "row_filter": {
+            "maxLength": 1024,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "row_rule_index": {
             "minimum": 0,
             "type": [
@@ -4018,9 +4031,22 @@
             },
             "type": "array"
           },
+          "matched_rows": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "policy_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/PreviewRow"
+            },
+            "type": "array"
+          },
+          "sample_source": {
+            "$ref": "#/components/schemas/PreviewSampleSource"
           },
           "schema_name": {
             "type": "string"
@@ -4034,6 +4060,10 @@
           },
           "table_name": {
             "type": "string"
+          },
+          "total_cached_rows": {
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -4041,6 +4071,10 @@
           "snapshot_id",
           "schema_name",
           "table_name",
+          "sample_source",
+          "total_cached_rows",
+          "matched_rows",
+          "rows",
           "columns",
           "audit_entry_id"
         ],
@@ -4895,6 +4929,58 @@
         ],
         "type": "object"
       },
+      "PreviewRow": {
+        "properties": {
+          "cells": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PreviewRowCell"
+            },
+            "type": "object"
+          },
+          "excluded": {
+            "type": "boolean"
+          },
+          "row_index": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "row_index",
+          "excluded",
+          "cells"
+        ],
+        "type": "object"
+      },
+      "PreviewRowCell": {
+        "properties": {
+          "dropped": {
+            "type": "boolean"
+          },
+          "input": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "output": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overridden": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "input",
+          "output",
+          "overridden",
+          "dropped"
+        ],
+        "type": "object"
+      },
       "PreviewSamplePair": {
         "properties": {
           "input": {
@@ -5588,6 +5674,36 @@
           "rule",
           "dest_table",
           "dest_column"
+        ],
+        "type": "object"
+      },
+      "ReportedTableSampleRows": {
+        "properties": {
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "masked_rows": {
+            "items": {
+              "items": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "table_ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "table_ref",
+          "columns"
         ],
         "type": "object"
       },

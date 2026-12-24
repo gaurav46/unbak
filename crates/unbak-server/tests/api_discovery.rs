@@ -266,6 +266,7 @@ async fn discovery_queue_enforces_rbac_registers_snapshot_and_masked_suggestions
         backup_lsn: None,
         tables: Vec::new(),
         suggestions: Vec::new(),
+        table_samples: Vec::new(),
     };
     let (status, _) = send_json(
         &app,
@@ -351,6 +352,7 @@ async fn discovery_queue_enforces_rbac_registers_snapshot_and_masked_suggestions
             match_rate: Some(1.0),
             masked_samples: vec!["***-**-4321".to_owned()],
         }],
+        table_samples: Vec::new(),
     };
 
     let (status, complete_val) = send_json(
@@ -726,6 +728,7 @@ async fn connections_overview_requires_catalog_read_and_returns_grouped_snapshot
             foreign_keys: vec![],
         }],
         suggestions: vec![],
+        table_samples: Vec::new(),
     };
     let (status, _) = send_json(
         &app,
@@ -1304,6 +1307,7 @@ async fn governance_readiness_enforces_auth_and_tracks_connection_and_snapshot_l
             foreign_keys: Vec::new(),
         }],
         suggestions: Vec::new(),
+        table_samples: Vec::new(),
     };
     let (status, _) = send_json(
         &app,
@@ -1469,6 +1473,7 @@ async fn list_connections_and_get_connection_populate_latest_snapshot_id() {
             backup_lsn: None,
             tables: Vec::new(),
             suggestions: Vec::new(),
+            table_samples: Vec::new(),
         };
         let (status, complete_val) = send_json(
             &app,

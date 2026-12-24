@@ -3767,6 +3767,7 @@ fn build_schemas() -> Value {
                 "table_rule": ref_schema("PolicyTableRule"),
                 "column": { "type": ["string", "null"] },
                 "row_rule_index": { "type": ["integer", "null"], "minimum": 0 },
+                "row_filter": { "type": ["string", "null"], "maxLength": 1024 },
                 "use_unmasked": { "type": "boolean" },
                 "reason": { "type": ["string", "null"] }
             }
@@ -3780,6 +3781,34 @@ fn build_schemas() -> Value {
             "properties": {
                 "input": { "type": "string" },
                 "output": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "PreviewRowCell",
+        json!({
+            "type": "object",
+            "required": ["input", "output", "overridden", "dropped"],
+            "properties": {
+                "input": { "type": ["string", "null"] },
+                "output": { "type": ["string", "null"] },
+                "overridden": { "type": "boolean" },
+                "dropped": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "PreviewRow",
+        json!({
+            "type": "object",
+            "required": ["row_index", "excluded", "cells"],
+            "properties": {
+                "row_index": { "type": "integer", "minimum": 0 },
+                "excluded": { "type": "boolean" },
+                "cells": {
+                    "type": "object",
+                    "additionalProperties": ref_schema("PreviewRowCell")
+                }
             }
         }),
     );
@@ -3820,6 +3849,10 @@ fn build_schemas() -> Value {
                 "snapshot_id",
                 "schema_name",
                 "table_name",
+                "sample_source",
+                "total_cached_rows",
+                "matched_rows",
+                "rows",
                 "columns",
                 "audit_entry_id"
             ],
@@ -3828,6 +3861,10 @@ fn build_schemas() -> Value {
                 "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
                 "schema_name": { "type": "string" },
                 "table_name": { "type": "string" },
+                "sample_source": ref_schema("PreviewSampleSource"),
+                "total_cached_rows": { "type": "integer", "minimum": 0 },
+                "matched_rows": { "type": "integer", "minimum": 0 },
+                "rows": { "type": "array", "items": ref_schema("PreviewRow") },
                 "columns": { "type": "array", "items": ref_schema("ColumnPreviewResult") },
                 "audit_entry_id": { "type": ["string", "null"], "format": "uuid" }
             }
@@ -5329,6 +5366,24 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "ReportedTableSampleRows",
+        json!({
+            "type": "object",
+            "required": ["table_ref", "columns"],
+            "properties": {
+                "table_ref": { "type": "string" },
+                "columns": { "type": "array", "items": { "type": "string" } },
+                "masked_rows": {
+                    "type": "array",
+                    "items": {
+                        "type": "array",
+                        "items": { "type": ["string", "null"] }
+                    }
+                }
+            }
+        }),
+    );
+    add(
         "CompleteDiscoveryJobRequest",
         json!({
             "type": "object",
@@ -5339,7 +5394,8 @@ fn build_schemas() -> Value {
                 "database_name": { "type": ["string", "null"] },
                 "backup_lsn": { "type": ["string", "null"] },
                 "tables": { "type": "array", "items": ref_schema("CatalogTableDto") },
-                "suggestions": { "type": "array", "items": ref_schema("ReportedClassificationSuggestion") }
+                "suggestions": { "type": "array", "items": ref_schema("ReportedClassificationSuggestion") },
+                "table_samples": { "type": "array", "items": ref_schema("ReportedTableSampleRows") }
             }
         }),
     );

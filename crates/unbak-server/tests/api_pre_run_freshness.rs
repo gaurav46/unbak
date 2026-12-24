@@ -332,6 +332,7 @@ async fn complete_pending_discovery_job(
         backup_lsn: None,
         tables,
         suggestions: Vec::new(),
+        table_samples: Vec::new(),
     };
     let (status, body) = send_json(
         &fx.app,
