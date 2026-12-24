@@ -4026,6 +4026,11 @@ function TableRuleEditor({
   const isRowSelected = (name: string) => visibleNameSet.has(name) && selectedColumns.has(name);
   const isPreserved = rule.mode === 'preserve_destination';
   const rulesEditable = editable && !isPreserved;
+  const sectionSurfaceClass = isPreserved
+    ? 'border-dashed border-slate-300 bg-slate-50'
+    : 'border-slate-200 bg-white';
+  const preservedLockBadgeClass =
+    'inline-flex items-center gap-1 rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700';
 
   return (
     <>
@@ -4074,9 +4079,7 @@ function TableRuleEditor({
 
       <section
         aria-labelledby="entity-binding-heading"
-        className={`rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-2 ${
-          isPreserved ? 'opacity-85' : ''
-        }`}
+        className={`rounded-xl border p-4 shadow-xs space-y-2 ${sectionSurfaceClass}`}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 id="entity-binding-heading" className="flex items-center gap-2 text-sm font-semibold">
@@ -4084,7 +4087,7 @@ function TableRuleEditor({
             Entity binding · {tableKey(rule)}
           </h3>
           {isPreserved && (
-            <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700">
+            <span className={preservedLockBadgeClass}>
               <Lock className="h-3 w-3" aria-hidden="true" />
               Locked in Preserve destination mode
             </span>
@@ -4120,9 +4123,7 @@ function TableRuleEditor({
 
       <section
         aria-labelledby="column-rules-heading"
-        className={`rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden ${
-          isPreserved ? 'opacity-85' : ''
-        }`}
+        className={`rounded-xl border shadow-xs overflow-hidden ${sectionSurfaceClass}`}
       >
         {unresolvedChanges.length > 0 && (
           <div
@@ -4153,7 +4154,7 @@ function TableRuleEditor({
                 {formatNumber(rows.length)} allowed)
               </h3>
               {isPreserved && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700">
+                <span className={preservedLockBadgeClass}>
                   <Lock className="h-3 w-3" aria-hidden="true" />
                   Read-only
                 </span>
@@ -4166,7 +4167,7 @@ function TableRuleEditor({
           </div>
 
           {isPreserved && (
-            <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+            <div className="flex items-center gap-2 rounded-lg border border-slate-300 bg-slate-100 px-3 py-2 text-xs text-slate-700">
               <Info className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
               <span>
                 Saved column rules are preserved and locked while table mode is set to Preserve
@@ -4322,9 +4323,7 @@ function TableRuleEditor({
 
       <section
         aria-labelledby="row-rules-heading"
-        className={`rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-3 ${
-          isPreserved ? 'opacity-85' : ''
-        }`}
+        className={`rounded-xl border p-4 shadow-xs space-y-3 ${sectionSurfaceClass}`}
       >
         <div className="space-y-0.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4337,7 +4336,7 @@ function TableRuleEditor({
               </span>
             </div>
             {isPreserved && (
-              <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700">
+              <span className={preservedLockBadgeClass}>
                 <Lock className="h-3 w-3" aria-hidden="true" />
                 Read-only
               </span>

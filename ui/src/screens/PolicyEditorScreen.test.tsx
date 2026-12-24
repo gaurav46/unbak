@@ -3331,6 +3331,16 @@ describe('PolicyEditorScreen', () => {
       /leaves existing destination rows untouched/i,
     );
     expect(screen.getByText(/locked in preserve destination mode/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/^read-only$/i)).toHaveLength(2);
+
+    const entitySection = screen.getByRole('region', { name: /entity binding · dbo\.patients/i });
+    const columnSection = screen.getByRole('region', { name: /^column allow-list/i });
+    const rowSection = screen.getByRole('region', { name: /^row rules$/i });
+    for (const section of [entitySection, columnSection, rowSection]) {
+      expect(section).not.toHaveClass('opacity-85');
+      expect(section).toHaveClass('border-dashed', 'border-slate-300', 'bg-slate-50');
+    }
+
     expect(entityTypeInput).toBeDisabled();
     expect(screen.getByLabelText(/key column/i)).toBeDisabled();
     expect(screen.getByRole('checkbox', { name: /allow column mrn/i })).toBeDisabled();
@@ -3342,6 +3352,11 @@ describe('PolicyEditorScreen', () => {
     await user.selectOptions(modeSelect, 'de_identify');
 
     expect(screen.queryByTestId('preserve-destination-notice')).not.toBeInTheDocument();
+    for (const section of [entitySection, columnSection, rowSection]) {
+      expect(section).not.toHaveClass('opacity-85');
+      expect(section).not.toHaveClass('border-dashed');
+      expect(section).toHaveClass('border-slate-200', 'bg-white');
+    }
     expect(entityTypeInput).not.toBeDisabled();
     expect(entityTypeInput.value).toBe(initialEntityType);
     expect(mrnActionSelect).not.toBeDisabled();
