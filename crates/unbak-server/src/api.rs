@@ -1148,6 +1148,7 @@ async fn list_sessions(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ActiveSessionSummary>>> {
+    user.require_interactive_session()?;
     let token_hash = extract_bearer_token_hash(&headers)?;
     let sessions = state
         .store
@@ -1161,6 +1162,7 @@ async fn revoke_session(
     State(state): State<AppState>,
     ApiPath(session_id): ApiPath<Uuid>,
 ) -> Result<Json<RevokeSessionResponse>> {
+    user.require_interactive_session()?;
     let revoked = state.store.revoke_user_session(&user, session_id).await?;
     emit_event(
         &state,
@@ -1181,6 +1183,7 @@ async fn logout_other_sessions(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<LogoutOtherSessionsResponse>> {
+    user.require_interactive_session()?;
     let token_hash = extract_bearer_token_hash(&headers)?;
     let res = state
         .store
