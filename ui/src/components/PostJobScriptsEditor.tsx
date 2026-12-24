@@ -455,7 +455,7 @@ export function PostJobScriptsEditor({
       </div>
 
       {validation?.listError && (
-        <div id={getPostJobListErrorId(idPrefix)} tabIndex={-1} className="focus:outline-none">
+        <div id={getPostJobListErrorId(idPrefix)} tabIndex={-1} className="focus-ring-visible">
           <FormErrorSummary error={validation.listError} />
         </div>
       )}

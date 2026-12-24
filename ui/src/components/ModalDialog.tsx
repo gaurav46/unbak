@@ -264,7 +264,7 @@ export function ModalDialog({
     hasSlots && !FLEX_COL_CLASS_RE.test(className) && 'flex-col',
     hasSlots && !hasExplicitOverflow && 'overflow-hidden',
     !hasSlots && !isFullHeight && !hasExplicitOverflow && 'overflow-y-auto',
-    'focus:outline-none',
+    'focus-ring-visible',
   );
 
   const bodyRegionProps = bodyAriaLabel

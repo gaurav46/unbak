@@ -572,7 +572,7 @@ export function AppShell({
                         aria-label="Account menu"
                         tabIndex={-1}
                         onKeyDown={handleDesktopMenuKeyDown}
-                        className="absolute right-0 top-full mt-2 z-40 w-56 rounded-xl border border-outline bg-white shadow-lg p-1.5 space-y-0.5 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                        className="absolute right-0 top-full mt-2 z-40 w-56 rounded-xl border border-outline bg-white shadow-lg p-1.5 space-y-0.5 focus-ring-visible"
                       >
                         <a
                           href={accountHref}
@@ -660,7 +660,7 @@ export function AppShell({
                     role="dialog"
                     aria-label="Account and theme menu"
                     tabIndex={-1}
-                    className="sm:hidden absolute right-0 top-full mt-2 z-40 w-64 max-w-[calc(100vw-1.75rem)] rounded-xl border border-outline bg-white shadow-lg p-3 space-y-3 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                    className="sm:hidden absolute right-0 top-full mt-2 z-40 w-64 max-w-[calc(100vw-1.75rem)] rounded-xl border border-outline bg-white shadow-lg p-3 space-y-3 focus-ring-visible"
                   >
                     <div className="space-y-2 border-b border-slate-200 pb-2.5">
                       <div className="flex items-center gap-2 text-sm text-on-surface">
@@ -741,7 +741,7 @@ export function AppShell({
           ref={mainRef}
           id="main-content"
           tabIndex={-1}
-          className="flex-1 p-4 sm:p-6 2xl:px-8 max-w-7xl 2xl:max-w-[1600px] min-[2400px]:max-w-[2000px] w-full mx-auto focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+          className="flex-1 p-4 sm:p-6 2xl:px-8 max-w-7xl 2xl:max-w-[1600px] min-[2400px]:max-w-[2000px] w-full mx-auto focus-ring-visible"
         >
           {showEphemeralBanner && (
             <section

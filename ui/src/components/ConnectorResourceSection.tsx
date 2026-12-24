@@ -410,7 +410,7 @@ export function ConnectorResourceSection<
                     id={headingId}
                     ref={headingRef}
                     tabIndex={headingRef ? -1 : undefined}
-                    className="text-base font-semibold text-slate-900 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                    className="text-base font-semibold text-slate-900 focus-ring-visible"
                   >
                     {title}
                   </h2>

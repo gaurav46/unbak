@@ -352,7 +352,7 @@ export function PolicyEditorScreen({
                   <h2
                     ref={policiesHeadingRef}
                     tabIndex={-1}
-                    className="text-sm font-semibold text-slate-900 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                    className="text-sm font-semibold text-slate-900 focus-ring-visible"
                   >
                     Policies
                   </h2>

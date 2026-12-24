@@ -142,7 +142,7 @@ export function RolesTab({
                     <h2
                       ref={rolesHeadingRef}
                       tabIndex={-1}
-                      className="text-base font-semibold text-slate-900 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                      className="text-base font-semibold text-slate-900 focus-ring-visible"
                     >
                       Role Definitions &amp; Permission Matrix
                     </h2>

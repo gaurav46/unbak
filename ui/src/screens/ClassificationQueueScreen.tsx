@@ -1666,7 +1666,7 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
           <h2
             ref={rulePacksHeadingRef}
             tabIndex={-1}
-            className="text-lg font-bold text-slate-900 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+            className="text-lg font-bold text-slate-900 focus-ring-visible"
           >
             Custom Sensitivity Rule Packs
           </h2>

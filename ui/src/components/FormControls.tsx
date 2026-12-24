@@ -303,7 +303,7 @@ export function focusFieldById(id: string): boolean {
     focusable.focus();
     return true;
   }
-  if (target.tabIndex >= 0) {
+  if (target.tabIndex >= 0 || target.hasAttribute('tabindex')) {
     target.focus();
     return true;
   }
