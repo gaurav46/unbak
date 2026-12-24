@@ -84,3 +84,7 @@ harness = false
 [[bench]]
 name = "retry_failed_partitions_latency"
 harness = false
+
+[[bench]]
+name = "notification_routing_contention"
+harness = false

@@ -58,8 +58,10 @@ import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
+import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import type { RegisterDirtyGuard } from '../lib/dirtyGuard';
 import {
+  escapePosixSingleQuoted,
   hasControlCharacters,
   isViteDevProxyUrl,
   resolveDefaultServerUrl,
@@ -317,25 +319,31 @@ function TokenScopesBadge({
             <div className="border-b border-outline-variant pb-1.5 text-xs font-semibold text-on-surface-variant">
               Granted scopes ({scopes.length})
             </div>
-            <ul className="mt-2 max-h-60 space-y-2 overflow-y-auto text-xs">
-              {scopes.map((scope) => {
-                const info = catalogByPermission.get(scope);
-                return (
-                  <li key={scope} className="flex items-baseline justify-between gap-3">
-                    {info ? (
-                      <>
-                        <span className="font-medium text-on-surface">{info.label}</span>
-                        <code className="shrink-0 font-mono text-[11px] text-on-surface-variant">
-                          {scope}
-                        </code>
-                      </>
-                    ) : (
-                      <code className="font-mono text-xs text-on-surface">{scope}</code>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
+            <ScrollableRegion
+              axis="y"
+              ariaLabel={`Granted scopes list for ${tokenName}`}
+              className="mt-2 max-h-60"
+            >
+              <ul className="space-y-2 text-xs">
+                {scopes.map((scope) => {
+                  const info = catalogByPermission.get(scope);
+                  return (
+                    <li key={scope} className="flex items-baseline justify-between gap-3">
+                      {info ? (
+                        <>
+                          <span className="font-medium text-on-surface">{info.label}</span>
+                          <code className="shrink-0 font-mono text-[11px] text-on-surface-variant">
+                            {scope}
+                          </code>
+                        </>
+                      ) : (
+                        <code className="font-mono text-xs text-on-surface">{scope}</code>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </ScrollableRegion>
           </div>,
           document.body,
         )}
@@ -630,7 +638,7 @@ function CopyCurlButton({ copied, disabled, onClick }: CopyCurlButtonProps) {
 const PREVIEW_TOKEN_PLACEHOLDER = 'unbak_pqt_...';
 
 /** @testOnly */
-export { isViteDevProxyUrl, resolveDefaultServerUrl, validateServerUrl };
+export { escapePosixSingleQuoted, isViteDevProxyUrl, resolveDefaultServerUrl, validateServerUrl };
 
 function defaultServerUrl(): string {
   return resolveDefaultServerUrl();
@@ -651,10 +659,6 @@ export function validateWorkerPath(raw: string, label: string): WorkerPathValida
     return { ok: true, value: null };
   }
   return { ok: true, value: trimmed };
-}
-
-export function escapePosixSingleQuoted(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 export interface WorkerSnippetOptions {
@@ -1186,20 +1190,38 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
   }
 
   const sessions = sessionsQuery.data ?? [];
-  const otherSessionsCount = sessions.filter((s) => !s.is_current).length;
+  const sessionRows: { session: ActiveSessionSummary; removableIndex: number | null }[] = [];
+  let nextRemovableSessionIndex = 0;
+  for (const session of sessions) {
+    sessionRows.push({
+      session,
+      removableIndex: session.is_current ? null : nextRemovableSessionIndex++,
+    });
+  }
+  const otherSessionsCount = nextRemovableSessionIndex;
+  const { armRemovalFocus: armSessionRemovalFocus, getItemRef: getSessionRevokeRef } =
+    useListRemovalFocus({
+      itemCount: otherSessionsCount,
+      fallbackRef: sessionsHeadingRef,
+    });
 
-  async function handleRevokeSession(session: ActiveSessionSummary) {
+  async function handleRevokeSession(session: ActiveSessionSummary, removableIndex: number) {
     setSessionError(null);
     setRevokingSessionId(session.id);
     try {
       await revokeSession.mutateAsync(session.id);
       if (!mountedRef.current) return;
+      armSessionRemovalFocus(removableIndex);
       const msg = `Revoked session on ${session.device}.`;
       setSessionConfirmation(msg);
       announce(msg);
     } catch (err) {
       if (!mountedRef.current) return;
       setSessionError(errorMessage(err));
+      const active = document.activeElement;
+      if (active === null || active === document.body) {
+        restoreFocusOrFallback(sessionsHeadingRef);
+      }
     } finally {
       if (mountedRef.current) {
         setRevokingSessionId(null);
@@ -1432,7 +1454,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-outline-variant text-sm">
-                  {sessions.map((session) => {
+                  {sessionRows.map(({ session, removableIndex }) => {
                     const signedIn = formatSessionSignedIn(session.created_at);
                     const lastSeen = formatSessionLastSeen(session.last_seen_at);
                     const expires = formatSessionExpiry(session.expires_at);
@@ -1477,16 +1499,17 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                           </time>
                         </td>
                         <td className="py-4 pl-4 text-right whitespace-nowrap">
-                          {session.is_current ? (
+                          {session.is_current || removableIndex === null ? (
                             <span className="text-xs font-medium text-on-surface-variant">
                               Current
                             </span>
                           ) : (
                             <button
+                              ref={getSessionRevokeRef(removableIndex)}
                               type="button"
                               disabled={isRevoking || signingOutOthers}
                               aria-label={`Revoke session ${session.device}`}
-                              onClick={() => void handleRevokeSession(session)}
+                              onClick={() => void handleRevokeSession(session, removableIndex)}
                               className="inline-flex h-8 items-center justify-center rounded-full border border-outline-variant bg-surface px-3.5 text-xs font-medium text-on-surface hover:border-primary hover:text-primary transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               {isRevoking ? 'Revoking…' : 'Revoke'}

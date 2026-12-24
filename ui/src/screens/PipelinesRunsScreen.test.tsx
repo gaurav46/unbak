@@ -5192,11 +5192,46 @@ describe('PipelinesRunsScreen', () => {
       expect(within(complianceTable).getByText('col_0000')).toBeInTheDocument();
       expect(within(complianceTable).queryByText('col_0499')).not.toBeInTheDocument();
 
-      const lineageItems = within(lineageSection).getAllByRole('listitem');
+      const lineageRegion = within(lineageSection).getByRole('region', {
+        name: 'Column lineage list',
+      });
+      expect(lineageRegion).toHaveClass('overflow-auto');
+      const lineageItems = within(lineageRegion).getAllByRole('listitem');
       expect(lineageItems.length).toBeGreaterThan(0);
       expect(lineageItems.length).toBeLessThan(40);
+      for (const item of lineageItems) {
+        const idx = Number(item.getAttribute('data-index'));
+        expect(item).toHaveAttribute('aria-setsize', '500');
+        expect(item).toHaveAttribute('aria-posinset', String(idx + 1));
+      }
       expect(within(lineageSection).getByText(/col_0000_out/)).toBeInTheDocument();
       expect(within(lineageSection).queryByText(/col_0499_out/)).not.toBeInTheDocument();
+
+      // Scrolling the column lineage region updates mounted indices and 1-based aria-posinset.
+      Object.defineProperties(lineageRegion, {
+        clientHeight: { configurable: true, value: 280 },
+        scrollHeight: { configurable: true, value: 12_000 },
+      });
+      lineageRegion.scrollTop = 6000;
+      fireEvent.scroll(lineageRegion);
+      const scrolledLineageItems = within(lineageRegion).getAllByRole('listitem');
+      expect(scrolledLineageItems.length).toBeGreaterThan(0);
+      const scrolledIndices = scrolledLineageItems.map((el) =>
+        Number(el.getAttribute('data-index')),
+      );
+      expect(Math.min(...scrolledIndices)).toBeGreaterThan(100);
+      for (const item of scrolledLineageItems) {
+        const idx = Number(item.getAttribute('data-index'));
+        expect(item).toHaveAttribute('aria-setsize', '500');
+        expect(item).toHaveAttribute('aria-posinset', String(idx + 1));
+      }
+
+      // Print mode renders the full static non-virtualized <ul> of all 500 lineage entries.
+      fireEvent(window, new Event('beforeprint'));
+      expect(within(lineageSection).getAllByRole('listitem')).toHaveLength(500);
+      expect(within(lineageSection).getByText(/col_0499_out/)).toBeInTheDocument();
+      fireEvent(window, new Event('afterprint'));
+      expect(within(lineageSection).getAllByRole('listitem').length).toBeLessThan(40);
 
       // Exports must still contain all 500 items despite virtualization.
       await user.click(within(complianceSection).getByRole('button', { name: /export csv/i }));
@@ -7546,7 +7581,7 @@ describe('PipelinesRunsScreen', () => {
       /Pre-run check: 15m/i,
     );
     expect(screen.getByTestId(`pipeline-freshness-banner-${PIPELINE_CLAIMS}`)).toHaveTextContent(
-      /Pre-run freshness check queued \(snapshot 3h 12m old, limit 15m\)\. Run will start once unbak-worker completes scan\./i,
+      /Pre-run freshness check queued \(snapshot 3h 12m old, limit 15m\)\. The scheduled run will start automatically once the schema scan completes\./i,
     );
 
     // Open EditPipelineForm, change freshness limit to 1 hour (3600s), and toggle off then on.
@@ -7571,6 +7606,323 @@ describe('PipelinesRunsScreen', () => {
     expect(
       await screen.findByTestId(`pipeline-freshness-meta-${PIPELINE_CLAIMS}`),
     ).toHaveTextContent(/Pre-run check: Off/i);
+  });
+
+  it('scopes PreRunFreshnessFields below ScheduleEditorFields across create, edit, and clone forms', async () => {
+    const user = userEvent.setup();
+    const createPayloads: Array<Record<string, unknown>> = [];
+    const scheduledPipe: Pipeline = {
+      id: PIPELINE_CLAIMS,
+      name: 'nightly-billing-mask',
+      connection_id: '00000000-0000-4000-8002-000000000002',
+      policy_id: POLICY_CLINICAL,
+      policy_version: 2,
+      sink_id: '00000000-0000-4000-8003-000000000002',
+      target_mode: 'lake',
+      drift_policy: 'block_breaking',
+      destination_namespace_mode: 'source_defined',
+      pre_run_freshness_check_enabled: true,
+      pre_run_freshness_limit_secs: 900,
+      pending_freshness_discovery_job_id: null,
+      pending_freshness_scheduled_for: null,
+      pending_freshness_snapshot_at: null,
+      schedule_cron: '0 2 * * *',
+      schedule_timezone: 'UTC',
+      schedule_enabled: true,
+      next_run_at: '2026-12-23T02:00:00Z',
+      last_scheduled_at: null,
+      consecutive_failures: 0,
+      first_failure_at: null,
+      failure_warning_sent_at: null,
+      auto_disabled_at: null,
+      auto_disable_reason: null,
+      failure_warning_count: 20,
+      failure_warning_window_hours: 96,
+      failure_auto_disable_count: 30,
+      failure_auto_disable_window_hours: 168,
+      post_job_scripts: [],
+      retry_max_attempts: 5,
+      retry_initial_delay_secs: 10,
+      retry_max_delay_secs: 300,
+      retry_backoff_multiplier: 2,
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-11-19T09:00:00Z',
+    };
+    const manualPipe: Pipeline = {
+      ...scheduledPipe,
+      id: PIPELINE_CLINICAL,
+      name: 'adhoc-clinical-export',
+      pre_run_freshness_check_enabled: false,
+      schedule_cron: null,
+      schedule_timezone: null,
+      schedule_enabled: false,
+      next_run_at: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([scheduledPipe, manualPipe])),
+      http.post(`${API_BASE}/pipelines`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        createPayloads.push(body);
+        return HttpResponse.json(
+          {
+            ...manualPipe,
+            id: '00000000-0000-4000-8004-000000000099',
+            name: typeof body.name === 'string' ? body.name : 'manual-created-pipe',
+            pre_run_freshness_check_enabled: Boolean(body.pre_run_freshness_check_enabled),
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'nightly-billing-mask' });
+
+    // 1. CreatePipelineForm: manual by default -> ScheduleEditorFields above neutral note, submits false.
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = await screen.findByRole('form', { name: /create pipeline/i });
+    const createScheduleTabs = within(createForm).getByRole('tablist', { name: /schedule type/i });
+    const createFreshnessSection = within(createForm).getByTestId(
+      'create-pipeline-pre-run-freshness',
+    );
+    expect(
+      createScheduleTabs.compareDocumentPosition(createFreshnessSection) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(createFreshnessSection).toHaveTextContent(
+      /Pre-run schema checks apply only to scheduled runs\./i,
+    );
+    expect(
+      within(createForm).queryByRole('switch', { name: /pre-run schema check/i }),
+    ).not.toBeInTheDocument();
+    expect(within(createForm).queryByLabelText(/freshness limit/i)).not.toBeInTheDocument();
+
+    // Switching to Scheduled reveals controls; switching back to Manual hides them.
+    await user.click(within(createScheduleTabs).getByRole('tab', { name: /^scheduled$/i }));
+    expect(
+      within(createForm).getByRole('switch', { name: /pre-run schema check/i }),
+    ).toBeInTheDocument();
+    expect(within(createForm).getByLabelText(/freshness limit/i)).toBeInTheDocument();
+
+    await user.click(within(createScheduleTabs).getByRole('tab', { name: /^manual$/i }));
+    expect(
+      within(createForm).queryByRole('switch', { name: /pre-run schema check/i }),
+    ).not.toBeInTheDocument();
+
+    // Even with a blocking drift policy, manual creation sends pre_run_freshness_check_enabled: false.
+    await user.type(within(createForm).getByLabelText(/pipeline name/i), 'manual-billing-run');
+    await user.selectOptions(
+      within(createForm).getByLabelText(/schema-drift gate/i),
+      'block_breaking',
+    );
+    await user.click(within(createForm).getByRole('button', { name: /create pipeline/i }));
+    await waitFor(() => expect(createPayloads).toHaveLength(1));
+    expect(createPayloads[0]).toMatchObject({
+      name: 'manual-billing-run',
+      drift_policy: 'block_breaking',
+      pre_run_freshness_check_enabled: false,
+      schedule_cron: null,
+    });
+
+    // 2. EditPipelineForm: ScheduleEditorFields above PreRunFreshnessFields, preserves state across manual toggle.
+    await user.click(screen.getByRole('button', { name: /edit nightly-billing-mask/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline nightly-billing-mask/i,
+    });
+    const editScheduleTabs = within(editForm).getByRole('tablist', { name: /schedule type/i });
+    const editFreshnessSection = within(editForm).getByTestId(
+      `edit-pipeline-${PIPELINE_CLAIMS}-pre-run-freshness`,
+    );
+    expect(
+      editScheduleTabs.compareDocumentPosition(editFreshnessSection) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    await user.selectOptions(within(editForm).getByLabelText(/freshness limit/i), '3600');
+    await user.click(within(editForm).getByRole('switch', { name: /pre-run schema check/i }));
+    expect(within(editForm).getByRole('switch', { name: /pre-run schema check/i })).toHaveAttribute(
+      'aria-checked',
+      'false',
+    );
+
+    await user.click(within(editScheduleTabs).getByRole('tab', { name: /^manual$/i }));
+    expect(
+      within(editForm).queryByRole('switch', { name: /pre-run schema check/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(editForm).getByTestId(`edit-pipeline-${PIPELINE_CLAIMS}-pre-run-freshness`),
+    ).toHaveTextContent(/Pre-run schema checks apply only to scheduled runs\./i);
+
+    await user.click(within(editScheduleTabs).getByRole('tab', { name: /^scheduled$/i }));
+    expect(within(editForm).getByRole('switch', { name: /pre-run schema check/i })).toHaveAttribute(
+      'aria-checked',
+      'false',
+    );
+    expect(within(editForm).getByLabelText(/freshness limit/i)).toHaveValue('3600');
+    await user.click(within(editForm).getByRole('button', { name: /cancel/i }));
+
+    // 3. ClonePipelineModal: manual pipeline hides controls; scheduled pipeline preserves state across toggle.
+    await user.click(screen.getByRole('button', { name: /clone adhoc-clinical-export/i }));
+    const manualCloneDialog = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    const manualCloneTabs = within(manualCloneDialog).getByRole('tablist', {
+      name: /schedule type/i,
+    });
+    const manualCloneFreshness = within(manualCloneDialog).getByTestId(
+      'clone-pipeline-pre-run-freshness',
+    );
+    expect(
+      manualCloneTabs.compareDocumentPosition(manualCloneFreshness) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(manualCloneFreshness).toHaveTextContent(
+      /Pre-run schema checks apply only to scheduled runs\./i,
+    );
+    expect(
+      within(manualCloneDialog).queryByRole('switch', { name: /pre-run schema check/i }),
+    ).not.toBeInTheDocument();
+    await user.click(within(manualCloneDialog).getByRole('button', { name: /^cancel$/i }));
+
+    await user.click(screen.getByRole('button', { name: /clone nightly-billing-mask/i }));
+    const scheduledCloneDialog = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    const scheduledCloneTabs = within(scheduledCloneDialog).getByRole('tablist', {
+      name: /schedule type/i,
+    });
+    await user.selectOptions(
+      within(scheduledCloneDialog).getByLabelText(/freshness limit/i),
+      '3600',
+    );
+    await user.click(
+      within(scheduledCloneDialog).getByRole('switch', { name: /pre-run schema check/i }),
+    );
+    await user.click(within(scheduledCloneTabs).getByRole('tab', { name: /^manual$/i }));
+    expect(
+      within(scheduledCloneDialog).queryByRole('switch', { name: /pre-run schema check/i }),
+    ).not.toBeInTheDocument();
+    await user.click(within(scheduledCloneTabs).getByRole('tab', { name: /^scheduled$/i }));
+    expect(
+      within(scheduledCloneDialog).getByRole('switch', { name: /pre-run schema check/i }),
+    ).toHaveAttribute('aria-checked', 'false');
+    expect(within(scheduledCloneDialog).getByLabelText(/freshness limit/i)).toHaveValue('3600');
+  });
+
+  it('live-updates PendingFreshnessBanner snapshot age via useLiveClock and skips timers for null or invalid timestamps', async () => {
+    let fakeNowMs = Date.parse('2026-12-23T12:00:00Z');
+    const capturedTickCallbacks: Array<() => void> = [];
+    const realSetInterval = window.setInterval.bind(window);
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNowMs);
+    const setIntervalSpy = vi.spyOn(window, 'setInterval').mockImplementation(((
+      handler: TimerHandler,
+      timeout?: number,
+      ...args: unknown[]
+    ) => {
+      if (timeout === 1_000 && typeof handler === 'function') {
+        capturedTickCallbacks.push(handler as () => void);
+        return (capturedTickCallbacks.length + 1000) as unknown as ReturnType<
+          typeof window.setInterval
+        >;
+      }
+      return realSetInterval(handler, timeout, ...args);
+    }) as typeof window.setInterval);
+
+    const basePipe: Pipeline = {
+      id: PIPELINE_CLAIMS,
+      name: 'nightly-billing-mask',
+      connection_id: '00000000-0000-4000-8002-000000000002',
+      policy_id: POLICY_CLINICAL,
+      policy_version: 2,
+      sink_id: '00000000-0000-4000-8003-000000000002',
+      target_mode: 'lake',
+      drift_policy: 'block_breaking',
+      destination_namespace_mode: 'source_defined',
+      pre_run_freshness_check_enabled: true,
+      pre_run_freshness_limit_secs: 900,
+      pending_freshness_discovery_job_id: '00000000-0000-4000-8009-000000000099',
+      pending_freshness_scheduled_for: '2026-12-23T12:00:00Z',
+      pending_freshness_snapshot_at: new Date(fakeNowMs - 59_000).toISOString(),
+      schedule_cron: '0 2 * * *',
+      schedule_timezone: null,
+      schedule_enabled: true,
+      next_run_at: '2026-12-23T02:00:00Z',
+      last_scheduled_at: null,
+      consecutive_failures: 0,
+      first_failure_at: null,
+      failure_warning_sent_at: null,
+      auto_disabled_at: null,
+      auto_disable_reason: null,
+      failure_warning_count: 20,
+      failure_warning_window_hours: 96,
+      failure_auto_disable_count: 30,
+      failure_auto_disable_window_hours: 168,
+      post_job_scripts: [],
+      retry_max_attempts: 5,
+      retry_initial_delay_secs: 10,
+      retry_max_delay_secs: 300,
+      retry_backoff_multiplier: 2,
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-11-19T09:00:00Z',
+    };
+
+    try {
+      server.use(
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([basePipe])),
+        http.get(`${API_BASE}/runs`, () => HttpResponse.json([])),
+      );
+
+      const { unmount } = renderAppAs('riley.operator', 'pipelines');
+      const banner = await screen.findByTestId(`pipeline-freshness-banner-${PIPELINE_CLAIMS}`);
+      expect(banner).toHaveTextContent(
+        /Pre-run freshness check queued \(snapshot < 1m old, limit 15m\)\. The scheduled run will start automatically once the schema scan completes\./i,
+      );
+      expect(banner).not.toHaveTextContent(/unbak-worker/i);
+      expect(capturedTickCallbacks).toHaveLength(1);
+
+      fakeNowMs += 61_000;
+      act(() => {
+        for (const cb of capturedTickCallbacks) {
+          cb();
+        }
+      });
+      expect(banner).toHaveTextContent(
+        /Pre-run freshness check queued \(snapshot 2m old, limit 15m\)\. The scheduled run will start automatically once the schema scan completes\./i,
+      );
+
+      unmount();
+      capturedTickCallbacks.length = 0;
+
+      // Null and invalid pending_freshness_snapshot_at should display fallback copy and skip useLiveClock timer.
+      server.use(
+        http.get(`${API_BASE}/pipelines`, () =>
+          HttpResponse.json([
+            {
+              ...basePipe,
+              id: PIPELINE_CLAIMS,
+              name: 'null-snapshot-pipe',
+              pending_freshness_snapshot_at: null,
+            },
+            {
+              ...basePipe,
+              id: PIPELINE_CLINICAL,
+              name: 'invalid-snapshot-pipe',
+              pending_freshness_snapshot_at: 'not-a-valid-timestamp',
+            },
+          ]),
+        ),
+        http.get(`${API_BASE}/runs`, () => HttpResponse.json([])),
+      );
+
+      renderAppAs('riley.operator', 'pipelines');
+      expect(
+        await screen.findByTestId(`pipeline-freshness-banner-${PIPELINE_CLAIMS}`),
+      ).toHaveTextContent(/Pre-run freshness check queued \(no snapshot yet, limit 15m\)\./i);
+      expect(
+        screen.getByTestId(`pipeline-freshness-banner-${PIPELINE_CLINICAL}`),
+      ).toHaveTextContent(/Pre-run freshness check queued \(snapshot stale, limit 15m\)\./i);
+      expect(capturedTickCallbacks).toHaveLength(0);
+    } finally {
+      dateNowSpy.mockRestore();
+      setIntervalSpy.mockRestore();
+    }
   });
 
   it('omits minHeight on RunPartitionRow and shrinks row heights after viewport widening and retry clearing error_detail', async () => {
@@ -8248,5 +8600,264 @@ describe('PipelinesRunsScreen', () => {
     expect(detailBadge.textContent).toBe('1 of 2 tables');
     const historyBadge = await screen.findByTestId(`run-scope-badge-${selectiveRunId}`);
     expect(historyBadge.textContent).toBe('1 of 2 tables');
+  });
+
+  it('uses shared Switch with high-contrast Material 3 classes for Pre-run schema check across create, edit, and clone forms', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    const assertFreshnessSwitch = async (container: HTMLElement) => {
+      const scheduledTab = within(container).queryByRole('tab', { name: /^scheduled$/i });
+      if (scheduledTab && scheduledTab.getAttribute('aria-selected') !== 'true') {
+        await user.click(scheduledTab);
+      }
+      const toggle = within(container).getByRole('switch', { name: /pre-run schema check/i });
+      const thumb = toggle.querySelector('span[aria-hidden="true"]');
+      const limitSelect = within(container).getByLabelText(/freshness limit/i);
+      const initiallyChecked = toggle.getAttribute('aria-checked') === 'true';
+
+      expect(toggle).toHaveClass('h-5', 'w-9', 'border-2');
+      expect(thumb).not.toBeNull();
+      if (initiallyChecked) {
+        expect(toggle).toHaveClass('border-primary', 'bg-primary');
+        expect(thumb).toHaveClass('bg-on-primary');
+        expect(limitSelect).toBeEnabled();
+
+        await user.click(toggle);
+        expect(toggle).toHaveAttribute('aria-checked', 'false');
+        expect(toggle).toHaveClass('border-outline', 'bg-surface-container-high');
+        expect(thumb).toHaveClass('bg-outline');
+        expect(limitSelect).toBeDisabled();
+
+        await user.click(toggle);
+        expect(toggle).toHaveAttribute('aria-checked', 'true');
+        expect(toggle).toHaveClass('border-primary', 'bg-primary');
+        expect(thumb).toHaveClass('bg-on-primary');
+        expect(limitSelect).toBeEnabled();
+      } else {
+        expect(toggle).toHaveClass('border-outline', 'bg-surface-container-high');
+        expect(thumb).toHaveClass('bg-outline');
+        expect(limitSelect).toBeDisabled();
+
+        await user.click(toggle);
+        expect(toggle).toHaveAttribute('aria-checked', 'true');
+        expect(toggle).toHaveClass('border-primary', 'bg-primary');
+        expect(thumb).toHaveClass('bg-on-primary');
+        expect(limitSelect).toBeEnabled();
+
+        await user.click(toggle);
+        expect(toggle).toHaveAttribute('aria-checked', 'false');
+        expect(toggle).toHaveClass('border-outline', 'bg-surface-container-high');
+        expect(thumb).toHaveClass('bg-outline');
+        expect(limitSelect).toBeDisabled();
+      }
+    };
+
+    // 1. CreatePipelineForm
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = screen.getByRole('form', { name: /create pipeline/i });
+    await assertFreshnessSwitch(createForm);
+
+    // 2. EditPipelineForm
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    await assertFreshnessSwitch(editForm);
+    await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
+
+    // 3. ClonePipelineModal
+    await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
+    const cloneDialog = await screen.findByRole('dialog');
+    await assertFreshnessSwitch(cloneDialog);
+    await user.click(within(cloneDialog).getByRole('button', { name: /^cancel$/i }));
+  });
+
+  it('loads sibling policy tables across different policies in Create, Edit, and Clone forms and recovers via Retry', async () => {
+    const user = userEvent.setup();
+    const siblingPolicyId = '00000000-0000-4000-8006-000000000099';
+    const siblingPipelineId = '00000000-0000-4000-8007-000000000099';
+    let failSiblingExport = true;
+
+    const existingPipelines: Pipeline[] = [
+      {
+        id: PIPELINE_CLINICAL,
+        name: 'clinical-lowerenv-to-clickhouse',
+        connection_id: '00000000-0000-4000-8002-000000000001',
+        policy_id: POLICY_CLINICAL,
+        policy_version: 2,
+        sink_id: '00000000-0000-4000-8003-000000000001',
+        target_mode: 'raw',
+        drift_policy: 'block_breaking',
+        destination_namespace_mode: 'destination_defined',
+        destination_namespace_format: null,
+        destination_table_prefix: 'stg_',
+        pre_run_freshness_check_enabled: true,
+        pre_run_freshness_limit_secs: 900,
+        pending_freshness_discovery_job_id: null,
+        pending_freshness_scheduled_for: null,
+        pending_freshness_snapshot_at: null,
+        schedule_cron: null,
+        schedule_timezone: null,
+        schedule_enabled: false,
+        next_run_at: null,
+        last_scheduled_at: null,
+        consecutive_failures: 0,
+        first_failure_at: null,
+        failure_warning_sent_at: null,
+        auto_disabled_at: null,
+        auto_disable_reason: null,
+        failure_warning_count: 20,
+        failure_warning_window_hours: 96,
+        failure_auto_disable_count: 30,
+        failure_auto_disable_window_hours: 168,
+        post_job_scripts: [],
+        retry_max_attempts: 5,
+        retry_initial_delay_secs: 10,
+        retry_max_delay_secs: 300,
+        retry_backoff_multiplier: 2,
+        created_by: '00000000-0000-4000-8001-000000000002',
+        created_at: '2026-11-18T09:00:00Z',
+      },
+      {
+        id: siblingPipelineId,
+        name: 'sibling-patients-ch',
+        connection_id: '00000000-0000-4000-8002-000000000001',
+        policy_id: siblingPolicyId,
+        policy_version: 1,
+        sink_id: '00000000-0000-4000-8003-000000000001',
+        target_mode: 'raw',
+        drift_policy: 'block_breaking',
+        destination_namespace_mode: 'destination_defined',
+        destination_namespace_format: null,
+        destination_table_prefix: 'stg_',
+        pre_run_freshness_check_enabled: true,
+        pre_run_freshness_limit_secs: 900,
+        pending_freshness_discovery_job_id: null,
+        pending_freshness_scheduled_for: null,
+        pending_freshness_snapshot_at: null,
+        schedule_cron: null,
+        schedule_timezone: null,
+        schedule_enabled: false,
+        next_run_at: null,
+        last_scheduled_at: null,
+        consecutive_failures: 0,
+        first_failure_at: null,
+        failure_warning_sent_at: null,
+        auto_disabled_at: null,
+        auto_disable_reason: null,
+        failure_warning_count: 20,
+        failure_warning_window_hours: 96,
+        failure_auto_disable_count: 30,
+        failure_auto_disable_window_hours: 168,
+        post_job_scripts: [],
+        retry_max_attempts: 5,
+        retry_initial_delay_secs: 10,
+        retry_max_delay_secs: 300,
+        retry_backoff_multiplier: 2,
+        created_by: '00000000-0000-4000-8001-000000000002',
+        created_at: '2026-11-19T09:00:00Z',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(existingPipelines)),
+      http.get(`${API_BASE}/policies/${siblingPolicyId}/export`, () => {
+        if (failSiblingExport) {
+          return HttpResponse.json({ error: 'transient export error' }, { status: 500 });
+        }
+        return HttpResponse.json({
+          policy: {
+            id: siblingPolicyId,
+            name: 'Sibling Patients Policy',
+            description: 'Separate policy sharing clickhouse-lower-env',
+            environment: 'lower-env',
+            target_mode: 'raw',
+            connection_id: '00000000-0000-4000-8002-000000000001',
+            sink_id: '00000000-0000-4000-8003-000000000001',
+            latest_version: 1,
+            latest_version_state: 'approved',
+            latest_approved_version: 1,
+            created_by: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-11-15T09:00:00Z',
+            archived_at: null,
+            archived_by: null,
+          },
+          version: {
+            id: '00000000-0000-4000-8008-000000000099',
+            policy_id: siblingPolicyId,
+            version: 1,
+            definition: {
+              tables: [
+                {
+                  schema_name: 'dbo',
+                  table_name: 'Patients',
+                  columns: [],
+                },
+              ],
+            },
+            state: 'approved',
+            created_by: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-11-15T09:30:00Z',
+          },
+          approvals: [],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    // 1. CreatePipelineForm: sibling export fails initially -> shows incomplete check + Retry (no green badge).
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = screen.getByRole('form', { name: /create pipeline/i });
+    await within(createForm).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+
+    const createPrefixInput = within(createForm).getByLabelText(/table prefix/i);
+    await user.click(createPrefixInput);
+    await user.paste('stg_');
+
+    expect(
+      await within(createForm).findByText('clinical_sandbox.stg_dbo_Patients'),
+    ).toBeInTheDocument();
+    expect(
+      await within(createForm).findByText(/Collision check incomplete on sink/i),
+    ).toBeInTheDocument();
+    expect(within(createForm).queryByText(/No collisions on sink/i)).not.toBeInTheDocument();
+
+    // Clicking Retry refetches the failed sibling policy and surfaces the cross-policy collision.
+    failSiblingExport = false;
+    await user.click(within(createForm).getByRole('button', { name: /^retry$/i }));
+    expect(
+      await within(createForm).findByText(/conflicts with pipeline sibling-patients-ch/i),
+    ).toBeInTheDocument();
+    expect(
+      within(createForm).getByText('Collision: clinical-lowerenv-to-clickhouse +1'),
+    ).toBeInTheDocument();
+
+    // 2. EditPipelineForm: excludes self (clinical-lowerenv-to-clickhouse) and detects sibling-patients-ch.
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(
+      await within(editForm).findByText(/conflicts with pipeline sibling-patients-ch/i),
+    ).toBeInTheDocument();
+    expect(within(editForm).getByText('Collision: sibling-patients-ch')).toBeInTheDocument();
+
+    // 3. ClonePipelineModal: detects collisions with both existing pipelines on the sink.
+    await user.click(
+      screen.getByRole('button', { name: /clone clinical-lowerenv-to-clickhouse/i }),
+    );
+    const cloneDialog = await screen.findByRole('dialog', {
+      name: /clone pipeline/i,
+    });
+    expect(
+      await within(cloneDialog).findByText(/conflicts with pipeline sibling-patients-ch/i),
+    ).toBeInTheDocument();
   });
 });

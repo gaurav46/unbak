@@ -85,11 +85,15 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   `/api/worker/probes/{job_id}/complete`, and `/api/worker/probes/{job_id}/fail`. KEK-wrapped
   `WrappedSecret` envelopes delivered by `unbak-server` are first validated against
   `ALLOWED_CREDENTIAL_SECRET_PURPOSES` (`connection_credential`, `sink_credential`, `backup_cert`,
-  `connection_auth`, `ssh_tunnel_credential`, `tls_client_cert`) via
-  `is_allowed_credential_secret_purpose` / `is_allowed_ssh_tunnel_secret_purpose` /
-  `is_allowed_tls_client_secret_purpose` in `unbak-server`, so `tokenization` or `kek` secrets
-  (`crates/unbak-worker/src/probes.rs`) before KEK unwrapping — rejecting non-credential purposes
-  (such as de-identification or signing keys) fail-closed — and then unwrapped locally via
+  `connection_auth`) for primary credentials (`is_allowed_credential_secret_purpose`),
+  `ALLOWED_SSH_TUNNEL_SECRET_PURPOSES` (`ssh_tunnel_credential`,
+  `is_allowed_ssh_tunnel_secret_purpose`) for SSH bastion tunnels, and
+  `ALLOWED_TLS_CLIENT_SECRET_PURPOSES` (`tls_client_cert`,
+  `is_allowed_tls_client_secret_purpose`) for PostgreSQL mTLS in `unbak-server`, so `tokenization`,
+  `kek`, or cross-purpose private-key secrets
+  (`crates/unbak-worker/src/probes.rs`) before KEK unwrapping — rejecting non-credential or
+  wrong-role purposes (such as de-identification, signing, or mTLS/SSH keys in primary `secret_id`)
+  fail-closed — and then unwrapped locally via
   `--kek-file` (or the `UNBAK_KEK_FILE` environment fallback) into zeroizing `SecretBytes` buffers
   and dropped immediately on completion. Each probe enforces a hard `WORKER_PROBE_TIMEOUT` (`15 s`) wall-clock
   cap and per-worker concurrency limit (`DEFAULT_MAX_CONCURRENT_PROBES = 4`), applies SSRF and

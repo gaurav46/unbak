@@ -68,7 +68,7 @@ function usageTargetRoute(usage: SecretUsageRef): { route: AppRoute; screenLabel
       };
     case 'sink':
       return {
-        route: { screen: 'connections', params: {} },
+        route: { screen: 'connections', params: { sinkId: usage.resource_id } },
         screenLabel: 'Connections & Sinks',
       };
     case 'policy':

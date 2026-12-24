@@ -1051,12 +1051,26 @@ struct CoalescedPageSpanBuffer {
 }
 
 impl CoalescedPageSpanBuffer {
+    fn empty() -> Self {
+        Self {
+            buf: Vec::new(),
+            loaded_first_idx: 0,
+            loaded_end_idx: 0,
+        }
+    }
+
     fn with_capacity(capacity: usize) -> Self {
         Self {
             buf: Vec::with_capacity(capacity),
             loaded_first_idx: 0,
             loaded_end_idx: 0,
         }
+    }
+
+    fn release(&mut self) {
+        self.buf = Vec::new();
+        self.loaded_first_idx = 0;
+        self.loaded_end_idx = 0;
     }
 
     fn load_page<'a>(
@@ -2065,14 +2079,66 @@ struct WindowDecodeParams<'a> {
 }
 
 enum WindowPage<'a> {
-    /// Page slice borrowed from an already-materialized window buffer or decompressed run.
+    /// Page slice borrowed from an already-materialized window buffer, decompressed run,
+    /// or reusable coalesced span buffer.
     Borrowed(&'a [u8]),
-    /// Page bytes were read into the caller-provided `scratch` slice.
-    LoadedInScratch,
     /// Page offset is unavailable in the current window; advance `*page_idx` and continue.
     Skip,
     /// No more pages remain in this window.
     End,
+}
+
+/// Lending provider yielding raw 8 KiB page slices borrowed directly from provider state.
+trait WindowPageProvider {
+    fn next_page(&mut self, idx: usize) -> BakResult<WindowPage<'_>>;
+}
+
+/// Lightweight [`WindowPageProvider`] adapter for closures borrowing from an immutable window slice.
+struct FnPageProvider<'a, F>(F, std::marker::PhantomData<&'a ()>);
+
+impl<'a, F> FnPageProvider<'a, F>
+where
+    F: FnMut(usize) -> BakResult<WindowPage<'a>>,
+{
+    fn new(f: F) -> Self {
+        Self(f, std::marker::PhantomData)
+    }
+}
+
+impl<'a, F> WindowPageProvider for FnPageProvider<'a, F>
+where
+    F: FnMut(usize) -> BakResult<WindowPage<'a>>,
+{
+    fn next_page(&mut self, idx: usize) -> BakResult<WindowPage<'_>> {
+        (self.0)(idx)
+    }
+}
+
+/// Lending [`WindowPageProvider`] borrowing 8 KiB pages directly from a [`CoalescedPageSpanBuffer`].
+struct CoalescedSpanPageProvider<'a> {
+    span_buf: &'a mut CoalescedPageSpanBuffer,
+    reader: &'a BakReader,
+    target_pages: &'a [u64],
+    max_span_bytes: usize,
+    context: &'static str,
+    pages_read: &'a mut usize,
+}
+
+impl WindowPageProvider for CoalescedSpanPageProvider<'_> {
+    fn next_page(&mut self, idx: usize) -> BakResult<WindowPage<'_>> {
+        if idx >= self.target_pages.len() {
+            return Ok(WindowPage::End);
+        }
+        let raw_page = self.span_buf.load_page(
+            self.reader,
+            self.target_pages,
+            idx,
+            self.max_span_bytes,
+            self.context,
+        )?;
+        *self.pages_read = self.pages_read.saturating_add(1);
+        Ok(WindowPage::Borrowed(raw_page))
+    }
 }
 
 enum WindowLoopOutcome {
@@ -2095,18 +2161,14 @@ enum WindowLoopOutcome {
 /// [`DecodeContext::process_page`], intentionally aligning [`StreamingUncompressedSource`] so that
 /// concurrent cancellation and `max_rows` immediately return `CoreError::Cancelled` instead of
 /// deferring cancellation to `run_decode_loop`.
-fn decode_page_window<'a, F>(
+fn decode_page_window<P: WindowPageProvider>(
     ctx: &mut DecodeContext,
     mut params: WindowDecodeParams<'_>,
     batch_reserve: &mut BudgetPermit,
     page_idx: &mut usize,
     resume_slot: &mut Option<u16>,
-    scratch: &mut [u8],
-    mut next_page: F,
-) -> BakResult<WindowLoopOutcome>
-where
-    F: FnMut(usize, &mut [u8]) -> BakResult<WindowPage<'a>>,
-{
+    mut provider: P,
+) -> BakResult<WindowLoopOutcome> {
     loop {
         if ctx.cancel.is_cancelled() {
             return Err(BakError::Core(CoreError::Cancelled));
@@ -2114,9 +2176,8 @@ where
         if ctx.reached_max_rows() {
             return Ok(WindowLoopOutcome::MaxRowsReached);
         }
-        let raw_page: &[u8] = match next_page(*page_idx, scratch)? {
+        let raw_page: &[u8] = match provider.next_page(*page_idx)? {
             WindowPage::Borrowed(page) => page,
-            WindowPage::LoadedInScratch => scratch,
             WindowPage::Skip => {
                 *page_idx += 1;
                 *resume_slot = None;
@@ -2646,8 +2707,7 @@ impl PageWindowSource for SelectiveV2Source<'_> {
                 &mut batch_reserve,
                 &mut active.page_idx,
                 &mut active.resume_slot,
-                &mut [],
-                |idx, _| {
+                FnPageProvider::new(|idx| {
                     if idx >= end_page_idx {
                         return Ok(WindowPage::End);
                     }
@@ -2658,7 +2718,7 @@ impl PageWindowSource for SelectiveV2Source<'_> {
                         Some(raw_page) => WindowPage::Borrowed(raw_page),
                         None => WindowPage::Skip,
                     })
-                },
+                }),
             )
         };
         clear_lob_decomp_scratch(&mut self.lob_resolver);
@@ -2718,6 +2778,9 @@ struct SelectiveUncompressedSource<'a> {
     lob_scratch_bytes: usize,
     page_span_buf_bytes: usize,
     working_bytes: usize,
+    lob_resolver: Option<LazyLobResolver<'a>>,
+    span_buf: CoalescedPageSpanBuffer,
+    span_buf_permit: Option<BudgetPermit>,
     page_idx: usize,
     resume_slot: Option<u16>,
     pages_read: usize,
@@ -2784,11 +2847,72 @@ impl<'a> SelectiveUncompressedSource<'a> {
             lob_scratch_bytes,
             page_span_buf_bytes,
             working_bytes,
+            lob_resolver: None,
+            span_buf: CoalescedPageSpanBuffer::empty(),
+            span_buf_permit: None,
             page_idx: 0,
             resume_slot: None,
             pages_read: 0,
             lob_stats: LazyLobStats::default(),
         })
+    }
+
+    fn acquire_window_permit(
+        &mut self,
+        batch_reserve_bytes: usize,
+        ctx: &DecodeContext,
+    ) -> BakResult<BudgetPermit> {
+        let per_window_bytes = self
+            .lob_scratch_bytes
+            .checked_add(batch_reserve_bytes)
+            .ok_or(BakError::Overflow {
+                context: "selective_uncompressed_acquire_bytes",
+            })?;
+
+        // Fast path: if both persistent caches (`span_buf_permit` and `lob_resolver` when needed)
+        // are already warm across a `WindowOutcome::Continue` boundary, acquire only the
+        // per-window scratch + batch reserve non-blockingly so warm LOB pages and unread
+        // prefetched span pages survive.
+        if self.span_buf_permit.is_some()
+            && (self.lob_cache_bytes == 0 || self.lob_resolver.is_some())
+            && let Some(p) = ctx
+                .budget
+                .try_acquire(per_window_bytes)
+                .map_err(BakError::Core)?
+        {
+            return Ok(p);
+        }
+
+        // Release any held span buffer permit (and warm LOB resolver if span was held) so
+        // `acquire_streaming_window_permit` never blocks while holding `span_buf_permit`.
+        if self.span_buf_permit.is_some() {
+            self.release_persistent_permits();
+        }
+        let span_plus_window_bytes = self
+            .page_span_buf_bytes
+            .checked_add(per_window_bytes)
+            .ok_or(BakError::Overflow {
+                context: "selective_uncompressed_acquire_bytes",
+            })?;
+        let cfg = StreamingLobPermitConfig {
+            reader: self.reader,
+            meta: self.meta,
+            allowed_lob_aus: &self.allowed_lob_aus,
+            lob_cache_bytes: self.lob_cache_bytes,
+            max_lob_uncomp: MAX_TOTAL_UNCOMPRESSED_BYTES,
+            overflow_ctx: "selective_uncompressed_lob_plus_win",
+        };
+        let mut acquired = acquire_streaming_window_permit(
+            &mut self.lob_resolver,
+            &mut self.lob_stats,
+            &cfg,
+            span_plus_window_bytes,
+            ctx,
+        )?;
+        let span_permit = acquired.split(self.page_span_buf_bytes)?;
+        self.span_buf = CoalescedPageSpanBuffer::with_capacity(self.page_span_buf_bytes);
+        self.span_buf_permit = Some(span_permit);
+        Ok(acquired)
     }
 }
 
@@ -2809,48 +2933,32 @@ impl PageWindowSource for SelectiveUncompressedSource<'_> {
             &ctx.budget,
             self.working_bytes,
         );
-        let acquire_bytes =
-            self.working_bytes
-                .checked_add(batch_reserve_bytes)
-                .ok_or(BakError::Overflow {
-                    context: "selective_uncompressed_acquire_bytes",
-                })?;
-
-        // Acquire `lob_cache_bytes + page_span_buf_bytes + lob_scratch_bytes + batch_reserve_bytes`
-        // atomically while holding 0 bytes of ByteBudget.
-        let mut working_permit = ctx
-            .rt_handle
-            .block_on(ctx.budget.acquire_cancellable(acquire_bytes, &ctx.cancel))
-            .map_err(BakError::Core)?;
-        let lob_cache_permit = working_permit.split(self.lob_cache_bytes)?;
-        let mut batch_reserve = working_permit.split(batch_reserve_bytes)?;
-
+        let mut win_permit = self.acquire_window_permit(batch_reserve_bytes, ctx)?;
+        let mut batch_reserve = win_permit.split(batch_reserve_bytes)?;
+        let lob_held = self
+            .lob_resolver
+            .as_ref()
+            .map_or(0, LazyLobResolver::permit_bytes);
+        let span_held = self.span_buf_permit.as_ref().map_or(0, BudgetPermit::bytes);
         let effective_batch_bytes = ctx.effective_batch_bytes(
-            working_permit
+            win_permit
                 .bytes()
-                .saturating_add(lob_cache_permit.bytes())
+                .saturating_add(lob_held)
+                .saturating_add(span_held)
                 .saturating_add(batch_reserve.bytes()),
         );
-        let mut lazy_resolver = (!self.allowed_lob_aus.is_empty()).then(|| {
-            LazyLobResolver::new(
-                self.reader,
-                self.meta,
-                Arc::clone(&self.allowed_lob_aus),
-                ctx.cancel.clone(),
-                self.lob_cache_bytes,
-                MAX_TOTAL_UNCOMPRESSED_BYTES,
-                lob_cache_permit,
-            )
-        });
-        let mut span_buf = CoalescedPageSpanBuffer::with_capacity(self.page_span_buf_bytes);
-        let mut page_buf = [0u8; PAGE_SIZE];
-        let lob_ref = lazy_resolver
+        let lob_ref = self
+            .lob_resolver
             .as_mut()
             .map(|r| LobStoreRef::Lazy(r as &mut dyn LazyLobPageFetcher));
-        let reader = self.reader;
-        let target_pages = &self.target_pages;
-        let page_span_cap = self.page_span_buf_bytes;
-        let pages_read = &mut self.pages_read;
+        let provider = CoalescedSpanPageProvider {
+            span_buf: &mut self.span_buf,
+            reader: self.reader,
+            target_pages: &self.target_pages,
+            max_span_bytes: self.page_span_buf_bytes,
+            context: "selective_uncompressed_page",
+            pages_read: &mut self.pages_read,
+        };
         let outcome = decode_page_window(
             ctx,
             WindowDecodeParams {
@@ -2861,26 +2969,8 @@ impl PageWindowSource for SelectiveUncompressedSource<'_> {
             &mut batch_reserve,
             &mut self.page_idx,
             &mut self.resume_slot,
-            &mut page_buf,
-            |idx, scratch| {
-                if idx >= target_pages.len() {
-                    return Ok(WindowPage::End);
-                }
-                let raw_page = span_buf.load_page(
-                    reader,
-                    target_pages,
-                    idx,
-                    page_span_cap,
-                    "selective_uncompressed_page",
-                )?;
-                scratch.copy_from_slice(raw_page);
-                *pages_read += 1;
-                Ok(WindowPage::LoadedInScratch)
-            },
+            provider,
         )?;
-        if let Some(r) = lazy_resolver.as_ref() {
-            self.lob_stats.accumulate(r.stats());
-        }
         match outcome {
             WindowLoopOutcome::Finished | WindowLoopOutcome::MaxRowsReached => {
                 Ok(WindowOutcome::Continue)
@@ -2892,7 +2982,11 @@ impl PageWindowSource for SelectiveUncompressedSource<'_> {
         }
     }
 
-    fn release_persistent_permits(&mut self) {}
+    fn release_persistent_permits(&mut self) {
+        release_lob_resolver(&mut self.lob_resolver, &mut self.lob_stats);
+        self.span_buf.release();
+        self.span_buf_permit = None;
+    }
 
     fn log_summary(&self, ctx: &DecodeContext) {
         tracing::debug!(
@@ -3220,8 +3314,7 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
                 &mut batch_reserve,
                 &mut active.page_idx,
                 &mut active.resume_slot,
-                &mut [],
-                |idx, _| {
+                FnPageProvider::new(|idx| {
                     let Some(&mtf_off) = page_offsets.get(idx) else {
                         return Ok(WindowPage::End);
                     };
@@ -3229,7 +3322,7 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
                         Some(raw_page) => WindowPage::Borrowed(raw_page),
                         None => WindowPage::Skip,
                     })
-                },
+                }),
             )
         };
         clear_lob_decomp_scratch(&mut self.lob_resolver);
@@ -3458,13 +3551,18 @@ impl PageWindowSource for SampleIndexedUncompressedSource<'_> {
         );
         let active_pages = &self.lookahead[..active_len];
         let mut span_buf = CoalescedPageSpanBuffer::with_capacity(page_span_buf_bytes);
-        let mut page_buf = [0u8; PAGE_SIZE];
         let lob_ref = self
             .lob_resolver
             .as_mut()
             .map(|r| LobStoreRef::Lazy(r as &mut dyn LazyLobPageFetcher));
-        let reader = self.reader;
-        let pages_read = &mut self.pages_read;
+        let provider = CoalescedSpanPageProvider {
+            span_buf: &mut span_buf,
+            reader: self.reader,
+            target_pages: active_pages,
+            max_span_bytes: page_span_buf_bytes,
+            context: "sample_indexed_uncompressed_page",
+            pages_read: &mut self.pages_read,
+        };
         let outcome = decode_page_window(
             ctx,
             WindowDecodeParams {
@@ -3475,22 +3573,7 @@ impl PageWindowSource for SampleIndexedUncompressedSource<'_> {
             &mut batch_reserve,
             &mut self.lookahead_idx,
             &mut self.resume_slot,
-            &mut page_buf,
-            |idx, scratch| {
-                if idx >= active_pages.len() {
-                    return Ok(WindowPage::End);
-                }
-                let raw_page = span_buf.load_page(
-                    reader,
-                    active_pages,
-                    idx,
-                    page_span_buf_bytes,
-                    "sample_indexed_uncompressed_page",
-                )?;
-                scratch.copy_from_slice(raw_page);
-                *pages_read = pages_read.saturating_add(1);
-                Ok(WindowPage::LoadedInScratch)
-            },
+            provider,
         )?;
         match outcome {
             WindowLoopOutcome::Finished | WindowLoopOutcome::MaxRowsReached => {
@@ -3960,8 +4043,7 @@ impl PageWindowSource for StreamingV2Source<'_> {
                 &mut batch_reserve,
                 &mut active.page_idx,
                 &mut active.resume_slot,
-                &mut [],
-                |idx, _| {
+                FnPageProvider::new(|idx| {
                     let Some(&page_mtf_offset) = page_offsets.get(idx) else {
                         return Ok(WindowPage::End);
                     };
@@ -3971,7 +4053,7 @@ impl PageWindowSource for StreamingV2Source<'_> {
                             None => WindowPage::Skip,
                         },
                     )
-                },
+                }),
             )
         };
         clear_lob_decomp_scratch(&mut self.lob_resolver);
@@ -4234,13 +4316,12 @@ impl PageWindowSource for StreamingUncompressedSource<'_> {
             &mut batch_reserve,
             &mut page_i,
             &mut self.resume_slot,
-            &mut [],
-            |idx, _| {
+            FnPageProvider::new(|idx| {
                 Ok(match pages.get(idx) {
                     Some(raw_page_arr) => WindowPage::Borrowed(raw_page_arr.as_slice()),
                     None => WindowPage::End,
                 })
-            },
+            }),
         )?;
         match outcome {
             WindowLoopOutcome::Finished => {
@@ -7113,6 +7194,118 @@ mod tests {
         );
         assert_eq!(sample_reads[0].1, 6 * PAGE_SIZE);
         assert_eq!(ctx.budget().stats().in_use, 0);
+    }
+
+    #[test]
+    fn selective_uncompressed_persists_caches_across_continue_and_releases_permits() {
+        let fixture = build_spaced_lob_fixture(6, 2, 0, 128);
+        let reader_inner = Arc::new(CountingBakReader::new(fixture.mtf.clone()));
+        let reader_dyn: Arc<dyn BakReadAt> = Arc::clone(&reader_inner) as Arc<dyn BakReadAt>;
+        let bak_source = MssqlBakSource::from_reader(Arc::clone(&reader_dyn));
+        let bak_reader = BakReader::from_custom(reader_dyn);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let budget = Arc::new(ByteBudget::new(4 * 1024 * 1024).expect("budget"));
+        let cancel = CancellationToken::new();
+        let core_ctx = Ctx::new(
+            RunId::new("selective-uncomp-persist-unit"),
+            Arc::clone(&budget),
+            cancel.clone(),
+        );
+        let meta = rt
+            .block_on(bak_source.ensure_metadata(&core_ctx))
+            .expect("ensure metadata");
+        let table_meta = meta
+            .discovered
+            .catalog
+            .table(&fixture.table_id)
+            .expect("table in catalog");
+        let layout = meta
+            .discovered
+            .layouts
+            .get(&fixture.table_id)
+            .expect("table layout");
+        let proj =
+            Projection::for_table(&fixture.table_id, vec!["id".to_owned(), "note".to_owned()])
+                .expect("projection");
+        let projected_schema = table_meta
+            .projected_arrow_schema(&proj)
+            .expect("projected schema");
+        let projected_cols = resolve_projected_columns(layout, &proj).expect("projected cols");
+        let allowed_lob_aus: Arc<HashSet<u64>> =
+            Arc::new(layout.lob_allocation_unit_ids.iter().copied().collect());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+
+        // Cap first window at 2 rows (1 page of 6 contiguous pages in the coalesced span) so
+        // `decode_next_window` returns `Continue` while 5 prefetched pages remain in `span_buf`.
+        let mut ctx = DecodeContext {
+            target_aus: layout.allocation_unit_ids.iter().copied().collect(),
+            cd_bit_mask: layout.cd_bit_column_mask(),
+            max_lob_bytes: 1024 * 1024,
+            lob_cache_bytes: DEFAULT_LOB_CACHE_BYTES,
+            target_batch_bytes: 1024 * 1024,
+            channel_cap: 4,
+            max_rows: Some(2),
+            table_id: fixture.table_id.clone(),
+            budget: Arc::clone(&budget),
+            cancel,
+            rt_handle: rt.handle().clone(),
+            tx,
+            builder: ProjectedBatchBuilder::with_capacity_hint(
+                projected_schema,
+                &projected_cols,
+                1024 * 1024,
+                Some(2),
+            )
+            .expect("builder"),
+            cd_row_scratch: CdRecordScratch::new(),
+            cd_anchor_scratch: CdRecordScratch::new(),
+            emitted_rows: 0,
+            batches_sent: 0,
+            receiver_closed: false,
+        };
+        let range = ExtentRange {
+            file_id: 1,
+            start_extent: 0,
+            end_extent: u64::MAX,
+        };
+        let mut source =
+            SelectiveUncompressedSource::new(&bak_reader, &meta, range, allowed_lob_aus, &ctx)
+                .expect("selective uncompressed source");
+        assert!(source.lob_resolver.is_none() && source.span_buf_permit.is_none());
+        assert_eq!(budget.stats().in_use, 0);
+
+        reader_inner.reset_reads();
+        assert!(matches!(
+            source.decode_next_window(&mut ctx).expect("first window"),
+            WindowOutcome::Continue
+        ));
+        assert_eq!(ctx.emitted_rows, 2);
+        assert!(source.has_more());
+        assert!(source.lob_resolver.is_some() && source.span_buf_permit.is_some());
+        assert!(budget.stats().in_use > 0);
+        let reads_after_first = reader_inner.read_ranges();
+        assert_eq!(reads_after_first.len(), 2, "got {reads_after_first:?}");
+
+        // Second window reuses prefetched `span_buf` and warm `lob_resolver` with 0 extra reads.
+        ctx.max_rows = None;
+        assert!(matches!(
+            source.decode_next_window(&mut ctx).expect("second window"),
+            WindowOutcome::Continue
+        ));
+        assert_eq!(ctx.emitted_rows, fixture.expected.len());
+        assert!(!source.has_more());
+        assert_eq!(reader_inner.read_ranges().len(), reads_after_first.len());
+
+        source.release_persistent_permits();
+        assert!(source.lob_resolver.is_none() && source.span_buf_permit.is_none());
+        assert_eq!(source.span_buf.buf.capacity(), 0);
+        assert_eq!(budget.stats().in_use, 0);
+        assert!(source.lob_stats.cache_hits > 0);
+        while rx.try_recv().is_ok() {}
     }
 
     #[test]

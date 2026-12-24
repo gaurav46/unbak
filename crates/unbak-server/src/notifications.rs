@@ -1554,6 +1554,7 @@ pub fn spawn_notification_dispatcher(
 ) -> tokio::task::JoinHandle<()> {
     let max_concurrency = config.max_concurrency.max(1);
     let semaphore = Arc::new(Semaphore::new(max_concurrency));
+    let routing = store.subscribe_notification_routing();
 
     tokio::spawn(async move {
         loop {
@@ -1569,22 +1570,11 @@ pub fn spawn_notification_dispatcher(
                         break;
                     };
 
-                    let channels = match store.list_notification_channels().await {
-                        Ok(list) => list,
-                        Err(err) => {
-                            tracing::warn!(
-                                event_id = %event.id,
-                                error = %err,
-                                "failed to load notification channels for event dispatch"
-                            );
-                            continue;
-                        }
-                    };
-
-                    let candidates: Vec<NotificationChannel> = channels
-                        .into_iter()
-                        .filter(|channel| channel.enabled && channel.events.contains(&event.kind))
-                        .collect();
+                    let snapshot = routing.current_snapshot();
+                    let candidates = snapshot.channels_for(event.kind);
+                    if candidates.is_empty() {
+                        continue;
+                    }
 
                     let event_scope = if candidates.iter().any(|channel| {
                         !channel.pipeline_ids.is_empty() || !channel.environments.is_empty()
@@ -1596,7 +1586,7 @@ pub fn spawn_notification_dispatcher(
 
                     for channel in candidates {
                         if let Some(ref scope) = event_scope
-                            && !channel_matches_scope(&channel, scope)
+                            && !channel_matches_scope(channel, scope)
                         {
                             continue;
                         }
@@ -1614,11 +1604,12 @@ pub fn spawn_notification_dispatcher(
                         let events_clone = events.clone();
                         let event_clone = event.clone();
                         let shutdown_clone = shutdown.clone();
+                        let channel_clone = channel.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             let delivery = deliver_to_channel(
                                 store_clone.as_ref(),
-                                &channel,
+                                &channel_clone,
                                 &event_clone,
                                 false,
                                 config,
@@ -1634,7 +1625,7 @@ pub fn spawn_notification_dispatcher(
                             );
                             if delivery.status != NotificationDeliveryStatus::Delivered {
                                 tracing::warn!(
-                                    channel_id = %channel.id,
+                                    channel_id = %channel_clone.id,
                                     delivery_id = %delivery.id,
                                     status = ?delivery.status,
                                     http_status = ?delivery.http_status,
@@ -4628,5 +4619,296 @@ mod tests {
         );
 
         smtp_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn unsubscribed_burst_exceeding_queue_capacity_does_not_drop_subscribed_run_failed_and_uses_zero_store_reads()
+     {
+        let store = Arc::new(InMemoryStore::new());
+        let (admin, _, _) = create_admin_and_secret(&store).await;
+
+        let channel = store
+            .create_notification_channel(
+                &admin,
+                crate::models::CreateNotificationChannelRequest {
+                    name: "RunFailed Only".to_owned(),
+                    kind: NotificationChannelKind::GenericWebhook,
+                    url: "https://hooks.example.com/run-failed".to_owned(),
+                    recipients: Vec::new(),
+                    events: vec![RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create channel");
+
+        let routing = store.subscribe_notification_routing();
+        assert!(routing.is_subscribed(RealtimeEventKind::RunFailed));
+        assert!(!routing.is_subscribed(RealtimeEventKind::RunUpdated));
+        assert!(!routing.is_subscribed(RealtimeEventKind::WorkerFleetUpdated));
+        assert!(!routing.is_subscribed(RealtimeEventKind::ProbeJobUpdated));
+
+        let hub = EventHub::new().with_notification_filter(routing.filter());
+        let rx = hub.take_notification_receiver().expect("rx");
+
+        // Publish a burst of 1,500 unsubscribed events (> 512 NOTIFICATION_QUEUE_CAPACITY)
+        // BEFORE the dispatcher even starts draining, then publish a subscribed RunFailed alert.
+        let unsubscribed_kinds = [
+            RealtimeEventKind::RunUpdated,
+            RealtimeEventKind::WorkerFleetUpdated,
+            RealtimeEventKind::ProbeJobUpdated,
+        ];
+        for i in 0..1_500usize {
+            hub.publish(RealtimeEventDraft {
+                kind: unsubscribed_kinds[i % unsubscribed_kinds.len()],
+                actor_id: None,
+                actor_username: "worker-1".to_owned(),
+                actor_role: "operator".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: format!("run-{i}"),
+                parent_id: None,
+                route_context: None,
+                summary: format!("High-frequency status update #{i}"),
+                affected_user_ids: None,
+                severity: EventSeverity::Info,
+            });
+        }
+
+        let failed_run_id = Uuid::new_v4().to_string();
+        let published_alert = hub.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::RunFailed,
+            actor_id: Some(admin.id()),
+            actor_username: admin.profile.username.clone(),
+            actor_role: admin.primary_role_label(),
+            resource_kind: "run".to_owned(),
+            resource_id: failed_run_id,
+            parent_id: None,
+            route_context: None,
+            summary: "Critical pipeline run failed".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Warning,
+        });
+
+        let read_locks_before = store.inner_read_lock_count();
+
+        let shutdown = CancellationToken::new();
+        let mut cfg = NotificationDispatcherConfig::production(ProbePolicy::strict());
+        cfg.max_retries = 0;
+        let dispatcher = spawn_notification_dispatcher(
+            Arc::clone(&store) as Arc<dyn MetadataStore>,
+            hub.clone(),
+            rx,
+            shutdown.clone(),
+            cfg,
+        );
+
+        // Wait for the subscribed RunFailed alert to be dispatched and recorded.
+        let mut deliveries = Vec::new();
+        for _ in 0..100 {
+            deliveries = store
+                .list_notification_deliveries(Some(channel.id), Some(10))
+                .await
+                .expect("list deliveries");
+            if !deliveries.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Also publish another unsubscribed burst while the dispatcher is running.
+        for i in 0..1_000usize {
+            hub.publish(RealtimeEventDraft {
+                kind: RealtimeEventKind::RunUpdated,
+                actor_id: None,
+                actor_username: "worker-2".to_owned(),
+                actor_role: "operator".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: format!("live-{i}"),
+                parent_id: None,
+                route_context: None,
+                summary: "Live run update".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Info,
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let read_locks_after = store.inner_read_lock_count();
+
+        shutdown.cancel();
+        let _ = dispatcher.await;
+
+        assert_eq!(
+            deliveries.len(),
+            1,
+            "RunFailed alert must be dispatched with zero drops despite >512 unsubscribed burst"
+        );
+        assert_eq!(deliveries[0].channel_id, channel.id);
+        assert_eq!(deliveries[0].event_id, published_alert.id);
+        assert_eq!(deliveries[0].event_kind, RealtimeEventKind::RunFailed);
+        assert_eq!(
+            read_locks_after - read_locks_before,
+            0,
+            "dispatch hot path must acquire zero StoreInner read locks"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_store_channel_crud_immediately_updates_routing_snapshot_and_ordering() {
+        let store = Arc::new(InMemoryStore::new());
+        let (admin, _, _) = create_admin_and_secret(&store).await;
+        let routing = store.subscribe_notification_routing();
+
+        assert!(routing.current_snapshot().subscription_mask().is_empty());
+        assert!(!routing.is_subscribed(RealtimeEventKind::RunFailed));
+
+        // Create two enabled channels subscribed to RunFailed and one disabled channel.
+        let ch1 = store
+            .create_notification_channel(
+                &admin,
+                crate::models::CreateNotificationChannelRequest {
+                    name: "First Alert".to_owned(),
+                    kind: NotificationChannelKind::GenericWebhook,
+                    url: "https://hooks.example.com/first".to_owned(),
+                    recipients: Vec::new(),
+                    events: vec![RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create ch1");
+        let ch2 = store
+            .create_notification_channel(
+                &admin,
+                crate::models::CreateNotificationChannelRequest {
+                    name: "Second Alert".to_owned(),
+                    kind: NotificationChannelKind::GenericWebhook,
+                    url: "https://hooks.example.com/second".to_owned(),
+                    recipients: Vec::new(),
+                    events: vec![
+                        RealtimeEventKind::RunFailed,
+                        RealtimeEventKind::PipelineAutoDisabled,
+                    ],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create ch2");
+        let ch_disabled = store
+            .create_notification_channel(
+                &admin,
+                crate::models::CreateNotificationChannelRequest {
+                    name: "Disabled Alert".to_owned(),
+                    kind: NotificationChannelKind::GenericWebhook,
+                    url: "https://hooks.example.com/disabled".to_owned(),
+                    recipients: Vec::new(),
+                    events: vec![RealtimeEventKind::SchemaDriftDetected],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: false,
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create disabled");
+
+        let snap = routing.current_snapshot();
+        assert!(routing.is_subscribed(RealtimeEventKind::RunFailed));
+        assert!(routing.is_subscribed(RealtimeEventKind::PipelineAutoDisabled));
+        assert!(!routing.is_subscribed(RealtimeEventKind::SchemaDriftDetected));
+
+        let mut expected_order = [ch1.clone(), ch2.clone()];
+        expected_order.sort_by_key(|c| (c.created_at, c.id));
+        let expected_ids: Vec<Uuid> = expected_order.iter().map(|c| c.id).collect();
+        let actual_ids: Vec<Uuid> = snap
+            .channels_for(RealtimeEventKind::RunFailed)
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(actual_ids, expected_ids);
+
+        // Enable ch_disabled -> SchemaDriftDetected immediately becomes subscribed.
+        store
+            .update_notification_channel(
+                &admin,
+                ch_disabled.id,
+                crate::models::UpdateNotificationChannelRequest {
+                    name: None,
+                    kind: None,
+                    url: None,
+                    recipients: None,
+                    events: None,
+                    pipeline_ids: None,
+                    environments: None,
+                    enabled: Some(true),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("enable ch_disabled");
+        assert!(routing.is_subscribed(RealtimeEventKind::SchemaDriftDetected));
+        assert_eq!(
+            routing
+                .current_snapshot()
+                .channels_for(RealtimeEventKind::SchemaDriftDetected)
+                .len(),
+            1
+        );
+
+        // Disable ch2 -> PipelineAutoDisabled immediately clears while RunFailed remains set via ch1.
+        store
+            .update_notification_channel(
+                &admin,
+                ch2.id,
+                crate::models::UpdateNotificationChannelRequest {
+                    name: None,
+                    kind: None,
+                    url: None,
+                    recipients: None,
+                    events: None,
+                    pipeline_ids: None,
+                    environments: None,
+                    enabled: Some(false),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("disable ch2");
+        assert!(!routing.is_subscribed(RealtimeEventKind::PipelineAutoDisabled));
+        assert!(routing.is_subscribed(RealtimeEventKind::RunFailed));
+        assert_eq!(
+            routing
+                .current_snapshot()
+                .channels_for(RealtimeEventKind::RunFailed)
+                .len(),
+            1
+        );
+
+        // Delete remaining channels -> mask becomes empty.
+        store
+            .delete_notification_channel(&admin, ch1.id)
+            .await
+            .expect("delete ch1");
+        store
+            .delete_notification_channel(&admin, ch2.id)
+            .await
+            .expect("delete ch2");
+        store
+            .delete_notification_channel(&admin, ch_disabled.id)
+            .await
+            .expect("delete ch_disabled");
+
+        assert!(routing.current_snapshot().subscription_mask().is_empty());
+        assert!(!routing.is_subscribed(RealtimeEventKind::RunFailed));
+        assert!(!routing.is_subscribed(RealtimeEventKind::SchemaDriftDetected));
     }
 }

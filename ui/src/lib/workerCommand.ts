@@ -122,3 +122,12 @@ export function resolveDefaultServerUrl(options?: DefaultServerUrlOptions): stri
   }
   return FALLBACK_SERVER_URL;
 }
+
+export function escapePosixSingleQuoted(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+export function buildWorkerRemediationCommand(options?: DefaultServerUrlOptions): string {
+  const serverUrl = resolveDefaultServerUrl(options);
+  return `unbak-worker --server-url ${escapePosixSingleQuoted(serverUrl)} --worker-id worker-prod-1 --token-file /path/to/worker-token`;
+}

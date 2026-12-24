@@ -170,6 +170,7 @@ pub(crate) fn compile_policy_inner(
             let cls = classifications.get(table_id).unwrap_or(&empty_cls);
             let plan = PolicyCompiler::compile_table_with_helpers(
                 policy,
+                table_policy,
                 catalog_table,
                 cls,
                 &BTreeSet::new(),
@@ -471,8 +472,13 @@ pub(crate) fn compile_policy_inner(
             }
         }
 
-        let plan =
-            PolicyCompiler::compile_table_with_helpers(policy, catalog_table, cls, &helpers)?;
+        let plan = PolicyCompiler::compile_table_with_helpers(
+            policy,
+            table_policy,
+            catalog_table,
+            cls,
+            &helpers,
+        )?;
         compiled_tables.insert(table_id.clone(), plan);
         roles.insert(table_id.clone(), role);
     }
@@ -773,43 +779,57 @@ fn schedule_waves(
     roles: &BTreeMap<TableId, SubsetTableRole>,
     exports_map: &BTreeMap<TableId, BTreeSet<KeySetId>>,
 ) -> Result<Vec<ExecutionWave>> {
-    let mut remaining: BTreeMap<TableId, BTreeSet<TableId>> = exec_deps.clone();
-    let mut waves = Vec::new();
+    let mut in_degree: BTreeMap<&TableId, usize> = BTreeMap::new();
+    let mut dependents: BTreeMap<&TableId, Vec<&TableId>> = BTreeMap::new();
 
-    while !remaining.is_empty() {
-        let ready: Vec<TableId> = remaining
-            .iter()
-            .filter(|(_, deps)| deps.is_empty())
-            .map(|(id, _)| id.clone())
-            .collect();
-
-        if ready.is_empty() {
-            let cycle: Vec<String> = remaining.keys().map(ToString::to_string).collect();
-            return Err(PolicyError::ForeignKeyCycle { cycle });
+    for (table_id, deps) in exec_deps {
+        in_degree.insert(table_id, deps.len());
+        for prereq in deps {
+            dependents.entry(prereq).or_default().push(table_id);
         }
+    }
 
+    // `in_degree` is a `BTreeMap`, so initial zero-dependency tables are already in ascending
+    // `TableId` order.
+    let mut ready: Vec<&TableId> = in_degree
+        .iter()
+        .filter(|(_, deg)| **deg == 0)
+        .map(|(id, _)| *id)
+        .collect();
+
+    let mut waves = Vec::new();
+    let mut scheduled = 0usize;
+
+    while !ready.is_empty() {
         let mut steps = Vec::with_capacity(ready.len());
+        let mut next_ready: Vec<&TableId> = Vec::new();
+
         for table_id in &ready {
-            remaining.remove(table_id);
-            let tp = policy_tables[table_id];
-            let role = roles[table_id].clone();
-            let emit_key_sets = exports_map.get(table_id).map_or_default(|set| {
+            scheduled += 1;
+            let tp = policy_tables[*table_id];
+            let role = roles[*table_id].clone();
+            let emit_key_sets = exports_map.get(*table_id).map_or_default(|set| {
                 set.iter()
                     .cloned()
                     .map(|id| KeySetExport { id })
                     .collect::<Vec<_>>()
             });
             steps.push(TableExecutionStep {
-                table: table_id.clone(),
+                table: (*table_id).clone(),
                 mode: tp.mode,
                 role,
                 emit_key_sets,
             });
-        }
 
-        for deps in remaining.values_mut() {
-            for table_id in &ready {
-                deps.remove(table_id);
+            if let Some(children) = dependents.get(table_id) {
+                for dependent in children {
+                    if let Some(deg) = in_degree.get_mut(dependent) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            next_ready.push(dependent);
+                        }
+                    }
+                }
             }
         }
 
@@ -817,7 +837,151 @@ fn schedule_waves(
             index: waves.len(),
             tables: steps,
         });
+
+        next_ready.sort_unstable();
+        ready = next_ready;
+    }
+
+    if scheduled < exec_deps.len() {
+        let cycle: Vec<String> = in_degree
+            .iter()
+            .filter(|(_, deg)| **deg > 0)
+            .map(|(id, _)| id.to_string())
+            .collect();
+        return Err(PolicyError::ForeignKeyCycle { cycle });
     }
 
     Ok(waves)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn dummy_table_policy(id: &TableId) -> TablePolicy {
+        TablePolicy {
+            table: id.clone(),
+            mode: TableMode::DeIdentify,
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+            columns: Vec::new(),
+            row_rules: Vec::new(),
+        }
+    }
+
+    fn run_schedule(
+        table_names: &[&str],
+        edges: &[(&str, &str)],
+    ) -> Result<Vec<(usize, Vec<String>)>> {
+        let ids: Vec<TableId> = table_names
+            .iter()
+            .map(|name| TableId::new("dbo", *name))
+            .collect();
+        let owned_policies: Vec<TablePolicy> = ids.iter().map(dummy_table_policy).collect();
+        let policy_tables: BTreeMap<TableId, &TablePolicy> =
+            ids.iter().cloned().zip(owned_policies.iter()).collect();
+        let roles: BTreeMap<TableId, SubsetTableRole> = ids
+            .iter()
+            .cloned()
+            .map(|id| (id, SubsetTableRole::Full))
+            .collect();
+        let mut exec_deps: BTreeMap<TableId, BTreeSet<TableId>> = ids
+            .iter()
+            .cloned()
+            .map(|id| (id, BTreeSet::new()))
+            .collect();
+        for &(dependent, prereq) in edges {
+            exec_deps
+                .entry(TableId::new("dbo", dependent))
+                .or_default()
+                .insert(TableId::new("dbo", prereq));
+        }
+
+        let waves = schedule_waves(&policy_tables, &exec_deps, &roles, &BTreeMap::new())?;
+        Ok(waves
+            .into_iter()
+            .map(|w| {
+                (
+                    w.index,
+                    w.tables.into_iter().map(|t| t.table.name).collect(),
+                )
+            })
+            .collect())
+    }
+
+    #[test]
+    fn schedule_waves_diamond_graph_deterministic_order() {
+        // root -> branch_b, branch_a -> leaf
+        let waves = run_schedule(
+            &["leaf", "branch_b", "branch_a", "root"],
+            &[
+                ("branch_b", "root"),
+                ("branch_a", "root"),
+                ("leaf", "branch_b"),
+                ("leaf", "branch_a"),
+            ],
+        )
+        .expect("diamond DAG should schedule cleanly");
+
+        assert_eq!(
+            waves,
+            vec![
+                (0, vec!["root".to_owned()]),
+                (1, vec!["branch_a".to_owned(), "branch_b".to_owned()]),
+                (2, vec!["leaf".to_owned()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn schedule_waves_chain_graph_respects_dependencies() {
+        // z -> m -> a (dependency order opposite of alphabetical order)
+        let waves = run_schedule(&["a", "m", "z", "independent"], &[("m", "z"), ("a", "m")])
+            .expect("chain DAG should schedule cleanly");
+
+        assert_eq!(
+            waves,
+            vec![
+                (0, vec!["independent".to_owned(), "z".to_owned()]),
+                (1, vec!["m".to_owned()]),
+                (2, vec!["a".to_owned()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn schedule_waves_reports_sorted_foreign_key_cycle() {
+        // `root` can run in wave 0; `c`, `a`, `b` form a 3-cycle and `tail` depends on `b`.
+        let err = run_schedule(
+            &["root", "c", "a", "b", "tail"],
+            &[
+                ("a", "root"),
+                ("a", "c"),
+                ("b", "a"),
+                ("c", "b"),
+                ("tail", "b"),
+            ],
+        )
+        .expect_err("cyclic graph must return ForeignKeyCycle");
+
+        match err {
+            PolicyError::ForeignKeyCycle { cycle } => assert_eq!(
+                cycle,
+                vec![
+                    "dbo.a".to_owned(),
+                    "dbo.b".to_owned(),
+                    "dbo.c".to_owned(),
+                    "dbo.tail".to_owned(),
+                ]
+            ),
+            other => panic!("expected ForeignKeyCycle, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn schedule_waves_empty_graph_returns_empty_waves() {
+        let waves = run_schedule(&[], &[]).expect("empty graph should return no waves");
+        assert_eq!(waves, Vec::new());
+    }
 }

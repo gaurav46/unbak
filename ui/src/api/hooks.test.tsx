@@ -22,13 +22,16 @@ import {
   setProbePollIntervalMs,
   setProbePollTimeoutMs,
   setRunPollIntervalMs,
+  useAbortRun,
   useAuditLog,
   useBulkResolveSchemaChanges,
   useCatalog,
   useCreateConnection,
+  useCreateKey,
   useCreatePolicy,
   useCreatePolicyVersion,
   useDeleteConnection,
+  useDeleteKey,
   useDeletePipeline,
   useDeleteSampleDataset,
   useDiscoveryJobs,
@@ -38,12 +41,16 @@ import {
   usePolicySubsetEstimate,
   usePolicyVersionSummaries,
   useProbeJob,
+  useRetryFailedPartitions,
   useReviewClassifications,
+  useRotateKey,
   useRun,
   useRunLogs,
   useSeedSampleDataset,
+  useStartRun,
   useSubmitPolicyVersion,
   useUpdateConnection,
+  useUpdateKey,
   useUpdatePipeline,
 } from './hooks';
 import * as privacySummaryLib from '../lib/privacySummary';
@@ -893,6 +900,12 @@ describe('useCreateConnection scoped invalidation', () => {
     // 4. useDeletePipeline
     {
       const qc = makeSeededClient();
+      const cachedRunId = '00000000-0000-4000-800c-000000000801';
+      qc.setQueryData(['runs', 'list', { pipeline_id: targetPipelineId }], []);
+      qc.setQueryData(['runs', cachedRunId], { id: cachedRunId, status: 'committed' });
+      qc.setQueryData(['runs', cachedRunId, 'compliance-report'], { run_id: cachedRunId });
+      qc.setQueryData(['runs', cachedRunId, 'lineage'], { run_id: cachedRunId });
+      qc.setQueryData(['runs', cachedRunId, 'logs', {}], { logs: [] });
       const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
       const wrapper = ({ children }: { children: ReactNode }) => (
         <QueryClientProvider client={qc}>{children}</QueryClientProvider>
@@ -903,13 +916,242 @@ describe('useCreateConnection scoped invalidation', () => {
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'], exact: true });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipelines'] });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['sinks'] });
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'list'] });
+      expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['runs'] });
       expect(qc.getQueryState(['connections'])?.isInvalidated).toBe(true);
       expect(qc.getQueryState(['pipelines'])?.isInvalidated).toBe(true);
       expect(qc.getQueryState(['sinks'])?.isInvalidated).toBe(true);
       expect(qc.getQueryState(['runs', 'list', {}])?.isInvalidated).toBe(true);
+      expect(
+        qc.getQueryState(['runs', 'list', { pipeline_id: targetPipelineId }])?.isInvalidated,
+      ).toBe(true);
+      expect(qc.getQueryState(['runs', cachedRunId])?.isInvalidated).toBe(false);
+      expect(qc.getQueryState(['runs', cachedRunId, 'compliance-report'])?.isInvalidated).toBe(
+        false,
+      );
+      expect(qc.getQueryState(['runs', cachedRunId, 'lineage'])?.isInvalidated).toBe(false);
+      expect(qc.getQueryState(['runs', cachedRunId, 'logs', {}])?.isInvalidated).toBe(false);
       assertChildCachesUntouched(qc, connIds);
     }
+  });
+});
+
+describe('scoped run mutation invalidations', () => {
+  const targetPipelineId = '00000000-0000-4000-800a-000000000951';
+  const targetRunId = '00000000-0000-4000-800c-000000000951';
+  const otherRunId = '00000000-0000-4000-800c-000000000952';
+
+  function makeMockRun(id: string, status: 'pending' | 'running' | 'aborted' | 'failed') {
+    return {
+      id,
+      pipeline_id: targetPipelineId,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status,
+      read_mode: 'selective',
+      partitions: [],
+      rows_in: 100,
+      rows_out: 95,
+      bytes_written: 4096,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-14T00:00:00Z',
+      finished_at: status === 'aborted' ? '2026-12-14T00:01:00Z' : null,
+      commit_id: null,
+      stage_id: `stage-${id.slice(-3)}`,
+      error_message: null,
+      created_at: '2026-12-14T00:00:00Z',
+    };
+  }
+
+  function makeSeededRunClient() {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    qc.setQueryData(['runs', 'list', {}], { runs: [], total: 0 });
+    qc.setQueryData(['runs', 'list', { pipeline_id: targetPipelineId }], { runs: [], total: 0 });
+    qc.setQueryData(['runs', targetRunId], makeMockRun(targetRunId, 'running'));
+    qc.setQueryData(['runs', targetRunId, 'compliance-report'], { run_id: targetRunId });
+    qc.setQueryData(['runs', targetRunId, 'lineage'], { run_id: targetRunId });
+    qc.setQueryData(['runs', targetRunId, 'logs', {}], { logs: [] });
+    qc.setQueryData(['runs', targetRunId, 'logs', { level: 'error' }], { logs: [] });
+    qc.setQueryData(['runs', otherRunId], makeMockRun(otherRunId, 'running'));
+    qc.setQueryData(['runs', otherRunId, 'compliance-report'], { run_id: otherRunId });
+    qc.setQueryData(['runs', otherRunId, 'lineage'], { run_id: otherRunId });
+    qc.setQueryData(['runs', otherRunId, 'logs', {}], { logs: [] });
+    return qc;
+  }
+
+  function makeWrapper(qc: QueryClient) {
+    return ({ children }: { children: ReactNode }) => (
+      <RealtimeConnectionContext
+        value={{ connectionState: 'connected', transportKind: 'direct-ws' }}
+      >
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      </RealtimeConnectionContext>
+    );
+  }
+
+  function assertUnrelatedRunCachesFresh(qc: QueryClient) {
+    expect(qc.getQueryState(['runs', otherRunId])?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(['runs', otherRunId, 'compliance-report'])?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(['runs', otherRunId, 'lineage'])?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(['runs', otherRunId, 'logs', {}])?.isInvalidated).toBe(false);
+  }
+
+  it('useStartRun invalidates only ["runs", "list"] while keeping the seeded run and unrelated sub-resource caches fresh without refetching', async () => {
+    const startedRun = makeMockRun(targetRunId, 'pending');
+    let getRunRequests = 0;
+
+    server.use(
+      http.post(`${API_BASE}/pipelines/${targetPipelineId}/runs`, () =>
+        HttpResponse.json(startedRun, { status: 201 }),
+      ),
+      http.get(`${API_BASE}/runs/${targetRunId}`, () => {
+        getRunRequests += 1;
+        return HttpResponse.json(startedRun);
+      }),
+    );
+
+    const qc = makeSeededRunClient();
+    const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+
+    const { result } = renderHook(
+      () => ({
+        startRun: useStartRun(),
+        runQuery: useRun(targetRunId),
+      }),
+      { wrapper: makeWrapper(qc) },
+    );
+
+    await waitFor(() => expect(result.current.runQuery.isFetched).toBe(true));
+    const requestsBeforeMutation = getRunRequests;
+
+    await act(async () => {
+      await result.current.startRun.mutateAsync({
+        pipelineId: targetPipelineId,
+        body: {},
+      });
+    });
+
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'list'] });
+    expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['runs'] });
+    expect(qc.getQueryState(['runs', 'list', {}])?.isInvalidated).toBe(true);
+    expect(
+      qc.getQueryState(['runs', 'list', { pipeline_id: targetPipelineId }])?.isInvalidated,
+    ).toBe(true);
+    expect(qc.getQueryData(['runs', targetRunId])).toEqual(startedRun);
+    expect(qc.getQueryState(['runs', targetRunId])?.isInvalidated).toBe(false);
+    expect(getRunRequests).toBe(requestsBeforeMutation);
+    expect(qc.getQueryState(['runs', targetRunId, 'compliance-report'])?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(['runs', targetRunId, 'lineage'])?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(['runs', targetRunId, 'logs', {}])?.isInvalidated).toBe(false);
+    assertUnrelatedRunCachesFresh(qc);
+  });
+
+  it('useAbortRun invalidates ["runs", "list"] and target run logs without refetching the run detail or invalidating unrelated caches', async () => {
+    const abortedRun = makeMockRun(targetRunId, 'aborted');
+    let getRunRequests = 0;
+
+    server.use(
+      http.post(`${API_BASE}/runs/${targetRunId}/abort`, () => HttpResponse.json(abortedRun)),
+      http.get(`${API_BASE}/runs/${targetRunId}`, () => {
+        getRunRequests += 1;
+        return HttpResponse.json(abortedRun);
+      }),
+    );
+
+    const qc = makeSeededRunClient();
+    const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+
+    const { result } = renderHook(
+      () => ({
+        abortRun: useAbortRun(),
+        runQuery: useRun(targetRunId),
+      }),
+      { wrapper: makeWrapper(qc) },
+    );
+
+    await waitFor(() => expect(result.current.runQuery.isFetched).toBe(true));
+    const requestsBeforeMutation = getRunRequests;
+
+    await act(async () => {
+      await result.current.abortRun.mutateAsync({
+        runId: targetRunId,
+        body: { reason: 'operator requested abort' },
+      });
+    });
+
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'list'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', targetRunId, 'logs'] });
+    expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['runs'] });
+    expect(qc.getQueryState(['runs', 'list', {}])?.isInvalidated).toBe(true);
+    expect(
+      qc.getQueryState(['runs', 'list', { pipeline_id: targetPipelineId }])?.isInvalidated,
+    ).toBe(true);
+    expect(qc.getQueryData(['runs', targetRunId])).toEqual(abortedRun);
+    expect(qc.getQueryState(['runs', targetRunId])?.isInvalidated).toBe(false);
+    expect(getRunRequests).toBe(requestsBeforeMutation);
+    expect(qc.getQueryState(['runs', targetRunId, 'logs', {}])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['runs', targetRunId, 'logs', { level: 'error' }])?.isInvalidated).toBe(
+      true,
+    );
+    expect(qc.getQueryState(['runs', targetRunId, 'compliance-report'])?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(['runs', targetRunId, 'lineage'])?.isInvalidated).toBe(false);
+    assertUnrelatedRunCachesFresh(qc);
+  });
+
+  it('useRetryFailedPartitions invalidates ["runs", "list"] and target run logs without refetching the run detail or invalidating unrelated caches', async () => {
+    const retriedRun = makeMockRun(targetRunId, 'running');
+    let getRunRequests = 0;
+
+    server.use(
+      http.post(`${API_BASE}/runs/${targetRunId}/retry-failed`, () =>
+        HttpResponse.json(retriedRun),
+      ),
+      http.get(`${API_BASE}/runs/${targetRunId}`, () => {
+        getRunRequests += 1;
+        return HttpResponse.json(retriedRun);
+      }),
+    );
+
+    const qc = makeSeededRunClient();
+    const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+
+    const { result } = renderHook(
+      () => ({
+        retryFailed: useRetryFailedPartitions(),
+        runQuery: useRun(targetRunId),
+      }),
+      { wrapper: makeWrapper(qc) },
+    );
+
+    await waitFor(() => expect(result.current.runQuery.isFetched).toBe(true));
+    const requestsBeforeMutation = getRunRequests;
+
+    await act(async () => {
+      await result.current.retryFailed.mutateAsync({
+        runId: targetRunId,
+      });
+    });
+
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'list'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', targetRunId, 'logs'] });
+    expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['runs'] });
+    expect(qc.getQueryState(['runs', 'list', {}])?.isInvalidated).toBe(true);
+    expect(
+      qc.getQueryState(['runs', 'list', { pipeline_id: targetPipelineId }])?.isInvalidated,
+    ).toBe(true);
+    expect(qc.getQueryData(['runs', targetRunId])).toEqual(retriedRun);
+    expect(qc.getQueryState(['runs', targetRunId])?.isInvalidated).toBe(false);
+    expect(getRunRequests).toBe(requestsBeforeMutation);
+    expect(qc.getQueryState(['runs', targetRunId, 'logs', {}])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['runs', targetRunId, 'logs', { level: 'error' }])?.isInvalidated).toBe(
+      true,
+    );
+    expect(qc.getQueryState(['runs', targetRunId, 'compliance-report'])?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(['runs', targetRunId, 'lineage'])?.isInvalidated).toBe(false);
+    assertUnrelatedRunCachesFresh(qc);
   });
 });
 
@@ -2086,5 +2328,77 @@ describe('Sample dataset mutation cache synchronization', () => {
     expect(
       queryClient.getQueryData(['snapshots', sampleSnapshotId, 'classifications']),
     ).toBeUndefined();
+  });
+});
+
+describe('key mutation cache invalidation', () => {
+  it('invalidates keys, connections credential-keys, and audit on create, update, delete, and rotate', async () => {
+    const secretId = '00000000-0000-4000-8014-000000000901';
+    const secretResponse = {
+      id: secretId,
+      name: 'connector-cred',
+      purpose: 'connection_credential',
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 1,
+      created_by: '00000000-0000-4000-8001-000000000001',
+      created_at: '2026-12-23T00:00:00Z',
+      rotated_at: null,
+      used_by: [],
+    };
+
+    server.use(
+      http.post(`${API_BASE}/keys`, () => HttpResponse.json(secretResponse, { status: 201 })),
+      http.patch(`${API_BASE}/keys/${secretId}`, () =>
+        HttpResponse.json({ ...secretResponse, name: 'connector-cred-renamed' }),
+      ),
+      http.post(`${API_BASE}/keys/${secretId}/rotate`, () =>
+        HttpResponse.json({ ...secretResponse, version: 2 }),
+      ),
+      http.delete(`${API_BASE}/keys/${secretId}`, () => HttpResponse.json({ deleted: true })),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const expectKeyInvalidations = () => {
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['keys'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections', 'credential-keys'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+    };
+
+    const createHook = renderHook(() => useCreateKey(), { wrapper });
+    await createHook.result.current.mutateAsync({
+      name: 'connector-cred',
+      purpose: 'connection_credential',
+      kek_id: 'kek-primary-2026',
+    });
+    expectKeyInvalidations();
+
+    invalidateSpy.mockClear();
+    const updateHook = renderHook(() => useUpdateKey(), { wrapper });
+    await updateHook.result.current.mutateAsync({
+      secretId,
+      body: { name: 'connector-cred-renamed', reason: 'Rename connector credential' },
+    });
+    expectKeyInvalidations();
+
+    invalidateSpy.mockClear();
+    const rotateHook = renderHook(() => useRotateKey(), { wrapper });
+    await rotateHook.result.current.mutateAsync({
+      secretId,
+      body: { kek_id: 'kek-primary-2026', reason: 'Scheduled rotation' },
+    });
+    expectKeyInvalidations();
+
+    invalidateSpy.mockClear();
+    const deleteHook = renderHook(() => useDeleteKey(), { wrapper });
+    await deleteHook.result.current.mutateAsync(secretId);
+    expectKeyInvalidations();
   });
 });

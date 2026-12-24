@@ -127,7 +127,7 @@ impl AuthUser {
     pub fn require_interactive_session(&self) -> Result<()> {
         if self.personal_token_id.is_some() {
             Err(ServerError::Forbidden(
-                "personal API tokens cannot manage personal API tokens; use an interactive login session"
+                "personal API tokens cannot manage interactive sessions or personal API tokens; use an interactive login session"
                     .to_owned(),
             ))
         } else {

@@ -43,6 +43,7 @@ import {
 import { apiCall, errorMessage } from '../api/client';
 import { PipelineSyncStatusPanel } from '../components/PipelineSyncStatusPanel';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
+import { VirtualizedList } from '../components/VirtualizedList';
 import {
   isRunActive,
   useAbortRun,
@@ -63,6 +64,7 @@ import {
   useRunLineage,
   useRunLogs,
   useRuns,
+  useSiblingPolicyTables,
   useSinks,
   useSnapshots,
   useStartRun,
@@ -1477,26 +1479,11 @@ export function PipelinesRunsScreen({
                                   )}
                                 </div>
                                 {pipe.pending_freshness_discovery_job_id && (
-                                  <div
-                                    role="status"
-                                    data-testid={`pipeline-freshness-banner-${pipe.id}`}
-                                    className="mt-1.5 flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50/90 px-3 py-2 text-xs text-slate-700"
-                                  >
-                                    <Info
-                                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500"
-                                      aria-hidden="true"
-                                    />
-                                    <span>
-                                      Pre-run freshness check queued (
-                                      {formatSnapshotAge(pipe.pending_freshness_snapshot_at)}, limit{' '}
-                                      {formatFreshnessLimitCompact(
-                                        pipe.pre_run_freshness_limit_secs,
-                                      )}
-                                      ). Run will start once{' '}
-                                      <code className="font-mono font-semibold">unbak-worker</code>{' '}
-                                      completes scan.
-                                    </span>
-                                  </div>
+                                  <PendingFreshnessBanner
+                                    pipelineId={pipe.id}
+                                    snapshotAt={pipe.pending_freshness_snapshot_at}
+                                    limitSecs={pipe.pre_run_freshness_limit_secs}
+                                  />
                                 )}
                               </div>
                             </div>
@@ -2942,6 +2929,7 @@ function ClonePipelineModal({
   const effectiveSinkId = selectedPolicy?.sink_id ?? source?.sink_id ?? null;
   const selectedSink = sinks.find((s) => s.id === effectiveSinkId) ?? null;
   const policyVersionQuery = usePolicyVersion(policyId || null, effectiveVersion);
+  const siblingPolicyTables = useSiblingPolicyTables(effectiveSinkId, allPipelines);
   const policyTables: SourceTableRef[] = useMemo(
     () =>
       (policyVersionQuery.data?.version.definition.tables ?? []).map((t) => ({
@@ -2950,13 +2938,20 @@ function ClonePipelineModal({
       })),
     [policyVersionQuery.data],
   );
+  const activePolicyTablesLoaded = Boolean(policyVersionQuery.data) && !policyVersionQuery.error;
   const policyTablesByKey = useMemo(() => {
-    const map = new Map<string, readonly SourceTableRef[]>();
-    if (policyId && effectiveVersion !== null) {
+    const map = new Map(siblingPolicyTables.policyTablesByKey);
+    if (policyId && effectiveVersion !== null && activePolicyTablesLoaded) {
       map.set(`${policyId}:${effectiveVersion}`, policyTables);
     }
     return map;
-  }, [policyId, effectiveVersion, policyTables]);
+  }, [
+    siblingPolicyTables.policyTablesByKey,
+    policyId,
+    effectiveVersion,
+    activePolicyTablesLoaded,
+    policyTables,
+  ]);
   const namingValidation = useMemo(
     () =>
       validateDestinationNamingDraft(
@@ -3232,16 +3227,6 @@ function ClonePipelineModal({
         </label>
 
         <div className="sm:col-span-2">
-          <PreRunFreshnessFields
-            idPrefix="clone-pipeline"
-            enabled={preRunFreshnessEnabled}
-            limitSecs={preRunFreshnessLimitSecs}
-            onEnabledChange={setPreRunFreshnessEnabled}
-            onLimitSecsChange={setPreRunFreshnessLimitSecs}
-          />
-        </div>
-
-        <div className="sm:col-span-2">
           <ScheduleEditorFields
             cronFieldId="clone-pipeline-schedule-cron"
             mode={scheduleMode}
@@ -3265,6 +3250,17 @@ function ClonePipelineModal({
         </div>
 
         <div className="sm:col-span-2">
+          <PreRunFreshnessFields
+            idPrefix="clone-pipeline"
+            isScheduled={scheduleMode !== 'manual'}
+            enabled={preRunFreshnessEnabled}
+            limitSecs={preRunFreshnessLimitSecs}
+            onEnabledChange={setPreRunFreshnessEnabled}
+            onLimitSecsChange={setPreRunFreshnessLimitSecs}
+          />
+        </div>
+
+        <div className="sm:col-span-2">
           <DestinationNamingSection
             idPrefix="clone-pipeline"
             sink={selectedSink}
@@ -3276,6 +3272,19 @@ function ClonePipelineModal({
             }}
             otherPipelines={allPipelines}
             policyTablesByKey={policyTablesByKey}
+            isTablesLoading={
+              Boolean(policyId) &&
+              (approvedVersionsQuery.isLoading ||
+                (effectiveVersion !== null && policyVersionQuery.isLoading))
+            }
+            tablesError={policyVersionQuery.error}
+            isSiblingTablesLoading={siblingPolicyTables.isLoading}
+            siblingTablesError={siblingPolicyTables.error}
+            onRetry={() => {
+              if (policyVersionQuery.error) void policyVersionQuery.refetch();
+              if (siblingPolicyTables.hasError) void siblingPolicyTables.refetchFailed();
+            }}
+            isRetrying={policyVersionQuery.isFetching || siblingPolicyTables.isFetching}
             disabled={clonePipeline.isPending}
           />
         </div>
@@ -3345,6 +3354,9 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
 
   const selectedSink = sinks.find((s) => s.id === pipeline.sink_id) ?? null;
   const policyVersionQuery = usePolicyVersion(pipeline.policy_id, policyVersion);
+  const siblingPolicyTables = useSiblingPolicyTables(pipeline.sink_id, allPipelines, {
+    excludePipelineId: pipeline.id,
+  });
   const policyTables: SourceTableRef[] = useMemo(
     () =>
       (policyVersionQuery.data?.version.definition.tables ?? []).map((t) => ({
@@ -3353,11 +3365,20 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
       })),
     [policyVersionQuery.data],
   );
+  const activePolicyTablesLoaded = Boolean(policyVersionQuery.data) && !policyVersionQuery.error;
   const policyTablesByKey = useMemo(() => {
-    const map = new Map<string, readonly SourceTableRef[]>();
-    map.set(`${pipeline.policy_id}:${policyVersion}`, policyTables);
+    const map = new Map(siblingPolicyTables.policyTablesByKey);
+    if (activePolicyTablesLoaded) {
+      map.set(`${pipeline.policy_id}:${policyVersion}`, policyTables);
+    }
     return map;
-  }, [pipeline.policy_id, policyVersion, policyTables]);
+  }, [
+    siblingPolicyTables.policyTablesByKey,
+    pipeline.policy_id,
+    policyVersion,
+    activePolicyTablesLoaded,
+    policyTables,
+  ]);
   const namingValidation = useMemo(
     () =>
       validateDestinationNamingDraft(
@@ -3520,15 +3541,6 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
           <p className="mt-1 text-[11px] text-slate-500">Applies to future runs.</p>
         </div>
         <div className="sm:col-span-2">
-          <PreRunFreshnessFields
-            idPrefix={`edit-pipeline-${pipeline.id}`}
-            enabled={preRunFreshnessEnabled}
-            limitSecs={preRunFreshnessLimitSecs}
-            onEnabledChange={setPreRunFreshnessEnabled}
-            onLimitSecsChange={setPreRunFreshnessLimitSecs}
-          />
-        </div>
-        <div className="sm:col-span-2">
           <ScheduleEditorFields
             cronFieldId={`edit-pipeline-schedule-cron-${pipeline.id}`}
             mode={scheduleMode}
@@ -3549,6 +3561,16 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
           />
         </div>
         <div className="sm:col-span-2">
+          <PreRunFreshnessFields
+            idPrefix={`edit-pipeline-${pipeline.id}`}
+            isScheduled={scheduleMode !== 'manual'}
+            enabled={preRunFreshnessEnabled}
+            limitSecs={preRunFreshnessLimitSecs}
+            onEnabledChange={setPreRunFreshnessEnabled}
+            onLimitSecsChange={setPreRunFreshnessLimitSecs}
+          />
+        </div>
+        <div className="sm:col-span-2">
           <DestinationNamingSection
             idPrefix={`edit-pipeline-${pipeline.id}`}
             sink={selectedSink}
@@ -3561,6 +3583,15 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
             otherPipelines={allPipelines}
             policyTablesByKey={policyTablesByKey}
             currentPipelineId={pipeline.id}
+            isTablesLoading={policyVersionQuery.isLoading}
+            tablesError={policyVersionQuery.error}
+            isSiblingTablesLoading={siblingPolicyTables.isLoading}
+            siblingTablesError={siblingPolicyTables.error}
+            onRetry={() => {
+              if (policyVersionQuery.error) void policyVersionQuery.refetch();
+              if (siblingPolicyTables.hasError) void siblingPolicyTables.refetchFailed();
+            }}
+            isRetrying={policyVersionQuery.isFetching || siblingPolicyTables.isFetching}
             disabled={update.isPending}
           />
         </div>
@@ -4118,6 +4149,8 @@ function CreatePipelineForm({
       ? selectedVersion
       : (approvedVersions[0]?.version ?? null);
   const policyVersionQuery = usePolicyVersion(policy?.id ?? null, effectiveVersion);
+  const selectedSinkId = selectedSink?.id ?? null;
+  const siblingPolicyTables = useSiblingPolicyTables(selectedSinkId, allPipelines);
   const policyTables: SourceTableRef[] = useMemo(
     () =>
       (policyVersionQuery.data?.version.definition.tables ?? []).map((t) => ({
@@ -4127,13 +4160,20 @@ function CreatePipelineForm({
     [policyVersionQuery.data],
   );
   const activePolicyId = policy?.id ?? null;
+  const activePolicyTablesLoaded = Boolean(policyVersionQuery.data) && !policyVersionQuery.error;
   const policyTablesByKey = useMemo(() => {
-    const map = new Map<string, readonly SourceTableRef[]>();
-    if (activePolicyId && effectiveVersion !== null) {
+    const map = new Map(siblingPolicyTables.policyTablesByKey);
+    if (activePolicyId && effectiveVersion !== null && activePolicyTablesLoaded) {
       map.set(`${activePolicyId}:${effectiveVersion}`, policyTables);
     }
     return map;
-  }, [activePolicyId, effectiveVersion, policyTables]);
+  }, [
+    siblingPolicyTables.policyTablesByKey,
+    activePolicyId,
+    effectiveVersion,
+    activePolicyTablesLoaded,
+    policyTables,
+  ]);
   const namingDraft: DestinationNamingDraft = useMemo(
     () => ({
       mode: namingModeOverride ?? defaultNamespaceModeForSink(selectedSink),
@@ -4220,7 +4260,8 @@ function CreatePipelineForm({
         sink_id: policy.sink_id,
         target_mode: policy.target_mode,
         ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
-        pre_run_freshness_check_enabled: effectivePreRunFreshnessEnabled,
+        pre_run_freshness_check_enabled:
+          scheduleMode === 'manual' ? false : effectivePreRunFreshnessEnabled,
         pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
         schedule_cron: trimmedCron || null,
         schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
@@ -4377,15 +4418,6 @@ function CreatePipelineForm({
         </p>
       </div>
       <div className="sm:col-span-2">
-        <PreRunFreshnessFields
-          idPrefix="create-pipeline"
-          enabled={effectivePreRunFreshnessEnabled}
-          limitSecs={preRunFreshnessLimitSecs}
-          onEnabledChange={setPreRunFreshnessEnabledOverride}
-          onLimitSecsChange={setPreRunFreshnessLimitSecs}
-        />
-      </div>
-      <div className="sm:col-span-2">
         <ScheduleEditorFields
           cronFieldId="create-pipeline-schedule-cron"
           mode={scheduleMode}
@@ -4403,6 +4435,16 @@ function CreatePipelineForm({
             setScheduleTimezone(nextTimezone);
             setError(null);
           }}
+        />
+      </div>
+      <div className="sm:col-span-2">
+        <PreRunFreshnessFields
+          idPrefix="create-pipeline"
+          isScheduled={scheduleMode !== 'manual'}
+          enabled={effectivePreRunFreshnessEnabled}
+          limitSecs={preRunFreshnessLimitSecs}
+          onEnabledChange={setPreRunFreshnessEnabledOverride}
+          onLimitSecsChange={setPreRunFreshnessLimitSecs}
         />
       </div>
       {hasNoApprovedVersions && policy && (
@@ -4485,6 +4527,19 @@ function CreatePipelineForm({
           }}
           otherPipelines={allPipelines}
           policyTablesByKey={policyTablesByKey}
+          isTablesLoading={
+            Boolean(activePolicyId) &&
+            (approvedVersionsQuery.isLoading ||
+              (effectiveVersion !== null && policyVersionQuery.isLoading))
+          }
+          tablesError={policyVersionQuery.error}
+          isSiblingTablesLoading={siblingPolicyTables.isLoading}
+          siblingTablesError={siblingPolicyTables.error}
+          onRetry={() => {
+            if (policyVersionQuery.error) void policyVersionQuery.refetch();
+            if (siblingPolicyTables.hasError) void siblingPolicyTables.refetchFailed();
+          }}
+          isRetrying={policyVersionQuery.isFetching || siblingPolicyTables.isFetching}
           disabled={create.isPending}
         />
       </div>
@@ -4538,6 +4593,10 @@ const COMPLIANCE_TABLE_GRID_COLS =
 const PARTITION_ROW_ESTIMATE_PX = 44;
 const COMPLIANCE_ROW_ESTIMATE_PX = 32;
 const LINEAGE_ITEM_ESTIMATE_PX = 24;
+const LINEAGE_INITIAL_RECT = { width: 760, height: 280 } as const;
+const getLineageItemKey = (edge: LineageEdge): string => edge.id;
+const renderLineageItem = (edge: LineageEdge): string =>
+  `${edge.source_table}.${edge.source_column} → ${edge.dest_table}.${edge.dest_column} (${edge.rule})`;
 
 interface RunPartitionRowProps {
   partition: RunPartition;
@@ -5077,18 +5136,6 @@ const ColumnLineageList = memo(function ColumnLineageList({
   entries,
   isPrinting,
 }: ColumnLineageListProps) {
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-
-  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
-  const rowVirtualizer = useVirtualizer({
-    count: entries.length,
-    getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => LINEAGE_ITEM_ESTIMATE_PX,
-    overscan: 6,
-    initialRect: { width: 760, height: 280 },
-    observeElementRect: observeElementRectWithFallback,
-  });
-
   if (isPrinting) {
     return (
       <ul className="space-y-1 text-xs font-mono text-slate-700">
@@ -5101,43 +5148,20 @@ const ColumnLineageList = memo(function ColumnLineageList({
     );
   }
 
-  const virtualItems = rowVirtualizer.getVirtualItems();
-  const totalHeight = rowVirtualizer.getTotalSize();
-
   return (
-    <ScrollableRegion
-      ref={scrollContainerRef}
+    <VirtualizedList
+      items={entries}
+      estimateSize={LINEAGE_ITEM_ESTIMATE_PX}
+      overscan={6}
+      initialRect={LINEAGE_INITIAL_RECT}
+      getItemKey={getLineageItemKey}
       axis="both"
       ariaLabel="Column lineage list"
       className="max-h-[320px] rounded-lg border border-slate-200 p-2 print:max-h-none print:overflow-visible print:border-0 print:p-0"
-    >
-      <ul
-        className="text-xs font-mono text-slate-700"
-        style={{ height: `${totalHeight}px`, position: 'relative' }}
-      >
-        {virtualItems.map((virtualItem) => {
-          const e = entries[virtualItem.index];
-          if (!e) return null;
-          return (
-            <li
-              key={e.id}
-              data-index={virtualItem.index}
-              style={{
-                position: 'absolute',
-                top: 0,
-                left: 0,
-                width: '100%',
-                height: `${virtualItem.size}px`,
-                transform: `translateY(${virtualItem.start}px)`,
-              }}
-              className="flex items-center whitespace-nowrap pr-2"
-            >
-              {e.source_table}.{e.source_column} → {e.dest_table}.{e.dest_column} ({e.rule})
-            </li>
-          );
-        })}
-      </ul>
-    </ScrollableRegion>
+      listClassName="text-xs font-mono text-slate-700"
+      itemClassName="flex items-center whitespace-nowrap pr-2"
+      renderItem={renderLineageItem}
+    />
   );
 });
 
@@ -7010,11 +7034,14 @@ function formatFreshnessLimitLong(secs: number): string {
   return `${secs} seconds`;
 }
 
-function formatSnapshotAge(snapshotAtIso: string | null | undefined): string {
+function formatSnapshotAge(
+  snapshotAtIso: string | null | undefined,
+  nowMs: number = Date.now(),
+): string {
   if (!snapshotAtIso) return 'no snapshot yet';
   const parsed = Date.parse(snapshotAtIso);
   if (!Number.isFinite(parsed)) return 'snapshot stale';
-  const diffSecs = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+  const diffSecs = Math.max(0, Math.floor((nowMs - parsed) / 1000));
   if (diffSecs < 60) return 'snapshot < 1m old';
   const totalMins = Math.floor(diffSecs / 60);
   const hours = Math.floor(totalMins / 60);
@@ -7024,19 +7051,59 @@ function formatSnapshotAge(snapshotAtIso: string | null | undefined): string {
   return `snapshot ${hours}h ${mins}m old`;
 }
 
+const PendingFreshnessBanner = memo(function PendingFreshnessBanner({
+  pipelineId,
+  snapshotAt,
+  limitSecs,
+}: {
+  pipelineId: string;
+  snapshotAt: string | null | undefined;
+  limitSecs: number;
+}) {
+  const hasValidSnapshotAt = Boolean(snapshotAt && Number.isFinite(Date.parse(snapshotAt)));
+  const nowMs = useLiveClock(hasValidSnapshotAt);
+  return (
+    <div
+      role="status"
+      data-testid={`pipeline-freshness-banner-${pipelineId}`}
+      className="mt-1.5 flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50/90 px-3 py-2 text-xs text-slate-700"
+    >
+      <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+      <span>
+        Pre-run freshness check queued ({formatSnapshotAge(snapshotAt, nowMs ?? undefined)}, limit{' '}
+        {formatFreshnessLimitCompact(limitSecs)}). The scheduled run will start automatically once
+        the schema scan completes.
+      </span>
+    </div>
+  );
+});
+
 function PreRunFreshnessFields({
   idPrefix,
+  isScheduled,
   enabled,
   limitSecs,
   onEnabledChange,
   onLimitSecsChange,
 }: {
   idPrefix: string;
+  isScheduled: boolean;
   enabled: boolean;
   limitSecs: number;
   onEnabledChange: (next: boolean) => void;
   onLimitSecsChange: (next: number) => void;
 }) {
+  if (!isScheduled) {
+    return (
+      <div
+        data-testid={`${idPrefix}-pre-run-freshness`}
+        className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-100/70 px-3 py-2 text-[11px] text-slate-600"
+      >
+        <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+        <p>Pre-run schema checks apply only to scheduled runs.</p>
+      </div>
+    );
+  }
   const hasPreset = PRE_RUN_FRESHNESS_LIMIT_OPTIONS.some((opt) => opt.value === limitSecs);
   const selectId = `${idPrefix}-freshness-limit`;
   return (
@@ -7051,23 +7118,12 @@ function PreRunFreshnessFields({
             Verify schema freshness before scheduled runs
           </p>
         </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={enabled}
+        <Switch
+          size="sm"
+          checked={enabled}
           aria-label="Pre-run schema check"
           onClick={() => onEnabledChange(!enabled)}
-          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 ${
-            enabled ? 'bg-emerald-700' : 'bg-slate-300'
-          }`}
-        >
-          <span
-            aria-hidden="true"
-            className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
-              enabled ? 'translate-x-4' : 'translate-x-0'
-            }`}
-          />
-        </button>
+        />
       </div>
       <label htmlFor={selectId} className="block">
         <span className="font-medium text-slate-700">Freshness limit</span>

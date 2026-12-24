@@ -1065,13 +1065,13 @@ fn apply_json_terminal<'a>(
                 }
             }
             Value::Array(arr) => {
-                let mut keep = Vec::with_capacity(arr.len());
-                for mut item in arr.drain(..) {
-                    if !mutate_json_leaf(&mut item, rule, ctx)? {
-                        keep.push(item);
+                if matches!(rule, CompiledLeafRule::Drop) {
+                    arr.clear();
+                } else {
+                    for item in arr.iter_mut() {
+                        let _ = mutate_json_leaf(item, rule, ctx)?;
                     }
                 }
-                *arr = keep;
             }
             _ => {}
         },
@@ -1111,19 +1111,47 @@ fn apply_json_terminal<'a>(
                 }
             }
             Value::Array(arr) => {
-                let mut keep = Vec::with_capacity(arr.len());
-                for mut item in arr.drain(..) {
-                    if matches!(item, Value::Object(_) | Value::Array(_)) {
-                        apply_json_terminal(&mut item, segment, rule, ctx, budget)?;
-                        keep.push(item);
-                    } else if !mutate_json_leaf(&mut item, rule, ctx)? {
-                        keep.push(item);
-                    }
-                }
-                *arr = keep;
+                apply_json_recursive_wildcard_array(arr, segment, rule, ctx, budget)?;
             }
             _ => {}
         },
+    }
+    Ok(())
+}
+
+fn apply_json_recursive_wildcard_array<'a>(
+    arr: &mut Vec<Value>,
+    segment: &JsonPathSegment,
+    rule: &'a CompiledLeafRule,
+    ctx: &mut RowTransformCtx<'a, '_>,
+    budget: &mut TraversalBudget,
+) -> Result<()> {
+    if matches!(rule, CompiledLeafRule::Drop) {
+        let mut first_err: Option<DeidError> = None;
+        arr.retain_mut(|item| {
+            if first_err.is_some() {
+                return true;
+            }
+            if matches!(item, Value::Object(_) | Value::Array(_)) {
+                if let Err(err) = apply_json_terminal(item, segment, rule, ctx, budget) {
+                    first_err = Some(err);
+                }
+                true
+            } else {
+                false
+            }
+        });
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+    } else {
+        for item in arr.iter_mut() {
+            if matches!(item, Value::Object(_) | Value::Array(_)) {
+                apply_json_terminal(item, segment, rule, ctx, budget)?;
+            } else {
+                let _ = mutate_json_leaf(item, rule, ctx)?;
+            }
+        }
     }
     Ok(())
 }
@@ -3261,6 +3289,284 @@ mod tests {
                     ParseErrorFallback::FailRun => unreachable!(),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn json_wildcard_array_rules_mutate_in_place_and_preserve_semantics() {
+        let keys = test_keys();
+        let raw = r#"{"items":["secret-1",42,true,null,{"nested":"keep"},["inner"]]}"#;
+
+        let cases = [
+            (ColumnRule::Drop, serde_json::json!({"items": []})),
+            (
+                ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 2,
+                },
+                serde_json::json!({
+                    "items": ["******-1", "**", "**ue", null, {"nested": "keep"}, ["inner"]]
+                }),
+            ),
+            (
+                ColumnRule::Null,
+                serde_json::json!({
+                    "items": [null, null, null, null, null, null]
+                }),
+            ),
+            (
+                ColumnRule::Keep,
+                serde_json::json!({
+                    "items": ["secret-1", 42, true, null, {"nested": "keep"}, ["inner"]]
+                }),
+            ),
+        ];
+
+        for (rule, expected) in cases {
+            let path_rules = vec![PathMaskRule {
+                path: "$.items[*]".to_owned(),
+                rule: Box::new(rule.clone()),
+            }];
+            let out = mask_semi_structured_array(
+                "payload_json",
+                &StringArray::from(vec![Some(raw)]),
+                SemiStructuredFormat::Json,
+                &path_rules,
+                ParseErrorFallback::FailRun,
+                &EntityType::Patient,
+                None,
+                &keys,
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            )
+            .expect("mask wildcard array");
+            let arr = out
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8 output");
+            let parsed: Value = serde_json::from_str(arr.value(0)).expect("valid json");
+            assert_eq!(parsed, expected, "unexpected output for rule {rule:?}");
+        }
+
+        // Verify in-place mutation does not reallocate the Vec buffer for non-Drop rules.
+        let non_drop_rules = [
+            CompiledLeafRule::Redact {
+                mask_char: '*',
+                keep_last: 2,
+            },
+            CompiledLeafRule::Null,
+            CompiledLeafRule::Keep,
+        ];
+        let mut scratch = SemiStructuredScratch::default();
+        for compiled in &non_drop_rules {
+            let mut val = serde_json::json!(["alpha", "beta", 123, true, null]);
+            let (orig_ptr, orig_cap) = match &val {
+                Value::Array(v) => (v.as_ptr(), v.capacity()),
+                _ => unreachable!(),
+            };
+            let mut ctx = RowTransformCtx {
+                column: "payload_json",
+                entity_key_column: None,
+                key_row: 0,
+                batch_rows: 1,
+                entity_key: None,
+                date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+                entity_links: None,
+                date_offsets: None,
+                linked_fake_seeds: None,
+                scratch: &mut scratch,
+                date_shift_stats: None,
+                fake_seed_stats: None,
+            };
+            let mut budget =
+                TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat::Json, 0);
+            apply_json_terminal(
+                &mut val,
+                &JsonPathSegment::Wildcard,
+                compiled,
+                &mut ctx,
+                &mut budget,
+            )
+            .expect("apply wildcard");
+            let Value::Array(after) = &val else {
+                panic!("expected array");
+            };
+            assert_eq!(after.as_ptr(), orig_ptr);
+            assert_eq!(after.capacity(), orig_cap);
+        }
+    }
+
+    #[test]
+    fn json_recursive_wildcard_array_rules_mutate_in_place_and_preserve_containers() {
+        let keys = test_keys();
+        let raw = r#"{"items":["alpha",12,true,null,["beta",34,{"k":"secret","n":56}],{"arr":["gamma",false],"nested":{"x":"delta"}}]}"#;
+
+        let cases = [
+            (
+                ColumnRule::Drop,
+                serde_json::json!({
+                    "items": [[{}], {"arr": [], "nested": {}}]
+                }),
+            ),
+            (
+                ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 2,
+                },
+                serde_json::json!({
+                    "items": [
+                        "***ha",
+                        "**",
+                        "**ue",
+                        null,
+                        ["**ta", "**", {"k": "****et", "n": "**"}],
+                        {"arr": ["***ma", "***se"], "nested": {"x": "***ta"}}
+                    ]
+                }),
+            ),
+            (
+                ColumnRule::Null,
+                serde_json::json!({
+                    "items": [
+                        null,
+                        null,
+                        null,
+                        null,
+                        [null, null, {"k": null, "n": null}],
+                        {"arr": [null, null], "nested": {"x": null}}
+                    ]
+                }),
+            ),
+            (
+                ColumnRule::Keep,
+                serde_json::json!({
+                    "items": [
+                        "alpha",
+                        12,
+                        true,
+                        null,
+                        ["beta", 34, {"k": "secret", "n": 56}],
+                        {"arr": ["gamma", false], "nested": {"x": "delta"}}
+                    ]
+                }),
+            ),
+        ];
+
+        for (rule, expected) in cases {
+            let path_rules = vec![PathMaskRule {
+                path: "$.items..*".to_owned(),
+                rule: Box::new(rule.clone()),
+            }];
+            let out = mask_semi_structured_array(
+                "payload_json",
+                &StringArray::from(vec![Some(raw)]),
+                SemiStructuredFormat::Json,
+                &path_rules,
+                ParseErrorFallback::FailRun,
+                &EntityType::Patient,
+                None,
+                &keys,
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            )
+            .expect("mask recursive wildcard array");
+            let arr = out
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8 output");
+            let parsed: Value = serde_json::from_str(arr.value(0)).expect("valid json");
+            assert_eq!(parsed, expected, "unexpected output for rule {rule:?}");
+        }
+    }
+
+    #[test]
+    fn json_recursive_wildcard_array_mutates_buffers_in_place_for_non_drop() {
+        let mut scratch = SemiStructuredScratch::default();
+        let mut val = serde_json::json!(["alpha", ["beta", "gamma"]]);
+        let outer_ptr = val.as_array().expect("outer").as_ptr();
+        let inner_ptr = val[1].as_array().expect("inner").as_ptr();
+        let redact = CompiledLeafRule::Redact {
+            mask_char: '*',
+            keep_last: 2,
+        };
+        let mut ctx = RowTransformCtx {
+            column: "payload_json",
+            entity_key_column: None,
+            key_row: 0,
+            batch_rows: 1,
+            entity_key: None,
+            date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+            entity_links: None,
+            date_offsets: None,
+            linked_fake_seeds: None,
+            scratch: &mut scratch,
+            date_shift_stats: None,
+            fake_seed_stats: None,
+        };
+        let mut budget =
+            TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat::Json, 0);
+        apply_json_terminal(
+            &mut val,
+            &JsonPathSegment::RecursiveWildcard,
+            &redact,
+            &mut ctx,
+            &mut budget,
+        )
+        .expect("apply recursive wildcard");
+        assert_eq!(val.as_array().expect("outer").as_ptr(), outer_ptr);
+        assert_eq!(val[1].as_array().expect("inner").as_ptr(), inner_ptr);
+        assert_eq!(val, serde_json::json!(["***ha", ["**ta", "***ma"]]));
+    }
+
+    #[test]
+    fn json_recursive_wildcard_array_traversal_budget_exhaustion_short_circuits() {
+        let mut scratch = SemiStructuredScratch::default();
+        let rules = [
+            CompiledLeafRule::Drop,
+            CompiledLeafRule::Redact {
+                mask_char: '*',
+                keep_last: 2,
+            },
+        ];
+
+        for rule in &rules {
+            // Outer array consumes 1 step, first nested array consumes 1 step, second nested array
+            // exhausts a budget of 2 steps; the third nested array must never be traversed.
+            let mut val = serde_json::json!([["a"], ["b"], ["untouched"]]);
+            let mut ctx = RowTransformCtx {
+                column: "payload_json",
+                entity_key_column: None,
+                key_row: 7,
+                batch_rows: 10,
+                entity_key: None,
+                date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+                entity_links: None,
+                date_offsets: None,
+                linked_fake_seeds: None,
+                scratch: &mut scratch,
+                date_shift_stats: None,
+                fake_seed_stats: None,
+            };
+            let mut budget = TraversalBudget::new(2, SemiStructuredFormat::Json, 7);
+            let err = apply_json_terminal(
+                &mut val,
+                &JsonPathSegment::RecursiveWildcard,
+                rule,
+                &mut ctx,
+                &mut budget,
+            )
+            .expect_err("budget should be exhausted");
+            assert!(matches!(
+                err,
+                DeidError::TraversalBudgetExceeded {
+                    ref column,
+                    format: "json",
+                    row_index: 7,
+                    max_steps: 2,
+                } if column == "payload_json"
+            ));
+            assert_eq!(budget.remaining, 0);
+            assert_eq!(val[2], serde_json::json!(["untouched"]));
         }
     }
 }

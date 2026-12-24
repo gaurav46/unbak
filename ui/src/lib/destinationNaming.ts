@@ -31,6 +31,21 @@ export interface DestinationCollision {
   target: string;
   pipelineId: string;
   pipelineName: string;
+  policyId: string;
+  policyVersion: number;
+}
+
+export interface IntraPipelineDuplicate {
+  target: string;
+  sourceTables: string[];
+}
+
+export interface DestinationCollisionReport {
+  crossPipelineCollisions: DestinationCollision[];
+  intraPipelineDuplicates: IntraPipelineDuplicate[];
+  checkedSiblingCount: number;
+  uncheckedSiblingCount: number;
+  totalSiblingCount: number;
 }
 
 export interface DestinationNamingValidation {
@@ -44,10 +59,14 @@ export function sinkKindFromRecord(sink: SinkRecord | null | undefined): Destina
   return sink?.kind.toLowerCase() === 'iceberg' ? 'iceberg' : 'clickhouse';
 }
 
+function defaultNamespaceModeForSinkKind(sinkKind: DestinationSinkKind): DestinationNamespaceMode {
+  return sinkKind === 'iceberg' ? 'source_defined' : 'destination_defined';
+}
+
 export function defaultNamespaceModeForSink(
   sink: SinkRecord | null | undefined,
 ): DestinationNamespaceMode {
-  return sinkKindFromRecord(sink) === 'iceberg' ? 'source_defined' : 'destination_defined';
+  return defaultNamespaceModeForSinkKind(sinkKindFromRecord(sink));
 }
 
 export function sinkDefaultNamespace(sink: SinkRecord | null | undefined): string {
@@ -154,8 +173,7 @@ export function resolveDestinationTarget(
     sinkKind === 'clickhouse' &&
     draft.mode === 'destination_defined' &&
     sourceSchema &&
-    sourceSchema !== fallbackNs &&
-    !prefix
+    sourceSchema !== fallbackNs
   ) {
     baseTable = `${sourceSchema}_${sourceTable}`;
   }
@@ -209,27 +227,60 @@ export function detectDestinationCollisions(
   otherPipelines: readonly Pipeline[],
   policyTablesByKey: ReadonlyMap<string, readonly SourceTableRef[]>,
   currentPipelineId?: string,
-): DestinationCollision[] {
-  if (!sinkId || resolvedRows.length === 0) return [];
+): DestinationCollisionReport {
+  const sourcesByTarget = new Map<string, string[]>();
+  for (const row of resolvedRows) {
+    if (row.error) continue;
+    const fq = `${row.destinationNamespace}.${row.destinationTable}`;
+    const sourceLabel = row.sourceSchema
+      ? `${row.sourceSchema}.${row.sourceTable}`
+      : row.sourceTable;
+    const existing = sourcesByTarget.get(fq);
+    if (existing) {
+      existing.push(sourceLabel);
+    } else {
+      sourcesByTarget.set(fq, [sourceLabel]);
+    }
+  }
 
-  const myTargets = new Set(
-    resolvedRows
-      .filter((r) => !r.error)
-      .map((r) => `${r.destinationNamespace}.${r.destinationTable}`),
-  );
-  if (myTargets.size === 0) return [];
+  const intraPipelineDuplicates: IntraPipelineDuplicate[] = [];
+  for (const [target, sourceTables] of sourcesByTarget) {
+    if (sourceTables.length > 1) {
+      intraPipelineDuplicates.push({ target, sourceTables });
+    }
+  }
 
-  const collisions: DestinationCollision[] = [];
+  if (!sinkId) {
+    return {
+      crossPipelineCollisions: [],
+      intraPipelineDuplicates,
+      checkedSiblingCount: 0,
+      uncheckedSiblingCount: 0,
+      totalSiblingCount: 0,
+    };
+  }
+
+  const crossPipelineCollisions: DestinationCollision[] = [];
   const seen = new Set<string>();
+  let checkedSiblingCount = 0;
+  let uncheckedSiblingCount = 0;
 
   for (const pipe of otherPipelines) {
     if (pipe.sink_id !== sinkId) continue;
     if (currentPipelineId && pipe.id === currentPipelineId) continue;
 
     const key = `${pipe.policy_id}:${pipe.policy_version}`;
-    const otherTables = policyTablesByKey.get(key) ?? [];
+    const otherTables = policyTablesByKey.get(key);
+    if (otherTables === undefined) {
+      uncheckedSiblingCount += 1;
+      continue;
+    }
+    checkedSiblingCount += 1;
+
+    if (sourcesByTarget.size === 0) continue;
+
     const otherDraft: DestinationNamingDraft = {
-      mode: pipe.destination_namespace_mode ?? defaultNamespaceModeForSink(undefined),
+      mode: pipe.destination_namespace_mode ?? defaultNamespaceModeForSinkKind(sinkKind),
       format: pipe.destination_namespace_format ?? '',
       tablePrefix: pipe.destination_table_prefix ?? '',
     };
@@ -238,19 +289,27 @@ export function detectDestinationCollisions(
       const resolved = resolveDestinationTarget(table, otherDraft, sinkDefaultNs, sinkKind);
       if (resolved.error) continue;
       const fq = `${resolved.destinationNamespace}.${resolved.destinationTable}`;
-      if (myTargets.has(fq)) {
+      if (sourcesByTarget.has(fq)) {
         const dedup = `${pipe.id}:${fq}`;
         if (!seen.has(dedup)) {
           seen.add(dedup);
-          collisions.push({
+          crossPipelineCollisions.push({
             target: fq,
             pipelineId: pipe.id,
             pipelineName: pipe.name,
+            policyId: pipe.policy_id,
+            policyVersion: pipe.policy_version,
           });
         }
       }
     }
   }
 
-  return collisions;
+  return {
+    crossPipelineCollisions,
+    intraPipelineDuplicates,
+    checkedSiblingCount,
+    uncheckedSiblingCount,
+    totalSiblingCount: checkedSiblingCount + uncheckedSiblingCount,
+  };
 }

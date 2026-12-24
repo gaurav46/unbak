@@ -3067,7 +3067,7 @@ async fn credential_keys_endpoint_and_probe_secret_lookup_match_list_keys() {
 
     let expected_cred: Vec<SecretRef> = all_keys
         .into_iter()
-        .filter(|s| unbak_server::is_allowed_credential_secret_purpose(&s.purpose))
+        .filter(|s| unbak_server::is_selectable_connector_secret_purpose(&s.purpose))
         .collect();
     assert_eq!(cred_keys, expected_cred);
     let listed_cred = cred_keys
@@ -3687,4 +3687,338 @@ async fn postgres_ca_pem_validation_and_mtls_client_secret_lifecycle() {
         .wrapped_tls_secret
         .expect("expected wrapped_tls_secret in leased probe job");
     assert_eq!(leased_tls.purpose, "tls_client_cert");
+}
+
+#[tokio::test]
+async fn primary_secret_id_rejects_tls_client_cert_and_ssh_tunnel_credential() {
+    let h = setup_with(|state| {
+        state.with_probe_policy(unbak_server::ProbePolicy::allow_loopback_for_tests())
+    })
+    .await;
+
+    // 1. Admin creates primary, mTLS, and SSH tunnel keys.
+    let (st, cred_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "pg-primary-iso-test",
+            "purpose": "connection_credential"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let primary_key_id = cred_val["id"].as_str().expect("primary key id").to_owned();
+
+    let (st, tls_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "mtls-client-key-iso-test",
+            "purpose": "tls_client_cert"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tls_key_id = tls_val["id"].as_str().expect("tls key id").to_owned();
+
+    let (st, ssh_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "ssh-bastion-key-iso-test",
+            "purpose": "ssh_tunnel_credential"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ssh_key_id = ssh_val["id"].as_str().expect("ssh key id").to_owned();
+
+    // 2. Operator (connections:manage, no keys:read/keys:manage) still sees all three
+    //    connector-selectable keys in GET /api/connections/credential-keys.
+    let (st, picker_val) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/connections/credential-keys",
+        Some(&h.operator_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let picker_items: Vec<SecretRef> = serde_json::from_value(picker_val).expect("picker keys");
+    assert!(
+        picker_items
+            .iter()
+            .any(|k| k.id.to_string() == primary_key_id)
+    );
+    assert!(picker_items.iter().any(|k| k.id.to_string() == tls_key_id));
+    assert!(picker_items.iter().any(|k| k.id.to_string() == ssh_key_id));
+
+    // 3. POST /api/connections (postgres) rejects tls_client_cert and ssh_tunnel_credential
+    //    as primary secret_id without leaking the referenced key's actual purpose.
+    for (name, bad_key_id, forbidden_leak) in [
+        ("pg-mtls-primary", &tls_key_id, "tls_client_cert"),
+        ("pg-ssh-primary", &ssh_key_id, "ssh_tunnel_credential"),
+    ] {
+        let (st, err_val) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/connections",
+            Some(&h.operator_token),
+            Some(json!({
+                "name": name,
+                "kind": "postgres",
+                "config": {
+                    "host": "127.0.0.1",
+                    "port": 5432,
+                    "database": "app",
+                    "username": "u",
+                    "sslmode": "disable"
+                },
+                "secret_id": bad_key_id
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+        let msg = err_val["error"]["message"].as_str().expect("error message");
+        assert!(
+            !msg.contains(forbidden_leak),
+            "operator without keys:read must not see actual key purpose in error message: {msg}"
+        );
+        assert!(msg.contains("`connection_credential`"));
+        assert!(msg.contains("`connection_auth`"));
+    }
+
+    // 4. POST /api/sinks (clickhouse) rejects ssh_tunnel_credential and tls_client_cert
+    //    as primary secret_id without leaking the referenced key's actual purpose.
+    for (name, bad_key_id, forbidden_leak) in [
+        ("ch-ssh-primary", &ssh_key_id, "ssh_tunnel_credential"),
+        ("ch-mtls-primary", &tls_key_id, "tls_client_cert"),
+    ] {
+        let (st, err_val) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/sinks",
+            Some(&h.operator_token),
+            Some(json!({
+                "name": name,
+                "kind": "clickhouse",
+                "config": {
+                    "url": "http://127.0.0.1:8123",
+                    "database": "analytics",
+                    "username": "u"
+                },
+                "secret_id": bad_key_id
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+        let msg = err_val["error"]["message"].as_str().expect("error message");
+        assert!(
+            !msg.contains(forbidden_leak),
+            "operator without keys:read must not see actual key purpose in error message: {msg}"
+        );
+        assert!(msg.contains("`connection_credential`"));
+        assert!(msg.contains("`sink_credential`"));
+    }
+
+    // 5. PATCH /api/connections/{id} and PATCH /api/sinks/{id} also reject cross-purpose secret_id.
+    let (st, valid_conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "pg-valid-iso",
+            "kind": "postgres",
+            "config": {
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "app",
+                "username": "u",
+                "sslmode": "disable"
+            },
+            "secret_id": primary_key_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id = valid_conn["id"].as_str().expect("conn id");
+
+    for bad_key_id in [&tls_key_id, &ssh_key_id] {
+        let (st, _) = send_json(
+            &h.app,
+            Method::PATCH,
+            &format!("/api/connections/{conn_id}"),
+            Some(&h.operator_token),
+            Some(json!({ "secret_id": bad_key_id })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    let (st, valid_sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "ch-valid-iso",
+            "kind": "clickhouse",
+            "config": {
+                "url": "http://127.0.0.1:8123",
+                "database": "analytics",
+                "username": "u"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id = valid_sink["id"].as_str().expect("sink id");
+
+    for bad_key_id in [&ssh_key_id, &tls_key_id] {
+        let (st, _) = send_json(
+            &h.app,
+            Method::PATCH,
+            &format!("/api/sinks/{sink_id}"),
+            Some(&h.operator_token),
+            Some(json!({ "secret_id": bad_key_id })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // 6. Server preflight probes reject tls_client_cert and ssh_tunnel_credential in secret_id.
+    //    (Ad-hoc probes with unbound keys require keys:manage, so operator gets 403 while admin
+    //    reaches preflight and gets a Fatal Secret reference step.)
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "postgres",
+            "config": {
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "app",
+                "username": "u",
+                "sslmode": "disable"
+            },
+            "secret_id": tls_key_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, pg_probe_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.admin_token),
+        Some(json!({
+            "kind": "postgres",
+            "config": {
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "app",
+                "username": "u",
+                "sslmode": "disable"
+            },
+            "secret_id": tls_key_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pg_probe: ConnectionTestResponse =
+        serde_json::from_value(pg_probe_val).expect("parse pg probe");
+    let pg_step = pg_probe
+        .steps
+        .iter()
+        .find(|s| s.name == "Secret reference")
+        .expect("Secret reference step");
+    assert_eq!(pg_step.status, ProbeStepStatus::Fatal);
+    assert!(pg_step.message.contains("not permitted"));
+
+    let (st, ch_probe_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&h.admin_token),
+        Some(json!({
+            "kind": "clickhouse",
+            "config": {
+                "url": "http://127.0.0.1:8123",
+                "database": "analytics",
+                "username": "u"
+            },
+            "secret_id": ssh_key_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ch_probe: ConnectionTestResponse =
+        serde_json::from_value(ch_probe_val).expect("parse ch probe");
+    let ch_step = ch_probe
+        .steps
+        .iter()
+        .find(|s| s.name == "Secret reference")
+        .expect("Secret reference step");
+    assert_eq!(ch_step.status, ProbeStepStatus::Fatal);
+    assert!(ch_step.message.contains("not permitted"));
+
+    // 7. Dedicated config.tls_client_secret_id continues to work for operator and enforces
+    //    target-endpoint binding when reused on a different target without keys:manage.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "pg-mtls-dedicated",
+            "kind": "postgres",
+            "config": {
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "app",
+                "username": "u",
+                "sslmode": "require",
+                "tls_client_secret_id": tls_key_id
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, rebind_err) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "pg-mtls-rebind-blocked",
+            "kind": "postgres",
+            "config": {
+                "host": "127.0.0.2",
+                "port": 5432,
+                "database": "app",
+                "username": "u",
+                "sslmode": "require",
+                "tls_client_secret_id": tls_key_id
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(
+        rebind_err["error"]["message"]
+            .as_str()
+            .expect("rebind error")
+            .contains("tls_client_secret_id")
+    );
 }

@@ -22,7 +22,7 @@ export function createEmptySshCredential(mode: SshCredentialMode = 'ssh_key'): S
 const PEM_BEGIN_LINE = /^-----BEGIN [A-Za-z0-9][A-Za-z0-9 ._/]*-----$/;
 const PEM_END_LINE = /^-----END [A-Za-z0-9][A-Za-z0-9 ._/]*-----$/;
 
-export function isValidPemBlock(value: string): boolean {
+function isValidPemBlock(value: string): boolean {
   const normalized = value.replace(/\r\n?/g, '\n').trim();
   if (!normalized.includes('\n')) {
     return false;

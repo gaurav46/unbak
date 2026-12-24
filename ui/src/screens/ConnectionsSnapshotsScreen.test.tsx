@@ -4776,6 +4776,105 @@ describe('ConnectionsSnapshotsScreen', () => {
     });
   });
 
+  it('allows collapsing and expanding the mTLS accordion with a selected secret and shows an amber alert for disallowed secret purposes', async () => {
+    const user = userEvent.setup();
+    const validCaPem = '-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----';
+    const tlsSecretId = '00000000-0000-4000-8013-000000000778';
+    const backupCertSecretId = '00000000-0000-4000-8013-000000000779';
+
+    server.use(
+      http.get(`${API_BASE}/keys`, () =>
+        HttpResponse.json([
+          {
+            id: tlsSecretId,
+            name: 'pg-claims-mtls-client',
+            purpose: 'tls_client_cert',
+            kek_id: 'kek-primary-2026',
+            algorithm: 'AES-256-GCM',
+            version: 2,
+            created_by: '00000000-0000-4000-8001-000000000005',
+            created_at: '2026-11-02T09:46:00Z',
+            rotated_at: null,
+            used_by: [],
+          },
+          {
+            id: backupCertSecretId,
+            name: 'prod-backup-key',
+            purpose: 'backup_cert',
+            kek_id: 'kek-primary-2026',
+            algorithm: 'AES-256-GCM',
+            version: 1,
+            created_by: '00000000-0000-4000-8001-000000000005',
+            created_at: '2026-11-02T09:47:00Z',
+            rotated_at: null,
+            used_by: [],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: '00000000-0000-4000-8002-000000000778',
+              name: 'prod-claims-pg-mtls',
+              kind: 'postgres',
+              config: {
+                host: 'pg.synthetic.example',
+                port: 5432,
+                database: 'claims',
+                sslmode: 'verify-full',
+                ca_certificate: validCaPem,
+                tls_client_secret_id: backupCertSecretId,
+              },
+              secret_id: null,
+              created_at: '2026-12-01T00:00:00Z',
+            },
+            snapshots: [],
+            discovery_jobs: [],
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: 'prod-claims-pg-mtls' });
+
+    // Open Edit for the connection bound to a disallowed backup_cert secret.
+    await user.click(screen.getByRole('button', { name: /^edit prod-claims-pg-mtls$/i }));
+    const editForm = screen.getByRole('form', {
+      name: /edit source connection prod-claims-pg-mtls/i,
+    });
+
+    const mtlsToggle = within(editForm).getByRole('button', {
+      name: /client authentication \(mtls, optional\)/i,
+    });
+    // Auto-expanded and shows the inline amber warning banner naming the secret and its purpose.
+    expect(mtlsToggle).toHaveAttribute('aria-expanded', 'true');
+    const warningAlert = within(editForm).getByRole('alert');
+    expect(warningAlert).toHaveTextContent(
+      /selected key prod-backup-key has purpose backup_cert and cannot be used for postgresql mtls/i,
+    );
+
+    // Switch to a valid tls_client_cert secret -> warning clears, and accordion can be collapsed and re-expanded.
+    const tlsSecretSelect = within(editForm).getByLabelText(/tls client certificate secret/i);
+    await user.selectOptions(tlsSecretSelect, tlsSecretId);
+    expect(within(editForm).queryByRole('alert')).not.toBeInTheDocument();
+
+    await user.click(mtlsToggle);
+    expect(mtlsToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(
+      within(editForm).queryByLabelText(/tls client certificate secret/i),
+    ).not.toBeInTheDocument();
+    // Collapsed header still displays the selected secret name.
+    expect(within(mtlsToggle).getByText('pg-claims-mtls-client')).toBeInTheDocument();
+
+    await user.click(mtlsToggle);
+    expect(mtlsToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(within(editForm).getByLabelText(/tls client certificate secret/i)).toHaveValue(
+      tlsSecretId,
+    );
+  });
+
   it('attributes scheduler-initiated discovery jobs to System scheduler in DiscoveryStatusStrip', async () => {
     const connId = '00000000-0000-4000-8002-000000000960';
     server.use(
@@ -5298,5 +5397,23 @@ describe('ConnectionsSnapshotsScreen', () => {
       );
       expect(screen.getByTestId('remove-sample-dataset-dialog')).toBeInTheDocument();
     });
+  });
+
+  it('highlights the matching Target Sink row when deep-linked via /connections?sinkId=<id>', async () => {
+    const icebergSinkId = '00000000-0000-4000-8003-000000000002';
+    window.history.replaceState(null, '', `/connections?sinkId=${icebergSinkId}`);
+    try {
+      renderAppAs('casey.admin', 'connections');
+      const sinksSection = await screen.findByRole('region', { name: /target sinks/i });
+      const icebergLabel = await within(sinksSection).findByText('iceberg-lake');
+      const clickhouseLabel = await within(sinksSection).findByText('clickhouse-lower-env');
+
+      const icebergRow = icebergLabel.closest('[data-selected="true"]');
+      expect(icebergRow).not.toBeNull();
+      expect(icebergRow).toHaveClass('ring-indigo-500/70');
+      expect(clickhouseLabel.closest('[data-selected="true"]')).toBeNull();
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
   });
 });

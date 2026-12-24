@@ -4213,7 +4213,7 @@ pub struct DryRunResponse {
 }
 
 /// Execution status of a pipeline run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
     /// Partitions emitted and ready for worker leases.

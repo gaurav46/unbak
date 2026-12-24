@@ -12,7 +12,7 @@ use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use arrow_array::builder::BooleanBuilder;
 use arrow_array::{
@@ -34,8 +34,8 @@ use unbak_core::{
     WriteMode, validate_destination_naming_config,
 };
 use unbak_policy::{
-    CompiledPolicyPlan, CompiledTablePlan, ForeignKeyFilter, KeySetExport, KeySetId, RowPredicate,
-    SubsetTableRole, TableMode,
+    BoundPredicate, CompiledPolicyPlan, CompiledTablePlan, ForeignKeyFilter, KeySetExport,
+    KeySetId, RowPredicate, SubsetTableRole, TableMode,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -1904,13 +1904,99 @@ fn resolve_col_indices(schema: &SchemaRef, columns: &[String]) -> unbak_core::Re
     Ok(indices)
 }
 
+struct BoundPredicateList {
+    schema: SchemaRef,
+    predicates: Vec<BoundPredicate>,
+}
+
+struct BoundSinglePredicate {
+    schema: SchemaRef,
+    predicate: BoundPredicate,
+}
+
+fn get_or_bind_predicates(
+    cache: &RwLock<Option<Arc<BoundPredicateList>>>,
+    schema: &SchemaRef,
+    predicates: &[RowPredicate],
+    error_context: &'static str,
+) -> unbak_core::Result<Arc<BoundPredicateList>> {
+    {
+        let guard = cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = guard.as_ref()
+            && (Arc::ptr_eq(&cached.schema, schema) || cached.schema.as_ref() == schema.as_ref())
+        {
+            return Ok(Arc::clone(cached));
+        }
+    }
+
+    let bound = predicates
+        .iter()
+        .map(|pred| {
+            pred.bind(schema.as_ref())
+                .map_err(|err| Error::data(error_context, err.to_string()))
+        })
+        .collect::<unbak_core::Result<Vec<_>>>()?;
+    let entry = Arc::new(BoundPredicateList {
+        schema: Arc::clone(schema),
+        predicates: bound,
+    });
+    let mut guard = cache
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some(Arc::clone(&entry));
+    Ok(entry)
+}
+
+fn get_or_bind_single_predicate(
+    cache: &RwLock<Option<Arc<BoundSinglePredicate>>>,
+    schema: &SchemaRef,
+    predicate: &RowPredicate,
+    error_context: &'static str,
+) -> unbak_core::Result<Arc<BoundSinglePredicate>> {
+    {
+        let guard = cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = guard.as_ref()
+            && (Arc::ptr_eq(&cached.schema, schema) || cached.schema.as_ref() == schema.as_ref())
+        {
+            return Ok(Arc::clone(cached));
+        }
+    }
+
+    let bound = predicate
+        .bind(schema.as_ref())
+        .map_err(|err| Error::data(error_context, err.to_string()))?;
+    let entry = Arc::new(BoundSinglePredicate {
+        schema: Arc::clone(schema),
+        predicate: bound,
+    });
+    let mut guard = cache
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some(Arc::clone(&entry));
+    Ok(entry)
+}
+
 fn evaluate_exclusions(
     batch: &RecordBatch,
     exclude_predicates: &[RowPredicate],
+    cache: &RwLock<Option<Arc<BoundPredicateList>>>,
 ) -> unbak_core::Result<Vec<bool>> {
     let n = batch.num_rows();
     let mut keep = vec![true; n];
-    for pred in exclude_predicates {
+    if exclude_predicates.is_empty() {
+        return Ok(keep);
+    }
+    let bound = get_or_bind_predicates(
+        cache,
+        batch.schema_ref(),
+        exclude_predicates,
+        "subset_exclude",
+    )?;
+    for pred in &bound.predicates {
         let mask = pred
             .evaluate_mask(batch)
             .map_err(|err| Error::data("subset_exclude", err.to_string()))?;
@@ -1963,8 +2049,10 @@ pub struct RootSampleTransform {
     base_hasher: Sha256,
     key_columns: Vec<String>,
     root_predicate: Option<RowPredicate>,
+    bound_root_predicate: RwLock<Option<Arc<BoundSinglePredicate>>>,
     parent_filters: Vec<ForeignKeyFilter>,
     exclude_predicates: Vec<RowPredicate>,
+    bound_exclude_predicates: RwLock<Option<Arc<BoundPredicateList>>>,
     emit_key_sets: Vec<KeySetExport>,
     key_store: Arc<KeptKeyStore>,
 }
@@ -1994,8 +2082,10 @@ impl RootSampleTransform {
             base_hasher,
             key_columns,
             root_predicate,
+            bound_root_predicate: RwLock::new(None),
             parent_filters: Vec::new(),
             exclude_predicates,
+            bound_exclude_predicates: RwLock::new(None),
             emit_key_sets,
             key_store,
         }
@@ -2037,11 +2127,22 @@ impl Transform for RootSampleTransform {
             return Ok(batch);
         }
         let n = batch.num_rows();
-        let not_excluded = evaluate_exclusions(&batch, &self.exclude_predicates)?;
+        let not_excluded = evaluate_exclusions(
+            &batch,
+            &self.exclude_predicates,
+            &self.bound_exclude_predicates,
+        )?;
         let mut keep = not_excluded.clone();
 
         if let Some(ref pred) = self.root_predicate {
-            let pred_mask = pred
+            let bound_root = get_or_bind_single_predicate(
+                &self.bound_root_predicate,
+                batch.schema_ref(),
+                pred,
+                "subset_root_predicate",
+            )?;
+            let pred_mask = bound_root
+                .predicate
                 .evaluate_mask(&batch)
                 .map_err(|err| Error::data("subset_root_predicate", err.to_string()))?;
             for (i, slot) in keep.iter_mut().enumerate() {
@@ -2154,6 +2255,7 @@ pub struct ForeignKeyFilterTransform {
     filters: Vec<ForeignKeyFilter>,
     combine_mode: FilterCombineMode,
     exclude_predicates: Vec<RowPredicate>,
+    bound_exclude_predicates: RwLock<Option<Arc<BoundPredicateList>>>,
     emit_key_sets: Vec<KeySetExport>,
     key_store: Arc<KeptKeyStore>,
 }
@@ -2171,6 +2273,7 @@ impl ForeignKeyFilterTransform {
             filters,
             combine_mode,
             exclude_predicates,
+            bound_exclude_predicates: RwLock::new(None),
             emit_key_sets,
             key_store,
         }
@@ -2191,7 +2294,11 @@ impl Transform for ForeignKeyFilterTransform {
             return Ok(batch);
         }
         let n = batch.num_rows();
-        let mut keep = evaluate_exclusions(&batch, &self.exclude_predicates)?;
+        let mut keep = evaluate_exclusions(
+            &batch,
+            &self.exclude_predicates,
+            &self.bound_exclude_predicates,
+        )?;
         let schema = batch.schema();
 
         if !self.filters.is_empty() && keep.iter().any(|&b| b) {
@@ -4411,5 +4518,115 @@ mod tests {
             0,
             "zero ByteBudget permits may leak after concurrent spills and seals"
         );
+    }
+
+    #[test]
+    fn subset_transforms_bind_predicates_once_per_schema() {
+        let store =
+            Arc::new(KeptKeyStore::new(1024 * 1024, std::env::temp_dir()).expect("key store"));
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("status", DataType::Utf8, true),
+        ]));
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec![
+                    Some("active"),
+                    Some("deleted"),
+                    Some("active"),
+                ])),
+            ],
+        )
+        .expect("batch1");
+        let batch2 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![4, 5])),
+                Arc::new(StringArray::from(vec![Some("deleted"), Some("active")])),
+            ],
+        )
+        .expect("batch2");
+
+        let root_xform = RootSampleTransform::new(
+            TableId::new("dbo", "patients"),
+            100,
+            "seed".to_owned(),
+            vec!["id".to_owned()],
+            Some(RowPredicate::parse("id >= 2").expect("root pred")),
+            vec![RowPredicate::parse("status = 'deleted'").expect("excl pred")],
+            vec![],
+            Arc::clone(&store),
+        );
+        let out1 = root_xform.apply(batch1.clone()).expect("root batch1");
+        assert_eq!(out1.num_rows(), 1);
+        let root_ptr_1 = Arc::as_ptr(
+            root_xform
+                .bound_root_predicate
+                .read()
+                .expect("read")
+                .as_ref()
+                .expect("bound root"),
+        );
+        let excl_ptr_1 = Arc::as_ptr(
+            root_xform
+                .bound_exclude_predicates
+                .read()
+                .expect("read")
+                .as_ref()
+                .expect("bound excl"),
+        );
+
+        let out2 = root_xform.apply(batch2.clone()).expect("root batch2");
+        assert_eq!(out2.num_rows(), 1);
+        let root_ptr_2 = Arc::as_ptr(
+            root_xform
+                .bound_root_predicate
+                .read()
+                .expect("read")
+                .as_ref()
+                .expect("bound root"),
+        );
+        let excl_ptr_2 = Arc::as_ptr(
+            root_xform
+                .bound_exclude_predicates
+                .read()
+                .expect("read")
+                .as_ref()
+                .expect("bound excl"),
+        );
+        assert_eq!(root_ptr_1, root_ptr_2, "root predicate must not re-bind");
+        assert_eq!(excl_ptr_1, excl_ptr_2, "exclude predicate must not re-bind");
+
+        let fk_xform = ForeignKeyFilterTransform::new(
+            vec![],
+            FilterCombineMode::All,
+            vec![RowPredicate::parse("status = 'deleted'").expect("excl pred")],
+            vec![],
+            store,
+        );
+        let fk_out1 = fk_xform.apply(batch1).expect("fk batch1");
+        assert_eq!(fk_out1.num_rows(), 2);
+        let fk_ptr_1 = Arc::as_ptr(
+            fk_xform
+                .bound_exclude_predicates
+                .read()
+                .expect("read")
+                .as_ref()
+                .expect("fk bound excl"),
+        );
+        let fk_out2 = fk_xform.apply(batch2).expect("fk batch2");
+        assert_eq!(fk_out2.num_rows(), 1);
+        let fk_ptr_2 = Arc::as_ptr(
+            fk_xform
+                .bound_exclude_predicates
+                .read()
+                .expect("read")
+                .as_ref()
+                .expect("fk bound excl"),
+        );
+        assert_eq!(fk_ptr_1, fk_ptr_2, "fk exclude predicate must not re-bind");
     }
 }

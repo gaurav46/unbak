@@ -68,7 +68,7 @@ import { triggerBlobDownload } from '../lib/export';
 import { formatTimestamp } from '../lib/format';
 import { shortFingerprint } from '../lib/pqcCommon';
 import { verifyAuditEntriesInWorker, type ClientAuditVerifyResult } from '../lib/pqcVerifyClient';
-import type { SecurityTab } from '../lib/router';
+import type { AppRoute, SecurityTab } from '../lib/router';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
 
 const AUDIT_PAGE_SIZE = 100;
@@ -237,6 +237,7 @@ export interface SecurityAuditScreenProps {
   onSelectTab?: (tab: SecurityTab) => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onRequestNavigation?: RequestNavigation;
+  onNavigate?: (route: AppRoute) => boolean | void;
 }
 
 export function SecurityAuditScreen({
@@ -244,6 +245,7 @@ export function SecurityAuditScreen({
   onSelectTab,
   onRegisterDirtyGuard,
   onRequestNavigation,
+  onNavigate,
 }: SecurityAuditScreenProps = {}) {
   const currentUser = useCurrentUser();
   const { hasPermission } = useSession();
@@ -790,7 +792,7 @@ export function SecurityAuditScreen({
         }
         renderPanel={(tabId) => {
           if (tabId === 'system') {
-            return <SystemStatusPanel />;
+            return <SystemStatusPanel onNavigate={onNavigate} />;
           }
           if (tabId === 'notifications') {
             return (

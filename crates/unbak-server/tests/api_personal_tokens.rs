@@ -1430,4 +1430,44 @@ async fn store_personal_token_mutations_reject_personal_token_actor_directly() {
         .await
         .expect_err("store revoke_personal_api_token must reject personal API token actor");
     assert!(matches!(revoke_err, ServerError::Forbidden(_)));
+
+    // Mint an interactive session and verify store session-revocation methods also reject PAT actors.
+    let expires_at =
+        jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() + 3600).expect("ts");
+    let interactive_bearer = store
+        .mint_pqc_session_token_with_metadata(
+            interactive_actor.id(),
+            "login",
+            expires_at,
+            unbak_server::store::SessionClientMetadata::default(),
+        )
+        .await
+        .expect("mint interactive session");
+    let interactive_hash = hash_bearer_token(&interactive_bearer);
+    let sessions = store
+        .list_user_sessions(interactive_actor.id(), &interactive_hash)
+        .await
+        .expect("list interactive sessions");
+    assert_eq!(sessions.len(), 1);
+    let session_id = sessions[0].id;
+
+    let revoke_sess_err = store
+        .revoke_user_session(&pat_actor, session_id)
+        .await
+        .expect_err("store revoke_user_session must reject personal API token actor");
+    assert!(matches!(revoke_sess_err, ServerError::Forbidden(_)));
+
+    let logout_all_err = store
+        .logout_other_sessions(&pat_actor, &token_hash)
+        .await
+        .expect_err("store logout_other_sessions must reject personal API token actor");
+    assert!(matches!(logout_all_err, ServerError::Forbidden(_)));
+
+    // Interactive session must remain intact after rejected store calls.
+    let remaining_sessions = store
+        .list_user_sessions(interactive_actor.id(), &interactive_hash)
+        .await
+        .expect("list remaining sessions");
+    assert_eq!(remaining_sessions.len(), 1);
+    assert_eq!(remaining_sessions[0].id, session_id);
 }

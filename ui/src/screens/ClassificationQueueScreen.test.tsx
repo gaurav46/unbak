@@ -528,7 +528,8 @@ describe('ClassificationQueueScreen', () => {
     );
 
     // Clear filters and verify both cards are now overridden with recorded label phi.quasi.
-    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    const filterRegion = screen.getByRole('region', { name: /filter classification suggestions/i });
+    await user.click(within(filterRegion).getByRole('button', { name: /clear filters/i }));
     const ssnCard = screen.getByRole('article', {
       name: /classification suggestion for dbo\.Patients\.ssn/i,
     });
@@ -1836,5 +1837,173 @@ describe('ClassificationQueueScreen', () => {
       screen.queryByRole('button', { name: 'Dismiss error for clinical-custom-ids' }),
     ).not.toBeInTheDocument();
     expect(clinicalSwitch).toHaveFocus();
+  });
+
+  it('preserves unmatched deep-linked table filter with (0 suggestions) and clears all filters from EmptyState', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', '/classifications?table=dbo.EmptyTable&column=ssn');
+    renderAppAs('alex.steward', 'connections');
+
+    expect(
+      await screen.findByRole('heading', {
+        name: /no suggestions for this snapshot and filter\./i,
+      }),
+    ).toBeInTheDocument();
+
+    const tableSelect = screen.getByLabelText<HTMLSelectElement>(/filter by table/i);
+    expect(tableSelect).toHaveValue('dbo.EmptyTable');
+    expect(tableSelect.selectedOptions[0]?.textContent).toBe('dbo.EmptyTable (0 suggestions)');
+    expect(screen.getByLabelText(/filter suggestions by table or column/i)).toHaveValue('ssn');
+    expect(screen.queryAllByRole('article')).toHaveLength(0);
+    expect(screen.getByTestId('classification-match-count')).toHaveTextContent(
+      /showing 0 of 5 suggestions/i,
+    );
+
+    // Both toolbar and EmptyState expose Clear filters.
+    const clearButtons = screen.getAllByRole('button', { name: /clear filters/i });
+    expect(clearButtons).toHaveLength(2);
+
+    // Click Clear filters inside the EmptyState card.
+    const emptyStateHeading = screen.getByRole('heading', {
+      name: /no suggestions for this snapshot and filter\./i,
+    });
+    const emptyStateCard = emptyStateHeading.parentElement!;
+    await user.click(within(emptyStateCard).getByRole('button', { name: /clear filters/i }));
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('article')).toHaveLength(5);
+    });
+    expect(tableSelect).toHaveValue('');
+    expect(screen.getByLabelText(/filter suggestions by table or column/i)).toHaveValue('');
+    expect(screen.getByLabelText(/filter suggestions by table or column/i)).toHaveFocus();
+    expect(new URLSearchParams(window.location.search).get('table')).toBeNull();
+    expect(new URLSearchParams(window.location.search).get('column')).toBeNull();
+    expect(screen.queryByRole('button', { name: /clear filters/i })).not.toBeInTheDocument();
+  });
+
+  it('shows Clear filters for non-all status filter and resets statusFilter back to all with focus restoration', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'classifications');
+
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+
+    // No Clear filters button when all filters are at defaults.
+    expect(screen.queryByRole('button', { name: /clear filters/i })).not.toBeInTheDocument();
+
+    const statusGroup = screen.getByRole('group', { name: /filter by status/i });
+    const rejectedBtn = within(statusGroup).getByRole('button', { name: /^rejected$/i });
+    await user.click(rejectedBtn);
+    expect(rejectedBtn).toHaveAttribute('aria-pressed', 'true');
+
+    // Empty queue renders Clear filters in both toolbar and EmptyState.
+    expect(
+      screen.getByRole('heading', { name: /no suggestions for this snapshot and filter\./i }),
+    ).toBeInTheDocument();
+    const filterRegion = screen.getByRole('region', { name: /filter classification suggestions/i });
+    const toolbarClearBtn = within(filterRegion).getByRole('button', { name: /clear filters/i });
+    expect(toolbarClearBtn).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: /clear filters/i })).toHaveLength(2);
+
+    await user.click(toolbarClearBtn);
+
+    expect(within(statusGroup).getByRole('button', { name: /^all$/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.getAllByRole('article')).toHaveLength(5);
+    expect(screen.queryByRole('button', { name: /clear filters/i })).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/filter suggestions by table or column/i)).toHaveFocus();
+  });
+
+  it('shows accurate empty-sample messaging based on samples:view_masked permission', async () => {
+    const emptySampleItem: ClassificationSuggestion = {
+      ...makeSyntheticSuggestions(1)[0]!,
+      table_ref: 'dbo.Patients',
+      column_name: 'empty_notes',
+      masked_samples: [],
+    };
+    server.use(
+      http.get(`${API_BASE}/snapshots/:snapshotId/classifications`, () =>
+        HttpResponse.json([emptySampleItem]),
+      ),
+    );
+
+    // User with samples:view_masked sees accurate empty-capture copy.
+    const { unmount } = renderAppAs('alex.steward', 'classifications');
+    const stewardCard = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.empty_notes/i,
+    });
+    expect(
+      within(stewardCard).getByText('No sample values were captured for this column.'),
+    ).toBeInTheDocument();
+    expect(
+      within(stewardCard).queryByText('Samples are not shown for your role.'),
+    ).not.toBeInTheDocument();
+    unmount();
+
+    // User without samples:view_masked sees role-restriction copy.
+    renderAppAs('pat.viewer', 'classifications');
+    const viewerCard = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.empty_notes/i,
+    });
+    expect(
+      within(viewerCard).getByText('Samples are not shown for your role.'),
+    ).toBeInTheDocument();
+    expect(
+      within(viewerCard).queryByText('No sample values were captured for this column.'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('submits audited unmask on Enter when non-empty and ignores Enter when empty or pending', async () => {
+    const user = userEvent.setup();
+    let unmaskCalls = 0;
+    let resolveUnmask!: () => void;
+    server.use(
+      http.post(`${API_BASE}/samples/:id/unmask`, async () => {
+        unmaskCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveUnmask = resolve;
+        });
+        return HttpResponse.json({
+          column_id: '00000000-0000-4000-8006-000000000001',
+          unmasked_samples: ['900-12-4821'],
+          audit_entry_id: '00000000-0000-4000-8099-000000000001',
+        });
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'classifications');
+    const card = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+
+    await user.click(within(card).getByRole('button', { name: /unmask \(audited\)/i }));
+    const reasonInput = within(card).getByLabelText(/audit justification/i);
+
+    // Pressing Enter when empty or whitespace-only does nothing.
+    await user.keyboard('{Enter}');
+    expect(unmaskCalls).toBe(0);
+    await user.paste('   ');
+    await user.keyboard('{Enter}');
+    expect(unmaskCalls).toBe(0);
+
+    // Pressing Enter with a non-empty justification submits once.
+    await user.clear(reasonInput);
+    await user.paste('Verify detector match');
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(unmaskCalls).toBe(1);
+    });
+    expect(within(card).getByRole('button', { name: /unmasking…/i })).toBeDisabled();
+
+    // Pressing Enter while pending does not trigger a duplicate request.
+    await user.keyboard('{Enter}');
+    expect(unmaskCalls).toBe(1);
+
+    resolveUnmask();
+    expect(await within(card).findByText('900-12-4821')).toBeInTheDocument();
   });
 });
