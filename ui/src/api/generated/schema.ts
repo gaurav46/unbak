@@ -2213,6 +2213,22 @@ export interface components {
             samples: components["schemas"]["PreviewSamplePair"][];
             warnings: string[];
         };
+        ColumnPrivacyStatus: {
+            column_name: string;
+            confidence_score: number | null;
+            current_action: components["schemas"]["ColumnAction"] | null;
+            detector: string | null;
+            label: components["schemas"]["ClassificationLabel"] | null;
+            /** @enum {string} */
+            label_source: "approved" | "suggested" | "policy" | "none";
+            logical_type: string;
+            recommended_action: components["schemas"]["ColumnAction"] | null;
+            schema_name: string;
+            status: components["schemas"]["PrivacyStatus"];
+            table_included: boolean;
+            table_name: string;
+            table_ref: string;
+        };
         ColumnRule: {
             base_score: number;
             description: string;
@@ -2935,6 +2951,7 @@ export interface components {
         PolicyPrivacySummaryResponse: {
             at_risk_columns: number;
             at_risk_pct: number;
+            columns: components["schemas"]["ColumnPrivacyStatus"][];
             environment: components["schemas"]["PolicyEnvironment"];
             not_sensitive_columns: number;
             not_sensitive_pct: number;
@@ -3134,6 +3151,8 @@ export interface components {
         };
         /** @enum {string} */
         PreviewSampleSource: "catalog_masked" | "catalog_unmasked" | "synthetic";
+        /** @enum {string} */
+        PrivacyStatus: "at_risk" | "protected" | "not_sensitive";
         ProbeJob: {
             connector_kind: string;
             /** Format: date-time */

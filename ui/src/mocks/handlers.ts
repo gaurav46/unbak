@@ -68,6 +68,7 @@ import type {
   PolicyPreviewRequest,
   PolicyPreviewResponse,
   PolicyPrivacySummaryRequest,
+  ColumnPrivacyStatus,
   SeedSampleDatasetResponse,
   PolicyPrivacySummaryResponse,
   PolicySubsetEstimateRequest,
@@ -6269,6 +6270,7 @@ export const handlers: HttpHandler[] = [
     let protectedColumns = 0;
     let notSensitiveColumns = 0;
     const tables: TablePrivacySummary[] = [];
+    const columns: ColumnPrivacyStatus[] = [];
     const grouped = new Map<ClassificationLabel, RecommendedColumnRule[]>();
 
     for (const tbl of catalogTables) {
@@ -6286,9 +6288,10 @@ export const handlers: HttpHandler[] = [
         totalColumns += 1;
         const bestSug = bestSuggestionByCol.get(col.id);
         const activeRule = activeTable?.get(col.name);
+        const currentAction = activeRule?.action ?? null;
         const approvedLabel = (col.classification_label ?? null) as ClassificationLabel | null;
         let effectiveLabel: ClassificationLabel | null = null;
-        let labelSource: 'approved' | 'suggested' | 'policy' = 'approved';
+        let labelSource: 'approved' | 'suggested' | 'policy' | 'none' = 'none';
         if (approvedLabel) {
           effectiveLabel = approvedLabel;
           labelSource = 'approved';
@@ -6303,16 +6306,45 @@ export const handlers: HttpHandler[] = [
         if (!effectiveLabel || effectiveLabel === 'public') {
           tblNotSensitive += 1;
           notSensitiveColumns += 1;
+          columns.push({
+            schema_name: tbl.schema_name,
+            table_name: tbl.table_name,
+            table_ref: tableRef,
+            column_name: col.name,
+            logical_type: col.logical_type,
+            table_included: included,
+            status: 'not_sensitive',
+            label: effectiveLabel,
+            label_source: labelSource,
+            current_action: currentAction,
+            recommended_action: null,
+            detector: bestSug?.detector ?? null,
+            confidence_score: bestSug?.score ?? null,
+          });
           continue;
         }
 
         if (!included) {
           tblProtected += 1;
           protectedColumns += 1;
+          columns.push({
+            schema_name: tbl.schema_name,
+            table_name: tbl.table_name,
+            table_ref: tableRef,
+            column_name: col.name,
+            logical_type: col.logical_type,
+            table_included: false,
+            status: 'protected',
+            label: effectiveLabel,
+            label_source: labelSource,
+            current_action: null,
+            recommended_action: null,
+            detector: bestSug?.detector ?? null,
+            confidence_score: bestSug?.score ?? null,
+          });
           continue;
         }
 
-        const currentAction = activeRule?.action ?? null;
         if (currentAction === null || currentAction === 'keep') {
           tblAtRisk += 1;
           atRiskColumns += 1;
@@ -6324,6 +6356,21 @@ export const handlers: HttpHandler[] = [
             col.name,
             policy.environment,
           );
+          columns.push({
+            schema_name: tbl.schema_name,
+            table_name: tbl.table_name,
+            table_ref: tableRef,
+            column_name: col.name,
+            logical_type: col.logical_type,
+            table_included: true,
+            status: 'at_risk',
+            label: effectiveLabel,
+            label_source: labelSource,
+            current_action: currentAction,
+            recommended_action: recAction,
+            detector: bestSug?.detector ?? null,
+            confidence_score: bestSug?.score ?? null,
+          });
           const item: RecommendedColumnRule = {
             schema_name: tbl.schema_name,
             table_name: tbl.table_name,
@@ -6331,7 +6378,7 @@ export const handlers: HttpHandler[] = [
             column_name: col.name,
             logical_type: col.logical_type,
             label: effectiveLabel,
-            label_source: labelSource,
+            label_source: labelSource === 'none' ? 'approved' : labelSource,
             current_action: currentAction,
             v1_action: v1Action,
             recommended_action: recAction,
@@ -6345,6 +6392,21 @@ export const handlers: HttpHandler[] = [
         } else {
           tblProtected += 1;
           protectedColumns += 1;
+          columns.push({
+            schema_name: tbl.schema_name,
+            table_name: tbl.table_name,
+            table_ref: tableRef,
+            column_name: col.name,
+            logical_type: col.logical_type,
+            table_included: true,
+            status: 'protected',
+            label: effectiveLabel,
+            label_source: labelSource,
+            current_action: currentAction,
+            recommended_action: null,
+            detector: bestSug?.detector ?? null,
+            confidence_score: bestSug?.score ?? null,
+          });
         }
       }
 
@@ -6382,6 +6444,11 @@ export const handlers: HttpHandler[] = [
     const pct = (count: number, total: number) =>
       total === 0 ? 0 : Math.round((count / total) * 1000) / 10;
 
+    columns.sort(
+      (a, b) =>
+        a.table_ref.localeCompare(b.table_ref) || a.column_name.localeCompare(b.column_name),
+    );
+
     const summary: PolicyPrivacySummaryResponse = {
       policy_id: policy.id,
       snapshot_id: snapshotId,
@@ -6394,6 +6461,7 @@ export const handlers: HttpHandler[] = [
       protected_pct: pct(protectedColumns, totalColumns),
       not_sensitive_pct: pct(notSensitiveColumns, totalColumns),
       tables,
+      columns,
       recommendation_groups: recommendationGroups,
       total_recommendations: recommendationGroups.reduce((acc, g) => acc + g.column_count, 0),
     };

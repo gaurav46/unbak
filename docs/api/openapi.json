@@ -1116,6 +1116,98 @@
         ],
         "type": "object"
       },
+      "ColumnPrivacyStatus": {
+        "properties": {
+          "column_name": {
+            "type": "string"
+          },
+          "confidence_score": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "current_action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ColumnAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "detector": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClassificationLabel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "label_source": {
+            "enum": [
+              "approved",
+              "suggested",
+              "policy",
+              "none"
+            ],
+            "type": "string"
+          },
+          "logical_type": {
+            "type": "string"
+          },
+          "recommended_action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ColumnAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PrivacyStatus"
+          },
+          "table_included": {
+            "type": "boolean"
+          },
+          "table_name": {
+            "type": "string"
+          },
+          "table_ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table_name",
+          "table_ref",
+          "column_name",
+          "logical_type",
+          "table_included",
+          "status",
+          "label",
+          "label_source",
+          "current_action",
+          "recommended_action",
+          "detector",
+          "confidence_score"
+        ],
+        "type": "object"
+      },
       "ColumnRule": {
         "properties": {
           "base_score": {
@@ -4084,6 +4176,12 @@
           "at_risk_pct": {
             "type": "number"
           },
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/ColumnPrivacyStatus"
+            },
+            "type": "array"
+          },
           "environment": {
             "$ref": "#/components/schemas/PolicyEnvironment"
           },
@@ -4145,6 +4243,7 @@
           "protected_pct",
           "not_sensitive_pct",
           "tables",
+          "columns",
           "recommendation_groups",
           "total_recommendations"
         ],
@@ -4918,6 +5017,14 @@
           "catalog_masked",
           "catalog_unmasked",
           "synthetic"
+        ],
+        "type": "string"
+      },
+      "PrivacyStatus": {
+        "enum": [
+          "at_risk",
+          "protected",
+          "not_sensitive"
         ],
         "type": "string"
       },

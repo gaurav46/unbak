@@ -4024,6 +4024,49 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "PrivacyStatus",
+        json!({
+            "type": "string",
+            "enum": ["at_risk", "protected", "not_sensitive"]
+        }),
+    );
+    add(
+        "ColumnPrivacyStatus",
+        json!({
+            "type": "object",
+            "required": [
+                "schema_name",
+                "table_name",
+                "table_ref",
+                "column_name",
+                "logical_type",
+                "table_included",
+                "status",
+                "label",
+                "label_source",
+                "current_action",
+                "recommended_action",
+                "detector",
+                "confidence_score"
+            ],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "table_ref": { "type": "string" },
+                "column_name": { "type": "string" },
+                "logical_type": { "type": "string" },
+                "table_included": { "type": "boolean" },
+                "status": ref_schema("PrivacyStatus"),
+                "label": { "anyOf": [ref_schema("ClassificationLabel"), { "type": "null" }] },
+                "label_source": { "type": "string", "enum": ["approved", "suggested", "policy", "none"] },
+                "current_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
+                "recommended_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
+                "detector": { "type": ["string", "null"] },
+                "confidence_score": { "type": ["number", "null"] }
+            }
+        }),
+    );
+    add(
         "PolicyPrivacySummaryResponse",
         json!({
             "type": "object",
@@ -4039,6 +4082,7 @@ fn build_schemas() -> Value {
                 "protected_pct",
                 "not_sensitive_pct",
                 "tables",
+                "columns",
                 "recommendation_groups",
                 "total_recommendations"
             ],
@@ -4054,6 +4098,7 @@ fn build_schemas() -> Value {
                 "protected_pct": { "type": "number" },
                 "not_sensitive_pct": { "type": "number" },
                 "tables": { "type": "array", "items": ref_schema("TablePrivacySummary") },
+                "columns": { "type": "array", "items": ref_schema("ColumnPrivacyStatus") },
                 "recommendation_groups": { "type": "array", "items": ref_schema("SensitivityRecommendationGroup") },
                 "total_recommendations": { "type": "integer", "minimum": 0 }
             }

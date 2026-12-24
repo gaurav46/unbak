@@ -125,7 +125,11 @@ import { SubsettingPanel } from '../components/SubsettingPanel';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useCurrentUser, useSession } from '../context/SessionContext';
-import { triggerBlobDownload } from '../lib/export';
+import {
+  formatPrivacyReportCsv,
+  formatPrivacyReportJson,
+  triggerBlobDownload,
+} from '../lib/export';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
 import { pipelineHandoff } from '../lib/pipelineHandoff';
 import { formatNumber, formatTimestamp } from '../lib/format';
@@ -3139,6 +3143,42 @@ function PolicyVersionEditor({
         atRiskOnly={atRiskOnly}
         onToggleAtRiskOnly={() => setAtRiskOnly((v) => !v)}
         onOpenRecommendations={openRecommendationsDrawer}
+        onExportCsv={() => {
+          if (!privacySummary) return;
+          const isDraftSummary = !isViewingHistory && dirty;
+          const versionLabel = isDraftSummary
+            ? viewedVersionNumber > 0
+              ? `v${viewedVersionNumber}-draft`
+              : 'draft'
+            : `v${viewedVersionNumber}`;
+          triggerBlobDownload(
+            formatPrivacyReportCsv(privacySummary, {
+              policyName: policy.name,
+              versionLabel,
+              isDraft: isDraftSummary,
+            }),
+            `privacy-report-${policy.id.slice(0, 8)}-${versionLabel}.csv`,
+            'text/csv; charset=utf-8',
+          );
+        }}
+        onExportJson={() => {
+          if (!privacySummary) return;
+          const isDraftSummary = !isViewingHistory && dirty;
+          const versionLabel = isDraftSummary
+            ? viewedVersionNumber > 0
+              ? `v${viewedVersionNumber}-draft`
+              : 'draft'
+            : `v${viewedVersionNumber}`;
+          triggerBlobDownload(
+            formatPrivacyReportJson(privacySummary, {
+              policyName: policy.name,
+              versionLabel,
+              isDraft: isDraftSummary,
+            }),
+            `privacy-report-${policy.id.slice(0, 8)}-${versionLabel}.json`,
+            'application/json; charset=utf-8',
+          );
+        }}
         canAuthor={canAuthor}
       />
 
