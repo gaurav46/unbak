@@ -2382,6 +2382,8 @@ struct StoreInner {
     runs: BTreeMap<Uuid, Run>,
     runs_by_started_at: BTreeSet<(Timestamp, Uuid)>,
     runs_by_pipeline: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
+    runs_by_status: BTreeMap<RunStatus, BTreeSet<(Timestamp, Uuid)>>,
+    runs_by_pipeline_and_status: BTreeMap<(Uuid, RunStatus), BTreeSet<(Timestamp, Uuid)>>,
     active_runs_by_pipeline: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
     active_runs_by_policy_version: BTreeMap<Uuid, BTreeSet<Uuid>>,
     committed_runs_by_policy_version: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
@@ -2586,6 +2588,19 @@ const fn is_calibration_eligible_run(status: RunStatus, data_committed: bool) ->
     matches!(status, RunStatus::Committed) || data_committed
 }
 
+/// Parses a normalized (trimmed, lowercased, `run-`-stripped) search query as an exact
+/// canonical 36-character hyphenated UUID. Returns `None` for non-canonical forms such as
+/// 32-character unhyphenated hex strings so substring matching preserves
+/// `run_id.hyphenated().encode_lower()` semantics.
+fn parse_canonical_hyphenated_uuid(needle: &str) -> Option<Uuid> {
+    if needle.len() != 36 {
+        return None;
+    }
+    let parsed = Uuid::parse_str(needle).ok()?;
+    let mut buf = [0_u8; 36];
+    (parsed.hyphenated().encode_lower(&mut buf) == needle).then_some(parsed)
+}
+
 impl StoreInner {
     fn new() -> Self {
         let now = Timestamp::now();
@@ -2676,6 +2691,8 @@ impl StoreInner {
             runs: BTreeMap::new(),
             runs_by_started_at: BTreeSet::new(),
             runs_by_pipeline: BTreeMap::new(),
+            runs_by_status: BTreeMap::new(),
+            runs_by_pipeline_and_status: BTreeMap::new(),
             active_runs_by_pipeline: BTreeMap::new(),
             active_runs_by_policy_version: BTreeMap::new(),
             committed_runs_by_policy_version: BTreeMap::new(),
@@ -3182,6 +3199,43 @@ impl StoreInner {
         self.index_committed_run(key, policy_version_id);
     }
 
+    fn index_run_status(
+        &mut self,
+        key: (Timestamp, Uuid),
+        pipeline_id: Option<Uuid>,
+        status: RunStatus,
+    ) {
+        self.runs_by_status.entry(status).or_default().insert(key);
+        if let Some(pid) = pipeline_id {
+            self.runs_by_pipeline_and_status
+                .entry((pid, status))
+                .or_default()
+                .insert(key);
+        }
+    }
+
+    fn unindex_run_status(
+        &mut self,
+        key: (Timestamp, Uuid),
+        pipeline_id: Option<Uuid>,
+        status: RunStatus,
+    ) {
+        if let Some(by_status) = self.runs_by_status.get_mut(&status) {
+            by_status.remove(&key);
+            if by_status.is_empty() {
+                self.runs_by_status.remove(&status);
+            }
+        }
+        if let Some(pid) = pipeline_id
+            && let Some(by_pipe_status) = self.runs_by_pipeline_and_status.get_mut(&(pid, status))
+        {
+            by_pipe_status.remove(&key);
+            if by_pipe_status.is_empty() {
+                self.runs_by_pipeline_and_status.remove(&(pid, status));
+            }
+        }
+    }
+
     fn set_run_status(&mut self, run_id: Uuid, status: RunStatus) {
         let Some(run) = self.runs.get_mut(&run_id) else {
             return;
@@ -3195,6 +3249,9 @@ impl StoreInner {
         let pipeline_id = run.pipeline_id;
         let policy_version_id = run.policy_version_id;
         let data_committed = run.data_committed;
+
+        self.unindex_run_status(key, pipeline_id, prev_status);
+        self.index_run_status(key, pipeline_id, status);
 
         let was_blocking = is_blocking_active_status(prev_status);
         let is_blocking = is_blocking_active_status(status);
@@ -3234,6 +3291,7 @@ impl StoreInner {
                     }
                 }
             }
+            self.unindex_run_status(prev_key, prev.pipeline_id, prev.status);
             if is_blocking_active_status(prev.status) {
                 self.unindex_blocking_active_run(
                     prev_key,
@@ -3249,6 +3307,7 @@ impl StoreInner {
         if let Some(pid) = pipeline_id {
             self.runs_by_pipeline.entry(pid).or_default().insert(key);
         }
+        self.index_run_status(key, pipeline_id, status);
         if is_blocking_active_status(status) {
             self.index_blocking_active_run(key, pipeline_id, policy_version_id);
         }
@@ -12286,11 +12345,19 @@ impl MetadataStore for InMemoryStore {
             guard.active_runs_by_pipeline.remove(&pipeline_id);
             if let Some(run_keys) = guard.runs_by_pipeline.remove(&pipeline_id) {
                 for (_, run_id) in run_keys {
-                    if let Some(run) = guard.runs.get_mut(&run_id) {
+                    let status = if let Some(run) = guard.runs.get_mut(&run_id) {
                         if run.pipeline_name.is_none() {
                             run.pipeline_name = Some(existing.name.clone());
                         }
                         run.pipeline_id = None;
+                        Some(run.status)
+                    } else {
+                        None
+                    };
+                    if let Some(status) = status {
+                        guard
+                            .runs_by_pipeline_and_status
+                            .remove(&(pipeline_id, status));
                     }
                 }
             }
@@ -13192,20 +13259,6 @@ impl MetadataStore for InMemoryStore {
             .unwrap_or(DEFAULT_RUNS_PAGE_LIMIT)
             .clamp(1, MAX_RUNS_PAGE_LIMIT);
         let offset = params.offset.unwrap_or(0);
-        let guard = self.read()?;
-        let index: Option<&BTreeSet<(Timestamp, Uuid)>> = match params.pipeline_id {
-            Some(pipeline_id) => guard.runs_by_pipeline.get(&pipeline_id),
-            None => Some(&guard.runs_by_started_at),
-        };
-        let Some(index) = index else {
-            return Ok(RunListResponse {
-                runs: Vec::new(),
-                total: 0,
-                limit: u64::try_from(limit).unwrap_or(u64::MAX),
-                offset: u64::try_from(offset).unwrap_or(u64::MAX),
-                has_more: false,
-            });
-        };
         let include_partitions = params.include_partitions.unwrap_or(true);
         let query = params
             .q
@@ -13217,83 +13270,111 @@ impl MetadataStore for InMemoryStore {
                 lower.strip_prefix("run-").unwrap_or(&lower).to_owned()
             })
             .filter(|q| !q.is_empty());
-        let (total, mut page): (usize, Vec<Run>) = if params.status.is_none()
-            && query.is_none()
-            && params.from.is_none()
-            && params.to.is_none()
-        {
-            // Fast path: `runs_by_started_at` and `runs_by_pipeline` stay in sync with
-            // `StoreInner.runs`, so `index.len()` gives the exact total in O(1) time and
-            // we only look up the requested page entries.
-            let total = index.len();
-            let page = if offset < total {
-                let mut page = Vec::with_capacity(limit.min(total - offset));
-                for (_, run_id) in index.iter().rev().skip(offset).take(limit) {
-                    if let Some(run) = guard.runs.get(run_id) {
-                        page.push(run.clone());
-                    }
+        let exact_uuid = query.as_deref().and_then(parse_canonical_hyphenated_uuid);
+        let guard = self.read()?;
+        let (total, mut page): (usize, Vec<Run>) = if let Some(exact_id) = exact_uuid {
+            // Fast path: canonical 36-character hyphenated UUIDs can match at most one run,
+            // so probe `StoreInner.runs` directly in O(log H) without scanning any index.
+            match guard.runs.get(&exact_id) {
+                Some(run)
+                    if params
+                        .pipeline_id
+                        .is_none_or(|pid| run.pipeline_id == Some(pid))
+                        && params.status.is_none_or(|status| run.status == status)
+                        && params.from.is_none_or(|from| run.started_at >= from)
+                        && params.to.is_none_or(|to| run.started_at <= to) =>
+                {
+                    let page = if offset == 0 {
+                        vec![run.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    (1, page)
                 }
-                page
-            } else {
-                Vec::new()
-            };
-            (total, page)
+                _ => (0, Vec::new()),
+            }
         } else {
-            // `params.normalized()?` guarantees `from <= to`, so `(lower, upper)` is
-            // always a valid `BTreeSet::range` bound. Using `Uuid::nil()` / `Uuid::max()`
-            // ensures runs sharing exact boundary timestamps are never dropped.
-            let lower = params.from.map_or(Bound::Unbounded, |from| {
-                Bound::Included((from, Uuid::nil()))
-            });
-            let upper = params
-                .to
-                .map_or(Bound::Unbounded, |to| Bound::Included((to, Uuid::max())));
-            let mut total: usize = 0;
-            let page_cap = if offset < index.len() {
-                limit.min(index.len() - offset)
-            } else {
-                0
+            let index: Option<&BTreeSet<(Timestamp, Uuid)>> =
+                match (params.pipeline_id, params.status) {
+                    (Some(pipeline_id), Some(status)) => guard
+                        .runs_by_pipeline_and_status
+                        .get(&(pipeline_id, status)),
+                    (None, Some(status)) => guard.runs_by_status.get(&status),
+                    (Some(pipeline_id), None) => guard.runs_by_pipeline.get(&pipeline_id),
+                    (None, None) => Some(&guard.runs_by_started_at),
+                };
+            let Some(index) = index else {
+                return Ok(RunListResponse {
+                    runs: Vec::new(),
+                    total: 0,
+                    limit: u64::try_from(limit).unwrap_or(u64::MAX),
+                    offset: u64::try_from(offset).unwrap_or(u64::MAX),
+                    has_more: false,
+                });
             };
-            let mut page: Vec<Run> = Vec::with_capacity(page_cap);
-            let mut id_buf = [0_u8; 36];
-            if params.status.is_some() || query.is_some() {
-                for (_, run_id) in index.range((lower, upper)).rev() {
-                    if let Some(ref needle) = query {
+            if query.is_none() && params.from.is_none() && params.to.is_none() {
+                // Fast path: all secondary run indexes stay in sync with `StoreInner.runs`,
+                // so `index.len()` gives the exact total in O(1) time and we only hydrate the
+                // requested page entries.
+                let total = index.len();
+                let page = if offset < total {
+                    let mut page = Vec::with_capacity(limit.min(total - offset));
+                    for (_, run_id) in index.iter().rev().skip(offset).take(limit) {
+                        if let Some(run) = guard.runs.get(run_id) {
+                            page.push(run.clone());
+                        }
+                    }
+                    page
+                } else {
+                    Vec::new()
+                };
+                (total, page)
+            } else {
+                // `params.normalized()?` guarantees `from <= to`, so `(lower, upper)` is
+                // always a valid `BTreeSet::range` bound. Using `Uuid::nil()` / `Uuid::max()`
+                // ensures runs sharing exact boundary timestamps are never dropped.
+                // The selected index already guarantees `params.pipeline_id` and `params.status`.
+                let lower = params.from.map_or(Bound::Unbounded, |from| {
+                    Bound::Included((from, Uuid::nil()))
+                });
+                let upper = params
+                    .to
+                    .map_or(Bound::Unbounded, |to| Bound::Included((to, Uuid::max())));
+                let mut total: usize = 0;
+                let page_cap = if offset < index.len() {
+                    limit.min(index.len() - offset)
+                } else {
+                    0
+                };
+                let mut page: Vec<Run> = Vec::with_capacity(page_cap);
+                if let Some(ref needle) = query {
+                    let mut id_buf = [0_u8; 36];
+                    for (_, run_id) in index.range((lower, upper)).rev() {
                         let id_str = run_id.hyphenated().encode_lower(&mut id_buf);
                         if !id_str.contains(needle.as_str()) {
                             continue;
                         }
-                    }
-                    if let Some(status) = params.status {
-                        let Some(run) = guard.runs.get(run_id) else {
-                            continue;
-                        };
-                        if run.status != status {
-                            continue;
-                        }
-                        if total >= offset && page.len() < limit {
+                        if total >= offset
+                            && page.len() < limit
+                            && let Some(run) = guard.runs.get(run_id)
+                        {
                             page.push(run.clone());
                         }
-                    } else if total >= offset
-                        && page.len() < limit
-                        && let Some(run) = guard.runs.get(run_id)
-                    {
-                        page.push(run.clone());
+                        total += 1;
                     }
-                    total += 1;
-                }
-            } else {
-                for (_, run_id) in index.range((lower, upper)).rev() {
-                    if total >= offset
-                        && page.len() < limit
-                        && let Some(run) = guard.runs.get(run_id)
-                    {
-                        page.push(run.clone());
+                } else {
+                    for (_, run_id) in index.range((lower, upper)).rev() {
+                        if total >= offset
+                            && page.len() < limit
+                            && let Some(run) = guard.runs.get(run_id)
+                        {
+                            page.push(run.clone());
+                        }
+                        total += 1;
                     }
-                    total += 1;
                 }
+                (total, page)
             }
-            (total, page)
         };
         if include_partitions {
             for run in &mut page {
@@ -37587,5 +37668,595 @@ mod tests {
             indexed_miss_p95 < legacy_miss_p95,
             "expected indexed miss p95 ({indexed_miss_p95:?}) to beat legacy full scan ({legacy_miss_p95:?})"
         );
+    }
+
+    fn assert_run_status_indexes_in_sync(inner: &StoreInner) {
+        let mut expected_by_status: BTreeMap<RunStatus, BTreeSet<(Timestamp, Uuid)>> =
+            BTreeMap::new();
+        let mut expected_by_pipe_status: BTreeMap<(Uuid, RunStatus), BTreeSet<(Timestamp, Uuid)>> =
+            BTreeMap::new();
+        for run in inner.runs.values() {
+            let key = (run.started_at, run.id);
+            expected_by_status
+                .entry(run.status)
+                .or_default()
+                .insert(key);
+            if let Some(pid) = run.pipeline_id {
+                expected_by_pipe_status
+                    .entry((pid, run.status))
+                    .or_default()
+                    .insert(key);
+            }
+        }
+        assert_eq!(
+            inner.runs_by_status, expected_by_status,
+            "runs_by_status drifted from StoreInner.runs"
+        );
+        assert_eq!(
+            inner.runs_by_pipeline_and_status, expected_by_pipe_status,
+            "runs_by_pipeline_and_status drifted from StoreInner.runs"
+        );
+    }
+
+    fn reference_list_runs(guard: &StoreInner, params: &RunListParams) -> RunListResponse {
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_RUNS_PAGE_LIMIT)
+            .clamp(1, MAX_RUNS_PAGE_LIMIT);
+        let offset = params.offset.unwrap_or(0);
+        let include_partitions = params.include_partitions.unwrap_or(true);
+        let query = params
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|q| {
+                let lower = q.to_lowercase();
+                lower.strip_prefix("run-").unwrap_or(&lower).to_owned()
+            })
+            .filter(|q| !q.is_empty());
+
+        let mut all: Vec<Run> = guard.runs.values().cloned().collect();
+        all.sort_by_key(|a| std::cmp::Reverse((a.started_at, a.id)));
+
+        let mut id_buf = [0_u8; 36];
+        let matched: Vec<Run> = all
+            .into_iter()
+            .filter(|run| {
+                params
+                    .pipeline_id
+                    .is_none_or(|pid| run.pipeline_id == Some(pid))
+            })
+            .filter(|run| params.status.is_none_or(|st| run.status == st))
+            .filter(|run| params.from.is_none_or(|from| run.started_at >= from))
+            .filter(|run| params.to.is_none_or(|to| run.started_at <= to))
+            .filter(|run| {
+                query.as_deref().is_none_or(|needle| {
+                    run.id
+                        .hyphenated()
+                        .encode_lower(&mut id_buf)
+                        .contains(needle)
+                })
+            })
+            .collect();
+
+        let total = matched.len();
+        let mut page: Vec<Run> = matched.into_iter().skip(offset).take(limit).collect();
+        if include_partitions {
+            for run in &mut page {
+                run.partitions = guard.run_partitions_for(run.id);
+            }
+        }
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        let has_more = end < total;
+        RunListResponse {
+            runs: page,
+            total: u64::try_from(total).unwrap_or(u64::MAX),
+            limit: u64::try_from(limit).unwrap_or(u64::MAX),
+            offset: u64::try_from(offset).unwrap_or(u64::MAX),
+            has_more,
+        }
+    }
+
+    fn mk_synthetic_run(
+        id: Uuid,
+        pipeline_id: Option<Uuid>,
+        policy_version_id: Uuid,
+        status: RunStatus,
+        started_at: Timestamp,
+        actor_id: Uuid,
+    ) -> Run {
+        Run {
+            id,
+            pipeline_id,
+            pipeline_name: Some("pipe-synth".to_owned()),
+            snapshot_id: None,
+            policy_version_id,
+            status,
+            read_mode: PlannedReadMode::Streaming,
+            stage_id: Some("stage_synth".to_owned()),
+            commit_id: None,
+            key_versions: BTreeMap::new(),
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            triggered_by: actor_id,
+            started_at,
+            finished_at: None,
+            partitions_total: 0,
+            partitions_completed: 0,
+            data_committed: matches!(status, RunStatus::Committed | RunStatus::PostJob),
+            post_job_results: Vec::new(),
+            partitions: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            destination_targets: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_status_indexes_stay_in_sync_across_inserts_replacements_transitions_and_pipeline_delete()
+     {
+        let mut inner = StoreInner::new();
+        let pipe_a = Uuid::new_v4();
+        let pipe_b = Uuid::new_v4();
+        let pv = Uuid::new_v4();
+        let actor_id = Uuid::new_v4();
+        let run_1 = Uuid::new_v4();
+        let run_2 = Uuid::new_v4();
+        let t1 = Timestamp::now();
+        let t2 = t1 + SignedDuration::from_secs(5);
+        let t3 = t1 + SignedDuration::from_secs(10);
+
+        // Initial inserts across pipelines and statuses.
+        inner.insert_run(mk_synthetic_run(
+            run_1,
+            Some(pipe_a),
+            pv,
+            RunStatus::Planned,
+            t1,
+            actor_id,
+        ));
+        inner.insert_run(mk_synthetic_run(
+            run_2,
+            Some(pipe_a),
+            pv,
+            RunStatus::Failed,
+            t2,
+            actor_id,
+        ));
+        assert_run_status_indexes_in_sync(&inner);
+
+        // Status transitions via set_run_status prune emptied buckets.
+        inner.set_run_status(run_1, RunStatus::Running);
+        assert!(!inner.runs_by_status.contains_key(&RunStatus::Planned));
+        assert!(
+            !inner
+                .runs_by_pipeline_and_status
+                .contains_key(&(pipe_a, RunStatus::Planned))
+        );
+        assert_run_status_indexes_in_sync(&inner);
+
+        // Idempotent set_run_status is a no-op.
+        inner.set_run_status(run_1, RunStatus::Running);
+        assert_run_status_indexes_in_sync(&inner);
+
+        // Replacement via insert_run changing timestamp, pipeline_id, and status.
+        inner.insert_run(mk_synthetic_run(
+            run_1,
+            Some(pipe_b),
+            pv,
+            RunStatus::Committed,
+            t3,
+            actor_id,
+        ));
+        assert!(!inner.runs_by_status.contains_key(&RunStatus::Running));
+        assert!(
+            !inner
+                .runs_by_pipeline_and_status
+                .contains_key(&(pipe_a, RunStatus::Running))
+        );
+        assert_run_status_indexes_in_sync(&inner);
+
+        // Replacement moving pipeline_id to None removes pipeline-status bucket but keeps status bucket.
+        inner.insert_run(mk_synthetic_run(
+            run_1,
+            None,
+            pv,
+            RunStatus::Aborted,
+            t3,
+            actor_id,
+        ));
+        assert!(
+            !inner
+                .runs_by_pipeline_and_status
+                .contains_key(&(pipe_b, RunStatus::Committed))
+        );
+        assert_run_status_indexes_in_sync(&inner);
+
+        // Status transition on orphaned run (pipeline_id == None) updates only runs_by_status.
+        inner.set_run_status(run_1, RunStatus::Failed);
+        assert!(!inner.runs_by_status.contains_key(&RunStatus::Aborted));
+        assert_run_status_indexes_in_sync(&inner);
+
+        // Now verify InMemoryStore::delete_pipeline clears all (pipeline_id, status) buckets
+        // while keeping runs_by_status entries for orphaned historical runs.
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(
+            &store,
+            "op-status-idx-del",
+            vec![Role::DataSteward, Role::Operator, Role::Admin],
+        )
+        .await;
+        let approver = mk_fast_user(&store, "apr-status-idx-del", vec![Role::Approver]).await;
+        let (pipeline_id, _policy_id, pv_id) =
+            setup_retry_test_pipeline(&store, &op, &approver, "status-idx-del").await;
+
+        let r_committed = Uuid::new_v4();
+        let r_failed = Uuid::new_v4();
+        let r_aborted = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("write");
+            guard.insert_run(mk_synthetic_run(
+                r_committed,
+                Some(pipeline_id),
+                pv_id,
+                RunStatus::Committed,
+                t1,
+                op.id(),
+            ));
+            guard.insert_run(mk_synthetic_run(
+                r_failed,
+                Some(pipeline_id),
+                pv_id,
+                RunStatus::Failed,
+                t2,
+                op.id(),
+            ));
+            guard.insert_run(mk_synthetic_run(
+                r_aborted,
+                Some(pipeline_id),
+                pv_id,
+                RunStatus::Aborted,
+                t3,
+                op.id(),
+            ));
+            assert_run_status_indexes_in_sync(&guard);
+        }
+
+        store
+            .delete_pipeline(&op, pipeline_id)
+            .await
+            .expect("delete_pipeline");
+
+        {
+            let guard = store.read().expect("read");
+            assert_run_status_indexes_in_sync(&guard);
+            assert!(guard.runs_by_pipeline_and_status.is_empty());
+            assert_eq!(
+                guard
+                    .runs_by_status
+                    .get(&RunStatus::Committed)
+                    .map(BTreeSet::len),
+                Some(1)
+            );
+            assert_eq!(
+                guard
+                    .runs_by_status
+                    .get(&RunStatus::Failed)
+                    .map(BTreeSet::len),
+                Some(1)
+            );
+            assert_eq!(
+                guard
+                    .runs_by_status
+                    .get(&RunStatus::Aborted)
+                    .map(BTreeSet::len),
+                Some(1)
+            );
+        }
+
+        // Orphaned runs are still discoverable by status, but not by deleted pipeline_id.
+        let by_status = store
+            .list_runs(RunListParams {
+                status: Some(RunStatus::Failed),
+                ..Default::default()
+            })
+            .await
+            .expect("list_runs by status");
+        assert_eq!(by_status.total, 1);
+        assert_eq!(by_status.runs[0].id, r_failed);
+
+        let by_deleted_pipe = store
+            .list_runs(RunListParams {
+                pipeline_id: Some(pipeline_id),
+                status: Some(RunStatus::Failed),
+                ..Default::default()
+            })
+            .await
+            .expect("list_runs by deleted pipeline + status");
+        assert_eq!(by_deleted_pipe.total, 0);
+        assert!(by_deleted_pipe.runs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_runs_exact_uuid_and_non_canonical_q_preserve_exact_semantics() {
+        let store = InMemoryStore::new();
+        let pipe_a = Uuid::new_v4();
+        let pipe_b = Uuid::new_v4();
+        let pv = Uuid::new_v4();
+        let actor_id = Uuid::new_v4();
+        let target_id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").expect("uuid");
+        let other_id = Uuid::parse_str("660e8400-e29b-41d4-a716-446655440001").expect("uuid");
+        let base_ts = Timestamp::now();
+        let target_ts = base_ts + SignedDuration::from_secs(10);
+
+        {
+            let mut guard = store.write().expect("write");
+            guard.insert_run(mk_synthetic_run(
+                target_id,
+                Some(pipe_a),
+                pv,
+                RunStatus::Failed,
+                target_ts,
+                actor_id,
+            ));
+            guard.insert_run(mk_synthetic_run(
+                other_id,
+                Some(pipe_b),
+                pv,
+                RunStatus::Committed,
+                base_ts,
+                actor_id,
+            ));
+        }
+
+        // Exact 36-char canonical UUID variants (lowercase, uppercase, run- prefixed, whitespace).
+        for q in [
+            target_id.to_string(),
+            target_id.to_string().to_uppercase(),
+            format!("run-{target_id}"),
+            format!("  RUN-{}  ", target_id.to_string().to_uppercase()),
+        ] {
+            let res = store
+                .list_runs(RunListParams {
+                    q: Some(q.clone()),
+                    ..Default::default()
+                })
+                .await
+                .expect("exact uuid query");
+            assert_eq!(res.total, 1, "query={q}");
+            assert_eq!(res.runs.len(), 1, "query={q}");
+            assert_eq!(res.runs[0].id, target_id, "query={q}");
+            assert!(!res.has_more, "query={q}");
+        }
+
+        // Exact UUID with offset >= 1 returns total=1, empty runs, has_more=false.
+        let past_offset = store
+            .list_runs(RunListParams {
+                q: Some(target_id.to_string()),
+                offset: Some(1),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .await
+            .expect("exact uuid offset=1");
+        assert_eq!(past_offset.total, 1);
+        assert!(past_offset.runs.is_empty());
+        assert!(!past_offset.has_more);
+
+        // Exact UUID respects pipeline_id, status, from, and to predicates (inclusive bounds).
+        let exact_match_all = store
+            .list_runs(RunListParams {
+                pipeline_id: Some(pipe_a),
+                status: Some(RunStatus::Failed),
+                q: Some(format!("run-{target_id}")),
+                from: Some(target_ts),
+                to: Some(target_ts),
+                ..Default::default()
+            })
+            .await
+            .expect("exact uuid matching all filters");
+        assert_eq!(exact_match_all.total, 1);
+        assert_eq!(exact_match_all.runs[0].id, target_id);
+
+        for mismatch in [
+            RunListParams {
+                pipeline_id: Some(pipe_b),
+                q: Some(target_id.to_string()),
+                ..Default::default()
+            },
+            RunListParams {
+                status: Some(RunStatus::Committed),
+                q: Some(target_id.to_string()),
+                ..Default::default()
+            },
+            RunListParams {
+                from: Some(target_ts + SignedDuration::from_secs(1)),
+                q: Some(target_id.to_string()),
+                ..Default::default()
+            },
+            RunListParams {
+                to: Some(target_ts - SignedDuration::from_secs(1)),
+                q: Some(target_id.to_string()),
+                ..Default::default()
+            },
+            RunListParams {
+                q: Some(Uuid::new_v4().to_string()),
+                ..Default::default()
+            },
+        ] {
+            let res = store
+                .list_runs(mismatch.clone())
+                .await
+                .expect("exact uuid mismatch");
+            assert_eq!(res.total, 0, "params={mismatch:?}");
+            assert!(res.runs.is_empty(), "params={mismatch:?}");
+            assert!(!res.has_more, "params={mismatch:?}");
+        }
+
+        // Non-canonical 32-character unhyphenated hex string and braced UUID must NOT trigger
+        // the exact-UUID fast path and must return 0 matches (matching hyphenated encode_lower).
+        let unhyphenated = target_id.simple().to_string();
+        assert_eq!(unhyphenated.len(), 32);
+        for non_canonical in [
+            unhyphenated.clone(),
+            format!("run-{unhyphenated}"),
+            format!("{{{target_id}}}"),
+        ] {
+            let res = store
+                .list_runs(RunListParams {
+                    q: Some(non_canonical.clone()),
+                    ..Default::default()
+                })
+                .await
+                .expect("non-canonical uuid query");
+            assert_eq!(res.total, 0, "non_canonical={non_canonical}");
+            assert!(res.runs.is_empty(), "non_canonical={non_canonical}");
+        }
+
+        // `q = "run-"` normalizes to empty and matches all runs.
+        let prefix_only = store
+            .list_runs(RunListParams {
+                q: Some("RUN-".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("prefix-only q");
+        assert_eq!(prefix_only.total, 2);
+        assert_eq!(prefix_only.runs.len(), 2);
+
+        // Invalid `from > to` still fails validation even with an exact canonical UUID.
+        let err = store
+            .list_runs(RunListParams {
+                q: Some(target_id.to_string()),
+                from: Some(target_ts + SignedDuration::from_secs(5)),
+                to: Some(target_ts),
+                ..Default::default()
+            })
+            .await
+            .expect_err("from > to must error");
+        assert!(matches!(err, ServerError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn list_runs_matches_reference_scan_across_all_filter_combinations() {
+        let store = InMemoryStore::new();
+        let pipe_a = Uuid::new_v4();
+        let pipe_b = Uuid::new_v4();
+        let pipe_unknown = Uuid::new_v4();
+        let pv = Uuid::new_v4();
+        let actor_id = Uuid::new_v4();
+        let base_ts = Timestamp::now();
+
+        let id_target = Uuid::parse_str("11111111-2222-4333-8444-aaaa00000001").expect("uuid");
+        let id_partial_1 = Uuid::parse_str("11111111-2222-4333-8444-bbbb00000002").expect("uuid");
+        let id_partial_2 = Uuid::parse_str("99999999-2222-4333-8444-aaaa00000003").expect("uuid");
+
+        let seeded = vec![
+            (id_target, Some(pipe_a), RunStatus::Failed, 0),
+            (id_partial_1, Some(pipe_a), RunStatus::Committed, 5),
+            (id_partial_2, Some(pipe_b), RunStatus::Failed, 5), // tied timestamp
+            (Uuid::new_v4(), Some(pipe_a), RunStatus::Running, 10),
+            (Uuid::new_v4(), Some(pipe_b), RunStatus::Committed, 10), // tied timestamp
+            (Uuid::new_v4(), Some(pipe_a), RunStatus::Failed, 15),
+            (Uuid::new_v4(), None, RunStatus::Failed, 20), // orphaned run
+            (Uuid::new_v4(), None, RunStatus::Committed, 25), // orphaned run
+            (Uuid::new_v4(), Some(pipe_b), RunStatus::Planned, 30),
+        ];
+
+        {
+            let mut guard = store.write().expect("write");
+            for (id, pid, status, secs) in &seeded {
+                guard.insert_run(mk_synthetic_run(
+                    *id,
+                    *pid,
+                    pv,
+                    *status,
+                    base_ts + SignedDuration::from_secs(*secs),
+                    actor_id,
+                ));
+            }
+            assert_run_status_indexes_in_sync(&guard);
+        }
+
+        let pipeline_choices = [None, Some(pipe_a), Some(pipe_b), Some(pipe_unknown)];
+        let status_choices = [
+            None,
+            Some(RunStatus::Planned),
+            Some(RunStatus::Running),
+            Some(RunStatus::Committed),
+            Some(RunStatus::Failed),
+            Some(RunStatus::Aborted), // zero runs in this status
+        ];
+        let q_choices = [
+            None,
+            Some(id_target.to_string()),
+            Some(format!("RUN-{}", id_partial_2.to_string().to_uppercase())),
+            Some("4333-8444-aaaa".to_owned()),
+            Some(id_target.simple().to_string()), // 32-char unhyphenated hex
+            Some("deadbeef".to_owned()),
+        ];
+        let window_choices = [
+            (None, None),
+            (Some(base_ts + SignedDuration::from_secs(5)), None),
+            (None, Some(base_ts + SignedDuration::from_secs(15))),
+            (
+                Some(base_ts + SignedDuration::from_secs(5)),
+                Some(base_ts + SignedDuration::from_secs(20)),
+            ),
+        ];
+        let page_choices = [(Some(2), Some(0)), (Some(2), Some(1)), (Some(50), Some(10))];
+
+        for pipeline_id in pipeline_choices {
+            for status in status_choices {
+                for q in &q_choices {
+                    for &(from, to) in &window_choices {
+                        for &(limit, offset) in &page_choices {
+                            let params = RunListParams {
+                                pipeline_id,
+                                status,
+                                q: q.clone(),
+                                limit,
+                                offset,
+                                include_partitions: Some(false),
+                                from,
+                                to,
+                            };
+                            let actual = store.list_runs(params.clone()).await.expect("list_runs");
+                            let expected = {
+                                let guard = store.read().expect("read");
+                                reference_list_runs(&guard, &params)
+                            };
+                            assert_eq!(
+                                actual.total, expected.total,
+                                "total mismatch for params={params:?}"
+                            );
+                            assert_eq!(
+                                actual.has_more, expected.has_more,
+                                "has_more mismatch for params={params:?}"
+                            );
+                            assert_eq!(
+                                actual.limit, expected.limit,
+                                "limit mismatch for params={params:?}"
+                            );
+                            assert_eq!(
+                                actual.offset, expected.offset,
+                                "offset mismatch for params={params:?}"
+                            );
+                            let actual_ids: Vec<Uuid> = actual.runs.iter().map(|r| r.id).collect();
+                            let expected_ids: Vec<Uuid> =
+                                expected.runs.iter().map(|r| r.id).collect();
+                            assert_eq!(
+                                actual_ids, expected_ids,
+                                "run IDs mismatch for params={params:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
