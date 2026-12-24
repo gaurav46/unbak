@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import type { ComplianceReport, LineageEdge } from '../api/types';
+import type { ComplianceReport, LineageEdge, PolicyPrivacySummaryResponse } from '../api/types';
 import {
   formatComplianceReportCsv,
   formatComplianceReportJson,
   formatLineageCsv,
   formatLineageJson,
+  formatPrivacyReportCsv,
+  formatPrivacyReportJson,
   sanitizeCsvCell,
   toCsv,
 } from './export';
@@ -102,5 +104,140 @@ describe('compliance report and lineage exports', () => {
 
     const parsed = JSON.parse(formatLineageJson(sampleLineage)) as LineageEdge[];
     expect(parsed).toEqual(sampleLineage);
+  });
+
+  it('formats pre-run Privacy Hub report as CSV with formula neutralization and JSON', () => {
+    const summary: PolicyPrivacySummaryResponse = {
+      policy_id: 'pol-1',
+      snapshot_id: 'snap-1',
+      environment: 'lower-env',
+      total_columns: 3,
+      at_risk_columns: 1,
+      protected_columns: 1,
+      not_sensitive_columns: 1,
+      at_risk_pct: 33.3,
+      protected_pct: 33.3,
+      not_sensitive_pct: 33.3,
+      total_recommendations: 1,
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          table_ref: 'dbo.Patients',
+          included: true,
+          total_columns: 3,
+          at_risk_columns: 1,
+          protected_columns: 1,
+          not_sensitive_columns: 1,
+          at_risk_column_names: ['=ssn'],
+        },
+      ],
+      columns: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          table_ref: 'dbo.Patients',
+          column_name: '=ssn',
+          logical_type: 'utf8',
+          table_included: true,
+          status: 'at_risk',
+          label: 'phi.direct',
+          label_source: 'approved',
+          current_action: 'keep',
+          recommended_action: 'tokenize',
+          detector: 'hipaa-18.ssn',
+          confidence_score: 0.99,
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          table_ref: 'dbo.Patients',
+          column_name: 'mrn',
+          logical_type: 'utf8',
+          table_included: true,
+          status: 'protected',
+          label: 'phi.direct',
+          label_source: 'approved',
+          current_action: 'tokenize',
+          recommended_action: null,
+          detector: null,
+          confidence_score: null,
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          table_ref: 'dbo.Patients',
+          column_name: 'patient_id',
+          logical_type: 'int64',
+          table_included: true,
+          status: 'not_sensitive',
+          label: 'public',
+          label_source: 'approved',
+          current_action: 'keep',
+          recommended_action: null,
+          detector: null,
+          confidence_score: null,
+        },
+      ],
+      recommendation_groups: [
+        {
+          label: 'phi.direct',
+          v1_action: 'tokenize_or_fake',
+          recommended_action: 'tokenize',
+          column_count: 1,
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              column_name: '=ssn',
+              logical_type: 'utf8',
+              label: 'phi.direct',
+              label_source: 'approved',
+              current_action: 'keep',
+              v1_action: 'tokenize_or_fake',
+              recommended_action: 'tokenize',
+              detector: 'hipaa-18.ssn',
+              confidence_score: 0.99,
+              rationale: '=HYPERLINK("http://example.invalid") rationale',
+            },
+          ],
+        },
+      ],
+    };
+
+    const metadata = {
+      policyName: '+Clinical Policy',
+      versionLabel: 'v3-draft',
+      isDraft: true,
+    };
+
+    const csv = formatPrivacyReportCsv(summary, metadata);
+    expect(csv).toContain(
+      'policy_id,policy_name,policy_version,is_draft,snapshot_id,environment,total_columns,at_risk_columns,protected_columns,not_sensitive_columns',
+    );
+    expect(csv).toContain("pol-1,'+Clinical Policy,v3-draft,true,snap-1,lower-env,3,1,1,1");
+    expect(csv).toContain(
+      `dbo,Patients,dbo.Patients,'=ssn,utf8,true,at_risk,phi.direct,approved,keep,tokenize,hipaa-18.ssn,0.99,"'=HYPERLINK(""http://example.invalid"") rationale"`,
+    );
+    expect(csv).toContain(
+      'dbo,Patients,dbo.Patients,mrn,utf8,true,protected,phi.direct,approved,tokenize',
+    );
+    expect(csv).toContain(
+      'dbo,Patients,dbo.Patients,patient_id,int64,true,not_sensitive,public,approved,keep',
+    );
+
+    const parsed = JSON.parse(formatPrivacyReportJson(summary, metadata)) as {
+      policy_id: string;
+      policy_name: string;
+      policy_version: string;
+      is_draft: boolean;
+      columns: PolicyPrivacySummaryResponse['columns'];
+    };
+    expect(parsed.policy_id).toBe('pol-1');
+    expect(parsed.policy_name).toBe('+Clinical Policy');
+    expect(parsed.policy_version).toBe('v3-draft');
+    expect(parsed.is_draft).toBe(true);
+    expect(parsed.columns).toEqual(summary.columns);
   });
 });

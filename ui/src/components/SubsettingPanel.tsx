@@ -9,10 +9,14 @@ import {
   ChevronRight,
   GitBranch,
   GitMerge,
+  Maximize2,
   Pencil,
   Plus,
+  Search,
   Trash2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { usePolicySubsetEstimate } from '../api/hooks';
 import type {
@@ -38,6 +42,7 @@ import { Checkbox, FieldError, Select, TextInput } from './FormControls';
 import { LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
+import { SubsetCascadeGraph } from './SubsetCascadeGraph';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 
 interface VirtualFkColumnPair {
@@ -129,7 +134,7 @@ function roleLabel(
   }
 }
 
-type CascadeViewMode = 'waves' | 'table';
+type CascadeViewMode = 'graph' | 'waves' | 'table';
 type TableSortField =
   | 'table'
   | 'wave'
@@ -139,6 +144,19 @@ type TableSortField =
   | 'source_bytes'
   | 'estimated_output_bytes';
 type SortDirection = 'asc' | 'desc';
+
+const ROLE_FILTER_OPTIONS: ReadonlyArray<{ role: SubsetPreviewRole; label: string }> = [
+  { role: 'root', label: 'Root' },
+  { role: 'downstream', label: 'Downstream FK' },
+  { role: 'upstream_lookup', label: 'Lookup' },
+  { role: 'full', label: 'Full copy' },
+  { role: 'truncate', label: 'Truncate' },
+  { role: 'preserve_destination', label: 'Preserved' },
+];
+
+const ZOOM_MIN = 0.5;
+const ZOOM_MAX = 1.75;
+const ZOOM_STEP = 0.15;
 
 const SUBSET_ESTIMATE_DEBOUNCE_MS = 150;
 
@@ -211,7 +229,17 @@ function CascadePreviewBody({
   const [viewMode, setViewMode] = useState<CascadeViewMode>('waves');
   const [sortField, setSortField] = useState<TableSortField>('source_rows');
   const [sortDir, setSortDir] = useState<SortDirection>('desc');
+  const [activeRoleFilter, setActiveRoleFilter] = useState<SubsetPreviewRole | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedTable, setSelectedTable] = useState<string | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const graphViewportRef = useRef<HTMLDivElement | null>(null);
+  const graphLayoutSizeRef = useRef<{ width: number; height: number }>({
+    width: 640,
+    height: 320,
+  });
 
+  const hasCycle = !preview.valid && Boolean(preview.cycle && preview.cycle.length > 0);
   const hasEstimateError = Boolean(isEstimateError || estimateError);
   const isShowingPreviousEstimate = isEstimating && isEstimatePlaceholderData;
 
@@ -222,6 +250,68 @@ function CascadePreviewBody({
     }
     return map;
   }, [estimate]);
+
+  const { roleCounts, totalTableCount, allTableRefs } = useMemo(() => {
+    const counts: Record<SubsetPreviewRole, number> = {
+      root: 0,
+      downstream: 0,
+      upstream_lookup: 0,
+      full: 0,
+      truncate: 0,
+      preserve_destination: 0,
+    };
+    const refs: string[] = [];
+    for (const wave of preview.waves) {
+      for (const step of wave.steps) {
+        counts[step.role] += 1;
+        refs.push(step.table);
+      }
+    }
+    return { roleCounts: counts, totalTableCount: refs.length, allTableRefs: refs };
+  }, [preview.waves]);
+
+  const normalizedSearch = searchQuery.trim().toLowerCase();
+
+  const handleZoomIn = () => {
+    setZoom((z) => Math.min(ZOOM_MAX, Number((z + ZOOM_STEP).toFixed(2))));
+  };
+
+  const handleZoomOut = () => {
+    setZoom((z) => Math.max(ZOOM_MIN, Number((z - ZOOM_STEP).toFixed(2))));
+  };
+
+  const handleFitToView = () => {
+    const viewport = graphViewportRef.current;
+    const { width, height } = graphLayoutSizeRef.current;
+    if (viewport && viewport.clientWidth > 32 && viewport.clientHeight > 32) {
+      const availW = viewport.clientWidth - 32;
+      const availH = viewport.clientHeight - 32;
+      const fit = Math.min(1, availW / width, availH / height);
+      setZoom(Math.max(ZOOM_MIN, Number(fit.toFixed(2))));
+      if (typeof viewport.scrollTo === 'function') {
+        viewport.scrollTo({ left: 0, top: 0 });
+      }
+    } else {
+      setZoom(1);
+    }
+  };
+
+  const handleLayoutSizeChange = useMemo(
+    () => (size: { width: number; height: number }) => {
+      graphLayoutSizeRef.current = size;
+    },
+    [],
+  );
+
+  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' && normalizedSearch.length > 0 && viewMode === 'graph') {
+      const match = allTableRefs.find((ref) => ref.toLowerCase().includes(normalizedSearch));
+      if (match) {
+        e.preventDefault();
+        setSelectedTable(match);
+      }
+    }
+  };
 
   const tableRows = useMemo(() => {
     const rows: Array<{
@@ -299,6 +389,37 @@ function CascadePreviewBody({
     return rows;
   }, [preview.waves, estimateByTable, sortField, sortDir]);
 
+  const filteredTableRows = useMemo(() => {
+    if (activeRoleFilter === null && normalizedSearch.length === 0) {
+      return tableRows;
+    }
+    return tableRows.filter((row) => {
+      if (activeRoleFilter !== null && row.role !== activeRoleFilter) return false;
+      if (normalizedSearch.length > 0 && !row.table_ref.toLowerCase().includes(normalizedSearch)) {
+        return false;
+      }
+      return true;
+    });
+  }, [tableRows, activeRoleFilter, normalizedSearch]);
+
+  const filteredWaves = useMemo(() => {
+    if (activeRoleFilter === null && normalizedSearch.length === 0) {
+      return preview.waves;
+    }
+    return preview.waves
+      .map((wave) => ({
+        ...wave,
+        steps: wave.steps.filter((step) => {
+          if (activeRoleFilter !== null && step.role !== activeRoleFilter) return false;
+          if (normalizedSearch.length > 0 && !step.table.toLowerCase().includes(normalizedSearch)) {
+            return false;
+          }
+          return true;
+        }),
+      }))
+      .filter((wave) => wave.steps.length > 0);
+  }, [preview.waves, activeRoleFilter, normalizedSearch]);
+
   const handleSort = (field: TableSortField) => {
     if (sortField === field) {
       setSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'));
@@ -360,9 +481,9 @@ function CascadePreviewBody({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 className="text-xs font-semibold text-slate-800">FK cascade preview (read-only)</h4>
-        {preview.valid && (
+        {(preview.valid || hasCycle) && (
           <div className="flex flex-wrap items-center gap-2">
-            {estimate && (
+            {preview.valid && estimate && (
               <span
                 data-testid="subset-estimate-provenance"
                 className="rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600"
@@ -375,6 +496,18 @@ function CascadePreviewBody({
               aria-label="Cascade preview view"
               className="inline-flex items-center rounded-md border border-slate-200 bg-white p-0.5 text-[11px]"
             >
+              <button
+                type="button"
+                aria-pressed={viewMode === 'graph'}
+                onClick={() => setViewMode('graph')}
+                className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                  viewMode === 'graph'
+                    ? 'bg-indigo-50 text-indigo-900'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Graph
+              </button>
               <button
                 type="button"
                 aria-pressed={viewMode === 'waves'}
@@ -400,74 +533,133 @@ function CascadePreviewBody({
                 Table
               </button>
             </div>
-            <span className="text-[11px] text-slate-500">
-              {preview.waves.length} execution {preview.waves.length === 1 ? 'wave' : 'waves'}
-            </span>
+            {preview.valid && (
+              <span className="text-[11px] text-slate-500">
+                {preview.waves.length} execution {preview.waves.length === 1 ? 'wave' : 'waves'}
+              </span>
+            )}
           </div>
         )}
       </div>
 
       {!preview.valid ? (
-        <div className="rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-900 space-y-2">
-          <div role="alert" className="flex items-start gap-2">
-            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700 mt-0.5" aria-hidden="true" />
-            <span>{preview.error}</span>
+        <>
+          <div className="rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-900 space-y-2">
+            <div role="alert" className="flex items-start gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700 mt-0.5" aria-hidden="true" />
+              <span>{preview.error}</span>
+            </div>
+            {editable && preview.orphanedVirtualFks.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pl-6">
+                {preview.orphanedVirtualFks.map((orphan, index) => {
+                  const missingLabel = [
+                    ...(orphan.missingChild ? [orphan.childTable] : []),
+                    ...(orphan.missingParent ? [orphan.parentTable] : []),
+                  ].join(', ');
+                  return (
+                    <button
+                      key={`orphan:${orphan.name}:${index}`}
+                      ref={index === 0 ? firstCycleBreakBtnRef : undefined}
+                      type="button"
+                      onClick={() => onRemoveVirtualFkByName(orphan.name)}
+                      className="rounded-full border border-violet-300 bg-white px-2.5 py-0.5 font-mono text-[11px] font-medium text-violet-800 hover:bg-violet-100"
+                    >
+                      Remove virtual FK: {missingLabel} ({orphan.name})
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {editable && preview.cycleEdgeCandidates.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pl-6">
+                {preview.cycleEdgeCandidates.map((cand, index) =>
+                  cand.origin === 'virtual' ? (
+                    <button
+                      key={`virtual:${cand.fromSchema}.${cand.fromTable}:${cand.constraintName}`}
+                      ref={index === 0 ? firstCycleBreakBtnRef : undefined}
+                      type="button"
+                      onClick={() => onRemoveVirtualFkByName(cand.constraintName)}
+                      className="rounded-full border border-violet-300 bg-white px-2.5 py-0.5 font-mono text-[11px] font-medium text-violet-800 hover:bg-violet-100"
+                    >
+                      Remove virtual FK: {cand.fromSchema}.{cand.fromTable} ({cand.constraintName})
+                    </button>
+                  ) : (
+                    <button
+                      key={`physical:${cand.fromSchema}.${cand.fromTable}:${cand.constraintName}`}
+                      ref={index === 0 ? firstCycleBreakBtnRef : undefined}
+                      type="button"
+                      onClick={() =>
+                        onAddCycleBreak({
+                          from_schema: cand.fromSchema,
+                          from_table: cand.fromTable,
+                          constraint_name: cand.constraintName,
+                        })
+                      }
+                      className="rounded-full border border-rose-300 bg-white px-2.5 py-0.5 font-mono text-[11px] font-medium text-rose-800 hover:bg-rose-100"
+                    >
+                      Break edge: {cand.fromSchema}.{cand.fromTable} ({cand.constraintName})
+                    </button>
+                  ),
+                )}
+              </div>
+            )}
           </div>
-          {editable && preview.orphanedVirtualFks.length > 0 && (
-            <div className="flex flex-wrap gap-1.5 pl-6">
-              {preview.orphanedVirtualFks.map((orphan, index) => {
-                const missingLabel = [
-                  ...(orphan.missingChild ? [orphan.childTable] : []),
-                  ...(orphan.missingParent ? [orphan.parentTable] : []),
-                ].join(', ');
-                return (
+          {hasCycle && viewMode === 'graph' && (
+            <div className="space-y-2">
+              <div className="flex justify-end">
+                <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white divide-x divide-slate-200">
                   <button
-                    key={`orphan:${orphan.name}:${index}`}
-                    ref={index === 0 ? firstCycleBreakBtnRef : undefined}
                     type="button"
-                    onClick={() => onRemoveVirtualFkByName(orphan.name)}
-                    className="rounded-full border border-violet-300 bg-white px-2.5 py-0.5 font-mono text-[11px] font-medium text-violet-800 hover:bg-violet-100"
+                    aria-label="Zoom out"
+                    onClick={handleZoomOut}
+                    disabled={zoom <= ZOOM_MIN}
+                    className="p-1.5 text-slate-600 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-40"
                   >
-                    Remove virtual FK: {missingLabel} ({orphan.name})
+                    <ZoomOut className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
-                );
-              })}
+                  <span className="px-2 font-mono text-[11px] tabular-nums text-slate-600">
+                    {Math.round(zoom * 100)}%
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Zoom in"
+                    onClick={handleZoomIn}
+                    disabled={zoom >= ZOOM_MAX}
+                    className="p-1.5 text-slate-600 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-40"
+                  >
+                    <ZoomIn className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Fit to view"
+                    onClick={handleFitToView}
+                    className="p-1.5 text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+                  >
+                    <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+              <SubsetCascadeGraph
+                preview={preview}
+                estimateByTable={estimateByTable}
+                activeRoleFilter={null}
+                searchQuery=""
+                selectedTable={selectedTable}
+                onSelectTable={setSelectedTable}
+                zoom={zoom}
+                viewportRef={graphViewportRef}
+                onLayoutSizeChange={handleLayoutSizeChange}
+                editable={editable}
+                onAddCycleBreak={onAddCycleBreak}
+                onRemoveVirtualFkByName={onRemoveVirtualFkByName}
+                roleBadgeClass={roleBadgeClass}
+                roleLabel={roleLabel}
+                formatTableRowFlow={formatTableRowFlow}
+                formatTableByteFlow={formatTableByteFlow}
+              />
             </div>
           )}
-          {editable && preview.cycleEdgeCandidates.length > 0 && (
-            <div className="flex flex-wrap gap-1.5 pl-6">
-              {preview.cycleEdgeCandidates.map((cand, index) =>
-                cand.origin === 'virtual' ? (
-                  <button
-                    key={`virtual:${cand.fromSchema}.${cand.fromTable}:${cand.constraintName}`}
-                    ref={index === 0 ? firstCycleBreakBtnRef : undefined}
-                    type="button"
-                    onClick={() => onRemoveVirtualFkByName(cand.constraintName)}
-                    className="rounded-full border border-violet-300 bg-white px-2.5 py-0.5 font-mono text-[11px] font-medium text-violet-800 hover:bg-violet-100"
-                  >
-                    Remove virtual FK: {cand.fromSchema}.{cand.fromTable} ({cand.constraintName})
-                  </button>
-                ) : (
-                  <button
-                    key={`physical:${cand.fromSchema}.${cand.fromTable}:${cand.constraintName}`}
-                    ref={index === 0 ? firstCycleBreakBtnRef : undefined}
-                    type="button"
-                    onClick={() =>
-                      onAddCycleBreak({
-                        from_schema: cand.fromSchema,
-                        from_table: cand.fromTable,
-                        constraint_name: cand.constraintName,
-                      })
-                    }
-                    className="rounded-full border border-rose-300 bg-white px-2.5 py-0.5 font-mono text-[11px] font-medium text-rose-800 hover:bg-rose-100"
-                  >
-                    Break edge: {cand.fromSchema}.{cand.fromTable} ({cand.constraintName})
-                  </button>
-                ),
-              )}
-            </div>
-          )}
-        </div>
+        </>
       ) : (
         <>
           {hasEstimateError && (
@@ -567,71 +759,214 @@ function CascadePreviewBody({
             </div>
           )}
 
-          {viewMode === 'waves' ? (
-            <ol className="space-y-2">
-              {preview.waves.map((wave) => (
-                <li
-                  key={wave.index}
-                  className="rounded-md border border-slate-200 bg-white px-3 py-2 space-y-1.5"
+          {/* Role summary filter chips, table search, and Graph zoom controls */}
+          {totalTableCount > 0 && (
+            <div
+              data-testid="subset-preview-toolbar"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2"
+            >
+              <div
+                role="group"
+                aria-label="Filter tables by role"
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                <button
+                  type="button"
+                  aria-pressed={activeRoleFilter === null}
+                  onClick={() => setActiveRoleFilter(null)}
+                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                    activeRoleFilter === null
+                      ? 'border-indigo-600 bg-indigo-50 text-indigo-900 font-semibold'
+                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
                 >
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                    Wave {wave.index + 1}
+                  {`All (${totalTableCount})`}
+                </button>
+                {ROLE_FILTER_OPTIONS.map(({ role, label }) => {
+                  const count = roleCounts[role];
+                  const isActive = activeRoleFilter === role;
+                  return (
+                    <button
+                      key={role}
+                      type="button"
+                      aria-pressed={isActive}
+                      onClick={() => setActiveRoleFilter((prev) => (prev === role ? null : role))}
+                      className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                        isActive
+                          ? 'border-indigo-600 bg-indigo-50 text-indigo-900 font-semibold'
+                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      {`${label} (${count})`}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative w-44 sm:w-48">
+                  <Search
+                    className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    aria-label="Find table"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onKeyDown={handleSearchKeyDown}
+                    placeholder="Find table..."
+                    className="w-full rounded-lg border border-slate-300 bg-white py-1 pl-8 pr-7 text-xs text-slate-900 placeholder:text-slate-500 focus:border-indigo-600 focus:outline-none"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      aria-label="Clear table search"
+                      onClick={() => setSearchQuery('')}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-500 hover:text-slate-900"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+
+                {viewMode === 'graph' && (
+                  <div className="inline-flex items-center rounded-lg border border-slate-300 bg-white divide-x divide-slate-200">
+                    <button
+                      type="button"
+                      aria-label="Zoom out"
+                      onClick={handleZoomOut}
+                      disabled={zoom <= ZOOM_MIN}
+                      className="p-1.5 text-slate-600 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-40"
+                    >
+                      <ZoomOut className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                    <span className="px-2 font-mono text-[11px] tabular-nums text-slate-600">
+                      {Math.round(zoom * 100)}%
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="Zoom in"
+                      onClick={handleZoomIn}
+                      disabled={zoom >= ZOOM_MAX}
+                      className="p-1.5 text-slate-600 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-40"
+                    >
+                      <ZoomIn className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Fit to view"
+                      onClick={handleFitToView}
+                      className="p-1.5 text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+                    >
+                      <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
                   </div>
-                  <ul className="divide-y divide-slate-100">
-                    {wave.steps.map((step) => {
-                      const tableEst = estimateByTable.get(step.table);
-                      return (
-                        <li
-                          key={step.table}
-                          className="flex flex-wrap items-center justify-between gap-2 py-1.5 first:pt-0 last:pb-0 text-xs"
-                        >
-                          <div className="flex flex-wrap items-center gap-2 min-w-0">
-                            <span className="font-mono font-medium text-slate-900">
-                              {step.table}
-                            </span>
-                            <span
-                              className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${roleBadgeClass(step.role, step.isUnionTarget)}`}
-                            >
-                              {roleLabel(step.role, step.samplePercent, step.isUnionTarget)}
-                            </span>
-                          </div>
-                          <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1">
-                            {step.incomingEdges.length > 0 && (
-                              <span className="inline-flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-600">
-                                {step.incomingEdges.map((e, edgeIdx) => (
-                                  <span
-                                    key={`${e.origin}:${e.fromTable}:${e.constraintName}:${edgeIdx}`}
-                                    className="inline-flex items-center gap-1.5"
-                                  >
-                                    {edgeIdx > 0 && <span aria-hidden="true">·</span>}
-                                    <span>
-                                      {e.direction === 'parent_to_child'
-                                        ? `← ${e.fromTable} (${e.columns.join(', ')} → ${e.referencedColumns.join(', ')})`
-                                        : `← refs from ${e.fromTable} (${e.columns.join(', ')})`}
-                                    </span>
-                                    {e.origin === 'virtual' && (
-                                      <span className="rounded-full border border-violet-200 bg-violet-100 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-violet-800">
-                                        Virtual
-                                      </span>
-                                    )}
-                                  </span>
-                                ))}
+                )}
+              </div>
+            </div>
+          )}
+
+          {viewMode === 'graph' ? (
+            <SubsetCascadeGraph
+              preview={preview}
+              estimateByTable={estimateByTable}
+              activeRoleFilter={activeRoleFilter}
+              searchQuery={searchQuery}
+              selectedTable={selectedTable}
+              onSelectTable={setSelectedTable}
+              zoom={zoom}
+              viewportRef={graphViewportRef}
+              onLayoutSizeChange={handleLayoutSizeChange}
+              editable={editable}
+              onAddCycleBreak={onAddCycleBreak}
+              onRemoveVirtualFkByName={onRemoveVirtualFkByName}
+              roleBadgeClass={roleBadgeClass}
+              roleLabel={roleLabel}
+              formatTableRowFlow={formatTableRowFlow}
+              formatTableByteFlow={formatTableByteFlow}
+            />
+          ) : viewMode === 'waves' ? (
+            filteredWaves.length === 0 ? (
+              <div className="rounded-md border border-slate-200 bg-white px-4 py-6 text-center text-xs text-slate-600 space-y-2">
+                <p>No tables match the active filter.</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveRoleFilter(null);
+                    setSearchQuery('');
+                  }}
+                  className="font-medium text-indigo-700 hover:underline"
+                >
+                  Clear filters
+                </button>
+              </div>
+            ) : (
+              <ol className="space-y-2">
+                {filteredWaves.map((wave) => (
+                  <li
+                    key={wave.index}
+                    className="rounded-md border border-slate-200 bg-white px-3 py-2 space-y-1.5"
+                  >
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      Wave {wave.index + 1}
+                    </div>
+                    <ul className="divide-y divide-slate-100">
+                      {wave.steps.map((step) => {
+                        const tableEst = estimateByTable.get(step.table);
+                        return (
+                          <li
+                            key={step.table}
+                            className="flex flex-wrap items-center justify-between gap-2 py-1.5 first:pt-0 last:pb-0 text-xs"
+                          >
+                            <div className="flex flex-wrap items-center gap-2 min-w-0">
+                              <span className="font-mono font-medium text-slate-900">
+                                {step.table}
                               </span>
-                            )}
-                            {tableEst && (
-                              <div className="flex flex-wrap items-center gap-x-3 font-mono tabular-nums text-[11px] text-slate-600">
-                                <span>{formatTableRowFlow(tableEst)}</span>
-                                <span>{formatTableByteFlow(tableEst)}</span>
-                              </div>
-                            )}
-                          </div>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </li>
-              ))}
-            </ol>
+                              <span
+                                className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${roleBadgeClass(step.role, step.isUnionTarget)}`}
+                              >
+                                {roleLabel(step.role, step.samplePercent, step.isUnionTarget)}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1">
+                              {step.incomingEdges.length > 0 && (
+                                <span className="inline-flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-600">
+                                  {step.incomingEdges.map((e, edgeIdx) => (
+                                    <span
+                                      key={`${e.origin}:${e.fromTable}:${e.constraintName}:${edgeIdx}`}
+                                      className="inline-flex items-center gap-1.5"
+                                    >
+                                      {edgeIdx > 0 && <span aria-hidden="true">·</span>}
+                                      <span>
+                                        {e.direction === 'parent_to_child'
+                                          ? `← ${e.fromTable} (${e.columns.join(', ')} → ${e.referencedColumns.join(', ')})`
+                                          : `← refs from ${e.fromTable} (${e.columns.join(', ')})`}
+                                      </span>
+                                      {e.origin === 'virtual' && (
+                                        <span className="rounded-full border border-violet-200 bg-violet-100 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-violet-800">
+                                          Virtual
+                                        </span>
+                                      )}
+                                    </span>
+                                  ))}
+                                </span>
+                              )}
+                              {tableEst && (
+                                <div className="flex flex-wrap items-center gap-x-3 font-mono tabular-nums text-[11px] text-slate-600">
+                                  <span>{formatTableRowFlow(tableEst)}</span>
+                                  <span>{formatTableByteFlow(tableEst)}</span>
+                                </div>
+                              )}
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </li>
+                ))}
+              </ol>
+            )
           ) : (
             <ScrollableRegion
               ariaLabel="Subset volume table"
@@ -729,67 +1064,75 @@ function CascadePreviewBody({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {tableRows.map((row) => {
-                    const approx =
-                      row.role === 'full' ||
-                      row.role === 'truncate' ||
-                      row.role === 'preserve_destination'
-                        ? ''
-                        : '~';
-                    return (
-                      <tr key={row.table_ref} className="hover:bg-slate-50/60">
-                        <td className="px-3 py-2 font-mono font-medium text-slate-900">
-                          {row.table_ref}
-                        </td>
-                        <td className="px-2.5 py-2 font-mono tabular-nums text-slate-600">
-                          Wave {row.wave_index + 1}
-                        </td>
-                        <td className="px-2.5 py-2">
-                          <span
-                            className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${roleBadgeClass(row.role, row.isUnionTarget)}`}
-                          >
-                            {roleLabel(row.role, row.samplePercent, row.isUnionTarget)}
-                          </span>
-                        </td>
-                        <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700">
-                          {renderVolumeCell(
-                            row.source_rows != null ? formatNumber(row.source_rows) : null,
-                            row.hasEstimate,
-                          )}
-                        </td>
-                        <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-900">
-                          {renderVolumeCell(
-                            row.estimated_output_rows != null
-                              ? `${approx}${formatNumber(row.estimated_output_rows)}`
-                              : null,
-                            row.hasEstimate,
-                          )}
-                        </td>
-                        <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700">
-                          {renderVolumeCell(
-                            row.row_retention_pct != null
-                              ? `${row.row_retention_pct.toFixed(1)}%`
-                              : null,
-                            row.hasEstimate,
-                          )}
-                        </td>
-                        <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700">
-                          {renderVolumeCell(
-                            row.source_bytes != null ? formatBytes(row.source_bytes) : null,
-                            row.hasEstimate,
-                          )}
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-900">
-                          {renderVolumeCell(
-                            row.estimated_output_bytes != null
-                              ? `${approx}${formatBytes(row.estimated_output_bytes)}`
-                              : null,
-                            row.hasEstimate,
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  {filteredTableRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="px-3 py-6 text-center text-xs text-slate-600">
+                        No tables match the active filter.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredTableRows.map((row) => {
+                      const approx =
+                        row.role === 'full' ||
+                        row.role === 'truncate' ||
+                        row.role === 'preserve_destination'
+                          ? ''
+                          : '~';
+                      return (
+                        <tr key={row.table_ref} className="hover:bg-slate-50/60">
+                          <td className="px-3 py-2 font-mono font-medium text-slate-900">
+                            {row.table_ref}
+                          </td>
+                          <td className="px-2.5 py-2 font-mono tabular-nums text-slate-600">
+                            Wave {row.wave_index + 1}
+                          </td>
+                          <td className="px-2.5 py-2">
+                            <span
+                              className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${roleBadgeClass(row.role, row.isUnionTarget)}`}
+                            >
+                              {roleLabel(row.role, row.samplePercent, row.isUnionTarget)}
+                            </span>
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700">
+                            {renderVolumeCell(
+                              row.source_rows != null ? formatNumber(row.source_rows) : null,
+                              row.hasEstimate,
+                            )}
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-900">
+                            {renderVolumeCell(
+                              row.estimated_output_rows != null
+                                ? `${approx}${formatNumber(row.estimated_output_rows)}`
+                                : null,
+                              row.hasEstimate,
+                            )}
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700">
+                            {renderVolumeCell(
+                              row.row_retention_pct != null
+                                ? `${row.row_retention_pct.toFixed(1)}%`
+                                : null,
+                              row.hasEstimate,
+                            )}
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700">
+                            {renderVolumeCell(
+                              row.source_bytes != null ? formatBytes(row.source_bytes) : null,
+                              row.hasEstimate,
+                            )}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-900">
+                            {renderVolumeCell(
+                              row.estimated_output_bytes != null
+                                ? `${approx}${formatBytes(row.estimated_output_bytes)}`
+                                : null,
+                              row.hasEstimate,
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </ScrollableRegion>

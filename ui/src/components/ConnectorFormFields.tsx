@@ -110,6 +110,16 @@ const SSH_TUNNEL_FIELD_ID_SUFFIX: Record<SshTunnelFieldKey, string> = {
   sshTunnelSecretId: 'ssh-tunnel-secret',
 };
 
+export interface UrlAliasConflict {
+  canonicalKey: string;
+  canonicalValue: string;
+  aliasKey: string;
+  aliasValue: string;
+}
+
+type ConnectionAliasFieldKey = 'endpointUrl';
+type SinkAliasFieldKey = 'endpoint' | 'catalogUri' | 'endpointUrl';
+
 export interface ConnectionFormState extends SshTunnelFormFields {
   name: string;
   kind: string;
@@ -125,6 +135,7 @@ export interface ConnectionFormState extends SshTunnelFormFields {
   tlsClientSecretId: string;
   secretId: string;
   advancedJson: string;
+  aliasConflicts?: Partial<Record<ConnectionAliasFieldKey, UrlAliasConflict>>;
 }
 
 export interface SinkFormState extends SshTunnelFormFields {
@@ -135,8 +146,10 @@ export interface SinkFormState extends SshTunnelFormFields {
   objectStoreUrl: string;
   namespace: string;
   catalogUri: string;
+  endpointUrl: string;
   secretId: string;
   advancedJson: string;
+  aliasConflicts?: Partial<Record<SinkAliasFieldKey, UrlAliasConflict>>;
 }
 
 const SSH_TUNNEL_CONFIG_KEYS = [
@@ -147,26 +160,64 @@ const SSH_TUNNEL_CONFIG_KEYS = [
   'ssh_tunnel_host_key_fingerprint',
 ] as const;
 
-const KNOWN_CONN_KEYS = new Set([
-  'uri',
-  'database_filter',
-  'endpoint_url',
-  'region',
-  'host',
-  'port',
-  'database',
-  'sslmode',
-  'ca_certificate',
-  'tls_client_secret_id',
-  ...SSH_TUNNEL_CONFIG_KEYS,
-]);
-const KNOWN_SINK_KEYS = new Set([
-  'endpoint',
-  'database',
-  'namespace',
-  'catalog_uri',
-  ...SSH_TUNNEL_CONFIG_KEYS,
-]);
+const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
+
+const KNOWN_CONN_KEYS_BY_KIND: Readonly<Record<string, ReadonlySet<string>>> = {
+  'mssql-bak': new Set(['uri', 'database_filter', 'endpoint_url', 'endpoint', 'region']),
+  postgres: new Set([
+    'host',
+    'port',
+    'database',
+    'sslmode',
+    'ca_certificate',
+    'tls_client_secret_id',
+    ...SSH_TUNNEL_CONFIG_KEYS,
+  ]),
+};
+
+const KNOWN_SINK_KEYS_BY_KIND: Readonly<Record<string, ReadonlySet<string>>> = {
+  clickhouse: new Set(['endpoint', 'url', 'database', ...SSH_TUNNEL_CONFIG_KEYS]),
+  iceberg: new Set(['namespace', 'catalog_uri', 'catalog_url', 'endpoint_url', 'endpoint']),
+};
+
+function getKnownConnKeys(kind: string): ReadonlySet<string> {
+  return KNOWN_CONN_KEYS_BY_KIND[kind] ?? EMPTY_KEY_SET;
+}
+
+function getKnownSinkKeys(kind: string): ReadonlySet<string> {
+  return KNOWN_SINK_KEYS_BY_KIND[kind] ?? EMPTY_KEY_SET;
+}
+
+function resolveUrlAlias(
+  cfg: Record<string, unknown>,
+  canonicalKey: string,
+  aliasKey: string,
+): { value: string; conflict?: UrlAliasConflict } {
+  const canonicalValue = asString(cfg[canonicalKey]).trim();
+  const aliasValue = asString(cfg[aliasKey]).trim();
+  if (canonicalValue && aliasValue && canonicalValue !== aliasValue) {
+    return {
+      value: canonicalValue,
+      conflict: {
+        canonicalKey,
+        canonicalValue,
+        aliasKey,
+        aliasValue,
+      },
+    };
+  }
+  return { value: canonicalValue || aliasValue };
+}
+
+function clearAliasConflict<K extends string>(
+  conflicts: Partial<Record<K, UrlAliasConflict>> | undefined,
+  key: K,
+): Partial<Record<K, UrlAliasConflict>> {
+  if (!conflicts || !(key in conflicts)) return conflicts ?? {};
+  const next: Partial<Record<K, UrlAliasConflict>> = { ...conflicts };
+  delete next[key];
+  return next;
+}
 
 /** Parse optional extra JSON fields from the Advanced JSON disclosure. Secrets never go here. */
 function parseAdvancedJson(text: string): {
@@ -247,27 +298,45 @@ export function emptyConnectionForm(kind: string = SOURCE_KINDS[0].value): Conne
     secretId: '',
     ...emptySshTunnelFields(),
     advancedJson: '',
+    aliasConflicts: {},
   };
 }
 
 export function connectionToForm(conn: Connection): ConnectionFormState {
   const cfg = asRecord(conn.config);
+  const aliasConflicts: Partial<Record<ConnectionAliasFieldKey, UrlAliasConflict>> = {};
+  const isMssqlBak = conn.kind === 'mssql-bak';
+  const isPostgres = conn.kind === 'postgres';
+
+  let endpointUrl = '';
+  if (isMssqlBak) {
+    const resolved = resolveUrlAlias(cfg, 'endpoint_url', 'endpoint');
+    endpointUrl = resolved.value;
+    if (resolved.conflict) aliasConflicts.endpointUrl = resolved.conflict;
+  }
+
   return {
     name: conn.name,
     kind: conn.kind,
-    uri: asString(cfg.uri),
-    databaseFilter: asString(cfg.database_filter),
-    endpointUrl: asString(cfg.endpoint_url),
-    region: asString(cfg.region),
-    host: asString(cfg.host),
-    port: typeof cfg.port === 'number' || typeof cfg.port === 'string' ? String(cfg.port) : '5432',
-    database: asString(cfg.database),
-    sslMode: asString(cfg.sslmode) || PG_SSL_MODES[0],
-    caCertificate: asString(cfg.ca_certificate),
-    tlsClientSecretId: asString(cfg.tls_client_secret_id),
+    uri: isMssqlBak ? asString(cfg.uri) : '',
+    databaseFilter: isMssqlBak ? asString(cfg.database_filter) : '',
+    endpointUrl,
+    region: isMssqlBak ? asString(cfg.region) : '',
+    host: isPostgres ? asString(cfg.host) : '',
+    port:
+      isPostgres && (typeof cfg.port === 'number' || typeof cfg.port === 'string')
+        ? String(cfg.port)
+        : '5432',
+    database: isPostgres ? asString(cfg.database) : '',
+    sslMode: isPostgres ? asString(cfg.sslmode) || PG_SSL_MODES[0] : PG_SSL_MODES[0],
+    caCertificate: isPostgres ? asString(cfg.ca_certificate) : '',
+    tlsClientSecretId: isPostgres ? asString(cfg.tls_client_secret_id) : '',
     secretId: conn.secret_id ?? '',
-    ...hydrateSshTunnelFields(cfg, conn.ssh_tunnel_secret_id),
-    advancedJson: extractAdvancedJson(cfg, KNOWN_CONN_KEYS),
+    ...(isPostgres
+      ? hydrateSshTunnelFields(cfg, conn.ssh_tunnel_secret_id)
+      : emptySshTunnelFields()),
+    advancedJson: extractAdvancedJson(cfg, getKnownConnKeys(conn.kind)),
+    aliasConflicts,
   };
 }
 
@@ -343,6 +412,7 @@ function validateAndApplySshTunnelConfig(
 export type ConnectionFieldKey =
   | 'name'
   | 'uri'
+  | 'endpointUrl'
   | 'host'
   | 'port'
   | 'database'
@@ -400,6 +470,7 @@ function validateCommonConnectorFields<K extends string>(
 export const CONNECTION_FIELD_ID_SUFFIX: Record<ConnectionFieldKey, string> = {
   name: 'name',
   uri: 'uri',
+  endpointUrl: 'endpoint-url',
   host: 'host',
   port: 'port',
   database: 'database',
@@ -449,7 +520,17 @@ export function validateAndBuildConnectionPayload(
       }
     }
     if (form.databaseFilter.trim()) config.database_filter = form.databaseFilter.trim();
-    if (form.endpointUrl.trim()) config.endpoint_url = form.endpointUrl.trim();
+    const endpointUrl = form.endpointUrl.trim();
+    if (form.aliasConflicts?.endpointUrl) {
+      recordError(
+        'endpointUrl',
+        'Resolve the conflicting endpoint_url and endpoint values before saving.',
+      );
+    } else if (endpointUrl && !HTTP_SCHEME_RE.test(endpointUrl)) {
+      recordError('endpointUrl', 'Endpoint URL must start with http:// or https://.');
+    } else if (endpointUrl) {
+      config.endpoint_url = endpointUrl;
+    }
     if (form.region.trim()) config.region = form.region.trim();
   } else if (form.kind === 'postgres') {
     const host = form.host.trim();
@@ -549,25 +630,53 @@ export function emptySinkForm(kind: string = SINK_KINDS[0].value): SinkFormState
     objectStoreUrl: '',
     namespace: '',
     catalogUri: '',
+    endpointUrl: '',
     secretId: '',
     ...emptySshTunnelFields(),
     advancedJson: '',
+    aliasConflicts: {},
   };
 }
 
 export function sinkToForm(sink: SinkRecord): SinkFormState {
   const cfg = asRecord(sink.config);
+  const aliasConflicts: Partial<Record<SinkAliasFieldKey, UrlAliasConflict>> = {};
+  const isClickhouse = sink.kind === 'clickhouse';
+  const isIceberg = sink.kind === 'iceberg';
+
+  let endpoint = '';
+  let catalogUri = '';
+  let endpointUrl = '';
+
+  if (isClickhouse) {
+    const resolved = resolveUrlAlias(cfg, 'endpoint', 'url');
+    endpoint = resolved.value;
+    if (resolved.conflict) aliasConflicts.endpoint = resolved.conflict;
+  } else if (isIceberg) {
+    const resolvedCatalog = resolveUrlAlias(cfg, 'catalog_uri', 'catalog_url');
+    catalogUri = resolvedCatalog.value;
+    if (resolvedCatalog.conflict) aliasConflicts.catalogUri = resolvedCatalog.conflict;
+
+    const resolvedEndpoint = resolveUrlAlias(cfg, 'endpoint_url', 'endpoint');
+    endpointUrl = resolvedEndpoint.value;
+    if (resolvedEndpoint.conflict) aliasConflicts.endpointUrl = resolvedEndpoint.conflict;
+  }
+
   return {
     name: sink.name,
     kind: sink.kind,
-    endpoint: asString(cfg.endpoint),
-    database: asString(cfg.database),
-    objectStoreUrl: sink.object_store_url ?? '',
-    namespace: asString(cfg.namespace),
-    catalogUri: asString(cfg.catalog_uri),
+    endpoint,
+    database: isClickhouse ? asString(cfg.database) : '',
+    objectStoreUrl: isIceberg ? (sink.object_store_url ?? '') : '',
+    namespace: isIceberg ? asString(cfg.namespace) : '',
+    catalogUri,
+    endpointUrl,
     secretId: sink.secret_id ?? '',
-    ...hydrateSshTunnelFields(cfg, sink.ssh_tunnel_secret_id),
-    advancedJson: extractAdvancedJson(cfg, KNOWN_SINK_KEYS),
+    ...(isClickhouse
+      ? hydrateSshTunnelFields(cfg, sink.ssh_tunnel_secret_id)
+      : emptySshTunnelFields()),
+    advancedJson: extractAdvancedJson(cfg, getKnownSinkKeys(sink.kind)),
+    aliasConflicts,
   };
 }
 
@@ -577,6 +686,8 @@ export type SinkFieldKey =
   | 'database'
   | 'objectStoreUrl'
   | 'namespace'
+  | 'catalogUri'
+  | 'endpointUrl'
   | 'advancedJson'
   | 'secretId'
   | SshTunnelFieldKey;
@@ -589,6 +700,8 @@ export const SINK_FIELD_ID_SUFFIX: Record<SinkFieldKey, string> = {
   database: 'database',
   objectStoreUrl: 'object-store-url',
   namespace: 'namespace',
+  catalogUri: 'catalog-uri',
+  endpointUrl: 'endpoint-url',
   advancedJson: 'advanced-json',
   secretId: 'secret',
   ...SSH_TUNNEL_FIELD_ID_SUFFIX,
@@ -618,7 +731,9 @@ export function validateAndBuildSinkPayload(
   if (form.kind === 'clickhouse') {
     const endpoint = form.endpoint.trim();
     const database = form.database.trim();
-    if (!endpoint) {
+    if (form.aliasConflicts?.endpoint) {
+      recordError('endpoint', 'Resolve the conflicting endpoint and url values before saving.');
+    } else if (!endpoint) {
       recordError('endpoint', 'Endpoint URL is required for ClickHouse sinks.');
     } else if (!HTTP_SCHEME_RE.test(endpoint)) {
       recordError('endpoint', 'ClickHouse Endpoint URL must start with http:// or https://.');
@@ -633,6 +748,8 @@ export function validateAndBuildSinkPayload(
   } else if (form.kind === 'iceberg') {
     const url = form.objectStoreUrl.trim();
     const namespace = form.namespace.trim();
+    const catalogUri = form.catalogUri.trim();
+    const endpointUrl = form.endpointUrl.trim();
     if (!url) {
       recordError('objectStoreUrl', 'Object Store URL is required for Apache Iceberg sinks.');
     } else if (!STORAGE_SCHEME_RE.test(url)) {
@@ -644,10 +761,32 @@ export function validateAndBuildSinkPayload(
     if (!namespace) {
       recordError('namespace', 'Namespace is required for Apache Iceberg sinks.');
     }
-    if (!fieldErrors.objectStoreUrl && !fieldErrors.namespace) {
+    if (form.aliasConflicts?.catalogUri) {
+      recordError(
+        'catalogUri',
+        'Resolve the conflicting catalog_uri and catalog_url values before saving.',
+      );
+    } else if (catalogUri && !HTTP_SCHEME_RE.test(catalogUri)) {
+      recordError('catalogUri', 'Catalog URI must start with http:// or https://.');
+    }
+    if (form.aliasConflicts?.endpointUrl) {
+      recordError(
+        'endpointUrl',
+        'Resolve the conflicting endpoint_url and endpoint values before saving.',
+      );
+    } else if (endpointUrl && !HTTP_SCHEME_RE.test(endpointUrl)) {
+      recordError('endpointUrl', 'Endpoint URL must start with http:// or https://.');
+    }
+    if (
+      !fieldErrors.objectStoreUrl &&
+      !fieldErrors.namespace &&
+      !fieldErrors.catalogUri &&
+      !fieldErrors.endpointUrl
+    ) {
       objectStoreUrl = url;
       config.namespace = namespace;
-      if (form.catalogUri.trim()) config.catalog_uri = form.catalogUri.trim();
+      if (catalogUri) config.catalog_uri = catalogUri;
+      if (endpointUrl) config.endpoint_url = endpointUrl;
     }
   }
 
@@ -1133,13 +1272,11 @@ function PostgresTlsPanel({
   onChangeTlsClientSecretId: (next: string) => void;
   onCreateTlsSecret?: () => void;
 }) {
-  const [mtlsOpen, setMtlsOpen] = useState(() => tlsClientSecretId.trim().length > 0);
-  const isMtlsOpen =
-    mtlsOpen || Boolean(tlsClientSecretIdError) || tlsClientSecretId.trim().length > 0;
   const caId = `${idPrefix}-ca-certificate`;
   const caErrorId = `${caId}-error`;
   const tlsSecretId = `${idPrefix}-tls-client-secret`;
   const tlsSecretErrorId = `${tlsSecretId}-error`;
+  const tlsSecretWarningId = `${tlsSecretId}-warning`;
   const tlsKeys = keys.filter((k) => k.purpose === 'tls_client_cert');
   const selectedTlsKey =
     tlsClientSecretId !== '' ? keys.find((k) => k.id === tlsClientSecretId) : undefined;
@@ -1147,6 +1284,16 @@ function PostgresTlsPanel({
   const hasDisallowedSelectedTlsKey = Boolean(
     selectedTlsKey && selectedTlsKey.purpose !== 'tls_client_cert',
   );
+  const selectedSecretLabel = selectedTlsKey?.name ?? (tlsClientSecretId.trim() || null);
+  const [mtlsOpen, setMtlsOpen] = useState(() => tlsClientSecretId.trim().length > 0);
+  const isMtlsOpen = mtlsOpen || Boolean(tlsClientSecretIdError) || hasDisallowedSelectedTlsKey;
+  const tlsSelectDescribedBy =
+    [
+      tlsClientSecretIdError ? tlsSecretErrorId : null,
+      hasDisallowedSelectedTlsKey ? tlsSecretWarningId : null,
+    ]
+      .filter(Boolean)
+      .join(' ') || undefined;
 
   return (
     <div className="sm:col-span-2 rounded-lg border border-slate-200 bg-white p-3.5 space-y-3">
@@ -1179,7 +1326,7 @@ function PostgresTlsPanel({
           onClick={() => setMtlsOpen((prev) => !prev)}
           className="w-full flex items-center justify-between gap-2 text-left rounded-md py-1 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-indigo-600 focus-visible:outline-offset-2 transition-colors"
         >
-          <div>
+          <div className="min-w-0">
             <div className="text-xs font-medium text-slate-800">
               Client authentication (mTLS, optional)
             </div>
@@ -1187,11 +1334,25 @@ function PostgresTlsPanel({
               Attach an envelope-encrypted client certificate secret
             </div>
           </div>
-          {isMtlsOpen ? (
-            <ChevronDown className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
-          ) : (
-            <ChevronRight className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
-          )}
+          <div className="flex items-center gap-2 shrink-0">
+            {selectedSecretLabel && (
+              <span
+                title={selectedSecretLabel}
+                className={`max-w-[180px] truncate rounded-full border px-2 py-0.5 font-mono text-[11px] font-medium ${
+                  hasDisallowedSelectedTlsKey
+                    ? 'border-amber-300 bg-amber-50 text-amber-800'
+                    : 'border-slate-200 bg-slate-100 text-slate-700'
+                }`}
+              >
+                {selectedSecretLabel}
+              </span>
+            )}
+            {isMtlsOpen ? (
+              <ChevronDown className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
+            )}
+          </div>
         </button>
 
         {isMtlsOpen && (
@@ -1205,7 +1366,7 @@ function PostgresTlsPanel({
                   <Select
                     id={tlsSecretId}
                     invalid={Boolean(tlsClientSecretIdError)}
-                    aria-describedby={tlsClientSecretIdError ? tlsSecretErrorId : undefined}
+                    aria-describedby={tlsSelectDescribedBy}
                     value={tlsClientSecretId}
                     onChange={(e) => onChangeTlsClientSecretId(e.target.value)}
                     className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-sm"
@@ -1243,6 +1404,23 @@ function PostgresTlsPanel({
                   )}
                 </div>
                 <FieldError id={tlsSecretErrorId} error={tlsClientSecretIdError} />
+                {hasDisallowedSelectedTlsKey && selectedTlsKey && (
+                  <p
+                    id={tlsSecretWarningId}
+                    role="alert"
+                    className="mt-1.5 flex items-start gap-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-800"
+                  >
+                    <AlertTriangle
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      Selected key <span className="font-mono">{selectedTlsKey.name}</span> has
+                      purpose <span className="font-mono">{selectedTlsKey.purpose}</span> and cannot
+                      be used for PostgreSQL mTLS. Select a TLS client certificate secret.
+                    </span>
+                  </p>
+                )}
               </div>
             ) : (
               <FormField
@@ -1326,6 +1504,46 @@ function ConnectorTailFields(props: {
         onCreateSecret={onCreateSecret}
       />
     </>
+  );
+}
+
+function UrlAliasConflictNotice({
+  conflict,
+  onSelectValue,
+}: {
+  conflict: UrlAliasConflict;
+  onSelectValue: (nextValue: string) => void;
+}) {
+  return (
+    <div
+      role="status"
+      className="mb-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900 space-y-1.5"
+    >
+      <div className="flex items-start gap-1.5 font-medium">
+        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+        <span>
+          Saved config has conflicting <code className="font-mono">{conflict.canonicalKey}</code>{' '}
+          and <code className="font-mono">{conflict.aliasKey}</code> values. Choose one or edit the
+          field below before saving.
+        </span>
+      </div>
+      <div className="flex flex-wrap gap-1.5 pl-5">
+        <button
+          type="button"
+          onClick={() => onSelectValue(conflict.canonicalValue)}
+          className="rounded border border-amber-400/80 bg-white px-2 py-0.5 font-mono text-[11px] text-amber-950 hover:bg-amber-100 transition-colors"
+        >
+          Use {conflict.canonicalKey}: {conflict.canonicalValue}
+        </button>
+        <button
+          type="button"
+          onClick={() => onSelectValue(conflict.aliasValue)}
+          className="rounded border border-amber-400/80 bg-white px-2 py-0.5 font-mono text-[11px] text-amber-950 hover:bg-amber-100 transition-colors"
+        >
+          Use {conflict.aliasKey}: {conflict.aliasValue}
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -1419,18 +1637,42 @@ export function ConnectionStructuredFields({
               />
             )}
           </FormField>
-          <FormField id={`${idPrefix}-endpoint-url`} label="Endpoint URL (optional)">
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                type="text"
-                value={value.endpointUrl}
-                onChange={(e) => onChange({ ...value, endpointUrl: e.target.value })}
-                placeholder="https://s3.synthetic.example"
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+          <div>
+            {value.aliasConflicts?.endpointUrl && (
+              <UrlAliasConflictNotice
+                conflict={value.aliasConflicts.endpointUrl}
+                onSelectValue={(endpointUrl) =>
+                  onChange({
+                    ...value,
+                    endpointUrl,
+                    aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
+                  })
+                }
               />
             )}
-          </FormField>
+            <FormField
+              id={`${idPrefix}-endpoint-url`}
+              label="Endpoint URL (optional)"
+              error={fieldErrors.endpointUrl}
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="text"
+                  value={value.endpointUrl}
+                  onChange={(e) =>
+                    onChange({
+                      ...value,
+                      endpointUrl: e.target.value,
+                      aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
+                    })
+                  }
+                  placeholder="https://s3.synthetic.example"
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                />
+              )}
+            </FormField>
+          </div>
           <FormField id={`${idPrefix}-region`} label="Region (optional)">
             {(controlProps) => (
               <TextInput
@@ -1594,19 +1836,43 @@ export function SinkStructuredFields({
 
       {value.kind === 'clickhouse' ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <FormField id={`${idPrefix}-endpoint`} label="Endpoint URL" error={fieldErrors.endpoint}>
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                type="text"
-                required
-                value={value.endpoint}
-                onChange={(e) => onChange({ ...value, endpoint: e.target.value })}
-                placeholder="http://clickhouse.synthetic.example:8123"
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+          <div>
+            {value.aliasConflicts?.endpoint && (
+              <UrlAliasConflictNotice
+                conflict={value.aliasConflicts.endpoint}
+                onSelectValue={(endpoint) =>
+                  onChange({
+                    ...value,
+                    endpoint,
+                    aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpoint'),
+                  })
+                }
               />
             )}
-          </FormField>
+            <FormField
+              id={`${idPrefix}-endpoint`}
+              label="Endpoint URL"
+              error={fieldErrors.endpoint}
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="text"
+                  required
+                  value={value.endpoint}
+                  onChange={(e) =>
+                    onChange({
+                      ...value,
+                      endpoint: e.target.value,
+                      aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpoint'),
+                    })
+                  }
+                  placeholder="http://clickhouse.synthetic.example:8123"
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                />
+              )}
+            </FormField>
+          </div>
           <FormField id={`${idPrefix}-database`} label="Database" error={fieldErrors.database}>
             {(controlProps) => (
               <TextInput
@@ -1654,18 +1920,78 @@ export function SinkStructuredFields({
               />
             )}
           </FormField>
-          <FormField id={`${idPrefix}-catalog-uri`} label="Catalog URI (optional)">
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                type="text"
-                value={value.catalogUri}
-                onChange={(e) => onChange({ ...value, catalogUri: e.target.value })}
-                placeholder="https://catalog.synthetic.example"
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+          <div>
+            {value.aliasConflicts?.catalogUri && (
+              <UrlAliasConflictNotice
+                conflict={value.aliasConflicts.catalogUri}
+                onSelectValue={(catalogUri) =>
+                  onChange({
+                    ...value,
+                    catalogUri,
+                    aliasConflicts: clearAliasConflict(value.aliasConflicts, 'catalogUri'),
+                  })
+                }
               />
             )}
-          </FormField>
+            <FormField
+              id={`${idPrefix}-catalog-uri`}
+              label="Catalog URI (optional)"
+              error={fieldErrors.catalogUri}
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="text"
+                  value={value.catalogUri}
+                  onChange={(e) =>
+                    onChange({
+                      ...value,
+                      catalogUri: e.target.value,
+                      aliasConflicts: clearAliasConflict(value.aliasConflicts, 'catalogUri'),
+                    })
+                  }
+                  placeholder="https://catalog.synthetic.example"
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                />
+              )}
+            </FormField>
+          </div>
+          <div className="sm:col-span-2">
+            {value.aliasConflicts?.endpointUrl && (
+              <UrlAliasConflictNotice
+                conflict={value.aliasConflicts.endpointUrl}
+                onSelectValue={(endpointUrl) =>
+                  onChange({
+                    ...value,
+                    endpointUrl,
+                    aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
+                  })
+                }
+              />
+            )}
+            <FormField
+              id={`${idPrefix}-endpoint-url`}
+              label="Endpoint URL (optional)"
+              error={fieldErrors.endpointUrl}
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="text"
+                  value={value.endpointUrl}
+                  onChange={(e) =>
+                    onChange({
+                      ...value,
+                      endpointUrl: e.target.value,
+                      aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
+                    })
+                  }
+                  placeholder="https://s3.synthetic.example"
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                />
+              )}
+            </FormField>
+          </div>
         </div>
       )}
 

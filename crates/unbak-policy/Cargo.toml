@@ -23,3 +23,7 @@ yaml_serde.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+
+[[bench]]
+name = "predicate_throughput"
+harness = false

@@ -12,7 +12,7 @@ use arrow_schema::{DataType, Schema, SchemaRef};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, ZstdLevel};
-use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use tokio::sync::{mpsc, oneshot};
 use unbak_core::{BudgetPermit, Ctx, Error, PartitionId, Result};
@@ -1090,22 +1090,28 @@ pub fn inspect_parquet_file(path: &Path, iceberg_schema: &IcebergSchema) -> Resu
             )
         })?
         .to_owned();
-    let file_size = fs::metadata(path)?.len();
     let file = File::open(path)?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|_| {
+    let file_size = file.metadata()?.len();
+    let mut reader = ParquetMetaDataReader::new();
+    reader.try_parse_sized(&file, file_size).map_err(|_| {
         Error::data(
             "inspect_parquet_file",
             "failed to read Parquet file footer metadata",
         )
     })?;
-    let parquet_meta = builder.metadata().as_ref();
+    let parquet_meta = reader.finish().map_err(|_| {
+        Error::data(
+            "inspect_parquet_file",
+            "failed to read Parquet file footer metadata",
+        )
+    })?;
     let num_rows = u64::try_from(parquet_meta.file_metadata().num_rows()).map_err(|_| {
         Error::data(
             "inspect_parquet_file",
             "negative Parquet file row count in footer",
         )
     })?;
-    let column_metrics = extract_column_metrics_from_parquet(parquet_meta, iceberg_schema, None)?;
+    let column_metrics = extract_column_metrics_from_parquet(&parquet_meta, iceberg_schema, None)?;
 
     Ok(DataFileEntry {
         file_path,

@@ -136,13 +136,7 @@ pub fn decode_copy_binary(
 
     let mut decoder = PgCopyStreamDecoder::new(schema, config)?;
     let mut batches = Vec::new();
-
-    for chunk in bytes.chunks(MAX_RETAINED_PENDING_CAPACITY) {
-        decoder.push_chunk_cancellable(chunk, &mut batches, cancel)?;
-        if decoder.is_stopped_at_max_rows() {
-            break;
-        }
-    }
+    decoder.push_chunk_cancellable(bytes, &mut batches, cancel)?;
 
     if let Some(last) = decoder.finish()? {
         batches.push(last);
@@ -215,7 +209,6 @@ pub struct PgCopyStreamDecoder {
     target_batch_bytes: usize,
     builders: ColumnBuilders,
     pending: Vec<u8>,
-    pending_pos: usize,
     stream_offset: usize,
     total_rows: usize,
     cumulative_finished_bytes: usize,
@@ -244,7 +237,6 @@ impl PgCopyStreamDecoder {
             target_batch_bytes,
             builders,
             pending: Vec::new(),
-            pending_pos: 0,
             stream_offset: 0,
             total_rows: 0,
             cumulative_finished_bytes: 0,
@@ -331,11 +323,50 @@ impl PgCopyStreamDecoder {
             });
         }
 
-        self.pending.extend_from_slice(chunk);
+        let mut chunk_pos = 0usize;
 
-        let res = self.drain_available(out, cancel);
-        self.compact_pending();
-        res
+        if !self.pending.is_empty() {
+            let needed = self
+                .token_bytes_needed()
+                .ok_or(PgSourceError::UnexpectedEof {
+                    offset: self.stream_offset,
+                    reason: "unexpected buffered bytes for current decoder state",
+                })?;
+            let missing = needed.saturating_sub(self.pending.len());
+            if chunk.len() < missing {
+                self.pending.extend_from_slice(chunk);
+                return Ok(());
+            }
+
+            if missing > 0 {
+                let prefix = chunk.get(..missing).ok_or(PgSourceError::UnexpectedEof {
+                    offset: self.stream_offset,
+                    reason: "chunk prefix out of bounds",
+                })?;
+                self.pending.extend_from_slice(prefix);
+                chunk_pos = missing;
+            }
+
+            let pending = std::mem::take(&mut self.pending);
+            let mut pending_cursor = 0usize;
+            let res = self.step_once(&pending, &mut pending_cursor, out, cancel);
+            self.pending = pending;
+            self.clear_pending();
+            res?;
+        }
+
+        let remaining_chunk = chunk.get(chunk_pos..).unwrap_or(&[]);
+        let mut cursor = 0usize;
+        self.drain_available(remaining_chunk, &mut cursor, out, cancel)?;
+
+        if !matches!(self.state, DecoderState::StoppedAtMaxRows)
+            && let Some(tail) = remaining_chunk.get(cursor..)
+            && !tail.is_empty()
+        {
+            self.pending.extend_from_slice(tail);
+        }
+
+        Ok(())
     }
 
     /// Signal end-of-stream on the wire input, validating that the stream terminated cleanly at
@@ -382,8 +413,7 @@ impl PgCopyStreamDecoder {
             DecoderState::EofTrailer { .. } | DecoderState::StoppedAtMaxRows => {}
         }
 
-        self.pending.clear();
-        self.pending_pos = 0;
+        self.clear_pending();
 
         if self.builders.row_count() > 0 {
             let batch = self.builders.finish_batch(None)?;
@@ -399,18 +429,14 @@ impl PgCopyStreamDecoder {
         Ok(None)
     }
 
-    fn available(&self) -> usize {
-        self.pending.len().saturating_sub(self.pending_pos)
-    }
-
-    fn advance_cursor(&mut self, len: usize) -> PgResult<()> {
-        self.pending_pos =
-            self.pending_pos
-                .checked_add(len)
-                .ok_or(PgSourceError::UnexpectedEof {
-                    offset: self.stream_offset,
-                    reason: "pending buffer offset overflow",
-                })?;
+    #[inline]
+    fn advance_cursor(&mut self, cursor: &mut usize, len: usize) -> PgResult<()> {
+        *cursor = cursor
+            .checked_add(len)
+            .ok_or(PgSourceError::UnexpectedEof {
+                offset: self.stream_offset,
+                reason: "input buffer offset overflow",
+            })?;
         self.stream_offset =
             self.stream_offset
                 .checked_add(len)
@@ -421,96 +447,94 @@ impl PgCopyStreamDecoder {
         Ok(())
     }
 
-    fn compact_pending(&mut self) {
-        if self.pending_pos == 0 {
-            return;
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+        if self.pending.capacity() > MAX_RETAINED_PENDING_CAPACITY * 4 {
+            self.pending.shrink_to(MAX_RETAINED_PENDING_CAPACITY);
         }
-        if self.pending_pos >= self.pending.len() {
-            self.pending.clear();
-            self.pending_pos = 0;
-            if self.pending.capacity() > MAX_RETAINED_PENDING_CAPACITY * 4 {
-                self.pending.shrink_to(MAX_RETAINED_PENDING_CAPACITY);
-            }
-        } else if self.pending_pos >= 4096 && self.pending_pos >= self.pending.len() / 2 {
-            self.pending.drain(..self.pending_pos);
-            self.pending_pos = 0;
+    }
+
+    fn token_bytes_needed(&self) -> Option<usize> {
+        match self.state {
+            DecoderState::HeaderPrefix => Some(PGCOPY_HEADER_LEN),
+            DecoderState::TupleHeader => Some(2),
+            DecoderState::FieldLength { .. } => Some(4),
+            DecoderState::FieldPayload { payload_len, .. } => Some(payload_len),
+            DecoderState::HeaderExtension { .. }
+            | DecoderState::EofTrailer { .. }
+            | DecoderState::StoppedAtMaxRows => None,
         }
     }
 
     fn drain_available(
         &mut self,
+        input: &[u8],
+        cursor: &mut usize,
         out: &mut Vec<RecordBatch>,
         cancel: Option<&CancellationToken>,
     ) -> PgResult<()> {
-        loop {
-            match self.state {
-                DecoderState::HeaderPrefix => {
-                    if !self.step_header_prefix()? {
-                        break;
-                    }
-                }
-                DecoderState::HeaderExtension { remaining } => {
-                    if !self.step_header_extension(remaining)? {
-                        break;
-                    }
-                }
-                DecoderState::TupleHeader => {
-                    if cancel.is_some_and(CancellationToken::is_cancelled) {
-                        return Err(PgSourceError::Core(CoreError::Cancelled));
-                    }
-                    if !self.step_tuple_header()? {
-                        break;
-                    }
-                }
-                DecoderState::FieldLength { col_idx } => {
-                    if !self.step_field_length(col_idx, out)? {
-                        break;
-                    }
-                }
-                DecoderState::FieldPayload {
-                    col_idx,
-                    field_offset,
-                    payload_len,
-                } => {
-                    if !self.step_field_payload(col_idx, field_offset, payload_len, out)? {
-                        break;
-                    }
-                }
-                DecoderState::EofTrailer { trailer_end_offset } => {
-                    if self.available() > 0 {
-                        return Err(PgSourceError::MalformedTuple {
-                            row_index: self.total_rows,
-                            offset: trailer_end_offset,
-                            reason: "unexpected trailing bytes after PGCOPY EOF trailer".to_owned(),
-                        });
-                    }
-                    break;
-                }
-                DecoderState::StoppedAtMaxRows => {
-                    self.pending.clear();
-                    self.pending_pos = 0;
-                    break;
-                }
-            }
-        }
+        while self.step_once(input, cursor, out, cancel)? {}
         Ok(())
     }
 
-    fn step_header_prefix(&mut self) -> PgResult<bool> {
-        if self.available() < PGCOPY_HEADER_LEN {
+    #[inline]
+    fn step_once(
+        &mut self,
+        input: &[u8],
+        cursor: &mut usize,
+        out: &mut Vec<RecordBatch>,
+        cancel: Option<&CancellationToken>,
+    ) -> PgResult<bool> {
+        match self.state {
+            DecoderState::HeaderPrefix => self.step_header_prefix(input, cursor),
+            DecoderState::HeaderExtension { remaining } => {
+                self.step_header_extension(input, cursor, remaining)
+            }
+            DecoderState::TupleHeader => {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(PgSourceError::Core(CoreError::Cancelled));
+                }
+                self.step_tuple_header(input, cursor)
+            }
+            DecoderState::FieldLength { col_idx } => {
+                self.step_field_length(input, cursor, col_idx, out)
+            }
+            DecoderState::FieldPayload {
+                col_idx,
+                field_offset,
+                payload_len,
+            } => self.step_field_payload(input, cursor, col_idx, field_offset, payload_len, out),
+            DecoderState::EofTrailer { trailer_end_offset } => {
+                if *cursor < input.len() {
+                    return Err(PgSourceError::MalformedTuple {
+                        row_index: self.total_rows,
+                        offset: trailer_end_offset,
+                        reason: "unexpected trailing bytes after PGCOPY EOF trailer".to_owned(),
+                    });
+                }
+                Ok(false)
+            }
+            DecoderState::StoppedAtMaxRows => Ok(false),
+        }
+    }
+
+    fn step_header_prefix(&mut self, input: &[u8], cursor: &mut usize) -> PgResult<bool> {
+        if input.len().saturating_sub(*cursor) < PGCOPY_HEADER_LEN {
             return Ok(false);
         }
-        let start = self.pending_pos;
-        let end = start + PGCOPY_HEADER_LEN;
-        let header = self
-            .pending
-            .get(start..end)
+        let start = *cursor;
+        let end = start
+            .checked_add(PGCOPY_HEADER_LEN)
             .ok_or(PgSourceError::UnexpectedEof {
                 offset: 0,
                 reason: "buffer shorter than 19-byte PGCOPY header",
             })?;
+        let header = input.get(start..end).ok_or(PgSourceError::UnexpectedEof {
+            offset: 0,
+            reason: "buffer shorter than 19-byte PGCOPY header",
+        })?;
         let ext_len = validate_pgcopy_header_prefix(header)?;
-        self.advance_cursor(PGCOPY_HEADER_LEN)?;
+        self.advance_cursor(cursor, PGCOPY_HEADER_LEN)?;
         self.state = if ext_len > 0 {
             DecoderState::HeaderExtension { remaining: ext_len }
         } else {
@@ -519,13 +543,18 @@ impl PgCopyStreamDecoder {
         Ok(true)
     }
 
-    fn step_header_extension(&mut self, remaining: usize) -> PgResult<bool> {
-        let avail = self.available();
+    fn step_header_extension(
+        &mut self,
+        input: &[u8],
+        cursor: &mut usize,
+        remaining: usize,
+    ) -> PgResult<bool> {
+        let avail = input.len().saturating_sub(*cursor);
         if avail == 0 {
             return Ok(false);
         }
         let skip = remaining.min(avail);
-        self.advance_cursor(skip)?;
+        self.advance_cursor(cursor, skip)?;
         let next_rem = remaining - skip;
         if next_rem == 0 {
             self.state = DecoderState::TupleHeader;
@@ -538,26 +567,30 @@ impl PgCopyStreamDecoder {
         }
     }
 
-    fn step_tuple_header(&mut self) -> PgResult<bool> {
+    #[inline]
+    fn step_tuple_header(&mut self, input: &[u8], cursor: &mut usize) -> PgResult<bool> {
         if let Some(limit) = self.config.max_rows
             && self.total_rows >= limit
         {
             self.state = DecoderState::StoppedAtMaxRows;
             return Ok(true);
         }
-        if self.available() < 2 {
+        if input.len().saturating_sub(*cursor) < 2 {
             return Ok(false);
         }
         let tuple_offset = self.stream_offset;
-        let raw = self
-            .pending
-            .get(self.pending_pos..self.pending_pos + 2)
+        let end = cursor.checked_add(2).ok_or(PgSourceError::UnexpectedEof {
+            offset: tuple_offset,
+            reason: "tuple field count",
+        })?;
+        let raw = input
+            .get(*cursor..end)
             .ok_or(PgSourceError::UnexpectedEof {
                 offset: tuple_offset,
                 reason: "tuple field count",
             })?;
         let field_count = i16::from_be_bytes([raw[0], raw[1]]);
-        self.advance_cursor(2)?;
+        self.advance_cursor(cursor, 2)?;
 
         if field_count == -1 {
             self.state = DecoderState::EofTrailer {
@@ -598,20 +631,30 @@ impl PgCopyStreamDecoder {
         Ok(true)
     }
 
-    fn step_field_length(&mut self, col_idx: usize, out: &mut Vec<RecordBatch>) -> PgResult<bool> {
-        if self.available() < 4 {
+    #[inline]
+    fn step_field_length(
+        &mut self,
+        input: &[u8],
+        cursor: &mut usize,
+        col_idx: usize,
+        out: &mut Vec<RecordBatch>,
+    ) -> PgResult<bool> {
+        if input.len().saturating_sub(*cursor) < 4 {
             return Ok(false);
         }
         let field_offset = self.stream_offset;
-        let raw = self
-            .pending
-            .get(self.pending_pos..self.pending_pos + 4)
+        let end = cursor.checked_add(4).ok_or(PgSourceError::UnexpectedEof {
+            offset: field_offset,
+            reason: "field byte length",
+        })?;
+        let raw = input
+            .get(*cursor..end)
             .ok_or(PgSourceError::UnexpectedEof {
                 offset: field_offset,
                 reason: "field byte length",
             })?;
         let field_len = i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        self.advance_cursor(4)?;
+        self.advance_cursor(cursor, 4)?;
 
         if field_len == -1 {
             self.builders
@@ -658,33 +701,34 @@ impl PgCopyStreamDecoder {
         Ok(true)
     }
 
+    #[inline]
     fn step_field_payload(
         &mut self,
+        input: &[u8],
+        cursor: &mut usize,
         col_idx: usize,
         field_offset: usize,
         payload_len: usize,
         out: &mut Vec<RecordBatch>,
     ) -> PgResult<bool> {
-        if self.available() < payload_len {
+        if input.len().saturating_sub(*cursor) < payload_len {
             return Ok(false);
         }
-        let end =
-            self.pending_pos
-                .checked_add(payload_len)
-                .ok_or(PgSourceError::UnexpectedEof {
-                    offset: self.stream_offset,
-                    reason: "field length addition overflowed buffer bounds",
-                })?;
-        let payload =
-            self.pending
-                .get(self.pending_pos..end)
-                .ok_or(PgSourceError::UnexpectedEof {
-                    offset: self.stream_offset,
-                    reason: "truncated field payload",
-                })?;
+        let end = cursor
+            .checked_add(payload_len)
+            .ok_or(PgSourceError::UnexpectedEof {
+                offset: self.stream_offset,
+                reason: "field length addition overflowed buffer bounds",
+            })?;
+        let payload = input
+            .get(*cursor..end)
+            .ok_or(PgSourceError::UnexpectedEof {
+                offset: self.stream_offset,
+                reason: "truncated field payload",
+            })?;
         self.builders
             .append_value(col_idx, payload, self.total_rows, field_offset)?;
-        self.advance_cursor(payload_len)?;
+        self.advance_cursor(cursor, payload_len)?;
         self.advance_column(col_idx, out)?;
         Ok(true)
     }
@@ -3573,5 +3617,228 @@ mod tests {
             zero_capacity_buffer_capacities(&schema),
             "mixed schema finish() must leave zero trailing capacity"
         );
+    }
+
+    #[test]
+    fn borrowed_slice_decoding_leaves_pending_empty_and_unallocated_on_aligned_chunks() {
+        let schema = schema_from_specs(&[
+            ("id", LogicalType::Int64, false),
+            ("label", LogicalType::Utf8, false),
+        ]);
+        let row_count = 32usize;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(
+                    (0..i64::try_from(row_count).expect("i64")).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    (0..row_count)
+                        .map(|i| format!("aligned-row-{i:04}-{}", "x".repeat(48)))
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+
+        // Build wire bytes with a 64-byte header extension and record exact tuple boundaries.
+        let ext_len = 64usize;
+        let mut wire = Vec::new();
+        encode_copy_binary_header(&mut wire);
+        wire[15..19].copy_from_slice(&u32::try_from(ext_len).expect("u32").to_be_bytes());
+        wire.extend(std::iter::repeat_n(0x5Au8, ext_len));
+
+        let header_end = wire.len();
+        encode_copy_binary_tuples(&batch, &mut wire).expect("encode tuples");
+        let tuples_end = wire.len();
+        encode_copy_binary_trailer(&mut wire);
+
+        // 1. Single complete wire slice allocates zero capacity in `self.pending`.
+        let mut single_dec =
+            PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
+        let mut single_out = Vec::new();
+        single_dec
+            .push_chunk(&wire, &mut single_out)
+            .expect("push full");
+        assert_eq!(single_dec.pending_bytes(), 0);
+        assert_eq!(
+            single_dec.pending.capacity(),
+            0,
+            "complete wire chunk must not allocate self.pending"
+        );
+        if let Some(last) = single_dec.finish().expect("finish") {
+            single_out.push(last);
+        }
+        assert_eq!(single_out, vec![batch.clone()]);
+
+        // 2. Tuple-aligned chunks + split HeaderExtension leave `self.pending` empty and unallocated.
+        // Each tuple has identical wire size: 2 (ncols) + 4+8 (int64) + 4+65 (utf8) = 83 bytes.
+        let tuple_wire_len = (tuples_end - header_end) / row_count;
+        assert_eq!((tuples_end - header_end) % row_count, 0);
+
+        let mut aligned_dec =
+            PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
+        let mut aligned_out = Vec::new();
+        // Feed 19-byte header + first 20 bytes of extension, then remaining 44 bytes in two pieces.
+        for slice in [
+            &wire[..PGCOPY_HEADER_LEN + 20],
+            &wire[PGCOPY_HEADER_LEN + 20..PGCOPY_HEADER_LEN + 45],
+            &wire[PGCOPY_HEADER_LEN + 45..header_end],
+        ] {
+            aligned_dec
+                .push_chunk(slice, &mut aligned_out)
+                .expect("push header/ext");
+            assert_eq!(aligned_dec.pending_bytes(), 0);
+            assert_eq!(
+                aligned_dec.pending.capacity(),
+                0,
+                "HeaderExtension skipping must not allocate self.pending"
+            );
+        }
+        // Feed 4 tuples per chunk, then EOF trailer.
+        let group_bytes = tuple_wire_len * 4;
+        let mut pos = header_end;
+        while pos < tuples_end {
+            let end = (pos + group_bytes).min(tuples_end);
+            aligned_dec
+                .push_chunk(&wire[pos..end], &mut aligned_out)
+                .expect("push aligned tuples");
+            assert_eq!(aligned_dec.pending_bytes(), 0);
+            assert_eq!(
+                aligned_dec.pending.capacity(),
+                0,
+                "tuple-aligned chunks must not allocate self.pending"
+            );
+            pos = end;
+        }
+        aligned_dec
+            .push_chunk(&wire[tuples_end..], &mut aligned_out)
+            .expect("push trailer");
+        assert_eq!(aligned_dec.pending_bytes(), 0);
+        assert_eq!(aligned_dec.pending.capacity(), 0);
+        if let Some(last) = aligned_dec.finish().expect("finish") {
+            aligned_out.push(last);
+        }
+        assert_eq!(aligned_out, vec![batch]);
+    }
+
+    #[test]
+    fn boundary_carry_copies_only_incomplete_token_and_bounds_pending_bytes() {
+        let schema = schema_from_specs(&[
+            ("id", LogicalType::Int64, false),
+            ("payload", LogicalType::Utf8, false),
+        ]);
+        let row_count = 128usize;
+        let payload_str = "v".repeat(200);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(
+                    (0..i64::try_from(row_count).expect("i64")).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(vec![payload_str.as_str(); row_count])),
+            ],
+        )
+        .expect("batch");
+        let wire = encode_copy_binary_batch(&batch).expect("encode");
+
+        // 1. Multi-chunk decoding with fixed 4 KiB chunks keeps pending_bytes and pending.capacity
+        // strictly smaller than chunk_size (bounded by a single field payload, never the whole chunk).
+        let chunk_size = 4096usize;
+        assert!(wire.len() > chunk_size * 4);
+        let mut dec = PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
+        let mut out = Vec::new();
+        let mut max_pending = 0usize;
+        for chunk in wire.chunks(chunk_size) {
+            dec.push_chunk(chunk, &mut out).expect("push chunk");
+            assert!(
+                dec.pending_bytes() < chunk_size,
+                "pending_bytes ({}) must stay strictly smaller than chunk_size ({chunk_size})",
+                dec.pending_bytes()
+            );
+            assert!(
+                dec.pending.capacity() < chunk_size,
+                "pending capacity ({}) must stay strictly smaller than chunk_size ({chunk_size}); \
+                 unconditional chunk copying would allocate >= chunk_size",
+                dec.pending.capacity()
+            );
+            max_pending = max_pending.max(dec.pending_bytes());
+        }
+        assert!(
+            max_pending > 0 && max_pending < 200,
+            "expected non-zero boundary carry smaller than one 200B field, got {max_pending}"
+        );
+        if let Some(last) = dec.finish().expect("finish") {
+            out.push(last);
+        }
+        assert_eq!(out, vec![batch]);
+    }
+
+    #[test]
+    fn split_zero_len_field_and_large_carry_buffer_shrink_behave_cleanly() {
+        // 1. Splitting a 4-byte zero-length field across two chunks where chunk 2 ends right
+        // after the 4-byte length still completes the zero-length field eagerly.
+        let empty_schema = schema_from_specs(&[("s", LogicalType::Utf8, false)]);
+        let empty_batch = RecordBatch::try_new(
+            Arc::clone(&empty_schema),
+            vec![Arc::new(StringArray::from(vec![""]))],
+        )
+        .expect("empty str batch");
+        let empty_wire = encode_copy_binary_batch(&empty_batch).expect("encode empty");
+        // Layout: 19 header + 2 tuple header + 4 field length (0) + 2 EOF trailer.
+        let split_mid_len = PGCOPY_HEADER_LEN + 2 + 2;
+        let end_of_len = PGCOPY_HEADER_LEN + 2 + 4;
+        let mut zero_len_dec = PgCopyStreamDecoder::new(
+            &empty_schema,
+            CopyBinaryConfig {
+                max_rows: Some(1),
+                ..CopyBinaryConfig::default()
+            },
+        )
+        .expect("dec");
+        let mut zero_len_out = Vec::new();
+        zero_len_dec
+            .push_chunk(&empty_wire[..split_mid_len], &mut zero_len_out)
+            .expect("chunk 1");
+        assert_eq!(zero_len_dec.pending_bytes(), 2);
+        zero_len_dec
+            .push_chunk(&empty_wire[split_mid_len..end_of_len], &mut zero_len_out)
+            .expect("chunk 2");
+        assert_eq!(zero_len_dec.pending_bytes(), 0);
+        assert_eq!(zero_len_dec.total_rows(), 1);
+        assert!(zero_len_dec.is_stopped_at_max_rows());
+        let final_batch = zero_len_dec.finish().expect("finish").expect("batch");
+        assert_eq!(final_batch, empty_batch);
+
+        // 3. Large split field (>256 KiB) shrinks `self.pending` back to MAX_RETAINED_PENDING_CAPACITY.
+        let big_len = MAX_RETAINED_PENDING_CAPACITY * 4 + 4096;
+        let big_str = "b".repeat(big_len);
+        let big_batch = RecordBatch::try_new(
+            Arc::clone(&empty_schema),
+            vec![Arc::new(StringArray::from(vec![big_str.as_str()]))],
+        )
+        .expect("big batch");
+        let big_wire = encode_copy_binary_batch(&big_batch).expect("encode big");
+        let big_split = PGCOPY_HEADER_LEN + 2 + 4 + big_len - 1024;
+        let mut big_dec =
+            PgCopyStreamDecoder::new(&empty_schema, CopyBinaryConfig::default()).expect("dec");
+        let mut big_out = Vec::new();
+        big_dec
+            .push_chunk(&big_wire[..big_split], &mut big_out)
+            .expect("big chunk 1");
+        assert_eq!(big_dec.pending_bytes(), big_len - 1024);
+        big_dec
+            .push_chunk(&big_wire[big_split..], &mut big_out)
+            .expect("big chunk 2");
+        assert_eq!(big_dec.pending_bytes(), 0);
+        assert!(
+            big_dec.pending.capacity() <= MAX_RETAINED_PENDING_CAPACITY,
+            "carry buffer capacity ({}) must shrink to <= {MAX_RETAINED_PENDING_CAPACITY} after large token",
+            big_dec.pending.capacity()
+        );
+        if let Some(last) = big_dec.finish().expect("finish") {
+            big_out.push(last);
+        }
+        assert_eq!(big_out, vec![big_batch]);
     }
 }

@@ -1,6 +1,8 @@
-import { AlertCircle, RefreshCw } from 'lucide-react';
+import { AlertCircle, AlertTriangle, RefreshCw } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { OutlinedButton } from './FormControls';
+
+export type QueryErrorBannerTone = 'error' | 'warning';
 
 export interface QueryErrorBannerProps {
   /** Query error object from TanStack Query. */
@@ -13,15 +15,48 @@ export interface QueryErrorBannerProps {
   onRetry: () => void;
   /** True while the failed query is actively refetching. */
   isRetrying?: boolean;
+  /** Semantic severity tone. Defaults to `'error'` (rose); use `'warning'` (amber) for partial-failure alerts. */
+  tone?: QueryErrorBannerTone;
+  /** Renders a slimmer banner layout for inline partial-failure warnings. */
+  compact?: boolean;
   /** Optional extra class names for the outer container. */
   className?: string;
   /** Optional `data-testid` for targeted testing. */
   testId?: string;
 }
 
+const BANNER_TONE_STYLES: Record<
+  QueryErrorBannerTone,
+  {
+    container: string;
+    icon: string;
+    title: string;
+    detailWithTitle: string;
+    detailSolo: string;
+    buttonTone: 'danger' | 'warning';
+  }
+> = {
+  error: {
+    container: 'border-rose-200 bg-rose-50',
+    icon: 'text-rose-600',
+    title: 'text-rose-900',
+    detailWithTitle: 'text-rose-700',
+    detailSolo: 'text-rose-900',
+    buttonTone: 'danger',
+  },
+  warning: {
+    container: 'border-amber-300 bg-amber-50',
+    icon: 'text-amber-700',
+    title: 'text-amber-900',
+    detailWithTitle: 'text-amber-800',
+    detailSolo: 'text-amber-900',
+    buttonTone: 'warning',
+  },
+};
+
 /**
- * Shared inline query error recovery banner styled with Material 3 semantic error tokens and
- * `OutlinedButton` (WCAG 2.2 SC 1.4.11 >= 3:1 border contrast in light and dark themes).
+ * Shared inline query error recovery banner styled with Material 3 semantic error/warning tokens
+ * and `OutlinedButton` (WCAG 2.2 SC 1.4.11 >= 3:1 border contrast in light and dark themes).
  */
 export function QueryErrorBanner({
   error,
@@ -29,33 +64,51 @@ export function QueryErrorBanner({
   fallback = 'The server did not respond. Your session is still active.',
   onRetry,
   isRetrying = false,
+  tone = 'error',
+  compact = false,
   className,
   testId,
 }: QueryErrorBannerProps) {
   const detail = errorMessage(error, fallback);
+  const styles = BANNER_TONE_STYLES[tone];
+  const Icon = tone === 'warning' ? AlertTriangle : AlertCircle;
 
   return (
     <div
       role="alert"
       data-testid={testId}
-      className={`w-full rounded-lg border border-rose-200 bg-rose-50 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 ${className ?? ''}`}
+      className={`w-full rounded-lg border flex flex-wrap items-center justify-between gap-3 ${
+        compact ? 'px-3.5 py-2' : 'px-4 py-3.5'
+      } ${styles.container} ${className ?? ''}`}
     >
-      <div className="flex items-start gap-3 min-w-0 flex-1">
-        <AlertCircle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+      <div className={`flex items-start min-w-0 flex-1 ${compact ? 'gap-2' : 'gap-3'}`}>
+        <Icon className={`h-4 w-4 shrink-0 mt-0.5 ${styles.icon}`} aria-hidden="true" />
         <div className="min-w-0">
-          {title && <p className="text-[13px] font-semibold text-rose-900 leading-snug">{title}</p>}
+          {title && (
+            <p
+              className={`${compact ? 'text-xs' : 'text-[13px]'} font-semibold leading-snug ${styles.title}`}
+            >
+              {title}
+            </p>
+          )}
           <p
-            className={`${title ? 'text-xs text-rose-700 mt-0.5' : 'text-sm font-medium text-rose-900'} wrap-break-word`}
+            className={`${
+              title
+                ? `text-xs mt-0.5 ${styles.detailWithTitle}`
+                : `${compact ? 'text-xs' : 'text-sm'} font-medium ${styles.detailSolo}`
+            } wrap-break-word`}
           >
             {detail}
           </p>
         </div>
       </div>
       <OutlinedButton
-        tone="danger"
+        tone={styles.buttonTone}
         disabled={isRetrying}
         onClick={onRetry}
-        className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium shrink-0 transition-colors"
+        className={`inline-flex items-center gap-1.5 rounded-lg text-xs font-medium shrink-0 transition-colors ${
+          compact ? 'px-2.5 py-1' : 'px-3 py-1.5'
+        }`}
       >
         <RefreshCw
           className={`h-3.5 w-3.5 ${isRetrying ? 'animate-spin' : ''}`}

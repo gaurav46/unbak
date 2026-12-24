@@ -88,71 +88,73 @@
   --md-on-accent-container: #5b21b6;
 }
 
-:root[data-theme='dark'] {
-  color-scheme: dark;
+@media screen {
+  :root[data-theme='dark'] {
+    color-scheme: dark;
 
-  --md-primary: #82d5cc;
-  --md-on-primary: #003733;
-  --md-primary-hover: #9ef2e8;
-  --md-primary-container: #00504a;
-  --md-on-primary-container: #9ef2e8;
-  --md-primary-tint: #15302d;
-  --md-primary-tint-border: #275a54;
-  --md-primary-text: #9ef2e8;
-  --md-primary-strong-text: #cce8e3;
-  --md-primary-soft: #5fb5ab;
-  --md-secondary-container: #334b48;
-  --md-on-secondary-container: #cce8e3;
+    --md-primary: #82d5cc;
+    --md-on-primary: #003733;
+    --md-primary-hover: #9ef2e8;
+    --md-primary-container: #00504a;
+    --md-on-primary-container: #9ef2e8;
+    --md-primary-tint: #15302d;
+    --md-primary-tint-border: #275a54;
+    --md-primary-text: #9ef2e8;
+    --md-primary-strong-text: #cce8e3;
+    --md-primary-soft: #5fb5ab;
+    --md-secondary-container: #334b48;
+    --md-on-secondary-container: #cce8e3;
 
-  --md-surface: #0e1514;
-  --md-surface-container-lowest: #161d1c;
-  --md-surface-container-low: #1a2120;
-  --md-surface-container: #1f2625;
-  --md-surface-container-high: #252b2a;
-  --md-surface-container-highest: #303635;
-  --md-on-surface: #dde4e2;
-  --md-on-surface-variant: #bec9c6;
-  --md-muted: #a6b1ae;
-  --md-placeholder: #a6b1ae;
-  --md-outline: #899390;
-  --md-outline-variant: #3f4947;
-  --md-divider: #2c3433;
-  --md-scrim: #000000;
+    --md-surface: #0e1514;
+    --md-surface-container-lowest: #161d1c;
+    --md-surface-container-low: #1a2120;
+    --md-surface-container: #1f2625;
+    --md-surface-container-high: #252b2a;
+    --md-surface-container-highest: #303635;
+    --md-on-surface: #dde4e2;
+    --md-on-surface-variant: #bec9c6;
+    --md-muted: #a6b1ae;
+    --md-placeholder: #a6b1ae;
+    --md-outline: #899390;
+    --md-outline-variant: #3f4947;
+    --md-divider: #2c3433;
+    --md-scrim: #000000;
 
-  --md-success-tint: #12291f;
-  --md-success-container: #1a3a2b;
-  --md-success-border: #2a5a42;
-  --md-success: #8bd8ae;
-  --md-success-hover: #a6e8c2;
-  --md-on-success-container: #b5efcd;
+    --md-success-tint: #12291f;
+    --md-success-container: #1a3a2b;
+    --md-success-border: #2a5a42;
+    --md-success: #8bd8ae;
+    --md-success-hover: #a6e8c2;
+    --md-on-success-container: #b5efcd;
 
-  --md-warning-tint: #2a2112;
-  --md-warning-container: #3d2f12;
-  --md-warning-border: #5c4518;
-  --md-warning: #ffb95c;
-  --md-on-warning-container: #ffddb3;
+    --md-warning-tint: #2a2112;
+    --md-warning-container: #3d2f12;
+    --md-warning-border: #5c4518;
+    --md-warning: #ffb95c;
+    --md-on-warning-container: #ffddb3;
 
-  --md-error-tint: #2d1514;
-  --md-error-container: #4a1b1a;
-  --md-error-border: #6e2422;
-  --md-error-soft: #ff897d;
-  --md-error: #ffb4ab;
-  --md-error-hover: #ffdad6;
-  --md-error-text: #ffb4ab;
-  --md-on-error-container: #ffdad6;
+    --md-error-tint: #2d1514;
+    --md-error-container: #4a1b1a;
+    --md-error-border: #6e2422;
+    --md-error-soft: #ff897d;
+    --md-error: #ffb4ab;
+    --md-error-hover: #ffdad6;
+    --md-error-text: #ffb4ab;
+    --md-on-error-container: #ffdad6;
 
-  --md-tertiary-tint: #142231;
-  --md-tertiary-container: #1c3247;
-  --md-tertiary-border: #2d4960;
-  --md-tertiary: #8ec5f8;
-  --md-on-tertiary-container: #cce5ff;
+    --md-tertiary-tint: #142231;
+    --md-tertiary-container: #1c3247;
+    --md-tertiary-border: #2d4960;
+    --md-tertiary: #8ec5f8;
+    --md-on-tertiary-container: #cce5ff;
 
-  --md-accent-tint: #26183d;
-  --md-accent-container: #322050;
-  --md-accent-border: #5a3d8a;
-  --md-accent-soft: #9474db;
-  --md-accent: #c4b5fd;
-  --md-on-accent-container: #ddd6fe;
+    --md-accent-tint: #26183d;
+    --md-accent-container: #322050;
+    --md-accent-border: #5a3d8a;
+    --md-accent-soft: #9474db;
+    --md-accent: #c4b5fd;
+    --md-on-accent-container: #ddd6fe;
+  }
 }
 
 @theme inline {
@@ -329,6 +331,11 @@
   }
 }
 
+.dag-grid {
+  background-image: radial-gradient(var(--md-outline-variant) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
 /* 10-foot and 4K display ergonomics (Apple TV, large studio displays). */
 @media (min-width: 1920px) {
   :focus-visible {
@@ -380,6 +387,8 @@
   .print-lineage-section {
     border: 1px solid #cbd5e1 !important;
     box-shadow: none !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
 
   .print-compliance-section.print-compliance-failed {

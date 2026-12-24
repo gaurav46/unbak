@@ -29,8 +29,8 @@ pub use path::{
     MAX_RECURSIVE_DESCENT_SEGMENTS, XPath, XPathAxis, XPathNodeTest, XPathPredicate, XPathStep,
 };
 pub use predicate::{
-    CompareOp, CompiledInList, CompiledRegex, Literal, MAX_PREDICATE_BYTES, MAX_PREDICATE_DEPTH,
-    MAX_PREDICATE_TOKENS, MAX_RLIKE_REGEX_BYTES, PredicateExpr, RowPredicate,
+    BoundPredicate, CompareOp, CompiledInList, CompiledRegex, Literal, MAX_PREDICATE_BYTES,
+    MAX_PREDICATE_DEPTH, MAX_PREDICATE_TOKENS, MAX_RLIKE_REGEX_BYTES, PredicateExpr, RowPredicate,
 };
 pub use regex_mask::{
     MAX_REGEX_CAPTURE_GROUPS, MAX_REGEX_COMPILED_SIZE_BYTES, MAX_REGEX_PATTERN_BYTES,

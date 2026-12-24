@@ -63,3 +63,7 @@ harness = false
 [[bench]]
 name = "columnstore_rle_decode"
 harness = false
+
+[[bench]]
+name = "selective_uncompressed_cache"
+harness = false

@@ -36,6 +36,7 @@ async fn run_benchmark() {
             StartRunRequest {
                 snapshot_id: None,
                 partition_count: Some(1),
+                selected_tables: None,
             },
         )
         .await
@@ -104,6 +105,8 @@ async fn run_benchmark() {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 destination_targets: Vec::new(),
+                selected_tables: None,
+                policy_tables_total: None,
             })
             .expect("seed historical run");
     }
@@ -218,14 +221,19 @@ async fn run_high_history_benchmark() {
             StartRunRequest {
                 snapshot_id: None,
                 partition_count: Some(1),
+                selected_tables: None,
             },
         )
         .await
         .expect("start sample_run");
     let base_ts = Timestamp::now() + SignedDuration::from_secs(10);
 
+    let mut target_run_id = Uuid::nil();
     for run_idx in 0..TOTAL_RUNS {
         let hist_run_id = Uuid::new_v4();
+        if run_idx == WINDOW_START_IDX {
+            target_run_id = hist_run_id;
+        }
         let run_ts = base_ts + SignedDuration::from_secs(i64::from(run_idx));
         let status = if run_idx % 4 == 0 {
             RunStatus::Failed
@@ -259,6 +267,8 @@ async fn run_high_history_benchmark() {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 destination_targets: Vec::new(),
+                selected_tables: None,
+                policy_tables_total: None,
             })
             .expect("seed high-history run");
     }
@@ -266,6 +276,7 @@ async fn run_high_history_benchmark() {
     let window_from = base_ts + SignedDuration::from_secs(i64::from(WINDOW_START_IDX));
     let window_to =
         base_ts + SignedDuration::from_secs(i64::from(WINDOW_START_IDX + WINDOW_LEN - 1));
+    let exact_uuid_query = format!("run-{target_run_id}");
 
     // Warmup
     let warm = store
@@ -298,6 +309,45 @@ async fn run_high_history_benchmark() {
         assert_eq!(page.total, u64::from(TOTAL_RUNS) + 1);
     }
     let unfiltered_elapsed = t_unfiltered.elapsed();
+
+    let t_status_only = Instant::now();
+    for _ in 0..iterations {
+        let page = black_box(
+            store
+                .list_runs(RunListParams {
+                    status: Some(RunStatus::Failed),
+                    limit: Some(50),
+                    offset: Some(0),
+                    include_partitions: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .expect("high-history status-only"),
+        );
+        assert_eq!(page.runs.len(), 50);
+        assert_eq!(page.total, u64::from(TOTAL_RUNS / 4));
+    }
+    let status_only_elapsed = t_status_only.elapsed();
+
+    let t_exact_uuid = Instant::now();
+    for _ in 0..iterations {
+        let page = black_box(
+            store
+                .list_runs(RunListParams {
+                    q: Some(exact_uuid_query.clone()),
+                    limit: Some(50),
+                    offset: Some(0),
+                    include_partitions: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .expect("high-history exact-uuid"),
+        );
+        assert_eq!(page.runs.len(), 1);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.runs[0].id, target_run_id);
+    }
+    let exact_uuid_elapsed = t_exact_uuid.elapsed();
 
     let t_window = Instant::now();
     for _ in 0..iterations {
@@ -341,8 +391,10 @@ async fn run_high_history_benchmark() {
     let status_window_elapsed = t_status_window.elapsed();
 
     println!(
-        "list_runs_high_history ({TOTAL_RUNS} runs, include_partitions=false, limit=50, {iterations} iters): unfiltered_avg={:.4}ms, narrow_window_avg={:.4}ms, status_and_window_avg={:.4}ms",
+        "list_runs_high_history ({TOTAL_RUNS} runs, include_partitions=false, limit=50, {iterations} iters): unfiltered_avg={:.4}ms, status_only_avg={:.4}ms, exact_uuid_avg={:.4}ms, narrow_window_avg={:.4}ms, status_and_window_avg={:.4}ms",
         unfiltered_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
+        status_only_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
+        exact_uuid_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
         window_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
         status_window_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
     );

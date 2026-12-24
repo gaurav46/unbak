@@ -13,6 +13,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
   Check,
   ChevronDown,
   ChevronRight,
@@ -40,7 +41,9 @@ import {
   X,
 } from 'lucide-react';
 import { apiCall, errorMessage } from '../api/client';
+import { PipelineSyncStatusPanel } from '../components/PipelineSyncStatusPanel';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
+import { VirtualizedList } from '../components/VirtualizedList';
 import {
   isRunActive,
   useAbortRun,
@@ -61,6 +64,7 @@ import {
   useRunLineage,
   useRunLogs,
   useRuns,
+  useSiblingPolicyTables,
   useSinks,
   useSnapshots,
   useStartRun,
@@ -339,7 +343,10 @@ export function PipelinesRunsScreen({
     () => new Set(),
   );
   const [cloneSource, setCloneSource] = useState<Pipeline | null>(null);
-  const [runOptionsPipeline, setRunOptionsPipeline] = useState<Pipeline | null>(null);
+  const [runOptionsTarget, setRunOptionsTarget] = useState<{
+    pipeline: Pipeline;
+    initialSelectedTables?: readonly string[];
+  } | null>(null);
   const [pendingBulkAction, setPendingBulkAction] = useState<'pause' | 'resume' | null>(null);
   const [bulkScheduleResult, setBulkScheduleResult] = useState<{
     action: 'pause' | 'resume';
@@ -441,6 +448,11 @@ export function PipelinesRunsScreen({
     () => new Set(),
   );
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
+  const [expandedStatusPipelineIds, setExpandedStatusPipelineIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const runDetailRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollToRunDetailRef = useRef(false);
   const [localPipelineFilter, setLocalPipelineFilter] = useState(routePipelineId ?? '');
   const pipelineFilter = onSelectPipeline ? (routePipelineId ?? '') : localPipelineFilter;
   const [runsOffset, setRunsOffset] = useState(0);
@@ -584,6 +596,18 @@ export function PipelinesRunsScreen({
       ? effectiveSelectedRunId
       : (visibleRuns[0]?.id ?? null));
 
+  useEffect(() => {
+    if (
+      pendingScrollToRunDetailRef.current &&
+      activeRunId &&
+      runDetailRef.current &&
+      typeof runDetailRef.current.scrollIntoView === 'function'
+    ) {
+      pendingScrollToRunDetailRef.current = false;
+      runDetailRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [activeRunId]);
+
   const nameOf = (list: { id: string; name: string }[], id: string) =>
     list.find((x) => x.id === id)?.name ?? id.slice(-8);
 
@@ -601,7 +625,7 @@ export function PipelinesRunsScreen({
         setDeleteTarget(null);
         setDeleteError(null);
         setEditingPipelineId((current) => (current === targetId ? null : current));
-        setRunOptionsPipeline((current) => (current?.id === targetId ? null : current));
+        setRunOptionsTarget((current) => (current?.pipeline.id === targetId ? null : current));
         setSelectedPipelineIds((prev) => {
           if (!prev.has(targetId)) return prev;
           const next = new Set(prev);
@@ -637,6 +661,27 @@ export function PipelinesRunsScreen({
     setLookupFeedback(null);
     setPendingLookupSubmit(false);
     selectRun(runId);
+  };
+
+  const selectRunFromSummary = (runId: string) => {
+    pendingScrollToRunDetailRef.current = true;
+    selectNewRun(runId);
+    if (runDetailRef.current && typeof runDetailRef.current.scrollIntoView === 'function') {
+      pendingScrollToRunDetailRef.current = false;
+      runDetailRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
+
+  const togglePipelineStatusPanel = (pipelineId: string) => {
+    setExpandedStatusPipelineIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(pipelineId)) {
+        next.delete(pipelineId);
+      } else {
+        next.add(pipelineId);
+      }
+      return next;
+    });
   };
 
   const handleLookupSubmit = (e: SubmitEvent<HTMLFormElement>) => {
@@ -1229,6 +1274,8 @@ export function PipelinesRunsScreen({
               const isEditing = editingPipelineId === pipe.id;
               const isTogglingSchedule = pendingScheduleIds.has(pipe.id);
               const isEditingSchedule = editingScheduleId === pipe.id;
+              const isStatusExpanded = expandedStatusPipelineIds.has(pipe.id);
+              const statusPanelId = `pipeline-status-panel-${pipe.id}`;
               const isAutoPaused = Boolean(pipe.auto_disabled_at);
               const showWarningStreak =
                 !isAutoPaused &&
@@ -1281,6 +1328,8 @@ export function PipelinesRunsScreen({
                       }) => (
                         <div
                           className={`rounded-xl border bg-white p-4 sm:p-5 shadow-xs space-y-3 ${
+                            isStatusExpanded ? 'lg:col-span-2' : ''
+                          } ${
                             isSelected
                               ? 'border-indigo-500 ring-1 ring-indigo-500/30'
                               : 'border-slate-200'
@@ -1430,26 +1479,11 @@ export function PipelinesRunsScreen({
                                   )}
                                 </div>
                                 {pipe.pending_freshness_discovery_job_id && (
-                                  <div
-                                    role="status"
-                                    data-testid={`pipeline-freshness-banner-${pipe.id}`}
-                                    className="mt-1.5 flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50/90 px-3 py-2 text-xs text-slate-700"
-                                  >
-                                    <Info
-                                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500"
-                                      aria-hidden="true"
-                                    />
-                                    <span>
-                                      Pre-run freshness check queued (
-                                      {formatSnapshotAge(pipe.pending_freshness_snapshot_at)}, limit{' '}
-                                      {formatFreshnessLimitCompact(
-                                        pipe.pre_run_freshness_limit_secs,
-                                      )}
-                                      ). Run will start once{' '}
-                                      <code className="font-mono font-semibold">unbak-worker</code>{' '}
-                                      completes scan.
-                                    </span>
-                                  </div>
+                                  <PendingFreshnessBanner
+                                    pipelineId={pipe.id}
+                                    snapshotAt={pipe.pending_freshness_snapshot_at}
+                                    limitSecs={pipe.pre_run_freshness_limit_secs}
+                                  />
                                 )}
                               </div>
                             </div>
@@ -1536,13 +1570,28 @@ export function PipelinesRunsScreen({
                               }
                               onClick={() => {
                                 setActionError(null);
-                                setRunOptionsPipeline(pipe);
+                                setRunOptionsTarget({ pipeline: pipe });
                               }}
                               aria-label={`Run with options ${pipe.name}`}
                               className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
                             >
                               <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
                               Run with Options
+                            </OutlinedButton>
+                            <OutlinedButton
+                              aria-expanded={isStatusExpanded}
+                              aria-controls={isStatusExpanded ? statusPanelId : undefined}
+                              aria-label={`Status & History for ${pipe.name}`}
+                              data-testid={`pipeline-status-toggle-${pipe.id}`}
+                              onClick={() => togglePipelineStatusPanel(pipe.id)}
+                              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold ${
+                                isStatusExpanded
+                                  ? 'border-indigo-600 bg-indigo-50 text-indigo-700'
+                                  : ''
+                              }`}
+                            >
+                              <BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />
+                              Status &amp; History
                             </OutlinedButton>
                             {canCreate && pipe.schedule_cron && (
                               <>
@@ -1626,6 +1675,16 @@ export function PipelinesRunsScreen({
                                 key={pipe.id}
                                 pipeline={pipe}
                                 onClose={() => setEditingScheduleId(null)}
+                              />
+                            </div>
+                          )}
+                          {isStatusExpanded && (
+                            <div id={statusPanelId}>
+                              <PipelineSyncStatusPanel
+                                pipelineId={pipe.id}
+                                pipelineName={pipe.name}
+                                selectedRunId={activeRunId}
+                                onSelectRun={selectRunFromSummary}
                               />
                             </div>
                           )}
@@ -1966,7 +2025,26 @@ export function PipelinesRunsScreen({
                             </div>
                           </td>
                           <td className="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">
-                            {pipelineNameForRun(run)}
+                            <div className="inline-flex items-center gap-2">
+                              <span>{pipelineNameForRun(run)}</span>
+                              {(() => {
+                                const scopeLabel = formatRunTableScope(run);
+                                if (!scopeLabel) return null;
+                                return (
+                                  <span
+                                    data-testid={`run-scope-badge-${run.id}`}
+                                    title={
+                                      run.selected_tables?.length
+                                        ? `Selective run: ${run.selected_tables.join(', ')}`
+                                        : undefined
+                                    }
+                                    className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-sans text-[11px] font-medium text-indigo-800"
+                                  >
+                                    {scopeLabel}
+                                  </span>
+                                );
+                              })()}
+                            </div>
                           </td>
                           <td className="px-4 py-2.5 whitespace-nowrap">
                             <RunStatusBadge status={run.status} />
@@ -2025,17 +2103,23 @@ export function PipelinesRunsScreen({
         )}
 
         {activeRunId && (
-          <RunDetail
-            key={activeRunId}
-            runId={activeRunId}
-            canExecute={canStart}
-            onRunStarted={selectNewRun}
-            copiedId={copiedId}
-            onCopyValue={(value) => {
-              void copy(value);
-            }}
-            onCopyId={copyRunId}
-          />
+          <div ref={runDetailRef} data-testid="run-detail-container">
+            <RunDetail
+              key={activeRunId}
+              runId={activeRunId}
+              pipelines={pipelines}
+              canExecute={canStart}
+              onRunStarted={selectNewRun}
+              onRefreshTable={(pipeline, tableKey) => {
+                setRunOptionsTarget({ pipeline, initialSelectedTables: [tableKey] });
+              }}
+              copiedId={copiedId}
+              onCopyValue={(value) => {
+                void copy(value);
+              }}
+              onCopyId={copyRunId}
+            />
+          </div>
         )}
       </section>
 
@@ -2074,14 +2158,21 @@ export function PipelinesRunsScreen({
       />
 
       <RunOptionsModal
-        key={runOptionsPipeline ? `run-options-${runOptionsPipeline.id}` : 'run-options-closed'}
-        pipeline={runOptionsPipeline}
-        isSubmitting={runOptionsPipeline !== null && pendingStartIds.has(runOptionsPipeline.id)}
-        onClose={() => setRunOptionsPipeline(null)}
+        key={
+          runOptionsTarget
+            ? `run-options-${runOptionsTarget.pipeline.id}-${runOptionsTarget.initialSelectedTables?.join(',') ?? 'all'}`
+            : 'run-options-closed'
+        }
+        pipeline={runOptionsTarget?.pipeline ?? null}
+        initialSelectedTables={runOptionsTarget?.initialSelectedTables}
+        isSubmitting={
+          runOptionsTarget !== null && pendingStartIds.has(runOptionsTarget.pipeline.id)
+        }
+        onClose={() => setRunOptionsTarget(null)}
         onSubmit={(pipeline, body, onError) => {
           handleStart(pipeline, body, {
             onSuccess: () => {
-              setRunOptionsPipeline(null);
+              setRunOptionsTarget(null);
             },
             onError,
           });
@@ -2124,33 +2215,128 @@ function validatePartitionCountInput(raw: string): {
   return { valid: true, value: parsed };
 }
 
+function formatQualifiedTableName(schemaName: string, tableName: string): string {
+  return schemaName ? `${schemaName}.${tableName}` : tableName;
+}
+
+function formatRunTableScope(run: Run): string | null {
+  const selected = run.selected_tables;
+  if (!selected || selected.length === 0) return null;
+  const total = run.policy_tables_total;
+  if (typeof total === 'number' && total > 0) {
+    if (selected.length >= total) return null;
+    return `${selected.length} of ${total} tables`;
+  }
+  return `${selected.length} ${selected.length === 1 ? 'table' : 'tables'}`;
+}
+
 function RunOptionsModal({
   pipeline,
+  initialSelectedTables,
   isSubmitting,
   onClose,
   onSubmit,
 }: {
   pipeline: Pipeline | null;
+  initialSelectedTables?: readonly string[];
   isSubmitting: boolean;
   onClose: () => void;
   onSubmit: (pipeline: Pipeline, body: StartRunRequest, onError: (message: string) => void) => void;
 }) {
   const snapshotsQuery = useSnapshots(pipeline?.connection_id ?? null);
   const snapshots = snapshotsQuery.data ?? [];
+  const policyVersionQuery = usePolicyVersion(
+    pipeline?.policy_id ?? null,
+    pipeline?.policy_version ?? null,
+  );
+  const policyVersionData = policyVersionQuery.data;
 
   const [snapshotId, setSnapshotId] = useState('');
   const [partitionCount, setPartitionCount] = useState(String(DEFAULT_PARTITION_COUNT));
+  const [tableSearch, setTableSearch] = useState('');
+  const [selectedTablesOverride, setSelectedTablesOverride] = useState<ReadonlySet<string> | null>(
+    () => (initialSelectedTables ? new Set(initialSelectedTables) : null),
+  );
   const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const policyVersionTables = policyVersionData?.version.definition.tables;
+  const policyTableNames = useMemo(
+    () =>
+      (policyVersionTables ?? []).map((t) => formatQualifiedTableName(t.schema_name, t.table_name)),
+    [policyVersionTables],
+  );
+
+  const effectiveSelectedTables = useMemo(() => {
+    if (selectedTablesOverride === null) {
+      return new Set(policyTableNames);
+    }
+    if (policyTableNames.length === 0) {
+      return new Set(selectedTablesOverride);
+    }
+    const allowed = new Set(policyTableNames);
+    const next = new Set<string>();
+    for (const table of selectedTablesOverride) {
+      if (allowed.has(table)) {
+        next.add(table);
+      }
+    }
+    return next;
+  }, [selectedTablesOverride, policyTableNames]);
+
+  const normalizedSearch = tableSearch.trim().toLowerCase();
+  const filteredTables = useMemo(() => {
+    if (!normalizedSearch) return policyTableNames;
+    return policyTableNames.filter((name) => name.toLowerCase().includes(normalizedSearch));
+  }, [policyTableNames, normalizedSearch]);
 
   if (!pipeline) return null;
 
   const partitionValidation = validatePartitionCountInput(partitionCount);
   const hasSnapshots = snapshots.length > 0;
   const snapshotSelectDisabled = snapshotsQuery.isLoading || !hasSnapshots;
+  const totalTableCount = policyTableNames.length;
+  const selectedCount = effectiveSelectedTables.size;
+  const hasLoadedTables = !policyVersionQuery.isLoading && totalTableCount > 0;
+  const noTablesSelected = hasLoadedTables && selectedCount === 0;
+  const isStrictSubset = hasLoadedTables && selectedCount > 0 && selectedCount < totalTableCount;
+  const effectivePartitionCount =
+    partitionValidation.valid && partitionValidation.value !== undefined
+      ? partitionValidation.value
+      : DEFAULT_PARTITION_COUNT;
+  const plannedPartitionsTotal = selectedCount * effectivePartitionCount;
+  const submitDisabled =
+    !partitionValidation.valid ||
+    noTablesSelected ||
+    (policyVersionQuery.isLoading && Boolean(initialSelectedTables?.length));
+
+  const toggleTable = (tableName: string) => {
+    const next = new Set(effectiveSelectedTables);
+    if (next.has(tableName)) {
+      next.delete(tableName);
+    } else {
+      next.add(tableName);
+    }
+    setSelectedTablesOverride(next);
+    setSubmitError(null);
+  };
+
+  const handleSelectAll = () => {
+    const next = new Set(effectiveSelectedTables);
+    for (const tableName of filteredTables) {
+      next.add(tableName);
+    }
+    setSelectedTablesOverride(next);
+    setSubmitError(null);
+  };
+
+  const handleClearSelection = () => {
+    setSelectedTablesOverride(new Set());
+    setSubmitError(null);
+  };
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!partitionValidation.valid || isSubmitting) return;
+    if (submitDisabled || isSubmitting) return;
     setSubmitError(null);
 
     const body: StartRunRequest = {};
@@ -2163,6 +2349,9 @@ function RunOptionsModal({
     ) {
       body.partition_count = partitionValidation.value;
     }
+    if (isStrictSubset) {
+      body.selected_tables = policyTableNames.filter((name) => effectiveSelectedTables.has(name));
+    }
 
     onSubmit(pipeline, body, setSubmitError);
   };
@@ -2173,7 +2362,7 @@ function RunOptionsModal({
       onClose={onClose}
       labelledBy="run-options-title"
       preventClose={isSubmitting}
-      className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl"
+      className="w-full max-w-[540px] rounded-xl border border-slate-200 bg-white shadow-xl"
     >
       <form noValidate onSubmit={handleSubmit} className="p-5 space-y-4 text-xs">
         <div className="flex items-start justify-between gap-3">
@@ -2197,7 +2386,7 @@ function RunOptionsModal({
           </button>
         </div>
 
-        <div className="space-y-3">
+        <div className="space-y-3.5">
           <div className="space-y-1.5">
             <label htmlFor="run-options-snapshot" className="block font-medium text-slate-700">
               Source snapshot
@@ -2288,6 +2477,136 @@ function RunOptionsModal({
               </p>
             )}
           </div>
+
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-slate-700">Tables to process</span>
+              {hasLoadedTables && (
+                <div className="flex items-center gap-2 text-[11px]">
+                  <span
+                    data-testid="run-options-table-count"
+                    className="text-slate-600 tabular-nums"
+                  >
+                    {selectedCount} of {totalTableCount}{' '}
+                    {totalTableCount === 1 ? 'table' : 'tables'} selected
+                  </span>
+                  <span className="text-slate-300" aria-hidden="true">
+                    ·
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isSubmitting || filteredTables.length === 0}
+                    onClick={handleSelectAll}
+                    className="font-semibold text-indigo-700 hover:underline disabled:opacity-50"
+                  >
+                    Select all
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSubmitting || selectedCount === 0}
+                    onClick={handleClearSelection}
+                    className="font-semibold text-indigo-700 hover:underline disabled:opacity-50"
+                  >
+                    Clear
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {policyVersionQuery.isLoading && (
+              <p className="text-[11px] text-slate-500">Loading policy tables…</p>
+            )}
+
+            {policyVersionQuery.isError && (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900"
+              >
+                <span>
+                  Unable to load policy tables: {errorMessage(policyVersionQuery.error)}. You can
+                  still start a full-pipeline run.
+                </span>
+                <OutlinedButton
+                  type="button"
+                  disabled={policyVersionQuery.isFetching || isSubmitting}
+                  onClick={() => void policyVersionQuery.refetch()}
+                  className="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+                >
+                  Retry
+                </OutlinedButton>
+              </div>
+            )}
+
+            {hasLoadedTables && (
+              <>
+                <div className="relative">
+                  <Search
+                    className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                    aria-hidden="true"
+                  />
+                  <TextInput
+                    id="run-options-table-filter"
+                    type="text"
+                    aria-label="Filter tables by schema or name"
+                    placeholder="Filter tables by schema or name..."
+                    value={tableSearch}
+                    disabled={isSubmitting}
+                    onChange={(e) => setTableSearch(e.target.value)}
+                    className="w-full rounded-md pl-8 pr-2.5 py-1.5"
+                  />
+                </div>
+
+                <div
+                  role="group"
+                  aria-label="Policy tables checklist"
+                  className="max-h-[212px] overflow-y-auto divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white"
+                >
+                  {filteredTables.length === 0 ? (
+                    <p className="px-3 py-4 text-center text-[11px] text-slate-500">
+                      No tables match “{tableSearch.trim()}”.
+                    </p>
+                  ) : (
+                    filteredTables.map((tableName) => {
+                      const isChecked = effectiveSelectedTables.has(tableName);
+                      return (
+                        <label
+                          key={tableName}
+                          className={`flex items-center justify-between gap-3 px-3 py-2 cursor-pointer transition-colors ${
+                            isChecked ? 'bg-indigo-50/70 hover:bg-indigo-50' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              disabled={isSubmitting}
+                              onChange={() => toggleTable(tableName)}
+                              className="h-4 w-4 rounded border-outline text-indigo-600 focus:ring-indigo-600"
+                            />
+                            <span className="font-mono text-xs text-slate-900 truncate">
+                              {tableName}
+                            </span>
+                          </span>
+                          {isChecked && (
+                            <span className="shrink-0 text-[11px] font-medium text-indigo-700 tabular-nums">
+                              {effectivePartitionCount}{' '}
+                              {effectivePartitionCount === 1 ? 'partition' : 'partitions'}
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+
+                {noTablesSelected && (
+                  <p role="alert" className="text-[11px] text-rose-700">
+                    Select at least one table to start a run.
+                  </p>
+                )}
+              </>
+            )}
+          </div>
         </div>
 
         {submitError && (
@@ -2299,25 +2618,37 @@ function RunOptionsModal({
           </div>
         )}
 
-        <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
-          <OutlinedButton
-            type="button"
-            disabled={isSubmitting}
-            onClick={onClose}
-            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2.5 border-t border-slate-200">
+          <span
+            data-testid="run-options-planned-summary"
+            className="text-[11px] text-slate-600 tabular-nums"
           >
-            Cancel
-          </OutlinedButton>
-          <ActionButton
-            type="submit"
-            disabled={!partitionValidation.valid}
-            pending={isSubmitting}
-            pendingLabel="Starting…"
-            icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
-            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-          >
-            Start Run
-          </ActionButton>
+            {hasLoadedTables
+              ? selectedCount > 0
+                ? `${plannedPartitionsTotal} ${plannedPartitionsTotal === 1 ? 'partition' : 'partitions'} planned across ${selectedCount} ${selectedCount === 1 ? 'table' : 'tables'}`
+                : '0 partitions planned'
+              : ''}
+          </span>
+          <div className="flex items-center gap-2">
+            <OutlinedButton
+              type="button"
+              disabled={isSubmitting}
+              onClick={onClose}
+              className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+            >
+              Cancel
+            </OutlinedButton>
+            <ActionButton
+              type="submit"
+              disabled={submitDisabled}
+              pending={isSubmitting}
+              pendingLabel="Starting…"
+              icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
+              className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+            >
+              {isStrictSubset ? 'Start Selective Run' : 'Start Run'}
+            </ActionButton>
+          </div>
         </div>
       </form>
     </ModalDialog>
@@ -2598,6 +2929,7 @@ function ClonePipelineModal({
   const effectiveSinkId = selectedPolicy?.sink_id ?? source?.sink_id ?? null;
   const selectedSink = sinks.find((s) => s.id === effectiveSinkId) ?? null;
   const policyVersionQuery = usePolicyVersion(policyId || null, effectiveVersion);
+  const siblingPolicyTables = useSiblingPolicyTables(effectiveSinkId, allPipelines);
   const policyTables: SourceTableRef[] = useMemo(
     () =>
       (policyVersionQuery.data?.version.definition.tables ?? []).map((t) => ({
@@ -2606,13 +2938,20 @@ function ClonePipelineModal({
       })),
     [policyVersionQuery.data],
   );
+  const activePolicyTablesLoaded = Boolean(policyVersionQuery.data) && !policyVersionQuery.error;
   const policyTablesByKey = useMemo(() => {
-    const map = new Map<string, readonly SourceTableRef[]>();
-    if (policyId && effectiveVersion !== null) {
+    const map = new Map(siblingPolicyTables.policyTablesByKey);
+    if (policyId && effectiveVersion !== null && activePolicyTablesLoaded) {
       map.set(`${policyId}:${effectiveVersion}`, policyTables);
     }
     return map;
-  }, [policyId, effectiveVersion, policyTables]);
+  }, [
+    siblingPolicyTables.policyTablesByKey,
+    policyId,
+    effectiveVersion,
+    activePolicyTablesLoaded,
+    policyTables,
+  ]);
   const namingValidation = useMemo(
     () =>
       validateDestinationNamingDraft(
@@ -2888,16 +3227,6 @@ function ClonePipelineModal({
         </label>
 
         <div className="sm:col-span-2">
-          <PreRunFreshnessFields
-            idPrefix="clone-pipeline"
-            enabled={preRunFreshnessEnabled}
-            limitSecs={preRunFreshnessLimitSecs}
-            onEnabledChange={setPreRunFreshnessEnabled}
-            onLimitSecsChange={setPreRunFreshnessLimitSecs}
-          />
-        </div>
-
-        <div className="sm:col-span-2">
           <ScheduleEditorFields
             cronFieldId="clone-pipeline-schedule-cron"
             mode={scheduleMode}
@@ -2921,6 +3250,17 @@ function ClonePipelineModal({
         </div>
 
         <div className="sm:col-span-2">
+          <PreRunFreshnessFields
+            idPrefix="clone-pipeline"
+            isScheduled={scheduleMode !== 'manual'}
+            enabled={preRunFreshnessEnabled}
+            limitSecs={preRunFreshnessLimitSecs}
+            onEnabledChange={setPreRunFreshnessEnabled}
+            onLimitSecsChange={setPreRunFreshnessLimitSecs}
+          />
+        </div>
+
+        <div className="sm:col-span-2">
           <DestinationNamingSection
             idPrefix="clone-pipeline"
             sink={selectedSink}
@@ -2932,6 +3272,19 @@ function ClonePipelineModal({
             }}
             otherPipelines={allPipelines}
             policyTablesByKey={policyTablesByKey}
+            isTablesLoading={
+              Boolean(policyId) &&
+              (approvedVersionsQuery.isLoading ||
+                (effectiveVersion !== null && policyVersionQuery.isLoading))
+            }
+            tablesError={policyVersionQuery.error}
+            isSiblingTablesLoading={siblingPolicyTables.isLoading}
+            siblingTablesError={siblingPolicyTables.error}
+            onRetry={() => {
+              if (policyVersionQuery.error) void policyVersionQuery.refetch();
+              if (siblingPolicyTables.hasError) void siblingPolicyTables.refetchFailed();
+            }}
+            isRetrying={policyVersionQuery.isFetching || siblingPolicyTables.isFetching}
             disabled={clonePipeline.isPending}
           />
         </div>
@@ -3001,6 +3354,9 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
 
   const selectedSink = sinks.find((s) => s.id === pipeline.sink_id) ?? null;
   const policyVersionQuery = usePolicyVersion(pipeline.policy_id, policyVersion);
+  const siblingPolicyTables = useSiblingPolicyTables(pipeline.sink_id, allPipelines, {
+    excludePipelineId: pipeline.id,
+  });
   const policyTables: SourceTableRef[] = useMemo(
     () =>
       (policyVersionQuery.data?.version.definition.tables ?? []).map((t) => ({
@@ -3009,11 +3365,20 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
       })),
     [policyVersionQuery.data],
   );
+  const activePolicyTablesLoaded = Boolean(policyVersionQuery.data) && !policyVersionQuery.error;
   const policyTablesByKey = useMemo(() => {
-    const map = new Map<string, readonly SourceTableRef[]>();
-    map.set(`${pipeline.policy_id}:${policyVersion}`, policyTables);
+    const map = new Map(siblingPolicyTables.policyTablesByKey);
+    if (activePolicyTablesLoaded) {
+      map.set(`${pipeline.policy_id}:${policyVersion}`, policyTables);
+    }
     return map;
-  }, [pipeline.policy_id, policyVersion, policyTables]);
+  }, [
+    siblingPolicyTables.policyTablesByKey,
+    pipeline.policy_id,
+    policyVersion,
+    activePolicyTablesLoaded,
+    policyTables,
+  ]);
   const namingValidation = useMemo(
     () =>
       validateDestinationNamingDraft(
@@ -3176,15 +3541,6 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
           <p className="mt-1 text-[11px] text-slate-500">Applies to future runs.</p>
         </div>
         <div className="sm:col-span-2">
-          <PreRunFreshnessFields
-            idPrefix={`edit-pipeline-${pipeline.id}`}
-            enabled={preRunFreshnessEnabled}
-            limitSecs={preRunFreshnessLimitSecs}
-            onEnabledChange={setPreRunFreshnessEnabled}
-            onLimitSecsChange={setPreRunFreshnessLimitSecs}
-          />
-        </div>
-        <div className="sm:col-span-2">
           <ScheduleEditorFields
             cronFieldId={`edit-pipeline-schedule-cron-${pipeline.id}`}
             mode={scheduleMode}
@@ -3205,6 +3561,16 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
           />
         </div>
         <div className="sm:col-span-2">
+          <PreRunFreshnessFields
+            idPrefix={`edit-pipeline-${pipeline.id}`}
+            isScheduled={scheduleMode !== 'manual'}
+            enabled={preRunFreshnessEnabled}
+            limitSecs={preRunFreshnessLimitSecs}
+            onEnabledChange={setPreRunFreshnessEnabled}
+            onLimitSecsChange={setPreRunFreshnessLimitSecs}
+          />
+        </div>
+        <div className="sm:col-span-2">
           <DestinationNamingSection
             idPrefix={`edit-pipeline-${pipeline.id}`}
             sink={selectedSink}
@@ -3217,6 +3583,15 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
             otherPipelines={allPipelines}
             policyTablesByKey={policyTablesByKey}
             currentPipelineId={pipeline.id}
+            isTablesLoading={policyVersionQuery.isLoading}
+            tablesError={policyVersionQuery.error}
+            isSiblingTablesLoading={siblingPolicyTables.isLoading}
+            siblingTablesError={siblingPolicyTables.error}
+            onRetry={() => {
+              if (policyVersionQuery.error) void policyVersionQuery.refetch();
+              if (siblingPolicyTables.hasError) void siblingPolicyTables.refetchFailed();
+            }}
+            isRetrying={policyVersionQuery.isFetching || siblingPolicyTables.isFetching}
             disabled={update.isPending}
           />
         </div>
@@ -3774,6 +4149,8 @@ function CreatePipelineForm({
       ? selectedVersion
       : (approvedVersions[0]?.version ?? null);
   const policyVersionQuery = usePolicyVersion(policy?.id ?? null, effectiveVersion);
+  const selectedSinkId = selectedSink?.id ?? null;
+  const siblingPolicyTables = useSiblingPolicyTables(selectedSinkId, allPipelines);
   const policyTables: SourceTableRef[] = useMemo(
     () =>
       (policyVersionQuery.data?.version.definition.tables ?? []).map((t) => ({
@@ -3783,13 +4160,20 @@ function CreatePipelineForm({
     [policyVersionQuery.data],
   );
   const activePolicyId = policy?.id ?? null;
+  const activePolicyTablesLoaded = Boolean(policyVersionQuery.data) && !policyVersionQuery.error;
   const policyTablesByKey = useMemo(() => {
-    const map = new Map<string, readonly SourceTableRef[]>();
-    if (activePolicyId && effectiveVersion !== null) {
+    const map = new Map(siblingPolicyTables.policyTablesByKey);
+    if (activePolicyId && effectiveVersion !== null && activePolicyTablesLoaded) {
       map.set(`${activePolicyId}:${effectiveVersion}`, policyTables);
     }
     return map;
-  }, [activePolicyId, effectiveVersion, policyTables]);
+  }, [
+    siblingPolicyTables.policyTablesByKey,
+    activePolicyId,
+    effectiveVersion,
+    activePolicyTablesLoaded,
+    policyTables,
+  ]);
   const namingDraft: DestinationNamingDraft = useMemo(
     () => ({
       mode: namingModeOverride ?? defaultNamespaceModeForSink(selectedSink),
@@ -3876,7 +4260,8 @@ function CreatePipelineForm({
         sink_id: policy.sink_id,
         target_mode: policy.target_mode,
         ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
-        pre_run_freshness_check_enabled: effectivePreRunFreshnessEnabled,
+        pre_run_freshness_check_enabled:
+          scheduleMode === 'manual' ? false : effectivePreRunFreshnessEnabled,
         pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
         schedule_cron: trimmedCron || null,
         schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
@@ -4033,15 +4418,6 @@ function CreatePipelineForm({
         </p>
       </div>
       <div className="sm:col-span-2">
-        <PreRunFreshnessFields
-          idPrefix="create-pipeline"
-          enabled={effectivePreRunFreshnessEnabled}
-          limitSecs={preRunFreshnessLimitSecs}
-          onEnabledChange={setPreRunFreshnessEnabledOverride}
-          onLimitSecsChange={setPreRunFreshnessLimitSecs}
-        />
-      </div>
-      <div className="sm:col-span-2">
         <ScheduleEditorFields
           cronFieldId="create-pipeline-schedule-cron"
           mode={scheduleMode}
@@ -4059,6 +4435,16 @@ function CreatePipelineForm({
             setScheduleTimezone(nextTimezone);
             setError(null);
           }}
+        />
+      </div>
+      <div className="sm:col-span-2">
+        <PreRunFreshnessFields
+          idPrefix="create-pipeline"
+          isScheduled={scheduleMode !== 'manual'}
+          enabled={effectivePreRunFreshnessEnabled}
+          limitSecs={preRunFreshnessLimitSecs}
+          onEnabledChange={setPreRunFreshnessEnabledOverride}
+          onLimitSecsChange={setPreRunFreshnessLimitSecs}
         />
       </div>
       {hasNoApprovedVersions && policy && (
@@ -4141,6 +4527,19 @@ function CreatePipelineForm({
           }}
           otherPipelines={allPipelines}
           policyTablesByKey={policyTablesByKey}
+          isTablesLoading={
+            Boolean(activePolicyId) &&
+            (approvedVersionsQuery.isLoading ||
+              (effectiveVersion !== null && policyVersionQuery.isLoading))
+          }
+          tablesError={policyVersionQuery.error}
+          isSiblingTablesLoading={siblingPolicyTables.isLoading}
+          siblingTablesError={siblingPolicyTables.error}
+          onRetry={() => {
+            if (policyVersionQuery.error) void policyVersionQuery.refetch();
+            if (siblingPolicyTables.hasError) void siblingPolicyTables.refetchFailed();
+          }}
+          isRetrying={policyVersionQuery.isFetching || siblingPolicyTables.isFetching}
           disabled={create.isPending}
         />
       </div>
@@ -4194,6 +4593,10 @@ const COMPLIANCE_TABLE_GRID_COLS =
 const PARTITION_ROW_ESTIMATE_PX = 44;
 const COMPLIANCE_ROW_ESTIMATE_PX = 32;
 const LINEAGE_ITEM_ESTIMATE_PX = 24;
+const LINEAGE_INITIAL_RECT = { width: 760, height: 280 } as const;
+const getLineageItemKey = (edge: LineageEdge): string => edge.id;
+const renderLineageItem = (edge: LineageEdge): string =>
+  `${edge.source_table}.${edge.source_column} → ${edge.dest_table}.${edge.dest_column} (${edge.rule})`;
 
 interface RunPartitionRowProps {
   partition: RunPartition;
@@ -4733,18 +5136,6 @@ const ColumnLineageList = memo(function ColumnLineageList({
   entries,
   isPrinting,
 }: ColumnLineageListProps) {
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-
-  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
-  const rowVirtualizer = useVirtualizer({
-    count: entries.length,
-    getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => LINEAGE_ITEM_ESTIMATE_PX,
-    overscan: 6,
-    initialRect: { width: 760, height: 280 },
-    observeElementRect: observeElementRectWithFallback,
-  });
-
   if (isPrinting) {
     return (
       <ul className="space-y-1 text-xs font-mono text-slate-700">
@@ -4757,43 +5148,20 @@ const ColumnLineageList = memo(function ColumnLineageList({
     );
   }
 
-  const virtualItems = rowVirtualizer.getVirtualItems();
-  const totalHeight = rowVirtualizer.getTotalSize();
-
   return (
-    <ScrollableRegion
-      ref={scrollContainerRef}
+    <VirtualizedList
+      items={entries}
+      estimateSize={LINEAGE_ITEM_ESTIMATE_PX}
+      overscan={6}
+      initialRect={LINEAGE_INITIAL_RECT}
+      getItemKey={getLineageItemKey}
       axis="both"
       ariaLabel="Column lineage list"
       className="max-h-[320px] rounded-lg border border-slate-200 p-2 print:max-h-none print:overflow-visible print:border-0 print:p-0"
-    >
-      <ul
-        className="text-xs font-mono text-slate-700"
-        style={{ height: `${totalHeight}px`, position: 'relative' }}
-      >
-        {virtualItems.map((virtualItem) => {
-          const e = entries[virtualItem.index];
-          if (!e) return null;
-          return (
-            <li
-              key={e.id}
-              data-index={virtualItem.index}
-              style={{
-                position: 'absolute',
-                top: 0,
-                left: 0,
-                width: '100%',
-                height: `${virtualItem.size}px`,
-                transform: `translateY(${virtualItem.start}px)`,
-              }}
-              className="flex items-center whitespace-nowrap pr-2"
-            >
-              {e.source_table}.{e.source_column} → {e.dest_table}.{e.dest_column} ({e.rule})
-            </li>
-          );
-        })}
-      </ul>
-    </ScrollableRegion>
+      listClassName="text-xs font-mono text-slate-700"
+      itemClassName="flex items-center whitespace-nowrap pr-2"
+      renderItem={renderLineageItem}
+    />
   );
 });
 
@@ -4933,8 +5301,10 @@ const RetryCountdownLabel = memo(function RetryCountdownLabel({
 
 interface RunDetailProps {
   runId: string;
+  pipelines: readonly Pipeline[];
   canExecute: boolean;
   onRunStarted: (runId: string) => void;
+  onRefreshTable: (pipeline: Pipeline, tableKey: string) => void;
   copiedId: string | null;
   onCopyValue: (value: string) => void;
   onCopyId: (runId: string) => void;
@@ -4942,8 +5312,10 @@ interface RunDetailProps {
 
 function RunDetail({
   runId,
+  pipelines,
   canExecute,
   onRunStarted,
+  onRefreshTable,
   copiedId,
   onCopyValue,
   onCopyId,
@@ -5198,6 +5570,23 @@ function RunDetail({
               {run.id}
             </span>
             <RunStatusBadge status={run.status} />
+            {(() => {
+              const scopeLabel = formatRunTableScope(run);
+              if (!scopeLabel) return null;
+              return (
+                <span
+                  data-testid="run-detail-scope-badge"
+                  title={
+                    run.selected_tables?.length
+                      ? `Selective run: ${run.selected_tables.join(', ')}`
+                      : undefined
+                  }
+                  className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-800"
+                >
+                  {scopeLabel}
+                </span>
+              );
+            })()}
             <OutlinedButton
               onClick={() => onCopyId(run.id)}
               className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
@@ -5648,6 +6037,33 @@ function RunDetail({
                                       >
                                         Retry table
                                       </ActionButton>
+                                    ) : run.status === 'committed' ? (
+                                      (() => {
+                                        const parentPipeline = run.pipeline_id
+                                          ? pipelines.find((p) => p.id === run.pipeline_id)
+                                          : undefined;
+                                        const refreshDisabledReason = !parentPipeline
+                                          ? 'Cannot refresh because the parent pipeline was deleted.'
+                                          : !canExecute
+                                            ? 'Refreshing a table requires the Operator or Admin role.'
+                                            : undefined;
+                                        return (
+                                          <ActionButton
+                                            tone="outlined"
+                                            disabled={!canExecute || !parentPipeline}
+                                            disabledReason={refreshDisabledReason}
+                                            onClick={() => {
+                                              if (parentPipeline) {
+                                                onRefreshTable(parentPipeline, table.tableKey);
+                                              }
+                                            }}
+                                            aria-label={`Refresh table ${table.tableKey}`}
+                                            className="rounded-full px-2.5 py-1 text-xs font-semibold"
+                                          >
+                                            Refresh table
+                                          </ActionButton>
+                                        );
+                                      })()
                                     ) : (
                                       <span className="text-slate-400">—</span>
                                     )}
@@ -6618,11 +7034,14 @@ function formatFreshnessLimitLong(secs: number): string {
   return `${secs} seconds`;
 }
 
-function formatSnapshotAge(snapshotAtIso: string | null | undefined): string {
+function formatSnapshotAge(
+  snapshotAtIso: string | null | undefined,
+  nowMs: number = Date.now(),
+): string {
   if (!snapshotAtIso) return 'no snapshot yet';
   const parsed = Date.parse(snapshotAtIso);
   if (!Number.isFinite(parsed)) return 'snapshot stale';
-  const diffSecs = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+  const diffSecs = Math.max(0, Math.floor((nowMs - parsed) / 1000));
   if (diffSecs < 60) return 'snapshot < 1m old';
   const totalMins = Math.floor(diffSecs / 60);
   const hours = Math.floor(totalMins / 60);
@@ -6632,19 +7051,59 @@ function formatSnapshotAge(snapshotAtIso: string | null | undefined): string {
   return `snapshot ${hours}h ${mins}m old`;
 }
 
+const PendingFreshnessBanner = memo(function PendingFreshnessBanner({
+  pipelineId,
+  snapshotAt,
+  limitSecs,
+}: {
+  pipelineId: string;
+  snapshotAt: string | null | undefined;
+  limitSecs: number;
+}) {
+  const hasValidSnapshotAt = Boolean(snapshotAt && Number.isFinite(Date.parse(snapshotAt)));
+  const nowMs = useLiveClock(hasValidSnapshotAt);
+  return (
+    <div
+      role="status"
+      data-testid={`pipeline-freshness-banner-${pipelineId}`}
+      className="mt-1.5 flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50/90 px-3 py-2 text-xs text-slate-700"
+    >
+      <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+      <span>
+        Pre-run freshness check queued ({formatSnapshotAge(snapshotAt, nowMs ?? undefined)}, limit{' '}
+        {formatFreshnessLimitCompact(limitSecs)}). The scheduled run will start automatically once
+        the schema scan completes.
+      </span>
+    </div>
+  );
+});
+
 function PreRunFreshnessFields({
   idPrefix,
+  isScheduled,
   enabled,
   limitSecs,
   onEnabledChange,
   onLimitSecsChange,
 }: {
   idPrefix: string;
+  isScheduled: boolean;
   enabled: boolean;
   limitSecs: number;
   onEnabledChange: (next: boolean) => void;
   onLimitSecsChange: (next: number) => void;
 }) {
+  if (!isScheduled) {
+    return (
+      <div
+        data-testid={`${idPrefix}-pre-run-freshness`}
+        className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-100/70 px-3 py-2 text-[11px] text-slate-600"
+      >
+        <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+        <p>Pre-run schema checks apply only to scheduled runs.</p>
+      </div>
+    );
+  }
   const hasPreset = PRE_RUN_FRESHNESS_LIMIT_OPTIONS.some((opt) => opt.value === limitSecs);
   const selectId = `${idPrefix}-freshness-limit`;
   return (
@@ -6659,23 +7118,12 @@ function PreRunFreshnessFields({
             Verify schema freshness before scheduled runs
           </p>
         </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={enabled}
+        <Switch
+          size="sm"
+          checked={enabled}
           aria-label="Pre-run schema check"
           onClick={() => onEnabledChange(!enabled)}
-          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 ${
-            enabled ? 'bg-emerald-700' : 'bg-slate-300'
-          }`}
-        >
-          <span
-            aria-hidden="true"
-            className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
-              enabled ? 'translate-x-4' : 'translate-x-0'
-            }`}
-          />
-        </button>
+        />
       </div>
       <label htmlFor={selectId} className="block">
         <span className="font-medium text-slate-700">Freshness limit</span>

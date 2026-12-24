@@ -55,22 +55,22 @@ use crate::models::{
     LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LeaseWorkRequest,
     LeasedWork, LineageEdge, LoginRequest, LoginResponse, LogoutOtherSessionsResponse,
     LogoutResponse, NotificationChannel, NotificationDelivery, PartitionStatus, Permission,
-    PermissionInfo, Pipeline, PipelineFailureAlert, PipelineScheduleStatus, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
-    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
-    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
-    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
-    ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeSessionResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
-    RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    SystemStatusResponse, TestConnectionRequest, TestSinkRequest, TransformPresetRecord,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    PermissionInfo, Pipeline, PipelineFailureAlert, PipelineScheduleStatus,
+    PipelineSyncSummaryResponse, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
+    PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
+    ProbeStepResult, ProbeStepStatus, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ResetPasswordRequest,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel,
+    RunLogsResponse, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
+    SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot,
+    StartPostJobRequest, StartRunRequest, SystemStatusResponse, TestConnectionRequest,
+    TestSinkRequest, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
     UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
     WorkerStatus, WorkspaceSmtpSettings,
 };
@@ -90,7 +90,7 @@ use crate::store::{
     AuditListParams, AuditSortOrder, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
     MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore, PipelineListParams, RunListParams, RunLogListParams,
     SchemaChangeListParams, SessionClientMetadata, extract_secret_target_binding,
-    parse_ssh_tunnel_config, validate_password_strength,
+    extract_tls_client_secret_id, parse_ssh_tunnel_config, validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -197,10 +197,11 @@ impl AppState {
         let login_concurrency_limit = default_login_concurrency_limit().max(1);
         let audit_export_concurrency_limit = DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT;
         let probe_concurrency_limit = DEFAULT_PROBE_MAX_CONCURRENCY;
+        let notification_filter = store.subscribe_notification_routing().filter();
         Self {
             store,
             allowed_origins: Vec::new(),
-            events: EventHub::new(),
+            events: EventHub::new().with_notification_filter(notification_filter),
             login_concurrency_limit,
             login_semaphore: Arc::new(Semaphore::new(login_concurrency_limit)),
             pqc_challenge_concurrency_limit: DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT,
@@ -643,6 +644,10 @@ pub fn build_router(mut state: AppState) -> Router {
             patch(update_pipeline_schedule),
         )
         .route("/api/pipelines/{id}/dry-run", post(dry_run_pipeline))
+        .route(
+            "/api/pipelines/{id}/sync-summary",
+            get(get_pipeline_sync_summary),
+        )
         .route("/api/pipelines/{id}/runs", post(start_run))
         .route("/api/runs", get(list_runs))
         .route("/api/runs/{id}", get(get_run))
@@ -1144,6 +1149,7 @@ async fn list_sessions(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ActiveSessionSummary>>> {
+    user.require_interactive_session()?;
     let token_hash = extract_bearer_token_hash(&headers)?;
     let sessions = state
         .store
@@ -1157,6 +1163,7 @@ async fn revoke_session(
     State(state): State<AppState>,
     ApiPath(session_id): ApiPath<Uuid>,
 ) -> Result<Json<RevokeSessionResponse>> {
+    user.require_interactive_session()?;
     let revoked = state.store.revoke_user_session(&user, session_id).await?;
     emit_event(
         &state,
@@ -1177,6 +1184,7 @@ async fn logout_other_sessions(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<LogoutOtherSessionsResponse>> {
+    user.require_interactive_session()?;
     let token_hash = extract_bearer_token_hash(&headers)?;
     let res = state
         .store
@@ -1697,7 +1705,8 @@ async fn authorize_draft_probe_secret_binding(
     object_store_url: Option<&str>,
     config: &serde_json::Value,
 ) -> Result<()> {
-    if secret_id.is_none() && ssh_tunnel_secret_id.is_none() {
+    let tls_client_secret_id = extract_tls_client_secret_id(config)?;
+    if secret_id.is_none() && ssh_tunnel_secret_id.is_none() && tls_client_secret_id.is_none() {
         return Ok(());
     }
     if user.has_permission(Permission::KeysManage) {
@@ -1734,7 +1743,23 @@ async fn authorize_draft_probe_secret_binding(
                                 == Some(expected)
                     })
                 });
-                primary_ok && tunnel_ok
+                let tls_ok = tls_client_secret_id.is_none_or(|sid| {
+                    kind.trim().eq_ignore_ascii_case("postgres")
+                        && connections.iter().any(|conn| {
+                            conn.kind.trim().eq_ignore_ascii_case("postgres")
+                                && extract_tls_client_secret_id(&conn.config).ok().flatten()
+                                    == Some(sid)
+                                && extract_secret_target_binding(
+                                    ProbeJobTargetKind::Connection,
+                                    &conn.kind,
+                                    None,
+                                    &conn.config,
+                                )
+                                .as_ref()
+                                    == Some(expected)
+                        })
+                });
+                primary_ok && tunnel_ok && tls_ok
             })
         }
         ProbeJobTargetKind::Sink => {
@@ -1766,7 +1791,8 @@ async fn authorize_draft_probe_secret_binding(
                                 == Some(expected)
                     })
                 });
-                primary_ok && tunnel_ok
+                let tls_ok = tls_client_secret_id.is_none();
+                primary_ok && tunnel_ok && tls_ok
             })
         }
     };
@@ -2153,12 +2179,27 @@ async fn seed_sample_dataset(
     Ok(Json(seeded))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteSampleDatasetQuery {
+    #[serde(default)]
+    cascade: bool,
+}
+
 async fn delete_sample_dataset(
     user: AuthUser,
     State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<DeleteSampleDatasetQuery>,
 ) -> Result<Json<DeleteSampleDatasetResponse>> {
     user.require_permission(Permission::ConnectionsManage)?;
-    let deleted = state.store.delete_sample_dataset(&user).await?;
+    if query.cascade {
+        user.require_permission(Permission::PoliciesAuthor)?;
+        user.require_permission(Permission::PipelinesManage)?;
+    }
+    let deleted = state
+        .store
+        .delete_sample_dataset(&user, query.cascade)
+        .await?;
     if deleted.deleted {
         if deleted.connections_deleted > 0 {
             emit_event(
@@ -3323,6 +3364,27 @@ async fn dry_run_pipeline(
 ) -> Result<Json<DryRunResponse>> {
     user.require_permission(Permission::PipelinesDryRun)?;
     Ok(Json(state.store.dry_run_pipeline(pipeline_id).await?))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PipelineSyncSummaryQuery {
+    limit: Option<usize>,
+}
+
+async fn get_pipeline_sync_summary(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<PipelineSyncSummaryQuery>,
+) -> Result<Json<PipelineSyncSummaryResponse>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state
+            .store
+            .get_pipeline_sync_summary(pipeline_id, query.limit)
+            .await?,
+    ))
 }
 
 async fn start_run(
@@ -6040,5 +6102,394 @@ mod run_log_download_tests {
                 .and_then(|v| v.to_str().ok()),
             Some("false")
         );
+    }
+}
+
+#[cfg(test)]
+mod draft_probe_mtls_binding_tests {
+    use super::{AppState, build_router};
+    use crate::auth::{hash_password, secret_string};
+    use crate::models::Role;
+    use crate::probes::ProbePolicy;
+    use crate::store::{MetadataStore, NewUser};
+    use crate::store_memory::InMemoryStore;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    async fn send_json(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        token: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("build request");
+        let resp = app.clone().oneshot(req).await.expect("send request");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, val)
+    }
+
+    async fn setup_fixture() -> (Router, String, String) {
+        let store: Arc<dyn MetadataStore> = Arc::new(InMemoryStore::new());
+        let password = "SynthPassword!MtlsDraftProbe2026#9";
+        let password_hash = hash_password(&secret_string(password)).expect("hash password");
+        store
+            .create_user(NewUser {
+                username: "mtls.draft.admin".to_owned(),
+                display_name: "mTLS Draft Admin".to_owned(),
+                password_hash: password_hash.clone(),
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create admin");
+        store
+            .create_user(NewUser {
+                username: "mtls.draft.operator".to_owned(),
+                display_name: "mTLS Draft Operator".to_owned(),
+                password_hash,
+                roles: vec![Role::Operator],
+            })
+            .await
+            .expect("create operator");
+
+        let state = AppState::new(store)
+            .with_probe_policy(ProbePolicy::allow_loopback_for_tests())
+            .with_probe_long_poll_timeout(Duration::from_millis(50));
+        let app = build_router(state);
+
+        let login = |username: &str| {
+            let app = app.clone();
+            let username = username.to_owned();
+            async move {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "username": username, "password": password }).to_string(),
+                    ))
+                    .expect("build login");
+                let resp = app.oneshot(req).await.expect("login");
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .expect("read login body");
+                let val: Value = serde_json::from_slice(&bytes).expect("parse login");
+                val["access_token"]
+                    .as_str()
+                    .expect("access_token")
+                    .to_owned()
+            }
+        };
+
+        let admin_token = login("mtls.draft.admin").await;
+        let operator_token = login("mtls.draft.operator").await;
+        (app, admin_token, operator_token)
+    }
+
+    async fn create_secret(app: &Router, admin_token: &str, name: &str, purpose: &str) -> String {
+        let (st, val) = send_json(
+            app,
+            Method::POST,
+            "/api/keys",
+            admin_token,
+            json!({
+                "name": name,
+                "purpose": purpose,
+                "kek_id": "kek-synthetic-01"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{val}");
+        val["id"].as_str().expect("secret id").to_owned()
+    }
+
+    #[tokio::test]
+    async fn draft_probe_rejects_unbound_tls_client_secret_id_for_operator() {
+        let (app, admin_token, operator_token) = setup_fixture().await;
+        let tls_secret_id =
+            create_secret(&app, &admin_token, "pg-mtls-bound-cert", "tls_client_cert").await;
+
+        let (st, conn_val) = send_json(
+            &app,
+            Method::POST,
+            "/api/connections",
+            &admin_token,
+            json!({
+                "name": "prod-postgres",
+                "kind": "postgres",
+                "secret_id": null,
+                "ssh_tunnel_secret_id": null,
+                "config": {
+                    "host": "db-prod.example.com",
+                    "port": 5432,
+                    "database": "postgres",
+                    "sslmode": "require",
+                    "tls_client_secret_id": tls_secret_id
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{conn_val}");
+
+        // Operator without keys:manage probing a different host with the bound TLS secret -> 403.
+        let (st, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/connections/test",
+            &operator_token,
+            json!({
+                "name": "draft-probe-other-host",
+                "kind": "postgres",
+                "secret_id": null,
+                "ssh_tunnel_secret_id": null,
+                "config": {
+                    "host": "other-host.example.com",
+                    "port": 5432,
+                    "database": "postgres",
+                    "sslmode": "require",
+                    "tls_client_secret_id": tls_secret_id
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+
+        // Confirm no probe job was enqueued for leasing.
+        let (st, leased) = send_json(
+            &app,
+            Method::POST,
+            "/api/worker/probes/lease",
+            &operator_token,
+            json!({ "worker_id": "worker-mtls-check", "lease_ttl_secs": 30 }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{leased}");
+        assert!(leased["lease"].is_null(), "unexpected leased job: {leased}");
+
+        // Operator cannot bypass binding via a non-postgres connection or sink draft.
+        let (st, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/connections/test",
+            &operator_token,
+            json!({
+                "name": "draft-probe-mssql-tls",
+                "kind": "mssql-bak",
+                "config": {
+                    "backup_path": "/tmp/synthetic.bak",
+                    "tls_client_secret_id": tls_secret_id
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+
+        let (st, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/sinks/test",
+            &operator_token,
+            json!({
+                "name": "draft-probe-sink-tls",
+                "kind": "clickhouse",
+                "config": {
+                    "url": "https://127.0.0.1:8443",
+                    "database": "default",
+                    "tls_client_secret_id": tls_secret_id
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    }
+
+    #[tokio::test]
+    async fn draft_probe_allows_same_target_tls_client_secret_id_for_operator() {
+        let (app, admin_token, operator_token) = setup_fixture().await;
+        let tls_secret_id = create_secret(
+            &app,
+            &admin_token,
+            "pg-mtls-same-target-cert",
+            "tls_client_cert",
+        )
+        .await;
+
+        let (st, conn_val) = send_json(
+            &app,
+            Method::POST,
+            "/api/connections",
+            &admin_token,
+            json!({
+                "name": "prod-postgres-same",
+                "kind": "postgres",
+                "secret_id": null,
+                "ssh_tunnel_secret_id": null,
+                "config": {
+                    "host": "db-prod.example.com",
+                    "port": 5432,
+                    "database": "postgres",
+                    "sslmode": "require",
+                    "tls_client_secret_id": tls_secret_id
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{conn_val}");
+
+        let (st, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/connections/test",
+            &operator_token,
+            json!({
+                "name": "draft-probe-same-host",
+                "kind": "postgres",
+                "secret_id": null,
+                "ssh_tunnel_secret_id": null,
+                "config": {
+                    "host": "db-prod.example.com",
+                    "port": 5432,
+                    "database": "analytics",
+                    "sslmode": "require",
+                    "tls_client_secret_id": tls_secret_id
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn draft_probe_allows_keys_manage_user_with_unbound_tls_client_secret_id() {
+        let (app, admin_token, _operator_token) = setup_fixture().await;
+        let tls_secret_id = create_secret(
+            &app,
+            &admin_token,
+            "pg-mtls-admin-probe-cert",
+            "tls_client_cert",
+        )
+        .await;
+
+        let (st, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/connections/test",
+            &admin_token,
+            json!({
+                "name": "draft-probe-admin-any-host",
+                "kind": "postgres",
+                "secret_id": null,
+                "ssh_tunnel_secret_id": null,
+                "config": {
+                    "host": "other-host.example.com",
+                    "port": 5432,
+                    "database": "postgres",
+                    "sslmode": "require",
+                    "tls_client_secret_id": tls_secret_id
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn draft_probe_rejects_bound_primary_secret_combined_with_unbound_tls_secret() {
+        let (app, admin_token, operator_token) = setup_fixture().await;
+        let cred_secret_id = create_secret(
+            &app,
+            &admin_token,
+            "pg-primary-cred",
+            "connection_credential",
+        )
+        .await;
+        let unbound_tls_secret_id = create_secret(
+            &app,
+            &admin_token,
+            "pg-unbound-mtls-cert",
+            "tls_client_cert",
+        )
+        .await;
+
+        let (st, conn_val) = send_json(
+            &app,
+            Method::POST,
+            "/api/connections",
+            &admin_token,
+            json!({
+                "name": "prod-postgres-primary-only",
+                "kind": "postgres",
+                "secret_id": cred_secret_id,
+                "ssh_tunnel_secret_id": null,
+                "config": {
+                    "host": "db-prod.example.com",
+                    "port": 5432,
+                    "database": "postgres",
+                    "sslmode": "require"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{conn_val}");
+
+        // Primary secret_id is bound to db-prod.example.com:5432, but tls_client_secret_id is not -> 403.
+        let (st, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/connections/test",
+            &operator_token,
+            json!({
+                "name": "draft-probe-mixed-secrets",
+                "kind": "postgres",
+                "secret_id": cred_secret_id,
+                "ssh_tunnel_secret_id": null,
+                "config": {
+                    "host": "db-prod.example.com",
+                    "port": 5432,
+                    "database": "postgres",
+                    "sslmode": "require",
+                    "tls_client_secret_id": unbound_tls_secret_id
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+
+        // Malformed tls_client_secret_id propagates validation error (422).
+        let (st, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/connections/test",
+            &operator_token,
+            json!({
+                "name": "draft-probe-malformed-tls",
+                "kind": "postgres",
+                "config": {
+                    "host": "db-prod.example.com",
+                    "port": 5432,
+                    "database": "postgres",
+                    "sslmode": "require",
+                    "tls_client_secret_id": "not-a-valid-uuid"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     }
 }

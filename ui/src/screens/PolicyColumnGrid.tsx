@@ -1,6 +1,6 @@
 import { useRef, type ReactNode, type RefObject } from 'react';
 import { useVirtualizer, type Rect } from '@tanstack/react-virtual';
-import { KeyRound, Search } from 'lucide-react';
+import { KeyRound, Lock, Search } from 'lucide-react';
 import type {
   ClassificationLabel,
   ColumnAction,
@@ -158,6 +158,7 @@ export interface PolicyColumnGridRow {
   rule: PolicyColumnRule | undefined;
   drift?: SchemaChange;
   tableIncluded: boolean;
+  tablePreserved?: boolean;
   selected: boolean;
   isPreviewing: boolean;
   isConfiguring: boolean;
@@ -361,11 +362,18 @@ export function PolicyColumnGrid({
                 rule: col,
                 drift,
                 tableIncluded,
+                tablePreserved,
                 selected,
                 isPreviewing,
                 isConfiguring,
                 allowDisabledTitle,
               } = row;
+              const isRowPreserved = Boolean(tablePreserved);
+              const rowEditable = editable && !isRowPreserved;
+              const rowParametersDisabled = parametersDisabled || isRowPreserved;
+              const preservedControlTitle = isRowPreserved
+                ? `${tKey} is in Preserve destination mode. Saved column rules are read-only until you switch table mode.`
+                : undefined;
               return (
                 <div
                   key={rowKey}
@@ -383,7 +391,9 @@ export function PolicyColumnGrid({
                   className={`grid ${gridColsClass} items-center border-b border-slate-100 px-3 ${
                     selected || isPreviewing || isConfiguring
                       ? 'bg-indigo-50/70'
-                      : 'hover:bg-slate-50/90'
+                      : isRowPreserved
+                        ? 'bg-slate-50/70 hover:bg-slate-100/70'
+                        : 'hover:bg-slate-50/90'
                   }`}
                 >
                   <div role="cell" aria-colindex={1}>
@@ -397,8 +407,8 @@ export function PolicyColumnGrid({
                     <Checkbox
                       aria-label={`Allow column ${ariaLabelName}`}
                       checked={Boolean(col)}
-                      disabled={!editable || !tableIncluded}
-                      title={allowDisabledTitle}
+                      disabled={!rowEditable || !tableIncluded}
+                      title={allowDisabledTitle ?? preservedControlTitle}
                       onChange={(e) => {
                         const label = asLabel(catalogLabel);
                         onSetColumn(
@@ -425,10 +435,21 @@ export function PolicyColumnGrid({
                         type="button"
                         onClick={() => tableColumn.onSelectTable(tKey)}
                         title={`Open ${tKey} table rules`}
-                        className="truncate font-mono text-[11px] font-medium text-indigo-800 hover:underline cursor-pointer"
+                        className={`truncate font-mono text-[11px] font-medium hover:underline cursor-pointer ${
+                          isRowPreserved ? 'text-slate-600' : 'text-indigo-800'
+                        }`}
                       >
                         {tKey}
                       </button>
+                      {isRowPreserved && (
+                        <span
+                          title={preservedControlTitle}
+                          className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-sky-200 bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-900"
+                        >
+                          <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                          Preserved
+                        </span>
+                      )}
                       {!tableIncluded && (
                         <span className="shrink-0 rounded bg-slate-100 px-1 py-0.5 text-[10px] font-medium text-slate-600">
                           excl
@@ -440,7 +461,11 @@ export function PolicyColumnGrid({
                     role="cell"
                     aria-colindex={columnColIndex}
                     className={`pr-2 min-w-0 flex items-center gap-1.5 ${
-                      isPreviewing || isConfiguring ? 'font-semibold text-indigo-900' : ''
+                      isPreviewing || isConfiguring
+                        ? 'font-semibold text-indigo-900'
+                        : isRowPreserved
+                          ? 'text-slate-600'
+                          : ''
                     }`}
                   >
                     <span className="font-mono truncate" title={name}>
@@ -452,7 +477,8 @@ export function PolicyColumnGrid({
                     {col ? (
                       <Select
                         aria-label={`Classification for ${ariaLabelName}`}
-                        disabled={!editable}
+                        disabled={!rowEditable}
+                        title={preservedControlTitle}
                         value={col.classification ?? ''}
                         onChange={(e) =>
                           onPatchColumn(tKey, name, { classification: asLabel(e.target.value) })
@@ -474,7 +500,8 @@ export function PolicyColumnGrid({
                     {col ? (
                       <Select
                         aria-label={`Action for ${ariaLabelName}`}
-                        disabled={!editable}
+                        disabled={!rowEditable}
+                        title={preservedControlTitle}
                         value={col.action}
                         onChange={(e) => {
                           const nextAction = e.target.value as ColumnAction;
@@ -500,7 +527,8 @@ export function PolicyColumnGrid({
                         keyNameColumn.canReadKeys ? (
                           <Select
                             aria-label={`Key name for ${ariaLabelName}`}
-                            disabled={!editable}
+                            disabled={!rowEditable}
+                            title={preservedControlTitle}
                             value={col.key_name ?? ''}
                             onChange={(e) =>
                               onPatchColumn(tKey, name, {
@@ -525,7 +553,8 @@ export function PolicyColumnGrid({
                         ) : (
                           <TextInput
                             aria-label={`Key name for ${ariaLabelName}`}
-                            disabled={!editable}
+                            disabled={!rowEditable}
+                            title={preservedControlTitle}
                             value={col.key_name ?? ''}
                             onChange={(e) =>
                               onPatchColumn(tKey, name, {
@@ -552,8 +581,8 @@ export function PolicyColumnGrid({
                             type="button"
                             aria-label={`Configure parameters for ${ariaLabelName}: ${paramsSummary}`}
                             aria-pressed={isConfiguring}
-                            disabled={parametersDisabled}
-                            title={paramsSummary}
+                            disabled={rowParametersDisabled}
+                            title={isRowPreserved ? preservedControlTitle : paramsSummary}
                             onClick={(e) => onConfigureColumn?.(tKey, name, e.currentTarget)}
                             className={`inline-flex max-w-full items-center truncate rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                               isConfiguring

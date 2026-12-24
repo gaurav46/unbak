@@ -757,7 +757,7 @@ export interface paths {
         put?: never;
         /** Idempotently seed a synthetic healthcare sample dataset (1 source, 1 sink, 1 snapshot, 4 tables, 5 masked classification suggestions; connections:manage) */
         post: operations["seedSampleDataset"];
-        /** Remove all synthetic sample dataset records while preserving user-created connections, sinks, snapshots, policies, and pipelines (connections:manage) */
+        /** Remove synthetic sample dataset records while preserving user-created resources. Returns 409 Conflict if policies or pipelines still reference sample resources unless cascade=true (connections:manage; cascade=true also requires policies:author and pipelines:manage) */
         delete: operations["deleteSampleDataset"];
         options?: never;
         head?: never;
@@ -917,6 +917,23 @@ export interface paths {
         head?: never;
         /** Update a pipeline's 5-field UTC cron schedule and active/paused state (pipelines:manage) */
         patch: operations["updatePipelineSchedule"];
+        trace?: never;
+    };
+    "/api/pipelines/{id}/sync-summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Return chronological recent run trend points and deduplicated per-table freshness for a pipeline (catalog:read) */
+        get: operations["getPipelineSyncSummary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/policies": {
@@ -2213,6 +2230,22 @@ export interface components {
             samples: components["schemas"]["PreviewSamplePair"][];
             warnings: string[];
         };
+        ColumnPrivacyStatus: {
+            column_name: string;
+            confidence_score: number | null;
+            current_action: components["schemas"]["ColumnAction"] | null;
+            detector: string | null;
+            label: components["schemas"]["ClassificationLabel"] | null;
+            /** @enum {string} */
+            label_source: "approved" | "suggested" | "policy" | "none";
+            logical_type: string;
+            recommended_action: components["schemas"]["ColumnAction"] | null;
+            schema_name: string;
+            status: components["schemas"]["PrivacyStatus"];
+            table_included: boolean;
+            table_name: string;
+            table_ref: string;
+        };
         ColumnRule: {
             base_score: number;
             description: string;
@@ -2471,8 +2504,11 @@ export interface components {
         DeleteSampleDatasetResponse: {
             connections_deleted: number;
             deleted: boolean;
+            pipelines_deleted: number;
+            policies_deleted: number;
             sinks_deleted: number;
             snapshots_deleted: number;
+            suggestions_deleted: number;
         };
         DeleteSecretResponse: {
             deleted: boolean;
@@ -2852,6 +2888,41 @@ export interface components {
         };
         /** @enum {string} */
         PipelineScheduleStatus: "active" | "paused" | "manual";
+        PipelineSyncRunPoint: {
+            bytes_written: number;
+            duration_secs: number | null;
+            /** Format: date-time */
+            finished_at: string | null;
+            rows_in: number;
+            rows_out: number;
+            /** Format: uuid */
+            run_id: string;
+            /** Format: date-time */
+            started_at: string;
+            status: components["schemas"]["RunStatus"];
+            tables_failed: number;
+            tables_synced: number;
+            tables_total: number;
+        };
+        PipelineSyncSummaryResponse: {
+            limit: number;
+            /** Format: uuid */
+            pipeline_id: string;
+            runs: components["schemas"]["PipelineSyncRunPoint"][];
+            tables: components["schemas"]["PipelineTableFreshness"][];
+        };
+        PipelineTableFreshness: {
+            bytes_written: number;
+            error_kind: string | null;
+            /** Format: date-time */
+            last_committed_at: string | null;
+            /** Format: uuid */
+            latest_run_id: string;
+            latest_status: components["schemas"]["TableSyncStatus"];
+            rows_out: number;
+            table_name: string;
+            table_schema: string;
+        };
         /** @enum {string} */
         PlannedReadMode: "streaming" | "selective" | "columnstore";
         Policy: {
@@ -2937,6 +3008,7 @@ export interface components {
         PolicyPrivacySummaryResponse: {
             at_risk_columns: number;
             at_risk_pct: number;
+            columns: components["schemas"]["ColumnPrivacyStatus"][];
             environment: components["schemas"]["PolicyEnvironment"];
             not_sensitive_columns: number;
             not_sensitive_pct: number;
@@ -3136,6 +3208,8 @@ export interface components {
         };
         /** @enum {string} */
         PreviewSampleSource: "catalog_masked" | "catalog_unmasked" | "synthetic";
+        /** @enum {string} */
+        PrivacyStatus: "at_risk" | "protected" | "not_sensitive";
         ProbeJob: {
             connector_kind: string;
             /** Format: date-time */
@@ -3391,12 +3465,14 @@ export interface components {
             /** Format: uuid */
             pipeline_id?: string | null;
             pipeline_name?: string | null;
+            policy_tables_total?: number | null;
             /** Format: uuid */
             policy_version_id: string;
             post_job_results: components["schemas"]["PostJobScriptExecution"][];
             read_mode: components["schemas"]["PlannedReadMode"];
             rows_in: number;
             rows_out: number;
+            selected_tables?: string[] | null;
             /** Format: uuid */
             snapshot_id?: string | null;
             stage_id?: string | null;
@@ -3594,6 +3670,7 @@ export interface components {
         };
         StartRunRequest: {
             partition_count?: number | null;
+            selected_tables?: string[] | null;
             /** Format: uuid */
             snapshot_id?: string | null;
         };
@@ -3640,6 +3717,8 @@ export interface components {
             table_ref: string;
             wave_index: number;
         };
+        /** @enum {string} */
+        TableSyncStatus: "committed" | "failed" | "running" | "pending" | "aborted";
         /** @enum {string} */
         TargetMode: "raw" | "lake";
         TestConnectionRequest: {
@@ -8114,7 +8193,10 @@ export interface operations {
     };
     deleteSampleDataset: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description When true, atomically delete sample-bound policies, policy versions, approvals, and pipelines along with sample snapshots, connections, and sinks (blocked with 409 Conflict if any dependent run is active). */
+                cascade?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -9040,6 +9122,84 @@ export interface operations {
                 };
             };
             /** @description Invalid failure threshold configuration (e.g. warning count >= auto-disable count) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getPipelineSyncSummary: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of recent runs to include (default 8, maximum 30) */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PipelineSyncSummaryResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
             422: {
                 headers: {
                     [name: string]: unknown;

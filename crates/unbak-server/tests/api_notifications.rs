@@ -1272,3 +1272,139 @@ async fn notification_channel_and_delivery_realtime_events_are_published_and_rba
     assert!(can_receive_event(&op_user, &deleted_ev.event));
     assert!(!can_receive_event(&viewer_user, &deleted_ev.event));
 }
+
+#[tokio::test]
+async fn notification_channel_http_crud_immediately_updates_routing_snapshot_and_hub_filter() {
+    use unbak_server::events::{EventSeverity, RealtimeEventDraft};
+
+    let (setup_router, store, _, test_pass) = setup_app().await;
+    let op_tok = login(&setup_router, "operator.notif", &test_pass).await;
+
+    let routing = store.subscribe_notification_routing();
+    assert!(!routing.is_subscribed(RealtimeEventKind::RunFailed));
+    assert!(!routing.is_subscribed(RealtimeEventKind::PipelineAutoDisabled));
+
+    let state = AppState::new(Arc::clone(&store) as Arc<dyn MetadataStore>);
+    let mut notification_rx = state
+        .events
+        .take_notification_receiver()
+        .expect("notification rx");
+    let app = build_router(state.clone());
+
+    // 1. POST /api/notifications/channels -> immediately updates snapshot & atomic mask.
+    let (st, created) = send_json(
+        &app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&op_tok),
+        Some(json!({
+            "name": "HTTP Routing Alert",
+            "kind": "generic_webhook",
+            "url": "https://hooks.example.com/http-routing",
+            "events": ["run_failed"],
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let channel_id: Uuid = serde_json::from_value(created["id"].clone()).expect("channel id");
+
+    assert!(routing.is_subscribed(RealtimeEventKind::RunFailed));
+    assert!(!routing.is_subscribed(RealtimeEventKind::PipelineAutoDisabled));
+    assert_eq!(
+        routing
+            .current_snapshot()
+            .channels_for(RealtimeEventKind::RunFailed)
+            .len(),
+        1
+    );
+
+    // Unsubscribed RunUpdated must be filtered out by AppState's wired EventHub.
+    state.events.publish(RealtimeEventDraft {
+        kind: RealtimeEventKind::RunUpdated,
+        actor_id: None,
+        actor_username: "operator.notif".to_owned(),
+        actor_role: "operator".to_owned(),
+        resource_kind: "run".to_owned(),
+        resource_id: Uuid::new_v4().to_string(),
+        parent_id: None,
+        route_context: None,
+        summary: "Unsubscribed update".to_owned(),
+        affected_user_ids: None,
+        severity: EventSeverity::Info,
+    });
+    assert!(
+        notification_rx.try_recv().is_err(),
+        "AppState EventHub must skip unsubscribed RunUpdated"
+    );
+
+    // Subscribed RunFailed must be enqueued.
+    state.events.publish(RealtimeEventDraft {
+        kind: RealtimeEventKind::RunFailed,
+        actor_id: None,
+        actor_username: "operator.notif".to_owned(),
+        actor_role: "operator".to_owned(),
+        resource_kind: "run".to_owned(),
+        resource_id: Uuid::new_v4().to_string(),
+        parent_id: None,
+        route_context: None,
+        summary: "Subscribed failure".to_owned(),
+        affected_user_ids: None,
+        severity: EventSeverity::Warning,
+    });
+    let queued = notification_rx
+        .try_recv()
+        .expect("AppState EventHub must enqueue subscribed RunFailed");
+    assert_eq!(queued.kind, RealtimeEventKind::RunFailed);
+
+    // 2. PATCH /api/notifications/channels/{id} -> change subscribed event & toggle enabled.
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{channel_id}"),
+        Some(&op_tok),
+        Some(json!({
+            "events": ["pipeline_auto_disabled"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!routing.is_subscribed(RealtimeEventKind::RunFailed));
+    assert!(routing.is_subscribed(RealtimeEventKind::PipelineAutoDisabled));
+
+    // Disable via PATCH -> mask clears immediately.
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{channel_id}"),
+        Some(&op_tok),
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!routing.is_subscribed(RealtimeEventKind::PipelineAutoDisabled));
+
+    // Re-enable then DELETE -> mask restores and clears immediately.
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{channel_id}"),
+        Some(&op_tok),
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(routing.is_subscribed(RealtimeEventKind::PipelineAutoDisabled));
+
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/notifications/channels/{channel_id}"),
+        Some(&op_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!routing.is_subscribed(RealtimeEventKind::PipelineAutoDisabled));
+    assert!(routing.current_snapshot().subscription_mask().is_empty());
+}

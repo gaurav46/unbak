@@ -19,13 +19,21 @@ const base: PolicyDefinition = {
 };
 
 describe('diffPolicyDefinitions', () => {
-  it('reports every table and column of a first version as added', () => {
+  it('reports every table, column, and entity binding of a first version as added', () => {
     const diff = diffPolicyDefinitions(undefined, base);
     expect(diff.map((d) => [d.changeType, d.target])).toEqual([
       ['added', 'table'],
       ['added', 'column patient_id'],
       ['added', 'column zip_code'],
+      ['added', 'entity binding'],
     ]);
+    expect(diff[3]).toEqual({
+      changeType: 'added',
+      table: 'dbo.Patients',
+      target: 'entity binding',
+      before: null,
+      after: 'patient via patient_id',
+    });
   });
 
   it('reports column, binding, row-rule and table changes', () => {
@@ -376,6 +384,142 @@ describe('diffPolicyDefinitions', () => {
         before: null,
         after:
           "when region = 'EU': patient_id → tokenize (key=eu-key, fpe=true), zip_code → redact (mask_char=#, keep_last=2)",
+      },
+    ]);
+  });
+
+  it('emits added table mode rows for newly added truncate and preserve_destination tables, but not de_identify', () => {
+    const next: PolicyDefinition = {
+      tables: [
+        ...base.tables,
+        {
+          schema_name: 'dbo',
+          table_name: 'AuditLogs',
+          mode: 'truncate',
+          columns: [{ column: 'id', action: 'keep', classification: 'public' }],
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'ReferenceCodes',
+          mode: 'preserve_destination',
+          columns: [{ column: 'code', action: 'keep', classification: 'public' }],
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'Encounters',
+          mode: 'de_identify',
+          columns: [{ column: 'encounter_id', action: 'tokenize', classification: 'public' }],
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'Notes',
+          columns: [{ column: 'note_id', action: 'keep', classification: 'public' }],
+        },
+      ],
+    };
+
+    const diff = diffPolicyDefinitions(base, next);
+    const modeEntries = diff.filter((d) => d.target === 'table mode');
+    expect(modeEntries).toEqual([
+      {
+        changeType: 'added',
+        table: 'dbo.AuditLogs',
+        target: 'table mode',
+        before: null,
+        after: 'Truncate (0 rows)',
+      },
+      {
+        changeType: 'added',
+        table: 'dbo.ReferenceCodes',
+        target: 'table mode',
+        before: null,
+        after: 'Preserve destination',
+      },
+    ]);
+  });
+
+  it('formats before and after values with formatTableMode when an existing table changes mode', () => {
+    const truncated: PolicyDefinition = {
+      tables: [{ ...base.tables[0]!, mode: 'truncate' }],
+    };
+    expect(diffPolicyDefinitions(base, truncated)).toEqual([
+      {
+        changeType: 'changed',
+        table: 'dbo.Patients',
+        target: 'table mode',
+        before: 'De-identify',
+        after: 'Truncate (0 rows)',
+      },
+    ]);
+
+    const preserved: PolicyDefinition = {
+      tables: [{ ...base.tables[0]!, mode: 'preserve_destination' }],
+    };
+    expect(diffPolicyDefinitions(truncated, preserved)).toEqual([
+      {
+        changeType: 'changed',
+        table: 'dbo.Patients',
+        target: 'table mode',
+        before: 'Truncate (0 rows)',
+        after: 'Preserve destination',
+      },
+    ]);
+  });
+
+  it('emits added entity binding rows for newly added tables with entity_type or entity_key_column', () => {
+    const next: PolicyDefinition = {
+      tables: [
+        ...base.tables,
+        {
+          schema_name: 'dbo',
+          table_name: 'Claims',
+          entity_type: 'member',
+          entity_key_column: 'member_id',
+          columns: [{ column: 'member_id', action: 'tokenize', classification: 'public' }],
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'TypeOnly',
+          entity_type: 'provider',
+          columns: [{ column: 'id', action: 'keep', classification: 'public' }],
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'KeyOnly',
+          entity_key_column: 'account_id',
+          columns: [{ column: 'account_id', action: 'tokenize', classification: 'public' }],
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'Unbound',
+          columns: [{ column: 'id', action: 'keep', classification: 'public' }],
+        },
+      ],
+    };
+
+    const diff = diffPolicyDefinitions(base, next);
+    const bindingEntries = diff.filter((d) => d.target === 'entity binding');
+    expect(bindingEntries).toEqual([
+      {
+        changeType: 'added',
+        table: 'dbo.Claims',
+        target: 'entity binding',
+        before: null,
+        after: 'member via member_id',
+      },
+      {
+        changeType: 'added',
+        table: 'dbo.TypeOnly',
+        target: 'entity binding',
+        before: null,
+        after: 'provider via ?',
+      },
+      {
+        changeType: 'added',
+        table: 'dbo.KeyOnly',
+        target: 'entity binding',
+        before: null,
+        after: '? via account_id',
       },
     ]);
   });
