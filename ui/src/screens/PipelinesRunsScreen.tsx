@@ -1430,26 +1430,11 @@ export function PipelinesRunsScreen({
                                   )}
                                 </div>
                                 {pipe.pending_freshness_discovery_job_id && (
-                                  <div
-                                    role="status"
-                                    data-testid={`pipeline-freshness-banner-${pipe.id}`}
-                                    className="mt-1.5 flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50/90 px-3 py-2 text-xs text-slate-700"
-                                  >
-                                    <Info
-                                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500"
-                                      aria-hidden="true"
-                                    />
-                                    <span>
-                                      Pre-run freshness check queued (
-                                      {formatSnapshotAge(pipe.pending_freshness_snapshot_at)}, limit{' '}
-                                      {formatFreshnessLimitCompact(
-                                        pipe.pre_run_freshness_limit_secs,
-                                      )}
-                                      ). Run will start once{' '}
-                                      <code className="font-mono font-semibold">unbak-worker</code>{' '}
-                                      completes scan.
-                                    </span>
-                                  </div>
+                                  <PendingFreshnessBanner
+                                    pipelineId={pipe.id}
+                                    snapshotAt={pipe.pending_freshness_snapshot_at}
+                                    limitSecs={pipe.pre_run_freshness_limit_secs}
+                                  />
                                 )}
                               </div>
                             </div>
@@ -2888,16 +2873,6 @@ function ClonePipelineModal({
         </label>
 
         <div className="sm:col-span-2">
-          <PreRunFreshnessFields
-            idPrefix="clone-pipeline"
-            enabled={preRunFreshnessEnabled}
-            limitSecs={preRunFreshnessLimitSecs}
-            onEnabledChange={setPreRunFreshnessEnabled}
-            onLimitSecsChange={setPreRunFreshnessLimitSecs}
-          />
-        </div>
-
-        <div className="sm:col-span-2">
           <ScheduleEditorFields
             cronFieldId="clone-pipeline-schedule-cron"
             mode={scheduleMode}
@@ -2917,6 +2892,17 @@ function ClonePipelineModal({
               setScheduleTimezone(nextTimezone);
               setError(null);
             }}
+          />
+        </div>
+
+        <div className="sm:col-span-2">
+          <PreRunFreshnessFields
+            idPrefix="clone-pipeline"
+            isScheduled={scheduleMode !== 'manual'}
+            enabled={preRunFreshnessEnabled}
+            limitSecs={preRunFreshnessLimitSecs}
+            onEnabledChange={setPreRunFreshnessEnabled}
+            onLimitSecsChange={setPreRunFreshnessLimitSecs}
           />
         </div>
 
@@ -3176,15 +3162,6 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
           <p className="mt-1 text-[11px] text-slate-500">Applies to future runs.</p>
         </div>
         <div className="sm:col-span-2">
-          <PreRunFreshnessFields
-            idPrefix={`edit-pipeline-${pipeline.id}`}
-            enabled={preRunFreshnessEnabled}
-            limitSecs={preRunFreshnessLimitSecs}
-            onEnabledChange={setPreRunFreshnessEnabled}
-            onLimitSecsChange={setPreRunFreshnessLimitSecs}
-          />
-        </div>
-        <div className="sm:col-span-2">
           <ScheduleEditorFields
             cronFieldId={`edit-pipeline-schedule-cron-${pipeline.id}`}
             mode={scheduleMode}
@@ -3202,6 +3179,16 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
               setScheduleTimezone(nextTimezone);
               setError(null);
             }}
+          />
+        </div>
+        <div className="sm:col-span-2">
+          <PreRunFreshnessFields
+            idPrefix={`edit-pipeline-${pipeline.id}`}
+            isScheduled={scheduleMode !== 'manual'}
+            enabled={preRunFreshnessEnabled}
+            limitSecs={preRunFreshnessLimitSecs}
+            onEnabledChange={setPreRunFreshnessEnabled}
+            onLimitSecsChange={setPreRunFreshnessLimitSecs}
           />
         </div>
         <div className="sm:col-span-2">
@@ -3876,7 +3863,8 @@ function CreatePipelineForm({
         sink_id: policy.sink_id,
         target_mode: policy.target_mode,
         ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
-        pre_run_freshness_check_enabled: effectivePreRunFreshnessEnabled,
+        pre_run_freshness_check_enabled:
+          scheduleMode === 'manual' ? false : effectivePreRunFreshnessEnabled,
         pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
         schedule_cron: trimmedCron || null,
         schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
@@ -4033,15 +4021,6 @@ function CreatePipelineForm({
         </p>
       </div>
       <div className="sm:col-span-2">
-        <PreRunFreshnessFields
-          idPrefix="create-pipeline"
-          enabled={effectivePreRunFreshnessEnabled}
-          limitSecs={preRunFreshnessLimitSecs}
-          onEnabledChange={setPreRunFreshnessEnabledOverride}
-          onLimitSecsChange={setPreRunFreshnessLimitSecs}
-        />
-      </div>
-      <div className="sm:col-span-2">
         <ScheduleEditorFields
           cronFieldId="create-pipeline-schedule-cron"
           mode={scheduleMode}
@@ -4059,6 +4038,16 @@ function CreatePipelineForm({
             setScheduleTimezone(nextTimezone);
             setError(null);
           }}
+        />
+      </div>
+      <div className="sm:col-span-2">
+        <PreRunFreshnessFields
+          idPrefix="create-pipeline"
+          isScheduled={scheduleMode !== 'manual'}
+          enabled={effectivePreRunFreshnessEnabled}
+          limitSecs={preRunFreshnessLimitSecs}
+          onEnabledChange={setPreRunFreshnessEnabledOverride}
+          onLimitSecsChange={setPreRunFreshnessLimitSecs}
         />
       </div>
       {hasNoApprovedVersions && policy && (
@@ -6618,11 +6607,14 @@ function formatFreshnessLimitLong(secs: number): string {
   return `${secs} seconds`;
 }
 
-function formatSnapshotAge(snapshotAtIso: string | null | undefined): string {
+function formatSnapshotAge(
+  snapshotAtIso: string | null | undefined,
+  nowMs: number = Date.now(),
+): string {
   if (!snapshotAtIso) return 'no snapshot yet';
   const parsed = Date.parse(snapshotAtIso);
   if (!Number.isFinite(parsed)) return 'snapshot stale';
-  const diffSecs = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+  const diffSecs = Math.max(0, Math.floor((nowMs - parsed) / 1000));
   if (diffSecs < 60) return 'snapshot < 1m old';
   const totalMins = Math.floor(diffSecs / 60);
   const hours = Math.floor(totalMins / 60);
@@ -6632,19 +6624,59 @@ function formatSnapshotAge(snapshotAtIso: string | null | undefined): string {
   return `snapshot ${hours}h ${mins}m old`;
 }
 
+const PendingFreshnessBanner = memo(function PendingFreshnessBanner({
+  pipelineId,
+  snapshotAt,
+  limitSecs,
+}: {
+  pipelineId: string;
+  snapshotAt: string | null | undefined;
+  limitSecs: number;
+}) {
+  const hasValidSnapshotAt = Boolean(snapshotAt && Number.isFinite(Date.parse(snapshotAt)));
+  const nowMs = useLiveClock(hasValidSnapshotAt);
+  return (
+    <div
+      role="status"
+      data-testid={`pipeline-freshness-banner-${pipelineId}`}
+      className="mt-1.5 flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50/90 px-3 py-2 text-xs text-slate-700"
+    >
+      <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+      <span>
+        Pre-run freshness check queued ({formatSnapshotAge(snapshotAt, nowMs ?? undefined)}, limit{' '}
+        {formatFreshnessLimitCompact(limitSecs)}). The scheduled run will start automatically once
+        the schema scan completes.
+      </span>
+    </div>
+  );
+});
+
 function PreRunFreshnessFields({
   idPrefix,
+  isScheduled,
   enabled,
   limitSecs,
   onEnabledChange,
   onLimitSecsChange,
 }: {
   idPrefix: string;
+  isScheduled: boolean;
   enabled: boolean;
   limitSecs: number;
   onEnabledChange: (next: boolean) => void;
   onLimitSecsChange: (next: number) => void;
 }) {
+  if (!isScheduled) {
+    return (
+      <div
+        data-testid={`${idPrefix}-pre-run-freshness`}
+        className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-100/70 px-3 py-2 text-[11px] text-slate-600"
+      >
+        <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+        <p>Pre-run schema checks apply only to scheduled runs.</p>
+      </div>
+    );
+  }
   const hasPreset = PRE_RUN_FRESHNESS_LIMIT_OPTIONS.some((opt) => opt.value === limitSecs);
   const selectId = `${idPrefix}-freshness-limit`;
   return (
