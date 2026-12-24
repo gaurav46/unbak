@@ -77,7 +77,8 @@ use crate::models::{
     MAX_RETRY_MAX_DELAY_SECS, MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER,
     MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS, NotificationChannel,
     NotificationChannelKind, NotificationDelivery, PartitionStatus, Permission, PermissionEffect,
-    PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode,
+    PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus,
+    PipelineSyncRunPoint, PipelineSyncSummaryResponse, PipelineTableFreshness, PlannedReadMode,
     Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
     PolicyVersion, PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy, PostJobScript,
     PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse,
@@ -91,13 +92,14 @@ use crate::models::{
     RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome,
     SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
     SecretUsageRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest,
-    StartRunRequest, SuggestionStatus, TargetMode, TransformPresetRecord, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
-    UpsertDocRequest, UserProfile, WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary,
-    WorkerFleetTransition, WorkerHealthStatus, WorkerStatus, WorkspaceSmtpSettings,
+    StartRunRequest, SuggestionStatus, TableSyncStatus, TargetMode, TransformPresetRecord,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
+    WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
+    WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::sample_dataset::{
@@ -109,13 +111,13 @@ use crate::sample_dataset::{
 use crate::store::{
     API_TOKEN_LAST_USED_THROTTLE_SECS, ActivePolicyContext, AuditExportResult, AuditListParams,
     AuditSortOrder, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_NOTIFICATION_DELIVERIES_LIMIT,
-    DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT,
-    MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT,
-    MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS, MAX_NOTIFICATION_CHANNELS,
-    MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
-    MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
-    MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, MAX_RUN_LOG_BYTES_PER_RUN,
-    MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
+    DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT, DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
+    DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
+    MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS,
+    MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
+    MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_PIPELINE_SYNC_SUMMARY_LIMIT,
+    MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES,
+    MAX_RUN_LOG_BYTES_PER_RUN, MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
     MAX_SCHEMA_CHANGES_PAGE_LIMIT, MAX_TRACKED_WORKERS, MetadataStore, NewUser,
     PasswordChangeRevocations, PipelineListParams, RunListParams, RunLogListParams,
     SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams, SecretTargetBinding,
@@ -13071,6 +13073,182 @@ impl MetadataStore for InMemoryStore {
             warnings,
             provenance,
             caveats,
+        })
+    }
+
+    async fn get_pipeline_sync_summary(
+        &self,
+        pipeline_id: Uuid,
+        limit: Option<usize>,
+    ) -> Result<PipelineSyncSummaryResponse> {
+        let effective_limit = limit
+            .unwrap_or(DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT)
+            .clamp(1, MAX_PIPELINE_SYNC_SUMMARY_LIMIT);
+        let guard = self.read()?;
+        if !guard.pipelines.contains_key(&pipeline_id) {
+            return Err(ServerError::NotFound {
+                resource: "pipeline",
+                id: pipeline_id.to_string(),
+            });
+        }
+
+        let Some(index) = guard.runs_by_pipeline.get(&pipeline_id) else {
+            return Ok(PipelineSyncSummaryResponse {
+                pipeline_id,
+                limit: u32::try_from(effective_limit).unwrap_or(u32::MAX),
+                runs: Vec::new(),
+                tables: Vec::new(),
+            });
+        };
+
+        #[derive(Default)]
+        struct TableRunAgg {
+            total_parts: u32,
+            completed_parts: u32,
+            failed_parts: u32,
+            leased_parts: u32,
+            rows_out: u64,
+            bytes_written: u64,
+            error_kind: Option<String>,
+            latest_finished_at: Option<Timestamp>,
+        }
+
+        let mut run_points = Vec::with_capacity(effective_limit.min(index.len()));
+        let mut table_freshness: BTreeMap<(String, String), PipelineTableFreshness> =
+            BTreeMap::new();
+
+        for (_, run_id) in index.iter().rev().take(effective_limit) {
+            let Some(run) = guard.runs.get(run_id) else {
+                continue;
+            };
+            let partitions = guard.run_partitions_for(run.id);
+            let mut per_table: BTreeMap<(String, String), TableRunAgg> = BTreeMap::new();
+            for part in &partitions {
+                let agg = per_table
+                    .entry((part.table_schema.clone(), part.table_name.clone()))
+                    .or_default();
+                agg.total_parts = agg.total_parts.saturating_add(1);
+                match part.status {
+                    PartitionStatus::Completed => {
+                        agg.completed_parts = agg.completed_parts.saturating_add(1);
+                        if let Some(manifest) = &part.write_manifest {
+                            agg.rows_out = agg.rows_out.saturating_add(manifest.rows_out);
+                            agg.bytes_written =
+                                agg.bytes_written.saturating_add(manifest.bytes_written);
+                        }
+                        if let Some(fin) = part.finished_at {
+                            agg.latest_finished_at = Some(match agg.latest_finished_at {
+                                Some(prev) if prev > fin => prev,
+                                _ => fin,
+                            });
+                        }
+                    }
+                    PartitionStatus::Failed => {
+                        agg.failed_parts = agg.failed_parts.saturating_add(1);
+                        if agg.error_kind.is_none() {
+                            agg.error_kind = part.error_kind.clone();
+                        }
+                    }
+                    PartitionStatus::Leased => {
+                        agg.leased_parts = agg.leased_parts.saturating_add(1);
+                    }
+                    PartitionStatus::Pending => {}
+                }
+            }
+
+            let mut tables_total: u32 = 0;
+            let mut tables_synced: u32 = 0;
+            let mut tables_failed: u32 = 0;
+
+            for ((table_schema, table_name), stats) in per_table {
+                tables_total = tables_total.saturating_add(1);
+                if stats.failed_parts > 0 {
+                    tables_failed = tables_failed.saturating_add(1);
+                } else if stats.total_parts > 0 && stats.completed_parts == stats.total_parts {
+                    tables_synced = tables_synced.saturating_add(1);
+                }
+
+                let table_committed = stats.failed_parts == 0
+                    && stats.total_parts > 0
+                    && stats.completed_parts == stats.total_parts
+                    && (run.status == RunStatus::Committed || run.data_committed);
+                let committed_ts = if table_committed {
+                    run.finished_at
+                        .or(stats.latest_finished_at)
+                        .or(Some(run.started_at))
+                } else {
+                    None
+                };
+
+                let key = (table_schema.clone(), table_name.clone());
+                if let Some(existing) = table_freshness.get_mut(&key) {
+                    if existing.last_committed_at.is_none() && committed_ts.is_some() {
+                        existing.last_committed_at = committed_ts;
+                    }
+                } else {
+                    let latest_status = if stats.failed_parts > 0 {
+                        TableSyncStatus::Failed
+                    } else if table_committed {
+                        TableSyncStatus::Committed
+                    } else if run.status == RunStatus::Aborted {
+                        TableSyncStatus::Aborted
+                    } else if run.status == RunStatus::Failed {
+                        TableSyncStatus::Failed
+                    } else if stats.leased_parts > 0
+                        || stats.completed_parts > 0
+                        || matches!(
+                            run.status,
+                            RunStatus::Running | RunStatus::Committing | RunStatus::PostJob
+                        )
+                    {
+                        TableSyncStatus::Running
+                    } else {
+                        TableSyncStatus::Pending
+                    };
+                    table_freshness.insert(
+                        key,
+                        PipelineTableFreshness {
+                            table_schema,
+                            table_name,
+                            latest_status,
+                            last_committed_at: committed_ts,
+                            rows_out: stats.rows_out,
+                            bytes_written: stats.bytes_written,
+                            error_kind: stats.error_kind,
+                            latest_run_id: run.id,
+                        },
+                    );
+                }
+            }
+
+            let duration_secs = run.finished_at.map(|fin| {
+                let diff = fin.as_second().saturating_sub(run.started_at.as_second());
+                u64::try_from(diff.max(0)).unwrap_or(0)
+            });
+
+            run_points.push(PipelineSyncRunPoint {
+                run_id: run.id,
+                status: run.status,
+                started_at: run.started_at,
+                finished_at: run.finished_at,
+                duration_secs,
+                rows_in: run.rows_in,
+                rows_out: run.rows_out,
+                bytes_written: run.bytes_written,
+                tables_total,
+                tables_synced,
+                tables_failed,
+            });
+        }
+
+        // Return run points in chronological order (oldest to newest) for trend graphs.
+        run_points.reverse();
+
+        Ok(PipelineSyncSummaryResponse {
+            pipeline_id,
+            limit: u32::try_from(effective_limit).unwrap_or(u32::MAX),
+            runs: run_points,
+            tables: table_freshness.into_values().collect(),
         })
     }
 

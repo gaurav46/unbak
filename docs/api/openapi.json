@@ -3722,6 +3722,157 @@
         ],
         "type": "string"
       },
+      "PipelineSyncRunPoint": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes_written": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "duration_secs": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rows_in": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows_out": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RunStatus"
+          },
+          "tables_failed": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tables_synced": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tables_total": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "run_id",
+          "status",
+          "started_at",
+          "finished_at",
+          "duration_secs",
+          "rows_in",
+          "rows_out",
+          "bytes_written",
+          "tables_total",
+          "tables_synced",
+          "tables_failed"
+        ],
+        "type": "object"
+      },
+      "PipelineSyncSummaryResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "maximum": 30,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pipeline_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineSyncRunPoint"
+            },
+            "type": "array"
+          },
+          "tables": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineTableFreshness"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pipeline_id",
+          "limit",
+          "runs",
+          "tables"
+        ],
+        "type": "object"
+      },
+      "PipelineTableFreshness": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes_written": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_committed_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latest_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "latest_status": {
+            "$ref": "#/components/schemas/TableSyncStatus"
+          },
+          "rows_out": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "table_name": {
+            "type": "string"
+          },
+          "table_schema": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "table_schema",
+          "table_name",
+          "latest_status",
+          "last_committed_at",
+          "rows_out",
+          "bytes_written",
+          "error_kind",
+          "latest_run_id"
+        ],
+        "type": "object"
+      },
       "PlannedReadMode": {
         "enum": [
           "streaming",
@@ -7009,6 +7160,16 @@
           "calibrated"
         ],
         "type": "object"
+      },
+      "TableSyncStatus": {
+        "enum": [
+          "committed",
+          "failed",
+          "running",
+          "pending",
+          "aborted"
+        ],
+        "type": "string"
       },
       "TargetMode": {
         "enum": [
@@ -14337,6 +14498,108 @@
           }
         ],
         "summary": "Update a pipeline's 5-field UTC cron schedule and active/paused state (pipelines:manage)",
+        "tags": [
+          "pipelines"
+        ]
+      }
+    },
+    "/api/pipelines/{id}/sync-summary": {
+      "get": {
+        "operationId": "getPipelineSyncSummary",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Maximum number of recent runs to include (default 8, maximum 30)",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 8,
+              "maximum": 30,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PipelineSyncSummaryResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Return chronological recent run trend points and deduplicated per-table freshness for a pipeline (catalog:read)",
         "tags": [
           "pipelines"
         ]

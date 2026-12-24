@@ -919,6 +919,23 @@ export interface paths {
         patch: operations["updatePipelineSchedule"];
         trace?: never;
     };
+    "/api/pipelines/{id}/sync-summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Return chronological recent run trend points and deduplicated per-table freshness for a pipeline (catalog:read) */
+        get: operations["getPipelineSyncSummary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/policies": {
         parameters: {
             query?: never;
@@ -2850,6 +2867,41 @@ export interface components {
         };
         /** @enum {string} */
         PipelineScheduleStatus: "active" | "paused" | "manual";
+        PipelineSyncRunPoint: {
+            bytes_written: number;
+            duration_secs: number | null;
+            /** Format: date-time */
+            finished_at: string | null;
+            rows_in: number;
+            rows_out: number;
+            /** Format: uuid */
+            run_id: string;
+            /** Format: date-time */
+            started_at: string;
+            status: components["schemas"]["RunStatus"];
+            tables_failed: number;
+            tables_synced: number;
+            tables_total: number;
+        };
+        PipelineSyncSummaryResponse: {
+            limit: number;
+            /** Format: uuid */
+            pipeline_id: string;
+            runs: components["schemas"]["PipelineSyncRunPoint"][];
+            tables: components["schemas"]["PipelineTableFreshness"][];
+        };
+        PipelineTableFreshness: {
+            bytes_written: number;
+            error_kind: string | null;
+            /** Format: date-time */
+            last_committed_at: string | null;
+            /** Format: uuid */
+            latest_run_id: string;
+            latest_status: components["schemas"]["TableSyncStatus"];
+            rows_out: number;
+            table_name: string;
+            table_schema: string;
+        };
         /** @enum {string} */
         PlannedReadMode: "streaming" | "selective" | "columnstore";
         Policy: {
@@ -3629,6 +3681,8 @@ export interface components {
             table_ref: string;
             wave_index: number;
         };
+        /** @enum {string} */
+        TableSyncStatus: "committed" | "failed" | "running" | "pending" | "aborted";
         /** @enum {string} */
         TargetMode: "raw" | "lake";
         TestConnectionRequest: {
@@ -9024,6 +9078,84 @@ export interface operations {
                 };
             };
             /** @description Invalid failure threshold configuration (e.g. warning count >= auto-disable count) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getPipelineSyncSummary: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of recent runs to include (default 8, maximum 30) */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PipelineSyncSummaryResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
             422: {
                 headers: {
                     [name: string]: unknown;

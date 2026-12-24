@@ -13,6 +13,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
   Check,
   ChevronDown,
   ChevronRight,
@@ -40,6 +41,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiCall, errorMessage } from '../api/client';
+import { PipelineSyncStatusPanel } from '../components/PipelineSyncStatusPanel';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
 import {
   isRunActive,
@@ -441,6 +443,11 @@ export function PipelinesRunsScreen({
     () => new Set(),
   );
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
+  const [expandedStatusPipelineIds, setExpandedStatusPipelineIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const runDetailRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollToRunDetailRef = useRef(false);
   const [localPipelineFilter, setLocalPipelineFilter] = useState(routePipelineId ?? '');
   const pipelineFilter = onSelectPipeline ? (routePipelineId ?? '') : localPipelineFilter;
   const [runsOffset, setRunsOffset] = useState(0);
@@ -584,6 +591,18 @@ export function PipelinesRunsScreen({
       ? effectiveSelectedRunId
       : (visibleRuns[0]?.id ?? null));
 
+  useEffect(() => {
+    if (
+      pendingScrollToRunDetailRef.current &&
+      activeRunId &&
+      runDetailRef.current &&
+      typeof runDetailRef.current.scrollIntoView === 'function'
+    ) {
+      pendingScrollToRunDetailRef.current = false;
+      runDetailRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [activeRunId]);
+
   const nameOf = (list: { id: string; name: string }[], id: string) =>
     list.find((x) => x.id === id)?.name ?? id.slice(-8);
 
@@ -637,6 +656,27 @@ export function PipelinesRunsScreen({
     setLookupFeedback(null);
     setPendingLookupSubmit(false);
     selectRun(runId);
+  };
+
+  const selectRunFromSummary = (runId: string) => {
+    pendingScrollToRunDetailRef.current = true;
+    selectNewRun(runId);
+    if (runDetailRef.current && typeof runDetailRef.current.scrollIntoView === 'function') {
+      pendingScrollToRunDetailRef.current = false;
+      runDetailRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
+
+  const togglePipelineStatusPanel = (pipelineId: string) => {
+    setExpandedStatusPipelineIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(pipelineId)) {
+        next.delete(pipelineId);
+      } else {
+        next.add(pipelineId);
+      }
+      return next;
+    });
   };
 
   const handleLookupSubmit = (e: SubmitEvent<HTMLFormElement>) => {
@@ -1229,6 +1269,8 @@ export function PipelinesRunsScreen({
               const isEditing = editingPipelineId === pipe.id;
               const isTogglingSchedule = pendingScheduleIds.has(pipe.id);
               const isEditingSchedule = editingScheduleId === pipe.id;
+              const isStatusExpanded = expandedStatusPipelineIds.has(pipe.id);
+              const statusPanelId = `pipeline-status-panel-${pipe.id}`;
               const isAutoPaused = Boolean(pipe.auto_disabled_at);
               const showWarningStreak =
                 !isAutoPaused &&
@@ -1281,6 +1323,8 @@ export function PipelinesRunsScreen({
                       }) => (
                         <div
                           className={`rounded-xl border bg-white p-4 sm:p-5 shadow-xs space-y-3 ${
+                            isStatusExpanded ? 'lg:col-span-2' : ''
+                          } ${
                             isSelected
                               ? 'border-indigo-500 ring-1 ring-indigo-500/30'
                               : 'border-slate-200'
@@ -1544,6 +1588,21 @@ export function PipelinesRunsScreen({
                               <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
                               Run with Options
                             </OutlinedButton>
+                            <OutlinedButton
+                              aria-expanded={isStatusExpanded}
+                              aria-controls={isStatusExpanded ? statusPanelId : undefined}
+                              aria-label={`Status & History for ${pipe.name}`}
+                              data-testid={`pipeline-status-toggle-${pipe.id}`}
+                              onClick={() => togglePipelineStatusPanel(pipe.id)}
+                              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold ${
+                                isStatusExpanded
+                                  ? 'border-indigo-600 bg-indigo-50 text-indigo-700'
+                                  : ''
+                              }`}
+                            >
+                              <BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />
+                              Status &amp; History
+                            </OutlinedButton>
                             {canCreate && pipe.schedule_cron && (
                               <>
                                 {!isAutoPaused && (
@@ -1626,6 +1685,16 @@ export function PipelinesRunsScreen({
                                 key={pipe.id}
                                 pipeline={pipe}
                                 onClose={() => setEditingScheduleId(null)}
+                              />
+                            </div>
+                          )}
+                          {isStatusExpanded && (
+                            <div id={statusPanelId}>
+                              <PipelineSyncStatusPanel
+                                pipelineId={pipe.id}
+                                pipelineName={pipe.name}
+                                selectedRunId={activeRunId}
+                                onSelectRun={selectRunFromSummary}
                               />
                             </div>
                           )}
@@ -2025,17 +2094,19 @@ export function PipelinesRunsScreen({
         )}
 
         {activeRunId && (
-          <RunDetail
-            key={activeRunId}
-            runId={activeRunId}
-            canExecute={canStart}
-            onRunStarted={selectNewRun}
-            copiedId={copiedId}
-            onCopyValue={(value) => {
-              void copy(value);
-            }}
-            onCopyId={copyRunId}
-          />
+          <div ref={runDetailRef} data-testid="run-detail-container">
+            <RunDetail
+              key={activeRunId}
+              runId={activeRunId}
+              canExecute={canStart}
+              onRunStarted={selectNewRun}
+              copiedId={copiedId}
+              onCopyValue={(value) => {
+                void copy(value);
+              }}
+              onCopyId={copyRunId}
+            />
+          </div>
         )}
       </section>
 

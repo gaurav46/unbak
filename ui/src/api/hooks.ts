@@ -1280,6 +1280,23 @@ export function useDryRunPipeline() {
   });
 }
 
+export function usePipelineSyncSummary(
+  pipelineId: string | null,
+  options?: { enabled?: boolean; limit?: number },
+) {
+  const limit = options?.limit ?? 8;
+  return useQuery({
+    queryKey: ['pipeline-sync-summary', pipelineId, limit],
+    enabled: Boolean(pipelineId) && (options?.enabled ?? false),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/pipelines/{id}/sync-summary', {
+        path: { id: pipelineId ?? '' },
+        query: { limit },
+        signal,
+      }),
+  });
+}
+
 export interface RunListFilters {
   pipeline_id?: string;
   status?: RunStatus;
@@ -1299,6 +1316,7 @@ export function useStartRun() {
     onSuccess: (run) => {
       queryClient.setQueryData(['runs', run.id], run);
       void queryClient.invalidateQueries({ queryKey: ['runs'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-sync-summary'] });
     },
   });
 }
@@ -1371,6 +1389,7 @@ export function useAbortRun() {
     onSuccess: (run) => {
       queryClient.setQueryData(['runs', run.id], run);
       void queryClient.invalidateQueries({ queryKey: ['runs'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-sync-summary'] });
     },
   });
 }
@@ -1383,6 +1402,7 @@ export function useRetryFailedPartitions() {
     onSuccess: (run) => {
       queryClient.setQueryData(['runs', run.id], run);
       void queryClient.invalidateQueries({ queryKey: ['runs'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-sync-summary'] });
     },
   });
 }
