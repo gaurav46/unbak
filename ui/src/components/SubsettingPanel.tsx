@@ -42,7 +42,7 @@ import {
 } from '../lib/subsetGraph';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
-import { Checkbox, FieldError, Select, TextInput } from './FormControls';
+import { Checkbox, ClearableTextInput, FieldError, Select, TextInput } from './FormControls';
 import { LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -598,6 +598,7 @@ function CascadePreviewBody({
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedTable, setSelectedTable] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const graphViewportRef = useRef<HTMLDivElement | null>(null);
   const graphLayoutSizeRef = useRef<{ width: number; height: number }>({
     width: 640,
@@ -801,6 +802,11 @@ function CascadePreviewBody({
       }))
       .filter((wave) => wave.steps.length > 0);
   }, [viewMode, preview.waves, activeRoleFilter, normalizedSearch]);
+
+  const armWavesEmptyClearFocus = useDismissFocusRestore({
+    isVisible: viewMode === 'waves' && filteredWaves.length === 0,
+    returnFocusRef: searchInputRef,
+  });
 
   const flattenedWaveItems = useMemo<FlattenedWaveItem[]>(() => {
     if (viewMode !== 'waves') {
@@ -1211,31 +1217,20 @@ function CascadePreviewBody({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <div className="relative w-44 sm:w-48">
-                  <Search
-                    className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
-                    aria-hidden="true"
-                  />
-                  <input
-                    type="search"
-                    aria-label="Find table"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    onKeyDown={handleSearchKeyDown}
-                    placeholder="Find table..."
-                    className="w-full rounded-lg border border-slate-300 bg-white py-1 pl-8 pr-7 text-xs text-slate-900 placeholder:text-slate-500 focus:border-indigo-600 focus:outline-none"
-                  />
-                  {searchQuery && (
-                    <button
-                      type="button"
-                      aria-label="Clear table search"
-                      onClick={() => setSearchQuery('')}
-                      className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-500 hover:text-slate-900"
-                    >
-                      <X className="h-3 w-3" aria-hidden="true" />
-                    </button>
-                  )}
-                </div>
+                <ClearableTextInput
+                  ref={searchInputRef}
+                  type="search"
+                  aria-label="Find table"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={handleSearchKeyDown}
+                  onClear={() => setSearchQuery('')}
+                  clearLabel="Clear table search"
+                  leadingIcon={<Search className="h-3.5 w-3.5" />}
+                  placeholder="Find table..."
+                  containerClassName="w-44 sm:w-52"
+                  className="h-8 rounded-lg pr-2.5 text-xs [&::-webkit-search-cancel-button]:appearance-none"
+                />
 
                 {viewMode === 'graph' && (
                   <div className="inline-flex items-center rounded-lg border border-slate-300 bg-white divide-x divide-slate-200">
@@ -1300,10 +1295,11 @@ function CascadePreviewBody({
                 <button
                   type="button"
                   onClick={() => {
+                    armWavesEmptyClearFocus();
                     setActiveRoleFilter(null);
                     setSearchQuery('');
                   }}
-                  className="font-medium text-indigo-700 hover:underline"
+                  className="min-h-6 px-2 py-1 font-medium text-indigo-700 hover:underline"
                 >
                   Clear filters
                 </button>
