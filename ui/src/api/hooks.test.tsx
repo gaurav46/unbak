@@ -23,6 +23,7 @@ import {
   setProbePollTimeoutMs,
   setRunPollIntervalMs,
   useAbortRun,
+  useApplySchemaChangesToDraft,
   useAuditLog,
   useBulkResolveSchemaChanges,
   useCatalog,
@@ -1377,6 +1378,119 @@ describe('scoped policy mutation invalidations', () => {
       expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 1])?.isInvalidated).toBe(
         false,
       );
+    }
+  });
+
+  it('useApplySchemaChangesToDraft invalidates only exact policy list keys, target versions-list, draft version, schema-changes, and audit', async () => {
+    const targetPolicyId = '00000000-0000-4000-8008-000000000911';
+    const otherPolicyIds = [
+      '00000000-0000-4000-8008-000000000912',
+      '00000000-0000-4000-8008-000000000913',
+      '00000000-0000-4000-8008-000000000914',
+      '00000000-0000-4000-8008-000000000915',
+    ];
+    const draftVersion = 4;
+    const versionsPerPolicy = 4;
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/apply-to-draft`, () =>
+        HttpResponse.json({
+          policy_id: targetPolicyId,
+          policy_name: 'target-policy',
+          base_version: 3,
+          applied_schema_change_ids: ['00000000-0000-4000-8010-000000000001'],
+          draft_version: {
+            id: '00000000-0000-4000-8009-000000000914',
+            policy_id: targetPolicyId,
+            version: draftVersion,
+            state: 'draft',
+            author_id: '00000000-0000-4000-8001-000000000002',
+            definition: { tables: [] },
+            definition_hash: 'hash-v4',
+            created_at: '2026-12-14T00:00:00Z',
+            submitted_at: null,
+            finalized_at: null,
+          },
+        }),
+      ),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    // Seed both policy list keys, target versions-list, schema-changes, and audit.
+    qc.setQueryData(['policies'], []);
+    qc.setQueryData(['policies', 'include-archived'], []);
+    qc.setQueryData(['policies', targetPolicyId, 'versions-list', 'all', 'summary'], []);
+    qc.setQueryData(['schema-changes', 'open'], []);
+    qc.setQueryData(['audit', { limit: 50 }], { entries: [] });
+
+    // Seed P policies x V cached versions, plus privacy-summary and subset-estimate caches.
+    for (const policyId of [targetPolicyId, ...otherPolicyIds]) {
+      for (let v = 1; v <= versionsPerPolicy; v += 1) {
+        qc.setQueryData(['policies', policyId, 'versions', v], { export_version: String(v) });
+      }
+      qc.setQueryData(['policies', policyId, 'privacy-summary', 'hash-1'], { coverage: 100 });
+      qc.setQueryData(['policies', policyId, 'subset-estimate', 'hash-1'], { rows: 1000 });
+    }
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => useApplySchemaChangesToDraft(), { wrapper });
+
+    await result.current.mutateAsync({
+      policy_id: targetPolicyId,
+      schema_change_ids: ['00000000-0000-4000-8010-000000000001'],
+      column_overrides: [],
+    });
+
+    const invalidatedKeys = qc
+      .getQueryCache()
+      .getAll()
+      .filter((q) => q.state.isInvalidated)
+      .map((q) => q.queryKey);
+
+    expect(invalidatedKeys).toHaveLength(6);
+    expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
+    expect(
+      qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all', 'summary'])
+        ?.isInvalidated,
+    ).toBe(true);
+    expect(
+      qc.getQueryState(['policies', targetPolicyId, 'versions', draftVersion])?.isInvalidated,
+    ).toBe(true);
+    expect(qc.getQueryState(['schema-changes', 'open'])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['audit', { limit: 50 }])?.isInvalidated).toBe(true);
+
+    // Earlier target versions, privacy-summary, and subset-estimate must stay fresh.
+    for (let v = 1; v < draftVersion; v += 1) {
+      expect(qc.getQueryState(['policies', targetPolicyId, 'versions', v])?.isInvalidated).toBe(
+        false,
+      );
+    }
+    expect(
+      qc.getQueryState(['policies', targetPolicyId, 'privacy-summary', 'hash-1'])?.isInvalidated,
+    ).toBe(false);
+    expect(
+      qc.getQueryState(['policies', targetPolicyId, 'subset-estimate', 'hash-1'])?.isInvalidated,
+    ).toBe(false);
+
+    // Other policies' versions, privacy-summary, and subset-estimate must stay fresh.
+    for (const otherPolicyId of otherPolicyIds) {
+      for (let v = 1; v <= versionsPerPolicy; v += 1) {
+        expect(qc.getQueryState(['policies', otherPolicyId, 'versions', v])?.isInvalidated).toBe(
+          false,
+        );
+      }
+      expect(
+        qc.getQueryState(['policies', otherPolicyId, 'privacy-summary', 'hash-1'])?.isInvalidated,
+      ).toBe(false);
+      expect(
+        qc.getQueryState(['policies', otherPolicyId, 'subset-estimate', 'hash-1'])?.isInvalidated,
+      ).toBe(false);
     }
   });
 
