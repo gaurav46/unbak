@@ -20,7 +20,7 @@ import {
   usePolicyVersion,
   type ApprovalQueueEntry,
 } from '../api/hooks';
-import type { PolicyColumnRule, PolicyTableRule } from '../api/types';
+import type { PolicyColumnRule, PolicyTableRule, TableMode } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
 import { ColumnPreviewDrawer } from '../components/ColumnPreviewDrawer';
 import { EmptyState } from '../components/EmptyState';
@@ -45,7 +45,7 @@ import {
   type PolicyDiffEntry,
 } from '../lib/policyDiff';
 import { pipelineHandoff } from '../lib/pipelineHandoff';
-import { formatActorName, formatColumnAction } from '../lib/presentation';
+import { formatActorName, formatColumnAction, formatTableMode } from '../lib/presentation';
 import {
   buildAbsoluteRouteUrl,
   isModifiedClick,
@@ -67,6 +67,17 @@ interface ApprovalPreviewTarget {
 
 function tableKey(t: { schema_name: string; table_name: string }): string {
   return `${t.schema_name}.${t.table_name}`;
+}
+
+function tableModeBadgeClass(mode: TableMode): string {
+  switch (mode) {
+    case 'truncate':
+      return 'border-amber-200 bg-amber-100 text-amber-900';
+    case 'preserve_destination':
+      return 'border-sky-200 bg-sky-100 text-sky-900';
+    case 'de_identify':
+      return 'border-slate-200 bg-slate-100 text-slate-700';
+  }
 }
 
 export interface ApprovalsScreenProps {
@@ -908,6 +919,7 @@ function ApprovalCard({
             ) : (
               tables.map((t) => {
                 const name = tableKey(t);
+                const mode: TableMode = t.mode ?? 'de_identify';
                 const binding = describeEntityBinding(t);
                 const rowRules = t.rows ?? [];
                 return (
@@ -922,6 +934,11 @@ function ApprovalCard({
                         <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600">
                           {t.columns.length} {t.columns.length === 1 ? 'column' : 'columns'}
                         </span>
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${tableModeBadgeClass(mode)}`}
+                        >
+                          {formatTableMode(mode)}
+                        </span>
                       </div>
                       <span className="text-[11px] text-slate-600">
                         {binding ? (
@@ -934,6 +951,21 @@ function ApprovalCard({
                         )}
                       </span>
                     </div>
+
+                    {mode === 'truncate' && (
+                      <p className="border-b border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900">
+                        Truncate mode skips source row scanning and emits an empty output table
+                        matching the allow-listed output schema.
+                      </p>
+                    )}
+
+                    {mode === 'preserve_destination' && (
+                      <p className="border-b border-sky-200 bg-sky-50 px-3.5 py-2 text-xs text-sky-950">
+                        Preserve destination skips source reads and leaves existing destination rows
+                        untouched. Saved column and row rules are kept read-only until switched back
+                        to De-identify.
+                      </p>
+                    )}
 
                     {t.columns.length === 0 ? (
                       <p className="px-3.5 py-2.5 text-xs text-slate-600">
