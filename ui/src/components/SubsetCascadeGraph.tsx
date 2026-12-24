@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ArrowDownRight, ArrowUpRight, GitBranch, Link2, X } from 'lucide-react';
 import type { PolicyCycleBreakEdge, TableSubsetEstimate } from '../api/types';
 import { formatBytes, formatNumber } from '../lib/format';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import type {
   SubsetCycleEdgeCandidate,
   SubsetGraphPreview,
@@ -14,6 +15,7 @@ import {
   type CyclicLayoutEdge,
   type DagLayoutNode,
 } from '../lib/subsetGraphLayout';
+import { ScrollableRegion } from './ScrollableRegion';
 
 export interface SubsetCascadeGraphProps {
   preview: SubsetGraphPreview;
@@ -68,7 +70,12 @@ export function SubsetCascadeGraph({
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
   const [selectedCycleEdgeId, setSelectedCycleEdgeId] = useState<string | null>(null);
-  const nodeButtonRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
+  const nodeButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const cycleEdgeButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const tableReturnFocusRef = useRef<HTMLElement | null>(null);
+  const pendingTableCloseIdRef = useRef<string | null>(null);
+  const cycleReturnFocusRef = useRef<HTMLElement | null>(null);
+  const pendingCycleClearIdRef = useRef<string | null>(null);
 
   const isCycleMode = !preview.valid && Boolean(preview.cycle && preview.cycle.length > 0);
 
@@ -108,6 +115,43 @@ export function SubsetCascadeGraph({
 
   const validSelectedNode: DagLayoutNode | null =
     dagLayout && selectedTable ? (dagLayout.nodesById.get(selectedTable) ?? null) : null;
+  const hasSelectedTable = validSelectedNode !== null;
+
+  const activeCycleEdge: CyclicLayoutEdge | null =
+    isCycleMode && cyclicLayout
+      ? (cyclicLayout.edges.find((e) => e.id === selectedCycleEdgeId) ?? null)
+      : null;
+  const hasSelectedCycleEdge = activeCycleEdge !== null;
+
+  useEffect(() => {
+    if (!hasSelectedTable && pendingTableCloseIdRef.current !== null) {
+      const nodeId = pendingTableCloseIdRef.current;
+      pendingTableCloseIdRef.current = null;
+      const nodeBtn = nodeButtonRefs.current.get(nodeId) ?? null;
+      tableReturnFocusRef.current = nodeBtn?.isConnected ? nodeBtn : viewportRef.current;
+    }
+  }, [hasSelectedTable, viewportRef]);
+
+  const armTableCloseFocus = useDismissFocusRestore({
+    isVisible: hasSelectedTable,
+    returnFocusRef: tableReturnFocusRef,
+    restoreOnUnmount: true,
+  });
+
+  useEffect(() => {
+    if (!hasSelectedCycleEdge && pendingCycleClearIdRef.current !== null) {
+      const edgeId = pendingCycleClearIdRef.current;
+      pendingCycleClearIdRef.current = null;
+      const edgeBtn = cycleEdgeButtonRefs.current.get(edgeId) ?? null;
+      cycleReturnFocusRef.current = edgeBtn?.isConnected ? edgeBtn : viewportRef.current;
+    }
+  }, [hasSelectedCycleEdge, viewportRef]);
+
+  const armCycleClearFocus = useDismissFocusRestore({
+    isVisible: hasSelectedCycleEdge,
+    returnFocusRef: cycleReturnFocusRef,
+    restoreOnUnmount: true,
+  });
 
   const activeFocusNodeId = hoveredNodeId ?? validSelectedNode?.id ?? null;
 
@@ -187,14 +231,15 @@ export function SubsetCascadeGraph({
     }
 
     if (nextNode) {
-      nodeButtonRefs.current.get(nextNode.id)?.focus();
+      const nextButton = nodeButtonRefs.current.get(nextNode.id);
+      nextButton?.focus();
+      if (typeof nextButton?.scrollIntoView === 'function') {
+        nextButton.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
     }
   };
 
   if (isCycleMode && cyclicLayout) {
-    const activeCycleEdge: CyclicLayoutEdge | null =
-      cyclicLayout.edges.find((e) => e.id === selectedCycleEdgeId) ?? null;
-
     const renderCycleActionButton = (cand: SubsetCycleEdgeCandidate) => {
       if (!editable) return null;
       if (cand.origin === 'virtual') {
@@ -233,9 +278,11 @@ export function SubsetCascadeGraph({
         data-testid="subset-dag-graph"
         className="flex flex-col lg:flex-row rounded-lg border border-rose-300 bg-white overflow-hidden"
       >
-        <div
+        <ScrollableRegion
           ref={viewportRef}
-          className="flex-1 min-w-0 min-h-[280px] max-h-[480px] overflow-auto bg-slate-50 dag-grid border-b lg:border-b-0 lg:border-r border-slate-200 p-4"
+          axis="both"
+          ariaLabel="Foreign-key cycle diagram canvas"
+          className="flex-1 min-w-0 min-h-[280px] max-h-[480px] bg-slate-50 dag-grid border-b lg:border-b-0 lg:border-r border-slate-200 p-4"
         >
           <div
             className="relative mx-auto"
@@ -290,6 +337,13 @@ export function SubsetCascadeGraph({
                 return (
                   <button
                     key={`btn:${edge.id}`}
+                    ref={(el) => {
+                      if (el) {
+                        cycleEdgeButtonRefs.current.set(edge.id, el);
+                      } else {
+                        cycleEdgeButtonRefs.current.delete(edge.id);
+                      }
+                    }}
                     type="button"
                     aria-pressed={isSelected}
                     onClick={() =>
@@ -340,96 +394,107 @@ export function SubsetCascadeGraph({
               ))}
             </div>
           </div>
-        </div>
+        </ScrollableRegion>
 
         <aside
           aria-label="Cycle inspector"
           data-testid="subset-table-inspector"
-          className="w-full lg:w-80 xl:w-96 shrink-0 bg-white p-4 space-y-3 overflow-y-auto max-h-[480px]"
+          className="w-full lg:w-80 xl:w-96 shrink-0 bg-white flex flex-col max-h-[480px]"
         >
-          <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
-            <div className="flex items-center gap-1.5">
-              <AlertTriangle className="h-4 w-4 text-rose-700" aria-hidden="true" />
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-rose-800">
-                Cycle Inspector
-              </span>
+          <ScrollableRegion
+            axis="y"
+            ariaLabel="Cycle inspector details"
+            className="flex-1 min-h-0 p-4 space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
+              <div className="flex items-center gap-1.5">
+                <AlertTriangle className="h-4 w-4 text-rose-700" aria-hidden="true" />
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-rose-800">
+                  Cycle Inspector
+                </span>
+              </div>
+              {activeCycleEdge && (
+                <button
+                  type="button"
+                  aria-label="Clear selected cycle edge"
+                  onClick={() => {
+                    pendingCycleClearIdRef.current = activeCycleEdge.id;
+                    armCycleClearFocus();
+                    setSelectedCycleEdgeId(null);
+                  }}
+                  className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
             </div>
-            {activeCycleEdge && (
-              <button
-                type="button"
-                aria-label="Clear selected cycle edge"
-                onClick={() => setSelectedCycleEdgeId(null)}
-                className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            )}
-          </div>
 
-          {preview.cycle && (
-            <div className="rounded-lg border border-rose-200 bg-rose-50/70 p-2.5">
-              <p className="text-[11px] font-medium text-rose-900 mb-1">Cycle path</p>
-              <p className="font-mono text-[11px] text-rose-800 break-all">
-                {preview.cycle.join(' → ')}
-              </p>
-            </div>
-          )}
-
-          {activeCycleEdge ? (
-            <div className="space-y-2.5">
-              <p className="text-[11px] font-semibold text-slate-700">Selected cycle edge</p>
-              <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-1.5 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono font-semibold text-slate-900 truncate">
-                    {activeCycleEdge.constraintName}
-                  </span>
-                  <span
-                    className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                      activeCycleEdge.origin === 'virtual'
-                        ? 'border-violet-200 bg-violet-100 text-violet-800'
-                        : 'border-rose-200 bg-rose-100 text-rose-800'
-                    }`}
-                  >
-                    {activeCycleEdge.origin === 'virtual' ? 'Virtual FK' : 'Physical FK'}
-                  </span>
-                </div>
-                <p className="font-mono text-[11px] text-slate-600">
-                  {activeCycleEdge.fromId} → {activeCycleEdge.toId}
+            {preview.cycle && (
+              <div className="rounded-lg border border-rose-200 bg-rose-50/70 p-2.5">
+                <p className="text-[11px] font-medium text-rose-900 mb-1">Cycle path</p>
+                <p className="font-mono text-[11px] text-rose-800 break-all">
+                  {preview.cycle.join(' → ')}
                 </p>
               </div>
-              {renderCycleActionButton(activeCycleEdge.candidate)}
-            </div>
-          ) : (
-            <div className="space-y-2">
-              <p className="text-xs text-slate-600">
-                Click a red edge on the diagram or choose a candidate edge below to break the cycle.
-              </p>
-              <div className="space-y-2">
-                {cyclicLayout.edges.map((edge) => (
-                  <div
-                    key={`inspect:${edge.id}`}
-                    className="rounded-lg border border-slate-200 bg-slate-50/60 p-2.5 space-y-2"
-                  >
-                    <div className="flex items-center justify-between gap-2 text-[11px]">
-                      <span className="font-mono font-medium text-slate-900 truncate">
-                        {edge.fromId} → {edge.toId}
-                      </span>
-                      <span
-                        className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${
-                          edge.origin === 'virtual'
-                            ? 'border-violet-200 bg-violet-100 text-violet-800'
-                            : 'border-rose-200 bg-rose-100 text-rose-800'
-                        }`}
-                      >
-                        {edge.origin === 'virtual' ? 'Virtual' : 'Physical'}
-                      </span>
-                    </div>
-                    {renderCycleActionButton(edge.candidate)}
+            )}
+
+            {activeCycleEdge ? (
+              <div className="space-y-2.5">
+                <p className="text-[11px] font-semibold text-slate-700">Selected cycle edge</p>
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-1.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-semibold text-slate-900 truncate">
+                      {activeCycleEdge.constraintName}
+                    </span>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                        activeCycleEdge.origin === 'virtual'
+                          ? 'border-violet-200 bg-violet-100 text-violet-800'
+                          : 'border-rose-200 bg-rose-100 text-rose-800'
+                      }`}
+                    >
+                      {activeCycleEdge.origin === 'virtual' ? 'Virtual FK' : 'Physical FK'}
+                    </span>
                   </div>
-                ))}
+                  <p className="font-mono text-[11px] text-slate-600">
+                    {activeCycleEdge.fromId} → {activeCycleEdge.toId}
+                  </p>
+                </div>
+                {renderCycleActionButton(activeCycleEdge.candidate)}
               </div>
-            </div>
-          )}
+            ) : (
+              <div className="space-y-2">
+                <p className="text-xs text-slate-600">
+                  Click a red edge on the diagram or choose a candidate edge below to break the
+                  cycle.
+                </p>
+                <div className="space-y-2">
+                  {cyclicLayout.edges.map((edge) => (
+                    <div
+                      key={`inspect:${edge.id}`}
+                      className="rounded-lg border border-slate-200 bg-slate-50/60 p-2.5 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-mono font-medium text-slate-900 truncate">
+                          {edge.fromId} → {edge.toId}
+                        </span>
+                        <span
+                          className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${
+                            edge.origin === 'virtual'
+                              ? 'border-violet-200 bg-violet-100 text-violet-800'
+                              : 'border-rose-200 bg-rose-100 text-rose-800'
+                          }`}
+                        >
+                          {edge.origin === 'virtual' ? 'Virtual' : 'Physical'}
+                        </span>
+                      </div>
+                      {renderCycleActionButton(edge.candidate)}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </ScrollableRegion>
         </aside>
       </div>
     );
@@ -479,9 +544,11 @@ export function SubsetCascadeGraph({
       className="flex flex-col lg:flex-row rounded-lg border border-slate-200 bg-white overflow-hidden"
     >
       {/* Left: Layered SVG DAG Canvas */}
-      <div
+      <ScrollableRegion
         ref={viewportRef}
-        className="flex-1 min-w-0 min-h-[320px] max-h-[520px] overflow-auto bg-slate-50 dag-grid border-b lg:border-b-0 lg:border-r border-slate-200 p-4"
+        axis="both"
+        ariaLabel="Foreign-key cascade diagram canvas"
+        className="flex-1 min-w-0 min-h-[320px] max-h-[520px] bg-slate-50 dag-grid border-b lg:border-b-0 lg:border-r border-slate-200 p-4"
       >
         <div className="relative mx-auto" style={{ width: `${scaledW}px`, height: `${scaledH}px` }}>
           <div
@@ -636,7 +703,11 @@ export function SubsetCascadeGraph({
                 <button
                   key={node.id}
                   ref={(el) => {
-                    nodeButtonRefs.current.set(node.id, el);
+                    if (el) {
+                      nodeButtonRefs.current.set(node.id, el);
+                    } else {
+                      nodeButtonRefs.current.delete(node.id);
+                    }
                   }}
                   type="button"
                   data-testid={`subset-graph-node-${node.id}`}
@@ -688,258 +759,279 @@ export function SubsetCascadeGraph({
             })}
           </div>
         </div>
-      </div>
+      </ScrollableRegion>
 
       {/* Right: Docked Table Inspector Panel */}
       <aside
         aria-label="Table inspector"
         data-testid="subset-table-inspector"
-        className="w-full lg:w-80 xl:w-96 shrink-0 bg-white flex flex-col overflow-y-auto max-h-[520px]"
+        className="w-full lg:w-80 xl:w-96 shrink-0 bg-white flex flex-col max-h-[520px]"
       >
-        {validSelectedNode ? (
-          <>
-            <div className="p-4 border-b border-slate-200 space-y-2">
-              <div className="flex items-center justify-between gap-2">
+        <ScrollableRegion
+          axis="y"
+          ariaLabel="Table inspector details"
+          className="flex-1 min-h-0 flex flex-col"
+        >
+          {validSelectedNode ? (
+            <>
+              <div className="p-4 border-b border-slate-200 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                    Table Inspector
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="rounded border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                      Wave {validSelectedNode.waveIndex + 1}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="Close table inspector selection"
+                      onClick={() => {
+                        pendingTableCloseIdRef.current = validSelectedNode.id;
+                        armTableCloseFocus();
+                        onSelectTable(null);
+                      }}
+                      className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h5 className="font-mono text-sm font-semibold text-slate-900 break-all">
+                    {validSelectedNode.id}
+                  </h5>
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${roleBadgeClass(
+                      validSelectedNode.step.role,
+                      validSelectedNode.step.isUnionTarget,
+                    )}`}
+                  >
+                    {roleLabel(
+                      validSelectedNode.step.role,
+                      validSelectedNode.step.samplePercent,
+                      validSelectedNode.step.isUnionTarget,
+                    )}
+                  </span>
+                </div>
+              </div>
+
+              {/* Volume metrics */}
+              <div className="p-4 border-b border-slate-200 space-y-2">
+                <h6 className="text-xs font-semibold text-slate-700">Volume metrics</h6>
+                {selectedEstimate ? (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-600">Estimated rows</span>
+                      <span className="font-mono tabular-nums font-medium text-slate-900">
+                        {formatTableRowFlow(selectedEstimate)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-600">Retention rate</span>
+                      <span className="font-mono tabular-nums font-semibold text-indigo-800">
+                        {selectedEstimate.row_retention_pct != null
+                          ? `${selectedEstimate.row_retention_pct.toFixed(1)}% retention`
+                          : 'Unknown'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-600">Storage footprint</span>
+                      <span className="font-mono tabular-nums font-medium text-slate-900">
+                        {formatTableByteFlow(selectedEstimate)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200 text-[11px] text-slate-600">
+                      <span>Pre-subset</span>
+                      <span className="font-mono tabular-nums">
+                        {selectedEstimate.source_rows != null
+                          ? `${formatNumber(selectedEstimate.source_rows)} rows`
+                          : 'Unknown'}{' '}
+                        ·{' '}
+                        {selectedEstimate.source_bytes != null
+                          ? formatBytes(selectedEstimate.source_bytes)
+                          : 'Unknown'}
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-600">
+                    Volume estimates are not available for this table yet.
+                  </p>
+                )}
+              </div>
+
+              {/* Incoming FKs */}
+              <div className="p-4 border-b border-slate-200 space-y-2">
+                <div className="flex items-center justify-between">
+                  <h6 className="text-xs font-semibold text-slate-700">Incoming FKs</h6>
+                  <span className="font-mono text-xs text-slate-600">
+                    {selectedIncoming.length}
+                  </span>
+                </div>
+                {selectedIncoming.length === 0 ? (
+                  <p className="text-xs text-slate-600">No incoming foreign-key edges.</p>
+                ) : (
+                  <ul className="space-y-1.5">
+                    {selectedIncoming.map((edge, idx) => {
+                      const isVirtual = edge.origin === 'virtual';
+                      return (
+                        <li
+                          key={`in:${edge.origin}:${edge.fromTable}:${edge.constraintName}:${idx}`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => onSelectTable(edge.fromTable)}
+                            className={`w-full rounded-lg border p-2 text-left transition-colors ${
+                              isVirtual
+                                ? 'border-violet-200 bg-violet-50/70 hover:bg-violet-100/70'
+                                : 'border-slate-200 bg-white hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-slate-900 truncate">
+                                {isVirtual ? (
+                                  <Link2
+                                    className="h-3.5 w-3.5 shrink-0 text-violet-700"
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <ArrowDownRight
+                                    className="h-3.5 w-3.5 shrink-0 text-indigo-700"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                <span className="truncate">{edge.fromTable}</span>
+                              </span>
+                              {isVirtual && (
+                                <span className="shrink-0 rounded-full border border-violet-200 bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800">
+                                  Virtual
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 pl-5 font-mono text-[11px] text-slate-600 truncate">
+                              {formatEdgeColumns(edge)}
+                            </div>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+
+              {/* Outgoing FKs */}
+              <div className="p-4 space-y-2">
+                <div className="flex items-center justify-between">
+                  <h6 className="text-xs font-semibold text-slate-700">Outgoing FKs</h6>
+                  <span className="font-mono text-xs text-slate-600">
+                    {selectedOutgoing.length}
+                  </span>
+                </div>
+                {selectedOutgoing.length === 0 ? (
+                  <p className="text-xs text-slate-600">No outgoing foreign-key edges.</p>
+                ) : (
+                  <ul className="space-y-1.5">
+                    {selectedOutgoing.map((edge, idx) => {
+                      const isVirtual = edge.origin === 'virtual';
+                      return (
+                        <li
+                          key={`out:${edge.origin}:${edge.toTable}:${edge.constraintName}:${idx}`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => onSelectTable(edge.toTable)}
+                            className={`w-full rounded-lg border p-2 text-left transition-colors ${
+                              isVirtual
+                                ? 'border-violet-200 bg-violet-50/70 hover:bg-violet-100/70'
+                                : 'border-slate-200 bg-white hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-slate-900 truncate">
+                                {isVirtual ? (
+                                  <Link2
+                                    className="h-3.5 w-3.5 shrink-0 text-violet-700"
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <ArrowUpRight
+                                    className="h-3.5 w-3.5 shrink-0 text-sky-700"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                <span className="truncate">{edge.toTable}</span>
+                              </span>
+                              {isVirtual && (
+                                <span className="shrink-0 rounded-full border border-violet-200 bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800">
+                                  Virtual
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 pl-5 font-mono text-[11px] text-slate-600 truncate">
+                              {formatEdgeColumns(edge)}
+                            </div>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="p-4 space-y-3">
+              <div className="flex items-center gap-1.5">
+                <GitBranch className="h-4 w-4 text-indigo-700" aria-hidden="true" />
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600">
                   Table Inspector
                 </span>
-                <div className="flex items-center gap-1.5">
-                  <span className="rounded border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
-                    Wave {validSelectedNode.waveIndex + 1}
+              </div>
+              <p className="text-xs text-slate-600">
+                Select a table node on the diagram to inspect its wave placement, incoming and
+                outgoing foreign keys, and estimated row/byte volume.
+              </p>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-1.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-600">Tables</span>
+                  <span className="font-mono font-medium text-slate-900">
+                    {dagLayout.nodes.length}
                   </span>
-                  <button
-                    type="button"
-                    aria-label="Close table inspector selection"
-                    onClick={() => onSelectTable(null)}
-                    className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
-                  >
-                    <X className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-600">Execution waves</span>
+                  <span className="font-mono font-medium text-slate-900">
+                    {dagLayout.waveRows.length}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-600">Physical FK edges</span>
+                  <span className="font-mono font-medium text-slate-900">{totalPhysicalEdges}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-600">Virtual FK edges</span>
+                  <span className="font-mono font-medium text-violet-800">{totalVirtualEdges}</span>
                 </div>
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h5 className="font-mono text-sm font-semibold text-slate-900 break-all">
-                  {validSelectedNode.id}
-                </h5>
-                <span
-                  className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${roleBadgeClass(
-                    validSelectedNode.step.role,
-                    validSelectedNode.step.isUnionTarget,
-                  )}`}
-                >
-                  {roleLabel(
-                    validSelectedNode.step.role,
-                    validSelectedNode.step.samplePercent,
-                    validSelectedNode.step.isUnionTarget,
-                  )}
-                </span>
-              </div>
-            </div>
-
-            {/* Volume metrics */}
-            <div className="p-4 border-b border-slate-200 space-y-2">
-              <h6 className="text-xs font-semibold text-slate-700">Volume metrics</h6>
-              {selectedEstimate ? (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-600">Estimated rows</span>
-                    <span className="font-mono tabular-nums font-medium text-slate-900">
-                      {formatTableRowFlow(selectedEstimate)}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-600">Retention rate</span>
-                    <span className="font-mono tabular-nums font-semibold text-indigo-800">
-                      {selectedEstimate.row_retention_pct != null
-                        ? `${selectedEstimate.row_retention_pct.toFixed(1)}% retention`
-                        : 'Unknown'}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-600">Storage footprint</span>
-                    <span className="font-mono tabular-nums font-medium text-slate-900">
-                      {formatTableByteFlow(selectedEstimate)}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200 text-[11px] text-slate-600">
-                    <span>Pre-subset</span>
-                    <span className="font-mono tabular-nums">
-                      {selectedEstimate.source_rows != null
-                        ? `${formatNumber(selectedEstimate.source_rows)} rows`
-                        : 'Unknown'}{' '}
-                      ·{' '}
-                      {selectedEstimate.source_bytes != null
-                        ? formatBytes(selectedEstimate.source_bytes)
-                        : 'Unknown'}
-                    </span>
-                  </div>
+              <div className="space-y-1.5 pt-1 text-[11px] text-slate-600">
+                <div className="flex items-center gap-2">
+                  <span
+                    aria-hidden="true"
+                    className="inline-block h-0.5 w-6 bg-indigo-600 rounded"
+                  />
+                  <span>Physical foreign key</span>
                 </div>
-              ) : (
-                <p className="text-xs text-slate-600">
-                  Volume estimates are not available for this table yet.
-                </p>
-              )}
-            </div>
-
-            {/* Incoming FKs */}
-            <div className="p-4 border-b border-slate-200 space-y-2">
-              <div className="flex items-center justify-between">
-                <h6 className="text-xs font-semibold text-slate-700">Incoming FKs</h6>
-                <span className="font-mono text-xs text-slate-600">{selectedIncoming.length}</span>
-              </div>
-              {selectedIncoming.length === 0 ? (
-                <p className="text-xs text-slate-600">No incoming foreign-key edges.</p>
-              ) : (
-                <ul className="space-y-1.5">
-                  {selectedIncoming.map((edge, idx) => {
-                    const isVirtual = edge.origin === 'virtual';
-                    return (
-                      <li key={`in:${edge.origin}:${edge.fromTable}:${edge.constraintName}:${idx}`}>
-                        <button
-                          type="button"
-                          onClick={() => onSelectTable(edge.fromTable)}
-                          className={`w-full rounded-lg border p-2 text-left transition-colors ${
-                            isVirtual
-                              ? 'border-violet-200 bg-violet-50/70 hover:bg-violet-100/70'
-                              : 'border-slate-200 bg-white hover:bg-slate-50'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-slate-900 truncate">
-                              {isVirtual ? (
-                                <Link2
-                                  className="h-3.5 w-3.5 shrink-0 text-violet-700"
-                                  aria-hidden="true"
-                                />
-                              ) : (
-                                <ArrowDownRight
-                                  className="h-3.5 w-3.5 shrink-0 text-indigo-700"
-                                  aria-hidden="true"
-                                />
-                              )}
-                              <span className="truncate">{edge.fromTable}</span>
-                            </span>
-                            {isVirtual && (
-                              <span className="shrink-0 rounded-full border border-violet-200 bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800">
-                                Virtual
-                              </span>
-                            )}
-                          </div>
-                          <div className="mt-0.5 pl-5 font-mono text-[11px] text-slate-600 truncate">
-                            {formatEdgeColumns(edge)}
-                          </div>
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </div>
-
-            {/* Outgoing FKs */}
-            <div className="p-4 space-y-2">
-              <div className="flex items-center justify-between">
-                <h6 className="text-xs font-semibold text-slate-700">Outgoing FKs</h6>
-                <span className="font-mono text-xs text-slate-600">{selectedOutgoing.length}</span>
-              </div>
-              {selectedOutgoing.length === 0 ? (
-                <p className="text-xs text-slate-600">No outgoing foreign-key edges.</p>
-              ) : (
-                <ul className="space-y-1.5">
-                  {selectedOutgoing.map((edge, idx) => {
-                    const isVirtual = edge.origin === 'virtual';
-                    return (
-                      <li key={`out:${edge.origin}:${edge.toTable}:${edge.constraintName}:${idx}`}>
-                        <button
-                          type="button"
-                          onClick={() => onSelectTable(edge.toTable)}
-                          className={`w-full rounded-lg border p-2 text-left transition-colors ${
-                            isVirtual
-                              ? 'border-violet-200 bg-violet-50/70 hover:bg-violet-100/70'
-                              : 'border-slate-200 bg-white hover:bg-slate-50'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-slate-900 truncate">
-                              {isVirtual ? (
-                                <Link2
-                                  className="h-3.5 w-3.5 shrink-0 text-violet-700"
-                                  aria-hidden="true"
-                                />
-                              ) : (
-                                <ArrowUpRight
-                                  className="h-3.5 w-3.5 shrink-0 text-sky-700"
-                                  aria-hidden="true"
-                                />
-                              )}
-                              <span className="truncate">{edge.toTable}</span>
-                            </span>
-                            {isVirtual && (
-                              <span className="shrink-0 rounded-full border border-violet-200 bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800">
-                                Virtual
-                              </span>
-                            )}
-                          </div>
-                          <div className="mt-0.5 pl-5 font-mono text-[11px] text-slate-600 truncate">
-                            {formatEdgeColumns(edge)}
-                          </div>
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </div>
-          </>
-        ) : (
-          <div className="p-4 space-y-3">
-            <div className="flex items-center gap-1.5">
-              <GitBranch className="h-4 w-4 text-indigo-700" aria-hidden="true" />
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600">
-                Table Inspector
-              </span>
-            </div>
-            <p className="text-xs text-slate-600">
-              Select a table node on the diagram to inspect its wave placement, incoming and
-              outgoing foreign keys, and estimated row/byte volume.
-            </p>
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-1.5 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-slate-600">Tables</span>
-                <span className="font-mono font-medium text-slate-900">
-                  {dagLayout.nodes.length}
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-600">Execution waves</span>
-                <span className="font-mono font-medium text-slate-900">
-                  {dagLayout.waveRows.length}
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-600">Physical FK edges</span>
-                <span className="font-mono font-medium text-slate-900">{totalPhysicalEdges}</span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-600">Virtual FK edges</span>
-                <span className="font-mono font-medium text-violet-800">{totalVirtualEdges}</span>
+                <div className="flex items-center gap-2">
+                  <span
+                    aria-hidden="true"
+                    className="inline-block h-0.5 w-6 border-t-2 border-dashed border-violet-600"
+                  />
+                  <span>Virtual foreign key</span>
+                </div>
               </div>
             </div>
-            <div className="space-y-1.5 pt-1 text-[11px] text-slate-600">
-              <div className="flex items-center gap-2">
-                <span aria-hidden="true" className="inline-block h-0.5 w-6 bg-indigo-600 rounded" />
-                <span>Physical foreign key</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <span
-                  aria-hidden="true"
-                  className="inline-block h-0.5 w-6 border-t-2 border-dashed border-violet-600"
-                />
-                <span>Virtual foreign key</span>
-              </div>
-            </div>
-          </div>
-        )}
+          )}
+        </ScrollableRegion>
       </aside>
     </div>
   );
